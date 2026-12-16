@@ -16,22 +16,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, SetCapture, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HTSYSMENU, HWND_TOPMOST, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
+    GetCursorPos, HTMENU, HTSYSMENU, HWND_TOPMOST, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
     SetForegroundWindow, SetWindowPos, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCOMMAND,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
 };
 
 use super::items::{self, Ask, Dragged, Item, item_at};
 use super::paint;
-use super::probe::{drags, hit};
-use super::strip::{Aside, Opened, Part, Reach};
+use super::probe::{drags, hangs_from_bar, hit, in_menu};
+use super::strip::{Aside, Opened, Part, Reach, Strip};
 use super::surface::{Kind, Pointer, Surface};
 use super::{Strips, Task, TitleStripAction, Word, id_of, window};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::tiling::{draw_tile_preview_frame, execute_tile_action};
-use crate::window_query::frame_rect;
+use crate::window_query::{class_name, frame_rect, window_pid, window_rect};
 
+/// How long an app may take to open a menu that was pressed.
+const MENU_OPENS: Duration = Duration::from_millis(500);
 /// Asks a window for its system menu, at a place of the screen.
 const WM_POPUPSYSTEMMENU: u32 = 0x0313;
 /// A press that goes further than this is a drag.
@@ -214,7 +216,7 @@ impl Strips {
         };
         match hit(strip.target, strip.frame.x + x, strip.frame.y + y) {
             None => true,
-            Some(HTSYSMENU) => false,
+            Some(HTSYSMENU | HTMENU) => false,
             Some(_) if shown.standard => true,
             Some(what) if drags(what) => true,
             // It says nothing of its bar: what is empty and cannot be pressed is bar.
@@ -229,6 +231,9 @@ impl Strips {
     fn on_moved(&mut self, index: usize, pointer: Pointer) {
         let strip = &self.strips[index];
         let (hwnd, reach) = (strip.target, strip.reach);
+        if strip.menu.is_some() {
+            return;
+        }
         let x = pointer.at.x - strip.frame.x - strip.shift;
         let y = pointer.at.y - strip.frame.y;
         let app = POINT {
@@ -252,6 +257,12 @@ impl Strips {
             return self.on_bar(index, Part::Moved, pointer);
         }
         self.hide_tip();
+        if reach == Reach::Automation
+            && matches!(pointer.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+            && hit(hwnd, app.x, app.y) == Some(HTMENU)
+        {
+            return self.open_menu(index, app);
+        }
         if matches!(pointer.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             self.held = Held::Item(hwnd, pointer.at);
             // SAFETY: The user pressed on this app's bar.
@@ -540,7 +551,71 @@ impl Strips {
         self.later(hwnd, Task::TakeBack, 60);
     }
 
-    /// Puts the strip back once no button is held.
+    /// Opens a menu of the app's bar, pressed at `at`, where the app has its name. The bar goes back
+    /// there for as long as it is open, and the pointer with it: it stays on the same name, and
+    /// goes to the ones beside it as it would.
+    fn open_menu(&mut self, index: usize, at: POINT) {
+        let hwnd = self.strips[index].target;
+        self.held = Held::Nothing;
+        // SAFETY: The user pressed on this app's bar.
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        self.stand_for_menu(index);
+        post(hwnd, WM_NCLBUTTONDOWN, HTMENU as usize, packed(at));
+    }
+
+    /// The same for a menu that is open already, as by its key.
+    pub(super) fn menu_came(&mut self, menu: HWND) {
+        if class_name(menu) != "#32768" {
+            return;
+        }
+        let (pid, rect) = (window_pid(menu), window_rect(menu));
+        let of_bar = |strip: &Strip| {
+            strip.pid == pid
+                && !strip.hidden
+                && strip.aside == Aside::No
+                && strip.shown.as_ref().is_some_and(|shown| shown.menu)
+                && strip.bar().zip(rect).is_some_and(|((height, _), rect)| {
+                    hangs_from_bar(rect, strip.frame, height, strip.scale)
+                })
+        };
+        if let Some(index) = self.strips.iter().position(of_bar) {
+            self.stand_for_menu(index);
+        }
+    }
+
+    fn stand_for_menu(&mut self, index: usize) {
+        self.light(None);
+        self.take_pointer_along(index, -self.strips[index].shift);
+        let strip = &mut self.strips[index];
+        strip.menu = Some(Instant::now() + MENU_OPENS);
+        strip.stand(Aside::All);
+        let hwnd = strip.target;
+        self.later(hwnd, Task::TakeBack, 40);
+    }
+
+    /// Keeps the pointer on what it is on in the bar, as that moves.
+    fn take_pointer_along(&self, index: usize, by: i32) {
+        let strip = &self.strips[index];
+        let (at, Some((height, cut))) = (cursor(), strip.bar()) else {
+            return;
+        };
+        // Where the pieces that move are before they do.
+        let from = strip.frame.x + (-by).max(0);
+        if !(from..from + cut).contains(&at.x)
+            || !(strip.frame.y..strip.frame.y + height).contains(&at.y)
+        {
+            return;
+        }
+        // The pointer of whoever runs the tests is theirs.
+        if cfg!(test) {
+            println!("would move the pointer by {by}");
+            return;
+        }
+        // SAFETY: Along with what it is on.
+        let _ = unsafe { SetCursorPos(at.x + by, at.y) };
+    }
+
+    /// Puts the strip back once no button is held and no menu is open.
     pub(super) fn take_back(&mut self, hwnd: HWND) {
         // SAFETY: Plain read.
         if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
@@ -549,6 +624,13 @@ impl Strips {
         let Some(index) = self.index(hwnd) else {
             return;
         };
+        if let Some(opens) = self.strips[index].menu {
+            if Instant::now() < opens || in_menu(hwnd) {
+                return self.later(hwnd, Task::TakeBack, 40);
+            }
+            self.strips[index].menu = None;
+            self.take_pointer_along(index, self.strips[index].shift);
+        }
         if self.strips[index].stand(Aside::No) {
             self.came_back(index);
         }

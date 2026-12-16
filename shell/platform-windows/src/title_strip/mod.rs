@@ -553,6 +553,7 @@ impl Strips {
             standard: known.standard,
             told: false,
             grips: Vec::new(),
+            menu: false,
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
@@ -919,6 +920,7 @@ impl Strips {
                 if self.index(hwnd).is_some() {
                     self.turned(hwnd);
                 } else {
+                    self.menu_came(hwnd);
                     self.popup(hwnd);
                     self.go_under(hwnd);
                     self.consider(hwnd);
@@ -1078,6 +1080,10 @@ impl Strips {
             return;
         };
         let strip = &self.strips[index];
+        // With the bar back where the app has it, so is what opens from it.
+        if strip.menu.is_some() {
+            return;
+        }
         // SAFETY: Plain reads.
         let shown = unsafe {
             IsWindowVisible(hwnd).as_bool()

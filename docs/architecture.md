@@ -81,7 +81,7 @@ flowchart TB
 
 | Crate | Safety | Responsibility |
 | --- | --- | --- |
-| `crates/mako-chrome` | `#![forbid(unsafe_code)]` | Canonical macOS traffic light visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer. |
+| `crates/mako-chrome` | `#![forbid(unsafe_code)]` | Canonical marble visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer. |
 | `crates/mako-ui` | `#![forbid(unsafe_code)]` | Unified Golden Gate UI design system (Light/Dark tokens, AccentColor, widgets, spring motion, sidebar physics, SDF helpers). |
 | `crates/tidal-glass` | `#![forbid(unsafe_code)]` | Zero-allocation-per-frame CPU optical glass engine (Snell meniscus refraction, Gaussian blur, superellipse SDF, polynomial smooth-min, 1D/2D spring physics) + optional standalone `demo-app`. |
 | `shell/shell-core` | `#![forbid(unsafe_code)]` | Pure domain state for Dock, Stacks, Menu Bar, Spotlight, Converter, Clipboard History, HUD, Window Switcher, Window Tiling, Calendar/Timers/Alarms, Appearance, i18n (`en_us`/`pt_br`), and `dock.json` persistence. |

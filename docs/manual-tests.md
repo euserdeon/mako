@@ -39,14 +39,14 @@
 
 ---
 
-## Standardized Window Chrome & Traffic Lights (`mako-chrome` + `MakoAppWindow`)
+## Standardized Window Chrome & Marbles (`mako-chrome` + `MakoAppWindow`)
 
 1. **Press & release-to-confirm semantics**
-   - Hover the top-left traffic lights in Mako Finder: verify all 3 glyphs appear (`×`, `−`, `⤢` / `+` when holding `Alt`).
+   - Hover the top-left marbles in Mako Finder: verify all 3 glyphs appear (`×`, `−`, `⤢` / `+` when holding `Alt`).
    - Press Left Mouse Button on Close (red), hold, drag outside the button, and release: verify the window stays open.
    - Press and release inside Minimize / Maximize / Close: verify each action triggers cleanly on release.
 2. **Focus & Maximize states**
-   - Click another window: verify the 3 traffic lights switch to the neutral unfocused tone.
+   - Click another window: verify the 3 marbles switch to the neutral unfocused tone.
    - Double-click empty toolbar drag area: verify maximize/restore toggles and the green glyph switches between expand (`⤢`) and restore (`⤡`).
    - Verify 8-edge resize cursors work when restored and are disabled when maximized.
 
@@ -71,7 +71,7 @@ Copy-Item target\release-dll\mako_decorator_hook.dll target\release\mako_decorat
 2. **Allowlist attach & real-time disable**:
    - Launch classic Notepad / Notepad++ / 7-Zip (`7zFM.exe`) / PuTTY.
    - Run `.\target\release\mako-decorator.exe --force-enable`.
-   - Verify standardized `mako-chrome` traffic lights appear with zero drag lag, native Aero Snap, and top-edge resizing.
+   - Verify standardized `mako-chrome` marbles appear with zero drag lag, native Aero Snap, and top-edge resizing.
    - Close `mako-decorator.exe` (or run `shell-recovery.exe`) and verify original native titlebars restore immediately and `mako_decorator_hook.dll` unloads from the target process's module list.
 3. **Crash watchdog auto-detach**:
    - Terminate `mako-decorator.exe` forcibly in Task Manager -> verify all decorated windows automatically restore their native Windows titlebar within `< 100 ms`.

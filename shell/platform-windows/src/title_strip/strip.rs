@@ -119,6 +119,8 @@ pub(super) struct Strip {
     pub listing: bool,
     /// Out of the way while a gesture is the app's own.
     pub aside: Aside,
+    /// Out of the way for a menu of the app's, until it closes; it may be about to open until then.
+    pub menu: Option<Instant>,
     /// How many tabs there were when last counted.
     pub tabs: usize,
     pub hidden: bool,
@@ -180,6 +182,7 @@ impl Strip {
             items: None,
             listing: false,
             aside: Aside::No,
+            menu: None,
             tabs: 0,
             hidden: true,
             stuck: false,
@@ -326,6 +329,7 @@ impl Strip {
                 && shown.reading.is_of_the_tint_of(&probe.reading)
                 && shown.reading.right_ink == probe.reading.right_ink
                 && shown.grips == probe.grips
+                && shown.menu == probe.menu
                 && shown.reading.plain() == probe.reading.plain()
                 && shown.reading.across == probe.reading.across
         });

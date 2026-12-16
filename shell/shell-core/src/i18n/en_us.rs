@@ -642,7 +642,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_tiling: "Window Tiling shortcuts (Ctrl+Alt)",
     window_tiling_hint: "Snap windows to halves, thirds, quarters, or across displays with glass preview",
     window_buttons: "Window buttons",
-    window_buttons_left: "Traffic lights on the left in other apps",
+    window_buttons_left: "Marbles on the left in other apps",
     window_buttons_left_hint: "Mako's close, minimize and zoom in place of each window's own buttons",
     window_buttons_apps: "Use in these apps",
     beta: "Beta",

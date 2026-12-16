@@ -26,7 +26,7 @@ Mako ships as a cohesive six-binary Liquid Glass suite:
 
 ```text
 crates/
-  mako-chrome/        Canonical macOS traffic lights, 8-edge resize chrome, press/release state machine
+  mako-chrome/        The marbles (close, minimize, zoom), 8-edge resize chrome, press/release state machine
   mako-ui/            Unified Golden Gate UI tokens, widgets, spring motion, and SDF primitives
   tidal-glass/        CPU optical glass renderer (Snell meniscus refraction, Gaussian blur, springs, SDF AA)
 shell/

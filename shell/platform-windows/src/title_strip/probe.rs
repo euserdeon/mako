@@ -16,7 +16,8 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowLongW, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
+    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
     SMTO_ABORTIFHUNG,
     SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
@@ -45,6 +46,8 @@ pub(super) struct Probe {
     pub told: bool,
     /// Free stretches of the bar that drag the window, from its left end.
     pub grips: Vec<(i32, i32)>,
+    /// The app has a menu of its own in the bar, which only follows the real pointer.
+    pub menu: bool,
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
@@ -243,6 +246,23 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
     })
 }
 
+/// Whether the app has a menu open.
+pub(super) fn in_menu(hwnd: HWND) -> bool {
+    let mut about = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Plain reads into a structure of the size it says.
+    let read = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &raw mut about) };
+    read.is_ok() && (about.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+}
+
+/// Whether a menu at `menu` is one of the bar's: right below it, and not just opened somewhere.
+pub(super) fn hangs_from_bar(menu: ScreenRect, frame: ScreenRect, height: i32, scale: f32) -> bool {
+    let below = menu.y - (frame.y + height);
+    below.abs() <= (8.0 * scale).round() as i32 && menu.x < frame.right() && menu.right() > frame.x
+}
+
 /// Whether an app takes messages right now.
 pub(super) fn answers(hwnd: HWND) -> bool {
     let mut answer = 0usize;
@@ -280,8 +300,8 @@ pub(super) fn wait_for(hwnd: HWND) -> Option<bool> {
 }
 
 /// Whether the app has a menu of its own drawn in its bar, as far as `to`. It opens under the real
-/// pointer and follows it from one name to the next, where the app has them: moved, it would be
-/// another name that the pointer is on.
+/// pointer and follows it from one name to the next, where the app has them: for as long as it is
+/// open, the bar has to be there too.
 fn has_menu(hwnd: HWND, frame: ScreenRect, row: i32, to: i32, scale: f32) -> bool {
     let step = (14.0 * scale).round().max(1.0) as usize;
     (0..to)
@@ -317,12 +337,10 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         + told
             .buttons
             .map_or((16.0 * scale) as i32, |(_, bottom)| bottom / 2);
-    if !told.standard && Reach::of(&class_name(hwnd)) == Reach::Automation {
+    let menu = !told.standard && Reach::of(&class_name(hwnd)) == Reach::Automation && {
         let to = told.buttons.map_or(frame.width, |(left, _)| left);
-        if has_menu(hwnd, frame, row, to.min((520.0 * scale) as i32), scale) {
-            return Some(Look::Own);
-        }
-    }
+        has_menu(hwnd, frame, row, to.min((520.0 * scale) as i32), scale)
+    };
     let dragged = |x: i32| {
         if told.standard {
             return Some(true);
@@ -361,6 +379,7 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         standard: told.standard,
         told: told.standard || told.exact,
         grips,
+        menu,
     })))
 }
 
@@ -433,6 +452,16 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_of_the_bar_is_told_from_one_opened_elsewhere() {
+        let frame = ScreenRect::new(0, 28, 1920, 1052);
+        let menu = |x, y| hangs_from_bar(ScreenRect::new(x, y, 690, 528), frame, 31, 1.0);
+        assert!(menu(31, 55));
+        assert!(menu(31, 60));
+        assert!(!menu(31, 300), "at the pointer, in the app");
+        assert!(!menu(2000, 55), "of a window beside it");
+    }
 
     #[test]
     fn a_standard_bar_ends_at_what_is_the_apps() {

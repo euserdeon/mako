@@ -642,7 +642,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_tiling: "Atalhos de Organização de Janelas (Ctrl+Alt)",
     window_tiling_hint: "Ajuste janelas em metades, terços, cantos ou entre monitores com prévia em vidro",
     window_buttons: "Botões das janelas",
-    window_buttons_left: "Semáforo à esquerda nos outros apps",
+    window_buttons_left: "Burquinhas à esquerda nos outros apps",
     window_buttons_left_hint: "Fechar, minimizar e ampliar do Mako no lugar dos botões de cada janela",
     window_buttons_apps: "Usar nestes apps",
     beta: "Beta",
