@@ -85,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **CI/CD, Security & Docs:**
   - GitHub Actions CI, weekly `cargo-deny` / `cargo-audit` security workflow, Dependabot, issue/PR templates, and full technical documentation (`docs/architecture.md`, `docs/configuration.md`, `docs/troubleshooting.md`, `docs/manual-tests.md`).
 
+### Changed
+
+- **Menus:** the icon of *Mako Settings…* and of the desktop's *Show View Options* is a gear with eight teeth, legible at every display scale, instead of two circles that looked like a crosshair.
+
 ### Licensing
 
 - Licensed workspace under GNU General Public License v3.0 (`GPL-3.0-only`).

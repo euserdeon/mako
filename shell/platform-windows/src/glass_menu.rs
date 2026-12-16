@@ -3503,6 +3503,27 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
 }
 
+/// A gear of eight teeth around a wide hole, about as heavy as the other icons' strokes. Its
+/// outline alone would have the teeth run together at the size of a menu's icons.
+fn gear_distance(x: f32, y: f32, r: f32) -> f32 {
+    const HALF_TOOTH: f32 = std::f32::consts::PI / 8.0;
+    const ROOT: f32 = 0.74;
+    const TIP: f32 = 1.08;
+    const HOLE: f32 = 0.44;
+    // Where a tooth's flank starts and ends, from its middle (0) to the gap's (1).
+    const FLANK: (f32, f32) = (0.30, 0.70);
+
+    let rad = (x * x + y * y).sqrt();
+    let turn = (y.atan2(x) + HALF_TOOTH).rem_euclid(2.0 * HALF_TOOTH) - HALF_TOOTH;
+    let width = FLANK.1 - FLANK.0;
+    let t = ((turn.abs() / HALF_TOOTH - FLANK.0) / width).clamp(0.0, 1.0);
+    let edge = r * (TIP - (TIP - ROOT) * t * t * (3.0 - 2.0 * t));
+    // How steeply the edge falls there: across a flank it is nearer than along the radius.
+    let slope = r * (TIP - ROOT) * 6.0 * t * (1.0 - t) / (width * HALF_TOOTH);
+    let outer = (rad - edge) / (1.0 + (slope / rad.max(1e-3)).powi(2)).sqrt();
+    outer.max(r * HOLE - rad)
+}
+
 /// Pre-rasterizes an SF-Symbol-style vector icon ONCE into a tiny `u8` alpha mask (~324 bytes)
 /// so 120 Hz liquid morph & hover frames blit icons in ~0.004 ms with zero per-frame SDF work!
 fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
@@ -3713,17 +3734,7 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     let v = dist_to_segment(lx, ly, 0.0, -r * 0.62, 0.0, r * 0.62) - stroke;
                     h.min(v)
                 }
-                GlassMenuIcon::Settings => {
-                    let outer = ((lx * lx + ly * ly).sqrt() - r * 0.72).abs() - stroke;
-                    let inner = ((lx * lx + ly * ly).sqrt() - r * 0.28).abs() - stroke;
-                    let tooth_v = dist_to_segment(lx, ly, 0.0, -r * 0.92, 0.0, -r * 0.72)
-                        .min(dist_to_segment(lx, ly, 0.0, r * 0.72, 0.0, r * 0.92))
-                        - stroke;
-                    let tooth_h = dist_to_segment(lx, ly, -r * 0.92, 0.0, -r * 0.72, 0.0)
-                        .min(dist_to_segment(lx, ly, r * 0.72, 0.0, r * 0.92, 0.0))
-                        - stroke;
-                    outer.min(inner).min(tooth_v).min(tooth_h)
-                }
+                GlassMenuIcon::Settings => gear_distance(lx, ly, r),
                 GlassMenuIcon::ForceQuit => {
                     let ring = ((lx * lx + ly * ly).sqrt() - r * 0.82).abs() - stroke;
                     let bar = dist_to_segment(lx, ly, 0.0, -r * 0.44, 0.0, r * 0.14) - stroke;
@@ -4142,6 +4153,26 @@ mod tests {
         .with_text(text, theme);
         let glass = gpu.render(size, &desktop, &over, material).unwrap();
         (size, crate::launcher::snapshots::over(&desktop, &glass))
+    }
+
+    #[test]
+    fn the_settings_icon_is_a_gear_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let r = 6.1 * scale;
+            let mask = rasterize_icon_mask(GlassMenuIcon::Settings, r);
+            let side = mask.width;
+            let at = |x: usize, y: usize| mask.alpha[y * side + x];
+            assert!(at(side / 2, side / 2) < 40, "its middle is a hole at {scale}");
+            let cut = (0..side).any(|i| at(i, 0).max(at(0, i)).max(at(i, side - 1)).max(at(side - 1, i)) > 0);
+            assert!(!cut, "no tooth is cut at {scale}");
+            // Around the middle of the teeth, it goes in and out of one eight times.
+            let inside = |step: usize| {
+                let angle = (step as f32 + 0.5) / 720.0 * std::f32::consts::TAU;
+                gear_distance(angle.cos() * r * 0.91, angle.sin() * r * 0.91, r) < 0.0
+            };
+            let teeth = (0..720).filter(|&step| inside(step) && !inside((step + 1) % 720)).count();
+            assert_eq!(teeth, 8);
+        }
     }
 
     #[test]
