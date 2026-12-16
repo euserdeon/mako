@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11RenderTargetView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -220,7 +220,13 @@ pub(crate) fn as_picture(pixel: u32) -> u32 {
         return pixel;
     }
     // Down, or it would be more than its alpha has room for.
-    let odd = |part: u32| if part == 0 { 1 } else { part - (1 - (part & 1)) };
+    let odd = |part: u32| {
+        if part == 0 {
+            1
+        } else {
+            part - (1 - (part & 1))
+        }
+    };
     let (r, g, b) = ((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
     (pixel & 0xFF00_0000) | (odd(r) << 16) | ((g & !1) << 8) | odd(b)
 }
@@ -378,7 +384,11 @@ impl MenuMaterial {
     pub(crate) fn with_text(mut self, text: GlassText, theme: &DockTheme) -> Self {
         self.material[3] = text.shade;
         let in_pieces = self.tiles_info[0] > 0.0;
-        let (reach, least) = if in_pieces { (TILES, 0.0) } else { (MENU, 0.55) };
+        let (reach, least) = if in_pieces {
+            (TILES, 0.0)
+        } else {
+            (MENU, 0.55)
+        };
         self.dock_light[3] = reach.kept(theme);
         let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
@@ -432,12 +442,22 @@ impl MenuMaterial {
         let shape = |t: GlassTile| [t.center[0], t.center[1], t.half_size[0], t.half_size[1]];
         self.fuse_pill = shape(fuse.dock);
         self.fuse_neck = shape(fuse.neck);
-        self.fuse_fx = [fuse.dock.radius, fuse.blend, fuse.neck.radius, f32::from(u8::from(fuse.light_text))];
+        self.fuse_fx = [
+            fuse.dock.radius,
+            fuse.blend,
+            fuse.neck.radius,
+            f32::from(u8::from(fuse.light_text)),
+        ];
         self.fuse_content = fuse.content.unwrap_or_default();
         self.fuse_lens = shape(fuse.lens);
         // The lens bends as much as the glass it lies on does.
         let travel = self.dock_pill[1] * 1.5;
-        self.fuse_lens_fx = [fuse.lens.radius, fuse.lens.lift.clamp(0.0, 1.0), travel, 0.0];
+        self.fuse_lens_fx = [
+            fuse.lens.radius,
+            fuse.lens.lift.clamp(0.0, 1.0),
+            travel,
+            0.0,
+        ];
         // No page turning.
         self.page_fx[1] = 1.0;
         self
@@ -447,18 +467,38 @@ impl MenuMaterial {
     pub(crate) fn with_face(mut self, face: &GlassFace, scale: f32, theme: &DockTheme) -> Self {
         self = self.with_drop(face.drop, scale, theme);
         [self.fuse_lens_fx[3], self.drop_optics[3]] = face.fades;
-        self.frost = [face.frost.clamp(0.0, 1.0), face.around.clamp(0.0, 1.0), 0.0, 0.0];
+        self.frost = [
+            face.frost.clamp(0.0, 1.0),
+            face.around.clamp(0.0, 1.0),
+            0.0,
+            0.0,
+        ];
         let [r, g, b, _] = face.dye;
         self.aside = [0.0, r, g, b];
-        self.views = [face.view[0], face.view[1], face.going_view[0], face.going_view[1]];
-        self.going = [face.going[0], face.going[1], face.going_fades[0], face.going_fades[1]];
+        self.views = [
+            face.view[0],
+            face.view[1],
+            face.going_view[0],
+            face.going_view[1],
+        ];
+        self.going = [
+            face.going[0],
+            face.going[1],
+            face.going_fades[0],
+            face.going_fades[1],
+        ];
         self.turn_fx = [face.edge, 0.0, SHEET.kept(theme), 0.0];
         self.glow = face.glow;
         self.page = face.page;
         self.tip = face.tip;
         // The glass is never clearer than the Blur setting has all of Mako's.
         let blur = face.blur.max(self.page_fx[3]);
-        self.page_fx = [face.slid, face.shown.clamp(0.0, 1.0), face.count as f32, blur];
+        self.page_fx = [
+            face.slid,
+            face.shown.clamp(0.0, 1.0),
+            face.count as f32,
+            blur,
+        ];
         for (i, card) in face.cards.iter().take(face.count).enumerate() {
             let half = card.half_size;
             self.cards[i] = [card.center[0], card.center[1], half[0], half[1]];
@@ -470,7 +510,12 @@ impl MenuMaterial {
                 CardPlace::GoingScrolled => 4.0,
             };
             let radius = card.radius.min(half[0]).min(half[1]);
-            self.card_fx[i] = [radius, card.lift.clamp(0.0, 1.0), turns, face.dyed[i].clamp(0.0, 1.0)];
+            self.card_fx[i] = [
+                radius,
+                card.lift.clamp(0.0, 1.0),
+                turns,
+                face.dyed[i].clamp(0.0, 1.0),
+            ];
         }
         self
     }
@@ -551,7 +596,8 @@ pub(super) fn prewarm() {
             .name("mako-menu-shader".into())
             .spawn(|| {
                 // SAFETY: This thread's own priority: it gives way to whatever the user does.
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let _ =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                 crate::glass_ink::prewarm();
                 crate::glass_blur::prewarm();
                 let started = Instant::now();
@@ -559,7 +605,11 @@ pub(super) fn prewarm() {
                 crate::probe_dwm_visual::capture_log(&format!(
                     "glass: ready for the first menu after {:.0} ms ({})",
                     started.elapsed().as_secs_f32() * 1000.0,
-                    if drawn.is_ok() { "drawn once" } else { "not drawn" },
+                    if drawn.is_ok() {
+                        "drawn once"
+                    } else {
+                        "not drawn"
+                    },
                 ));
             });
     });
@@ -600,14 +650,24 @@ pub(crate) fn warm_driver() -> Result<()> {
         sampling: [1.0 / SIDE as f32, 1.0 / SIDE as f32, 0.0, 1.0],
         ..MenuMaterial::default()
     };
-    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
     let (mut target, mut query) = (None, None);
     // SAFETY: Live resources of this device, on its immediate context, on this thread.
     unsafe {
         device.CreateRenderTargetView(&shown.texture, None, Some(&mut target))?;
         device.CreateQuery(&desc, Some(&mut query))?;
         let query = query.ok_or(E_FAIL)?;
-        context.UpdateSubresource(&program.constants, 0, None, (&raw const material).cast(), 0, 0);
+        context.UpdateSubresource(
+            &program.constants,
+            0,
+            None,
+            (&raw const material).cast(),
+            0,
+            0,
+        );
         context.RSSetViewports(Some(&[D3D11_VIEWPORT {
             Width: SIDE as f32,
             Height: SIDE as f32,
@@ -630,7 +690,12 @@ pub(crate) fn warm_driver() -> Result<()> {
         let mut done = BOOL(0);
         while !done.as_bool() && started.elapsed() < Duration::from_secs(10) {
             // It leaves `done` as it is for as long as the drawing is not through.
-            context.GetData(&query, Some((&raw mut done).cast()), size_of::<BOOL>() as u32, 0)?;
+            context.GetData(
+                &query,
+                Some((&raw mut done).cast()),
+                size_of::<BOOL>() as u32,
+                0,
+            )?;
             std::thread::sleep(Duration::from_millis(4));
         }
     }
@@ -779,7 +844,10 @@ impl MenuShader {
     /// surface, for `GlassFace::going`.
     pub(crate) fn set_going(&mut self, at: [usize; 4], pixels: &[u32]) -> Result<()> {
         let [x, y, w, h] = at;
-        let size = (self.rect.width.max(0) as usize, self.rect.height.max(0) as usize);
+        let size = (
+            self.rect.width.max(0) as usize,
+            self.rect.height.max(0) as usize,
+        );
         if w == 0 || h == 0 || x + w > size.0 || y + h > size.1 || pixels.len() < w * h {
             return Ok(());
         }
@@ -889,7 +957,9 @@ impl MenuShader {
         });
         let ink = behind.map_or(ink, |behind| ink.following(&behind, theme, MENU));
         self.text = Some(ink);
-        let (shade, turning) = self.shade.toward(f32::from(u8::from(ink.light_text)), Instant::now());
+        let (shade, turning) = self
+            .shade
+            .toward(f32::from(u8::from(ink.light_text)), Instant::now());
         GlassText {
             light: ink.light_text,
             shade,
@@ -902,7 +972,11 @@ impl MenuShader {
     /// pixels), and whether there is more to read. It never waits for the GPU: what is asked for
     /// now is there some milliseconds later.
     pub(crate) fn read_behind(&mut self, area: [f32; 4]) -> (Option<Behind>, bool) {
-        let Some(crop) = self.backdrop.as_ref().filter(|crop| !crop.region.is_empty()) else {
+        let Some(crop) = self
+            .backdrop
+            .as_ref()
+            .filter(|crop| !crop.region.is_empty())
+        else {
             return (None, false);
         };
         if self.ink.is_none() {
@@ -1048,21 +1122,27 @@ impl MenuShader {
                 1.0,
             ];
         }
-        let blurred = cached.zip(material.wants_blur()).and_then(|(crop, deviation)| {
-            if self.blur.as_ref().is_none_or(|blur| !blur.fits(crop.size)) {
-                self.blur = GlassBlur::new(&self.device, crop.size).ok();
-            }
-            let blur = self.blur.as_mut()?;
-            let used = (crop.region.width as u32, crop.region.height as u32);
-            let backdrop = Backdrop {
-                view: &crop.texture.view,
-                size: crop.size,
-                used: if crop.rotation % 2 == 1 { (used.1, used.0) } else { used },
-                turn: self.backdrops,
-            };
-            [material.frost[2], material.frost[3]] = blur.scale();
-            Some(blur.of(&self.context, &backdrop, deviation))
-        });
+        let blurred = cached
+            .zip(material.wants_blur())
+            .and_then(|(crop, deviation)| {
+                if self.blur.as_ref().is_none_or(|blur| !blur.fits(crop.size)) {
+                    self.blur = GlassBlur::new(&self.device, crop.size).ok();
+                }
+                let blur = self.blur.as_mut()?;
+                let used = (crop.region.width as u32, crop.region.height as u32);
+                let backdrop = Backdrop {
+                    view: &crop.texture.view,
+                    size: crop.size,
+                    used: if crop.rotation % 2 == 1 {
+                        (used.1, used.0)
+                    } else {
+                        used
+                    },
+                    turn: self.backdrops,
+                };
+                [material.frost[2], material.frost[3]] = blur.scale();
+                Some(blur.of(&self.context, &backdrop, deviation))
+            });
         if blurred.is_none() {
             material.frost = [0.0; 4];
             material.material[2] = 0.0;
@@ -1209,12 +1289,19 @@ pub(crate) mod tests {
             material.sampling = [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0];
             let wanted = material.wants_blur();
             let pictures = (foreground_bgra, going);
-            self.render_pictures(&self.program, size, backdrop_bgra, pictures, wanted, |scale| {
-                if let Some([across, down]) = scale {
-                    [material.frost[2], material.frost[3]] = [across, down];
-                }
-                material
-            })
+            self.render_pictures(
+                &self.program,
+                size,
+                backdrop_bgra,
+                pictures,
+                wanted,
+                |scale| {
+                    if let Some([across, down]) = scale {
+                        [material.frost[2], material.frost[3]] = [across, down];
+                    }
+                    material
+                },
+            )
         }
 
         /// `program` over `size` pixels, its constants made once what is behind has been blurred
@@ -1372,15 +1459,18 @@ pub(crate) mod tests {
                     .PSSetConstantBuffers(0, Some(&[Some(program.constants.clone())]));
                 self.context
                     .PSSetSamplers(0, Some(&[Some(program.sampler.clone())]));
-                self.context
-                    .PSSetShaderResources(0, Some(&[
+                self.context.PSSetShaderResources(
+                    0,
+                    Some(&[
                         Some(desktop_srv),
                         Some(fg_srv),
                         blurred.clone(),
                         going.or(blurred),
-                    ]));
+                    ]),
+                );
                 self.context.Draw(3, 0);
-                self.context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[None, None, None, None]));
                 self.context.OMSetRenderTargets(None, None);
 
                 self.context.CopyResource(&staging, &rt_tex);
@@ -1527,13 +1617,22 @@ pub(crate) mod tests {
         let size = (260u32, 220u32);
         let body = GlassShape::rounded(Vec2::new(130.0, 110.0), Vec2::new(100.0, 80.0), 12.0, 4.0);
         let page: Vec<u32> = (0..size.0 * size.1)
-            .map(|i| if i / size.0 % 22 < 9 { 0xFF_181A1E } else { 0xFF_FFFFFF })
+            .map(|i| {
+                if i / size.0 % 22 < 9 {
+                    0xFF_181A1E
+                } else {
+                    0xFF_FFFFFF
+                }
+            })
             .collect();
         let empty = vec![0u32; page.len()];
         for theme in [DockTheme::light(), DockTheme::dark()] {
             let theme = theme.clone().with_tint_level(Some(0.01));
             let seen = [0.0, 0.35, 1.0].map(|busy| {
-                let text = GlassText { busy, ..GlassText::of_theme(&theme) };
+                let text = GlassText {
+                    busy,
+                    ..GlassText::of_theme(&theme)
+                };
                 let menu = MenuMaterial::new(
                     body,
                     [0.0; 4],
@@ -1550,13 +1649,25 @@ pub(crate) mod tests {
                 let column = (80..140).map(|y| (out[(y * size.0 + 130) as usize] >> 8) & 0xFF);
                 column.clone().max().unwrap() - column.min().unwrap()
             });
-            assert!(seen[0] > seen[1] && seen[1] > seen[2], "{:?}: {seen:?}", theme.mode);
-            assert!(seen[2] < 24, "{:?}: the lines still show: {seen:?}", theme.mode);
+            assert!(
+                seen[0] > seen[1] && seen[1] > seen[2],
+                "{:?}: {seen:?}",
+                theme.mode
+            );
+            assert!(
+                seen[2] < 24,
+                "{:?}: the lines still show: {seen:?}",
+                theme.mode
+            );
         }
 
         let start = Instant::now();
         let mut easing = Easing::default();
-        assert_eq!(easing.toward(0.2, start), (0.2, false), "the first is taken at once");
+        assert_eq!(
+            easing.toward(0.2, start),
+            (0.2, false),
+            "the first is taken at once"
+        );
         let frames: Vec<(f32, bool)> = (1..90)
             .map(|i| easing.toward(1.0, start + Duration::from_millis(i * 8)))
             .collect();
@@ -1584,7 +1695,11 @@ pub(crate) mod tests {
         };
         for glass in [shell_core::GlassProfile::default(), strong] {
             for (dark, backdrop) in [(false, 0xFF_F4F0EC), (true, 0xFF_161A20)] {
-                let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
+                let mode = if dark {
+                    DockThemeMode::Dark
+                } else {
+                    DockThemeMode::Light
+                };
                 let theme = DockTheme::from_mode(mode).with_appearance(
                     Appearance {
                         glass: shell_core::GlassProfile {
@@ -1617,8 +1732,14 @@ pub(crate) mod tests {
                     let parts = [(a.0, b.0), (a.1, b.1), (a.2, b.2)];
                     // A light menu is whiter than the Dock, which lets more through.
                     let near = !dark || parts.iter().all(|&(menu, dock)| menu.abs_diff(dock) <= 12);
-                    let whiter = dark || parts.iter().all(|&(menu, dock)| menu.saturating_add(3) >= dock);
-                    assert!(near && whiter, "{mode:?} at {x},{y}: menu {a:?}, Dock {b:?}");
+                    let whiter = dark
+                        || parts
+                            .iter()
+                            .all(|&(menu, dock)| menu.saturating_add(3) >= dock);
+                    assert!(
+                        near && whiter,
+                        "{mode:?} at {x},{y}: menu {a:?}, Dock {b:?}"
+                    );
                 }
             }
         }
@@ -1626,12 +1747,22 @@ pub(crate) mod tests {
 
     /// How light the launcher's clear glass is beside a square of its text's colour (a `picture`,
     /// marked as one, or a letter; or with nothing there), in each of some rows over `desktop`.
-    fn beside_a_square(gpu: &HeadlessMenuGpu, desktop: &[u32], light: bool, square: Option<bool>) -> Vec<i32> {
+    fn beside_a_square(
+        gpu: &HeadlessMenuGpu,
+        desktop: &[u32],
+        light: bool,
+        square: Option<bool>,
+    ) -> Vec<i32> {
         let size = (240u32, 200u32);
         let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
         let theme = DockTheme::light().with_tint_level(Some(0.0));
         let palette = MenuPalette::for_dock_theme(&theme);
-        let tile = |center, half_size| GlassTile { center, half_size, radius: 8.0, lift: 0.0 };
+        let tile = |center, half_size| GlassTile {
+            center,
+            half_size,
+            radius: 8.0,
+            lift: 0.0,
+        };
         let fuse = GlassFuse {
             dock: tile([120.0, 600.0], [80.0, 30.0]),
             neck: tile([120.0, 600.0], [0.0, 0.0]),
@@ -1640,7 +1771,15 @@ pub(crate) mod tests {
             ..GlassFuse::default()
         };
         let material = MenuMaterial::new(
-            body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme, &palette,
+            body,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 2],
+            1.0,
+            &theme,
+            &palette,
         )
         .with_dock_pill(&theme, 1.0)
         .with_fuse(fuse)
@@ -1649,11 +1788,17 @@ pub(crate) mod tests {
         if let Some(picture) = square {
             let letter = if light { 0xFFEF_EFEF } else { 0xFF11_1111 };
             for y in 80..120 {
-                content[y * size.0 as usize + 100..][..40].fill(if picture { as_picture(letter) } else { letter });
+                content[y * size.0 as usize + 100..][..40].fill(if picture {
+                    as_picture(letter)
+                } else {
+                    letter
+                });
             }
         }
         let out = gpu.render(size, desktop, &content, material).unwrap();
-        (90..110).map(|y| i32::from(unpack(out[y * size.0 as usize + 97]).1)).collect()
+        (90..110)
+            .map(|y| i32::from(unpack(out[y * size.0 as usize + 97]).1))
+            .collect()
     }
 
     /// Around letters on clear glass the lines of what is behind are smoothed out, and over something
@@ -1668,19 +1813,40 @@ pub(crate) mod tests {
                 let bare = beside_a_square(&gpu, &even, light, None);
                 for picture in [false, true] {
                     let beside = beside_a_square(&gpu, &even, light, Some(picture));
-                    let most = bare.iter().zip(&beside).map(|(a, b)| (a - b).abs()).max().unwrap();
-                    assert!(most <= 2, "over {shade:08X}, light {light}, picture {picture}: {most}");
+                    let most = bare
+                        .iter()
+                        .zip(&beside)
+                        .map(|(a, b)| (a - b).abs())
+                        .max()
+                        .unwrap();
+                    assert!(
+                        most <= 2,
+                        "over {shade:08X}, light {light}, picture {picture}: {most}"
+                    );
                 }
             }
-            let lines: Vec<u32> =
-                (0..240 * 200).map(|i| if i / 240 % 12 < 6 { 0xFF20_2020 } else { 0xFFC0_C0C0 }).collect();
+            let lines: Vec<u32> = (0..240 * 200)
+                .map(|i| {
+                    if i / 240 % 12 < 6 {
+                        0xFF20_2020
+                    } else {
+                        0xFFC0_C0C0
+                    }
+                })
+                .collect();
             let rough = |square| {
                 let rows = beside_a_square(&gpu, &lines, light, square);
                 rows.iter().max().unwrap() - rows.iter().min().unwrap()
             };
             let (bare, letter, picture) = (rough(None), rough(Some(false)), rough(Some(true)));
-            assert!(letter * 10 < bare * 8, "light {light}: {letter} beside a letter, {bare} without");
-            assert!((picture - bare).abs() <= 2, "light {light}: {picture} beside an icon, {bare} without");
+            assert!(
+                letter * 10 < bare * 8,
+                "light {light}: {letter} beside a letter, {bare} without"
+            );
+            assert!(
+                (picture - bare).abs() <= 2,
+                "light {light}: {picture} beside an icon, {bare} without"
+            );
         }
     }
 
@@ -1698,7 +1864,14 @@ pub(crate) mod tests {
             let steps: Vec<i32> = (0..=10)
                 .map(|step| {
                     let material = MenuMaterial::new(
-                        body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme,
+                        body,
+                        [0.0; 4],
+                        [1.0, 1.0, 0.0, 0.0],
+                        [0.0; 4],
+                        [0.0; 4],
+                        [0.0; 2],
+                        1.0,
+                        &theme,
                         &MenuPalette::for_dock_theme(&theme),
                     )
                     .with_text(GlassText::of_theme(&theme), &theme)
@@ -1709,7 +1882,9 @@ pub(crate) mod tests {
                 .collect();
             let whole = steps[0] - steps[10];
             assert!(whole > 5, "{shade:08X}: {steps:?}");
-            let even = steps.windows(2).all(|two| (two[0] - two[1] - whole / 10).abs() <= 2);
+            let even = steps
+                .windows(2)
+                .all(|two| (two[0] - two[1] - whole / 10).abs() <= 2);
             assert!(even, "{shade:08X}: {steps:?}");
         }
     }
@@ -1725,21 +1900,37 @@ pub(crate) mod tests {
         let empty = vec![0u32; (size.0 * size.1) as usize];
         for theme in [DockTheme::light(), DockTheme::dark()] {
             let menu = MenuMaterial::new(
-                body, [0.0; 4], [1.0, 1.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [8.0, 0.0], 1.0, &theme,
+                body,
+                [0.0; 4],
+                [1.0, 1.0, 0.0, 1.0],
+                [0.0; 4],
+                [0.0; 4],
+                [8.0, 0.0],
+                1.0,
+                &theme,
                 &MenuPalette::for_dock_theme(&theme),
             );
             for backdrop in [0xFF10_1216, 0xFF60_6468, 0xFFF4_F4F4] {
-                let out = gpu.render(size, &vec![backdrop; empty.len()], &empty, menu).unwrap();
+                let out = gpu
+                    .render(size, &vec![backdrop; empty.len()], &empty, menu)
+                    .unwrap();
                 let at = |x: u32, y: u32| i32::from(unpack(out[(y * size.0 + x) as usize]).1);
                 let pane = at(120, 100);
-                let (above, below, side, inside) = (at(120, 32), at(120, 167), at(207, 100), at(120, 42));
-                let told = format!("{:?} {backdrop:08X}: {above} {below} {side} {inside} {pane}", theme.mode);
+                let (above, below, side, inside) =
+                    (at(120, 32), at(120, 167), at(207, 100), at(120, 42));
+                let told = format!(
+                    "{:?} {backdrop:08X}: {above} {below} {side} {inside} {pane}",
+                    theme.mode
+                );
                 // There is no lighter than nearly white.
                 assert!(above > pane + 4 || pane > 235, "{told}");
                 assert!(above >= below && below >= pane - 1, "{told}");
                 assert!(side - pane <= (above - pane) / 2 + 2, "an outline: {told}");
                 assert!((inside - pane).abs() <= 6, "a frame inside it: {told}");
-                assert!(theme.mode.is_dark() == (pane < 128) && above < pane + 110, "{told}");
+                assert!(
+                    theme.mode.is_dark() == (pane < 128) && above < pane + 110,
+                    "{told}"
+                );
             }
         }
     }
@@ -2381,6 +2572,43 @@ pub(crate) mod tests {
         assert_eq!(
             (b.left, b.top, b.right, b.bottom, b.front, b.back),
             (0, 25, 90, 400, 0, 1)
+        );
+    }
+
+    #[test]
+    fn menu_body_corners_use_continuous_squircle_curve() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let (w, h) = (260u32, 220u32);
+        let backdrop = vec![0xFF_263445; (w * h) as usize];
+        let foreground = vec![0u32; (w * h) as usize];
+        let radius = 20.0_f32;
+        let body = GlassShape::rounded(Vec2::new(130.0, 110.0), Vec2::new(90.0, 70.0), radius, 4.0);
+        let theme = DockTheme::from_mode(DockThemeMode::Dark);
+        let palette = MenuPalette::for_dock_theme(&theme);
+        let material = MenuMaterial::new(
+            body,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 2],
+            1.0,
+            &theme,
+            &palette,
+        );
+        let out = gpu
+            .render((w, h), &backdrop, &foreground, material)
+            .expect("rendered glass menu");
+        // Point just outside a circular r=20 corner at 45° lies inside the continuous squircle.
+        let circ_inset = radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let x = (130.0 - 90.0 + circ_inset - 0.6).floor() as usize;
+        let y = (110.0 - 70.0 + circ_inset - 0.6).floor() as usize;
+        let alpha = out[y * w as usize + x] >> 24;
+        assert!(
+            alpha > 200,
+            "expected continuous squircle menu corner coverage at ({x}, {y}), got alpha={alpha}"
         );
     }
 }

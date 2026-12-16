@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, ScreenRect, TopBarItemId};
-use tidal_glass::math::{ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad};
+use tidal_glass::math::{
+    ColorRgb, Spring1D, SpringParams, Vec2, sdf_continuous_rect_with_grad,
+    sdf_rounded_squircle_with_grad,
+};
 use tidal_glass::tidal_glass::{
     GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
 };
@@ -544,13 +547,20 @@ impl GlassMenuRuntime {
     fn update_theme(&mut self, theme: &DockTheme) {
         self.theme = theme.clone();
         self.palette = MenuPalette::for_dock_theme(theme);
-        self.text = gpu::GlassText { busy: self.text.busy, ..gpu::GlassText::of_theme(theme) };
+        self.text = gpu::GlassText {
+            busy: self.text.busy,
+            ..gpu::GlassText::of_theme(theme)
+        };
         self.base_glass.clear();
         self.overlay_dirty = true;
         self.animating = true;
         if let MenuPresenter::Live { backdrop, .. } = &mut self.presenter {
             let blur = menu_backdrop_blur(theme, self.liquid_droplet, self.scale);
-            let tint = if self.liquid_droplet { self.palette.tint } else { plain_menu_tint(theme) };
+            let tint = if self.liquid_droplet {
+                self.palette.tint
+            } else {
+                plain_menu_tint(theme)
+            };
             let (tint, tone_curve) = self.palette.plain(theme, tint);
             let _ = backdrop.set_menu_theme(
                 theme.mode,
@@ -933,7 +943,12 @@ impl GlassMenuRuntime {
         self.backdrop_pending = false;
         if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
             let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
-            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let area = [
+                self.capsule_x + half[0],
+                self.capsule_y + half[1],
+                half[0],
+                half[1],
+            ];
             let text = shader.text_over(area, &self.theme);
             let was = std::mem::replace(&mut self.text, text);
             if was.shade != text.shade {
@@ -1477,7 +1492,12 @@ impl GlassMenuRuntime {
             self.animating = matches!(shader.present_backdrop(), Ok(false));
             // What it blurs, and its labels, follow what came: played as any other motion of its.
             let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
-            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let area = [
+                self.capsule_x + half[0],
+                self.capsule_y + half[1],
+                half[0],
+                half[1],
+            ];
             let text = shader.text_over(area, &self.theme);
             self.animating |= text.moving || text.light != self.text.light;
         }
@@ -3382,11 +3402,10 @@ fn draw_live_menu_chrome(
         let row = &mut dst[y * w..(y + 1) * w];
         for (x, dst_px) in row.iter_mut().enumerate() {
             let px = x as f32 + 0.5 - body.center.x;
-            let (d, normal) = sdf_rounded_squircle_with_grad(
+            let (d, normal) = sdf_continuous_rect_with_grad(
                 Vec2::new(px, py),
                 body.half_size,
                 body.corner_radius,
-                4.0,
             );
             if d > 0.5 {
                 let d_dip = d / scale;
@@ -3485,7 +3504,7 @@ fn draw_selection(
                 continue;
             }
             let point = Vec2::new(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
-            let (d, _) = sdf_rounded_squircle_with_grad(point, half, radius, 2.0);
+            let (d, _) = sdf_continuous_rect_with_grad(point, half, radius);
             let coverage = (0.5 - d).clamp(0.0, 1.0);
             let alpha = SELECTION_OPACITY * strength * coverage;
             *dst_px = blend_premul_over(*dst_px, pack_premul_argb(color, alpha));
@@ -4116,20 +4135,47 @@ mod tests {
         let desktop = desktop(size);
         let (radius, inset, pill_radius) = concentric_menu_radii(1.0);
         let area = [50.0, 36.0, 240.0, 9.0 * MENU_ITEM_HEIGHT_DIPS + 2.0 * inset];
-        let (ink, behind) =
-            crate::launcher::snapshots::behind_in(&desktop, size, area, theme, crate::glass_ink::MENU);
+        let (ink, behind) = crate::launcher::snapshots::behind_in(
+            &desktop,
+            size,
+            area,
+            theme,
+            crate::glass_ink::MENU,
+        );
         let center = Vec2::new(area[0] + area[2] * 0.5, area[1] + area[3] * 0.5);
-        let body = GlassShape::rounded(center, Vec2::new(area[2] * 0.5, area[3] * 0.5), radius, 4.0);
+        let body =
+            GlassShape::rounded(center, Vec2::new(area[2] * 0.5, area[3] * 0.5), radius, 4.0);
         let chosen = 2;
         let row_y = |row: usize| area[1] + inset + row as f32 * MENU_ITEM_HEIGHT_DIPS;
         let mut over = vec![0u32; w * h];
         let font = OwnedFont::create_ui_font(13).unwrap();
         for (row, letters) in [9, 14, 7, 12, 17, 8, 11, 15, 6].into_iter().enumerate() {
-            let name = "Abrir pasta nova no Mako".chars().take(letters).collect::<String>();
+            let name = "Abrir pasta nova no Mako"
+                .chars()
+                .take(letters)
+                .collect::<String>();
             let label = rasterize_label(&font, &name, MENU_ITEM_HEIGHT_DIPS as i32).unwrap();
-            let shade = if ink.light_text || row == chosen { 1.0 } else { 0.08 };
-            let color = ColorRgb { r: shade, g: shade, b: shade };
-            blit_text_mask(&mut over, w, h, &label, 72, row_y(row) as usize, color, 0.95, None);
+            let shade = if ink.light_text || row == chosen {
+                1.0
+            } else {
+                0.08
+            };
+            let color = ColorRgb {
+                r: shade,
+                g: shade,
+                b: shade,
+            };
+            blit_text_mask(
+                &mut over,
+                w,
+                h,
+                &label,
+                72,
+                row_y(row) as usize,
+                color,
+                0.95,
+                None,
+            );
         }
         let hover = [
             center.x,
@@ -4138,7 +4184,12 @@ mod tests {
             MENU_ITEM_HEIGHT_DIPS * 0.5,
         ];
         let shade = f32::from(u8::from(ink.light_text));
-        let text = gpu::GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
+        let text = gpu::GlassText {
+            light: ink.light_text,
+            shade,
+            busy: behind.busy(),
+            moving: false,
+        };
         let material = MenuMaterial::new(
             body,
             [0.0; 4],
@@ -4162,15 +4213,26 @@ mod tests {
             let mask = rasterize_icon_mask(GlassMenuIcon::Settings, r);
             let side = mask.width;
             let at = |x: usize, y: usize| mask.alpha[y * side + x];
-            assert!(at(side / 2, side / 2) < 40, "its middle is a hole at {scale}");
-            let cut = (0..side).any(|i| at(i, 0).max(at(0, i)).max(at(i, side - 1)).max(at(side - 1, i)) > 0);
+            assert!(
+                at(side / 2, side / 2) < 40,
+                "its middle is a hole at {scale}"
+            );
+            let cut = (0..side).any(|i| {
+                at(i, 0)
+                    .max(at(0, i))
+                    .max(at(i, side - 1))
+                    .max(at(side - 1, i))
+                    > 0
+            });
             assert!(!cut, "no tooth is cut at {scale}");
             // Around the middle of the teeth, it goes in and out of one eight times.
             let inside = |step: usize| {
                 let angle = (step as f32 + 0.5) / 720.0 * std::f32::consts::TAU;
                 gear_distance(angle.cos() * r * 0.91, angle.sin() * r * 0.91, r) < 0.0
             };
-            let teeth = (0..720).filter(|&step| inside(step) && !inside((step + 1) % 720)).count();
+            let teeth = (0..720)
+                .filter(|&step| inside(step) && !inside((step + 1) % 720))
+                .count();
             assert_eq!(teeth, 8);
         }
     }

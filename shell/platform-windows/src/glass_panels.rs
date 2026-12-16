@@ -19,9 +19,9 @@ use shell_core::i18n::fill;
 use shell_core::{
     BatteryStatus, CalendarMonth, ControlCenterState, DockTheme, DockThemeMode, IconBitmap,
     Language, MediaPlaybackState, NetworkKind, NetworkStatus, PowerMode, ScreenRect,
-    SpotlightAction, SpotlightEntry,
-    SpotlightItem, SpotlightItemKind, TopBarItemId, TrayIconEntry, build_spotlight_results,
-    format_calendar_heading, format_event_when, format_remaining_time, ui_strings,
+    SpotlightAction, SpotlightEntry, SpotlightItem, SpotlightItemKind, TopBarItemId, TrayIconEntry,
+    build_spotlight_results, format_calendar_heading, format_event_when, format_remaining_time,
+    ui_strings,
 };
 use shell_ui::{AnchorPlacement, RectF, compute_menu_origin};
 use windows::Win32::Foundation::{
@@ -41,16 +41,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
-    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, GetForegroundWindow, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_QUIT,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
+    WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -59,26 +59,26 @@ use mako_ui::motion::spring_substep;
 use mako_ui::widgets::state::Modifiers as UiModifiers;
 use mako_ui::widgets::text_field::{FieldEvent, TextField};
 
+use self::page_turn::{PageLeft, PagePicture, picture_of};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::to_ui_key;
+use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::gdi_dib::DibSurface;
-use self::page_turn::{PageLeft, PagePicture, picture_of};
 use crate::glass_ink::{Behind, GlassInk, MENU, Reach, SHEET, TILES};
 use crate::glass_menu::gpu::{
-    Easing, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow,
-    as_picture,
+    Easing, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial,
+    MenuShader, TileFlow, as_picture,
 };
 use crate::glass_menu::{
     CLOSE_FADE_DURATION, GlassBackdropContext, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
     park_foreground_for_next_popup, primary_refresh_period,
 };
-use crate::display_clock::DisplayClock;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
-    blend_over, draw_battery_icon, mako_logo, draw_search_icon, draw_wifi_arcs,
-    plot_ink_pixel, premul_argb, sd_rounded_box,
+    blend_over, draw_battery_icon, draw_search_icon, draw_wifi_arcs, mako_logo, plot_ink_pixel,
+    premul_argb, sd_rounded_box,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::menu_styler::MenuPalette;
@@ -400,7 +400,11 @@ impl<'a> PanelCanvas<'a> {
     }
 
     fn hover_rgb(&self) -> (u8, u8, u8) {
-        if self.dark { (255, 255, 255) } else { (16, 22, 34) }
+        if self.dark {
+            (255, 255, 255)
+        } else {
+            (16, 22, 34)
+        }
     }
 
     fn accent_rgb(&self) -> (u8, u8, u8) {
@@ -449,8 +453,10 @@ impl<'a> PanelCanvas<'a> {
             return;
         }
         let solid_px = premul_argb(rgb.0, rgb.1, rgb.2, solid_a);
-        let inner_x = (hw - rad).max(0.0);
-        let inner_y = (hh - rad).max(0.0);
+        let span =
+            tidal_glass::math::continuous_corner_span(tidal_glass::math::Vec2::new(hw, hh), rad);
+        let inner_x = (hw - span).max(0.0);
+        let inner_y = (hh - span).max(0.0);
         let full_x = (hw - 0.5).max(0.0);
         let full_y = (hh - 0.5).max(0.0);
         for py in min_y..=max_y {
@@ -510,7 +516,11 @@ impl<'a> PanelCanvas<'a> {
         }
         self.fill_rounded_rect(r, radius, self.card_rgb(), a);
         let border_a = if self.dark { 0.14 } else { 0.22 };
-        let border_rgb = if self.dark { (255, 255, 255) } else { (140, 152, 174) };
+        let border_rgb = if self.dark {
+            (255, 255, 255)
+        } else {
+            (140, 152, 174)
+        };
         self.stroke_rounded_rect(r, radius, 1.0 * self.scale, border_rgb, border_a);
     }
 
@@ -521,7 +531,11 @@ impl<'a> PanelCanvas<'a> {
         }
         let ix0 = (self.ox + x0).round().max(0.0) as i32;
         let ix1 = (self.ox + x1).round().min(self.w as f32 - 1.0) as i32;
-        let rgb = if self.dark { (255, 255, 255) } else { (20, 26, 38) };
+        let rgb = if self.dark {
+            (255, 255, 255)
+        } else {
+            (20, 26, 38)
+        };
         let alpha = if self.dark { 0.13 } else { 0.11 };
         for px in ix0..=ix1 {
             self.plot(px, py, 1.0, rgb, alpha);
@@ -1171,7 +1185,11 @@ impl InkTurn {
 
     /// How far it is at `now`, `0..=1`.
     fn at(&self, now: Instant) -> f32 {
-        smoothstep(0.0, Self::SECONDS, now.duration_since(self.since).as_secs_f32())
+        smoothstep(
+            0.0,
+            Self::SECONDS,
+            now.duration_since(self.since).as_secs_f32(),
+        )
     }
 
     /// The pixels `t` of the way to `to` (both premultiplied), into `out`. What is the same in both
@@ -1285,9 +1303,7 @@ impl PanelFade {
             Self::Gathering { fades: false, .. } => 1.0,
             Self::Gathering {
                 elapsed, duration, ..
-            } => {
-                1.0 - smoothstep(Self::GATHER_OPAQUE, 1.0, elapsed / duration.max(1e-3))
-            }
+            } => 1.0 - smoothstep(Self::GATHER_OPAQUE, 1.0, elapsed / duration.max(1e-3)),
         }
     }
 
@@ -1490,7 +1506,12 @@ impl PanelRuntime<'_> {
                         }
                     }
                     None => {
-                        let text = GlassText { light: self.ink.light_text, shade, busy: self.busy, moving: false };
+                        let text = GlassText {
+                            light: self.ink.light_text,
+                            shade,
+                            busy: self.busy,
+                            moving: false,
+                        };
                         material.with_text(text, &self.theme)
                     }
                 };
@@ -1583,12 +1604,18 @@ impl PanelRuntime<'_> {
                 self.ink.light_text = was.light_text;
             }
             let busy = std::mem::replace(&mut self.busy, busy);
-            let ambient = self.ambient_easing.toward(self.ink.ambient, Instant::now()).0;
+            let ambient = self
+                .ambient_easing
+                .toward(self.ink.ambient, Instant::now())
+                .0;
             let dynamic = dynamic && std::mem::replace(&mut self.ambient, ambient) != ambient;
             if was.light_text != self.ink.light_text {
                 // With the first colours read as it opens there is nothing to turn from yet.
                 if was.ambient > 0.0 {
-                    self.turn = Some(InkTurn { from: pixels.clone(), since: Instant::now() });
+                    self.turn = Some(InkTurn {
+                        from: pixels.clone(),
+                        since: Instant::now(),
+                    });
                 }
                 self.redraw();
             } else if (dynamic || (!fused && busy != self.busy)) && !self.in_frames {
@@ -1606,7 +1633,13 @@ impl PanelRuntime<'_> {
             return;
         };
         let size = (self.win_rect.width as usize, self.win_rect.height as usize);
-        let gone = picture_of(pixels, size, (self.cap_x, self.cap_y), &left, &self.page_gone);
+        let gone = picture_of(
+            pixels,
+            size,
+            (self.cap_x, self.cap_y),
+            &left,
+            &self.page_gone,
+        );
         let _ = shader.set_going(gone.at, &gone.pixels);
         self.page_gone = gone;
     }
@@ -2559,7 +2592,15 @@ fn run_glass_panel<'a>(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
         let _ = SetForegroundWindow(hwnd);
         if controller_insists && GetForegroundWindow() != hwnd {
             crate::tracker::take_foreground(hwnd);
@@ -2716,7 +2757,11 @@ impl GlassPanelController for BatteryPanel {
         } else if self.status.ac_online && self.status.percent >= 99 {
             str_tbl.fully_charged.to_string()
         } else if let Some(secs) = self.status.remaining_secs {
-            format!("{} {}", format_remaining_time(secs), str_tbl.remaining_suffix)
+            format!(
+                "{} {}",
+                format_remaining_time(secs),
+                str_tbl.remaining_suffix
+            )
         } else {
             str_tbl.calculating_time.to_string()
         };
@@ -2770,10 +2815,24 @@ impl GlassPanelController for BatteryPanel {
             let hovered = c.over(hover_pt, r);
             if active {
                 c.fill_rounded_rect(r, 9.0 * s, c.accent_rgb(), 0.92);
-                c.draw_text(label, r, FontRole::Small, TextAlign::Center, (255, 255, 255), 0.98);
+                c.draw_text(
+                    label,
+                    r,
+                    FontRole::Small,
+                    TextAlign::Center,
+                    (255, 255, 255),
+                    0.98,
+                );
             } else {
                 c.draw_card(r, 9.0 * s, hovered);
-                c.draw_text(label, r, FontRole::Small, TextAlign::Center, c.text_rgb(), 0.94);
+                c.draw_text(
+                    label,
+                    r,
+                    FontRole::Small,
+                    TextAlign::Center,
+                    c.text_rgb(),
+                    0.94,
+                );
             }
         }
     }
@@ -2999,7 +3058,11 @@ impl GlassPanelController for NetworkPanel {
                     badge_cx,
                     badge_cy,
                     11.0 * s,
-                    if net.connected { c.accent_rgb() } else { c.hover_rgb() },
+                    if net.connected {
+                        c.accent_rgb()
+                    } else {
+                        c.hover_rgb()
+                    },
                     if net.connected { 0.92 } else { 0.14 },
                 );
                 draw_wifi_arcs(
@@ -3011,14 +3074,22 @@ impl GlassPanelController for NetworkPanel {
                     s * 0.68,
                     net.signal_pct,
                     false,
-                    if net.connected { (255, 255, 255) } else { c.text_rgb() },
+                    if net.connected {
+                        (255, 255, 255)
+                    } else {
+                        c.text_rgb()
+                    },
                     0.96,
                     0.0,
                 );
                 c.draw_text(
                     &net.ssid,
                     UiRect::new(row.x + 34.0 * s, row.y, row.w - 72.0 * s, row.h),
-                    if net.connected { FontRole::Semibold } else { FontRole::Regular },
+                    if net.connected {
+                        FontRole::Semibold
+                    } else {
+                        FontRole::Regular
+                    },
                     TextAlign::Left,
                     c.text_rgb(),
                     0.96,
@@ -3035,7 +3106,11 @@ impl GlassPanelController for NetworkPanel {
                     UiRect::new(row.right() - 42.0 * s, row.y, 34.0 * s, row.h),
                     FontRole::Small,
                     TextAlign::Right,
-                    if net.connected { c.accent_rgb() } else { c.muted_rgb() },
+                    if net.connected {
+                        c.accent_rgb()
+                    } else {
+                        c.muted_rgb()
+                    },
                     0.94,
                 );
                 y += 32.0 * s;
@@ -3876,7 +3951,11 @@ impl ControlCenterPanel {
                     dh as u32,
                     radius.to_bits(),
                 );
-                if self.cover_cache.as_ref().is_none_or(|cached| cached.key != key) {
+                if self
+                    .cover_cache
+                    .as_ref()
+                    .is_none_or(|cached| cached.key != key)
+                {
                     let pixels = prebake_rounded_bitmap(bitmap, dw, dh, radius);
                     self.cover_cache = Some(CachedCoverArt {
                         key,
@@ -5734,7 +5813,10 @@ impl LiveAgendaTimerPanel {
         if order.is_empty() {
             return false;
         }
-        let next = match self.focused.and_then(|f| order.iter().position(|&x| x == f)) {
+        let next = match self
+            .focused
+            .and_then(|f| order.iter().position(|&x| x == f))
+        {
             Some(idx) => order[(idx as isize + delta).rem_euclid(order.len() as isize) as usize],
             None => {
                 if delta >= 0 {
@@ -5841,7 +5923,19 @@ impl LiveAgendaTimerPanel {
         } else {
             self.events.len() as f32 * 38.0
         };
-        (16.0 + 26.0 + 20.0 + timers_h + 4.0 + 20.0 + 30.0 + 22.0 + 20.0 + events_h + 12.0 + 28.0 + 16.0)
+        (16.0
+            + 26.0
+            + 20.0
+            + timers_h
+            + 4.0
+            + 20.0
+            + 30.0
+            + 22.0
+            + 20.0
+            + events_h
+            + 12.0
+            + 28.0
+            + 16.0)
             .clamp(280.0, 520.0)
     }
 }
@@ -6337,15 +6431,21 @@ impl NowPlayingPanel {
         let side_sz = 34.0 * s;
         let step = 54.0 * s;
         match button {
-            NpButton::Previous => {
-                UiRect::new(cx - step - side_sz * 0.5, cy - side_sz * 0.5, side_sz, side_sz)
-            }
+            NpButton::Previous => UiRect::new(
+                cx - step - side_sz * 0.5,
+                cy - side_sz * 0.5,
+                side_sz,
+                side_sz,
+            ),
             NpButton::PlayPause => {
                 UiRect::new(cx - play_sz * 0.5, cy - play_sz * 0.5, play_sz, play_sz)
             }
-            NpButton::Next => {
-                UiRect::new(cx + step - side_sz * 0.5, cy - side_sz * 0.5, side_sz, side_sz)
-            }
+            NpButton::Next => UiRect::new(
+                cx + step - side_sz * 0.5,
+                cy - side_sz * 0.5,
+                side_sz,
+                side_sz,
+            ),
         }
     }
 
@@ -6446,7 +6546,11 @@ impl GlassPanelController for NowPlayingPanel {
                     dh as u32,
                     radius.to_bits(),
                 );
-                if self.cover_cache.as_ref().is_none_or(|cached| cached.key != key) {
+                if self
+                    .cover_cache
+                    .as_ref()
+                    .is_none_or(|cached| cached.key != key)
+                {
                     let pixels = prebake_rounded_bitmap(bitmap, dw, dh, radius);
                     self.cover_cache = Some(CachedCoverArt {
                         key,
@@ -6462,14 +6566,7 @@ impl GlassPanelController for NowPlayingPanel {
             None => {
                 let bg_alpha = if c.dark { 0.14 } else { 0.55 };
                 c.fill_rounded_rect(art, 12.0 * s, (255, 255, 255), bg_alpha);
-                c.draw_glyph(
-                    PanelGlyph::Note,
-                    art.cx(),
-                    art.cy(),
-                    24.0 * s,
-                    quiet,
-                    0.92,
-                );
+                c.draw_glyph(PanelGlyph::Note, art.cx(), art.cy(), 24.0 * s, quiet, 0.92);
             }
         }
 
@@ -6541,13 +6638,7 @@ impl GlassPanelController for NowPlayingPanel {
                 } else {
                     0.12
                 };
-                c.fill_circle(
-                    rect.cx(),
-                    rect.cy(),
-                    rect.w * 0.5 * squish,
-                    hover,
-                    bg_alpha,
-                );
+                c.fill_circle(rect.cx(), rect.cy(), rect.w * 0.5 * squish, hover, bg_alpha);
             } else if hov || prs {
                 c.fill_circle(
                     rect.cx(),
@@ -6562,12 +6653,15 @@ impl GlassPanelController for NowPlayingPanel {
                 c.stroke_rounded_rect(rect, rect.w * 0.5, 1.5 * s, c.accent_rgb(), 0.95);
             }
 
-            let (rgb, alpha) = if active {
-                (ink, 0.98)
-            } else {
-                (quiet, 0.55)
-            };
-            c.draw_glyph(glyph, rect.cx(), rect.cy(), glyph_sz * s * squish, rgb, alpha);
+            let (rgb, alpha) = if active { (ink, 0.98) } else { (quiet, 0.55) };
+            c.draw_glyph(
+                glyph,
+                rect.cx(),
+                rect.cy(),
+                glyph_sz * s * squish,
+                rgb,
+                alpha,
+            );
         }
     }
 
@@ -6735,7 +6829,11 @@ fn draw_result_badge(
             SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
             SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
             SpotlightItemKind::Action => {
-                let glyph = if c.dark { mix_rgb(c.accent_rgb(), (255, 255, 255), 0.45) } else { c.accent_rgb() };
+                let glyph = if c.dark {
+                    mix_rgb(c.accent_rgb(), (255, 255, 255), 0.45)
+                } else {
+                    c.accent_rgb()
+                };
                 (c.accent_rgb(), 0.18, glyph)
             }
             SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
@@ -6821,9 +6919,7 @@ impl SpotlightPanel {
     }
 
     fn hit_row(&self, lx: f32, ly: f32) -> Option<usize> {
-        self.row_rects
-            .iter()
-            .position(|r| r.contains(lx, ly))
+        self.row_rects.iter().position(|r| r.contains(lx, ly))
     }
 
     fn step_selection(&mut self, delta: isize) -> bool {
@@ -6965,19 +7061,37 @@ impl GlassPanelController for SpotlightPanel {
                     let alpha = if is_pressed { 0.76 } else { 0.90 };
                     c.fill_rounded_rect(row, 10.0 * s, c.accent_rgb(), alpha);
                 } else if is_pressed {
-                    c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), (c.hover_alpha() * 1.45).min(0.45));
+                    c.fill_rounded_rect(
+                        row,
+                        10.0 * s,
+                        c.hover_rgb(),
+                        (c.hover_alpha() * 1.45).min(0.45),
+                    );
                 } else if is_hov {
                     c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), c.hover_alpha());
                 }
 
                 draw_result_badge(c, item, row.x + 22.0 * s, row.cy(), is_sel);
 
-                let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
+                let fg = if is_sel {
+                    (255, 255, 255)
+                } else {
+                    c.text_rgb()
+                };
                 // Nearer to the text than elsewhere: clear glass may be of any tone under it.
-                let sub_fg = if is_sel { (235, 244, 255) } else { mix_rgb(c.muted_rgb(), c.text_rgb(), 0.5) };
+                let sub_fg = if is_sel {
+                    (235, 244, 255)
+                } else {
+                    mix_rgb(c.muted_rgb(), c.text_rgb(), 0.5)
+                };
                 c.draw_text(
                     &item.title,
-                    UiRect::new(row.x + 44.0 * s, row.y + 4.0 * s, row.w - 56.0 * s, 20.0 * s),
+                    UiRect::new(
+                        row.x + 44.0 * s,
+                        row.y + 4.0 * s,
+                        row.w - 56.0 * s,
+                        20.0 * s,
+                    ),
                     FontRole::Semibold,
                     TextAlign::Left,
                     fg,
@@ -6985,7 +7099,12 @@ impl GlassPanelController for SpotlightPanel {
                 );
                 c.draw_text(
                     &item.subtitle,
-                    UiRect::new(row.x + 44.0 * s, row.y + 23.0 * s, row.w - 56.0 * s, 16.0 * s),
+                    UiRect::new(
+                        row.x + 44.0 * s,
+                        row.y + 23.0 * s,
+                        row.w - 56.0 * s,
+                        16.0 * s,
+                    ),
                     FontRole::Small,
                     TextAlign::Left,
                     sub_fg,
@@ -7215,7 +7334,12 @@ impl GlassPanelController for AboutMakoPanel {
             y += 22.0 * s;
         }
 
-        self.close_btn = UiRect::new(170.0 * s - 56.0 * s, 278.0 * s - 46.0 * s, 112.0 * s, 30.0 * s);
+        self.close_btn = UiRect::new(
+            170.0 * s - 56.0 * s,
+            278.0 * s - 46.0 * s,
+            112.0 * s,
+            30.0 * s,
+        );
         let hov = c.over(hover_pt, self.close_btn);
         c.draw_card(self.close_btn, 9.0 * s, hov);
         c.draw_text(
@@ -7290,7 +7414,10 @@ impl GlassPanelController for InfoCardPanel {
 
     fn size_dip(&self) -> (f32, f32) {
         let w = if self.lines.len() >= 6 { 456.0 } else { 360.0 };
-        (w, (118.0 + self.lines.len() as f32 * 26.0).clamp(180.0, 440.0))
+        (
+            w,
+            (118.0 + self.lines.len() as f32 * 26.0).clamp(180.0, 440.0),
+        )
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
@@ -7330,7 +7457,12 @@ impl GlassPanelController for InfoCardPanel {
             y += 26.0 * s;
         }
 
-        self.close_btn = UiRect::new(dw * s * 0.5 - 56.0 * s, dh * s - 46.0 * s, 112.0 * s, 30.0 * s);
+        self.close_btn = UiRect::new(
+            dw * s * 0.5 - 56.0 * s,
+            dh * s - 46.0 * s,
+            112.0 * s,
+            30.0 * s,
+        );
         let hov = c.over(hover_pt, self.close_btn);
         c.draw_card(self.close_btn, 9.0 * s, hov);
         c.draw_text(
@@ -7476,7 +7608,12 @@ impl GlassPanelController for WelcomePanel {
             c.draw_card(r, 11.0 * s, false);
 
             let badge_w = ((badge.chars().count() as f32) * 6.4 + 18.0).clamp(58.0, 128.0) * s;
-            let badge_r = UiRect::new(r.right() - badge_w - 10.0 * s, r.y + 10.0 * s, badge_w, 20.0 * s);
+            let badge_r = UiRect::new(
+                r.right() - badge_w - 10.0 * s,
+                r.y + 10.0 * s,
+                badge_w,
+                20.0 * s,
+            );
             c.fill_rounded_rect(badge_r, 6.0 * s, c.hover_rgb(), c.hover_alpha().max(0.14));
             c.draw_text(
                 badge,
@@ -7489,7 +7626,12 @@ impl GlassPanelController for WelcomePanel {
 
             c.draw_text(
                 title,
-                UiRect::new(r.x + 12.0 * s, r.y + 8.0 * s, r.w - badge_w - 28.0 * s, 19.0 * s),
+                UiRect::new(
+                    r.x + 12.0 * s,
+                    r.y + 8.0 * s,
+                    r.w - badge_w - 28.0 * s,
+                    19.0 * s,
+                ),
                 FontRole::Semibold,
                 TextAlign::Left,
                 c.text_rgb(),
@@ -7511,8 +7653,12 @@ impl GlassPanelController for WelcomePanel {
         let start_w = 128.0 * s;
         let settings_w = 138.0 * s;
         self.start_btn = UiRect::new(pad + inner_w - start_w, btn_y, start_w, btn_h);
-        self.open_settings_btn =
-            UiRect::new(self.start_btn.x - 10.0 * s - settings_w, btn_y, settings_w, btn_h);
+        self.open_settings_btn = UiRect::new(
+            self.start_btn.x - 10.0 * s - settings_w,
+            btn_y,
+            settings_w,
+            btn_h,
+        );
 
         let settings_hov = c.over(hover_pt, self.open_settings_btn) || self.focus_idx == 1;
         c.draw_card(self.open_settings_btn, 9.0 * s, settings_hov);
@@ -7675,8 +7821,16 @@ impl GlassPanelController for ForceQuitPanel {
                 } else if hov {
                     c.fill_rounded_rect(r, 8.0 * s, c.hover_rgb(), c.hover_alpha());
                 }
-                let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
-                let sub = if is_sel { (232, 242, 255) } else { c.muted_rgb() };
+                let fg = if is_sel {
+                    (255, 255, 255)
+                } else {
+                    c.text_rgb()
+                };
+                let sub = if is_sel {
+                    (232, 242, 255)
+                } else {
+                    c.muted_rgb()
+                };
                 c.draw_text(
                     &app.name,
                     UiRect::new(r.x + 10.0 * s, r.y, r.w - 86.0 * s, r.h),
@@ -8096,7 +8250,13 @@ impl<'a> TrayPanel<'a> {
         PanelAction::Close(PanelOutcome::Closed)
     }
 
-    fn draw_pin_glyph(c: &mut PanelCanvas<'_>, r: UiRect, pinned: bool, rgb: (u8, u8, u8), alpha: f32) {
+    fn draw_pin_glyph(
+        c: &mut PanelCanvas<'_>,
+        r: UiRect,
+        pinned: bool,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
         let s = c.scale;
         let cx = r.cx();
         let cy = r.cy();
@@ -8166,8 +8326,22 @@ impl GlassPanelController for TrayPanel<'_> {
         }
         // Hover pill Y + opacity springs (viscous Liquid Glass settling)
         let target_a = if self.pill_visible { 1.0 } else { 0.0 };
-        spring_substep(&mut self.pill_y, &mut self.pill_vel, self.pill_target_y, 280.0, 29.0, dt);
-        spring_substep(&mut self.pill_alpha, &mut self.pill_alpha_vel, target_a, 240.0, 26.0, dt);
+        spring_substep(
+            &mut self.pill_y,
+            &mut self.pill_vel,
+            self.pill_target_y,
+            280.0,
+            29.0,
+            dt,
+        );
+        spring_substep(
+            &mut self.pill_alpha,
+            &mut self.pill_alpha_vel,
+            target_a,
+            240.0,
+            26.0,
+            dt,
+        );
         if (self.pill_y - self.pill_target_y).abs() < 0.2 && self.pill_vel.abs() < 1.5 {
             self.pill_y = self.pill_target_y;
             self.pill_vel = 0.0;
@@ -8223,7 +8397,12 @@ impl GlassPanelController for TrayPanel<'_> {
         if refresh_hov {
             c.fill_rounded_rect(refresh_rect, 7.0 * s, hover_rgb, hover_a * 1.15);
         }
-        Self::draw_refresh_glyph(c, refresh_rect, if refresh_hov { text } else { muted }, 0.90);
+        Self::draw_refresh_glyph(
+            c,
+            refresh_rect,
+            if refresh_hov { text } else { muted },
+            0.90,
+        );
 
         c.draw_divider(pad, w - pad, header_h);
 
@@ -8245,7 +8424,12 @@ impl GlassPanelController for TrayPanel<'_> {
             );
             c.draw_text(
                 strings.tray_empty_hint,
-                UiRect::new(pad + 4.0 * s, list_top + 44.0 * s, w - (pad + 4.0 * s) * 2.0, 18.0 * s),
+                UiRect::new(
+                    pad + 4.0 * s,
+                    list_top + 44.0 * s,
+                    w - (pad + 4.0 * s) * 2.0,
+                    18.0 * s,
+                ),
                 FontRole::Small,
                 TextAlign::Center,
                 muted,
@@ -8300,16 +8484,17 @@ impl GlassPanelController for TrayPanel<'_> {
 
                     // App icon (24 DIP rounded) or crisp accent-tinted monogram fallback.
                     let icon_sz = 24.0 * s;
-                    let icon_r = UiRect::new(
-                        row.x + 8.0 * s,
-                        row.cy() - icon_sz * 0.5,
-                        icon_sz,
-                        icon_sz,
-                    );
+                    let icon_r =
+                        UiRect::new(row.x + 8.0 * s, row.cy() - icon_sz * 0.5, icon_sz, icon_sz);
                     if let Some(bmp) = &item.icon {
                         c.draw_bitmap_rounded(bmp, icon_r, 6.0 * s);
                     } else {
-                        c.fill_rounded_rect(icon_r, 6.0 * s, accent, if c.dark { 0.30 } else { 0.18 });
+                        c.fill_rounded_rect(
+                            icon_r,
+                            6.0 * s,
+                            accent,
+                            if c.dark { 0.30 } else { 0.18 },
+                        );
                         let initial = item
                             .title
                             .chars()
@@ -8317,14 +8502,21 @@ impl GlassPanelController for TrayPanel<'_> {
                             .unwrap_or('•')
                             .to_uppercase()
                             .to_string();
-                        c.draw_text(&initial, icon_r, FontRole::Semibold, TextAlign::Center, text, 0.94);
+                        c.draw_text(
+                            &initial,
+                            icon_r,
+                            FontRole::Semibold,
+                            TextAlign::Center,
+                            text,
+                            0.94,
+                        );
                     }
 
                     // Title + live tooltip subtitle (skip duplicate subtitle if identical to title).
                     let tx = icon_r.right() + 9.0 * s;
                     let tw = (pin_btn.x - tx - 6.0 * s).max(24.0 * s);
-                    let has_sub = !item.tooltip.is_empty()
-                        && !item.tooltip.eq_ignore_ascii_case(&item.title);
+                    let has_sub =
+                        !item.tooltip.is_empty() && !item.tooltip.eq_ignore_ascii_case(&item.title);
                     if has_sub {
                         c.draw_text(
                             &item.title,
@@ -8365,7 +8557,13 @@ impl GlassPanelController for TrayPanel<'_> {
                     } else {
                         muted
                     };
-                    Self::draw_pin_glyph(c, pin_btn, item.is_pinned, pin_rgb, if item.is_pinned { 0.98 } else { 0.78 });
+                    Self::draw_pin_glyph(
+                        c,
+                        pin_btn,
+                        item.is_pinned,
+                        pin_rgb,
+                        if item.is_pinned { 0.98 } else { 0.78 },
+                    );
 
                     // Native context-menu (`...`) button
                     let menu_hov = hover_pt.is_some_and(|(hx, hy)| menu_btn.contains(hx, hy));
@@ -8394,7 +8592,12 @@ impl GlassPanelController for TrayPanel<'_> {
         }
         c.draw_text(
             strings.tray_open_windows,
-            UiRect::new(footer_rect.x + 8.0 * s, footer_rect.y + 4.0 * s, footer_rect.w - 16.0 * s, 20.0 * s),
+            UiRect::new(
+                footer_rect.x + 8.0 * s,
+                footer_rect.y + 4.0 * s,
+                footer_rect.w - 16.0 * s,
+                20.0 * s,
+            ),
             FontRole::Regular,
             TextAlign::Left,
             if footer_hov { text } else { muted },
@@ -8445,7 +8648,8 @@ impl GlassPanelController for TrayPanel<'_> {
             return false;
         }
         let prev = self.scroll_target;
-        self.scroll_target = (self.scroll_target - delta_lines * Self::ROW_H_DIP * self.scale * 0.55)
+        self.scroll_target = (self.scroll_target
+            - delta_lines * Self::ROW_H_DIP * self.scale * 0.55)
             .clamp(0.0, max_s);
         (self.scroll_target - prev).abs() > 0.25
     }
@@ -8483,7 +8687,11 @@ impl GlassPanelController for TrayPanel<'_> {
             return PanelAction::Redraw;
         }
         if vk == VK_PRIOR.0 {
-            self.focused = Some(self.focused.unwrap_or(0).saturating_sub(Self::MAX_VISIBLE_ROWS));
+            self.focused = Some(
+                self.focused
+                    .unwrap_or(0)
+                    .saturating_sub(Self::MAX_VISIBLE_ROWS),
+            );
             self.ensure_focused_visible();
             return PanelAction::Redraw;
         }
@@ -9748,7 +9956,8 @@ mod tests {
         };
         let area = [margin, margin, cw, ch];
         let reach = reach_of(panel);
-        let (ink, behind) = crate::launcher::snapshots::behind_in(backdrop, (w, h), area, theme, reach);
+        let (ink, behind) =
+            crate::launcher::snapshots::behind_in(backdrop, (w, h), area, theme, reach);
         let mut foreground = vec![0u32; (w * h) as usize];
         let mut fonts = PanelFonts::new(scale);
         {
@@ -9800,7 +10009,12 @@ mod tests {
         .with_tiles(&tiles[..count])
         .with_tile_flow(panel.glass_flow());
         let shade = f32::from(u8::from(ink.light_text));
-        let text = GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
+        let text = GlassText {
+            light: ink.light_text,
+            shade,
+            busy: behind.busy(),
+            moving: false,
+        };
         let material = material.with_text(text, theme);
         let material = match panel.glass_dye() {
             Some((index, dye)) => material.with_dye(index, dye),
@@ -9910,10 +10124,15 @@ mod tests {
         for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
             for tone in [1u32, 5, 12, 50] {
                 let theme = theme.clone().with_tint_level(Some(tone as f32 / 100.0));
-                for (page, paper, ink) in [("app", 0xFF17_181Cu32, 0xFFC8_CCD4u32), ("page", 0xFFFF_FFFF, 0xFF20_2226)] {
+                for (page, paper, ink) in [
+                    ("app", 0xFF17_181Cu32, 0xFFC8_CCD4u32),
+                    ("page", 0xFFFF_FFFF, 0xFF20_2226),
+                ] {
                     let mut state = sample_control_center();
-                    state.media.thumbnail = Some(IconBitmap::new(64, 64, vec![0xFF2A_5BE0; 64 * 64]));
-                    let mut panel = ControlCenterPanel::new(state, theme.mode, 0, Language::default());
+                    state.media.thumbnail =
+                        Some(IconBitmap::new(64, 64, vec![0xFF2A_5BE0; 64 * 64]));
+                    let mut panel =
+                        ControlCenterPanel::new(state, theme.mode, 0, Language::default());
                     let (dw, dh) = panel.size_dip();
                     let (w, h) = ((dw + margin * 2.0) as u32, (dh + margin * 2.0) as u32);
                     let backdrop: Vec<u32> = (0..w * h)
@@ -9923,7 +10142,16 @@ mod tests {
                             if letter { ink } else { paper }
                         })
                         .collect();
-                    let rgb = render_glass(&gpu, &mut panel, &theme, (w, h), margin, &backdrop, 0.0, 1.0);
+                    let rgb = render_glass(
+                        &gpu,
+                        &mut panel,
+                        &theme,
+                        (w, h),
+                        margin,
+                        &backdrop,
+                        0.0,
+                        1.0,
+                    );
                     std::fs::write(
                         dir.join(format!("tone-{theme_name}-{page}-{tone:02}.png")),
                         crate::test_png::encode_png(w, h, &rgb),
@@ -10303,7 +10531,10 @@ mod tests {
         for _ in 0..120 {
             panel.animate(1.0 / 60.0);
         }
-        assert!(!panel.is_animating(), "scroll and pill springs must settle to idle");
+        assert!(
+            !panel.is_animating(),
+            "scroll and pill springs must settle to idle"
+        );
     }
 
     /// Renders the top bar's panels offscreen to PNGs for visual review (no window is created):
@@ -10427,7 +10658,8 @@ mod tests {
 
     /// A wallpaper of stars over a dark blue, with a bright orange cloud low on the left.
     fn night_sky(u: f32, v: f32, (x, y): (u32, u32)) -> u32 {
-        let cloud = ((v - 0.62 - 0.22 * u + 0.05 * (u * 17.0).sin()) * 9.0).clamp(0.0, 1.0) * (1.0 - u * 0.75);
+        let cloud = ((v - 0.62 - 0.22 * u + 0.05 * (u * 17.0).sin()) * 9.0).clamp(0.0, 1.0)
+            * (1.0 - u * 0.75);
         let (cx, cy) = (x / 34, y / 34);
         let seed = (cx * 73 + cy * 151 + cx * cy * 7) % 97;
         let star = [(seed * 13 % 30 + 2) as f32, (seed * 29 % 30 + 2) as f32];
@@ -10484,11 +10716,20 @@ mod tests {
                     let _ = spotlight.on_char('s');
                     let panels: Vec<(&str, Box<dyn GlassPanelController>)> = vec![
                         ("spotlight", Box::new(spotlight)),
-                        ("battery", Box::new(BatteryPanel::new(BatteryStatus::default(), lang))),
-                        ("network", Box::new(NetworkPanel::new(NetworkStatus::default(), lang))),
+                        (
+                            "battery",
+                            Box::new(BatteryPanel::new(BatteryStatus::default(), lang)),
+                        ),
+                        (
+                            "network",
+                            Box::new(NetworkPanel::new(NetworkStatus::default(), lang)),
+                        ),
                         ("clock", Box::new(ClockCalendarPanel::new(lang, true))),
                         ("playing", Box::new(NowPlayingPanel::new(media, lang))),
-                        ("tray", Box::new(TrayPanel::new(Vec::new(), Vec::new(), lang, 1.0, None))),
+                        (
+                            "tray",
+                            Box::new(TrayPanel::new(Vec::new(), Vec::new(), lang, 1.0, None)),
+                        ),
                     ];
                     for (name, mut panel) in panels {
                         let (dw, dh) = panel.size_dip();
@@ -10497,14 +10738,26 @@ mod tests {
                             .map(|i| {
                                 let (x, y) = (i % w, i / w);
                                 if page == "sky" {
-                                    return night_sky(x as f32 / w as f32, y as f32 / h as f32, (x, y));
+                                    return night_sky(
+                                        x as f32 / w as f32,
+                                        y as f32 / h as f32,
+                                        (x, y),
+                                    );
                                 }
                                 let letter = y % 22 < 9 && (x * 7 + y / 22 * 31) % 23 < 15;
                                 if letter { ink } else { paper }
                             })
                             .collect();
                         let rgb = render_panel_glass(
-                            &gpu, panel.as_mut(), 1.0, &theme, (w, h), margin, &backdrop, 0.0, 1.0,
+                            &gpu,
+                            panel.as_mut(),
+                            1.0,
+                            &theme,
+                            (w, h),
+                            margin,
+                            &backdrop,
+                            0.0,
+                            1.0,
                         );
                         let of = if tone < 0.02 { "clear" } else { "own" };
                         std::fs::write(
@@ -10523,15 +10776,30 @@ mod tests {
     #[test]
     fn text_melts_from_one_colour_into_the_other() {
         let since = Instant::now();
-        let turn = InkTurn { from: vec![0xFF10_1214, 0x0000_0000, 0xFF33_2211, 0x8010_1010], since };
-        let to = [0xFFF0_F2F4u32, 0x80FF_0000 & 0x8080_0000, 0xFF33_2211, 0x8080_8080];
+        let turn = InkTurn {
+            from: vec![0xFF10_1214, 0x0000_0000, 0xFF33_2211, 0x8010_1010],
+            since,
+        };
+        let to = [
+            0xFFF0_F2F4u32,
+            0x80FF_0000 & 0x8080_0000,
+            0xFF33_2211,
+            0x8080_8080,
+        ];
         assert_eq!(turn.at(since), 0.0);
-        assert_eq!(turn.at(since + Duration::from_secs_f32(InkTurn::SECONDS)), 1.0);
+        assert_eq!(
+            turn.at(since + Duration::from_secs_f32(InkTurn::SECONDS)),
+            1.0
+        );
         let (mut out, mut last) = (Vec::new(), 0);
         for step in 0..=16 {
             turn.melt(&to, step as f32 / 16.0, &mut out);
             let red = (out[0] >> 16) & 0xFF;
-            assert!(out[0] >> 24 == 0xFF && (step == 0 || (10..=18).contains(&(red - last))), "{step}: {:08X}", out[0]);
+            assert!(
+                out[0] >> 24 == 0xFF && (step == 0 || (10..=18).contains(&(red - last))),
+                "{step}: {:08X}",
+                out[0]
+            );
             assert_eq!(out[2], 0xFF33_2211);
             assert_eq!(out[3] >> 24, 0x80);
             last = red;
@@ -10647,7 +10915,15 @@ mod tests {
         let mut full_buf = vec![0u32; w * h];
 
         // Initial full draw populates `cover_cache`.
-        draw_panel_offscreen(&mut panel, &mut partial_buf, (w, h), (pad, pad), scale, true, None);
+        draw_panel_offscreen(
+            &mut panel,
+            &mut partial_buf,
+            (w, h),
+            (pad, pad),
+            scale,
+            true,
+            None,
+        );
         assert!(panel.cover_cache.is_some());
         let cover_ptr = panel.cover_cache.as_ref().unwrap().pixels.as_ptr();
 
@@ -10674,13 +10950,24 @@ mod tests {
             true,
             Some(rect),
         );
-        draw_panel_offscreen(&mut panel, &mut full_buf, (w, h), (pad, pad), scale, true, None);
+        draw_panel_offscreen(
+            &mut panel,
+            &mut full_buf,
+            (w, h),
+            (pad, pad),
+            scale,
+            true,
+            None,
+        );
         assert_eq!(
             partial_buf, full_buf,
             "partial Sound redraw must match full Control Center redraw pixel-for-pixel"
         );
         // Cover art stayed cached without reallocating across draws.
-        assert_eq!(panel.cover_cache.as_ref().unwrap().pixels.as_ptr(), cover_ptr);
+        assert_eq!(
+            panel.cover_cache.as_ref().unwrap().pixels.as_ptr(),
+            cover_ptr
+        );
     }
 
     #[test]
@@ -10699,7 +10986,15 @@ mod tests {
         let mut partial_buf = vec![0u32; w * h];
         let mut full_buf = vec![0u32; w * h];
 
-        draw_panel_offscreen(&mut panel, &mut partial_buf, (w, h), (pad, pad), scale, false, None);
+        draw_panel_offscreen(
+            &mut panel,
+            &mut partial_buf,
+            (w, h),
+            (pad, pad),
+            scale,
+            false,
+            None,
+        );
         assert!(panel.tick(clock_at(2026, 12, 8, 9, 41, 8)));
 
         for _ in 0..4 {
@@ -10720,7 +11015,15 @@ mod tests {
                 false,
                 Some(rect),
             );
-            draw_panel_offscreen(&mut panel, &mut full_buf, (w, h), (pad, pad), scale, false, None);
+            draw_panel_offscreen(
+                &mut panel,
+                &mut full_buf,
+                (w, h),
+                (pad, pad),
+                scale,
+                false,
+                None,
+            );
             assert_eq!(
                 partial_buf, full_buf,
                 "partial clock-roll redraw must match full calendar redraw pixel-for-pixel"
@@ -10848,8 +11151,12 @@ mod tests {
         let mut cal = CalendarData::default();
         let now = Date::new(2026, 12, 13).at(10, 0);
         let now_ms = 5_000_000;
-        let event_id =
-            cal.create_quick_event("Design Sync".into(), now.date.at(10, 30), 45, Language::EnUs);
+        let event_id = cal.create_quick_event(
+            "Design Sync".into(),
+            now.date.at(10, 30),
+            45,
+            Language::EnUs,
+        );
         let mut panel = LiveAgendaTimerPanel::new(
             cal,
             Runtime::default(),
