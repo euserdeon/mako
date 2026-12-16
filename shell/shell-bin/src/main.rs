@@ -991,7 +991,6 @@ mod windows_app {
             }
         }
 
-        /// The kept apps changed in this Dock: saved, and the same in every Dock.
         /// Opens the launcher out of this Dock, or sends it back when it is open.
         fn toggle_launcher(&mut self, window: &mut LayeredDockWindow) {
             if launcher_open() {
@@ -1016,6 +1015,7 @@ mod windows_app {
             }
         }
 
+        /// The kept apps changed in this Dock: saved, and the same in every Dock.
         fn pins_changed(&mut self) {
             self.note_launcher_icon();
             let pinned = self.model.pinned().to_vec();
@@ -2076,27 +2076,25 @@ mod windows_app {
             match action {
                 TitleStripAction::Close(win) => self.close_window(win),
                 TitleStripAction::Minimize(win) => {
+                    let app = self.windows.iter().find(|window| window.id == win);
+                    // Into the Dock of the display it is on, when that has one.
                     let icon = self
-                        .windows
-                        .iter()
-                        .find(|window| window.id == win)
-                        .and_then(|window| self.model.index_of(&window.app_id))
-                        .map_or_else(|| self.glass_screen_rect(), |idx| self.icon_screen_rect(idx));
+                        .icon_targets
+                        .rect_for_window(win, app.map(|app| app.app_id.as_str()))
+                        .unwrap_or_else(|| self.glass_screen_rect());
                     self.minimize_into(win, icon);
                 }
             }
         }
 
         fn handle_switcher_action(&mut self, action: SwitcherAction) {
-            let icon_rect_for = |app: &Self, app_id: &str| {
-                app.model
-                    .index_of(app_id)
-                    .map(|idx| app.icon_screen_rect(idx))
-                    .unwrap_or_else(|| app.glass_screen_rect())
+            let icon_rect_for = |app: &Self, win: WindowId, app_id: &str| {
+                let icon = app.icon_targets.rect_for_window(win, Some(app_id));
+                icon.unwrap_or_else(|| app.glass_screen_rect())
             };
             match action {
                 SwitcherAction::Activate { app_id, window_id } => {
-                    let icon_rect = icon_rect_for(self, &app_id);
+                    let icon_rect = icon_rect_for(self, window_id, &app_id);
                     let trace = DockLaunchTrace::begin();
                     if self.tracker.is_window_minimized(window_id) {
                         if !self.try_restore(window_id, icon_rect, trace) {
@@ -2107,9 +2105,9 @@ mod windows_app {
                     }
                 }
                 SwitcherAction::HideWindows { app_id, windows } => {
-                    let icon_rect = icon_rect_for(self, &app_id);
                     for win_id in windows {
                         if !self.tracker.is_window_minimized(win_id) {
+                            let icon_rect = icon_rect_for(self, win_id, &app_id);
                             self.minimize_into(win_id, icon_rect);
                         }
                     }
