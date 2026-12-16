@@ -1097,6 +1097,7 @@ fn run_launcher(
                 PowerAction::Sleep => sleep_system(),
                 PowerAction::Restart => restart_system(),
                 PowerAction::ShutDown => shutdown_system(),
+                PowerAction::SignOut => crate::system_status::sign_out(),
             }
             TopBarEffect::None
         }

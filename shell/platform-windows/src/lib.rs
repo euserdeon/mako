@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod alerts;
 #[cfg(windows)]
+pub mod app_icons;
+#[cfg(windows)]
 mod app_kit;
 #[cfg(windows)]
 pub mod app_window;
@@ -38,6 +40,8 @@ pub mod dpi;
 mod dwm_capture;
 #[cfg(windows)]
 pub mod ecosystem;
+#[cfg(windows)]
+pub mod elevation;
 #[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
@@ -108,6 +112,9 @@ pub mod system_tray;
 pub mod taskbar;
 #[cfg(windows)]
 pub mod tiling;
+
+#[cfg(windows)]
+mod title_strip;
 #[cfg(all(test, windows))]
 mod finder_snapshot;
 #[cfg(all(test, windows))]
@@ -133,6 +140,9 @@ mod z_order;
 
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
+
+#[cfg(windows)]
+pub use title_strip::{zoom_now, TitleStripAction, TitleStripLook, TitleStripService};
 #[cfg(windows)]
 pub use app_kit::wallpaper::WallpaperProbe;
 #[cfg(windows)]

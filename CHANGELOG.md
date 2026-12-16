@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **Launcher in the Dock:** it has an icon of its own after Finder, Mako's eyes over the apps. A click opens it out of the Dock and another sends it back; it can be dragged elsewhere or taken out, and *Settings → Launcher → Show the launcher in the Dock* brings it back.
+- **Icons of your own for apps:** `.icns` files (or `.png`) in `%APPDATA%\MakoShell\icons`, or in `icons` beside `mako-shell.exe`, are shown in the Dock, the launcher and `Alt+Tab` in place of the icons of the apps they are named after. `names.txt` beside them gives an app more names (`code = vscode`). *Settings → Desktop & Dock → Use Mako's icons for the apps it knows* turns them off.
+- **Marbles on the left (beta):** *Settings → Desktop & Dock* can give other apps' windows the marbles Finder has, the three round buttons that close, minimize and zoom, on the left. Off by default; any app can be left out, and turning it off puts everything back. Apps that run as administrator keep their own, unless Mako runs as one too. An app that has its buttons on the left already, by a theme or a style of yours, is left alone.
+  - In apps with tabs, such as Explorer, the tabs open, close and switch as they do without it, and the bar changes colour together with the window as it comes to the front or goes behind.
+  - The only tab of a window drags the window, with its marbles. One of several is the app's to move, and the marbles stay meanwhile.
+  - The bar ends where the panels below it begin, also when those start a little way in, as in Antigravity.
+  - The marbles and what covers the window's own buttons no longer reach over the content of a maximized window with a standard bar, such as Roblox's.
+  - The marbles of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
+  - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
+  - In an app with a menu in its title bar, such as VEGAS Pro, the menus open under their names as those are shown, and the pointer goes from one to the next. Such a menu goes by where the pointer really is, so it is put where the app has the name, and its arrow is drawn where it was. On a display that is scaled the bar goes back where the app has it instead, for as long as a menu is open.
+  - An app has its marbles as soon as its window is there, also the first time after Mako starts: how its bar was is kept in `%LOCALAPPDATA%\MakoShell\bars.txt`. What is in the bar no longer goes missing in an app that changes its frame as it opens, as VEGAS Pro does.
+  - An app that is busy as it opens is waited for, and one that stops answering for a while keeps its marbles.
+  - Maximizing and restoring from the green marble is animated with the marbles on, and shows the app only once it has drawn itself at its new size.
+  - The marbles of an app that went behind one that runs as administrator go behind it too, instead of staying over it; and a window that is always on top keeps its marbles when it is maximized.
+- **Mako as administrator:** *Settings → General → Run Mako as administrator* (off by default) lets it reach the windows of apps that run as one: their bars, their place and their marbles. Windows asks for consent each time Mako starts. What is opened from the Dock and the launcher still runs as you, not as administrator, and so do Finder, Settings and the desktop. Windows lets no files be dragged to the Dock meanwhile.
 - **Launcher (Windows key):**
   - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.
   - Tabs along its bottom: *Home* (most used apps and recent files with their thumbnails), *Apps* (all of them, by kind), *Files* and *Actions*, a board of live tiles (a timer dial, the wallpaper, screen capture, the appearance, Do Not Disturb, downloads, the Dock, the Trash); *Clipboard* can be added in Settings. Typing searches at once, as in Spotlight.
@@ -25,10 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **Settings → Appearance:** *Blur* really blurs what is behind the Dock (the few taps it had hardly showed), a glass colour shows on dark glass, *Dispersion* past its default is more than a hairline, and a wide *Bevel* no longer leaves a crease at the Dock's ends.
 - **One *Blur* for everything:** it reaches the very edge of the glass instead of giving way to a sharp, coloured outline, and the windows of Settings, Finder and Calendar follow it too, as it is changed.
 - **Apps that run as administrator** (WizTree, say) come up from the Dock, the launcher, Spotlight, `Alt+Tab` and the menu bar when minimized, and can be minimized and closed. A click that does nothing says why in `capture.log`.
+- **Installers are in the Dock:** windows that are a dialog of their own, as those of many installers and uninstallers, are listed in the Dock, `Alt+Tab` and the menu bar like on the Windows taskbar. Dialogs that belong to another window still are not, and an installer that ran from the temporary folder is not kept among the recent apps.
 - **Apps left behind for long come forward with their motion:** picked in the launcher or Spotlight too, where a running app is brought forward rather than started again; and the Dock's glass shows them at once when they come forward by themselves.
 - **Dock clicks with the launcher open:** the app clicked stays in front; the closing launcher no longer brings the app from before back over it, and the app right behind the launcher is shown, not minimized.
 - **Tone for everything:** less of it now clears the glass of the launcher, Control Center, menus, HUD and alerts too, not only the Dock's, and their text turns light or dark with what is behind. It no longer takes the blur away with it.
 - **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
+- **The Dock's glass no longer flashes the app before** for a moment after switching to one that is slow to come up.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
 - **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
 - **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
@@ -87,10 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Changed
 
-- **Menus:** the icon of *Mako Settings…* and of the desktop's *Show View Options* is a gear with eight teeth, legible at every display scale, instead of two circles that looked like a crosshair.
+- **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
 ### Fixed
 
+- **Menus of the desktop and Finder:** the first one shows its glass at once. The wallpaper behind it was only read as that menu opened, which took seconds with a large picture: it is read as Mako starts now, from the copy Windows keeps of it.
+- **Starting with a large wallpaper:** the picture is decoded once and shared by the glass, the animations and the bar of every display, instead of once for each of them.
+- **Spotlight:** apps, folders, files and windows have an icon where there was an empty box.
+- **`Alt+Tab` with the mouse:** the highlight is where the pointer is as soon as it is where `Tab` goes. Passing over several apps quickly, it trailed well behind; and where the plain glass stands in for the Dock's, it was drawn at only 20 frames a second while the mouse moved.
 - **Desktop and window animations:** the wallpaper no longer jumps a few pixels and the desktop's icons no longer vanish for a moment as an app or Settings opens (#59). The copy of the screen an animation is drawn over now cuts a "Fill" wallpaper where Windows does, and has the desktop's icons and the windows behind in it.
 
 ### Licensing

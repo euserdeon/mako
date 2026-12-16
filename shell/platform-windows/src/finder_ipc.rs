@@ -77,7 +77,7 @@ impl PipeServer {
                             4096,
                             4096,
                             0,
-                            None,
+                            crate::elevation::for_the_user(),
                         )
                     };
                     if pipe.is_invalid() {

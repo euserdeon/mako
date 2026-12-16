@@ -567,6 +567,12 @@ pub struct DockPreferences {
     /// A tap of the Windows key opens the launcher in place of Start.
     #[serde(default = "default_true")]
     pub launcher_key: bool,
+    /// Mako's own icons for the apps it has one for, in the Dock, the launcher and `Alt+Tab`.
+    #[serde(default = "default_true")]
+    pub app_icons: bool,
+    /// The launcher's icon in the Dock: whether it is among the kept apps, which say where.
+    #[serde(default = "default_true")]
+    pub launcher_icon: bool,
 }
 
 impl DockPreferences {
@@ -659,6 +665,8 @@ impl Default for DockPreferences {
             show_window_switcher: true,
             show_window_tiling: true,
             launcher_key: true,
+            app_icons: true,
+            launcher_icon: true,
         }
     }
 }
@@ -680,6 +688,9 @@ pub struct Appearance {
     /// Settings → Desktop.
     #[serde(default)]
     pub desktop: crate::desktop::DesktopPreferences,
+    /// Where the buttons of other apps' windows are.
+    #[serde(default)]
+    pub window_buttons: crate::window_buttons::WindowButtonsPreferences,
 }
 
 impl Appearance {
@@ -746,6 +757,9 @@ mod tests {
         custom.launcher.put_tab(0, None);
         custom.launcher.blur_around = true;
         custom.desktop.use_stacks = true;
+        custom.window_buttons.on_the_left = true;
+        let app = crate::AppExe::new("notepad.exe").unwrap();
+        custom.window_buttons.left_out.set(app, true);
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

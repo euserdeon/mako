@@ -10,10 +10,10 @@ use shell_core::{
     format_wall_time, ui_strings,
 };
 
-use super::files::{FileKind, FileLook};
-use super::plan::{CHIP_H, Grid};
+use super::files::{FileKind, FileLook, Inside};
+use super::plan::{BAR_H, CHIP_H, Grid, INSET};
 use super::{
-    Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
+    CORNER, Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
     UiRect, draw_result_badge, draw_search_icon, mix_rgb, prebake_rounded_bitmap,
 };
 use crate::ui_text::{self, Align, TextStyle};
@@ -60,6 +60,13 @@ pub(super) fn write(
 
 pub(super) fn width(text: &str, (semibold, size): (bool, f32), scale: f32) -> f32 {
     ui_text::measure(text, TextStyle::new(semibold, size, scale))
+}
+
+const ACCOUNT_FONT: (bool, f32) = (true, 13.0);
+
+/// How wide the account's button is with `name` on it, in DIPs: a long one is cut short.
+pub(super) fn account_width(name: &str) -> f32 {
+    (BAR_H + width(name, ACCOUNT_FONT, 1.0) + 24.0).ceil().min(210.0)
 }
 
 /// `text` broken between words into lines no wider than `room`, at most `most`: the last one
@@ -181,6 +188,50 @@ pub(super) fn covering(picture: &IconBitmap, size: (usize, usize), radius: f32) 
     }
 }
 
+/// Up to four files of a folder on one card, parted by hairlines: one fills it, two share it, and the
+/// first of three has a half of its own. A file with no picture of its own shows its icon.
+fn side_by_side(files: &[Inside], size: (usize, usize), radius: f32, scale: f32) -> Baked {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let gap = (2.0 * scale).round() as usize;
+    let (left, upper) = (w.saturating_sub(gap) / 2, h.saturating_sub(gap) / 2);
+    let (x1, y1) = (left + gap, upper + gap);
+    let (right, lower) = (w.saturating_sub(x1), h.saturating_sub(y1));
+    let places: &[(usize, usize, usize, usize)] = match files.len() {
+        0 => &[],
+        1 => &[(0, 0, w, h)],
+        2 => &[(0, 0, left, h), (x1, 0, right, h)],
+        3 => &[(0, 0, left, h), (x1, 0, right, upper), (x1, y1, right, lower)],
+        _ => &[(0, 0, left, upper), (x1, 0, right, upper), (0, y1, left, lower), (x1, y1, right, lower)],
+    };
+    let mut pixels = vec![0u32; w * h];
+    for (file, &(x, y, pw, ph)) in files.iter().zip(places) {
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let (cut, at, part) = if file.thumbnail {
+            (covering(&file.picture, (pw, ph), 0.0), (x, y), (pw, ph))
+        } else {
+            for row in y..y + ph {
+                pixels[row * w + x..][..pw].fill(0xFFEE_F0F4);
+            }
+            let side = ((pw.min(ph) as f32) * 0.62) as usize;
+            let at = (x + (pw - side) / 2, y + (ph - side) / 2);
+            (covering(&file.picture, (side, side), 0.0), at, (side, side))
+        };
+        for row in 0..part.1 {
+            for col in 0..part.0 {
+                let top = cut.pixels[row * part.0 + col];
+                let under = &mut pixels[(at.1 + row) * w + at.0 + col];
+                let rest = 255 - (top >> 24);
+                let mix = |shift: u32| ((top >> shift) & 0xFF) + ((*under >> shift) & 0xFF) * rest / 255;
+                *under = mix(24).min(255) << 24 | mix(16).min(255) << 16 | mix(8).min(255) << 8 | mix(0).min(255);
+            }
+        }
+    }
+    let whole = IconBitmap::new(w as u32, h as u32, pixels);
+    Baked { size, pixels: prebake_rounded_bitmap(&whole, w, h, radius) }
+}
+
 /// A card of Mako's own colours run into each other, dark enough for white text.
 pub(super) fn melted(size: (usize, usize), radius: f32) -> Baked {
     const ACROSS: usize = 5;
@@ -244,13 +295,20 @@ fn when(opened_ms: u64, (now, now_ms): (DateTime, u64), lang: Language, use_24h:
     }
 }
 
-const fn tab_glyph(tab: LauncherTab) -> PanelGlyph {
-    match tab {
-        LauncherTab::Home => PanelGlyph::House,
-        LauncherTab::Apps => PanelGlyph::Grid,
-        LauncherTab::Files => PanelGlyph::Page,
-        LauncherTab::Actions => PanelGlyph::Bolt,
-        LauncherTab::Clipboard => PanelGlyph::Clipboard,
+/// A tab's icon: filled while it is the chosen one, and else in lines, as fine as the rest.
+const fn tab_symbol(tab: LauncherTab, chosen: bool) -> char {
+    use mako_ui::cupertino as set;
+    match (tab, chosen) {
+        (LauncherTab::Home, true) => set::HOUSE_FILL,
+        (LauncherTab::Home, false) => set::HOUSE,
+        (LauncherTab::Apps, true) => set::SQUARE_GRID_2X2_FILL,
+        (LauncherTab::Apps, false) => set::SQUARE_GRID_2X2,
+        (LauncherTab::Files, true) => set::DOC_FILL,
+        (LauncherTab::Files, false) => set::DOC,
+        (LauncherTab::Actions, true) => set::BOLT_FILL,
+        (LauncherTab::Actions, false) => set::BOLT,
+        (LauncherTab::Clipboard, true) => set::DOC_ON_CLIPBOARD_FILL,
+        (LauncherTab::Clipboard, false) => set::DOC_ON_CLIPBOARD,
     }
 }
 
@@ -357,9 +415,13 @@ impl LauncherPanel {
         let icon = self.plan.app_icon;
         let cy = cell.y + (9.0 + icon * 0.5) * s;
         self.draw_icon(c, (&item.target, false), (cell.cx(), cy), icon);
-        let y = cell.y + (icon + 14.0) * s;
-        let name = UiRect::new(cell.x + 6.0 * s, y, cell.w - 12.0 * s, 18.0 * s);
-        write(c, &item.title, name, (false, 12.0), TextAlign::Center, c.text_rgb(), 0.94);
+        let y = cell.y + (icon + 13.0) * s;
+        let (font, h) = ((false, 12.0), 15.0 * s);
+        let room = cell.w - 14.0 * s;
+        for (i, line) in lines_of(&item.title, font, s, room, 2).iter().enumerate() {
+            let name = UiRect::new(cell.x + 7.0 * s, y + i as f32 * h, room, h);
+            write(c, line, name, font, TextAlign::Center, c.text_rgb(), 0.94);
+        }
     }
 
     /// A file as a card: what is in it, its name and when it was opened.
@@ -367,7 +429,7 @@ impl LauncherPanel {
         let s = self.scale;
         let catalog = Arc::clone(&self.catalog);
         let item = &catalog[at];
-        let pad = 6.0 * s;
+        let pad = 4.0 * s;
         let words = 40.0 * s;
         let top = UiRect::new(
             cell.x + pad,
@@ -375,19 +437,30 @@ impl LauncherPanel {
             cell.w - 2.0 * pad,
             cell.h - 2.0 * pad - words,
         );
-        let radius = 16.0 * s;
+        // Even with the panel's own corner, as far in from it as these lie.
+        let radius = (CORNER - INSET - 4.0) * s;
         let look = self.look_of(&item.target);
         match &look {
-            Some(look) if look.thumbnail => {
+            Some(look) if look.thumbnail || !look.inside.is_empty() => {
                 let size = (top.w.round() as usize, top.h.round() as usize);
                 let kept = self.covers.remove(&item.target);
                 let baked = kept
                     .filter(|kept| kept.size == size)
-                    .unwrap_or_else(|| covering(&look.picture, size, radius));
+                    .unwrap_or_else(|| match look.inside.as_slice() {
+                        [] => covering(&look.picture, size, radius),
+                        inside => side_by_side(inside, size, radius, s),
+                    });
                 c.blit_premul_rect(&baked.pixels, size.0, size.1, top);
                 self.covers.insert(item.target.clone(), baked);
                 let rim = if c.dark { (WHITE, 0.14) } else { ((20, 26, 38), 0.10) };
                 c.stroke_rounded_rect(top, radius, s, rim.0, rim.1);
+                if look.folder && look.picture.is_valid() {
+                    // What it is, over what is in it.
+                    let side = (26.0 * s).round();
+                    let icon = covering(&look.picture, (side as usize, side as usize), 0.0);
+                    let at = UiRect::new(top.x + 8.0 * s, top.bottom() - side - 6.0 * s, side, side);
+                    c.blit_premul_rect(&icon.pixels, side as usize, side as usize, at);
+                }
             }
             _ => {
                 c.fill_rounded_rect(top, radius, c.hover_rgb(), if c.dark { 0.09 } else { 0.06 });
@@ -603,17 +676,20 @@ impl LauncherPanel {
         write(c, title, text, (true, 15.0), TextAlign::Left, ink, 0.96);
     }
 
-    fn draw_power(&self, c: &mut PanelCanvas<'_>) {
+    /// The account's page and the power page: a card for each choice.
+    fn draw_choices(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
         let t = ui_strings(self.lang);
-        self.draw_back(c, t.launcher_power);
-        for (i, action) in super::POWER_CHOICES.into_iter().enumerate() {
+        self.draw_back(c, self.back_title());
+        for (i, &control) in self.choices().iter().enumerate() {
             let r = self.choice_rect(i);
-            let (glyph, label) = match action {
-                PowerAction::Lock => (PanelGlyph::Lock, t.lock_screen),
-                PowerAction::Sleep => (PanelGlyph::Moon, t.sleep),
-                PowerAction::Restart => (PanelGlyph::Restart, t.restart),
-                PowerAction::ShutDown => (PanelGlyph::Power, t.shutdown),
+            let (glyph, label) = match control {
+                Control::Choose(PowerAction::Lock) => (PanelGlyph::Lock, t.lock_screen),
+                Control::Choose(PowerAction::Sleep) => (PanelGlyph::Moon, t.sleep),
+                Control::Choose(PowerAction::Restart) => (PanelGlyph::Restart, t.restart),
+                Control::Choose(PowerAction::ShutDown) => (PanelGlyph::Power, t.shutdown),
+                Control::Choose(PowerAction::SignOut) => (PanelGlyph::Leave, t.sign_out),
+                _ => (PanelGlyph::Person, t.launcher_account_settings),
             };
             let ink = c.text_rgb();
             c.draw_glyph(glyph, r.cx(), r.y + r.h * 0.40, 32.0 * s, ink, 0.95);
@@ -623,14 +699,35 @@ impl LauncherPanel {
         }
     }
 
+    /// The account's button: the user's picture, or their first letter, and their name.
+    fn draw_account(&self, c: &mut PanelCanvas<'_>) {
+        let s = self.scale;
+        let r = self.px(self.plan.account);
+        let pad = 5.0 * s;
+        let side = (r.h - 2.0 * pad).round();
+        let at = UiRect::new((r.x + pad).round(), (r.y + pad).round(), side, side);
+        if let Some(photo) = self.profile.avatar.as_ref().filter(|photo| photo.is_valid()) {
+            let size = (side as usize, side as usize);
+            let cut = covering(photo, size, side * 0.5);
+            c.blit_premul_rect(&cut.pixels, size.0, size.1, at);
+        } else {
+            c.fill_rounded_rect(at, side * 0.5, c.accent_rgb(), 0.95);
+            write(c, &self.profile.initial(), at, (true, 15.0), TextAlign::Center, WHITE, 1.0);
+        }
+        let name = UiRect::new(at.right() + 10.0 * s, r.y, r.right() - at.right() - 26.0 * s, r.h);
+        if name.w > 12.0 * s {
+            write(c, &self.profile.name, name, ACCOUNT_FONT, TextAlign::Left, c.text_rgb(), 0.94);
+        }
+    }
+
     fn draw_confirm(&self, c: &mut PanelCanvas<'_>, action: PowerAction) {
         let s = self.scale;
         let t = ui_strings(self.lang);
-        self.draw_back(c, t.launcher_power);
-        let (title, body) = if action == PowerAction::Restart {
-            (t.confirm_restart_title, t.confirm_restart_body)
-        } else {
-            (t.confirm_shutdown_title, t.confirm_shutdown_body)
+        self.draw_back(c, self.back_title());
+        let (title, body) = match action {
+            PowerAction::Restart => (t.confirm_restart_title, t.confirm_restart_body),
+            PowerAction::SignOut => (t.confirm_sign_out_title, t.confirm_sign_out_body),
+            _ => (t.confirm_shutdown_title, t.confirm_shutdown_body),
         };
         let page = self.page_rect();
         let ink = c.text_rgb();
@@ -659,7 +756,7 @@ impl LauncherPanel {
             Page::Tab(LauncherTab::Files) => self.draw_files(c),
             Page::Tab(LauncherTab::Actions) => self.draw_actions(c),
             Page::Tab(LauncherTab::Clipboard) => self.draw_clips(c),
-            Page::Power => self.draw_power(c),
+            Page::Account | Page::Power => self.draw_choices(c),
             Page::Confirm(action) => self.draw_confirm(c, action),
         }
     }
@@ -734,12 +831,19 @@ impl LauncherPanel {
         for &(tab, r) in &self.plan.tabs {
             let r = self.px(r);
             let chosen = !self.searching() && self.page == Page::Tab(tab);
-            let alpha = if chosen { 1.0 } else { 0.62 };
-            c.draw_glyph(tab_glyph(tab), r.cx(), r.cy(), 22.0 * s, ink, alpha);
+            // The chosen one in the accent colour, its glass left clear, as in macOS's tab bars.
+            let accent = c.accent_rgb();
+            let (rgb, alpha) = match (chosen, c.dark) {
+                (true, false) => (accent, 1.0),
+                (true, true) => (mix_rgb(accent, WHITE, 0.50), 1.0),
+                (false, _) => (ink, 0.58),
+            };
+            c.draw_symbol(tab_symbol(tab, chosen), r.cx(), r.cy(), 21.0 * s, rgb, alpha);
         }
+        self.draw_account(c);
         if let Some(power) = self.plan.power {
             let r = self.px(power);
-            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 21.0 * s, ink, 0.9);
+            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 21.0 * s, ink, 0.80);
         }
     }
 
@@ -747,6 +851,7 @@ impl LauncherPanel {
     pub(super) fn tip(&self) -> Option<(UiRect, &'static str)> {
         let (control, name) = match self.active? {
             Control::Tab(tab) => (Control::Tab(tab), tab.label(settings_strings(self.lang))),
+            Control::Account => (Control::Account, ui_strings(self.lang).launcher_account),
             Control::Power => (Control::Power, ui_strings(self.lang).launcher_power),
             _ => return None,
         };
@@ -755,7 +860,8 @@ impl LauncherPanel {
         let w = (width(name, (true, 12.0), s) + 24.0 * s).round();
         let most = self.plan.w * s - 10.0 * s - w;
         let x = (over.cx() - w * 0.5).min(most).round();
-        let y = self.px(self.plan.field).y - 32.0 * s;
+        // Over what it names, or under what is along the top.
+        let y = if over.y > self.page_rect().y { over.y - 32.0 * s } else { over.bottom() + 6.0 * s };
         Some((UiRect::new(x, y.round(), w, 26.0 * s), name))
     }
 

@@ -736,6 +736,7 @@ impl State {
             return false;
         }
         match what {
+            WindowMove::Caret(_) => false,
             WindowMove::DragStarted(hwnd) => {
                 self.dragged = Some(hwnd.0 as isize);
                 true
@@ -869,6 +870,8 @@ impl CaptureSource {
         }
         let source = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).ok()?.source();
         source.0.shared.state.lock().ok()?.rests_unused = true;
+        // It gets the wallpaper meanwhile: the glass of the first menu would wait for it.
+        source.0.shared.notify();
         Some(source)
     }
 

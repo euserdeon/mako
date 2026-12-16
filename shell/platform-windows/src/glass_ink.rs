@@ -82,7 +82,7 @@ pub(crate) struct Reach {
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
 pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true };
 pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.75, 0.23], thick: true };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.

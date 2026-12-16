@@ -66,6 +66,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::General,
+        control: Some(Control::GeneralRunAsAdmin),
+        title: |t| t.general_run_as_admin,
+        extras: &[|t| t.general_startup, |t| t.general_run_as_admin_hint],
+    },
+    IndexedItem {
+        page: Page::General,
         control: Some(Control::GeneralExportProfile),
         title: |t| t.general_export,
         extras: &[|t| t.general_profile, |t| t.general_profile_row, |t| t.general_profile_hint],
@@ -212,6 +218,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::ToggleAppIcons),
+        title: |t| t.app_icons,
+        extras: &[|t| t.dock, |t| t.launcher, |t| t.window_switcher],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::ToggleAnimations),
         title: |t| t.window_animations,
         extras: &[|t| t.windows, |t| t.window_animations_hint],
@@ -246,12 +258,24 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.window_tiling,
         extras: &[|t| t.system_overlays, |t| t.window_tiling_hint],
     },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleWindowButtons),
+        title: |t| t.window_buttons_left,
+        extras: &[|t| t.window_buttons, |t| t.window_buttons_left_hint],
+    },
     // Launcher
     IndexedItem {
         page: Page::Launcher,
         control: Some(Control::ToggleLauncherKey),
         title: |t| t.launcher_key,
         extras: &[|t| t.launcher, |t| t.launcher_key_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherIcon),
+        title: |t| t.launcher_icon,
+        extras: &[|t| t.launcher, |t| t.dock, |t| t.launcher_icon_hint],
     },
     IndexedItem {
         page: Page::Launcher,

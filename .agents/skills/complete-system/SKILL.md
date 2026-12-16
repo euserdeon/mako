@@ -24,7 +24,7 @@ Before editing, list what the system already has, and therefore what the change 
 - **Surfaces:** every window, pane, page and popup the change touches, and how each is opened
   and closed.
 - **Controls:** every control kind on them (buttons, switches, sliders, segmented controls,
-  swatches, tiles, sidebar rows, toolbar items, traffic lights) and the states each one draws.
+  swatches, tiles, sidebar rows, toolbar items, marbles) and the states each one draws.
 - **Inputs:** mouse, side buttons, wheel, keyboard, focus traversal and drag.
 - **Data paths:** where a value is read, where it is saved, and who else reacts to it.
   - Settings → `FinderMessage::AppearancePreview` → Dock.

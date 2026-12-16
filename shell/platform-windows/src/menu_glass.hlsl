@@ -57,33 +57,33 @@ float2 side_normal(float2 q) {
 }
 
 float rounded_distance(float2 p, float2 half_size, float radius, bool squircle, out float2 normal) {
-    float2 q = abs(p) - half_size + radius;
+    float min_half = max(min(half_size.x, half_size.y), 1.0);
+    float r0 = clamp(radius, 0.0, min_half);
+    // Automatically morph from a true spherical water drop / capsule (exponent 2) when radius
+    // approaches the half-size into a crisp continuous exponent-4 squircle (with 1.35x lead-in
+    // span) as the droplet blooms into a card or menu.
+    float round_ratio = r0 / min_half;
+    float sq_mix = squircle ? (1.0 - smoothstep(0.72, 0.94, round_ratio)) : 0.0;
+    float r = min(r0 * (1.0 + 0.35 * sq_mix), min_half);
+    float2 q = abs(p) - half_size + r;
     float2 sign_p = step(0.0, p) * 2.0 - 1.0;
     if (min(q.x, q.y) <= 0.0) {
         normal = side_normal(q) * sign_p;
-        return max(q.x, q.y) - radius;
+        return max(q.x, q.y) - r;
     }
     float dist2 = length(q);
     float2 norm2 = q / dist2 * sign_p;
-    float d2 = dist2 - radius;
-    if (!squircle) {
-        normal = norm2;
-        return d2;
-    }
-    // Automatically morph from a true spherical water drop (exponent 2) when radius fills the
-    // half-size into a crisp exponent-4 squircle as the droplet blooms into the menu card.
-    float round_ratio = radius / max(min(half_size.x, half_size.y), 1.0);
-    float sq_mix = 1.0 - smoothstep(0.58, 0.92, round_ratio);
-    if (sq_mix <= 0.001) {
+    float d2 = dist2 - r;
+    if (r <= 0.0001 || sq_mix <= 0.001) {
         normal = norm2;
         return d2;
     }
     float2 q2 = q * q;
     float dist4 = sqrt(sqrt(dot(q2, q2)));
-    float2 gradient = q * q2 / (dist4 * dist4 * dist4);
-    float slope = length(gradient);
+    float2 gradient = q * q2 / max(dist4 * dist4 * dist4, 1e-6);
+    float slope = max(length(gradient), 1e-6);
     float2 norm4 = gradient * sign_p / slope;
-    float d4 = (dist4 - radius) / slope;
+    float d4 = (dist4 - r) / slope;
     normal = normalize(lerp(norm2, norm4, sq_mix));
     return lerp(d2, d4, sq_mix);
 }
@@ -116,8 +116,8 @@ float smin_with_normal(
 // 3) the horizontal Dock top edge (`y >= dock_lip_y`) merged via `k_dock` so a true concave
 //    capillary meniscus pulls tangentially out of the Dock without any separate floating oval.
 float menu_distance(float2 p, out float2 normal) {
-    // Round corners, as the selection's inside them: the two run side by side.
-    float d = rounded_distance(p - body.xy, body.zw, geometry.y, false, normal);
+    // Continuous squircle corners, matched by the concentric hover selection inside.
+    float d = rounded_distance(p - body.xy, body.zw, geometry.y, true, normal);
     if (bead.z > 0.15) {
         float2 offset = p - bead.xy;
         float len = max(length(offset), 0.0001);
@@ -318,6 +318,15 @@ float3 edge_light(float3 color, float2 normal, float depth, float much, float ar
     return lerp(color, lit, saturate((lip + spill) * much));
 }
 
+// The light on the edge of a piece of glass lying on the launcher's: brightest along its top, a faint
+// answer along its foot, next to none at its sides. On one `sunken` into the glass, as the search
+// field is, it is the other way round.
+float3 piece_light(float3 color, float2 normal, float depth, float much, float sunken) {
+    float above = saturate(0.5 - normal.y * 4.0);
+    float toward = lerp(above, 1.0 - above, sunken);
+    return edge_light(color, normal, depth, much * lerp(0.45, 1.25, toward), 0.10);
+}
+
 // The fine dark line along a pane, `d` DIPs out from it: on the Dock only at its sides, where no
 // light falls, and all along a menu (`around`).
 float contact(float2 normal, float d, float around) {
@@ -355,7 +364,7 @@ float3 dock_tinted(float3 refracted, bool dark, float level) {
 
 // The Dock's outline: straight sides and round corners.
 float dock_outline(float2 p, float2 half_size, float radius, out float2 normal) {
-    return rounded_distance(p, half_size, radius, false, normal);
+    return rounded_distance(p, half_size, radius, true, normal);
 }
 
 // Which way a piece of glass (centre and half size `piece`) bends what is seen through it at `p`,
@@ -576,7 +585,7 @@ float text_ink(Texture2D<float4> picture, float2 at, bool light_text) {
 // not a card, so its edges have something to stand out from: the lists inside the windows are the
 // same (`draw_open_list`). Control Center's pieces are thinner (`TILES_FLOOR`).
 static const float3 MENU_FLOOR = float3(0.77, 0.21, 0.85);
-static const float3 SHEET_FLOOR = float3(0.75, 0.23, 1.05);
+static const float3 SHEET_FLOOR = float3(0.62, 0.34, 1.25);
 static const float3 TILES_FLOOR = float3(0.58, 0.28, 1.0);
 float3 within_reach(float3 color, bool light_text, float3 floor_of) {
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
@@ -775,9 +784,9 @@ float4 launcher_pixel(float2 p) {
                 continue;
             }
             float2 n;
-            float cd = rounded_distance(r, card.zw, fx.x, false, n);
+            float cd = rounded_distance(r, card.zw, fx.x, true, n);
             float in_it = saturate(0.5 - cd) * here;
-            float far = saturate((cd - n.y * 2.5 * dpi) / (12.0 * dpi));
+            float far = saturate((cd - n.y * 3.5 * dpi) / (13.0 * dpi));
             cast = max(cast, (1.0 - far) * (1.0 - far) * here * (0.7 + 0.6 * fx.y));
             if (in_it > 0.0 && in_it >= raised) {
                 raised = in_it;
@@ -801,7 +810,7 @@ float4 launcher_pixel(float2 p) {
     float2 lens_n = float2(0.0, -1.0);
     if (fuse_lens_fx.y > 0.001 && all(abs(p - fuse_lens.xy) < fuse_lens.zw + 1.0)) {
         float lens_d = rounded_distance(
-            p - fuse_lens.xy, fuse_lens.zw, fuse_lens_fx.x, false, lens_n);
+            p - fuse_lens.xy, fuse_lens.zw, fuse_lens_fx.x, true, lens_n);
         lens = fuse_lens_fx.y * saturate(0.5 - lens_d);
         lens_depth = max(-lens_d, 0.0) / dpi;
         float lens_edge = saturate(1.0 - lens_depth / 12.0);
@@ -809,12 +818,14 @@ float4 launcher_pixel(float2 p) {
         raised_smear += lens_n * bevel_smear(lens_edge, travel, 12.0) * lens;
     }
     float tab = 0.0;
+    float tab_cast = 0.0;
     float tab_depth = 0.0;
     float tab_down = 0.0;
     float2 tab_n = float2(0.0, -1.0);
     float2 tab_lo = min(drop_lead.xy - drop_lead.zw, drop_tail.xy - drop_tail.zw) - 2.0;
     float2 tab_hi = max(drop_lead.xy + drop_lead.zw, drop_tail.xy + drop_tail.zw) + 2.0;
-    if (drop_neck.w > 0.001 && all(still >= tab_lo) && all(still <= tab_hi)) {
+    float tab_reach = 10.0 * dpi;
+    if (drop_neck.w > 0.001 && all(still >= tab_lo - tab_reach) && all(still <= tab_hi + tab_reach)) {
         float td = drop_distance(still);
         float2 e = float2(1.0, 0.0);
         float2 g = float2(
@@ -826,6 +837,8 @@ float4 launcher_pixel(float2 p) {
             td /= max(slope, 1.0);
         }
         tab = drop_neck.w * shown * saturate(0.5 - td);
+        float far = saturate((td - tab_n.y * 2.0 * dpi) / (8.0 * dpi));
+        tab_cast = drop_neck.w * shown * (1.0 - far) * (1.0 - far);
         tab_depth = max(-td, 0.0) / dpi;
         tab_down = saturate((still.y - tab_lo.y) / max(tab_hi.y - tab_lo.y, 1.0));
         float tab_edge = saturate(1.0 - tab_depth / 12.0);
@@ -877,7 +890,8 @@ float4 launcher_pixel(float2 p) {
         glass.rgb += fringe * abs(side) * glass.a
             * (side > 0.0 ? float3(-0.03, 0.01, 0.10) : float3(0.09, 0.01, -0.04));
 
-        glass.rgb *= 1.0 - lerp(0.085, 0.20, light_text) * cast * (1.0 - raised);
+        // Its pieces lie a little above it: a soft shadow, no heavier than it takes to see that.
+        glass.rgb *= 1.0 - lerp(0.10, 0.24, light_text) * cast * (1.0 - raised);
         float dyed = raised * raised_dyed;
         if (dyed > 0.0) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
@@ -885,19 +899,26 @@ float4 launcher_pixel(float2 p) {
                 raised_n, raised_down, dyed) * glass.a;
         }
         if (raised > 0.0) {
-            float fill = lerp(0.10, 0.06, light_text) * (1.5 - 1.0 * raised_down) * (1.0 - 0.55 * raised_dyed);
-            fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), raised_lift);
+            float sunken = saturate(-raised_lift);
+            float fill = lerp(0.36, 0.13, light_text) * (1.0 - 0.75 * raised_dyed);
+            fill *= lerp(1.30 - 0.60 * raised_down, 1.05, sunken);
+            fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), saturate(raised_lift));
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * fill);
-            glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), raised_n,
-                raised_depth, 0.85 * dock_light.x, 0.12) * glass.a, raised);
+            // The panel's own shadow falls into what is sunken, from above.
+            float shade = sunken * saturate(-raised_n.y) * exp(-raised_depth / 3.2);
+            glass.rgb *= 1.0 - raised * shade * lerp(0.13, 0.26, light_text);
+            glass.rgb = lerp(glass.rgb, piece_light(glass.rgb / max(glass.a, 0.001), raised_n,
+                raised_depth, dock_light.x, sunken) * glass.a, raised);
             float rim = saturate(1.0 - raised_depth / 1.4) * light * 0.35;
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * saturate(rim));
         }
+        glass.rgb *= 1.0 - lerp(0.12, 0.28, light_text) * tab_cast * raised * (1.0 - tab);
         if (tab > 0.0) {
-            float fill = lerp(0.46, 0.18, light_text) * (1.12 - 0.26 * tab_down);
+            // A lens sliding in the bar: clear, and bright along its top from within.
+            float fill = lerp(0.48, 0.19, light_text) * (1.35 - 0.70 * tab_down);
             glass.rgb = lerp(glass.rgb, glass.aaa, tab * fill);
-            glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), tab_n,
-                tab_depth, 0.85 * dock_light.x, 0.12) * glass.a, tab);
+            glass.rgb = lerp(glass.rgb, piece_light(glass.rgb / max(glass.a, 0.001), tab_n,
+                tab_depth, 1.15 * dock_light.x, 0.0) * glass.a, tab);
         }
         if (lens > 0.0) {
             float down = saturate((p.y - fuse_lens.y) / max(fuse_lens.w * 2.0, 1.0) + 0.5);
@@ -970,7 +991,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float highlight = 0.0;
     if (lighting.w > 0.001 && all(abs(p - hover.xy) < hover.zw + 0.5)) {
         float2 hover_normal;
-        float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, false, hover_normal);
+        float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, true, hover_normal);
         highlight = lighting.w * saturate(0.5 - hd);
     }
 

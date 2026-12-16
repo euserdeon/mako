@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GetAncestor, GetMessageW, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT,
+    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GetAncestor, GetMessageW, MSG, OBJID_CARET, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
@@ -31,6 +31,8 @@ pub(crate) enum WindowMove {
     DragStarted(HWND),
     /// The user let go of it.
     DragEnded(HWND),
+    /// Its text cursor went elsewhere in it: the window inside of it that has the cursor.
+    Caret(HWND),
 }
 
 struct Listeners {
@@ -151,6 +153,12 @@ unsafe extern "system" fn moved(
     _thread: u32,
     _time: u32,
 ) {
+    if id_object == OBJID_CARET.0 && !hwnd.0.is_null() {
+        if let Ok(listeners) = LISTENERS.lock() {
+            listeners.tell(WindowMove::Caret(hwnd));
+        }
+        return;
+    }
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
         return;
     }

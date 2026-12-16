@@ -22,6 +22,7 @@ cbuffer AnimParams : register(b0) {
     float4 extra;         // x = inv_overlay_w, y = inv_overlay_h, z = reserved, w = reserved
     float4 hole_rect;     // x, y, w, h (screen px) the backdrop leaves clear; w = 0: none
     float4 patch_rect;    // x, y, w, h (screen px) `tex_patch` covers inside the hole; w = 0: none
+    float4 backdrop_uv;   // u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`
 };
 
 Texture2D tex_primary    : register(t0);
@@ -36,8 +37,9 @@ struct BackdropOut {
 };
 
 // Pass 1: 4-vertex triangle strip covering `backdrop_rect` (Open / Maximize / Activate).
-// `extra.z > 0.5`: the backdrop texture covers `backdrop_rect` alone (Activate's screen copy);
-// otherwise it covers the whole overlay. Either way it is drawn opaque.
+// `backdrop_uv` maps the quad directly into `tex_backdrop`'s coordinate space (`[0, 0, 1, 1]` when
+// `tex_backdrop` covers `backdrop_rect` alone, or `backdrop_rect` normalized against
+// `anim.monitor_bounds` when `tex_backdrop` is a full-monitor backdrop). Drawn opaque.
 BackdropOut backdrop_vs(uint vid : SV_VertexID) {
     float2 corner = float2((vid & 1u) ? 1.0 : 0.0, (vid & 2u) ? 1.0 : 0.0);
     float2 world = backdrop_rect.xy + corner * backdrop_rect.zw;
@@ -45,7 +47,7 @@ BackdropOut backdrop_vs(uint vid : SV_VertexID) {
 
     BackdropOut o;
     o.pos = float4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
-    o.uv = extra.z > 0.5 ? corner : saturate(rel);
+    o.uv = saturate(lerp(backdrop_uv.xy, backdrop_uv.zw, corner));
     return o;
 }
 
@@ -83,6 +85,15 @@ struct MeshOut {
 float smootherstep(float x) {
     float t = saturate(x);
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+// Critically-damped spring (zeta = 1.0, omega = 6.2), normalized so s(0) = 0 and s(1) = 1:
+// zero initial velocity (no hard launch snap), smooth acceleration, and soft landing.
+float scale_spring(float t) {
+    float p = saturate(t);
+    const float w = 6.2;
+    float norm = 1.0 - (1.0 + w) * exp(-w);
+    return (1.0 - (1.0 + w * p) * exp(-w * p)) / norm;
 }
 
 MeshOut mesh_vs(MeshIn inp) {
@@ -233,17 +244,11 @@ MeshOut mesh_vs(MeshIn inp) {
         world = r.xy + float2(u, v) * r.zw;
         anim_alpha *= 1.0 - (1.0 - progress) * (1.0 - progress);
     } else {
-        // Mode 4: Top-to-Bottom Scale Maximize / Unmaximize.
-        // Top, left and right follow Apple quartic ease-out; bottom unfolds slightly behind.
-        float e = 1.0 - pow(1.0 - progress, 3.6);
-        float e_bot = pow(e, 1.12);
-
-        float cur_left = lerp(src_rect.x, dst_rect.x, e);
-        float cur_top = lerp(src_rect.y, dst_rect.y, e);
-        float cur_right = lerp(src_rect.x + src_rect.z, dst_rect.x + dst_rect.z, e);
-        float cur_bottom = lerp(src_rect.y + src_rect.w, dst_rect.y + dst_rect.w, e_bot);
-
-        world = float2(lerp(cur_left, cur_right, u), lerp(cur_top, cur_bottom, v));
+        // Mode 4: Critically-Damped Spring Maximize / Unmaximize.
+        // All four edges move cohesively on the same spring curve (no initial snap, no vertical shear).
+        float e = scale_spring(progress);
+        float4 r = lerp(src_rect, dst_rect, e);
+        world = r.xy + float2(u, v) * r.zw;
     }
 
     float2 rel = (world - viewport.xy) * extra.xy;

@@ -1,0 +1,473 @@
+//! Takes the picture of another app's title bar and asks it what is where.
+//!
+//! It waits for the app, so it runs on a thread of its own: an app that hangs holds up that
+//! thread and nothing else.
+
+use std::time::{Duration, Instant};
+
+use shell_core::ScreenRect;
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
+    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+};
+use windows::core::Interface;
+
+use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
+use crate::gdi_dib::DibSurface;
+use super::strip::Reach;
+use crate::window_query::{alive, class_name, frame_rect, window_rect};
+
+/// How long one answer is waited for.
+const ANSWER_MS: u32 = 120;
+/// How long an app may be busy, as it starts or works on something, and still be waited for.
+const BUSY_FOR: Duration = Duration::from_secs(120);
+/// Draws what the window composes on the GPU too (`PW_RENDERFULLCONTENT`).
+const FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+
+/// What one look at a window gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Probe {
+    pub frame: ScreenRect,
+    pub reading: Reading,
+    /// Windows draws this bar, not the app.
+    pub standard: bool,
+    /// Windows or the app said where its buttons are: they were not only seen.
+    pub told: bool,
+    /// Free stretches of the bar that drag the window, from its left end.
+    pub grips: Vec<(i32, i32)>,
+    /// The app has a menu of its own in the bar, which only follows the real pointer.
+    pub menu: bool,
+}
+
+/// What is shown now, to be kept where the new look says nearly the same.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shown {
+    pub cut: i32,
+    pub middle: i32,
+    pub height: i32,
+    pub across: Option<i32>,
+    pub tabs: bool,
+}
+
+/// What one look at a window came to.
+#[derive(Debug)]
+pub(super) enum Look {
+    /// Nothing to see yet, or no buttons to put on the left.
+    Nothing,
+    /// The app has its buttons on the left already: it is left alone.
+    Own,
+    Bar(Box<Probe>),
+    /// Something of the app's came over the bar, from here to the right: a palette, a search.
+    /// With the colours the bar has at its left end by then.
+    Covered(i32, Option<Vec<u32>>),
+}
+
+/// Started once on a thread that asks apps through COM, and ended with it.
+pub(super) struct Com(bool);
+
+impl Com {
+    pub fn start() -> Self {
+        // SAFETY: Ended on the same thread, when dropped.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Pairs with the start.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// How far down the screen the text cursor in `hwnd` is. Waits for the app.
+pub(super) fn caret_top(hwnd: HWND, _com: &Com) -> Option<i32> {
+    // SAFETY: Plain reads, through an object released before COM ends on this thread.
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut found = std::ptr::null_mut();
+        let id = OBJID_CARET.0 as u32;
+        AccessibleObjectFromWindow(hwnd, id, &IAccessible::IID, &mut found).ok()?;
+        let caret = (!found.is_null()).then(|| IAccessible::from_raw(found))?;
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        let whole = VARIANT::from(0i32);
+        caret
+            .accLocation(&mut x, &mut y, &mut w, &mut h, &whole)
+            .ok()?;
+        (h > 0).then_some(y + h / 2)
+    }
+}
+
+/// What `hwnd` says is at a place of the screen. `None` when it does not answer in time, or is
+/// out of reach (an app that runs as administrator).
+pub(super) fn hit(hwnd: HWND, x: i32, y: i32) -> Option<u32> {
+    let place = ((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF);
+    let mut answer = 0usize;
+    // SAFETY: A bounded question with no pointers but the answer's.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(place as i32 as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            ANSWER_MS,
+            Some(&mut answer),
+        )
+    };
+    (sent.0 != 0).then_some(answer as u32)
+}
+
+/// Whether a hit there drags the window.
+pub(super) fn drags(hit: u32) -> bool {
+    hit == HTCAPTION || hit == HTTOP
+}
+
+fn is_button(hit: u32) -> bool {
+    matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
+}
+
+/// The strip of `hwnd` that is at most `height` tall, from its visible top left corner.
+fn picture(hwnd: HWND, window: ScreenRect, frame: ScreenRect, height: i32) -> Option<Picture> {
+    let (dx, dy) = (frame.x - window.x, frame.y - window.y);
+    let height = height.min(window.height - dy);
+    if dx < 0 || dy < 0 || height <= 0 || dx + frame.width > window.width {
+        return None;
+    }
+    // Only its top is kept: the rest is drawn outside of the bitmap.
+    let mut dib = DibSurface::new(window.width as u32, (dy + height) as u32).ok()?;
+    // SAFETY: The window draws itself into our bitmap.
+    if !unsafe { PrintWindow(hwnd, dib.mem_dc(), FULL_CONTENT) }.as_bool() {
+        return None;
+    }
+    let stride = window.width as usize;
+    let all = dib.pixels_mut();
+    let mut pixels = Vec::with_capacity((frame.width * height) as usize);
+    for y in dy..dy + height {
+        let start = y as usize * stride + dx as usize;
+        pixels.extend_from_slice(&all[start..start + frame.width as usize]);
+    }
+    Some(Picture {
+        pixels,
+        width: frame.width,
+        height,
+    })
+}
+
+/// Where a bar that Windows draws ends: at the app's own content, which is never the strip's to
+/// cover, or at the end of its buttons when a menu is in between.
+fn end_of_standard(buttons: i32, content: i32, near: i32) -> i32 {
+    if content - buttons <= near { content } else { buttons }
+}
+
+/// What the window and Windows say of its buttons.
+fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option<Told> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let mut bounds = RECT::default();
+    // SAFETY: Reads one rectangle of the window's frame.
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&raw mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    let by_windows = (bounds.right - bounds.left > px(40.0) && bounds.bottom > bounds.top)
+        .then(|| {
+            // From the edge of the window, which is off the screen when it is maximized.
+            let (left, bottom) = (window.x + bounds.left, window.y + bounds.bottom);
+            (left - frame.x, bottom - frame.y)
+        });
+
+    // SAFETY: Plain read.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let many = style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0;
+    let mut client = POINT::default();
+    // SAFETY: Plain read.
+    let _ = unsafe { ClientToScreen(hwnd, &mut client) };
+    if client.y - frame.y >= px(20.0) {
+        let (left, bottom) = by_windows?;
+        return Some(Told {
+            buttons: Some((left, end_of_standard(bottom, client.y - frame.y, px(4.0)))),
+            exact: false,
+            standard: true,
+            many,
+        });
+    }
+
+    // One that does not answer is not asked again for every point.
+    hit(hwnd, frame.x + frame.width / 2, frame.y + px(10.0))?;
+    let at = |x: i32, y: i32| hit(hwnd, frame.x + x, frame.y + y).is_some_and(is_button);
+    let from = (frame.width - px(230.0)).max(0);
+    for row in [10.0, 18.0, 6.0, 26.0].map(px) {
+        let Some(mut left) = (from..frame.width)
+            .step_by(px(6.0).max(1) as usize)
+            .find(|&x| at(x, row))
+        else {
+            continue;
+        };
+        while left > 0 && at(left - 1, row) {
+            left -= 1;
+        }
+        let close = frame.width - px(20.0);
+        let mut bottom = row;
+        while bottom < px(120.0) && at(close, bottom) {
+            bottom += 1;
+        }
+        if bottom > px(20.0) {
+            return Some(Told {
+                buttons: Some((left, bottom)),
+                exact: true,
+                standard: false,
+                many,
+            });
+        }
+    }
+    Some(Told {
+        buttons: by_windows,
+        exact: false,
+        standard: false,
+        many,
+    })
+}
+
+/// Whether the app has a menu open.
+pub(super) fn in_menu(hwnd: HWND) -> bool {
+    let mut about = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Plain reads into a structure of the size it says.
+    let read = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &raw mut about) };
+    read.is_ok() && (about.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+}
+
+/// Whether a menu at `menu` is one of the bar's: right below it, and not just opened somewhere.
+pub(super) fn hangs_from_bar(menu: ScreenRect, frame: ScreenRect, height: i32, scale: f32) -> bool {
+    let below = menu.y - (frame.y + height);
+    below.abs() <= (8.0 * scale).round() as i32 && menu.x < frame.right() && menu.right() > frame.x
+}
+
+/// Whether an app takes messages right now.
+pub(super) fn answers(hwnd: HWND) -> bool {
+    let mut answer = 0usize;
+    let (nothing, flags) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG | SMTO_BLOCK);
+    // SAFETY: A bounded question with no pointers but the answer's.
+    let sent = unsafe {
+        SendMessageTimeoutW(hwnd, WM_NULL, nothing.0, nothing.1, flags, 60, Some(&mut answer))
+    };
+    sent.0 != 0
+}
+
+/// Waits for an app that is busy, as one that is starting is, until it answers again. `None` when it
+/// does not for long, or is gone; otherwise whether there was anything to wait for.
+pub(super) fn wait_for(hwnd: HWND) -> Option<bool> {
+    let until = Instant::now() + BUSY_FOR;
+    for turn in 0.. {
+        let mut answer = 0usize;
+        let timeout = if turn == 0 { ANSWER_MS } else { 1000 };
+        // SAFETY: A bounded question with no pointers but the answer's. It is waited for also when
+        // Windows takes the app for hung, in a thread with nothing else to do.
+        let sent = unsafe {
+            let (message, flags) = (WM_NULL, SMTO_BLOCK);
+            SendMessageTimeoutW(hwnd, message, WPARAM(0), LPARAM(0), flags, timeout, Some(&mut answer))
+        };
+        if sent.0 != 0 {
+            return Some(turn > 0);
+        }
+        // SAFETY: Reads why.
+        let refused = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        if refused || !alive(hwnd) || Instant::now() > until {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether the app has a menu of its own drawn in its bar, as far as `to`. It opens under the real
+/// pointer and follows it from one name to the next, where the app has them: for as long as it is
+/// open, the bar has to be there too.
+fn has_menu(hwnd: HWND, frame: ScreenRect, row: i32, to: i32, scale: f32) -> bool {
+    let step = (14.0 * scale).round().max(1.0) as usize;
+    (0..to)
+        .step_by(step)
+        .map_while(|x| hit(hwnd, frame.x + x, row))
+        .any(|what| what == HTMENU)
+}
+
+/// Looks at the bar of `hwnd`. What is `shown` of it now is kept if it still fits.
+pub(super) fn look(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Look {
+    look_at(hwnd, shift, scale, shown).unwrap_or(Look::Nothing)
+}
+
+fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<Look> {
+    // SAFETY: Plain read.
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return None;
+    }
+    let (window, frame) = (window_rect(hwnd)?, frame_rect(hwnd)?);
+    let told = told(hwnd, window, frame, scale)?;
+    let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
+    if !told.standard && has_own_lights(&picture, scale) {
+        return Some(Look::Own);
+    }
+    if let Some(shown) = shown.filter(|_| !told.standard)
+        && let Some(from) = across(&picture, shown.height, scale)
+        && shown.across.is_none_or(|known| (known - from).abs() > 2)
+    {
+        let ink = left_ink(&picture, shown.height, scale);
+        return Some(Look::Covered(from, ink));
+    }
+    let row = frame.y
+        + told
+            .buttons
+            .map_or((16.0 * scale) as i32, |(_, bottom)| bottom / 2);
+    let menu = !told.standard && Reach::of(&class_name(hwnd)) == Reach::Automation && {
+        let to = told.buttons.map_or(frame.width, |(left, _)| left);
+        has_menu(hwnd, frame, row, to.min((520.0 * scale) as i32), scale)
+    };
+    let dragged = |x: i32| {
+        if told.standard {
+            return Some(true);
+        }
+        hit(hwnd, frame.x + x, row).map(drags)
+    };
+    let kept = shown.map(|shown| shown.cut);
+    let mut reading = read(&picture, told, shift, scale, kept, dragged)?;
+    // Another title in a tab has its middle a pixel off: the lights do not hop for that.
+    if let Some(shown) = shown
+        && shown.height == reading.height
+        && (shown.middle - reading.middle).abs() <= 2
+    {
+        reading.middle = shown.middle;
+    }
+    // The crosses of narrow tabs go: it is a bar with tabs all the same.
+    if shown.is_some_and(|shown| shown.tabs) && !reading.is_blank() {
+        reading.tabs = true;
+        reading.room = Room::Whole;
+    }
+    let free_from = reading.cut() + shift;
+    let grips = reading
+        .plain()
+        .iter()
+        .map(|&(from, to)| (from.max(free_from), to))
+        .filter(|&(from, to)| {
+            to - from > 8
+                && [from + 2, (from + to) / 2, to - 3]
+                    .iter()
+                    .all(|&x| dragged(x) == Some(true))
+        })
+        .collect();
+    Some(Look::Bar(Box::new(Probe {
+        frame,
+        reading,
+        standard: told.standard,
+        told: told.standard || told.exact,
+        grips,
+        menu,
+    })))
+}
+
+/// What the probe found in words, and the bar before and after in one picture.
+#[cfg(test)]
+pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, Vec<u8>) {
+    use super::paint;
+
+    let (window, frame) = (window_rect(hwnd).unwrap(), frame_rect(hwnd).unwrap());
+    let told = told(hwnd, window, frame, scale);
+    let before = picture(hwnd, window, frame, 60).unwrap();
+    let (w, h) = (before.width, before.height);
+    let mut after = before.pixels.clone();
+    let look = look(hwnd, shift, scale, None);
+    let other = format!("{look:?}").chars().take(20).collect::<String>();
+    let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
+    let words = probe.as_ref().map_or_else(
+        || format!("nothing: {other}, told {told:?}"),
+        |probe| {
+            let r = &probe.reading;
+            format!(
+                "{}x{} middle {} buttons {} room {:?} across {:?} told {told:?}",
+                r.width, r.height, r.middle, r.buttons, r.room, r.across
+            )
+        },
+    );
+    if let Some(probe) = &probe {
+        let r = &probe.reading;
+        let cut = r.cut();
+        let lights = paint::lights(
+            (shift, r.height),
+            &paint::lights_layout(r.middle, scale),
+            &mako_chrome::WindowChromeState::new(mako_chrome::WindowCapabilities {
+                closable: true,
+                minimizable: true,
+                maximizable: true,
+                resizable: true,
+            }),
+            &mako_chrome::ChromeAnimation::default().snapshot(),
+            paint::is_dark(&r.left_ink),
+            &mut mako_chrome::TrafficLightRasterCache::new(),
+        );
+        for y in 0..r.height.min(h) {
+            let row = (y * w) as usize;
+            for x in r.buttons.max(cut + shift)..w {
+                after[row + x as usize] = r.right_ink[y as usize];
+            }
+            for x in 0..(cut + shift).min(w) {
+                after[row + x as usize] = r.left_ink[y as usize];
+            }
+            for x in 2..cut.min(w - shift) {
+                after[row + (x + shift) as usize] = before.pixels[row + x as usize];
+            }
+            for x in 0..shift {
+                let light = lights[(y * shift + x) as usize];
+                let under = &mut after[row + x as usize];
+                let left = 255 - (light >> 24);
+                *under = [0, 8, 16]
+                    .map(|at| (((light >> at) & 255) + ((*under >> at) & 255) * left / 255).min(255) << at)
+                    .iter()
+                    .sum();
+            }
+        }
+    }
+    let all = before.pixels.iter().chain(&after);
+    let rgb = all.flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    (words, w, h * 2, rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_menu_of_the_bar_is_told_from_one_opened_elsewhere() {
+        let frame = ScreenRect::new(0, 28, 1920, 1052);
+        let menu = |x, y| hangs_from_bar(ScreenRect::new(x, y, 690, 528), frame, 31, 1.0);
+        assert!(menu(31, 55));
+        assert!(menu(31, 60));
+        assert!(!menu(31, 300), "at the pointer, in the app");
+        assert!(!menu(2000, 55), "of a window beside it");
+    }
+
+    #[test]
+    fn a_standard_bar_ends_at_what_is_the_apps() {
+        assert_eq!(end_of_standard(22, 23, 4), 23, "maximized");
+        assert_eq!(end_of_standard(30, 31, 4), 31);
+        assert_eq!(end_of_standard(30, 23, 4), 23, "never over the app");
+        assert_eq!(end_of_standard(30, 51, 4), 30, "a menu is below it");
+    }
+}

@@ -2451,7 +2451,21 @@ pub fn shutdown_system() {
         .spawn();
 }
 
+pub fn sign_out() {
+    let _ = Command::new("shutdown")
+        .args(["/l"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 pub fn open_shell_target(target: &str) {
+    if crate::elevation::is_elevated() {
+        let target = target.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("mako-open-target".into())
+            .spawn(move || crate::elevation::open_as_user(&target, ""));
+        return;
+    }
     let wide = to_wide_null(target);
     // SAFETY: Standard `ShellExecuteW` open verb on user-requested URI, app, or file path.
     unsafe {
@@ -2524,7 +2538,7 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
     let mut seen_targets: HashSet<String> = HashSet::new();
 
     // 1. Pinned Dock apps first (fast & always relevant, with localized Mako companion names).
-    for pin in pinned {
+    for pin in pinned.iter().filter(|pin| !pin.is_launcher()) {
         let title = localized_pinned_title(pin, lang);
         let key = normalized_app_title_key(&title);
         let raw_key = normalized_app_title_key(&pin.name);
@@ -2719,6 +2733,7 @@ fn collect_apps_folder_entries(
         // Listed already or not: its counts of use are kept under this id.
         crate::launcher::usage::app_is_named(aumid_trimmed, trimmed);
         if seen_targets.contains(&target_key) || !seen_titles.insert(lower) {
+            spell_as_the_app(out, trimmed);
             continue;
         }
         seen_targets.insert(target_key);
@@ -2728,6 +2743,21 @@ fn collect_apps_folder_entries(
             subtitle: subtitle.to_string(),
             target: format!(r"shell:AppsFolder\{aumid_trimmed}"),
         });
+    }
+}
+
+/// An app already in the list under the same name is written as the installed one writes it: a
+/// shortcut made by hand may be called "Chatgpt".
+fn spell_as_the_app(items: &mut [SpotlightItem], name: &str) {
+    let key = normalized_app_title_key(name);
+    let capitals = |text: &str| text.chars().filter(|letter| letter.is_uppercase()).count();
+    let listed = items
+        .iter_mut()
+        .find(|item| item.kind == SpotlightItemKind::App && normalized_app_title_key(&item.title) == key);
+    if let Some(item) = listed
+        && capitals(name) > capitals(&item.title)
+    {
+        item.title = name.to_string();
     }
 }
 

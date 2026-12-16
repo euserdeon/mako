@@ -51,7 +51,7 @@ impl CalendarDataLock {
     pub(crate) fn acquire() -> Option<Self> {
         let wide = to_wide_null(CALENDAR_DATA_WRITE_MUTEX);
         // SAFETY: `wide` is a valid NUL-terminated UTF-16 mutex name.
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        let handle = unsafe { CreateMutexW(crate::elevation::for_the_user(), false, PCWSTR(wide.as_ptr())) }.ok()?;
         // SAFETY: `handle` is a valid mutex handle owned by this function.
         let wait = unsafe { WaitForSingleObject(handle, DATA_LOCK_TIMEOUT_MS) };
         let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;

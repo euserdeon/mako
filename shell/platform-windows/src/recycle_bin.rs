@@ -65,6 +65,10 @@ pub fn spawn_open_recycle_bin() {
         .name("mako-open-trash".into())
         .stack_size(256 * 1024)
         .spawn(|| {
+            if crate::elevation::is_elevated() {
+                let _ = crate::elevation::open_as_user("explorer.exe", "shell:RecycleBinFolder");
+                return;
+            }
             let _com = ComStaGuard::init();
             // SAFETY: Static wide literals stay valid across the synchronous `ShellExecuteW` call.
             let _ = unsafe {

@@ -129,6 +129,37 @@ impl Pictures {
         ))
     }
 
+    /// Copies `picture` to `rect`, or draws it in local `(0, 0)` coordinates, caches it, and
+    /// copies it so integer-pixel scrolling never drifts by a floating-point ULP.
+    fn draw_or_put(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        picture: Picture,
+        rect: RectF,
+        paint: impl FnOnce(&mut Canvas<'_>, RectF),
+    ) {
+        let Some(at) = Self::place(rect) else {
+            paint(canvas, rect);
+            return;
+        };
+        if self.put(canvas, picture, rect) {
+            return;
+        }
+        let (w, h) = (at.width.max(0) as usize, at.height.max(0) as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut pixels = vec![straight_to_premul(self.look.0); w * h];
+        let local_rect = RectF::new(0.0, 0.0, w as f32, h as f32);
+        {
+            let mut local = Canvas::new(&mut pixels, w, h);
+            paint(&mut local, local_rect);
+        }
+        self.kept.retain(|(id, ..)| *id != picture);
+        self.kept.push((picture, at, pixels));
+        let _ = self.put(canvas, picture, rect);
+    }
+
     /// Copies `picture` to `rect`, or returns `false` for it to be drawn.
     fn put(&self, canvas: &mut Canvas<'_>, picture: Picture, rect: RectF) -> bool {
         let Some(at) = Self::place(rect) else {
@@ -150,21 +181,6 @@ impl Pictures {
             canvas.pixels[to..to + width].copy_from_slice(&pixels[from..from + width]);
         }
         true
-    }
-
-    /// Keeps `picture`, just drawn at `rect`, if all of it was.
-    fn keep(&mut self, canvas: &Canvas<'_>, picture: Picture, rect: RectF) {
-        let region = RenderClip::from_rect_f(rect);
-        let Some(at) = Self::place(rect).filter(|_| canvas.clip.intersect(region) == region) else {
-            return;
-        };
-        let mut pixels = Vec::with_capacity((at.width * at.height) as usize);
-        for y in at.y..at.bottom() {
-            let from = y as usize * canvas.width + at.x as usize;
-            pixels.extend_from_slice(&canvas.pixels[from..from + at.width as usize]);
-        }
-        self.kept.retain(|(id, ..)| *id != picture);
-        self.kept.push((picture, at, pixels));
     }
 }
 
@@ -947,16 +963,12 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let radius = (9.0 * s).round();
         let picture = Picture::Tile(choice.control);
-        if !self.pictures.put(canvas, picture, choice.tile) {
-            draw_desktop_thumbnail(canvas, choice.tile, theme, s);
-            canvas.round_corners(
-                choice.tile,
-                radius,
-                straight_to_premul(palette.card),
-            );
-            canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
-            self.pictures.keep(canvas, picture, choice.tile);
-        }
+        self.pictures
+            .draw_or_put(canvas, picture, choice.tile, |local, tile| {
+                draw_desktop_thumbnail(local, tile, theme, s);
+                local.round_corners(tile, radius, straight_to_premul(palette.card));
+                local.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
+            });
         // The ring goes on after the corner mask, which would otherwise paint over the ring
         // where it crosses the tile's square bounding-box corners.
         draw_thumbnail_ring(
@@ -995,11 +1007,12 @@ impl Scene {
         s: f32,
     ) {
         let radius = (12.0 * s).round();
-        if !self.pictures.put(canvas, Picture::Photo, rect) {
-            canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
-            canvas.blit_bitmap(&self.lake, rect, 1.0);
-            self.pictures.keep(canvas, Picture::Photo, rect);
-        }
+        let lake = &self.lake;
+        self.pictures
+            .draw_or_put(canvas, Picture::Photo, rect, |local, area| {
+                local.fill_rounded_rect(area, radius, 0xFF_38464B);
+                local.blit_bitmap(lake, area, 1.0);
+            });
 
         let profile = view.appearance.glass;
         let mode = view.appearance.glass_mode(view.os_dark);
@@ -1114,10 +1127,11 @@ impl Scene {
         let tile = choice.tile;
         let radius = (11.0 * s).round();
         let picture = Picture::Tile(choice.control);
-        if !self.pictures.put(canvas, picture, tile) {
-            self.draw_mode_picture(canvas, mode, tile, radius, palette, s);
-            self.pictures.keep(canvas, picture, tile);
-        }
+        let lake = &self.lake;
+        self.pictures
+            .draw_or_put(canvas, picture, tile, |local, area| {
+                Self::draw_mode_picture(lake, local, mode, area, radius, palette, s);
+            });
         draw_thumbnail_ring(
             canvas,
             tile,
@@ -1146,7 +1160,7 @@ impl Scene {
     }
 
     fn draw_mode_picture(
-        &self,
+        lake: &IconBitmap,
         canvas: &mut Canvas<'_>,
         mode: GlassMode,
         tile: RectF,
@@ -1156,7 +1170,7 @@ impl Scene {
     ) {
         // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
         canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
-        canvas.blit_bitmap(&self.lake, tile, 1.0);
+        canvas.blit_bitmap(lake, tile, 1.0);
         let bar = RectF::new(tile.x, tile.y, tile.width, (6.0 * s).round());
         let dock_w = (tile.width * 0.62).round();
         let dock = RectF::new(
@@ -1395,6 +1409,33 @@ impl Scene {
         }
     }
 
+    /// A small capsule with a word after a title, where there is room for it.
+    fn draw_badge(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        word: &str,
+        x: f32,
+        line: RectF,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let size = (9.5 * s).round();
+        let width = self.text.measure_width(word, FontFace::Semibold, size) + 12.0 * s;
+        if x + width > line.right() {
+            return;
+        }
+        let height = (15.0 * s).round();
+        let capsule = RectF::new(
+            x.round(),
+            (line.center_y() - height * 0.5).round(),
+            width.round(),
+            height,
+        );
+        canvas.fill_rounded_rect(capsule, height * 0.5, with_alpha(palette.blue, 0.18));
+        self.text
+            .draw_text_centered(canvas, word, capsule, FontFace::Semibold, size, palette.blue);
+    }
+
     fn draw_toggle_row(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -1444,6 +1485,19 @@ impl Scene {
             (13.0 * s).round(),
             title_color,
         );
+        if row.control == Control::ToggleWindowButtons {
+            let label_w = self
+                .text
+                .measure_width(row.label, FontFace::Regular, (13.0 * s).round());
+            self.draw_badge(
+                canvas,
+                super::strings_for(&view.appearance).beta,
+                title_rect.x + label_w + 7.0 * s,
+                title_rect,
+                palette,
+                s,
+            );
+        }
         if !row.subtitle.is_empty() {
             self.text.draw_text_in_rect(
                 canvas,

@@ -29,11 +29,10 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, WM_NCHITTEST,
-    WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, s, w};
 
@@ -79,6 +78,15 @@ const RESTORE_MIN_POST_CONFIRM_FRAMES: u8 = 3;
 /// captured and crossfaded in over this long: the genie used the frame from the minimize (with
 /// the caption buttons still lit from the click), and the window would snap to its live look.
 const RESTORE_LIVE_CROSSFADE: Duration = Duration::from_millis(110);
+/// Crisp crossfade window for `ScaleMaximize`/`ScaleUnmaximize` when `LiveSecondary` arrives,
+/// keeping double-exposure minimal while ensuring a seamless pixel-exact handoff at the end.
+const SCALE_CROSSFADE: Duration = Duration::from_millis(60);
+/// How long after it started a window that was maximized or restored is covered for its live
+/// picture to come, which is taken once the app had time to draw itself.
+const SCALE_LIVE_WAIT: Duration = Duration::from_millis(450);
+/// Progress range over which `ScaleMaximize`/`ScaleUnmaximize` blends `old_tex` into `new_tex`:
+/// launches cleanly as `old_tex`, blends during peak spring velocity, and lands 100% crisp `new_tex`.
+const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
 /// How long after the window shows the overlay waits for that fresh frame before handing off
 /// without it.
 const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
@@ -151,7 +159,7 @@ impl AnimKind {
             Self::GenieMinimize | Self::GenieRestore => Duration::from_millis(500),
             Self::ScaleOpen => Duration::from_millis(280),
             Self::ScaleClose => Duration::from_millis(200),
-            Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
+            Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(280),
             // As long as a close, whose fade it mirrors.
             Self::ScaleActivate => Duration::from_millis(200),
         }
@@ -276,6 +284,9 @@ pub(crate) enum HoldWatch {
     /// An app opened from the Dock: a copy of the screen covers where its window will show,
     /// until the worker swaps in the window growing in (or the deadline passes).
     Launch,
+    /// The window is maximized or restored under its picture (`ScaleMaximize`,
+    /// `ScaleUnmaximize`), which goes there once it is.
+    Zoom,
 }
 
 /// Frame 0 held over a window until it acts (see [`ActiveAnimation::hold`]).
@@ -336,6 +347,8 @@ pub(crate) struct RenderFrameReport {
     /// Restored windows that just showed under the overlay: capture a fresh frame of each.
     pub(crate) confirmed_restores: Vec<isize>,
     pub(crate) completed_closes: Vec<isize>,
+    /// Windows just maximized or restored under their picture.
+    pub(crate) zoomed: Vec<isize>,
     /// The Dock icons that windows are going into or coming out of now.
     pub(crate) dock_icons: Vec<ScreenRect>,
 }
@@ -352,6 +365,96 @@ fn restore_live_frame_settled(
         (Some(at), None) => now.saturating_duration_since(at) >= RESTORE_LIVE_WAIT,
         // Not shown yet: only the safety deadline can end it.
         (None, None) => true,
+    }
+}
+
+/// Outcome of checking the live window during an active `ScaleMaximize` or `ScaleUnmaximize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveScaleTarget {
+    /// Keep animating toward `(dst, backdrop)` on the current monitor.
+    Follow { dst: ScreenRect, backdrop: ScreenRect },
+    /// The window disappeared, reversed its maximize state, or moved onto another monitor.
+    Retire,
+}
+
+/// Computes the live target & backdrop rects for an in-flight `ScaleMaximize`/`ScaleUnmaximize`
+/// so dragging a freshly unmaximized window retargets continuously instead of teleporting at end.
+pub(crate) fn live_scale_transition_target(
+    kind: AnimKind,
+    monitor: ScreenRect,
+    alive_visible: bool,
+    zoomed: bool,
+    live_bounds: Option<ScreenRect>,
+) -> LiveScaleTarget {
+    let expected_zoomed = kind == AnimKind::ScaleMaximize;
+    if !alive_visible || zoomed != expected_zoomed {
+        return LiveScaleTarget::Retire;
+    }
+    let Some(rc) = live_bounds.filter(|r| !r.is_empty()) else {
+        return LiveScaleTarget::Retire;
+    };
+    let cx = rc.x + rc.width / 2;
+    let cy = rc.y + rc.height / 2;
+    if !monitor.contains(cx, cy) {
+        return LiveScaleTarget::Retire;
+    }
+    let backdrop = intersection(rc, monitor);
+    LiveScaleTarget::Follow { dst: rc, backdrop }
+}
+
+/// Computes the `[0, 1]` texture blend between `primary_tex` and `secondary_tex`.
+/// For `ScaleMaximize`/`ScaleUnmaximize`, delays blending past the launch phase and caps the
+/// transition to a brisk `SCALE_CROSSFADE` window so mismatched layouts do not ghost across the
+/// full animation while still landing 100% crisp `secondary_tex`.
+fn compute_crossfade_mix(
+    kind: AnimKind,
+    progress: f32,
+    has_secondary: bool,
+    attached_at: Option<Instant>,
+    now: Instant,
+) -> f32 {
+    if !has_secondary {
+        return 0.0;
+    }
+    if matches!(kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+        let motion_mix = smoothstep(
+            SCALE_CROSSFADE_MOTION_RANGE.0,
+            SCALE_CROSSFADE_MOTION_RANGE.1,
+            progress,
+        );
+        return match attached_at {
+            Some(at) => {
+                let dt = now.saturating_duration_since(at).as_secs_f32();
+                smoothstep(0.0, SCALE_CROSSFADE.as_secs_f32(), dt).min(motion_mix)
+            }
+            None => motion_mix,
+        };
+    }
+    match attached_at {
+        Some(at) => {
+            let dt = now.saturating_duration_since(at).as_secs_f32();
+            smoothstep(0.0, RESTORE_LIVE_CROSSFADE.as_secs_f32(), dt)
+        }
+        None => smoothstep(0.15, 0.85, progress),
+    }
+}
+
+/// Whether a finished (`progress >= 1.0`) `ScaleMaximize`/`ScaleUnmaximize` can retire without
+/// popping: if `LiveSecondary` arrived near the end, holds up to `SCALE_CROSSFADE` so the blend
+/// reaches 1.0 before the overlay hides; never stalls if no secondary texture arrived.
+fn should_retire_scale_transition(
+    progress: f32,
+    started_at: Instant,
+    secondary_attached_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if progress < 1.0 {
+        return false;
+    }
+    match secondary_attached_at {
+        Some(at) => now.saturating_duration_since(at) >= SCALE_CROSSFADE,
+        // The app may still be drawing itself at its new size under the picture.
+        None => now.saturating_duration_since(started_at) >= SCALE_LIVE_WAIT,
     }
 }
 
@@ -385,9 +488,32 @@ struct AnimParamsCb {
     hole_rect: [f32; 4],
     /// x, y, w, h (screen px) the glass patch covers inside the hole; w = 0: none.
     patch_rect: [f32; 4],
+    /// u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`.
+    backdrop_uv: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AnimParamsCb>() == 160);
+const _: () = assert!(size_of::<AnimParamsCb>() == 176);
+
+/// Maps `backdrop_rect` into `tex_backdrop`'s normalized UV space:
+/// - `ScaleActivate` (including `HoldWatch::Launch`): `tex_backdrop` covers `backdrop_rect` alone.
+/// - `ScaleOpen` / `ScaleMaximize`: `tex_backdrop` covers `monitor_bounds`, so normalizing against
+///   `monitor_bounds` keeps the backdrop pixel-locked even when `overlay_bounds` spans two monitors.
+fn backdrop_uv_bounds(
+    kind: AnimKind,
+    backdrop_rect: ScreenRect,
+    monitor_bounds: ScreenRect,
+) -> [f32; 4] {
+    if kind == AnimKind::ScaleActivate || monitor_bounds.width <= 0 || monitor_bounds.height <= 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let mw = monitor_bounds.width as f32;
+    let mh = monitor_bounds.height as f32;
+    let u0 = ((backdrop_rect.x - monitor_bounds.x) as f32 / mw).clamp(0.0, 1.0);
+    let v0 = ((backdrop_rect.y - monitor_bounds.y) as f32 / mh).clamp(0.0, 1.0);
+    let u1 = ((backdrop_rect.right() - monitor_bounds.x) as f32 / mw).clamp(0.0, 1.0);
+    let v1 = ((backdrop_rect.bottom() - monitor_bounds.y) as f32 / mh).clamp(0.0, 1.0);
+    [u0, v0, u1, v1]
+}
 
 /// Margin kept clear of a screen copy around the Dock's glass (its edge and shadow).
 const SHELL_GLASS_MARGIN: i32 = 6;
@@ -447,6 +573,16 @@ pub(crate) fn activate_start_rect(window: ScreenRect, maximized: bool) -> Screen
         window.width - 2 * side,
         (h * s0).round() as i32,
     )
+}
+
+/// Mirror of `scale_spring` in `shader.hlsl` (mode 4): critically-damped spring (`omega = 6.2`)
+/// normalized to `[0, 1]`.
+#[cfg(test)]
+fn scale_spring(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    const W: f32 = 6.2;
+    let norm = 1.0 - (1.0 + W) * (-W).exp();
+    (1.0 - (1.0 + W * p) * (-W * p).exp()) / norm
 }
 
 /// What shader mode 5 draws at `progress`: the window's rect (x, y, w, h) and its opacity.
@@ -791,16 +927,13 @@ impl GpuAnimPipeline {
         // (as a clamp guard) shifts every sample by up to half a texel toward the centre, which
         // blurs a window drawn at its own size more and more toward its edges; the sampler
         // already clamps, so the edges need no guard.
-        let crossfade_mix = if anim.secondary_tex.is_some() {
-            if let Some(attached_at) = anim.secondary_attached_at {
-                let dt = now.saturating_duration_since(attached_at).as_secs_f32();
-                smoothstep(0.0, 0.11, dt)
-            } else {
-                smoothstep(0.15, 0.85, progress)
-            }
-        } else {
-            0.0
-        };
+        let crossfade_mix = compute_crossfade_mix(
+            anim.kind,
+            progress,
+            anim.secondary_tex.is_some(),
+            anim.secondary_attached_at,
+            now,
+        );
 
         let cb_data = AnimParamsCb {
             viewport: [overlay_bounds.x as f32, overlay_bounds.y as f32, w, h],
@@ -834,14 +967,7 @@ impl GpuAnimPipeline {
                 anim.backdrop_rect.width.max(0) as f32,
                 anim.backdrop_rect.height.max(0) as f32,
             ],
-            // z: the backdrop texture covers `backdrop_rect` alone (an activation's screen copy)
-            // instead of the whole overlay.
-            extra: [
-                1.0 / w,
-                1.0 / h,
-                if anim.kind == AnimKind::ScaleActivate { 1.0 } else { 0.0 },
-                0.0,
-            ],
+            extra: [1.0 / w, 1.0 / h, 0.0, 0.0],
             // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
             // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
             // Left out, it sees what is really behind it.
@@ -869,6 +995,7 @@ impl GpuAnimPipeline {
                     _ => [0.0; 4],
                 }
             },
+            backdrop_uv: backdrop_uv_bounds(anim.kind, anim.backdrop_rect, anim.monitor_bounds),
         };
 
         let vp = D3D11_VIEWPORT {
@@ -1139,6 +1266,26 @@ impl OverlayRenderer {
             .iter()
             .flatten()
             .any(|a| a.hwnd == hwnd && a.kind == kind)
+    }
+
+    /// Cancels any active animation of `kind` for `hwnd` (e.g. an in-flight `ScaleUnmaximize` when
+    /// the user snaps the window right back to maximized).
+    pub(crate) fn cancel_kind_for(&mut self, hwnd: isize, kind: AnimKind) -> bool {
+        let mut cancelled = false;
+        for slot in &mut self.anims {
+            if slot.as_ref().is_some_and(|a| a.hwnd == hwnd && a.kind == kind) {
+                *slot = None;
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            self.last_present_static = false;
+        }
+        // Nothing may come after it (the window is minimized by then, or full screen).
+        if cancelled && !self.has_active() {
+            self.hide_overlay();
+        }
+        cancelled
     }
 
     /// B5: Promotes an already-running provisional `ScaleClose` when `EVENT_OBJECT_DESTROY` arrives,
@@ -1608,8 +1755,32 @@ impl OverlayRenderer {
                 }
             }
 
+            // 1b. A window zoomed under its picture: nothing moves until the app has done it.
+            if let Some(hold) = anim.hold.filter(|hold| hold.watch == HoldWatch::Zoom) {
+                let hwnd = HWND(anim.hwnd as *mut c_void);
+                // SAFETY: Read-only state queries.
+                let (there, zoomed) = unsafe {
+                    let there = IsWindow(Some(hwnd)).as_bool()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool();
+                    (there, IsZoomed(hwnd).as_bool())
+                };
+                if there && zoomed == (anim.kind == AnimKind::ScaleMaximize) {
+                    anim.hold = None;
+                    state_changed = true;
+                    report.zoomed.push(anim.hwnd);
+                } else if !there || now >= hold.deadline {
+                    genie_log(&format!("genie: zoom of hwnd={:#x} dropped: it stayed", anim.hwnd));
+                    *slot = None;
+                    state_changed = true;
+                    continue;
+                }
+                anim.started = true;
+                anim.started_at = now;
+            }
+
             // 1b'. A caption-button animation waits on frame 0 until the window really goes.
-            if let Some(hold) = anim.hold {
+            if let Some(hold) = anim.hold.filter(|hold| hold.watch != HoldWatch::Zoom) {
                 let hwnd = HWND(anim.hwnd as *mut c_void);
                 // SAFETY: Read-only state queries.
                 let alive = unsafe { IsWindow(Some(hwnd)) }.as_bool();
@@ -1654,6 +1825,47 @@ impl OverlayRenderer {
                 }
                 anim.started = true;
                 anim.started_at = now;
+            }
+
+            // 1b''. Retarget `ScaleMaximize`/`ScaleUnmaximize` live to the real window's current
+            // bounds so dragging a freshly unmaximized window follows the pointer with zero teleport.
+            if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize)
+                && anim.hold.is_none()
+            {
+                let hwnd = HWND(anim.hwnd as *mut c_void);
+                // SAFETY: Read-only live state queries on the animating HWND.
+                let alive_visible = unsafe {
+                    IsWindow(Some(hwnd)).as_bool()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                } && !is_window_cloaked(hwnd);
+                // SAFETY: Read-only maximized state query when window is alive.
+                let zoomed = alive_visible && unsafe { IsZoomed(hwnd) }.as_bool();
+                let live_bounds = if alive_visible {
+                    extended_frame_bounds(hwnd)
+                } else {
+                    None
+                };
+                match live_scale_transition_target(
+                    anim.kind,
+                    anim.monitor_bounds,
+                    alive_visible,
+                    zoomed,
+                    live_bounds,
+                ) {
+                    LiveScaleTarget::Follow { dst, backdrop } => {
+                        if anim.dst_rect != dst || anim.backdrop_rect != backdrop {
+                            anim.dst_rect = dst;
+                            anim.backdrop_rect = backdrop;
+                            state_changed = true;
+                        }
+                    }
+                    LiveScaleTarget::Retire => {
+                        *slot = None;
+                        state_changed = true;
+                        continue;
+                    }
+                }
             }
 
             // 1c. Anchor `started_at = now` on the very first actually drawn frame (Frame 0 = 0.0).
@@ -1729,6 +1941,18 @@ impl OverlayRenderer {
                         *slot = None;
                         continue;
                     }
+                }
+            } else if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+                let (started, attached) = (anim.started_at, anim.secondary_attached_at);
+                if should_retire_scale_transition(progress, started, attached, now) {
+                    genie_log(&format!(
+                        "genie: {:?} hwnd={:#x} done after {}",
+                        anim.kind,
+                        anim.hwnd,
+                        take_present_stats()
+                    ));
+                    *slot = None;
+                    continue;
                 }
             } else if progress >= 1.0 {
                 genie_log(&format!(
@@ -1872,6 +2096,7 @@ impl OverlayRenderer {
     /// can never fall behind normal app windows, then tucks it right behind the Docks that show
     /// on its displays.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
+        crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
         // SAFETY: Positions click-through overlay without stealing activation.
         unsafe {
             let _ = SetWindowPos(
@@ -1913,6 +2138,7 @@ impl OverlayRenderer {
             }
             // SAFETY: Hides overlay so MPO and DWM bypass it with 0% overhead at rest.
             let _ = unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE) };
+            crate::title_strip::set_animation_over(None);
             self.visible = false;
             self.hidden_at = Some(Instant::now());
         }
@@ -2131,6 +2357,122 @@ mod tests {
         // A maximized window moves less.
         let maxed = activate_start_rect(window, true);
         assert!(maxed.width > start.width);
+    }
+
+    #[test]
+    fn live_scale_transition_retargets_on_same_monitor_and_retires_on_state_or_monitor_change() {
+        let monitor = ScreenRect::new(0, 0, 1920, 1080);
+        let dragged = ScreenRect::new(900, 120, 800, 600);
+        let edge_drag = ScreenRect::new(1400, 120, 800, 600);
+        let other_monitor = ScreenRect::new(1980, 120, 800, 600);
+
+        // Dragged within the monitor: follows exact bounds and clips backdrop to monitor.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(dragged)),
+            LiveScaleTarget::Follow {
+                dst: dragged,
+                backdrop: dragged,
+            }
+        );
+        // Dragged partially past the right edge (center still on monitor): follows and clips backdrop.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(edge_drag)),
+            LiveScaleTarget::Follow {
+                dst: edge_drag,
+                backdrop: ScreenRect::new(1400, 120, 520, 600),
+            }
+        );
+        // Dragged onto another monitor: retires cleanly instead of clipping across displays.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(other_monitor)),
+            LiveScaleTarget::Retire
+        );
+        // Re-maximized mid-unmaximize: retires immediately.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, true, Some(monitor)),
+            LiveScaleTarget::Retire
+        );
+        // Unmaximized mid-maximize or hidden/minimized: retires immediately.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleMaximize, monitor, true, false, Some(dragged)),
+            LiveScaleTarget::Retire
+        );
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, false, false, Some(dragged)),
+            LiveScaleTarget::Retire
+        );
+    }
+
+    #[test]
+    fn scale_maximize_spring_launches_smoothly_without_overshoot_or_jumps() {
+        assert_eq!(scale_spring(0.0), 0.0);
+        assert!((scale_spring(1.0) - 1.0).abs() < 1e-6);
+        // Smooth initial acceleration (zero velocity at t=0, no abrupt ease-out slam).
+        assert!(scale_spring(0.10) < 0.20, "launch too abrupt: {}", scale_spring(0.10));
+        // Soft landing into final bounds.
+        assert!(scale_spring(0.90) > 0.98, "landing too abrupt: {}", scale_spring(0.90));
+
+        // Strictly monotonic with bounded step size at 60 Hz (~17 frames over 280 ms).
+        let frames = 17;
+        let mut prev = 0.0f32;
+        for i in 1..=frames {
+            let v = scale_spring(i as f32 / frames as f32);
+            let step = v - prev;
+            assert!(step > 0.0, "must advance monotonically at frame {i}");
+            assert!(v <= 1.0001, "must not overshoot monitor bounds: {v}");
+            assert!(step < 0.16, "frame step too harsh at frame {i}: {step}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn scale_crossfade_avoids_early_ghosting_and_holds_briefly_for_late_secondary() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Early secondary attach: stays pure `primary_tex` during launch (p <= 0.22),
+        // blends during peak velocity, and lands 100% crisp `secondary_tex` by p >= 0.72.
+        let early = Some(t0 + ms(20));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleMaximize, 0.15, true, early, t0 + ms(45)),
+            0.0
+        );
+        let mid = compute_crossfade_mix(AnimKind::ScaleMaximize, 0.47, true, early, t0 + ms(130));
+        assert!(mid > 0.4 && mid < 0.6, "expected mid-blend at peak velocity, got {mid}");
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleMaximize, 0.75, true, early, t0 + ms(210)),
+            1.0
+        );
+        // Settled long before p = 1.0 -> retires immediately with zero extra hold.
+        assert!(should_retire_scale_transition(1.0, t0, early, t0 + ms(280)));
+
+        // Late secondary attach (at 250 ms): starts smoothly at 0.0 (no snap), holds at p = 1.0
+        // until the 60 ms crossfade completes, then retires cleanly.
+        let late = Some(t0 + ms(250));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleUnmaximize, 0.90, true, late, t0 + ms(250)),
+            0.0
+        );
+        assert!(!should_retire_scale_transition(1.0, t0, late, t0 + ms(280)));
+        assert!(should_retire_scale_transition(1.0, t0, late, t0 + ms(310)));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleUnmaximize, 1.0, true, late, t0 + ms(310)),
+            1.0
+        );
+
+        // Missing secondary texture: retires immediately at p = 1.0 (never stalls / 0% idle GPU).
+        assert!(!should_retire_scale_transition(1.0, t0, None, t0 + ms(280)), "its live picture may come");
+        assert!(should_retire_scale_transition(1.0, t0, None, t0 + ms(450)));
+
+        // GenieRestore keeps its own 110 ms crossfade unaffected.
+        let restore_mid = compute_crossfade_mix(
+            AnimKind::GenieRestore,
+            1.0,
+            true,
+            Some(t0),
+            t0 + ms(55),
+        );
+        assert!((restore_mid - 0.5).abs() < 0.05, "restore mid={restore_mid}");
     }
 
     #[test]
@@ -2855,6 +3197,58 @@ mod tests {
     }
 
     #[test]
+    fn scale_unmaximize_masks_real_window_with_excluded_backdrop() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        let context = dcomp.immediate_context().clone();
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(0, 0, 120, 100);
+        let src = overlay;
+        let dst = ScreenRect::new(50, 30, 50, 40);
+        // Premultiplied ~50% translucent window (e.g. Liquid Glass) over opaque green backdrop.
+        let win_tex = test_texture(device, 50, 40, &[0x8040_2010; 50 * 40]);
+        let bg_tex = test_texture(device, 120, 100, &[0xFF10_9020; 120 * 100]);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x2222,
+            kind: AnimKind::ScaleUnmaximize,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleUnmaximize.duration(),
+            monitor_bounds: overlay,
+            src_rect: src,
+            dst_rect: dst,
+            primary_tex: win_tex,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(bg_tex),
+            backdrop_rect: dst,
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
+        // Inside `dst`/`backdrop_rect`, alpha must be fully opaque (0xFF) so the real window
+        // underneath can never bleed through a translucent window quad.
+        let inside = pixels[(50 * overlay.width + 75) as usize];
+        assert_eq!(inside >> 24, 0xFF, "backdrop must keep real window fully masked: {inside:#010x}");
+        // Outside both `cur_rect` and `backdrop_rect`, overlay remains transparent.
+        let outside = pixels[(10 * overlay.width + 10) as usize];
+        assert_eq!(outside, 0x0000_0000, "area outside animation must stay transparent");
+    }
+
+    #[test]
     fn cached_rtv_survives_presents_and_resizes_cleanly() {
         let Some(mut renderer) = OverlayRenderer::new() else {
             return;
@@ -2910,6 +3304,81 @@ mod tests {
         renderer.cancel_all();
         assert!(renderer.surface_rtv.is_none());
         assert!(renderer.surface.is_none());
+    }
+
+    #[test]
+    fn monitor_backdrop_uvs_stay_pixel_locked_when_overlay_spans_multiple_monitors() {
+        let mon_left = ScreenRect::new(-64, 0, 64, 48);
+        let mon_right = ScreenRect::new(0, 0, 64, 48);
+        let overlay = union_screen_rects(mon_left, mon_right);
+        let patch = ScreenRect::new(8, 12, 48, 28);
+
+        assert_eq!(
+            backdrop_uv_bounds(AnimKind::ScaleActivate, patch, mon_right),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        let uvs = backdrop_uv_bounds(AnimKind::ScaleMaximize, patch, mon_right);
+        assert!((uvs[0] - 8.0 / 64.0).abs() < 1e-6);
+        assert!((uvs[1] - 12.0 / 48.0).abs() < 1e-6);
+        assert!((uvs[2] - 56.0 / 64.0).abs() < 1e-6);
+        assert!((uvs[3] - 40.0 / 48.0).abs() < 1e-6);
+
+        let Some((device, context)) = crate::dcomp::DCompContext::create_hardware(None) else {
+            return;
+        };
+        let pipeline = GpuAnimPipeline::new(&device).expect("pipeline");
+        // Paint `mon_right`'s backdrop with a distinct left/right/top/bottom quadrant pattern so
+        // stretching across `overlay` would sample the wrong quadrant immediately.
+        let mut bg_px = vec![0u32; 64 * 48];
+        for y in 0..48usize {
+            for x in 0..64usize {
+                bg_px[y * 64 + x] = match (x < 32, y < 24) {
+                    (true, true) => 0xFFFF_0000,   // top-left: red
+                    (false, true) => 0xFF00_FF00,  // top-right: green
+                    (true, false) => 0xFF00_00FF,  // bottom-left: blue
+                    (false, false) => 0xFFFF_FF00, // bottom-right: yellow
+                };
+            }
+        }
+        let backdrop = test_texture(&device, 64, 48, &bg_px);
+        let empty_win = test_texture(&device, 8, 8, &[0x0000_0000; 64]);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x8888,
+            kind: AnimKind::ScaleMaximize,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleMaximize.duration(),
+            monitor_bounds: mon_right,
+            src_rect: ScreenRect::new(0, 0, 1, 1),
+            dst_rect: ScreenRect::new(0, 0, 1, 1),
+            primary_tex: empty_win,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(backdrop),
+            backdrop_rect: patch,
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        let pixels = draw_offscreen(&device, &context, &pipeline, overlay, &anim, 0.5, now);
+        let sample = |world_x: i32, world_y: i32| -> u32 {
+            let ox = (world_x - overlay.x) as usize;
+            let oy = (world_y - overlay.y) as usize;
+            pixels[oy * overlay.width as usize + ox]
+        };
+        assert_eq!(sample(16, 16), 0xFFFF_0000, "top-left quadrant on right monitor");
+        assert_eq!(sample(48, 16), 0xFF00_FF00, "top-right quadrant on right monitor");
+        assert_eq!(sample(16, 32), 0xFF00_00FF, "bottom-left quadrant on right monitor");
+        assert_eq!(sample(48, 32), 0xFFFF_FF00, "bottom-right quadrant on right monitor");
     }
 }
 

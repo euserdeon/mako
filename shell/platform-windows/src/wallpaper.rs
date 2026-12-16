@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use shell_core::{MonitorMetrics, ScreenRect, WallpaperFit};
@@ -9,15 +10,19 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapClipper, IWICBitmapSource,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapClipper,
+    IWICBitmapFlipRotator, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+    WICBitmapTransformRotate270, WICDecodeMetadataCacheOnLoad, WICRect,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Shell::{
     DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH,
     DWPOS_TILE, DesktopWallpaper, IDesktopWallpaper,
@@ -119,6 +124,7 @@ pub(crate) struct WallpaperSpec {
     pub(crate) fingerprint: WallpaperFingerprint,
 }
 
+#[derive(Clone)]
 pub(crate) struct DecodedWallpaper {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -365,8 +371,20 @@ struct SrcCrop {
     h: u32,
 }
 
+/// Upper bound on intermediate scaled dimensions for [`LayoutPlan::ScaleThenClip`]. Extreme
+/// panoramas that would exceed this fall back to source-space pre-clipping so WIC never builds
+/// an oversized scaler table.
+const MAX_SCALED_WALLPAPER_DIM: u32 = 16_384;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutPlan {
+    /// Uniformly scale the full source to `(scaled_w, scaled_h)` in display pixels, then clip
+    /// `clip` (exact display-pixel alignment for Fill and Span without source-pixel rounding).
+    ScaleThenClip {
+        scaled_w: u32,
+        scaled_h: u32,
+        clip: SrcCrop,
+    },
     /// Clip `crop` from source (optional if full image), scale to `(dst_w, dst_h)`, blit at `(dst_x, dst_y)`.
     ScaleBlit {
         crop: SrcCrop,
@@ -381,13 +399,137 @@ enum LayoutPlan {
         dst_x: u32,
         dst_y: u32,
     },
-    /// Clip top-left `(0, 0, tile_w, tile_h)` at 1:1 scale and tile-repeat across monitor.
-    Tile { tile_w: u32, tile_h: u32 },
+    /// Tile-repeat across monitor aligned to the virtual-screen origin `(offset_x, offset_y)`
+    /// modulo `(src_w, src_h)` (preserving the full tile period even when larger than one monitor).
+    Tile {
+        src_w: u32,
+        src_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+    },
 }
 
-/// The part of a picture Explorer shows with "Fill". Of what is too tall it cuts a third from the
-/// top and two from the bottom, in whole pixels of the display: a copy cut in half would stand a
-/// few pixels off the real desktop, and the wallpaper would jump as the copy comes and goes.
+/// Maps an EXIF Orientation tag (`1..=8`) to the corresponding WIC flip/rotator transform.
+///
+/// WIC's `IWICBitmapFlipRotator` performs any flip **before** rotation; orientations `5` and `7`
+/// pair `FlipHorizontal` with `Rotate270` and `Rotate90` respectively to match transpose and
+/// transverse.
+fn exif_orientation_to_wic_transform(orientation: u16) -> WICBitmapTransformOptions {
+    match orientation {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        5 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        6 => WICBitmapTransformRotate90,
+        7 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        8 => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    }
+}
+
+/// Reads the EXIF Orientation tag (`1..=8`) from a decoded WIC frame, returning `1` (normal) if
+/// absent or unsupported by the codec.
+fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    // SAFETY: Read-only metadata query on a valid WIC frame; codecs without metadata simply return Err.
+    let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return 1;
+    };
+    for query in [
+        w!("/app1/ifd/{ushort=274}"),
+        w!("/ifd/{ushort=274}"),
+        w!("/xmp/tiff:Orientation"),
+    ] {
+        let mut val = PROPVARIANT::default();
+        // SAFETY: `query` is a valid NUL-terminated UTF-16 WIC metadata path; `PROPVARIANT` frees on Drop.
+        if unsafe { reader.GetMetadataByName(query, &mut val) }.is_ok() {
+            if let Ok(n) = u16::try_from(&val)
+                && (1..=8).contains(&n)
+            {
+                return n;
+            }
+            if let Ok(n) = u32::try_from(&val)
+                && (1..=8).contains(&n)
+            {
+                return n as u16;
+            }
+            let text = val.to_string();
+            if let Ok(n) = text.trim().parse::<u16>()
+                && (1..=8).contains(&n)
+            {
+                return n;
+            }
+        }
+    }
+    1
+}
+
+/// Wraps `source` in an `IWICBitmapFlipRotator` when `orientation` requires rotation or mirroring.
+fn apply_exif_orientation(
+    factory: &IWICImagingFactory,
+    source: IWICBitmapSource,
+    orientation: u16,
+) -> Result<IWICBitmapSource, WallpaperDecodeError> {
+    let transform = exif_orientation_to_wic_transform(orientation);
+    if transform == WICBitmapTransformRotate0 {
+        return Ok(source);
+    }
+    // SAFETY: Standard in-process WIC flip/rotator wrapping a valid bitmap source.
+    let rotator: IWICBitmapFlipRotator = unsafe { factory.CreateBitmapFlipRotator() }
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("CreateBitmapFlipRotator: {e}")))?;
+    unsafe { rotator.Initialize(&source, transform) }
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("FlipRotator::Initialize: {e}")))?;
+    rotator
+        .cast::<IWICBitmapSource>()
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("cast flip rotator: {e}")))
+}
+
+/// Computes the 1 or 2 source segments `(src_start, dst_start, len)` needed along one axis to
+/// assemble a minimal `(buf_len <= target_len)` tile strip, plus the wrap offset to apply when
+/// repeating that strip across `target_len`.
+fn tile_axis_segments(src_len: u32, target_len: u32, offset: u32) -> (u32, [(u32, u32, u32); 2], usize, u32) {
+    let src_len = src_len.max(1);
+    let target_len = target_len.max(1);
+    let offset = offset % src_len;
+    if src_len <= target_len {
+        (src_len, [(0, 0, src_len), (0, 0, 0)], 1, offset)
+    } else {
+        let first = (src_len - offset).min(target_len);
+        if first == target_len {
+            (target_len, [(offset, 0, target_len), (0, 0, 0)], 1, 0)
+        } else {
+            let rem = target_len - first;
+            (target_len, [(offset, 0, first), (0, first, rem)], 2, 0)
+        }
+    }
+}
+
+/// Computes the uniformly scaled dimensions `(scaled_w, scaled_h)` and display-space crop origin
+/// `(crop_x, crop_y)` Explorer uses for "Fill" over `(dst_w, dst_h)`:
+/// - Wider than display: centered horizontally (`(scaled_w - dst_w) / 2`).
+/// - Taller than display: one third cut from the top and two thirds from the bottom
+///   (`(scaled_h - dst_h) / 3`), matching Windows Explorer's Fill framing in display pixels.
+fn fill_scaled_layout(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    let sw = src_w.max(1) as u64;
+    let sh = src_h.max(1) as u64;
+    let dw = dst_w.max(1) as u64;
+    let dh = dst_h.max(1) as u64;
+    if sw * dh > dw * sh {
+        let scaled_w = ((sw as f64 * dh as f64 / sh as f64).round() as u32).max(dst_w);
+        let crop_x = (scaled_w - dst_w) / 2;
+        (scaled_w, dst_h, crop_x, 0)
+    } else {
+        let scaled_h = ((sh as f64 * dw as f64 / sw as f64).round() as u32).max(dst_h);
+        let crop_y = (scaled_h - dst_h) / 3;
+        (dst_w, scaled_h, 0, crop_y)
+    }
+}
+
+/// Source-space fallback crop for "Fill" when the uniformly scaled intermediate dimensions would
+/// exceed [`MAX_SCALED_WALLPAPER_DIM`].
 fn fill_crop_for_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> SrcCrop {
     let src_aspect = src_w as f64 / src_h.max(1) as f64;
     let dst_aspect = dst_w as f64 / dst_h.max(1) as f64;
@@ -430,13 +572,30 @@ fn compute_layout_plan(
     };
 
     match position {
-        WallpaperPosition::Fill => LayoutPlan::ScaleBlit {
-            crop: fill_crop_for_aspect(src_w, src_h, target_w, target_h),
-            dst_x: 0,
-            dst_y: 0,
-            dst_w: target_w,
-            dst_h: target_h,
-        },
+        WallpaperPosition::Fill => {
+            let (scaled_w, scaled_h, crop_x, crop_y) =
+                fill_scaled_layout(src_w, src_h, target_w, target_h);
+            if scaled_w <= MAX_SCALED_WALLPAPER_DIM && scaled_h <= MAX_SCALED_WALLPAPER_DIM {
+                LayoutPlan::ScaleThenClip {
+                    scaled_w,
+                    scaled_h,
+                    clip: SrcCrop {
+                        x: crop_x,
+                        y: crop_y,
+                        w: target_w,
+                        h: target_h,
+                    },
+                }
+            } else {
+                LayoutPlan::ScaleBlit {
+                    crop: fill_crop_for_aspect(src_w, src_h, target_w, target_h),
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_w: target_w,
+                    dst_h: target_h,
+                }
+            }
+        }
         WallpaperPosition::Stretch => LayoutPlan::ScaleBlit {
             crop: full,
             dst_x: 0,
@@ -478,35 +637,63 @@ fn compute_layout_plan(
                 dst_y,
             }
         }
-        WallpaperPosition::Tile => LayoutPlan::Tile {
-            tile_w: src_w.min(target_w),
-            tile_h: src_h.min(target_h),
-        },
+        WallpaperPosition::Tile => {
+            let sw = src_w.max(1) as i64;
+            let sh = src_h.max(1) as i64;
+            let offset_x = (bounds.x as i64 - virtual_screen.x as i64).rem_euclid(sw) as u32;
+            let offset_y = (bounds.y as i64 - virtual_screen.y as i64).rem_euclid(sh) as u32;
+            LayoutPlan::Tile {
+                src_w,
+                src_h,
+                offset_x,
+                offset_y,
+            }
+        }
         WallpaperPosition::Span => {
             let vw = virtual_screen.width.max(1) as u32;
             let vh = virtual_screen.height.max(1) as u32;
-            let vcrop = fill_crop_for_aspect(src_w, src_h, vw, vh);
-            let rel_x0 = ((bounds.x - virtual_screen.x) as f64 / vw as f64).clamp(0.0, 1.0);
-            let rel_y0 = ((bounds.y - virtual_screen.y) as f64 / vh as f64).clamp(0.0, 1.0);
-            let rel_x1 =
-                (((bounds.right() - virtual_screen.x) as f64) / vw as f64).clamp(rel_x0, 1.0);
-            let rel_y1 =
-                (((bounds.bottom() - virtual_screen.y) as f64) / vh as f64).clamp(rel_y0, 1.0);
-            let x0 = (vcrop.x + (rel_x0 * vcrop.w as f64).floor() as u32).min(src_w - 1);
-            let y0 = (vcrop.y + (rel_y0 * vcrop.h as f64).floor() as u32).min(src_h - 1);
-            let x1 = (vcrop.x + (rel_x1 * vcrop.w as f64).ceil() as u32).clamp(x0 + 1, src_w);
-            let y1 = (vcrop.y + (rel_y1 * vcrop.h as f64).ceil() as u32).clamp(y0 + 1, src_h);
-            LayoutPlan::ScaleBlit {
-                crop: SrcCrop {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                },
-                dst_x: 0,
-                dst_y: 0,
-                dst_w: target_w,
-                dst_h: target_h,
+            let (scaled_w, scaled_h, vcrop_x, vcrop_y) = fill_scaled_layout(src_w, src_h, vw, vh);
+            if scaled_w <= MAX_SCALED_WALLPAPER_DIM && scaled_h <= MAX_SCALED_WALLPAPER_DIM {
+                let off_x = (bounds.x - virtual_screen.x).max(0) as u32;
+                let off_y = (bounds.y - virtual_screen.y).max(0) as u32;
+                let clip_x = vcrop_x.saturating_add(off_x).min(scaled_w.saturating_sub(1));
+                let clip_y = vcrop_y.saturating_add(off_y).min(scaled_h.saturating_sub(1));
+                let clip_w = target_w.min(scaled_w - clip_x).max(1);
+                let clip_h = target_h.min(scaled_h - clip_y).max(1);
+                LayoutPlan::ScaleThenClip {
+                    scaled_w,
+                    scaled_h,
+                    clip: SrcCrop {
+                        x: clip_x,
+                        y: clip_y,
+                        w: clip_w,
+                        h: clip_h,
+                    },
+                }
+            } else {
+                let vcrop = fill_crop_for_aspect(src_w, src_h, vw, vh);
+                let rel_x0 = ((bounds.x - virtual_screen.x) as f64 / vw as f64).clamp(0.0, 1.0);
+                let rel_y0 = ((bounds.y - virtual_screen.y) as f64 / vh as f64).clamp(0.0, 1.0);
+                let rel_x1 =
+                    (((bounds.right() - virtual_screen.x) as f64) / vw as f64).clamp(rel_x0, 1.0);
+                let rel_y1 =
+                    (((bounds.bottom() - virtual_screen.y) as f64) / vh as f64).clamp(rel_y0, 1.0);
+                let x0 = (vcrop.x + (rel_x0 * vcrop.w as f64).floor() as u32).min(src_w - 1);
+                let y0 = (vcrop.y + (rel_y0 * vcrop.h as f64).floor() as u32).min(src_h - 1);
+                let x1 = (vcrop.x + (rel_x1 * vcrop.w as f64).ceil() as u32).clamp(x0 + 1, src_w);
+                let y1 = (vcrop.y + (rel_y1 * vcrop.h as f64).ceil() as u32).clamp(y0 + 1, src_h);
+                LayoutPlan::ScaleBlit {
+                    crop: SrcCrop {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                    },
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_w: target_w,
+                    dst_h: target_h,
+                }
             }
         }
     }
@@ -565,10 +752,24 @@ fn decode_image_file_bgra(
         }
     })?;
 
+    let orientation = read_exif_orientation(&frame);
+    let raw_source: IWICBitmapSource = frame
+        .cast::<IWICBitmapSource>()
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("cast frame: {e}")))?;
+    let source = apply_exif_orientation(&factory, raw_source, orientation)?;
+    render_source_with_plan(&factory, &source, spec, bg_bgra)
+}
+
+fn render_source_with_plan(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    spec: &WallpaperSpec,
+    bg_bgra: u32,
+) -> Result<DecodedWallpaper, WallpaperDecodeError> {
     let mut src_w: u32 = 0;
     let mut src_h: u32 = 0;
     // SAFETY: Valid output pointers.
-    unsafe { frame.GetSize(&mut src_w, &mut src_h) }
+    unsafe { source.GetSize(&mut src_w, &mut src_h) }
         .map_err(|e| WallpaperDecodeError::Permanent(format!("GetSize: {e}")))?;
     if src_w == 0 || src_h == 0 {
         return Err(WallpaperDecodeError::Permanent(
@@ -581,13 +782,15 @@ fn decode_image_file_bgra(
     let target_h = fp.bounds.height.max(1) as u32;
     let plan = compute_layout_plan(src_w, src_h, fp.bounds, fp.virtual_screen, fp.position);
 
-    let clip_source = |crop: SrcCrop| -> Result<IWICBitmapSource, WallpaperDecodeError> {
-        if crop.x == 0 && crop.y == 0 && crop.w == src_w && crop.h == src_h {
-            return frame
-                .cast::<IWICBitmapSource>()
-                .map_err(|e| WallpaperDecodeError::Permanent(format!("cast frame: {e}")));
+    let clip_any = |src: &IWICBitmapSource,
+                    full_w: u32,
+                    full_h: u32,
+                    crop: SrcCrop|
+     -> Result<IWICBitmapSource, WallpaperDecodeError> {
+        if crop.x == 0 && crop.y == 0 && crop.w == full_w && crop.h == full_h {
+            return Ok(src.clone());
         }
-        // SAFETY: `crop` is clamped inside `src_w x src_h`.
+        // SAFETY: `crop` is clamped inside `full_w x full_h`.
         let clipper: IWICBitmapClipper = unsafe { factory.CreateBitmapClipper() }
             .map_err(|e| WallpaperDecodeError::Permanent(format!("CreateBitmapClipper: {e}")))?;
         let rect = WICRect {
@@ -596,7 +799,7 @@ fn decode_image_file_bgra(
             Width: crop.w as i32,
             Height: crop.h as i32,
         };
-        unsafe { clipper.Initialize(&frame, &rect) }
+        unsafe { clipper.Initialize(src, &rect) }
             .map_err(|e| WallpaperDecodeError::Permanent(format!("Clipper::Initialize: {e}")))?;
         clipper
             .cast::<IWICBitmapSource>()
@@ -624,6 +827,22 @@ fn decode_image_file_bgra(
             .map_err(|e| WallpaperDecodeError::Permanent(format!("cast converter: {e}")))
     };
 
+    let scale_pbgra =
+        |src: IWICBitmapSource, cur_w: u32, cur_h: u32, dst_w: u32, dst_h: u32| -> Result<IWICBitmapSource, WallpaperDecodeError> {
+            if cur_w == dst_w && cur_h == dst_h {
+                return Ok(src);
+            }
+            // SAFETY: Scales premultiplied PBGRA image cleanly with Fant filter.
+            let scaler = unsafe { factory.CreateBitmapScaler() }.map_err(|e| {
+                WallpaperDecodeError::Permanent(format!("CreateBitmapScaler: {e}"))
+            })?;
+            unsafe { scaler.Initialize(&src, dst_w, dst_h, WICBitmapInterpolationModeFant) }
+                .map_err(|e| WallpaperDecodeError::Permanent(format!("Scaler::Initialize: {e}")))?;
+            scaler
+                .cast::<IWICBitmapSource>()
+                .map_err(|e| WallpaperDecodeError::Permanent(format!("cast scaler: {e}")))
+        };
+
     let copy_pbgra =
         |src: &IWICBitmapSource, w: u32, h: u32| -> Result<Vec<u8>, WallpaperDecodeError> {
             let stride = w.checked_mul(4).ok_or_else(|| {
@@ -645,6 +864,43 @@ fn decode_image_file_bgra(
         };
 
     match plan {
+        LayoutPlan::ScaleThenClip {
+            scaled_w,
+            scaled_h,
+            clip,
+        } => {
+            let pbgra_src = to_pbgra(source)?;
+            let scaled = scale_pbgra(pbgra_src, src_w, src_h, scaled_w, scaled_h)?;
+            let clipped = clip_any(&scaled, scaled_w, scaled_h, clip)?;
+            let raw = copy_pbgra(&clipped, clip.w, clip.h)?;
+            if clip.w == target_w && clip.h == target_h {
+                let mut pixels_bgra = Vec::with_capacity((target_w as usize) * (target_h as usize));
+                for c in raw.as_chunks::<4>().0 {
+                    pixels_bgra.push(blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra));
+                }
+                Ok(DecodedWallpaper {
+                    width: target_w,
+                    height: target_h,
+                    pixels_bgra,
+                })
+            } else {
+                let mut pixels_bgra = vec![bg_bgra; (target_w as usize) * (target_h as usize)];
+                let copy_w = clip.w.min(target_w) as usize;
+                let copy_h = clip.h.min(target_h) as usize;
+                for y in 0..copy_h {
+                    let src_row = &raw[y * clip.w as usize * 4..y * clip.w as usize * 4 + copy_w * 4];
+                    let dst_row = &mut pixels_bgra[y * target_w as usize..y * target_w as usize + copy_w];
+                    for (dst_px, c) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                        *dst_px = blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra);
+                    }
+                }
+                Ok(DecodedWallpaper {
+                    width: target_w,
+                    height: target_h,
+                    pixels_bgra,
+                })
+            }
+        }
         LayoutPlan::ScaleBlit {
             crop,
             dst_x,
@@ -652,25 +908,9 @@ fn decode_image_file_bgra(
             dst_w,
             dst_h,
         } => {
-            let clipped = clip_source(crop)?;
+            let clipped = clip_any(source, src_w, src_h, crop)?;
             let pbgra_src = to_pbgra(&clipped)?;
-            let final_src = if crop.w == dst_w && crop.h == dst_h {
-                pbgra_src
-            } else {
-                // SAFETY: Scales premultiplied PBGRA image cleanly with Fant filter.
-                let scaler = unsafe { factory.CreateBitmapScaler() }.map_err(|e| {
-                    WallpaperDecodeError::Permanent(format!("CreateBitmapScaler: {e}"))
-                })?;
-                unsafe {
-                    scaler.Initialize(&pbgra_src, dst_w, dst_h, WICBitmapInterpolationModeFant)
-                }
-                .map_err(|e| {
-                    WallpaperDecodeError::Permanent(format!("Scaler::Initialize: {e}"))
-                })?;
-                scaler
-                    .cast::<IWICBitmapSource>()
-                    .map_err(|e| WallpaperDecodeError::Permanent(format!("cast scaler: {e}")))?
-            };
+            let final_src = scale_pbgra(pbgra_src, crop.w, crop.h, dst_w, dst_h)?;
             let raw = copy_pbgra(&final_src, dst_w, dst_h)?;
             if dst_x == 0 && dst_y == 0 && dst_w == target_w && dst_h == target_h {
                 let mut pixels_bgra = Vec::with_capacity((target_w as usize) * (target_h as usize));
@@ -703,7 +943,7 @@ fn decode_image_file_bgra(
             }
         }
         LayoutPlan::CenterBlit { crop, dst_x, dst_y } => {
-            let clipped = clip_source(crop)?;
+            let clipped = clip_any(source, src_w, src_h, crop)?;
             let pbgra_src = to_pbgra(&clipped)?;
             let raw = copy_pbgra(&pbgra_src, crop.w, crop.h)?;
             let mut pixels_bgra = vec![bg_bgra; (target_w as usize) * (target_h as usize)];
@@ -724,33 +964,67 @@ fn decode_image_file_bgra(
                 pixels_bgra,
             })
         }
-        LayoutPlan::Tile { tile_w, tile_h } => {
-            let clipped = clip_source(SrcCrop {
-                x: 0,
-                y: 0,
-                w: tile_w,
-                h: tile_h,
-            })?;
-            let pbgra_src = to_pbgra(&clipped)?;
-            let raw = copy_pbgra(&pbgra_src, tile_w, tile_h)?;
-            let mut tile = Vec::with_capacity((tile_w as usize) * (tile_h as usize));
-            for c in raw.as_chunks::<4>().0 {
-                tile.push(blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra));
+        LayoutPlan::Tile {
+            src_w: tile_src_w,
+            src_h: tile_src_h,
+            offset_x,
+            offset_y,
+        } => {
+            let (buf_w, x_segs, x_cnt, blit_off_x) =
+                tile_axis_segments(tile_src_w, target_w, offset_x);
+            let (buf_h, y_segs, y_cnt, blit_off_y) =
+                tile_axis_segments(tile_src_h, target_h, offset_y);
+            let tw = buf_w as usize;
+            let th = buf_h as usize;
+            let mut tile = vec![bg_bgra; tw * th];
+            for &(sy, dy, sh) in &y_segs[..y_cnt] {
+                for &(sx, dx, sw) in &x_segs[..x_cnt] {
+                    let clipped = clip_any(
+                        source,
+                        src_w,
+                        src_h,
+                        SrcCrop {
+                            x: sx,
+                            y: sy,
+                            w: sw,
+                            h: sh,
+                        },
+                    )?;
+                    let pbgra_src = to_pbgra(&clipped)?;
+                    let raw = copy_pbgra(&pbgra_src, sw, sh)?;
+                    for row in 0..sh as usize {
+                        let src_row = &raw[row * sw as usize * 4..(row + 1) * sw as usize * 4];
+                        let dst_row = &mut tile[(dy as usize + row) * tw + dx as usize
+                            ..(dy as usize + row) * tw + dx as usize + sw as usize];
+                        for (dst_px, c) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                            *dst_px = blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra);
+                        }
+                    }
+                }
             }
-            let tw = tile_w as usize;
-            let th = tile_h as usize;
             let mw = target_w as usize;
             let mh = target_h as usize;
+            if tw == mw && th == mh && blit_off_x == 0 && blit_off_y == 0 {
+                return Ok(DecodedWallpaper {
+                    width: target_w,
+                    height: target_h,
+                    pixels_bgra: tile,
+                });
+            }
+            let off_x = blit_off_x as usize;
+            let off_y = blit_off_y as usize;
             let mut pixels_bgra = vec![bg_bgra; mw * mh];
             for y in 0..mh {
-                let ty = y % th;
+                let ty = (y + off_y) % th;
                 let tile_row = &tile[ty * tw..(ty + 1) * tw];
                 let dst_row = &mut pixels_bgra[y * mw..(y + 1) * mw];
                 let mut x = 0;
+                let mut tx = off_x % tw;
                 while x < mw {
-                    let span = tw.min(mw - x);
-                    dst_row[x..x + span].copy_from_slice(&tile_row[..span]);
+                    let span = (tw - tx).min(mw - x);
+                    dst_row[x..x + span].copy_from_slice(&tile_row[tx..tx + span]);
                     x += span;
+                    tx = 0;
                 }
             }
             Ok(DecodedWallpaper {
@@ -760,6 +1034,103 @@ fn decode_image_file_bgra(
             })
         }
     }
+}
+
+impl WallpaperFingerprint {
+    /// What its pixels depend on: displays of one size show the same part of the picture, unless
+    /// it goes on from one display to the next.
+    fn picture(&self) -> Self {
+        let mut picture = self.clone();
+        if !matches!(self.position, WallpaperPosition::Span | WallpaperPosition::Tile) {
+            (picture.bounds.x, picture.bounds.y) = (0, 0);
+            picture.virtual_screen = ScreenRect { x: 0, y: 0, width: 0, height: 0 };
+        }
+        picture
+    }
+}
+
+/// What `TranscodedImageCache` says Explorer's copy was made of: 24 bytes of the size, the width and
+/// height and the date (in 100 ns since 1601), then the path.
+#[derive(Debug, PartialEq, Eq)]
+struct CopyOf {
+    len: u32,
+    written: u64,
+    path: String,
+}
+
+fn parse_copy_of(value: &[u8]) -> Option<CopyOf> {
+    let (head, path) = value.split_at_checked(24)?;
+    let units: Vec<u16> = path
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    Some(CopyOf {
+        len: u32::from_le_bytes(head[4..8].try_into().ok()?),
+        written: u64::from_le_bytes(head[16..24].try_into().ok()?),
+        path: String::from_utf16(&units).ok()?,
+    })
+}
+
+impl CopyOf {
+    /// Whether it was made of this very file, as it is now.
+    fn is(&self, path: &str, (written_ns, len): (u64, u64)) -> bool {
+        const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
+        u64::from(self.len) == len
+            && self.written == written_ns / 100 + FROM_1601_TO_1970
+            && self.path.to_lowercase() == path.to_lowercase()
+    }
+}
+
+/// The copy Explorer made of the picture and shows itself. It is a plain JPEG and never huge, so
+/// it is read in a moment, where a progressive one of 100 megapixels takes seconds. `None` when it
+/// is of another picture, or where the size of the picture itself counts.
+fn explorers_copy(of: &WallpaperFingerprint) -> Option<PathBuf> {
+    if matches!(of.position, WallpaperPosition::Center | WallpaperPosition::Tile) {
+        return None;
+    }
+    let mut value = [0u8; 2048];
+    let mut len = value.len() as u32;
+    // SAFETY: Read-only registry lookup into a buffer of the length given.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Control Panel\Desktop"),
+            w!("TranscodedImageCache"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&raw mut len),
+        )
+    }
+    .ok()
+    .ok()?;
+    let copy = parse_copy_of(value.get(..len as usize)?)?;
+    copy.is(&of.path, of.file_meta?).then(transcoded_wallpaper_path)?
+}
+
+/// The last picture decoded and what it is of.
+static LAST_PICTURE: Mutex<Option<(WallpaperFingerprint, DecodedWallpaper)>> = Mutex::new(None);
+
+/// The glass, the animations and the bar of every display want the same picture as Mako starts. A
+/// large one takes seconds and hundreds of megabytes: one decodes it, the others wait for it.
+fn decode_once(spec: &WallpaperSpec, bg_bgra: u32) -> Result<DecodedWallpaper, WallpaperDecodeError> {
+    let wanted = spec.fingerprint.picture();
+    let mut last = LAST_PICTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Without its date and size a file may have changed under the same name.
+    if wanted.file_meta.is_some()
+        && let Some((of, picture)) = last.as_ref()
+        && *of == wanted
+    {
+        return Ok(picture.clone());
+    }
+    let picture = explorers_copy(&spec.fingerprint)
+        .and_then(|copy| decode_image_file_bgra(copy.to_str()?, spec, bg_bgra).ok())
+        .map_or_else(|| decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra), Ok)?;
+    *last = Some((wanted, picture.clone()));
+    Ok(picture)
 }
 
 /// Decodes the wallpaper for `spec` into opaque `BGRA` pixels (`1x1` for Solid Color or full monitor).
@@ -781,7 +1152,7 @@ pub(crate) fn decode_monitor_wallpaper_bgra(
         });
     }
 
-    match decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra) {
+    match decode_once(spec, bg_bgra) {
         Ok(img) => Ok(img),
         Err(WallpaperDecodeError::TransientIo(msg)) => Err(WallpaperDecodeError::TransientIo(msg)),
         Err(WallpaperDecodeError::Permanent(err)) => {
@@ -1003,6 +1374,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn displays_of_one_size_share_a_picture_unless_it_goes_across_them() {
+        let of = |x: i32, position| WallpaperFingerprint {
+            bounds: ScreenRect { x, y: 0, width: 1920, height: 1080 },
+            path: "a.jpg".into(),
+            file_meta: Some((1, 2)),
+            position,
+            bg_colorref: 0,
+            virtual_screen: ScreenRect { x: -1920, y: 0, width: 3840, height: 1080 },
+        };
+        assert_eq!(of(0, WallpaperPosition::Fill).picture(), of(-1920, WallpaperPosition::Fill).picture());
+        assert_ne!(of(0, WallpaperPosition::Fill).picture(), of(0, WallpaperPosition::Fit).picture());
+        assert_ne!(of(0, WallpaperPosition::Span).picture(), of(-1920, WallpaperPosition::Span).picture());
+        assert_ne!(of(0, WallpaperPosition::Tile).picture(), of(-1920, WallpaperPosition::Tile).picture());
+    }
+
+    #[test]
     fn colorref_converts_bgr_to_opaque_bgra() {
         // COLORREF = 0x00BBGGRR -> BGRA u32 = 0xFFRRGGBB
         assert_eq!(colorref_to_opaque_bgra(0x0000_00FF), 0xFFFF_0000); // pure red
@@ -1066,28 +1453,117 @@ mod tests {
     fn layout_plans_cover_all_six_modes_including_negative_secondary_span() {
         let mon = ScreenRect::new(0, 0, 1920, 1080);
 
-        // Fill: 4000x1000 wide image -> crops width to match 16:9
+        // Fill: 4000x1000 wide image -> scales to 4320x1080 then clips center 1920x1080
         assert_eq!(
             compute_layout_plan(4000, 1000, mon, mon, WallpaperPosition::Fill),
-            LayoutPlan::ScaleBlit {
-                crop: SrcCrop {
-                    x: 1111,
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 4320,
+                scaled_h: 1080,
+                clip: SrcCrop {
+                    x: 1200,
                     y: 0,
-                    w: 1778,
-                    h: 1000,
+                    w: 1920,
+                    h: 1080,
                 },
+            }
+        );
+
+        // Fill, too tall: scales uniformly to display width, then cuts a third of the excess from
+        // the top in exact display pixels (no source-pixel rounding drift).
+        // 13260x7679 -> 1920x1112, excess 32 -> line 10 (measured on Windows Explorer).
+        assert_eq!(
+            compute_layout_plan(13260, 7679, mon, mon, WallpaperPosition::Fill),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 1920,
+                scaled_h: 1112,
+                clip: SrcCrop {
+                    x: 0,
+                    y: 10,
+                    w: 1920,
+                    h: 1080,
+                },
+            }
+        );
+        // 2560x1600 on 1920x1080 -> 1920x1200, excess 120 -> line 40 exactly.
+        assert_eq!(
+            compute_layout_plan(2560, 1600, mon, mon, WallpaperPosition::Fill),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 1920,
+                scaled_h: 1200,
+                clip: SrcCrop {
+                    x: 0,
+                    y: 40,
+                    w: 1920,
+                    h: 1080,
+                },
+            }
+        );
+        // Small upscaled 500x400 -> 1920x1536, excess 456 -> line 152 exactly (no 1.6 px drift).
+        assert_eq!(
+            compute_layout_plan(500, 400, mon, mon, WallpaperPosition::Fill),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 1920,
+                scaled_h: 1536,
+                clip: SrcCrop {
+                    x: 0,
+                    y: 152,
+                    w: 1920,
+                    h: 1080,
+                },
+            }
+        );
+        // Exact 16:9 (2560x1440 on 1920x1080) -> zero crop.
+        assert_eq!(
+            compute_layout_plan(2560, 1440, mon, mon, WallpaperPosition::Fill),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 1920,
+                scaled_h: 1080,
+                clip: SrcCrop {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+            }
+        );
+        // Source-space fallback keeps working for extreme aspect ratios exceeding the cap.
+        assert_eq!(
+            compute_layout_plan(100_000, 100, mon, mon, WallpaperPosition::Fill),
+            LayoutPlan::ScaleBlit {
+                crop: fill_crop_for_aspect(100_000, 100, 1920, 1080),
                 dst_x: 0,
                 dst_y: 0,
                 dst_w: 1920,
                 dst_h: 1080,
             }
         );
-
-        // Fill, too tall: 1920x1112 once scaled, which Explorer was measured to show from its
-        // 10th line on.
-        assert_eq!(fill_crop_for_aspect(13260, 7679, 1920, 1080), SrcCrop { x: 0, y: 69, w: 13260, h: 7459 });
-        assert_eq!(fill_crop_for_aspect(1920, 1112, 1920, 1080), SrcCrop { x: 0, y: 10, w: 1920, h: 1080 });
-        assert_eq!(fill_crop_for_aspect(1920, 1080, 1920, 1080), SrcCrop { x: 0, y: 0, w: 1920, h: 1080 });
+        assert_eq!(
+            fill_crop_for_aspect(13260, 7679, 1920, 1080),
+            SrcCrop {
+                x: 0,
+                y: 69,
+                w: 13260,
+                h: 7459,
+            }
+        );
+        assert_eq!(
+            fill_crop_for_aspect(1920, 1112, 1920, 1080),
+            SrcCrop {
+                x: 0,
+                y: 10,
+                w: 1920,
+                h: 1080,
+            }
+        );
+        assert_eq!(
+            fill_crop_for_aspect(1920, 1080, 1920, 1080),
+            SrcCrop {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            }
+        );
 
         // Fit: square 1000x1000 on 1920x1080 -> 1080x1080 pillarboxed at x=420
         assert_eq!(
@@ -1151,12 +1627,34 @@ mod tests {
             }
         );
 
-        // Tile: clamps tile size to monitor dimensions
+        // Tile: preserves full tile period and computes virtual-screen wrap offsets across monitors
         assert_eq!(
             compute_layout_plan(4000, 300, mon, mon, WallpaperPosition::Tile),
             LayoutPlan::Tile {
-                tile_w: 1920,
-                tile_h: 300,
+                src_w: 4000,
+                src_h: 300,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        );
+        let tile_virt = ScreenRect::new(-1920, 0, 3840, 1080);
+        let tile_left = ScreenRect::new(-1920, 0, 1920, 1080);
+        assert_eq!(
+            compute_layout_plan(500, 300, tile_left, tile_virt, WallpaperPosition::Tile),
+            LayoutPlan::Tile {
+                src_w: 500,
+                src_h: 300,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        );
+        assert_eq!(
+            compute_layout_plan(500, 300, mon, tile_virt, WallpaperPosition::Tile),
+            LayoutPlan::Tile {
+                src_w: 500,
+                src_h: 300,
+                offset_x: 420,
+                offset_y: 0,
             }
         );
 
@@ -1165,33 +1663,254 @@ mod tests {
         let virt = ScreenRect::new(-1920, 0, 3840, 1080);
         assert_eq!(
             compute_layout_plan(3840, 1080, left_mon, virt, WallpaperPosition::Span),
-            LayoutPlan::ScaleBlit {
-                crop: SrcCrop {
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 3840,
+                scaled_h: 1080,
+                clip: SrcCrop {
                     x: 0,
                     y: 0,
                     w: 1920,
                     h: 1080,
                 },
-                dst_x: 0,
-                dst_y: 0,
-                dst_w: 1920,
-                dst_h: 1080,
             }
         );
         assert_eq!(
             compute_layout_plan(3840, 1080, mon, virt, WallpaperPosition::Span),
-            LayoutPlan::ScaleBlit {
-                crop: SrcCrop {
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 3840,
+                scaled_h: 1080,
+                clip: SrcCrop {
                     x: 1920,
                     y: 0,
                     w: 1920,
                     h: 1080,
                 },
-                dst_x: 0,
-                dst_y: 0,
-                dst_w: 1920,
-                dst_h: 1080,
             }
         );
+
+        // Heterogeneous Span (1920x1080 + 1440x900) with tall image: contiguous clips with zero seam overlap
+        let right_mon = ScreenRect::new(1920, 0, 1440, 900);
+        let hetero_virt = ScreenRect::new(0, 0, 3360, 1080);
+        assert_eq!(
+            compute_layout_plan(2560, 1600, mon, hetero_virt, WallpaperPosition::Span),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 3360,
+                scaled_h: 2100,
+                clip: SrcCrop {
+                    x: 0,
+                    y: 340,
+                    w: 1920,
+                    h: 1080,
+                },
+            }
+        );
+        assert_eq!(
+            compute_layout_plan(2560, 1600, right_mon, hetero_virt, WallpaperPosition::Span),
+            LayoutPlan::ScaleThenClip {
+                scaled_w: 3360,
+                scaled_h: 2100,
+                clip: SrcCrop {
+                    x: 1920,
+                    y: 340,
+                    w: 1440,
+                    h: 900,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn wic_scale_then_clip_preserves_exact_fill_alignment_without_rounding_drift() {
+        let _com = ComApartmentGuard::init().expect("COM init");
+        // SAFETY: Standard in-process WIC imaging factory for unit test.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // 16x12 source painted with 3 solid horizontal bands (4 rows each):
+        // top third (0..4) = red, middle (4..8) = green, bottom (8..12) = blue.
+        // On a 32x18 target (16:9), uniform scale -> 32x24 (excess 6 -> top crop = 2 px).
+        // Scaled bands: red [0..8), green [8..16), blue [16..24).
+        // After clipping y=2..20: rows [0..6) red, [6..14) green, [14..18) blue.
+        let (src_w, src_h) = (16u32, 12u32);
+        let mut src_bytes = Vec::with_capacity((src_w * src_h * 4) as usize);
+        for y in 0..src_h {
+            let pbgra: [u8; 4] = if y < 4 {
+                [0, 0, 255, 255] // red
+            } else if y < 8 {
+                [0, 255, 0, 255] // green
+            } else {
+                [255, 0, 0, 255] // blue
+            };
+            for _ in 0..src_w {
+                src_bytes.extend_from_slice(&pbgra);
+            }
+        }
+        // SAFETY: `src_bytes` has exact length `src_w * src_h * 4` in PBGRA layout.
+        let bmp = unsafe {
+            factory
+                .CreateBitmapFromMemory(
+                    src_w,
+                    src_h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    src_w * 4,
+                    &src_bytes,
+                )
+                .expect("CreateBitmapFromMemory")
+        };
+        let source: IWICBitmapSource = bmp.cast().expect("cast bitmap");
+        let bounds = ScreenRect::new(0, 0, 32, 18);
+        let spec = WallpaperSpec {
+            fingerprint: WallpaperFingerprint {
+                bounds,
+                path: String::new(),
+                file_meta: None,
+                position: WallpaperPosition::Fill,
+                bg_colorref: 0,
+                virtual_screen: bounds,
+            },
+        };
+        let out = render_source_with_plan(&factory, &source, &spec, 0xFF00_0000)
+            .expect("ScaleThenClip WIC render");
+        assert_eq!((out.width, out.height), (32, 18));
+        // Sample safely inside each band (away from 1-px Fant filter transition).
+        assert_eq!(out.pixels_bgra[2 * 32 + 16], 0xFFFF_0000, "top band should be red");
+        assert_eq!(out.pixels_bgra[10 * 32 + 16], 0xFF00_FF00, "middle band should be green");
+        assert_eq!(out.pixels_bgra[16 * 32 + 16], 0xFF00_00FF, "bottom band should be blue");
+    }
+
+    #[test]
+    fn exif_orientations_all_eight_transform_pixels_correctly_via_wic() {
+        let _com = ComApartmentGuard::init().expect("COM init");
+        // SAFETY: Standard in-process WIC imaging factory for unit test.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // 3x2 source grid:
+        // [A, B, C]
+        // [D, E, F]
+        const A: u32 = 0xFFFF_0000;
+        const B: u32 = 0xFF00_FF00;
+        const C: u32 = 0xFF00_00FF;
+        const D: u32 = 0xFFFF_FF00;
+        const E: u32 = 0xFFFF_00FF;
+        const F: u32 = 0xFF00_FFFF;
+        let src_px = [A, B, C, D, E, F];
+        let mut src_bytes = Vec::with_capacity(src_px.len() * 4);
+        for px in src_px {
+            src_bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        // SAFETY: `src_bytes` has exact 3x2 PBGRA layout.
+        let bmp = unsafe {
+            factory
+                .CreateBitmapFromMemory(3, 2, &GUID_WICPixelFormat32bppPBGRA, 12, &src_bytes)
+                .expect("CreateBitmapFromMemory")
+        };
+        let base: IWICBitmapSource = bmp.cast().expect("cast bitmap");
+
+        let cases: [(u16, (u32, u32), [u32; 6]); 8] = [
+            (1, (3, 2), [A, B, C, D, E, F]),
+            (2, (3, 2), [C, B, A, F, E, D]),
+            (3, (3, 2), [F, E, D, C, B, A]),
+            (4, (3, 2), [D, E, F, A, B, C]),
+            (5, (2, 3), [A, D, B, E, C, F]),
+            (6, (2, 3), [D, A, E, B, F, C]),
+            (7, (2, 3), [F, C, E, B, D, A]),
+            (8, (2, 3), [C, F, B, E, A, D]),
+        ];
+
+        for (orientation, expected_size, expected_px) in cases {
+            let oriented = apply_exif_orientation(&factory, base.clone(), orientation)
+                .expect("apply_exif_orientation");
+            let mut w = 0u32;
+            let mut h = 0u32;
+            // SAFETY: Valid output pointers on WIC source.
+            unsafe { oriented.GetSize(&mut w, &mut h) }.expect("GetSize");
+            assert_eq!((w, h), expected_size, "EXIF orientation {orientation} dimensions");
+            let mut raw = vec![0u8; (w * h * 4) as usize];
+            // SAFETY: `raw` matches exact `w * 4 * h` bytes.
+            unsafe { oriented.CopyPixels(std::ptr::null(), w * 4, &mut raw) }.expect("CopyPixels");
+            let got: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(got, expected_px, "EXIF orientation {orientation} pixels");
+        }
+    }
+
+    #[test]
+    fn wic_tile_honors_virtual_screen_offset_for_small_and_oversized_tiles() {
+        let _com = ComApartmentGuard::init().expect("COM init");
+        // SAFETY: Standard in-process WIC imaging factory for unit test.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // 6x2 tile with distinct columns [0..6] and rows [0..2]: pixel(x, y) = 0xFF_00_YY_XX.
+        let (sw, sh) = (6u32, 2u32);
+        let mut src_bytes = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = 0xFF00_0000 | ((y + 1) << 8) | (x + 1);
+                src_bytes.extend_from_slice(&px.to_le_bytes());
+            }
+        }
+        // SAFETY: Exact 6x2 PBGRA buffer.
+        let bmp = unsafe {
+            factory
+                .CreateBitmapFromMemory(sw, sh, &GUID_WICPixelFormat32bppPBGRA, sw * 4, &src_bytes)
+                .expect("CreateBitmapFromMemory")
+        };
+        let source: IWICBitmapSource = bmp.cast().expect("cast bitmap");
+
+        // Secondary monitor at x=4 inside virtual screen (0,0,8,4):
+        // Oversized horizontally (src_w=6 > target_w=4, offset_x=4 -> wraps [4,5,0,1]),
+        // Repeated vertically (src_h=2 <= target_h=4, offset_y=0 -> [0,1,0,1]).
+        let spec = WallpaperSpec {
+            fingerprint: WallpaperFingerprint {
+                bounds: ScreenRect::new(4, 0, 4, 4),
+                path: String::new(),
+                file_meta: None,
+                position: WallpaperPosition::Tile,
+                bg_colorref: 0,
+                virtual_screen: ScreenRect::new(0, 0, 8, 4),
+            },
+        };
+        let out = render_source_with_plan(&factory, &source, &spec, 0xFF00_0000)
+            .expect("Tile WIC render");
+        assert_eq!((out.width, out.height), (4, 4));
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let want_sx = (4 + x) % sw;
+                let want_sy = y % sh;
+                let want = 0xFF00_0000 | ((want_sy + 1) << 8) | (want_sx + 1);
+                assert_eq!(
+                    out.pixels_bgra[(y * 4 + x) as usize],
+                    want,
+                    "Tile mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explorers_copy_is_used_only_for_the_file_it_was_made_of() {
+        let mut value = vec![0x7A, 0xC3, 1, 0];
+        value.extend(47_425_590u32.to_le_bytes());
+        value.extend(14_575u32.to_le_bytes());
+        value.extend(8_441u32.to_le_bytes());
+        // 1970-01-01, and 5 units of 100 ns.
+        value.extend(116_444_736_000_000_005u64.to_le_bytes());
+        value.extend("C:\\É.jpg\0left over".encode_utf16().flat_map(u16::to_le_bytes));
+        let copy = parse_copy_of(&value).unwrap();
+        assert_eq!(copy.path, "C:\\É.jpg");
+        assert!(copy.is("c:\\é.JPG", (599, 47_425_590)));
+        assert!(!copy.is("C:\\É.jpg", (600, 47_425_590)), "written again since");
+        assert!(!copy.is("C:\\É.jpg", (500, 1)));
+        assert!(!copy.is("C:\\other.jpg", (500, 47_425_590)));
+        assert_eq!(parse_copy_of(&value[..20]), None);
     }
 }

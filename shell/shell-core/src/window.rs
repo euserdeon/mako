@@ -126,6 +126,13 @@ pub fn normalize_app_id(exe_path: &str, fallback_title: &str) -> String {
     }
 }
 
+/// A program run out of the folder for temporary files, as installers unpack themselves to: it is
+/// gone once it ends, so there is nothing to open again.
+pub(crate) fn runs_from_temp(exe_path: &str) -> bool {
+    let mut folders = exe_path.trim().trim_matches('"').rsplit(['\\', '/']).skip(1);
+    folders.any(|folder| folder.eq_ignore_ascii_case("temp") || folder.eq_ignore_ascii_case("tmp"))
+}
+
 /// Derives a friendly display name from an executable path when no pinned label exists.
 pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
     let id = normalize_app_id(exe_path, title);
@@ -150,12 +157,37 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
             if !title.trim().is_empty() && title.chars().count() <= 24 {
                 title.trim().to_string()
             } else {
-                let mut chars = id.chars();
+                // Installers run from a `.tmp`: its extension is no part of the name.
+                let name = id.strip_suffix(".tmp").unwrap_or(&id);
+                let mut chars = name.chars();
                 match chars.next() {
                     Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
                     None => "App".to_string(),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_installer_is_named_after_its_window_or_its_file() {
+        let unpacked = r"C:\Users\me\AppData\Local\Temp\is-1A2B3.tmp\setup.tmp";
+        assert_eq!(display_name_from_exe(unpacked, "Setup - Fixture"), "Setup - Fixture");
+        let long = "Setup - Fixture with a long name version 1.2.3";
+        assert_eq!(display_name_from_exe(unpacked, long), "Setup");
+        assert_eq!(display_name_from_exe(r"C:\Downloads\fixture.exe", long), "Fixture");
+    }
+
+    #[test]
+    fn only_programs_in_a_temporary_folder_run_from_temp() {
+        assert!(runs_from_temp(r"C:\Users\me\AppData\Local\Temp\is-1A2B3.tmp\setup.tmp"));
+        assert!(runs_from_temp(r"C:\WINDOWS\TEMP\setup.exe"));
+        assert!(!runs_from_temp(r"C:\Downloads\setup.exe"));
+        assert!(!runs_from_temp(r"C:\Apps\Temperature\temp.exe"));
+        assert!(!runs_from_temp(""));
     }
 }

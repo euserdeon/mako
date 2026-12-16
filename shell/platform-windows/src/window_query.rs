@@ -3,14 +3,14 @@
 use std::ffi::c_void;
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 
@@ -85,6 +85,32 @@ pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
     }
     .is_ok()
         && cloaked != 0
+}
+
+/// The windows that show, front to back, but for those `leave_out` names by handle and place, and
+/// for those a pixel large, which nobody sees (the hosts of the captures, that come and go).
+pub(crate) fn shown_front_to_back(mut leave_out: impl FnMut(isize, ScreenRect) -> bool) -> Vec<isize> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `data` is the `Vec` owned by the caller for the whole enumeration.
+        let found = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        // SAFETY: Plain reads.
+        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+            found.push(hwnd);
+        }
+        true.into()
+    }
+    let mut found: Vec<HWND> = Vec::with_capacity(64);
+    // SAFETY: The callback only writes into `found`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
+    found
+        .into_iter()
+        .filter(|&hwnd| {
+            window_rect(hwnd).is_some_and(|place| {
+                place.width > 1 && place.height > 1 && !leave_out(hwnd.0 as isize, place)
+            }) && !is_cloaked(hwnd)
+        })
+        .map(|hwnd| hwnd.0 as isize)
+        .collect()
 }
 
 /// A window the user thinks of as an app window: visible, top-level, unowned, not a tool

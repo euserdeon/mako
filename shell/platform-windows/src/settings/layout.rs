@@ -1,7 +1,7 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::i18n::SettingsStrings;
 use shell_core::{
-    AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
+    AccentColor, AppExe, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
     LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherTab,
     MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
@@ -236,6 +236,10 @@ pub(super) enum Control {
     ToggleWindowSwitcher,
     /// Desktop & Dock → `Window tiling shortcuts`.
     ToggleWindowTiling,
+    /// Mako's traffic lights on other apps' windows.
+    ToggleWindowButtons,
+    /// Whether one app gets them.
+    WindowButtonsIn(AppExe),
     /// The button that opens a row's list. The choices in it are controls of their own.
     Popup(Popup),
     Minimize(MinimizeEffect),
@@ -243,6 +247,8 @@ pub(super) enum Control {
     ToggleIndicators,
     /// Desktop & Dock → `Show suggested and recent apps in Dock`.
     ToggleRecents,
+    /// Desktop & Dock: Mako's own icons for other apps.
+    ToggleAppIcons,
     Unavailable(Unavailable),
     /// `Position on screen`: Left, Bottom, or Right.
     DockPosition(DockPosition),
@@ -278,6 +284,7 @@ pub(super) enum Control {
     GeneralAutostart,
     /// General → `Replace Windows taskbar`.
     GeneralReplaceTaskbar,
+    GeneralRunAsAdmin,
     /// General → `Export…` glass & settings profile.
     GeneralExportProfile,
     /// General → `Import…` glass & settings profile.
@@ -304,6 +311,8 @@ pub(super) enum Control {
     WallpaperPickDark,
     /// Launcher → `Open the launcher with the Windows key`.
     ToggleLauncherKey,
+    /// Launcher: its icon in the Dock.
+    ToggleLauncherIcon,
     /// Launcher → how large it opens.
     LauncherSize(LauncherSize),
     /// Launcher → `Dynamic blur`.
@@ -336,6 +345,9 @@ pub(super) use mako_ui::widgets::chrome::NavButton;
 pub(super) struct GeneralState {
     pub autostart: bool,
     pub replace_taskbar: bool,
+    pub run_as_admin: bool,
+    /// Whether this account can be an administrator's at all.
+    pub may_be_admin: bool,
     pub recovery_ready: bool,
     pub wallpaper_fit: WallpaperFit,
     pub dynamic_wallpaper: bool,
@@ -360,6 +372,7 @@ impl Control {
         Some(match self {
             Self::GeneralAutostart => (general.autostart, false),
             Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
+            Self::GeneralRunAsAdmin => (general.run_as_admin, !general.may_be_admin),
             Self::ToggleAnimations => (anims.enabled, false),
             Self::MenuBarShow => (bar.enabled, false),
             // Only a bar that shows its battery can print the percentage beside it.
@@ -379,6 +392,7 @@ impl Control {
             Self::ToggleMediaHud => (dock.show_media_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
             Self::ToggleLauncherKey => (dock.launcher_key, false),
+            Self::ToggleLauncherIcon => (dock.launcher_icon, false),
             Self::ToggleLauncherBlur => (launcher.blur_dynamic, false),
             Self::ToggleLauncherAround => (launcher.blur_around, false),
             Self::ToggleLauncherPower => (launcher.show_power, false),
@@ -391,9 +405,15 @@ impl Control {
             }
             Self::ToggleLauncherColumn => (launcher.show_column, false),
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
+            Self::ToggleWindowButtons => (appearance.window_buttons.on_the_left, false),
+            Self::WindowButtonsIn(app) => (
+                !appearance.window_buttons.left_out.contains(app),
+                !appearance.window_buttons.on_the_left,
+            ),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::ToggleRecents => (dock.show_recents, false),
+            Self::ToggleAppIcons => (dock.app_icons, false),
             Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
@@ -452,6 +472,7 @@ pub(super) enum CardKind {
     Material,
     Dock,
     Windows,
+    WindowButtons,
     SystemOverlays,
     MenuBar,
     MenuBarControls,
@@ -722,6 +743,19 @@ impl Layout {
         scroll: f32,
         page: Page,
         t: &'static SettingsStrings,
+    ) -> Self {
+        Self::with_apps(width, height, scale, scroll, page, t, &[])
+    }
+
+    /// With a switch for each of `apps` where Settings lists them.
+    pub fn with_apps(
+        width: u32,
+        height: u32,
+        scale: f32,
+        scroll: f32,
+        page: Page,
+        t: &'static SettingsStrings,
+        apps: &[AppExe],
     ) -> Self {
         let w = width as f32 / scale;
         let h = height as f32 / scale;
@@ -1132,6 +1166,7 @@ impl Layout {
                 (Control::ToggleLaunchBounce, t.animate_opening, ""),
                 (Control::ToggleIndicators, t.show_indicators, ""),
                 (Control::ToggleRecents, t.show_recents, ""),
+                (Control::ToggleAppIcons, t.app_icons, ""),
             ] {
                 add_toggle(control, label, subtitle, &mut y);
             }
@@ -1171,6 +1206,45 @@ impl Layout {
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
             ));
+
+            y += 16.0;
+            sections.push((t.window_buttons, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            toggles.push(ToggleRow {
+                control: Control::ToggleWindowButtons,
+                label: t.window_buttons_left,
+                subtitle: t.window_buttons_left_hint,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                divider: false,
+                enabled: true,
+            });
+            let buttons_h = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE + 6.0;
+            cards.push((
+                CardKind::WindowButtons,
+                RectF::new(content_x, y, card_w, buttons_h),
+            ));
+            y += buttons_h;
+            if !apps.is_empty() {
+                y += 12.0;
+                sections.push((t.window_buttons_apps, RectF::new(content_x, y, card_w, 18.0)));
+                y += 24.0;
+                let apps_top = y;
+                for (index, app) in apps.iter().enumerate() {
+                    toggles.push(ToggleRow {
+                        control: Control::WindowButtonsIn(*app),
+                        label: app.label(),
+                        subtitle: "",
+                        rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT),
+                        divider: index > 0,
+                        enabled: true,
+                    });
+                    y += TOGGLE_ROW_HEIGHT;
+                }
+                cards.push((
+                    CardKind::WindowButtons,
+                    RectF::new(content_x, apps_top, card_w, y - apps_top),
+                ));
+            }
 
             y += 16.0;
             sections.push((t.system_overlays, RectF::new(content_x, y, card_w, 18.0)));
@@ -1272,6 +1346,13 @@ impl Layout {
                 Control::GeneralReplaceTaskbar,
                 t.general_replace_taskbar,
                 t.general_replace_taskbar_hint,
+                true,
+                &mut y,
+            );
+            gen_toggle(
+                Control::GeneralRunAsAdmin,
+                t.general_run_as_admin,
+                t.general_run_as_admin_hint,
                 true,
                 &mut y,
             );
@@ -1658,6 +1739,13 @@ impl Layout {
                 t.launcher_key,
                 t.launcher_key_hint,
                 false,
+                &mut y,
+            );
+            toggle(
+                Control::ToggleLauncherIcon,
+                t.launcher_icon,
+                t.launcher_icon_hint,
+                true,
                 &mut y,
             );
             let sizes = LauncherSize::ALL.map(|size| (Control::LauncherSize(size), size.label(t)));
@@ -2441,12 +2529,14 @@ mod tests {
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleRecents,
+                Control::ToggleAppIcons,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
                 Control::ToggleSystemHud,
                 Control::ToggleMediaHud,
                 Control::ToggleWindowSwitcher,
                 Control::ToggleWindowTiling,
+                Control::ToggleWindowButtons,
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }

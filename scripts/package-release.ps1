@@ -112,6 +112,9 @@ try {
         }
     }
 
+    # The icons inside the executables come under a licence that goes with them.
+    Copy-Item (Join-Path $RepoRoot "crates/mako-ui/assets/cupertino/LICENSE") (Join-Path $stageDir "LICENSE-CupertinoIcons.txt") -Force
+
     # Write SHA-256 checksums for every executable in the staged bundle.
     $sumLines = New-Object System.Collections.Generic.List[string]
     foreach ($bin in $binaries) {

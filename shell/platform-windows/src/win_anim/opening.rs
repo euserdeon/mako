@@ -30,7 +30,7 @@ pub(super) const OVERLAY_CLASS: PCWSTR = w!("MakoWinAnimOverlay");
 pub(crate) const REPLY_WAIT: Duration = Duration::from_millis(250);
 
 /// App to shell: `WPARAM` is the window about to show.
-fn ask_message() -> u32 {
+pub(crate) fn ask_message() -> u32 {
     static MSG_ID: OnceLock<u32> = OnceLock::new();
     // SAFETY: Registers (or looks up) a system-wide message name.
     *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Mako.WinAnim.WindowOpening.v1")) })

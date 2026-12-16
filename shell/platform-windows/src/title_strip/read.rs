@@ -1,0 +1,1272 @@
+//! Reads the title bar of another app from a picture of it: how tall it is, where its own
+//! buttons are, and how much of its left end has to move for the traffic lights to fit.
+//!
+//! Apps that draw their own bar rarely say where anything is, so this looks at the pixels. It
+//! is given them, and touches no window.
+
+/// The top of a window, `0xAARRGGBB`, from its visible top left corner.
+pub(super) struct Picture {
+    pub pixels: Vec<u32>,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Picture {
+    fn at(&self, x: i32, y: i32) -> u32 {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    /// Whether column `x` is one plain colour, or a smooth gradient, from `top` to `bottom`.
+    fn plain(&self, x: i32, top: i32, bottom: i32) -> bool {
+        (top + 1..bottom).all(|y| difference(self.at(x, y), self.at(x, y - 1)) <= 10)
+    }
+
+    fn column(&self, x: i32, height: i32) -> Vec<u32> {
+        let x = x.clamp(0, self.width - 1);
+        // The first rows are the window's edge, not its bar.
+        (0..height)
+            .map(|y| self.at(x, y.max(2).min(height - 1)) | 0xFF00_0000)
+            .collect()
+    }
+}
+
+/// How far apart two colours are: `0` the same, `765` black and white.
+fn difference(a: u32, b: u32) -> u32 {
+    [0, 8, 16]
+        .map(|shift| ((a >> shift) & 255).abs_diff((b >> shift) & 255))
+        .iter()
+        .sum()
+}
+
+/// What the window itself tells about its buttons, before its picture is looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Told {
+    /// Where its buttons start and how far down they go.
+    pub buttons: Option<(i32, i32)>,
+    /// The app answered where each button is, so the picture may not move them.
+    pub exact: bool,
+    /// Windows draws the bar: it ends where the buttons do.
+    pub standard: bool,
+    /// It can be minimized or zoomed, so it has more than a button to close it.
+    pub many: bool,
+}
+
+/// How the left end of the bar makes room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    /// Nothing is there.
+    Free,
+    /// What is left of this moves into the space after it.
+    Piece(i32),
+    /// There is no space to move into but that of the window's own buttons, or there are tabs,
+    /// which come, go and change their size: all of it moves.
+    Whole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reading {
+    pub width: i32,
+    pub height: i32,
+    /// The middle of what is in the bar: where the traffic lights go.
+    pub middle: i32,
+    /// Where its own buttons start, to the right end.
+    pub buttons: i32,
+    pub room: Room,
+    /// The colours of the bar at its left end, and behind its buttons, from the top down.
+    pub left_ink: Vec<u32>,
+    pub right_ink: Vec<u32>,
+    /// The colour of the bar itself in every column, with what is drawn on it left out: one that
+    /// lets the desktop through has another at each place.
+    pub tint: Vec<u32>,
+    /// Stretches with nothing in them.
+    plain: Vec<(i32, i32)>,
+    /// Where something starts that goes on from the bar into what is below it.
+    pub across: Option<i32>,
+    /// It has tabs.
+    pub tabs: bool,
+}
+
+impl Reading {
+    /// One kept from an earlier look: its width, height, middle and buttons, how it makes room,
+    /// and its colours.
+    pub fn kept(
+        (width, height, middle, buttons): (i32, i32, i32, i32),
+        room: Room,
+        tabs: bool,
+        left_ink: Vec<u32>,
+        right_ink: Vec<u32>,
+        tint: Vec<u32>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            middle,
+            buttons,
+            room,
+            left_ink,
+            right_ink,
+            tint,
+            plain: Vec::new(),
+            across: None,
+            tabs,
+        }
+    }
+
+    /// How much of the left end moves.
+    pub fn cut(&self) -> i32 {
+        match self.room {
+            Room::Free => 0,
+            Room::Piece(cut) => cut,
+            Room::Whole => self.buttons,
+        }
+    }
+
+    /// Whether a window `width` wide may have the same bar.
+    pub fn suits(&self, width: i32, shift: i32) -> bool {
+        match self.room {
+            // All of it moves: at another width it is laid out in another way.
+            Room::Whole => (width - self.width).abs() < shift,
+            Room::Free | Room::Piece(_) => width > self.cut() + shift * 2 + self.width - self.buttons,
+        }
+    }
+
+    /// Whether two readings would be shown the same.
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.middle == other.middle
+            && self.buttons == other.buttons
+            && std::mem::discriminant(&self.room) == std::mem::discriminant(&other.room)
+            && (self.cut() - other.cut()).abs() <= 1
+    }
+
+    pub fn plain(&self) -> &[(i32, i32)] {
+        &self.plain
+    }
+
+    /// Whether the bar has the same colour in both at every place, or one nobody could tell from it.
+    pub fn is_of_the_tint_of(&self, other: &Self) -> bool {
+        let both = self.tint.iter().zip(&other.tint).step_by(16);
+        self.tint.len() == other.tint.len() && both.fold(0, |most, (a, b)| most.max(difference(*a, *b))) <= 6
+    }
+
+    /// Takes the colours of another look at the same kind of bar, in a window of any width. `false`
+    /// when they are of another bar.
+    pub fn take_colours_of(&mut self, other: &Self) -> bool {
+        if self.height != other.height || other.tint.is_empty() {
+            return false;
+        }
+        let (here, there) = (self.width.max(1) as usize, other.tint.len());
+        self.tint = (0..here).map(|x| other.tint[x * there / here]).collect();
+        self.left_ink.clone_from(&other.left_ink);
+        self.right_ink.clone_from(&other.right_ink);
+        true
+    }
+
+    /// Whether nothing is drawn from its left end to the window's buttons.
+    pub fn is_blank(&self) -> bool {
+        matches!(self.plain[..], [(from, to)] if from <= 4 && to >= self.buttons - 4)
+    }
+
+    pub fn is_plain(&self, x: i32) -> bool {
+        self.plain
+            .iter()
+            .any(|(from, to)| (*from..*to).contains(&x))
+    }
+}
+
+/// Columns of the picture that hold a close, minimize or zoom glyph.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    pixels: i32,
+}
+
+impl Mark {
+    fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    fn center_x(self) -> i32 {
+        (self.left + self.right) / 2
+    }
+
+    fn center_y(self) -> i32 {
+        (self.top + self.bottom) / 2
+    }
+}
+
+/// Anything drawn at the right end of the bar, each a connected shape.
+fn marks(picture: &Picture, scale: f32) -> Vec<Mark> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let from = (picture.width - px(230.0)).max(0);
+    let (w, h) = (picture.width - from, px(62.0).min(picture.height));
+    let (near, above) = (px(9.0), px(5.0));
+    let mut ink = vec![false; (w * h) as usize];
+    for y in 3..h {
+        for x in 2..w - 2 {
+            let here = picture.at(from + x, y);
+            let left = picture.at(from + (x - near).max(0), y);
+            let right = picture.at(from + (x + near).min(w - 1), y);
+            let off_left = difference(here, left) > 60;
+            let beside = off_left && (difference(here, right) > 60 || difference(left, right) < 20);
+            // A minimize dash is wider than what is looked at beside it.
+            let stacked = y > above && y + above < h && {
+                let up = picture.at(from + x, y - above);
+                let down = picture.at(from + x, y + above);
+                difference(here, up) > 60
+                    && difference(here, down) > 60
+                    && difference(up, down) < 12
+            };
+            ink[(y * w + x) as usize] = beside || stacked;
+        }
+    }
+    let mut found = shapes(&mut ink, w, h);
+    for mark in &mut found {
+        mark.left += from;
+        mark.right += from;
+    }
+    found
+}
+
+/// The connected shapes of `ink`, `w` by `h`, all but specks.
+fn shapes(ink: &mut [bool], w: i32, h: i32) -> Vec<Mark> {
+    let mut found = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..ink.len() {
+        if !std::mem::take(&mut ink[start]) {
+            continue;
+        }
+        stack.push(start as i32);
+        let mut mark = Mark {
+            left: w,
+            top: h,
+            right: 0,
+            bottom: 0,
+            pixels: 0,
+        };
+        while let Some(at) = stack.pop() {
+            let (x, y) = (at % w, at / w);
+            mark.left = mark.left.min(x);
+            mark.right = mark.right.max(x + 1);
+            mark.top = mark.top.min(y);
+            mark.bottom = mark.bottom.max(y + 1);
+            mark.pixels += 1;
+            for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+                let (nx, ny) = (x + dx, y + dy);
+                if (0..w).contains(&nx)
+                    && (0..h).contains(&ny)
+                    && std::mem::take(&mut ink[(ny * w + nx) as usize])
+                {
+                    stack.push(ny * w + nx);
+                }
+            }
+        }
+        if mark.pixels >= 5 {
+            found.push(mark);
+        }
+    }
+    found
+}
+
+/// The window's own buttons as drawn: where they start, their middle and how many were found.
+fn drawn_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let marks = marks(picture, scale);
+    let glyph = px(6.5)..=px(16.0);
+    let close = marks
+        .iter()
+        .filter(|m| {
+            glyph.contains(&m.width())
+                && (m.width() - m.height()).abs() <= px(2.0).max(2)
+                && m.right > picture.width - px(46.0)
+                && m.top < px(34.0)
+                // An X is mostly holes, unlike a picture or a badge.
+                && m.pixels * 4 < m.width() * m.height() * 3
+        })
+        .max_by_key(|m| m.left)?;
+    let mut beside: Vec<&Mark> = marks
+        .iter()
+        .filter(|m| {
+            m.right < close.left - px(8.0)
+                && glyph.contains(&m.width())
+                && m.height() <= px(16.0)
+                && (m.center_y() - close.center_y()).abs() <= px(6.0)
+        })
+        .collect();
+    beside.sort_by_key(|m| -m.left);
+
+    let (mut last, mut step, mut count) = (close.center_x(), 0, 1);
+    for mark in beside {
+        let apart = last - mark.center_x();
+        if step == 0 {
+            if !(px(24.0)..=px(52.0)).contains(&apart) {
+                continue;
+            }
+            step = apart;
+        } else if (apart - step).abs() > px(3.0) {
+            continue;
+        }
+        last = mark.center_x();
+        count += 1;
+        if count == 3 {
+            break;
+        }
+    }
+    if step == 0 {
+        step = 2 * (picture.width - close.center_x());
+    }
+    Some(((last - step / 2).max(0), close.center_y(), count))
+}
+
+/// The first column at the left end with nothing but the bar in it.
+fn plain_end(picture: &Picture, height: i32, scale: f32) -> Option<i32> {
+    (2..(14.0 * scale) as i32).find(|&x| picture.plain(x, 4, height - 3))
+}
+
+/// The colours of the bar at its left end, from the top down.
+pub(super) fn left_ink(picture: &Picture, height: i32, scale: f32) -> Option<Vec<u32>> {
+    plain_end(picture, height, scale).map(|x| picture.column(x, height))
+}
+
+/// The colour of the bar in every column of `picture`: that of the free ones, and between two of
+/// them the steps from one to the other. With none free it is `end`, that of the left end, all over.
+fn tint(picture: &Picture, middle: i32, plain: &[(i32, i32)], end: u32) -> Vec<u32> {
+    let free = plain.iter().flat_map(|&(from, to)| [from + 1, (from + to) / 2, to - 2]);
+    let known: Vec<(i32, u32)> = free.map(|x| (x, picture.at(x, middle) | 0xFF00_0000)).collect();
+    let mut after = 0;
+    (0..picture.width)
+        .map(|x| {
+            while after < known.len() && known[after].0 < x {
+                after += 1;
+            }
+            match (after.checked_sub(1).map(|n| known[n]), known.get(after)) {
+                (Some((a, from)), Some(&(b, to))) => mix(from, to, (x - a) as f32 / (b - a).max(1) as f32),
+                (Some((_, ink)), None) | (None, Some(&(_, ink))) => ink,
+                (None, None) => end | 0xFF00_0000,
+            }
+        })
+        .collect()
+}
+
+fn mix(from: u32, to: u32, part: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (a, b) = (((from >> shift) & 255) as f32, ((to >> shift) & 255) as f32);
+        ((a + (b - a) * part).round() as u32) << shift
+    };
+    0xFF00_0000 | channel(0) | channel(8) | channel(16)
+}
+
+/// Whether the app has traffic lights of its own at the left end (by its theme or by a style of
+/// the user's): three discs of one size, evenly apart.
+pub(super) fn has_own_lights(picture: &Picture, scale: f32) -> bool {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let (w, h) = (px(120.0).min(picture.width), px(60.0).min(picture.height));
+    let edge = px(2.0);
+    if w <= edge || h <= edge {
+        return false;
+    }
+    let mut ink: Vec<bool> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| y >= 3 && x > edge && difference(picture.at(x, y), picture.at(edge, y)) > 24)
+        .collect();
+    let mut discs: Vec<Mark> = shapes(&mut ink, w, h)
+        .into_iter()
+        .filter(|m| {
+            let box_of = m.width() * m.height();
+            (px(8.0)..=px(18.0)).contains(&m.width())
+                && (m.width() - m.height()).abs() <= px(1.0).max(1)
+                // A disc fills this much of the square around it; an icon or a letter does not.
+                && (box_of * 68..=box_of * 90).contains(&(m.pixels * 100))
+        })
+        .collect();
+    discs.sort_by_key(|m| m.left);
+    discs.windows(3).any(|three| {
+        let apart = [three[1].left - three[0].left, three[2].left - three[1].left];
+        (px(14.0)..=px(34.0)).contains(&apart[0])
+            && (apart[0] - apart[1]).abs() <= px(1.0).max(1)
+            && three.iter().all(|m| {
+                (m.center_y() - three[0].center_y()).abs() <= 1
+                    && (m.width() - three[0].width()).abs() <= px(1.0).max(1)
+            })
+    })
+}
+
+/// The middle row of what is drawn from `from` to `to`: half of its upright strokes are above.
+/// `None` with next to nothing there.
+fn middle_of_ink(picture: &Picture, height: i32, from: i32, to: i32) -> Option<i32> {
+    let rows: Vec<usize> = (3..height - 3)
+        .map(|y| {
+            (from.max(1)..to)
+                .filter(|&x| difference(picture.at(x, y), picture.at(x - 1, y)) > 60)
+                .count()
+        })
+        .collect();
+    let all: usize = rows.iter().sum();
+    if all < 24 {
+        return None;
+    }
+    let mut above = 0;
+    rows.iter()
+        .position(|row| {
+            above += row;
+            above * 2 >= all
+        })
+        .map(|row| row as i32 + 3)
+}
+
+/// Whether there are tabs at the left end of the bar, seen between two rows: after the name of one
+/// comes some space and the cross that closes it.
+fn has_tabs(picture: &Picture, top: i32, bottom: i32, buttons: i32, scale: f32) -> bool {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let to = px(520.0).min(buttons).min(picture.width - 1);
+    if bottom >= picture.height {
+        return false;
+    }
+    let mut free = 0;
+    (2..to).any(|x| {
+        let across = difference(picture.at(x, top), picture.at(x - 1, top)) <= 10;
+        if across && picture.plain(x, top, bottom) {
+            free += 1;
+            return false;
+        }
+        std::mem::take(&mut free) >= px(6.0) && is_cross(picture, x, (top, bottom), scale)
+    })
+}
+
+/// Whether the next thing drawn from `x` on, between two rows, is a small cross.
+fn is_cross(picture: &Picture, x: i32, (top, bottom): (i32, i32), scale: f32) -> bool {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let from = (x - 2).max(1);
+    let (w, h) = (px(24.0).min(picture.width - from), bottom - top);
+    if w < 4 || h < 4 {
+        return false;
+    }
+    let mut ink: Vec<bool> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            difference(picture.at(from + x, top + y), picture.at(from, top + y)) > 60
+        })
+        .collect();
+    let drawn = ink.clone();
+    let shapes = shapes(&mut ink, w, h);
+    let Some(mark) = shapes.iter().min_by_key(|mark| mark.left) else {
+        return false;
+    };
+    let (mw, mh) = (mark.width(), mark.height());
+    let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
+    let near = |x: i32, y: i32| {
+        (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+            .any(|(x, y)| (0..w).contains(&x) && (0..h).contains(&y) && at(x, y))
+    };
+    let (left, right) = (mark.left, mark.right - 1);
+    let (up, down) = (mark.top, mark.bottom - 1);
+    let (mx, my) = (mark.center_x(), mark.center_y());
+    (px(5.0)..=px(13.0)).contains(&mw)
+        && (mw - mh).abs() <= px(1.0).max(1)
+        && near(mx, my)
+        && [(left, up), (right, up), (left, down), (right, down)]
+            .iter()
+            .all(|&(x, y)| near(x, y))
+        && !at(mx, up)
+        && !at(mx, down)
+        && !at(left, my)
+        && !at(right, my)
+}
+
+/// Where a box starts that lies over the bar and goes on below it, as a palette or a search does:
+/// its sides cross the end of the bar, and do not come from the top of the window as a line
+/// between two columns of the app would.
+pub(super) fn across(picture: &Picture, height: i32, scale: f32) -> Option<i32> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let (top, bottom) = ((height - px(8.0)).max(5), height + px(14.0));
+    if bottom >= picture.height {
+        return None;
+    }
+    let side = |x: &i32| {
+        let edge = |y: i32| difference(picture.at(*x, y), picture.at(*x - 1, y)) > 8;
+        (top..bottom).all(edge) && !(1..4).all(edge)
+    };
+    let first = (px(4.0)..picture.width - px(4.0)).find(side)?;
+    (first + px(160.0)..picture.width - px(4.0))
+        .any(|x| side(&x))
+        .then_some(first)
+}
+
+/// Reads the bar in `picture`. `shift` is how much room the traffic lights take, `scale` the
+/// size of one point, `shown` how much is moved now (kept while it fits), and `drags` tells whether the app lets the window be dragged by a place
+/// of the bar (`None` when it does not say). `None` when the window has no buttons of its own.
+pub(super) fn read(
+    picture: &Picture,
+    told: Told,
+    shift: i32,
+    scale: f32,
+    shown: Option<i32>,
+    drags: impl Fn(i32) -> Option<bool>,
+) -> Option<Reading> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let width = picture.width;
+    if width < shift * 3 || picture.height < px(22.0) {
+        return None;
+    }
+    let mut drawn = drawn_buttons(picture, scale);
+    // One mark alone, in a window that says nothing of buttons but should have more, is some icon
+    // of the app's.
+    if told.buttons.is_none() && told.many && drawn.is_some_and(|(.., count)| count == 1) {
+        drawn = None;
+    }
+    let tallest = px(118.0).min(picture.height);
+    let mut height = told.buttons.map_or(px(32.0), |(_, bottom)| bottom);
+    let (mut buttons, mut middle) = match told.buttons {
+        Some((left, _)) => (left, height / 2),
+        None => (drawn?.0, height / 2),
+    };
+    if let Some((left, center, _)) = drawn {
+        middle = center;
+        if told.exact || told.standard {
+            if (center * 2 - height).abs() <= px(14.0) && !told.standard {
+                height = center * 2;
+            }
+        } else {
+            buttons = left;
+            height = center * 2;
+        }
+    }
+    height = height.clamp(px(22.0), tallest);
+    middle = middle.clamp(px(7.0), height - px(7.0));
+    buttons = buttons.clamp(shift, width - 1);
+    if !told.standard {
+        // The buttons of a maximized window may not be in the middle of its bar.
+        let least = (middle + px(9.0)).min(height);
+        height = end_of_bar(picture, (least, height), tallest, px(14.0), buttons);
+    }
+
+    let (top, bottom) = (4, height - 3);
+    let mut plain = Vec::new();
+    let mut from = None;
+    for x in 2..=buttons {
+        let empty = x < buttons
+            && picture.plain(x, top, bottom)
+            && difference(picture.at(x, height / 2), picture.at(x - 1, height / 2)) <= 6;
+        match (empty, from) {
+            (true, None) => from = Some(x),
+            (false, Some(start)) => {
+                if x - start >= px(12.0) {
+                    plain.push((start, x));
+                }
+                from = None;
+            }
+            _ => {}
+        }
+    }
+
+    let behind = behind_buttons(picture, buttons, middle, px(3.0));
+    let end = plain_end(picture, height, scale);
+    // The bar may have a colour over each column of the app: any of them is the bar.
+    let bars = [behind, (buttons - px(5.0)).max(0), end.unwrap_or(behind)]
+        .map(|x| picture.at(x, middle));
+    // An empty tab looks like an empty bar; only the bar drags the window.
+    let says = plain.iter().any(|(a, b)| drags((a + b) / 2) == Some(true));
+    // Inside of a tab there is room that looks the same, up to the cross that closes it.
+    let in_a_tab = |end: i32| is_cross(picture, end, (4, height - 3), scale);
+    let room_at = |&&(a, b): &&(i32, i32)| {
+        let ink = picture.at(a + 3, middle);
+        b - a >= shift + px(6.0)
+            && bars.iter().any(|bar| difference(ink, *bar) < 26)
+            && if says {
+                [4, shift / 2, shift]
+                    .iter()
+                    .all(|at| drags(a + at) == Some(true))
+            } else {
+                !in_a_tab(b)
+            }
+    };
+    // Level with what is beside them: up to the first wide gap after something is drawn.
+    let gaps = plain
+        .iter()
+        .filter(|(a, b)| b - a >= px(40.0) && *a > px(14.0))
+        .map(|(a, _)| *a);
+    let beside = gaps
+        .chain([buttons])
+        .map(|to| to.min(px(460.0)))
+        .find_map(|to| middle_of_ink(picture, height, px(6.0), to));
+    // Moved up to its end, a bar with tabs needs no other look when one opens or closes: what is
+    // seen of it is what the app draws at that moment.
+    let level = beside.unwrap_or(middle);
+    let tabs = !told.standard
+        && has_tabs(picture, (level - px(8.0)).max(3), level + px(8.0), buttons, scale);
+    let room = match plain.first() {
+        _ if tabs => Room::Whole,
+        Some(&(a, b)) if a <= 3 && b >= shift + 2 => Room::Free,
+        _ => plain
+            .iter()
+            .find(room_at)
+            // An app may keep to itself bar that is as free: moving into it leaves the rest of
+            // the bar over what it belongs to.
+            .or_else(|| {
+                plain.iter().find(|&&(a, b)| {
+                    let ink = picture.at(a + 3, middle);
+                    b - a >= shift + px(6.0)
+                        && a < width / 2
+                        && bars.iter().any(|bar| difference(ink, *bar) <= 6)
+                        && !in_a_tab(b)
+                })
+            })
+            .map_or(Room::Whole, |&(a, _)| Room::Piece(a + 3)),
+    };
+    let room = match (shown, room) {
+        (Some(cut), Room::Whole | Room::Piece(_))
+            if !tabs && cut > 0 && still_fits(picture, cut, shift, height, middle, &bars, px(22.0)) =>
+        {
+            Room::Piece(cut)
+        }
+        _ => room,
+    };
+    // The lights are at the left end, and so is the colour behind them.
+    let left = end.unwrap_or(match room {
+        Room::Free => px(10.0),
+        Room::Piece(cut) => cut + px(6.0),
+        Room::Whole => behind,
+    });
+    if !told.standard
+        && let Some(ink) = beside
+        && (ink - middle).abs() > px(2.0)
+        && (ink - middle).abs() <= px(16.0)
+    {
+        middle = ink.clamp(px(7.0), height - px(7.0));
+    }
+    Some(Reading {
+        width,
+        height,
+        middle,
+        buttons,
+        room,
+        left_ink: picture.column(left, height),
+        right_ink: picture.column(behind, height),
+        tint: tint(picture, middle, &plain, picture.at(left, middle)),
+        plain,
+        across: across(picture, height, scale),
+        tabs,
+    })
+}
+
+/// Whether the space after `cut` is still there, and what it follows too. An open menu throws
+/// its shadow on the bar, which is no reason to move anything.
+fn still_fits(
+    picture: &Picture,
+    cut: i32,
+    shift: i32,
+    height: i32,
+    middle: i32,
+    bars: &[u32],
+    near: i32,
+) -> bool {
+    let clear = |from: i32, to: i32| {
+        to < picture.width
+            && (5..height - 10).all(|y| {
+                let first = picture.at(from, y);
+                (from..to).all(|x| difference(picture.at(x, y), first) <= 6)
+            })
+    };
+    clear(cut, cut + shift)
+        && bars
+            .iter()
+            .any(|bar| difference(picture.at(cut + 3, middle), *bar) < 26)
+        && !clear((cut - near).max(2), cut - 4)
+}
+
+/// Where the bar ends, at or a little below `height`: the first row that is one smooth colour up
+/// to the window's buttons, as the tab in use goes down to the end wherever it is. An app with
+/// columns below its bar has none, and half the way has to do.
+fn end_of_bar(
+    picture: &Picture,
+    (least, height): (i32, i32),
+    tallest: i32,
+    reach: i32,
+    buttons: i32,
+) -> i32 {
+    let half = (picture.width / 2).max(200).min(picture.width);
+    let first = |to: i32| {
+        (height..=(height + reach).min(tallest - 1)).find(|&y| {
+            (7..to).all(|x| difference(picture.at(x, y), picture.at(x - 1, y)) <= 6)
+        })
+    };
+    // What is below has another colour, at both ends of the bar: that may be sooner too.
+    let ends = [3, buttons - 4];
+    let below = (least.max(1)..(height + reach).min(tallest)).find(|&y| {
+        let other = |&x: &i32| difference(picture.at(x, y), picture.at(x, y - 1)) > 12;
+        ends.iter().all(other)
+    });
+    let smooth = first(buttons).or_else(|| first(half));
+    let end = match (smooth, below) {
+        (Some(smooth), Some(below)) => smooth.min(below),
+        (smooth, below) => smooth.or(below).unwrap_or(height),
+    };
+    panels_begin(picture, least, end, buttons).unwrap_or(end)
+}
+
+/// Where the panels below the bar begin, before its `end`: most of the bar's own colour gives way to
+/// another at one row. They may start a little way in, so nothing changes at the ends of the bar;
+/// and what is under a tab is the bar again.
+fn panels_begin(picture: &Picture, from: i32, end: i32, buttons: i32) -> Option<i32> {
+    let (left, right) = (7, buttons - 7);
+    // A row sooner is only how the edge is drawn.
+    (from.max(6)..end - 1).find(|&y| {
+        let gives_way = |&x: &i32| {
+            let (bar, over) = (picture.at(x, 3), picture.at(x, y - 1));
+            y + 2 < picture.height
+                && difference(over, bar) <= 6
+                && difference(picture.at(x, y), over) > 4
+                && difference(picture.at(x, y + 2), bar) > 12
+        };
+        (left..right).filter(gives_way).count() as i32 * 2 > right - left
+    })
+}
+
+/// A column with nothing but the bar behind the window's own buttons. One is taken from each
+/// button and the one in between is kept, so a lit close button does not count.
+fn behind_buttons(picture: &Picture, buttons: i32, middle: i32, skip: i32) -> i32 {
+    let each = ((picture.width - buttons) / 3).max(1);
+    let bottom = (2 * middle - 2).min(picture.height);
+    let mut found: Vec<i32> = (0..3)
+        .filter_map(|button| {
+            let start = buttons + each * button;
+            (start + skip..start + each / 2)
+                .find(|&x| x < picture.width - 3 && picture.plain(x, 4, bottom))
+        })
+        .collect();
+    let light = |x: &i32| {
+        let ink = picture.at(*x, middle);
+        ((ink >> 16) & 255) * 3 + (ink & 255)
+    };
+    found.sort_by_key(light);
+    match found.len() {
+        0 => (buttons - 4).max(0),
+        // Of two, the one that is most like the bar beside them.
+        2 => {
+            let beside = picture.at((buttons - 4).max(0), middle);
+            found
+                .into_iter()
+                .min_by_key(|x| difference(picture.at(*x, middle), beside))
+                .unwrap_or(0)
+        }
+        n => found[n / 2],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BAR: u32 = 0x202124;
+    const INK: u32 = 0xF0F0F0;
+    const SHIFT: i32 = 70;
+
+    struct Draw(Picture);
+
+    impl Draw {
+        fn bar(width: i32, height: i32) -> Self {
+            let mut draw = Self(Picture {
+                pixels: vec![BAR; (width * 140) as usize],
+                width,
+                height: 140,
+            });
+            draw.fill(0, height, width, 140, 0x101010);
+            draw
+        }
+
+        fn fill(&mut self, left: i32, top: i32, right: i32, bottom: i32, ink: u32) {
+            for y in top..bottom {
+                for x in left..right {
+                    self.0.pixels[(y * self.0.width + x) as usize] = ink;
+                }
+            }
+        }
+
+        /// Minimize, zoom and close, the last one centered `step / 2` from the right end.
+        fn buttons(mut self, middle: i32, step: i32, size: i32) -> Self {
+            let half = size / 2;
+            let close = self.0.width - step / 2;
+            for n in -half..=half {
+                for x in [close + n, close - n] {
+                    self.fill(x, middle + n, x + 1, middle + n + 1, INK);
+                }
+            }
+            let (l, r) = (close - step - half, close - step + half);
+            let (t, b) = (middle - half, middle + half);
+            self.fill(l, t, r, t + 1, INK);
+            self.fill(l, b, r + 1, b + 1, INK);
+            self.fill(l, t, l + 1, b, INK);
+            self.fill(r, t, r + 1, b, INK);
+            let dash = close - 2 * step;
+            self.fill(dash - half, middle, dash + half, middle + 1, INK);
+            self
+        }
+
+        /// Something like text from `left` to `right`.
+        fn words(mut self, left: i32, right: i32, middle: i32) -> Self {
+            for x in (left..right).step_by(3) {
+                self.fill(x, middle - 5, x + 1, middle + 5, INK);
+            }
+            self
+        }
+    }
+
+    const SILENT: Told = Told {
+        buttons: None,
+        exact: false,
+        standard: false,
+        many: true,
+    };
+
+    fn silent(_: i32) -> Option<bool> {
+        None
+    }
+
+    fn look(draw: &Draw, told: Told) -> Reading {
+        read(&draw.0, told, SHIFT, 1.0, None, silent).expect("a bar")
+    }
+
+    #[test]
+    fn buttons_are_found_in_an_app_that_tells_nothing() {
+        for (middle, step, size) in [(16, 46, 10), (14, 42, 12), (24, 48, 10), (13, 28, 8)] {
+            let draw = Draw::bar(1000, middle * 2)
+                .words(20, 60, middle)
+                .buttons(middle, step, size);
+            let read = look(&draw, SILENT);
+            assert!(
+                (read.middle - middle).abs() <= 1,
+                "{middle}: {}",
+                read.middle
+            );
+            assert!(
+                (read.height - middle * 2).abs() <= 2,
+                "{middle}: {}",
+                read.height
+            );
+            let start = 1000 - step * 3;
+            assert!(
+                (read.buttons - start).abs() <= 2,
+                "{step}: {} {start}",
+                read.buttons
+            );
+        }
+    }
+
+    #[test]
+    fn at_twice_the_size_it_reads_the_same() {
+        let draw = Draw::bar(2000, 80).words(40, 120, 40).buttons(40, 92, 20);
+        let read = read(&draw.0, SILENT, SHIFT * 2, 2.0, None, silent).unwrap();
+        assert!(
+            (read.middle - 40).abs() <= 1 && (read.height - 80).abs() <= 3,
+            "{read:?}"
+        );
+        assert!((read.buttons - (2000 - 92 * 3)).abs() <= 3);
+        assert!(
+            matches!(read.room, Room::Piece(cut) if (118..130).contains(&cut)),
+            "{:?}",
+            read.room
+        );
+    }
+
+    #[test]
+    fn only_what_is_in_the_way_moves() {
+        let bar = || Draw::bar(1000, 32).buttons(16, 46, 10);
+        assert_eq!(look(&bar().words(200, 300, 16), SILENT).room, Room::Free);
+
+        let piece = look(&bar().words(20, 120, 16).words(400, 600, 16), SILENT);
+        assert!(
+            matches!(piece.room, Room::Piece(cut) if (119..130).contains(&cut)),
+            "{:?}",
+            piece.room
+        );
+
+        let full = look(&bar().words(20, 850, 16), SILENT);
+        assert_eq!(full.room, Room::Whole);
+        assert_eq!(full.cut(), full.buttons, "up to its own buttons, which go");
+    }
+
+    #[test]
+    fn the_shadow_of_a_menu_moves_nothing() {
+        let bar = |to| {
+            Draw::bar(1000, 40)
+                .words(20, to, 16)
+                .words(300, 600, 16)
+                .buttons(20, 46, 10)
+        };
+        let shown = look(&bar(120), SILENT).cut();
+        let mut draw = bar(120);
+        for x in 20..260 {
+            draw.fill(x, 32, x + 1, 40, 0x080808 + (x as u32 % 2) * 0x202020);
+        }
+        let alone = look(&draw, SILENT);
+        assert!(
+            alone.cut() > shown + SHIFT,
+            "on its own it would: {:?}",
+            alone.room
+        );
+        let kept = read(&draw.0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        assert_eq!(kept.room, Room::Piece(shown));
+        // Something really there does move it, and less of it too.
+        let more = read(&bar(170).0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        assert!(more.cut() > shown);
+        let less = read(&bar(60).0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        assert!(less.cut() < shown, "{}", less.cut());
+    }
+
+    #[test]
+    fn an_empty_tab_is_not_room() {
+        let draw = Draw::bar(1000, 40)
+            .words(20, 60, 20)
+            .words(300, 320, 20)
+            .buttons(20, 46, 10);
+        // From 60 to 300 is a tab; the bar is after 320.
+        let drags = |x: i32| Some(x > 322);
+        let told = Told {
+            buttons: Some((862, 40)),
+            exact: true,
+            standard: false,
+            many: true,
+        };
+        let read = read(&draw.0, told, SHIFT, 1.0, None, drags).unwrap();
+        assert!(
+            matches!(read.room, Room::Piece(cut) if cut > 318),
+            "{:?}",
+            read.room
+        );
+    }
+
+    #[test]
+    fn a_window_without_buttons_is_left_alone() {
+        let draw = Draw::bar(1000, 40).words(20, 200, 20);
+        assert_eq!(read(&draw.0, SILENT, SHIFT, 1.0, None, silent), None);
+        let narrow = Draw::bar(150, 32).buttons(16, 46, 10);
+        assert_eq!(read(&narrow.0, SILENT, SHIFT, 1.0, None, silent), None);
+    }
+
+    #[test]
+    fn a_lit_close_button_does_not_colour_the_bar() {
+        let mut draw = Draw::bar(1000, 32).words(20, 60, 16);
+        draw.fill(954, 0, 1000, 32, 0xC42B1C);
+        let draw = draw.buttons(16, 46, 10);
+        let told = Told {
+            buttons: Some((862, 32)),
+            exact: true,
+            standard: false,
+            many: true,
+        };
+        let read = look(&draw, told);
+        assert!(
+            read.right_ink.iter().all(|ink| ink & 0xFF_FFFF == BAR),
+            "{:x?}",
+            read.right_ink
+        );
+    }
+
+    #[test]
+    fn a_bar_of_two_colours_keeps_each_at_its_end() {
+        let mut draw = Draw::bar(1000, 28);
+        draw.fill(0, 0, 600, 28, 0xFFFFFF);
+        let read = look(&draw.buttons(14, 46, 10), SILENT);
+        assert_eq!(read.left_ink[14] & 0xFF_FFFF, 0xFFFFFF);
+        assert_eq!(read.right_ink[14] & 0xFF_FFFF, BAR);
+    }
+
+    /// Three round buttons of the app's own, `size` across and `step` apart.
+    fn discs(mut draw: Draw, left: i32, middle: i32, step: i32, size: i32) -> Draw {
+        for (n, ink) in [0xFF5F57, 0xFEBC2E, 0x28C840].into_iter().enumerate() {
+            let (x0, y0) = (left + step * n as i32, middle - size / 2);
+            for y in 0..size {
+                for x in 0..size {
+                    let r = size as f32 / 2.0;
+                    let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+                    if dx.hypot(dy) <= r {
+                        draw.fill(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1, ink);
+                    }
+                }
+            }
+        }
+        draw
+    }
+
+    #[test]
+    fn an_app_with_traffic_lights_of_its_own_is_known() {
+        for (middle, step, size) in [(21, 20, 12), (14, 20, 12), (26, 24, 14), (16, 18, 10)] {
+            let draw = discs(Draw::bar(1000, middle * 2), 14, middle, step, size);
+            assert!(has_own_lights(&draw.0, 1.0), "{middle} {step} {size}");
+        }
+        let large = discs(Draw::bar(2000, 80), 28, 40, 40, 24);
+        assert!(has_own_lights(&large.0, 2.0));
+        // Icons, a title, a tab and one round picture are not that.
+        let others = [
+            Draw::bar(1000, 32).words(20, 110, 16),
+            Draw::bar(1000, 40).buttons(20, 46, 10),
+            {
+                let mut tab = Draw::bar(1000, 40).words(40, 90, 22);
+                tab.fill(10, 8, 110, 40, 0x404040);
+                tab
+            },
+            {
+                let mut icons = Draw::bar(1000, 32);
+                for x in [14, 38, 62] {
+                    icons.fill(x, 10, x + 12, 22, INK);
+                    icons.fill(x + 2, 12, x + 10, 20, BAR);
+                }
+                icons
+            },
+        ];
+        for (n, draw) in others.iter().enumerate() {
+            assert!(!has_own_lights(&draw.0, 1.0), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_icon_at_the_end_of_a_bar_without_buttons_is_not_a_close_button() {
+        let mut draw = Draw::bar(1000, 42);
+        for n in -6..=6 {
+            for x in [970 + n, 970 - n] {
+                draw.fill(x, 21 + n, x + 1, 22 + n, INK);
+            }
+        }
+        assert_eq!(read(&draw.0, SILENT, SHIFT, 1.0, None, silent), None);
+        // A window that cannot do more than close has just that one.
+        let closes = Told { many: false, ..SILENT };
+        assert!(read(&draw.0, closes, SHIFT, 1.0, None, silent).is_some());
+    }
+
+    #[test]
+    fn each_column_of_an_app_may_have_a_bar_of_its_own_colour() {
+        let mut draw = Draw::bar(1000, 58);
+        draw.fill(0, 0, 300, 140, 0x3A3A3A);
+        let draw = draw
+            .words(20, 130, 29)
+            .words(250, 290, 29)
+            .words(340, 840, 29)
+            .buttons(29, 46, 10);
+        let read = look(&draw, SILENT);
+        assert!(
+            matches!(read.room, Room::Piece(cut) if (129..140).contains(&cut)),
+            "into the room beside it: {:?}",
+            read.room
+        );
+        assert_eq!(read.left_ink[29] & 0xFF_FFFF, 0x3A3A3A, "its colour is the one there");
+        assert_eq!(read.right_ink[29] & 0xFF_FFFF, BAR);
+    }
+
+    #[test]
+    fn room_the_app_keeps_to_itself_will_do_but_not_inside_a_tab() {
+        let told = Told { buttons: Some((862, 34)), exact: true, ..SILENT };
+        let drags = |x: i32| Some(x > 840);
+        let bar = || Draw::bar(1000, 34).words(20, 60, 17).words(330, 838, 17).buttons(17, 46, 10);
+        let plain = read(&bar().0, told, SHIFT, 1.0, None, drags).unwrap();
+        assert!(matches!(plain.room, Room::Piece(cut) if cut < 70), "{:?}", plain.room);
+        // The same, but what comes after is the cross of a tab.
+        let mut tab = bar();
+        for n in -4..=4 {
+            tab.fill(250 + n, 17 + n, 251 + n, 18 + n, INK);
+            tab.fill(250 - n, 17 + n, 251 - n, 18 + n, INK);
+        }
+        for silent in [false, true] {
+            let drags = |x: i32| if silent { Some(false) } else { drags(x) };
+            let read = read(&tab.0, told, SHIFT, 1.0, None, drags).unwrap();
+            assert!(!matches!(read.room, Room::Piece(cut) if cut < 250), "{:?}", read.room);
+        }
+    }
+
+    #[test]
+    fn all_of_a_bar_with_tabs_moves_however_many_there_are() {
+        let cross = |draw: &mut Draw, x: i32| {
+            for n in -4..=4 {
+                draw.fill(x + n, 24 + n, x + 1 + n, 25 + n, INK);
+                draw.fill(x - n, 24 + n, x + 1 - n, 25 + n, INK);
+            }
+        };
+        let told = Told { buttons: Some((1062, 40)), exact: true, ..SILENT };
+        for tabs in 1..4 {
+            let mut draw = Draw::bar(1200, 40);
+            for n in 0..tabs {
+                draw = draw.words(30 + n * 240, 120 + n * 240, 24);
+                cross(&mut draw, 220 + n * 240);
+            }
+            let read = look(&draw.buttons(20, 46, 10), told);
+            assert!(read.tabs && read.room == Room::Whole, "{tabs}: {:?}", read.room);
+            assert_eq!(read.cut(), read.buttons, "{tabs}");
+        }
+        let none = look(&Draw::bar(1200, 40).words(30, 120, 24).buttons(20, 46, 10), told);
+        assert!(!none.tabs);
+        // The tab in use has a colour of its own, down from a little below the top.
+        let mut one = Draw::bar(1200, 40);
+        one.fill(8, 8, 250, 40, 0x404040);
+        let mut one = one.words(30, 120, 24);
+        cross(&mut one, 220);
+        assert!(look(&one.buttons(20, 46, 10), told).tabs);
+        // A cross far along is not at the end of a tab here.
+        let mut far = Draw::bar(1200, 40).words(30, 120, 24).words(700, 800, 24);
+        cross(&mut far, 820);
+        assert!(!look(&far.buttons(20, 46, 10), told).tabs);
+    }
+
+    #[test]
+    fn the_lights_are_level_with_what_is_in_the_bar() {
+        // Tabs further down than the buttons of the window, as in Explorer.
+        let mut draw = Draw::bar(1000, 40);
+        draw.fill(10, 8, 220, 40, 0x404040);
+        let draw = draw.words(30, 110, 24).buttons(15, 46, 10);
+        let told = Told { buttons: Some((862, 30)), ..SILENT };
+        let read = look(&draw, told);
+        assert!((read.middle - 24).abs() <= 1, "{}", read.middle);
+        // What is further along does not count, such as a notice in the middle of the bar.
+        let mut notice = Draw::bar(1000, 48);
+        notice.fill(0, 47, 1000, 48, 0x404040);
+        let notice = notice.words(16, 66, 24).words(170, 480, 34).buttons(24, 46, 10);
+        let notice = look(&notice, Told { buttons: Some((862, 48)), ..SILENT });
+        assert!((notice.middle - 24).abs() <= 1, "{}", notice.middle);
+        // With nothing to be level with, it is with the buttons.
+        let empty = look(&Draw::bar(1000, 40).buttons(15, 46, 10), told);
+        assert!((empty.middle - 15).abs() <= 1, "{}", empty.middle);
+    }
+
+    #[test]
+    fn a_palette_over_the_bar_is_found_and_a_column_of_the_app_is_not() {
+        let mut draw = Draw::bar(1000, 34).words(20, 60, 17).buttons(17, 46, 10);
+        assert_eq!(across(&draw.0, 34, 1.0), None);
+        // A line from the top to the bottom, between two columns.
+        draw.fill(240, 0, 1000, 140, 0x303030);
+        assert_eq!(across(&draw.0, 34, 1.0), None);
+        draw.fill(300, 10, 760, 130, 0x505050);
+        assert_eq!(across(&draw.0, 34, 1.0), Some(300));
+        // A tab ends with the bar.
+        let mut tab = Draw::bar(1000, 40);
+        tab.fill(200, 8, 420, 40, 0x505050);
+        assert_eq!(across(&tab.0, 40, 1.0), None);
+    }
+
+    #[test]
+    fn the_bar_goes_down_to_where_the_tab_in_use_does() {
+        for tab in [20, 300, 620] {
+            let mut draw = Draw::bar(1000, 40);
+            for n in 0..5 {
+                draw = draw.words(30 + n * 150, 90 + n * 150, 24);
+            }
+            draw.fill(tab, 8, tab + 140, 40, 0x404040);
+            let draw = draw.words(tab + 20, tab + 80, 24).buttons(15, 46, 10);
+            let told = Told { buttons: Some((862, 30)), ..SILENT };
+            assert_eq!(look(&draw, told).height, 40, "the one at {tab}");
+        }
+    }
+
+    #[test]
+    fn the_bar_ends_where_the_next_one_begins_even_with_something_in_its_first_rows() {
+        let mut draw = Draw::bar(1000, 40);
+        draw.fill(20, 8, 200, 40, 0x404040);
+        let mut draw = draw.words(30, 90, 24).buttons(15, 46, 10);
+        // A round foot of the tab in use and the top of a search box, in the rows below.
+        draw.fill(200, 40, 204, 46, 0x909090);
+        draw.fill(700, 41, 800, 60, 0x707070);
+        let told = Told { buttons: Some((862, 30)), ..SILENT };
+        let read = look(&draw, told);
+        assert_eq!(read.height, 40);
+        assert!(matches!(read.room, Room::Piece(_)), "{:?}", read.room);
+        // Maximized, the buttons are lower in the same bar.
+        let low = Draw::bar(1000, 40).words(30, 90, 24).buttons(22, 46, 10);
+        assert_eq!(look(&low, told).height, 40);
+    }
+
+    #[test]
+    fn a_bar_with_nothing_free_is_of_one_colour() {
+        let read = look(&Draw::bar(1000, 32).words(2, 858, 16).buttons(16, 46, 10), SILENT);
+        assert!(read.tint.iter().all(|ink| *ink == read.tint[0]), "never the text in it");
+    }
+
+    #[test]
+    fn the_bar_keeps_the_colour_it_has_at_each_place() {
+        let mut draw = Draw::bar(1000, 32);
+        for x in 0..1000 {
+            draw.fill(x, 0, x + 1, 32, 0x202020 + (x as u32 / 10));
+        }
+        let read = look(&draw.words(20, 300, 16).buttons(16, 46, 10), SILENT);
+        assert_eq!(read.tint.len(), 1000);
+        for x in [5usize, 150, 500, 800] {
+            let blue = (read.tint[x] & 255) as i32;
+            assert!((blue - (0x20 + x as i32 / 10)).abs() <= 2, "{x}: {blue:#x}");
+        }
+    }
+
+    #[test]
+    fn a_bar_takes_the_colours_it_had_in_a_window_of_another_width() {
+        let bar = |width: i32, ink: u32| {
+            let mut draw = Draw::bar(width, 32);
+            draw.fill(0, 0, width, 32, ink);
+            look(&draw.words(20, 60, 16).buttons(16, 46, 10), SILENT)
+        };
+        let mut now = bar(1400, 0x202020);
+        assert!(now.take_colours_of(&bar(1000, 0x181030)));
+        assert_eq!((now.tint.len(), now.tint[700] & 0xFF_FFFF), (1400, 0x181030));
+        assert_eq!((now.left_ink[16] & 0xFF_FFFF, now.right_ink[16] & 0xFF_FFFF), (0x181030, 0x181030));
+        assert_eq!(now.width, 1400);
+    }
+
+    #[test]
+    fn a_bar_ends_where_the_panels_below_it_begin_a_little_way_in() {
+        // Buttons in the middle of 58 rows, over panels with round corners from the 55th on.
+        let mut draw = Draw::bar(1400, 140);
+        draw.fill(12, 55, 298, 140, 0x2A2A2F);
+        draw.fill(315, 55, 1400, 140, 0x070708);
+        let draw = draw.words(30, 200, 29).buttons(29, 38, 10);
+        assert_eq!(look(&draw, SILENT).height, 55);
+        // Under tabs it is the bar again.
+        let mut draw = Draw::bar(1400, 44);
+        draw.fill(10, 6, 1200, 38, 0x404448);
+        let draw = draw.words(30, 200, 22).buttons(22, 46, 10);
+        assert_eq!(look(&draw, SILENT).height, 44);
+    }
+
+    #[test]
+    fn a_bar_not_drawn_yet_is_blank() {
+        let blank = look(&Draw::bar(1000, 32).buttons(16, 46, 10), SILENT);
+        assert!(blank.is_blank() && blank.room == Room::Free);
+        let drawn = look(&Draw::bar(1000, 32).words(400, 440, 16).buttons(16, 46, 10), SILENT);
+        assert!(!drawn.is_blank());
+    }
+
+    #[test]
+    fn a_bar_is_remembered_for_windows_it_fits() {
+        let piece = look(&Draw::bar(1000, 32).words(20, 120, 16).buttons(16, 46, 10), SILENT);
+        assert!(piece.suits(1400, SHIFT) && piece.suits(600, SHIFT));
+        assert!(!piece.suits(300, SHIFT));
+        let whole = look(&Draw::bar(1000, 32).words(20, 850, 16).buttons(16, 46, 10), SILENT);
+        assert!(whole.suits(1000, SHIFT) && !whole.suits(1400, SHIFT));
+    }
+
+    #[test]
+    fn the_standard_frame_ends_with_its_buttons() {
+        let mut draw = Draw::bar(1000, 30).words(10, 160, 15).buttons(15, 46, 10);
+        draw.fill(0, 30, 1000, 51, 0xFFFFFF);
+        let told = Told {
+            buttons: Some((862, 30)),
+            exact: false,
+            standard: true,
+            many: true,
+        };
+        let read = look(&draw, told);
+        assert_eq!((read.height, read.buttons), (30, 862));
+        assert!(matches!(read.room, Room::Piece(_)));
+    }
+
+    #[test]
+    fn a_reading_that_moved_by_a_hair_is_the_same() {
+        let draw = |to| Draw::bar(1000, 32).words(20, to, 16).buttons(16, 46, 10);
+        let first = look(&draw(120), SILENT);
+        assert!(first.same_shape(&look(&draw(121), SILENT)));
+        assert!(!first.same_shape(&look(&draw(180), SILENT)));
+        assert!(first.is_plain(400) && !first.is_plain(60));
+    }
+}

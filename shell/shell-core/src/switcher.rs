@@ -162,6 +162,15 @@ impl SwitcherSpring {
         (self.value - self.target).abs() < 0.003 && self.velocity.abs() < 0.02
     }
 
+    /// Brings it to within 1 of its target, `within` seconds to `1/e`. Returns the share of its
+    /// pull that is left for a step: from further away it is pulled no harder than from there.
+    fn catch_up(&mut self, dt: f32, within: f32) -> f32 {
+        let to_go = self.target - self.value;
+        let past = (to_go.abs() - 1.0).max(0.0);
+        self.value += past.copysign(to_go) * (1.0 - (-dt / within).exp());
+        (self.target - self.value).abs().max(1.0).recip()
+    }
+
     fn step(&mut self, dt: f32, stiffness: f32, damping: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -210,6 +219,11 @@ const DROP_TAIL_DAMPING: f32 = 39.6;
 /// the last of the way is a step like any other, and lands like one.
 const SWEEP_EASE: f32 = 0.16;
 const SWEEP_HOLD: f32 = 0.05;
+/// The mouse goes over several apps in the time Tab goes to one, so the drop does not sweep after
+/// it: its ends are brought to within an app of the pointer's in this long (seconds, to `1/e`),
+/// and go the rest of the way as a step of Tab does. Its back takes longer, so it still draws out.
+const LEAD_CATCH_UP: f32 = 0.003;
+const TAIL_CATCH_UP: f32 = 0.009;
 /// The most its back trails its front, in apps: one piece of liquid, never a thread over the row.
 const DROP_DRAW: f32 = 1.3;
 
@@ -239,6 +253,8 @@ pub struct WindowSwitcherState {
     /// The selection's drop, its front and its back, in slot-index units (`0.0..entries.len()-1`).
     drop_lead: SwitcherSpring,
     drop_tail: SwitcherSpring,
+    /// The mouse chose the app, not a key: the drop keeps up with it (`LEAD_CATCH_UP`).
+    by_pointer: bool,
     /// Smooth horizontal scroll offset in slot-index units when apps overflow the visible strip.
     scroll_slot: SwitcherSpring,
     /// Number of visible slots in the horizontal strip (set by layout for scroll clamping).
@@ -267,6 +283,7 @@ impl WindowSwitcherState {
             wide_lag: 0.0,
             drop_lead: SwitcherSpring::settled(0.0),
             drop_tail: SwitcherSpring::settled(0.0),
+            by_pointer: false,
             scroll_slot: SwitcherSpring::settled(0.0),
             visible_slots: 9,
             caption: String::new(),
@@ -335,15 +352,24 @@ impl WindowSwitcherState {
     }
 
     fn step_drop(&mut self, dt: f32) {
-        let to_go = (self.drop_lead.target - self.drop_lead.value).abs();
-        let past = (to_go - 1.0).max(0.0);
-        let pace = (1.0 + SWEEP_EASE * past).recip();
-        let pull = pace * pace;
-        let hold = pace * (1.0 + SWEEP_HOLD * past).min(1.25);
-        self.drop_lead
-            .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING * hold);
-        self.drop_tail
-            .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING * hold);
+        if self.by_pointer {
+            let pull = self.drop_lead.catch_up(dt, LEAD_CATCH_UP);
+            self.drop_lead
+                .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING);
+            let pull = self.drop_tail.catch_up(dt, TAIL_CATCH_UP);
+            self.drop_tail
+                .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING);
+        } else {
+            let to_go = (self.drop_lead.target - self.drop_lead.value).abs();
+            let past = (to_go - 1.0).max(0.0);
+            let pace = (1.0 + SWEEP_EASE * past).recip();
+            let pull = pace * pace;
+            let hold = pace * (1.0 + SWEEP_HOLD * past).min(1.25);
+            self.drop_lead
+                .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING * hold);
+            self.drop_tail
+                .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING * hold);
+        }
         // Drawn out as far as it goes, its back comes along with its front.
         let drawn = self.drop_lead.value - self.drop_tail.value;
         if drawn.abs() > DROP_DRAW {
@@ -443,16 +469,18 @@ impl WindowSwitcherState {
         let len = self.entries.len() as i32;
         let next = (self.selected as i32 + delta).rem_euclid(len) as usize;
         self.selected = next;
+        self.by_pointer = false;
         self.drop_to(next);
         self.update_scroll_target();
     }
 
-    /// Moves selection directly to `idx` (e.g. via pointer hover or click).
+    /// Moves selection directly to `idx`, the app the pointer is over: the drop keeps up with it.
     pub fn select_index(&mut self, idx: usize) {
         if !self.is_interactive() || idx >= self.entries.len() {
             return;
         }
         self.selected = idx;
+        self.by_pointer = true;
         self.drop_to(idx);
         self.update_scroll_target();
     }
@@ -825,6 +853,84 @@ mod tests {
                     sw.step(FRAME);
                 }
                 assert!(!sw.step(FRAME), "a frame after it has settled");
+            }
+        }
+    }
+
+    /// When (in frames) the drop's front, its back and all of the switcher are where they go, after
+    /// `to` was chosen. `steps` chooses the app for each frame, until it returns `to`.
+    fn arrival(
+        sw: &mut WindowSwitcherState,
+        dt: f32,
+        to: usize,
+        mut steps: impl FnMut(&mut WindowSwitcherState, u32),
+    ) -> (u32, u32, u32) {
+        let (mut frame, mut chosen) = (0, None);
+        let (mut front, mut back) = (None, None);
+        loop {
+            steps(sw, frame);
+            if sw.selected_index() == to {
+                chosen.get_or_insert(frame);
+            }
+            sw.step(dt);
+            frame += 1;
+            assert!(frame < 1000, "the drop never settles");
+            let Some(chosen) = chosen else { continue };
+            let (lead, tail) = sw.drop_slots();
+            if (lead - to as f32).abs() < 0.1 {
+                front.get_or_insert(frame - chosen);
+            }
+            if (tail - to as f32).abs() < 0.1 {
+                back.get_or_insert(frame - chosen);
+            }
+            if !sw.is_animating() {
+                assert_eq!(sw.drop_slots(), (to as f32, to as f32));
+                assert!(!sw.step(dt), "a frame after it has settled");
+                return (front.unwrap(), back.unwrap(), frame - chosen);
+            }
+        }
+    }
+
+    #[test]
+    fn the_drop_is_where_the_mouse_is_as_soon_as_where_tab_goes() {
+        let mut mru = MruWindowOrder::new();
+        let windows: Vec<_> = (0..9)
+            .map(|i| mk_win(i + 1, &format!("app{i}"), i == 0, false))
+            .collect();
+        let entries = mru.sync_and_build(&windows, 999);
+        // At rest under the first app.
+        let opened = |dt: f32| {
+            let mut sw = WindowSwitcherState::new();
+            assert!(sw.open(entries.clone(), false));
+            sw.step_selection(-1);
+            while sw.is_animating() {
+                sw.step(dt);
+            }
+            sw
+        };
+        for hz in [60.0_f32, 120.0, 144.0] {
+            let dt = hz.recip();
+            // Tab, to the next app.
+            let tab = arrival(&mut opened(dt), dt, 1, |sw, frame| {
+                if frame == 0 {
+                    sw.step_selection(1);
+                }
+            });
+            // The same step by mouse, then across more apps, from slowly to in one go.
+            for to in [1usize, 2, 3, 5, 8] {
+                for ms_an_app in [100.0_f32, 25.0, 12.0, 6.0, 1.0] {
+                    let mouse = arrival(&mut opened(dt), dt, to, |sw, frame| {
+                        let at = frame as f32 * dt * 1000.0 / ms_an_app + 0.5;
+                        let over = (at as usize).min(to);
+                        if over != sw.selected_index() {
+                            sw.select_index(over);
+                        }
+                    });
+                    let case = format!("{hz} Hz, {to} apps at {ms_an_app} ms: {mouse:?}, Tab {tab:?}");
+                    assert!(mouse.0 <= tab.0 + 1, "its front is late: {case}");
+                    assert!(mouse.1 <= tab.1 + 1, "its back is late: {case}");
+                    assert!(mouse.2 <= tab.2 + 1, "it rests late: {case}");
+                }
             }
         }
     }

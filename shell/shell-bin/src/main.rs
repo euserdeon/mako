@@ -25,6 +25,9 @@ mod windows_app {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
+    use platform_windows::elevation::{
+        can_elevate, is_elevated, start_as_user, start_elevated, stay_within_reach,
+    };
     use platform_windows::dock_edge::{
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
@@ -45,7 +48,7 @@ mod windows_app {
         SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
-        WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator,
+        WindowAnimator, WindowShadowGuard, TitleStripAction, TitleStripLook, TitleStripService, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
@@ -534,6 +537,11 @@ mod windows_app {
         switcher: Option<WindowSwitcherService>,
         /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
         switcher_actions: Receiver<SwitcherAction>,
+        /// The traffic lights on the left of other apps' windows, while on in Settings.
+        title_strips: Option<TitleStripService>,
+        /// What they ask to be minimized or closed, and how a new one asks.
+        strip_actions: Receiver<TitleStripAction>,
+        strip_tx: Sender<TitleStripAction>,
         /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
         tiling_hotkeys: Option<TilingHotkeysGuard>,
         /// Opens the launcher with a tap of the Windows key, while it is on in Settings.
@@ -568,6 +576,7 @@ mod windows_app {
         /// Wakes this Dock's loop for a request.
         wake: DockWakeHandle,
         sentinel: SentinelGuard,
+        run_as_admin: bool,
         smoke_test_ms: Option<u64>,
         /// Window shadows are off while the shell runs; dropping this puts them back.
         window_shadows: Option<WindowShadowGuard>,
@@ -679,6 +688,13 @@ mod windows_app {
     }
 
     /// The Dock's look for these settings.
+    fn strip_look(appearance: Appearance, os_dark: bool) -> TitleStripLook {
+        TitleStripLook {
+            dark: appearance.interface.dark(os_dark),
+            accent: appearance.accent,
+        }
+    }
+
     fn dock_theme(appearance: Appearance, os_dark: bool) -> DockTheme {
         DockTheme::from_appearance(appearance, os_dark)
     }
@@ -979,8 +995,33 @@ mod windows_app {
             }
         }
 
+        /// Opens the launcher out of this Dock, or sends it back when it is open.
+        fn toggle_launcher(&mut self, window: &mut LayeredDockWindow) {
+            if launcher_open() {
+                close_launcher(true);
+                return;
+            }
+            let here = self.monitor.screen_rect;
+            match &self.role {
+                DockRole::Main(_) => self.open_launcher(Some(here), window),
+                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
+            }
+        }
+
+        /// The launcher's icon was taken out of the Dock or put back: Settings shows it.
+        fn note_launcher_icon(&mut self) {
+            let shown = self.model.pinned().iter().any(PinnedApp::is_launcher);
+            if self.appearance.dock.launcher_icon != shown {
+                self.appearance.dock.launcher_icon = shown;
+                if self.is_main() {
+                    spawn_notify_settings(self.appearance);
+                }
+            }
+        }
+
         /// The kept apps changed in this Dock: saved, and the same in every Dock.
         fn pins_changed(&mut self) {
+            self.note_launcher_icon();
             let pinned = self.model.pinned().to_vec();
             match &self.role {
                 DockRole::Main(main) => {
@@ -998,6 +1039,7 @@ mod windows_app {
             let windows = self.my_windows();
             let shell_pid = self.shell_pid;
             let changed = self.update_model(|model| model.set_pinned(pinned, &windows, shell_pid));
+            self.note_launcher_icon();
             if changed {
                 self.show_row_change(window);
             }
@@ -1335,6 +1377,20 @@ mod windows_app {
                         return;
                     }
                 }
+            }
+        }
+
+        /// Mako runs as administrator from now on, or no longer: it starts anew for that, and it
+        /// is the new one that asks for the user's consent.
+        fn set_run_as_admin(&mut self, enabled: bool, window: &mut LayeredDockWindow) {
+            let DockRole::Main(main) = &mut self.role else {
+                return;
+            };
+            main.run_as_admin = enabled;
+            self.save_config();
+            if if enabled { can_elevate() } else { is_elevated() } {
+                START_ANEW.store(true, Ordering::Release);
+                self.shutdown_before_exit(window);
             }
         }
 
@@ -2032,16 +2088,43 @@ mod windows_app {
             }
         }
 
+        /// A window minimized or closed with the lights Mako put on it goes as one minimized or
+        /// closed in the Dock.
+        fn handle_strip_action(&mut self, action: TitleStripAction) {
+            match action {
+                TitleStripAction::Close(win) => self.close_window(win),
+                TitleStripAction::Zoom(win) => {
+                    let zoom = Box::new(move || platform_windows::zoom_now(win));
+                    match &self.role {
+                        DockRole::Main(main) => main.window_animator.start_zoom(win, zoom),
+                        DockRole::Other(_) => zoom(),
+                    }
+                }
+                TitleStripAction::Press(win) => {
+                    if let DockRole::Main(main) = &self.role {
+                        main.window_animator.window_pressed(win);
+                    }
+                }
+                TitleStripAction::Minimize(win) => {
+                    let app = self.windows.iter().find(|window| window.id == win);
+                    // Into the Dock of the display it is on, when that has one.
+                    let icon = self
+                        .icon_targets
+                        .rect_for_window(win, app.map(|app| app.app_id.as_str()))
+                        .unwrap_or_else(|| self.glass_screen_rect());
+                    self.minimize_into(win, icon);
+                }
+            }
+        }
+
         fn handle_switcher_action(&mut self, action: SwitcherAction) {
-            let icon_rect_for = |app: &Self, app_id: &str| {
-                app.model
-                    .index_of(app_id)
-                    .map(|idx| app.icon_screen_rect(idx))
-                    .unwrap_or_else(|| app.glass_screen_rect())
+            let icon_rect_for = |app: &Self, win: WindowId, app_id: &str| {
+                let icon = app.icon_targets.rect_for_window(win, Some(app_id));
+                icon.unwrap_or_else(|| app.glass_screen_rect())
             };
             match action {
                 SwitcherAction::Activate { app_id, window_id } => {
-                    let icon_rect = icon_rect_for(self, &app_id);
+                    let icon_rect = icon_rect_for(self, window_id, &app_id);
                     let trace = DockLaunchTrace::begin();
                     if self.tracker.is_window_minimized(window_id) {
                         if !self.try_restore(window_id, icon_rect, trace) {
@@ -2052,9 +2135,9 @@ mod windows_app {
                     }
                 }
                 SwitcherAction::HideWindows { app_id, windows } => {
-                    let icon_rect = icon_rect_for(self, &app_id);
                     for win_id in windows {
                         if !self.tracker.is_window_minimized(win_id) {
+                            let icon_rect = icon_rect_for(self, win_id, &app_id);
                             self.minimize_into(win_id, icon_rect);
                         }
                     }
@@ -2096,6 +2179,8 @@ mod windows_app {
             }
             // The Windows key is Start's again at once.
             main.launcher_key = None;
+            // Every window has its own buttons back.
+            main.title_strips = None;
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
@@ -2630,6 +2715,7 @@ mod windows_app {
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
             if let DockRole::Main(main) = &self.role {
+                cfg.run_as_admin = main.run_as_admin;
                 cfg.dynamic_wallpaper = main.dynamic_wallpaper;
                 cfg.light_wallpaper = main.light_wallpaper.clone();
                 cfg.dark_wallpaper = main.dark_wallpaper.clone();
@@ -2654,6 +2740,7 @@ mod windows_app {
             let previous_mode = self.theme.mode;
             let previous_hide = self.appearance.dock.hide_mode;
             let previous_dock = self.appearance.dock;
+            let previous_buttons = self.appearance.window_buttons;
             if self.appearance != appearance {
                 let spoken = |of: &Appearance| of.menu_bar.language.resolve(self.system_lang);
                 let language = spoken(&appearance);
@@ -2672,6 +2759,15 @@ mod windows_app {
                         spawn_notify_finder_language(language);
                     }
                 }
+            }
+            if previous_dock.launcher_icon != appearance.dock.launcher_icon && self.is_main() {
+                let pinned = self.model.pinned_with_launcher(appearance.dock.launcher_icon);
+                self.take_pinned(pinned, window);
+                self.pins_changed();
+            }
+            if previous_dock.app_icons != appearance.dock.app_icons {
+                platform_windows::app_icons::show(appearance.dock.app_icons);
+                self.ensure_all_icons(true);
             }
             let theme = dock_theme(appearance, self.os_dark);
             if let DockRole::Main(main) = &mut self.role {
@@ -2719,6 +2815,18 @@ mod windows_app {
                     } else {
                         None
                     };
+                }
+                if previous_buttons.on_the_left == appearance.window_buttons.on_the_left {
+                    if let Some(strips) = main.title_strips.as_ref().filter(|_| appearance_changed) {
+                        strips.apply(appearance.window_buttons, strip_look(appearance, self.os_dark));
+                    }
+                } else {
+                    main.title_strips = TitleStripService::start(
+                        appearance.window_buttons,
+                        strip_look(appearance, self.os_dark),
+                        main.strip_tx.clone(),
+                        main.wake,
+                    );
                 }
                 main.menu_styler.set_dark_mode(now_dark);
                 if previous_dark != now_dark && main.dynamic_wallpaper {
@@ -2990,6 +3098,10 @@ mod windows_app {
                     let Some(item) = self.model.items().get(idx) else {
                         return false;
                     };
+                    // The launcher takes the keyboard itself, and gives it back to the app.
+                    if item.is_launcher() {
+                        return false;
+                    }
                     // A click on the app that is already active minimizes it: the Dock must not take
                     // the foreground first. Every other icon launches or focuses an app.
                     !item
@@ -3544,7 +3656,7 @@ mod windows_app {
                             {
                                 self.open_finder_at(parent);
                             }
-                        } else if !item.exec.trim().is_empty() {
+                        } else if !item.is_launcher() && !item.exec.trim().is_empty() {
                             let mut args = item.args.clone();
                             args.extend(
                                 paths
@@ -3676,6 +3788,17 @@ mod windows_app {
                             "item={:?} target={:?}",
                             item.app_id, item.exec
                         ));
+                        if item.is_launcher() {
+                            // Open as the button went down, it is on its way back already.
+                            if !over_launcher || launcher_open() {
+                                self.is_hovering = false;
+                                self.ui.set_hover(None);
+                                self.ui.dismiss_tooltip_immediately();
+                                self.wake_animation(window);
+                                self.toggle_launcher(window);
+                            }
+                            return;
+                        }
                         let is_finder = Self::is_finder(item);
                         let app_id = item.app_id.clone();
                         let focus_return = window.focus_return();
@@ -4094,6 +4217,10 @@ mod windows_app {
                                 && let Some(item) = self.model.items().get(idx).cloned()
                                 && !item.exec.trim().is_empty()
                             {
+                                if item.is_launcher() {
+                                    self.toggle_launcher(window);
+                                    return;
+                                }
                                 if self.appearance.dock.animate_launch {
                                     self.ui.start_launch_bounce(idx);
                                     self.wake_animation(window);
@@ -4227,13 +4354,7 @@ mod windows_app {
                             }
                         }
                         ContextMenuAction::OpenSettings => spawn_open_settings(),
-                        ContextMenuAction::OpenLauncher => {
-                            let here = self.monitor.screen_rect;
-                            match &self.role {
-                                DockRole::Main(_) => self.open_launcher(Some(here), window),
-                                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
-                            }
-                        }
+                        ContextMenuAction::OpenLauncher => self.toggle_launcher(window),
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
                         }
@@ -4551,11 +4672,14 @@ mod windows_app {
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
                     let mut set_replace_taskbar = None;
+                    let mut set_run_as_admin = None;
                     let mut set_dynamic_wallpaper = None;
                     let mut set_desktop = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
+                    let strip_actions: Vec<TitleStripAction> =
+                        main.strip_actions.try_iter().collect();
                     let media_update = main.media_watch.as_ref().and_then(MediaWatcher::take);
                     while let Ok(message) = main.ipc_rx.try_recv() {
                         match message {
@@ -4564,6 +4688,9 @@ mod windows_app {
                             }
                             FinderMessage::SetReplaceTaskbar { enabled } => {
                                 set_replace_taskbar = Some(enabled);
+                            }
+                            FinderMessage::SetRunAsAdmin { enabled } => {
+                                set_run_as_admin = Some(enabled);
                             }
                             FinderMessage::SetDynamicWallpaper {
                                 enabled,
@@ -4641,6 +4768,9 @@ mod windows_app {
                     {
                         self.toggle_replace_taskbar(window);
                     }
+                    if let Some(enabled) = set_run_as_admin {
+                        self.set_run_as_admin(enabled, window);
+                    }
                     if let Some((enabled, light_path, dark_path)) = set_dynamic_wallpaper {
                         let now_dark = self.appearance.interface.dark(self.os_dark);
                         if let DockRole::Main(main) = &mut self.role {
@@ -4668,6 +4798,9 @@ mod windows_app {
                     }
                     for action in switcher_actions {
                         self.handle_switcher_action(action);
+                    }
+                    for action in strip_actions {
+                        self.handle_strip_action(action);
                     }
                     self.handle_requests(window);
                 }
@@ -5012,7 +5145,27 @@ mod windows_app {
         }
     }
 
+    /// This Mako is to be followed by another one once it has put everything back.
+    static START_ANEW: AtomicBool = AtomicBool::new(false);
+
     pub fn run() -> anyhow::Result<()> {
+        run_shell()?;
+        if START_ANEW.load(Ordering::Acquire) {
+            start_as_user(&std::env::args().skip(1).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    /// `None` when Mako runs already.
+    fn only_instance() -> anyhow::Result<Option<SingleInstanceGuard>> {
+        match SingleInstanceGuard::acquire() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(PortError::AlreadyRunning) => Ok(None),
+            Err(e) => Err(e).context("failed to acquire single-instance mutex"),
+        }
+    }
+
+    fn run_shell() -> anyhow::Result<()> {
         // 1. Per-Monitor v2 DPI awareness before any Win32 window or monitor queries.
         enable_per_monitor_v2();
 
@@ -5022,10 +5175,8 @@ mod windows_app {
         }
 
         // 2. Single-instance mutex (clean exit if already running).
-        let _single_instance = match SingleInstanceGuard::acquire() {
-            Ok(guard) => guard,
-            Err(PortError::AlreadyRunning) => return Ok(()),
-            Err(e) => return Err(e).context("failed to acquire single-instance mutex"),
+        let Some(mut single_instance) = only_instance()? else {
+            return Ok(());
         };
 
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
@@ -5033,6 +5184,20 @@ mod windows_app {
         let config_existed = config_path.exists();
         let mut config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
+        if config.run_as_admin && can_elevate() && cli.smoke_test_ms.is_none() {
+            // The one that takes over finds nobody here.
+            drop(single_instance);
+            if start_elevated(&std::env::args().skip(1).collect::<Vec<_>>()) {
+                return Ok(());
+            }
+            // Not allowed to: then as any app, until the next start.
+            let Some(guard) = only_instance()? else {
+                return Ok(());
+            };
+            single_instance = guard;
+        }
+        let _single_instance = single_instance;
+        stay_within_reach();
         if !config_existed
             && config.stacks.is_empty()
             && let Some(downloads) = default_downloads_folder()
@@ -5047,6 +5212,7 @@ mod windows_app {
         if let Some(mode) = cli.theme_override {
             appearance.glass.style = GlassMode::fixed(mode);
         }
+        platform_windows::app_icons::show(appearance.dock.app_icons);
         let theme_mode = appearance.glass_mode(os_dark);
         let theme = DockTheme::from_mode(theme_mode)
             .with_overrides(config.icon_size, config.max_magnification)
@@ -5165,6 +5331,7 @@ mod windows_app {
 
         let (request_tx, requests) = mpsc::channel();
         let (switcher_tx, switcher_actions) = mpsc::channel();
+        let (strip_tx, strip_actions) = mpsc::channel();
         let trash_monitor = Some(AsyncTrashMonitor::start(window.hwnd()));
         let main = MainServices {
             window_animator,
@@ -5198,6 +5365,20 @@ mod windows_app {
                 window.ipc_wake_handle(),
             ),
             switcher_actions,
+            title_strips: cli
+                .smoke_test_ms
+                .is_none()
+                .then(|| {
+                    TitleStripService::start(
+                        appearance.window_buttons,
+                        strip_look(appearance, os_dark),
+                        strip_tx.clone(),
+                        window.ipc_wake_handle(),
+                    )
+                })
+                .flatten(),
+            strip_actions,
+            strip_tx,
             tiling_hotkeys: appearance
                 .dock
                 .show_window_tiling
@@ -5230,6 +5411,7 @@ mod windows_app {
             wake: window.ipc_wake_handle(),
             sentinel: SentinelGuard::spawn(),
             smoke_test_ms: cli.smoke_test_ms,
+            run_as_admin: config.run_as_admin,
             window_shadows: Some(window_shadows),
             desktop: cli
                 .smoke_test_ms
