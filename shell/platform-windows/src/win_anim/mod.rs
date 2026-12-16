@@ -75,6 +75,7 @@ use renderer::{
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
 /// Keep a pre-warmed excluded-window backdrop valid across multi-second titlebar drags to Snap.
 const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_secs(4);
+const DRAG_UNMAXIMIZE_DURATION: Duration = Duration::from_millis(200);
 const DOCK_MINIMIZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(120);
 /// Hard cap waiting for a settled desktop backdrop on maximize (`BACKDROP_SETTLE` + margin).
 const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(150);
@@ -2507,7 +2508,7 @@ fn handle_hook_event(
             hwnd: raw,
             maximized,
             prev_bounds,
-            dragging: _,
+            dragging,
         } => {
             if !settings.top_scale_active() {
                 return;
@@ -2574,7 +2575,7 @@ fn handle_hook_event(
                     kind: AnimKind::ScaleUnmaximize,
                     started: false,
                     started_at: now,
-                    duration: AnimKind::ScaleUnmaximize.duration(),
+                    duration: unmaximize_duration(dragging),
                     monitor_bounds: monitor,
                     src_rect: old_rc,
                     dst_rect: new_rc,
@@ -2720,6 +2721,16 @@ fn prewarm_maximize_backdrop(
                 deadline: Instant::now() + BACKDROP_SETTLE + Duration::from_millis(100),
             },
         });
+    }
+}
+
+/// Active pointer tear-off (`dragging == true`) settles faster so the shrinking window catches
+/// up tightly to the cursor without feeling floaty under the user's hand.
+const fn unmaximize_duration(dragging: bool) -> Duration {
+    if dragging {
+        DRAG_UNMAXIMIZE_DURATION
+    } else {
+        AnimKind::ScaleUnmaximize.duration()
     }
 }
 
@@ -3885,6 +3896,12 @@ mod tests {
             settled_capture_wakeup(Some(t0), t0 + BACKDROP_SETTLE, deadline),
             deadline
         );
+    }
+
+    #[test]
+    fn drag_unmaximize_settles_faster_than_button_unmaximize() {
+        assert!(unmaximize_duration(true) < unmaximize_duration(false));
+        assert_eq!(unmaximize_duration(false), AnimKind::ScaleUnmaximize.duration());
     }
 }
 
