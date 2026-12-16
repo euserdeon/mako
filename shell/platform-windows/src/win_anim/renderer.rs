@@ -2987,6 +2987,58 @@ mod tests {
     }
 
     #[test]
+    fn scale_unmaximize_masks_real_window_with_excluded_backdrop() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        let context = dcomp.immediate_context().clone();
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(0, 0, 120, 100);
+        let src = overlay;
+        let dst = ScreenRect::new(50, 30, 50, 40);
+        // Premultiplied ~50% translucent window (e.g. Liquid Glass) over opaque green backdrop.
+        let win_tex = test_texture(device, 50, 40, &[0x8040_2010; 50 * 40]);
+        let bg_tex = test_texture(device, 120, 100, &[0xFF10_9020; 120 * 100]);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x2222,
+            kind: AnimKind::ScaleUnmaximize,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleUnmaximize.duration(),
+            monitor_bounds: overlay,
+            src_rect: src,
+            dst_rect: dst,
+            primary_tex: win_tex,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(bg_tex),
+            backdrop_rect: dst,
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
+        // Inside `dst`/`backdrop_rect`, alpha must be fully opaque (0xFF) so the real window
+        // underneath can never bleed through a translucent window quad.
+        let inside = pixels[(50 * overlay.width + 75) as usize];
+        assert_eq!(inside >> 24, 0xFF, "backdrop must keep real window fully masked: {inside:#010x}");
+        // Outside both `cur_rect` and `backdrop_rect`, overlay remains transparent.
+        let outside = pixels[(10 * overlay.width + 10) as usize];
+        assert_eq!(outside, 0x0000_0000, "area outside animation must stay transparent");
+    }
+
+    #[test]
     fn cached_rtv_survives_presents_and_resizes_cleanly() {
         let Some(mut renderer) = OverlayRenderer::new() else {
             return;

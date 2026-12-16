@@ -2562,8 +2562,13 @@ fn handle_hook_event(
 
             let now = Instant::now();
             if !maximized {
-                // UNMAXIMIZE: Real window already shrank inside `old_rc`, so ZERO backdrop needed!
-                // Start morph on Frame 0 (0 ms delay!) with `old_tex` and hot-swap `new_tex` live.
+                // UNMAXIMIZE: Start on Frame 0 (0 ms delay) and mask the real window underneath
+                // with the excluded-window backdrop so translucent windows (Liquid Glass) and fast
+                // drag tear-offs never show a duplicate window while `dst_rect` follows the pointer.
+                let prewarmed = backdrop_cap
+                    .as_mut()
+                    .and_then(|bc| bc.take_recent_backdrop(monitor, Some(raw), PREWARM_BACKDROP_MAX_AGE));
+                let had_backdrop = prewarmed.is_some();
                 renderer.push_animation(ActiveAnimation {
                     hwnd: raw,
                     kind: AnimKind::ScaleUnmaximize,
@@ -2576,8 +2581,8 @@ fn handle_hook_event(
                     primary_tex: old_snap.texture,
                     secondary_tex: None,
                     secondary_attached_at: None,
-                    backdrop_tex: None,
-                    backdrop_rect: ScreenRect::default(),
+                    backdrop_tex: prewarmed,
+                    backdrop_rect: crate::dock_capture::intersection(new_rc, monitor),
                     glass_patch: None,
                     activation: None,
                     on_restore: None,
@@ -2592,6 +2597,18 @@ fn handle_hook_event(
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+                if !had_backdrop {
+                    prewarm_maximize_backdrop(
+                        raw,
+                        monitor,
+                        settings,
+                        backdrop_cap,
+                        winrt_device,
+                        wake,
+                        renderer,
+                        in_flight,
+                    );
+                }
                 return;
             }
 
@@ -2934,14 +2951,17 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session
                     && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
-                    if let Some(bc) = backdrop_cap.as_mut() {
-                        let _ = bc.finish_capture(
+                    if let Some(bc) = backdrop_cap.as_mut()
+                        && let Some(btex) = bc.finish_capture(
                             &device,
                             &context,
                             &frame,
                             *monitor_bounds,
                             *excluded_hwnd,
-                        );
+                        )
+                        && let Some(hwnd) = *excluded_hwnd
+                    {
+                        renderer.set_backdrop_for(hwnd, AnimKind::ScaleUnmaximize, btex);
                     }
                     done = true;
                 } else if now >= *deadline {
