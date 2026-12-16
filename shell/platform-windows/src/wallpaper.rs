@@ -22,7 +22,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Shell::{
     DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH,
     DWPOS_TILE, DesktopWallpaper, IDesktopWallpaper,
@@ -1049,6 +1049,68 @@ impl WallpaperFingerprint {
     }
 }
 
+/// What `TranscodedImageCache` says Explorer's copy was made of: 24 bytes of the size, the width and
+/// height and the date (in 100 ns since 1601), then the path.
+#[derive(Debug, PartialEq, Eq)]
+struct CopyOf {
+    len: u32,
+    written: u64,
+    path: String,
+}
+
+fn parse_copy_of(value: &[u8]) -> Option<CopyOf> {
+    let (head, path) = value.split_at_checked(24)?;
+    let units: Vec<u16> = path
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    Some(CopyOf {
+        len: u32::from_le_bytes(head[4..8].try_into().ok()?),
+        written: u64::from_le_bytes(head[16..24].try_into().ok()?),
+        path: String::from_utf16(&units).ok()?,
+    })
+}
+
+impl CopyOf {
+    /// Whether it was made of this very file, as it is now.
+    fn is(&self, path: &str, (written_ns, len): (u64, u64)) -> bool {
+        const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
+        u64::from(self.len) == len
+            && self.written == written_ns / 100 + FROM_1601_TO_1970
+            && self.path.to_lowercase() == path.to_lowercase()
+    }
+}
+
+/// The copy Explorer made of the picture and shows itself. It is a plain JPEG and never huge, so
+/// it is read in a moment, where a progressive one of 100 megapixels takes seconds. `None` when it
+/// is of another picture, or where the size of the picture itself counts.
+fn explorers_copy(of: &WallpaperFingerprint) -> Option<PathBuf> {
+    if matches!(of.position, WallpaperPosition::Center | WallpaperPosition::Tile) {
+        return None;
+    }
+    let mut value = [0u8; 2048];
+    let mut len = value.len() as u32;
+    // SAFETY: Read-only registry lookup into a buffer of the length given.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Control Panel\Desktop"),
+            w!("TranscodedImageCache"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&raw mut len),
+        )
+    }
+    .ok()
+    .ok()?;
+    let copy = parse_copy_of(value.get(..len as usize)?)?;
+    copy.is(&of.path, of.file_meta?).then(transcoded_wallpaper_path)?
+}
+
 /// The last picture decoded and what it is of.
 static LAST_PICTURE: Mutex<Option<(WallpaperFingerprint, DecodedWallpaper)>> = Mutex::new(None);
 
@@ -1064,7 +1126,9 @@ fn decode_once(spec: &WallpaperSpec, bg_bgra: u32) -> Result<DecodedWallpaper, W
     {
         return Ok(picture.clone());
     }
-    let picture = decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra)?;
+    let picture = explorers_copy(&spec.fingerprint)
+        .and_then(|copy| decode_image_file_bgra(copy.to_str()?, spec, bg_bgra).ok())
+        .map_or_else(|| decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra), Ok)?;
     *last = Some((wanted, picture.clone()));
     Ok(picture)
 }
@@ -1830,5 +1894,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn explorers_copy_is_used_only_for_the_file_it_was_made_of() {
+        let mut value = vec![0x7A, 0xC3, 1, 0];
+        value.extend(47_425_590u32.to_le_bytes());
+        value.extend(14_575u32.to_le_bytes());
+        value.extend(8_441u32.to_le_bytes());
+        // 1970-01-01, and 5 units of 100 ns.
+        value.extend(116_444_736_000_000_005u64.to_le_bytes());
+        value.extend("C:\\É.jpg\0left over".encode_utf16().flat_map(u16::to_le_bytes));
+        let copy = parse_copy_of(&value).unwrap();
+        assert_eq!(copy.path, "C:\\É.jpg");
+        assert!(copy.is("c:\\é.JPG", (599, 47_425_590)));
+        assert!(!copy.is("C:\\É.jpg", (600, 47_425_590)), "written again since");
+        assert!(!copy.is("C:\\É.jpg", (500, 1)));
+        assert!(!copy.is("C:\\other.jpg", (500, 47_425_590)));
+        assert_eq!(parse_copy_of(&value[..20]), None);
     }
 }

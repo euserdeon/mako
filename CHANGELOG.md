@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Fixed
 
+- **Menus of the desktop and Finder:** the first one shows its glass at once. The wallpaper behind it was only read as that menu opened, which took seconds with a large picture: it is read as Mako starts now, from the copy Windows keeps of it.
 - **Starting with a large wallpaper:** the picture is decoded once and shared by the glass, the animations and the bar of every display, instead of once for each of them.
 - **Spotlight:** apps, folders, files and windows have an icon where there was an empty box.
 - **`Alt+Tab` with the mouse:** the highlight is where the pointer is as soon as it is where `Tab` goes. Passing over several apps quickly, it trailed well behind; and where the plain glass stands in for the Dock's, it was drawn at only 20 frames a second while the mouse moved.
