@@ -317,6 +317,42 @@ struct LiveLook<F> {
     ext_rc: ScreenRect,
     /// Already in the snapshot cache.
     saved: bool,
+    /// The window moved since `saved` became true, so `cache` still has its old position.
+    moved_since_save: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveLookAction {
+    /// Cache already holds this exact snapshot; just refresh its timestamp.
+    Confirm,
+    /// Cache already holds a newer snapshot of another size; discard this stale look.
+    Skip,
+    /// Copy the held frame into the snapshot cache.
+    Copy,
+}
+
+fn should_save_live_look(
+    look_saved: bool,
+    moved_since_save: bool,
+    look_ext: ScreenRect,
+    resized_at: Option<Instant>,
+    cached: Option<(ScreenRect, Instant)>,
+) -> SaveLookAction {
+    let same_dims = |a: ScreenRect, b: ScreenRect| (a.width, a.height) == (b.width, b.height);
+    if look_saved && !moved_since_save {
+        return match cached {
+            Some((c_ext, _)) if c_ext == look_ext => SaveLookAction::Confirm,
+            Some((c_ext, _)) if !same_dims(c_ext, look_ext) => SaveLookAction::Skip,
+            _ => SaveLookAction::Copy,
+        };
+    }
+    if let (Some(at), Some((c_ext, c_captured_at))) = (resized_at, cached)
+        && !same_dims(c_ext, look_ext)
+        && c_captured_at >= at
+    {
+        return SaveLookAction::Skip;
+    }
+    SaveLookAction::Copy
 }
 
 /// What the frame callback of a live capture and the worker share. `F` is the frame.
@@ -370,6 +406,7 @@ impl<F> LiveState<F> {
                 win_rc,
                 ext_rc,
                 saved: false,
+                moved_since_save: false,
             };
             self.look.replace(look).map(|old| old.frame)
         };
@@ -388,10 +425,23 @@ impl<F> LiveState<F> {
         if let Some(look) = &mut self.look
             && same(look.win_rc, win_rc)
             && same(look.ext_rc, ext_rc)
+            && (look.win_rc != win_rc || look.ext_rc != ext_rc)
         {
             look.win_rc = win_rc;
             look.ext_rc = ext_rc;
+            if look.saved {
+                look.moved_since_save = true;
+            }
         }
+    }
+
+    /// Drops the held look if its dimensions no longer match `rect` (e.g. after `MaximizeChanged`
+    /// consumed it or `LiveSecondary` cached the new size).
+    fn discard_look_of_other_size(&mut self, rect: ScreenRect) -> Option<F> {
+        let mismatch = self.look.as_ref().is_some_and(|look| {
+            (look.ext_rc.width, look.ext_rc.height) != (rect.width, rect.height)
+        });
+        mismatch.then(|| self.look.take().map(|look| look.frame)).flatten()
     }
 }
 
@@ -514,6 +564,18 @@ impl LiveWindowCapture {
         }
     }
 
+    /// Discards the held frame if its dimensions differ from `rect`, closing it outside the lock.
+    pub(crate) fn discard_look_of_other_size(&self, rect: ScreenRect) {
+        let spare = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.discard_look_of_other_size(rect));
+        if let Some(frame) = spare {
+            let _ = frame.Close();
+        }
+    }
+
     /// Clears what `due` told of, and gives the window's new size if it was resized: this
     /// capture sees no more of it then, and another has to start. (New buffers for this one
     /// would do, but a window that is still then sends no frame into them.)
@@ -531,28 +593,53 @@ impl LiveWindowCapture {
         cache: &mut SnapshotCache,
     ) -> bool {
         // Taken out, as the callback must not wait for the copy; a newer one stays instead.
-        let Some(mut look) = self.state.lock().ok().and_then(|mut state| state.look.take()) else {
+        let Some((mut look, resized_at)) = self.state.lock().ok().and_then(|mut state| {
+            let resized_at = state.resized.map(|(_, at)| at);
+            Some((state.look.take()?, resized_at))
+        }) else {
             return false;
         };
+        let cached = cache
+            .peek(self.hwnd)
+            .map(|snap| (snap.extended_bounds, snap.captured_at));
+        let action = should_save_live_look(
+            look.saved,
+            look.moved_since_save,
+            look.ext_rc,
+            resized_at,
+            cached,
+        );
         let mut changed = false;
-        if !(look.saved && cache.confirm(self.hwnd, look.ext_rc))
-            && let Ok(texture) =
-                copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
-        {
-            let now = Instant::now();
-            cache.insert(
-                self.hwnd,
-                CachedSnapshot {
-                    texture,
-                    extended_bounds: look.ext_rc,
-                    // SAFETY: Read-only window state query.
-                    is_minimized: unsafe { IsIconic(HWND(self.hwnd as *mut c_void)) }.as_bool(),
-                    captured_at: now,
-                    last_used_at: now,
-                },
-            );
-            look.saved = true;
-            changed = true;
+        match action {
+            SaveLookAction::Confirm => {
+                let _ = cache.confirm(self.hwnd, look.ext_rc);
+            }
+            SaveLookAction::Skip => {
+                let _ = look.frame.Close();
+                return false;
+            }
+            SaveLookAction::Copy => {
+                if let Ok(texture) =
+                    copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
+                {
+                    let now = Instant::now();
+                    cache.insert(
+                        self.hwnd,
+                        CachedSnapshot {
+                            texture,
+                            extended_bounds: look.ext_rc,
+                            // SAFETY: Read-only window state query.
+                            is_minimized: unsafe { IsIconic(HWND(self.hwnd as *mut c_void)) }
+                                .as_bool(),
+                            captured_at: now,
+                            last_used_at: now,
+                        },
+                    );
+                    look.saved = true;
+                    look.moved_since_save = false;
+                    changed = true;
+                }
+            }
         }
         let spare = match self.state.lock() {
             Ok(mut state) if state.look.is_none() => {
@@ -1854,12 +1941,62 @@ mod tests {
     fn a_live_look_follows_the_window_only_while_it_is_of_the_same_size() {
         let mut state = LiveState::new(size(600, 400));
         state.offer((), size(600, 400), rects(0, 600, 400), Instant::now());
+        state.look.as_mut().unwrap().saved = true;
         let (win, ext) = rects(50, 600, 400).unwrap();
         state.moved(win, ext);
         assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+        assert!(state.look.as_ref().unwrap().moved_since_save);
         let (win, ext) = rects(80, 900, 700).unwrap();
         state.moved(win, ext);
         assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+    }
+
+    #[test]
+    fn stale_live_look_never_overwrites_newer_snapshot_of_another_size() {
+        let now = Instant::now();
+        let restored = ScreenRect::new(100, 100, 900, 700);
+        let restored_moved = ScreenRect::new(260, 120, 900, 700);
+        let maximized = ScreenRect::new(0, 0, 1920, 1040);
+
+        // Already saved and unchanged, cache matches -> Confirm (no copy).
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, Some((restored, now))),
+            SaveLookAction::Confirm
+        );
+        // Already saved, but LiveSecondary replaced cache with maximized size -> Skip!
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, Some((maximized, now))),
+            SaveLookAction::Skip
+        );
+        // Unsaved look after a resize, while cache already holds a post-resize snapshot -> Skip!
+        let resized_at = now;
+        let secondary_at = now + Duration::from_millis(25);
+        assert_eq!(
+            should_save_live_look(false, false, restored, Some(resized_at), Some((maximized, secondary_at))),
+            SaveLookAction::Skip
+        );
+        // Already saved, then window moved (same size) -> Copy to refresh cached position.
+        assert_eq!(
+            should_save_live_look(true, true, restored_moved, None, Some((restored, now))),
+            SaveLookAction::Copy
+        );
+        // Already saved, cache was cleared -> Copy back into cache.
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, None),
+            SaveLookAction::Copy
+        );
+    }
+
+    #[test]
+    fn discard_look_of_other_size_drops_only_mismatched_dimensions() {
+        let mut state = LiveState::new(size(600, 400));
+        state.offer(42, size(600, 400), rects(0, 600, 400), Instant::now());
+        // Same size (even at another position): keep the frame.
+        assert_eq!(state.discard_look_of_other_size(ScreenRect::new(100, 100, 600, 400)), None);
+        assert!(state.look.is_some());
+        // Different size (e.g. maximized): discard and return frame for closing.
+        assert_eq!(state.discard_look_of_other_size(ScreenRect::new(0, 0, 1920, 1040)), Some(42));
+        assert!(state.look.is_none());
     }
 
     /// `cargo test -p platform-windows --lib live_capture_of_a_window -- --ignored --nocapture`

@@ -1238,7 +1238,7 @@ fn worker_main(
                 &wake,
                 &mut hooks,
                 &mut registry,
-                live_look(live.as_ref()),
+                live.as_ref(),
                 &mut cache,
                 &cached_hwnds,
                 &mut backdrop_cap,
@@ -1350,6 +1350,7 @@ fn worker_main(
             frame_period,
             &winrt_device,
             &wake,
+            live.as_ref(),
             &mut in_flight,
             &mut backdrop_cap,
             &mut cache,
@@ -2191,7 +2192,7 @@ fn handle_hook_event(
     wake: &Arc<WakeEvent>,
     hooks: &mut AnimWinEventHooks,
     registry: &mut KnownWindowRegistry,
-    live_look: Option<isize>,
+    live: Option<&LiveWindowCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     backdrop_cap: &mut Option<BackdropCapturer>,
@@ -2238,7 +2239,7 @@ fn handle_hook_event(
                 return;
             }
             renderer.prewarm_surface(monitor);
-            let needs_win = live_look != Some(raw)
+            let needs_win = live_look(live) != Some(raw)
                 && cache
                     .peek(raw)
                     .is_none_or(|s| s.captured_at.elapsed() > Duration::from_millis(350));
@@ -2267,7 +2268,7 @@ fn handle_hook_event(
         }
         HookEvent::MoveSizeEnd(raw) => {
             let hwnd = HWND(raw as *mut c_void);
-            if registry.refresh_if_eligible(hwnd).is_some() && live_look != Some(raw) {
+            if registry.refresh_if_eligible(hwnd).is_some() && live_look(live) != Some(raw) {
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
             }
         }
@@ -2486,6 +2487,9 @@ fn handle_hook_event(
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
                 return;
             };
+            if let Some(cap) = live.filter(|c| c.hwnd == raw) {
+                cap.discard_look_of_other_size(new_rc);
+            }
             let old_rc = old_snap.extended_bounds;
             if let Some(meta) = registry.get_mut(raw) {
                 meta.extended_bounds = new_rc;
@@ -2773,6 +2777,7 @@ fn poll_in_flight_captures(
     frame_period: Duration,
     winrt_device: &IDirect3DDevice,
     wake: &Arc<WakeEvent>,
+    live: Option<&LiveWindowCapture>,
     in_flight: &mut Vec<InFlightCapture>,
     backdrop_cap: &mut Option<BackdropCapturer>,
     cache: &mut SnapshotCache,
@@ -2837,6 +2842,9 @@ fn poll_in_flight_captures(
                                     last_used_at: now,
                                 },
                             );
+                            if let Some(live_cap) = live.filter(|c| c.hwnd == *hwnd) {
+                                live_cap.discard_look_of_other_size(*ext_rc);
+                            }
                             sync_cached_hwnd_set(cached_hwnds, cache);
                         }
                         done = true;
@@ -2869,6 +2877,9 @@ fn poll_in_flight_captures(
                                     last_used_at: now,
                                 },
                             );
+                            if let Some(live_cap) = live.filter(|c| c.hwnd == *hwnd) {
+                                live_cap.discard_look_of_other_size(*ext_rc);
+                            }
                             sync_cached_hwnd_set(cached_hwnds, cache);
                         }
                         done = true;
@@ -2976,6 +2987,9 @@ fn poll_in_flight_captures(
                                     last_used_at: now,
                                 },
                             );
+                            if let Some(live_cap) = live.filter(|c| c.hwnd == *hwnd) {
+                                live_cap.discard_look_of_other_size(*ext_rc);
+                            }
                             sync_cached_hwnd_set(cached_hwnds, cache);
                         }
                         if let Some(cb) = on_close.take() {
