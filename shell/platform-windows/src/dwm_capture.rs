@@ -57,7 +57,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::dock_capture::{
     CaptureOutput, CapturePace, CaptureRegion, CropComparison, CropLane, CropLock,
-    MAX_CAPTURE_CLIENTS, OverlayFeed, OverlayFeedPart, Shared, SharedCrop, intersection, output_for,
+    MAX_CAPTURE_CLIENTS, MAX_FEED_SHEETS, OverlayFeed, OverlayFeedPart, Shared, SharedCrop, intersection, output_for,
     publish_crop,
 };
 use crate::dock_glass::{blob_bytes, compile_source};
@@ -1465,7 +1465,7 @@ pub(crate) fn dwm_capture_loop(
     // crops, its texture opened here, the newest frame seen, the last frame kept over the crops
     // after the feed ended (`keeps_last_feed`) and where the crops last had the overlay.
     let mut composited_feed_serial: u64 = 0;
-    let mut opened_feed: Option<OpenedFeed> = None;
+    let mut opened_feeds: Vec<OpenedFeed> = Vec::new();
     let mut last_feed: Option<OverlayFeed> = None;
     let mut lingering: Option<(OverlayFeed, Instant)> = None;
     let mut overlaid_rects: Vec<ScreenRect> = Vec::new();
@@ -1545,7 +1545,7 @@ pub(crate) fn dwm_capture_loop(
                 held_desktop = None;
             }
             if feed.is_none() && lingering.is_none() {
-                opened_feed = None;
+                opened_feeds.clear();
             }
             for (slot, lane) in lanes.iter_mut().enumerate() {
                 if requests[slot].is_none() && !lane.is_empty() {
@@ -1555,7 +1555,7 @@ pub(crate) fn dwm_capture_loop(
             }
         } else if spare_until.is_none()
             && (held_desktop.is_some()
-                || (opened_feed.is_some() && feed.is_none() && lingering.is_none())
+                || (!opened_feeds.is_empty() && feed.is_none() && lingering.is_none())
                 || lanes.iter().zip(&requests).any(|(lane, used)| used.is_none() && !lane.is_empty()))
         {
             spare_until = Some(Instant::now() + SPARE_FOR);
@@ -2054,14 +2054,19 @@ pub(crate) fn dwm_capture_loop(
             layer_changed = true;
         }
         let layer_feed = feed.as_ref().or(lingering.as_ref().map(|(last, _)| last));
-        if let Some(layer_feed) = layer_feed
-            && opened_feed
-                .as_ref()
-                .is_none_or(|opened| !Arc::ptr_eq(&opened.crop, &layer_feed.crop))
-        {
-            opened_feed = OpenedFeed::open(&device, &layer_feed.crop).ok();
-        }
-        let layer = layer_feed.zip(opened_feed.as_ref());
+        // The overlay takes turns among a few textures: each is opened once.
+        let opened_at = layer_feed.and_then(|layer_feed| {
+            let same = |opened: &OpenedFeed| Arc::ptr_eq(&opened.crop, &layer_feed.crop);
+            opened_feeds.iter().position(same).or_else(|| {
+                let opened = OpenedFeed::open(&device, &layer_feed.crop).ok()?;
+                if opened_feeds.len() >= MAX_FEED_SHEETS {
+                    opened_feeds.remove(0);
+                }
+                opened_feeds.push(opened);
+                Some(opened_feeds.len() - 1)
+            })
+        });
+        let layer = layer_feed.zip(opened_at.map(|at| &opened_feeds[at]));
         // Held while the overlay's frame is drawn into the crops; if the overlay is copying one in
         // right now, the crops it reaches wait for the next pass.
         let feed_lock = layer.and_then(|(_, opened)| opened.lock());

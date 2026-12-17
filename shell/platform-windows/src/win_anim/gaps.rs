@@ -42,6 +42,10 @@ struct Gaps {
 }
 
 impl Gaps {
+    fn starting(now: Instant) -> Self {
+        Self { marked: Some(now), ..Self::default() }
+    }
+
     fn spend(&mut self, part: Part, now: Instant) {
         if let Some(marked) = self.marked.replace(now) {
             self.spent[part as usize] += now.saturating_duration_since(marked);
@@ -92,11 +96,9 @@ pub(super) fn presented() {
     GAPS.with_borrow_mut(|gaps| gaps.present(Instant::now()));
 }
 
-/// The count begins anew, with nothing presented yet.
+/// The count begins anew, with nothing presented yet: what was done before is no part of it.
 pub(super) fn start() {
-    GAPS.with_borrow_mut(|gaps| {
-        *gaps = Gaps { marked: gaps.marked, ..Gaps::default() };
-    });
+    GAPS.with_borrow_mut(|gaps| *gaps = Gaps::starting(Instant::now()));
 }
 
 /// What there is to say of the animation that just ended; the next count begins.
@@ -114,8 +116,7 @@ mod tests {
     fn the_worst_gap_says_what_it_was_spent_on() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut gaps = Gaps::default();
-        gaps.spend(Part::Rest, at(0));
+        let mut gaps = Gaps::starting(at(0));
         gaps.present(at(0));
         // An even one.
         gaps.spend(Part::Wait, at(7));

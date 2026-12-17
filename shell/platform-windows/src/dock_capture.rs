@@ -226,10 +226,26 @@ impl SharedCrop {
 pub(crate) struct CropLock<'a>(&'a IDXGIKeyedMutex);
 
 impl<'a> CropLock<'a> {
+    const WAIT: Duration = Duration::from_millis(1);
+
+    /// Takes it, waiting up to `WAIT` while somebody else has it: a busy capture worker must not
+    /// cost a 120 Hz surface its frame. Windows' own wait goes on until the next tick of its clock,
+    /// up to 15.6 ms however little is asked for, so it is asked for none.
     pub(crate) fn acquire(mutex: &'a IDXGIKeyedMutex) -> Result<Option<Self>> {
-        // SAFETY: The live resource uses key 0 on both devices. Keep wait <= 1 ms so a busy
-        // capture worker can never blow the 8.33 ms 120 Hz UI frame budget.
-        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 1) };
+        let asked = Instant::now();
+        loop {
+            let taken = Self::acquire_now(mutex)?;
+            if taken.is_some() || asked.elapsed() >= Self::WAIT {
+                return Ok(taken);
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Takes it if nobody else has it.
+    pub(crate) fn acquire_now(mutex: &'a IDXGIKeyedMutex) -> Result<Option<Self>> {
+        // SAFETY: The live resource uses key 0 on both devices.
+        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 0) };
         match status.0 {
             0 => Ok(Some(Self(mutex))),
             0x102 => Ok(None), // WAIT_TIMEOUT
@@ -613,6 +629,10 @@ impl CaptureClient {
 }
 
 pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
+
+/// The most textures the window-animation overlay hands its frames over in (`OverlayFeed::crop`):
+/// one shown, one being drawn from by a capture, and one to write the next into.
+pub(crate) const MAX_FEED_SHEETS: usize = 3;
 
 /// One strip of the window-animation overlay packed into [`OverlayFeed::crop`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2099,6 +2119,33 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Asked to wait a millisecond, Windows waits for the next tick of its clock, up to 15.6 ms: the
+    /// window animations lost a frame or two each time the capture had the lock.
+    #[test]
+    fn a_lock_somebody_else_has_is_given_up_within_a_frame() {
+        let (Some(one), Some(other)) = (Gpu::alone(None), Gpu::alone(None)) else {
+            return;
+        };
+        let crop = SharedCrop::new(one.device(), (64, 64), false).expect("a crop");
+        let theirs: IDXGIKeyedMutex =
+            crop.open(other.device()).expect("the crop, opened").cast().expect("its lock");
+        let held = CropLock::acquire(&theirs).expect("a lock").expect("free");
+        let mut waits: Vec<Duration> = (0..30)
+            .map(|_| {
+                let asked = Instant::now();
+                assert!(CropLock::acquire(crop.mutex()).expect("a lock").is_none());
+                asked.elapsed()
+            })
+            .collect();
+        waits.sort_unstable();
+        println!("median {:?}, longest {:?}", waits[15], waits[29]);
+        // The longest may be the test's machine doing something else.
+        assert!(waits[15] >= CropLock::WAIT, "it is waited for a moment");
+        assert!(waits[15] < Duration::from_millis(3), "{:?}", waits[15]);
+        drop(held);
+        assert!(CropLock::acquire(crop.mutex()).expect("a lock").is_some());
     }
 
     /// A lane looking at pictures 64 x 64 of one colour with a spot of another at `spot`.

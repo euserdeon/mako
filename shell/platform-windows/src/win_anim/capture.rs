@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
@@ -205,11 +206,26 @@ impl SnapshotCache {
     }
 }
 
+/// Something of a capture on its way from one thread to another.
+pub(crate) struct Elsewhere<T>(T);
+
+// SAFETY: Made only in `PendingWgcSession::start_apart`, of the WinRT device and of the session of a
+// window, which are free-threaded and belong to no apartment; that session has no `HostOnScreen`.
+// One thread at a time has it.
+unsafe impl<T> Send for Elsewhere<T> {}
+
+impl<T> Elsewhere<T> {
+    pub(crate) fn here(self) -> T {
+        self.0
+    }
+}
+
 /// Active one-shot WGC capture session running asynchronously until 1 frame arrives.
 ///
 /// SAFETY INVARIANT (B4): `FrameArrived` runs on the WinRT threadpool and ONLY sets
 /// `ready: AtomicBool` + signals `WakeEvent`. All D3D11/FramePool calls happen exclusively
-/// on the `mako-win-anim` STA thread, but for closing the capture of a window (`close_apart`).
+/// on the `mako-win-anim` STA thread, but for starting (`start_apart`) and closing (`close_apart`)
+/// the capture of a window.
 pub(crate) struct PendingWgcSession {
     /// The window it is of, or 0 for something of Mako's own.
     window: isize,
@@ -247,6 +263,28 @@ impl PendingWgcSession {
         let mut session = Self::start_for_item(winrt_device, &item, 2, wake)?;
         session.window = hwnd.0 as isize;
         Ok(session)
+    }
+
+    /// The same made on a thread of its own, for a window animated meanwhile: it takes as long as
+    /// some frames do. `wake` is signalled once there is an answer.
+    pub(crate) fn start_apart(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> Receiver<Option<Elsewhere<Self>>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (raw, wake) = (hwnd.0 as isize, Arc::clone(wake));
+        let device = Elsewhere(winrt_device.clone());
+        let start = move || {
+            // No apartment of its own, as in `close_apart`.
+            let hwnd = HWND(raw as *mut c_void);
+            let session = Self::start_for_settling_window(&device.here(), hwnd, &wake);
+            let _ = answer.send(session.ok().map(Elsewhere));
+            wake.signal();
+        };
+        // With no thread to be had there is no answer either, which is told at once.
+        let _ = std::thread::Builder::new().name("mako-capture-start".into()).spawn(start);
+        answered
     }
 
     pub(crate) fn start_for_visual(

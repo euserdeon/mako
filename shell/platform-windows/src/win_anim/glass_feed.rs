@@ -14,12 +14,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 
-use crate::dock_capture::{CaptureSource, CropLock, OverlayFeedPart, SharedCrop, intersection};
+use crate::dock_capture::{
+    CaptureSource, CropLock, MAX_FEED_SHEETS, OverlayFeedPart, SharedCrop, intersection,
+};
 
 pub(super) struct GlassFeed {
-    /// Compact vertically packed atlas holding only the strips over glass crops (~350 KB–1.6 MB
-    /// instead of an 8–18 MB full-overlay texture).
-    crop: Option<Arc<SharedCrop>>,
+    /// Compact vertically packed atlases holding only the strips over glass crops (~350 KB–1.6 MB
+    /// instead of an 8–18 MB full-overlay texture). They take turns: a capture may still draw from
+    /// the one handed over last, and the next frame neither waits for it nor is left out.
+    sheets: Vec<Arc<SharedCrop>>,
+    /// The one written last.
+    last: usize,
     /// The strips copied for the frame about to be presented (screen px + atlas offset), for each
     /// capture with a crop under the active animation.
     copied: Vec<(CaptureSource, Vec<OverlayFeedPart>)>,
@@ -30,7 +35,8 @@ pub(super) struct GlassFeed {
 impl GlassFeed {
     pub(super) const fn new() -> Self {
         Self {
-            crop: None,
+            sheets: Vec::new(),
+            last: 0,
             copied: Vec::new(),
             feeding: Vec::new(),
         }
@@ -72,23 +78,10 @@ impl GlassFeed {
             return;
         };
         let (packed_size, packed_parts) = pack_feed_parts(&wanted_rects);
-        if self
-            .crop
-            .as_ref()
-            .is_none_or(|crop| crop.size.0 < packed_size.0 || crop.size.1 < packed_size.1)
-        {
-            // Keep monotonic capacity across the strips of a display so toggling between strips
-            // doesn't reallocate mid-animation; released after idle via `release()`.
-            let alloc_size = self.crop.as_ref().map_or(packed_size, |old| {
-                (old.size.0.max(packed_size.0), old.size.1.max(packed_size.1))
-            });
-            // The capture opens the new one; the old one goes once it lets it go.
-            self.crop = SharedCrop::new(device, alloc_size, false).ok().map(Arc::new);
-        }
-        let Some(crop) = &self.crop else {
+        let Some(crop) = self.next_sheet(device, packed_size) else {
             return;
         };
-        // The capture holds it only while it draws a frame in; skipping one frame is fine.
+        // Free a moment ago: skipping one frame is fine.
         let Ok(Some(lock)) = CropLock::acquire(crop.mutex()) else {
             return;
         };
@@ -127,9 +120,39 @@ impl GlassFeed {
         self.copied = wanted_sources.into_iter().zip(packed_parts).collect();
     }
 
+    /// The texture to write a frame of `size` into: one that no capture draws from, and not the one
+    /// handed over last while there is another.
+    fn next_sheet(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Option<Arc<SharedCrop>> {
+        let count = self.sheets.len();
+        let free = (1..count).map(|step| (self.last + step) % count).find(|&at| {
+            matches!(CropLock::acquire_now(self.sheets[at].mutex()), Ok(Some(_)))
+        });
+        // Keep monotonic capacity across the strips of a display so toggling between strips
+        // doesn't reallocate mid-animation; released after idle via `release()`.
+        let room = self.sheets.iter().fold(size, |room, sheet| {
+            (room.0.max(sheet.size.0), room.1.max(sheet.size.1))
+        });
+        let made = || SharedCrop::new(device, room, false).ok().map(Arc::new);
+        let at = match free {
+            Some(at) => at,
+            None if count < MAX_FEED_SHEETS => {
+                self.sheets.push(made()?);
+                count
+            }
+            None => self.last,
+        };
+        let sheet = &mut self.sheets[at];
+        if sheet.size.0 < size.0 || sheet.size.1 < size.1 {
+            // The capture opens the new one; the old one goes once it lets it go.
+            *sheet = made()?;
+        }
+        self.last = at;
+        Some(Arc::clone(sheet))
+    }
+
     /// Hands the frame just presented to the captures `copy` copied it for.
     pub(super) fn publish(&mut self) {
-        let Some(crop) = &self.crop else {
+        let Some(crop) = self.sheets.get(self.last) else {
             return;
         };
         for (source, parts) in self.copied.drain(..) {
@@ -163,7 +186,8 @@ impl GlassFeed {
 
     /// Lets the texture go with the overlay's surface (after a long idle).
     pub(super) fn release(&mut self) {
-        self.crop = None;
+        self.sheets.clear();
+        self.last = 0;
     }
 }
 
@@ -239,6 +263,39 @@ mod tests {
             feed_parts(&[dock, menu_bar], overlay, Some(middle_window)).is_empty(),
             "animations clear of glass must skip feed copies completely"
         );
+    }
+
+    /// The capture had the only one while it drew, and the glass went without each frame that came
+    /// meanwhile.
+    #[test]
+    fn a_frame_finds_a_texture_while_a_capture_draws_from_the_last() {
+        use crate::gpu::Gpu;
+        use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
+        use windows::core::Interface;
+        let (Some(ours), Some(theirs)) = (Gpu::alone(None), Gpu::alone(None)) else {
+            return;
+        };
+        let mut feed = GlassFeed::new();
+        let mut next = |size| feed.next_sheet(ours.device(), size).expect("a texture");
+        let first = next((64, 32));
+        let second = next((64, 32));
+        assert!(!Arc::ptr_eq(&first, &second), "the one handed over last is left alone");
+        assert!(Arc::ptr_eq(&next((64, 32)), &first), "two are enough while nobody is slow");
+        // A capture is slow with the second, and then with the first as well.
+        let lock = |sheet: &Arc<SharedCrop>| -> IDXGIKeyedMutex {
+            sheet.open(theirs.device()).expect("opened").cast().expect("its lock")
+        };
+        let (of_first, of_second) = (lock(&first), lock(&second));
+        let held = CropLock::acquire(&of_second).expect("a lock").expect("free");
+        let third = next((64, 32));
+        assert!(!Arc::ptr_eq(&third, &first) && !Arc::ptr_eq(&third, &second));
+        let held_too = CropLock::acquire(&of_first).expect("a lock").expect("free");
+        // Never more than there may be, whoever has them.
+        assert!(Arc::ptr_eq(&next((64, 32)), &third));
+        drop((held, held_too));
+        // A larger frame gets a larger one, and the others keep up in their turn.
+        let wide = next((128, 16));
+        assert_eq!(wide.size, (128, 32));
     }
 
     #[test]

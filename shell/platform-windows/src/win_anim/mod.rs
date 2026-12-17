@@ -26,6 +26,7 @@ mod renderer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -61,6 +62,7 @@ use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 use crate::window::DockWakeHandle;
 
 use capture::{
+    Elsewhere,
     BackdropCapturer, CachedSnapshot, CoverageProbe, GpuTexture, LiveWindowCapture,
     PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
     create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
@@ -922,6 +924,8 @@ enum CapturePurpose {
 
 struct InFlightCapture {
     win_session: Option<PendingWgcSession>,
+    /// The session, while it is made elsewhere (`PendingWgcSession::start_apart`).
+    starting: Option<Receiver<Option<Elsewhere<PendingWgcSession>>>>,
     purpose: CapturePurpose,
 }
 
@@ -2014,6 +2018,7 @@ fn handle_dock_minimize(
     if let Ok(session) = session {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
+            starting: None,
             purpose: CapturePurpose::DockMinimize {
                 hwnd: raw,
                 win_rc,
@@ -2477,6 +2482,7 @@ fn handle_dock_close(
     if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
+            starting: None,
             purpose: CapturePurpose::DockClose {
                 hwnd: raw,
                 win_rc,
@@ -2701,6 +2707,7 @@ fn handle_hook_event(
                     let now = Instant::now();
                     in_flight.push(InFlightCapture {
                         win_session: Some(session),
+                        starting: None,
                         purpose: CapturePurpose::OpenAwaitBackdrop {
                             hwnd: raw,
                             ext_rc: meta.extended_bounds,
@@ -2984,6 +2991,7 @@ fn prewarm_maximize_backdrop(
     if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
+            starting: None,
             purpose: CapturePurpose::BackdropOnly {
                 monitor_bounds: monitor,
                 excluded_hwnd: Some(raw),
@@ -3027,18 +3035,17 @@ fn schedule_live_secondary_capture(
 ) {
     let hwnd = HWND(raw as *mut c_void);
     let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
-    if let Ok(session) = PendingWgcSession::start_for_settling_window(winrt_device, hwnd, wake) {
-        in_flight.push(InFlightCapture {
-            win_session: Some(session),
-            purpose: CapturePurpose::LiveSecondary {
-                hwnd: raw,
-                win_rc,
-                ext_rc,
-                settle,
-                deadline: Instant::now() + settle.max(Duration::from_millis(100)) + Duration::from_millis(60),
-            },
-        });
-    }
+    in_flight.push(InFlightCapture {
+        win_session: None,
+        starting: Some(PendingWgcSession::start_apart(winrt_device, hwnd, wake)),
+        purpose: CapturePurpose::LiveSecondary {
+            hwnd: raw,
+            win_rc,
+            ext_rc,
+            settle,
+            deadline: Instant::now() + settle.max(Duration::from_millis(100)) + Duration::from_millis(60),
+        },
+    });
 }
 
 /// Whether `ev` needs the window `raw` as it was just before: it left the screen (minimized,
@@ -3187,6 +3194,7 @@ fn schedule_cache_refresh(
     if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
+            starting: None,
             purpose: CapturePurpose::CacheRefresh {
                 hwnd: raw,
                 win_rc,
@@ -3222,6 +3230,22 @@ fn poll_in_flight_captures(
         let mut done = false;
         let mut becomes: Option<CapturePurpose> = None;
         let cap = &mut in_flight[idx];
+        if let Some(starting) = cap.starting.take() {
+            match starting.try_recv() {
+                Ok(session) => cap.win_session = session.map(Elsewhere::here),
+                Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => {
+                    cap.starting = Some(starting);
+                    let late = matches!(cap.purpose, CapturePurpose::LiveSecondary { deadline, .. } if now >= deadline);
+                    if late {
+                        in_flight.swap_remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
+        }
 
         match &mut cap.purpose {
             CapturePurpose::BackdropOnly {
@@ -3954,6 +3978,7 @@ fn follow_activation(
         let win_rc = raw_window_rect(HWND(raw as *mut c_void)).unwrap_or(ext_rc);
         in_flight.push(InFlightCapture {
             win_session: look.session,
+            starting: None,
             purpose: CapturePurpose::ActivateLive { hwnd: raw, win_rc, ext_rc },
         });
     }
