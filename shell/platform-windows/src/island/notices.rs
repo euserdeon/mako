@@ -137,7 +137,9 @@ impl NoticeWatch {
                     let Some(listener) =
                         UserNotificationListener::Current().ok().filter(|_| allowed())
                     else {
-                        (seen, told_of, wait) = (None, None, ALLOWED_YET);
+                        // No longer allowed: it is told anew once it is again, and not twice.
+                        stop_listening(told_of.take().flatten());
+                        (seen, wait) = (None, ALLOWED_YET);
                         continue;
                     };
                     if told_of.is_none() {
@@ -162,11 +164,7 @@ impl NoticeWatch {
                         new.filter_map(Notice::read).for_each(&told);
                     }
                 }
-                if let (Ok(listener), Some(Some(token))) =
-                    (UserNotificationListener::Current(), told_of)
-                {
-                    let _ = listener.RemoveNotificationChanged(token);
-                }
+                stop_listening(told_of.flatten());
             })
             .ok()?;
         Some(Self { wake, over, thread: Some(thread) })
@@ -185,6 +183,15 @@ fn listen(listener: &UserNotificationListener, rings: &Sender<()>) -> Option<i64
             Ok(())
         }))
         .ok()
+}
+
+/// Ends what `listen` began.
+fn stop_listening(token: Option<i64>) {
+    if let Some(token) = token
+        && let Ok(listener) = UserNotificationListener::Current()
+    {
+        let _ = listener.RemoveNotificationChanged(token);
+    }
 }
 
 impl Drop for NoticeWatch {
