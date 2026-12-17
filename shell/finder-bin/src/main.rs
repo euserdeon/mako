@@ -1287,6 +1287,7 @@ mod windows_finder {
         requested_icons: HashSet<String>,
         last_icon_viewport: Option<(u64, u8, usize, usize)>,
         pending_select_and_rename: Option<PathBuf>,
+        pending_reveal_path: Option<PathBuf>,
         pending_menu_targets: Vec<PathBuf>,
         frame_buf: Vec<u32>,
         width: usize,
@@ -2237,6 +2238,18 @@ mod windows_finder {
                                     tab.selection.select_only(vis_idx);
                                     self.controller.start_inline_rename();
                                     renamed_vis_idx = Some(vis_idx);
+                                } else if let Some(reveal_path) = self.pending_reveal_path.take()
+                                    && let Some(vis_idx) = tab.visible_indices.iter().position(
+                                        |&ei| {
+                                            tab.entries[ei]
+                                                .path
+                                                .as_os_str()
+                                                .eq_ignore_ascii_case(reveal_path.as_os_str())
+                                        },
+                                    )
+                                {
+                                    tab.selection.select_only(vis_idx);
+                                    renamed_vis_idx = Some(vis_idx);
                                 }
                             }
                         }
@@ -2315,6 +2328,18 @@ mod windows_finder {
                                 {
                                     tab.selection.select_only(vis_idx);
                                     self.controller.start_inline_rename();
+                                    renamed_vis_idx = Some(vis_idx);
+                                } else if let Some(reveal_path) = self.pending_reveal_path.take()
+                                    && let Some(vis_idx) = tab.visible_indices.iter().position(
+                                        |&ei| {
+                                            tab.entries[ei]
+                                                .path
+                                                .as_os_str()
+                                                .eq_ignore_ascii_case(reveal_path.as_os_str())
+                                        },
+                                    )
+                                {
+                                    tab.selection.select_only(vis_idx);
                                     renamed_vis_idx = Some(vis_idx);
                                 }
                             }
@@ -2460,6 +2485,49 @@ mod windows_finder {
                 match ipc_msg {
                     DockMessage::OpenAt { path } => {
                         if path.exists() {
+                            self.pending_reveal_path = None;
+                            self.controller
+                                .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
+                        }
+                        window.focus_and_restore();
+                    }
+                    DockMessage::RevealPath { path } => {
+                        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            let same_dir = matches!(
+                                &self.controller.model.active_tab().location,
+                                FinderLocation::Directory(cur)
+                                    if cur.as_os_str().eq_ignore_ascii_case(parent.as_os_str())
+                            );
+                            let immediate_idx = if same_dir {
+                                let tab = self.controller.model.active_tab();
+                                tab.visible_indices.iter().position(|&ei| {
+                                    tab.entries[ei]
+                                        .path
+                                        .as_os_str()
+                                        .eq_ignore_ascii_case(path.as_os_str())
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(vis_idx) = immediate_idx {
+                                self.pending_reveal_path = None;
+                                self.controller
+                                    .model
+                                    .active_tab_mut()
+                                    .selection
+                                    .select_only(vis_idx);
+                                self.controller.ensure_entry_visible(vis_idx);
+                                self.controller.mark_dirty(DirtyRegion::FULL);
+                            } else if parent.exists() {
+                                let parent_dir = parent.to_path_buf();
+                                self.pending_reveal_path = Some(path);
+                                self.controller.navigate_to(
+                                    FinderLocation::Directory(parent_dir),
+                                    &mut ipc_effects,
+                                );
+                            }
+                        } else if path.exists() {
+                            self.pending_reveal_path = None;
                             self.controller
                                 .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
                         }
@@ -2989,6 +3057,7 @@ mod windows_finder {
             requested_icons: HashSet::with_capacity(64),
             last_icon_viewport: None,
             pending_select_and_rename: None,
+            pending_reveal_path: None,
             pending_menu_targets: Vec::new(),
             frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
             width: cw as usize,

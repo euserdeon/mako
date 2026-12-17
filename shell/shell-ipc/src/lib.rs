@@ -41,6 +41,8 @@ pub enum IpcThemeMode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DockMessage {
     OpenAt { path: PathBuf },
+    /// Open `path`'s parent folder and highlight `path` (e.g. "Show in folder" / `/select,<path>`).
+    RevealPath { path: PathBuf },
     ThemeChanged { mode: IpcThemeMode },
     /// Live shell appearance update (interface theme, accent color, and glass profile).
     AppearanceChanged { appearance: Appearance },
@@ -573,6 +575,9 @@ mod tests {
             },
             DockMessage::OpenAt {
                 path: PathBuf::from(r"C:\Users\Daniel\Downloads"),
+            },
+            DockMessage::RevealPath {
+                path: PathBuf::from(r"C:\Users\Daniel\Downloads\report.pdf"),
             },
             DockMessage::ThemeChanged {
                 mode: IpcThemeMode::Dark,
