@@ -35,9 +35,10 @@ impl ActivityTab {
         Self::Network,
     ];
 
-    /// Whether this tab is implemented in the current release; others stay visible and dimmed.
+    /// All five macOS Activity Monitor tabs are now implemented.
     pub const fn is_ready(self) -> bool {
-        matches!(self, Self::Cpu | Self::Memory)
+        let _ = self;
+        true
     }
 
     pub const fn label(self, s: &ActivityStrings) -> &'static str {
@@ -52,7 +53,7 @@ impl ActivityTab {
 
     pub const fn default_sort(self) -> SortState {
         match self {
-            Self::Cpu | Self::Energy => SortState {
+            Self::Cpu => SortState {
                 column: ColumnId::CpuPercent,
                 direction: SortDirection::Descending,
             },
@@ -60,22 +61,32 @@ impl ActivityTab {
                 column: ColumnId::Memory,
                 direction: SortDirection::Descending,
             },
-            Self::Disk | Self::Network => SortState {
-                column: ColumnId::ProcessName,
-                direction: SortDirection::Ascending,
+            Self::Energy => SortState {
+                column: ColumnId::EnergyImpact,
+                direction: SortDirection::Descending,
+            },
+            Self::Disk => SortState {
+                column: ColumnId::BytesWritten,
+                direction: SortDirection::Descending,
+            },
+            Self::Network => SortState {
+                column: ColumnId::Connections,
+                direction: SortDirection::Descending,
             },
         }
     }
 
     pub const fn available_columns(self) -> &'static [ColumnId] {
         match self {
-            Self::Cpu | Self::Energy => &[
+            Self::Cpu => &[
                 ColumnId::ProcessName,
                 ColumnId::CpuPercent,
                 ColumnId::CpuTime,
                 ColumnId::Threads,
                 ColumnId::WakeUps,
                 ColumnId::Kind,
+                ColumnId::GpuPercent,
+                ColumnId::GpuTime,
                 ColumnId::Pid,
                 ColumnId::User,
                 ColumnId::Handles,
@@ -90,22 +101,59 @@ impl ActivityTab {
                 ColumnId::Pid,
                 ColumnId::User,
             ],
-            Self::Disk | Self::Network => &[
+            Self::Energy => &[
                 ColumnId::ProcessName,
+                ColumnId::EnergyImpact,
+                ColumnId::AvgEnergyImpact,
+                ColumnId::PowerMode,
+                ColumnId::PreventingSleep,
+                ColumnId::GpuPercent,
                 ColumnId::Pid,
                 ColumnId::User,
-                ColumnId::Kind,
+            ],
+            Self::Disk => &[
+                ColumnId::ProcessName,
+                ColumnId::BytesWritten,
+                ColumnId::BytesRead,
+                ColumnId::WriteRate,
+                ColumnId::ReadRate,
+                ColumnId::IoOps,
+                ColumnId::Pid,
+            ],
+            Self::Network => &[
+                ColumnId::ProcessName,
+                ColumnId::SentBytes,
+                ColumnId::RcvdBytes,
+                ColumnId::SentRate,
+                ColumnId::RcvdRate,
+                ColumnId::Connections,
+                ColumnId::Pid,
             ],
         }
     }
 
-    /// Steps left or right among ready tabs (for keyboard arrow navigation).
+    /// Steps left or right across all tabs (for keyboard arrow navigation).
     pub const fn step_ready(self, delta: i32) -> Self {
-        match (self, delta > 0, delta < 0) {
-            (Self::Cpu, true, _) => Self::Memory,
-            (Self::Memory, _, true) => Self::Cpu,
-            (Self::Memory, _, _) => Self::Memory,
-            _ => Self::Cpu,
+        let idx: i32 = match self {
+            Self::Cpu => 0,
+            Self::Memory => 1,
+            Self::Energy => 2,
+            Self::Disk => 3,
+            Self::Network => 4,
+        };
+        let next = if idx + delta < 0 {
+            0
+        } else if idx + delta > 4 {
+            4
+        } else {
+            idx + delta
+        };
+        match next {
+            0 => Self::Cpu,
+            1 => Self::Memory,
+            2 => Self::Energy,
+            3 => Self::Disk,
+            _ => Self::Network,
         }
     }
 }
@@ -202,7 +250,7 @@ impl ProcessKind {
     }
 }
 
-/// Process table columns across CPU and Memory views.
+/// Process table columns across CPU, Memory, Energy, Disk, and Network views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnId {
@@ -212,12 +260,28 @@ pub enum ColumnId {
     Threads,
     WakeUps,
     Kind,
+    GpuPercent,
+    GpuTime,
     Pid,
     User,
     Handles,
     Memory,
     Commit,
     Shared,
+    EnergyImpact,
+    AvgEnergyImpact,
+    PowerMode,
+    PreventingSleep,
+    BytesWritten,
+    BytesRead,
+    WriteRate,
+    ReadRate,
+    IoOps,
+    SentBytes,
+    RcvdBytes,
+    SentRate,
+    RcvdRate,
+    Connections,
 }
 
 impl ColumnId {
@@ -229,17 +293,36 @@ impl ColumnId {
             Self::Threads => s.col_threads,
             Self::WakeUps => s.col_wake_ups,
             Self::Kind => s.col_kind,
+            Self::GpuPercent => s.col_gpu_percent,
+            Self::GpuTime => s.col_gpu_time,
             Self::Pid => s.col_pid,
             Self::User => s.col_user,
             Self::Handles => s.col_handles,
             Self::Memory => s.col_memory,
             Self::Commit => s.col_commit,
             Self::Shared => s.col_shared,
+            Self::EnergyImpact => s.col_energy_impact,
+            Self::AvgEnergyImpact => s.col_avg_energy,
+            Self::PowerMode => s.col_power_mode,
+            Self::PreventingSleep => s.col_preventing_sleep,
+            Self::BytesWritten => s.col_bytes_written,
+            Self::BytesRead => s.col_bytes_read,
+            Self::WriteRate => s.col_write_rate,
+            Self::ReadRate => s.col_read_rate,
+            Self::IoOps => s.col_io_ops,
+            Self::SentBytes => s.col_sent_bytes,
+            Self::RcvdBytes => s.col_rcvd_bytes,
+            Self::SentRate => s.col_sent_rate,
+            Self::RcvdRate => s.col_rcvd_rate,
+            Self::Connections => s.col_connections,
         }
     }
 
     pub const fn is_numeric(self) -> bool {
-        !matches!(self, Self::ProcessName | Self::Kind | Self::User)
+        !matches!(
+            self,
+            Self::ProcessName | Self::Kind | Self::User | Self::PowerMode | Self::PreventingSleep
+        )
     }
 
     pub const fn can_hide(self) -> bool {
@@ -249,25 +332,37 @@ impl ColumnId {
     /// Default width in DIPs.
     pub const fn default_width(self) -> f32 {
         match self {
-            Self::ProcessName => 230.0,
-            Self::CpuPercent => 76.0,
-            Self::CpuTime => 96.0,
-            Self::Threads => 72.0,
-            Self::WakeUps => 104.0,
-            Self::Kind => 68.0,
-            Self::Pid => 66.0,
-            Self::User => 104.0,
-            Self::Handles => 76.0,
-            Self::Memory => 96.0,
-            Self::Commit => 96.0,
-            Self::Shared => 92.0,
+            Self::ProcessName => 210.0,
+            Self::CpuPercent | Self::GpuPercent => 68.0,
+            Self::CpuTime | Self::GpuTime => 86.0,
+            Self::Threads => 66.0,
+            Self::WakeUps => 88.0,
+            Self::Kind => 60.0,
+            Self::Pid => 62.0,
+            Self::User => 96.0,
+            Self::Handles => 72.0,
+            Self::Memory | Self::Commit | Self::Shared => 94.0,
+            Self::EnergyImpact | Self::AvgEnergyImpact => 104.0,
+            Self::PowerMode => 84.0,
+            Self::PreventingSleep => 114.0,
+            Self::BytesWritten | Self::BytesRead => 106.0,
+            Self::WriteRate | Self::ReadRate => 94.0,
+            Self::IoOps => 88.0,
+            Self::SentBytes | Self::RcvdBytes => 106.0,
+            Self::SentRate | Self::RcvdRate => 94.0,
+            Self::Connections => 92.0,
         }
     }
 
     pub const fn min_width(self) -> f32 {
         match self {
             Self::ProcessName => 140.0,
-            Self::CpuTime | Self::WakeUps | Self::User => 68.0,
+            Self::CpuTime
+            | Self::GpuTime
+            | Self::WakeUps
+            | Self::User
+            | Self::EnergyImpact
+            | Self::PreventingSleep => 68.0,
             _ => 54.0,
         }
     }
@@ -353,6 +448,12 @@ pub struct ProcessEntry {
     pub is_current_user: bool,
     pub cpu_percent: f32,
     pub cpu_time_secs: f64,
+    pub gpu_percent: f32,
+    pub gpu_time_secs: f64,
+    pub energy_impact: f32,
+    pub avg_energy_impact: f32,
+    pub eco_qos: bool,
+    pub preventing_sleep: bool,
     pub threads: u32,
     pub handles: u32,
     pub wake_ups_per_sec: u64,
@@ -362,6 +463,14 @@ pub struct ProcessEntry {
     pub memory_peak_bytes: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
+    pub read_bytes_per_sec: u64,
+    pub write_bytes_per_sec: u64,
+    pub io_ops: u64,
+    pub net_sent_bytes: u64,
+    pub net_rcvd_bytes: u64,
+    pub net_sent_per_sec: u64,
+    pub net_rcvd_per_sec: u64,
+    pub net_connections: u32,
     pub base_priority: i32,
     pub session_id: u32,
 }
@@ -390,7 +499,7 @@ pub struct DisplayRow {
     pub expanded: bool,
 }
 
-/// Global CPU and memory telemetry shown in the bottom summary panel.
+/// Global CPU, Memory, Energy, Disk, and Network telemetry shown in the bottom summary panel.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SystemSummary {
     pub cpu_system_pct: f32,
@@ -409,6 +518,29 @@ pub struct SystemSummary {
     pub commit_total_bytes: u64,
     pub commit_limit_bytes: u64,
     pub memory_pressure_pct: f32,
+    pub energy_impact_total: f32,
+    pub battery_present: bool,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub battery_plugged_in: bool,
+    pub battery_remaining_secs: Option<u32>,
+    pub disk_reads_in: u64,
+    pub disk_writes_out: u64,
+    pub disk_data_read: u64,
+    pub disk_data_written: u64,
+    pub disk_read_per_sec: u64,
+    pub disk_write_per_sec: u64,
+    pub disk_reads_ops_per_sec: u64,
+    pub disk_writes_ops_per_sec: u64,
+    pub net_packets_in: u64,
+    pub net_packets_out: u64,
+    pub net_data_rcvd: u64,
+    pub net_data_sent: u64,
+    pub net_rcvd_per_sec: u64,
+    pub net_sent_per_sec: u64,
+    pub net_packets_in_per_sec: u64,
+    pub net_packets_out_per_sec: u64,
+    pub net_etw_active: bool,
 }
 
 /// Single point in the rolling bottom telemetry history.
@@ -417,6 +549,11 @@ pub struct HistorySample {
     pub cpu_system_pct: f32,
     pub cpu_user_pct: f32,
     pub memory_pressure_pct: f32,
+    pub energy_impact: f32,
+    pub disk_read_per_sec: u64,
+    pub disk_write_per_sec: u64,
+    pub net_rcvd_per_sec: u64,
+    pub net_sent_per_sec: u64,
 }
 
 /// Fixed-capacity oldest-to-newest history buffer for bottom graphs.
@@ -473,6 +610,9 @@ pub struct ActivityPreferences {
     pub refresh: RefreshInterval,
     pub cpu_sort: SortState,
     pub memory_sort: SortState,
+    pub energy_sort: SortState,
+    pub disk_sort: SortState,
+    pub network_sort: SortState,
     pub hidden_columns: Vec<ColumnId>,
     pub column_widths: HashMap<ColumnId, f32>,
     pub window_rect: Option<(i32, i32, i32, i32)>,
@@ -486,6 +626,9 @@ impl Default for ActivityPreferences {
             refresh: RefreshInterval::Normal,
             cpu_sort: ActivityTab::Cpu.default_sort(),
             memory_sort: ActivityTab::Memory.default_sort(),
+            energy_sort: ActivityTab::Energy.default_sort(),
+            disk_sort: ActivityTab::Disk.default_sort(),
+            network_sort: ActivityTab::Network.default_sort(),
             hidden_columns: Vec::new(),
             column_widths: HashMap::new(),
             window_rect: None,
@@ -509,31 +652,36 @@ impl ActivityPreferences {
             *width = width.clamp(col.min_width(), col.max_width());
             true
         });
-        if !ActivityTab::Cpu
-            .available_columns()
-            .contains(&self.cpu_sort.column)
-        {
-            self.cpu_sort = ActivityTab::Cpu.default_sort();
-        }
-        if !ActivityTab::Memory
-            .available_columns()
-            .contains(&self.memory_sort.column)
-        {
-            self.memory_sort = ActivityTab::Memory.default_sort();
+        for (tab, sort) in [
+            (ActivityTab::Cpu, &mut self.cpu_sort),
+            (ActivityTab::Memory, &mut self.memory_sort),
+            (ActivityTab::Energy, &mut self.energy_sort),
+            (ActivityTab::Disk, &mut self.disk_sort),
+            (ActivityTab::Network, &mut self.network_sort),
+        ] {
+            if !tab.available_columns().contains(&sort.column) {
+                *sort = tab.default_sort();
+            }
         }
     }
 
     pub fn sort_for(&self, tab: ActivityTab) -> SortState {
         match tab {
+            ActivityTab::Cpu => self.cpu_sort,
             ActivityTab::Memory => self.memory_sort,
-            _ => self.cpu_sort,
+            ActivityTab::Energy => self.energy_sort,
+            ActivityTab::Disk => self.disk_sort,
+            ActivityTab::Network => self.network_sort,
         }
     }
 
     pub fn sort_mut(&mut self, tab: ActivityTab) -> &mut SortState {
         match tab {
+            ActivityTab::Cpu => &mut self.cpu_sort,
             ActivityTab::Memory => &mut self.memory_sort,
-            _ => &mut self.cpu_sort,
+            ActivityTab::Energy => &mut self.energy_sort,
+            ActivityTab::Disk => &mut self.disk_sort,
+            ActivityTab::Network => &mut self.network_sort,
         }
     }
 
@@ -639,6 +787,34 @@ pub fn compute_memory_pressure(
     ((phys_ratio * 0.72 + commit_ratio * 0.28) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+/// Computes a composite macOS-style Energy Impact score from live CPU, GPU, disk I/O, wake-ups,
+/// and Windows 11 Efficiency Mode (EcoQoS) throttling state.
+pub fn compute_energy_impact(
+    cpu_pct: f32,
+    gpu_pct: f32,
+    disk_bytes_per_sec: u64,
+    wake_ups_per_sec: u64,
+    eco_qos: bool,
+) -> f32 {
+    let cpu = if cpu_pct.is_finite() { cpu_pct.max(0.0) } else { 0.0 };
+    let gpu = if gpu_pct.is_finite() { gpu_pct.max(0.0) } else { 0.0 };
+    let disk_mb_s = (disk_bytes_per_sec as f32 / (1024.0 * 1024.0)).min(80.0);
+    let wake_term = (wake_ups_per_sec as f32 / 800.0).min(12.0);
+    let raw = cpu * 1.45 + gpu * 1.85 + disk_mb_s * 0.55 + wake_term;
+    let scaled = if eco_qos { raw * 0.80 } else { raw };
+    scaled.clamp(0.0, 999.9)
+}
+
+/// Exponential moving average update used for `Avg Impact`.
+pub fn update_ema(prev: f32, current: f32, alpha: f32) -> f32 {
+    let a = alpha.clamp(0.01, 1.0);
+    if !prev.is_finite() || prev <= 0.0 {
+        current.max(0.0)
+    } else {
+        (prev * (1.0 - a) + current.max(0.0) * a).clamp(0.0, 999.9)
+    }
+}
+
 fn matches_query(proc: &ProcessEntry, folded_query: &str) -> bool {
     if folded_query.is_empty() {
         return true;
@@ -670,6 +846,8 @@ fn compare_processes(a: &ProcessEntry, b: &ProcessEntry, sort: SortState) -> Ord
         ColumnId::ProcessName => fold_latin_lower(&a.name).cmp(&fold_latin_lower(&b.name)),
         ColumnId::CpuPercent => a.cpu_percent.total_cmp(&b.cpu_percent),
         ColumnId::CpuTime => a.cpu_time_secs.total_cmp(&b.cpu_time_secs),
+        ColumnId::GpuPercent => a.gpu_percent.total_cmp(&b.gpu_percent),
+        ColumnId::GpuTime => a.gpu_time_secs.total_cmp(&b.gpu_time_secs),
         ColumnId::Threads => a.threads.cmp(&b.threads),
         ColumnId::WakeUps => a.wake_ups_per_sec.cmp(&b.wake_ups_per_sec),
         ColumnId::Kind => a.kind.sort_rank().cmp(&b.kind.sort_rank()),
@@ -679,6 +857,35 @@ fn compare_processes(a: &ProcessEntry, b: &ProcessEntry, sort: SortState) -> Ord
         ColumnId::Memory => a.memory_private_bytes.cmp(&b.memory_private_bytes),
         ColumnId::Commit => a.memory_commit_bytes.cmp(&b.memory_commit_bytes),
         ColumnId::Shared => a.memory_shared_bytes.cmp(&b.memory_shared_bytes),
+        ColumnId::EnergyImpact => a.energy_impact.total_cmp(&b.energy_impact),
+        ColumnId::AvgEnergyImpact => a.avg_energy_impact.total_cmp(&b.avg_energy_impact),
+        ColumnId::PowerMode => a.eco_qos.cmp(&b.eco_qos),
+        ColumnId::PreventingSleep => a.preventing_sleep.cmp(&b.preventing_sleep),
+        ColumnId::BytesWritten => a.write_bytes.cmp(&b.write_bytes),
+        ColumnId::BytesRead => a.read_bytes.cmp(&b.read_bytes),
+        ColumnId::WriteRate => a.write_bytes_per_sec.cmp(&b.write_bytes_per_sec),
+        ColumnId::ReadRate => a.read_bytes_per_sec.cmp(&b.read_bytes_per_sec),
+        ColumnId::IoOps => a.io_ops.cmp(&b.io_ops),
+        ColumnId::SentBytes => a
+            .net_sent_bytes
+            .cmp(&b.net_sent_bytes)
+            .then_with(|| a.net_connections.cmp(&b.net_connections)),
+        ColumnId::RcvdBytes => a
+            .net_rcvd_bytes
+            .cmp(&b.net_rcvd_bytes)
+            .then_with(|| a.net_connections.cmp(&b.net_connections)),
+        ColumnId::SentRate => a
+            .net_sent_per_sec
+            .cmp(&b.net_sent_per_sec)
+            .then_with(|| a.net_connections.cmp(&b.net_connections)),
+        ColumnId::RcvdRate => a
+            .net_rcvd_per_sec
+            .cmp(&b.net_rcvd_per_sec)
+            .then_with(|| a.net_connections.cmp(&b.net_connections)),
+        ColumnId::Connections => a
+            .net_connections
+            .cmp(&b.net_connections)
+            .then_with(|| a.net_rcvd_bytes.cmp(&b.net_rcvd_bytes)),
     };
     let ordered = match sort.direction {
         SortDirection::Ascending => primary,
@@ -940,12 +1147,27 @@ pub fn format_count(n: u64) -> String {
     out
 }
 
+/// Formats transfer rates (`"14.2 MB/s"`, `"840 KB/s"`, `"0 B/s"`).
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+/// Formats battery remaining duration in `H:MM` form (`"3:45"`).
+pub fn format_duration_hm(secs: u32) -> String {
+    let mins = secs / 60;
+    let h = mins / 60;
+    let m = mins % 60;
+    format!("{h}:{m:02}")
+}
+
 /// Formats one process cell string for the requested column.
 pub fn format_cell(proc: &ProcessEntry, col: ColumnId, strings: &ActivityStrings) -> String {
     match col {
         ColumnId::ProcessName => proc.name.clone(),
         ColumnId::CpuPercent => format_cpu_percent(proc.cpu_percent),
         ColumnId::CpuTime => format_cpu_time(proc.cpu_time_secs),
+        ColumnId::GpuPercent => format_cpu_percent(proc.gpu_percent),
+        ColumnId::GpuTime => format_cpu_time(proc.gpu_time_secs),
         ColumnId::Threads => format_count(u64::from(proc.threads)),
         ColumnId::WakeUps => format_count(proc.wake_ups_per_sec),
         ColumnId::Kind => proc.kind.label(strings).to_string(),
@@ -955,6 +1177,32 @@ pub fn format_cell(proc: &ProcessEntry, col: ColumnId, strings: &ActivityStrings
         ColumnId::Memory => format_bytes(proc.memory_private_bytes),
         ColumnId::Commit => format_bytes(proc.memory_commit_bytes),
         ColumnId::Shared => format_bytes(proc.memory_shared_bytes),
+        ColumnId::EnergyImpact => format_cpu_percent(proc.energy_impact),
+        ColumnId::AvgEnergyImpact => format_cpu_percent(proc.avg_energy_impact),
+        ColumnId::PowerMode => {
+            if proc.eco_qos {
+                strings.power_eco.to_string()
+            } else {
+                strings.power_normal.to_string()
+            }
+        }
+        ColumnId::PreventingSleep => {
+            if proc.preventing_sleep {
+                strings.value_yes.to_string()
+            } else {
+                strings.value_no.to_string()
+            }
+        }
+        ColumnId::BytesWritten => format_bytes(proc.write_bytes),
+        ColumnId::BytesRead => format_bytes(proc.read_bytes),
+        ColumnId::WriteRate => format_rate(proc.write_bytes_per_sec),
+        ColumnId::ReadRate => format_rate(proc.read_bytes_per_sec),
+        ColumnId::IoOps => format_count(proc.io_ops),
+        ColumnId::SentBytes => format_bytes(proc.net_sent_bytes),
+        ColumnId::RcvdBytes => format_bytes(proc.net_rcvd_bytes),
+        ColumnId::SentRate => format_rate(proc.net_sent_per_sec),
+        ColumnId::RcvdRate => format_rate(proc.net_rcvd_per_sec),
+        ColumnId::Connections => format_count(u64::from(proc.net_connections)),
     }
 }
 
@@ -979,6 +1227,12 @@ mod tests {
             is_current_user: pid >= 10,
             cpu_percent: cpu,
             cpu_time_secs: f64::from(pid) * 12.5,
+            gpu_percent: 0.0,
+            gpu_time_secs: 0.0,
+            energy_impact: cpu * 1.45,
+            avg_energy_impact: cpu * 1.2,
+            eco_qos: false,
+            preventing_sleep: false,
             threads: 8,
             handles: 120,
             wake_ups_per_sec: 42,
@@ -988,6 +1242,14 @@ mod tests {
             memory_peak_bytes: mem + 4096,
             read_bytes: 0,
             write_bytes: 0,
+            read_bytes_per_sec: 0,
+            write_bytes_per_sec: 0,
+            io_ops: 0,
+            net_sent_bytes: 0,
+            net_rcvd_bytes: 0,
+            net_sent_per_sec: 0,
+            net_rcvd_per_sec: 0,
+            net_connections: 0,
             base_priority: 8,
             session_id: 1,
         }
@@ -1034,6 +1296,7 @@ mod tests {
                 cpu_system_pct: i as f32,
                 cpu_user_pct: (i * 2) as f32,
                 memory_pressure_pct: 50.0,
+                ..HistorySample::default()
             });
         }
         assert_eq!(history.samples().len(), 3);
@@ -1123,7 +1386,7 @@ mod tests {
         assert_eq!(from_empty.tab, ActivityTab::Cpu);
         assert_eq!(from_empty.refresh, RefreshInterval::Normal);
 
-        // Invalid hidden ProcessName, unavailable tab, and out-of-range widths are sanitized.
+        // Invalid hidden ProcessName and out-of-range widths are sanitized; all 5 tabs are ready.
         let mut prefs = ActivityPreferences {
             tab: ActivityTab::Network,
             filter: ProcessFilter::Hierarchical,
@@ -1135,7 +1398,7 @@ mod tests {
         prefs.column_widths.insert(ColumnId::CpuPercent, 9999.0);
         prefs.sanitize();
 
-        assert_eq!(prefs.tab, ActivityTab::Cpu);
+        assert_eq!(prefs.tab, ActivityTab::Network);
         assert_eq!(prefs.hidden_columns, vec![ColumnId::Handles]);
         assert_eq!(
             prefs.column_width(ColumnId::ProcessName),
@@ -1149,5 +1412,25 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let back: ActivityPreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back, prefs);
+    }
+
+    #[test]
+    fn energy_impact_rates_and_tab_stepping_work() {
+        let normal = compute_energy_impact(10.0, 20.0, 2 * 1024 * 1024, 800, false);
+        let eco = compute_energy_impact(10.0, 20.0, 2 * 1024 * 1024, 800, true);
+        assert!(normal > 50.0 && eco < normal);
+        assert!((eco / normal - 0.80).abs() < 0.01);
+
+        let ema = update_ema(10.0, 20.0, 0.25);
+        assert!((ema - 12.5).abs() < 0.01);
+        assert_eq!(format_rate(1024 * 1024), "1.0 MB/s");
+        assert_eq!(format_duration_hm(3 * 3600 + 45 * 60), "3:45");
+
+        assert_eq!(ActivityTab::Cpu.step_ready(1), ActivityTab::Memory);
+        assert_eq!(ActivityTab::Memory.step_ready(1), ActivityTab::Energy);
+        assert_eq!(ActivityTab::Energy.step_ready(1), ActivityTab::Disk);
+        assert_eq!(ActivityTab::Disk.step_ready(1), ActivityTab::Network);
+        assert_eq!(ActivityTab::Network.step_ready(1), ActivityTab::Network);
+        assert_eq!(ActivityTab::Network.step_ready(-1), ActivityTab::Disk);
     }
 }
