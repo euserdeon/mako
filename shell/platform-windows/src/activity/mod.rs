@@ -1733,6 +1733,151 @@ impl ActivityApp {
         self.mark_hit(prev);
         self.mark_hit(Some(target));
     }
+
+    /// Handles a left mouse press (`WM_LBUTTONDOWN` with `double_click = false`, or
+    /// `WM_LBUTTONDBLCLK` with `double_click = true`, which Windows sends instead of
+    /// `WM_LBUTTONDOWN` on rapid repeated clicks under `CS_DBLCLKS`).
+    ///
+    /// Returns `true` when the host window should capture the pointer for the press.
+    fn handle_left_press(
+        &mut self,
+        x: f32,
+        y: f32,
+        mods: WinModifiers,
+        double_click: bool,
+    ) -> bool {
+        // Traffic lights press.
+        if self.layout.lights.hit_button(x, y).is_some() {
+            if self.chrome_state.on_pointer_down(&self.layout.lights, x, y) {
+                self.chrome_anim.sync_targets(&self.chrome_state);
+            }
+            self.mark_rect(self.lights_damage_rect());
+            return true;
+        }
+
+        let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+
+        // Clicking outside an open popup menu dismisses it cleanly (including rapid re-clicks).
+        if self.popup_menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_))) {
+            self.close_popup_menu();
+            let after_hit = self.layout.hit_test(x, y, None);
+            if after_hit != self.hovered {
+                let prev = self.hovered;
+                self.hovered = after_hit;
+                let enabled_btn = match after_hit {
+                    Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none() => None,
+                    other => Self::button_key_for(other),
+                };
+                self.buttons.set_hovered(enabled_btn);
+                self.mark_hit(prev);
+                self.mark_hit(after_hit);
+            }
+            return false;
+        }
+
+        // Start column resize drag with pointer capture.
+        if let Some(Hit::ColumnResize(col)) = hit {
+            self.column_drag = Some(ColumnDrag {
+                column: col,
+                start_x: x,
+                start_width_dips: self.prefs.column_width(col),
+            });
+            self.mark_rect(self.layout.table_header);
+            return true;
+        }
+
+        // Immediate row selection & search field focus on mouse down (macOS feel).
+        match hit {
+            Some(Hit::Row(vidx)) => {
+                self.activate_hit(Hit::Row(vidx));
+                if double_click
+                    && self.quit_dialog_pid.is_none()
+                    && self.inspect_pid.is_none()
+                    && let Some(pid) = self.selected_pid
+                {
+                    self.inspect_pid = Some(pid);
+                    self.recompute_layout();
+                    self.mark_full();
+                    self.pressed = None;
+                } else {
+                    self.pressed = hit;
+                }
+                false
+            }
+            Some(Hit::SearchField) => {
+                self.search_focused = true;
+                let prev = self.keyboard_focus.replace(Hit::SearchField);
+                if double_click {
+                    self.search.select_all();
+                } else {
+                    let style = FieldStyle {
+                        face: mako_ui::text::FontFace::Regular,
+                        size_px: (mako_ui::tokens::Typography::CAPTION * self.scale).round(),
+                        text: 0,
+                        placeholder: 0,
+                        selection: 0,
+                        caret: 0,
+                    };
+                    let idx = self.search.index_at(
+                        &mut self.scene.text,
+                        self.layout.search_text,
+                        x,
+                        &style,
+                    );
+                    self.search.move_to(idx, mods.shift);
+                }
+                self.pressed = hit;
+                self.mark_hit(prev);
+                self.mark_hit(Some(Hit::SearchField));
+                false
+            }
+            Some(Hit::Tab(tab)) if tab.is_ready() => {
+                self.tab_glide.set_held(true);
+                self.pressed = hit;
+                self.mark_rect(inflate(self.layout.tabs_track, 16.0 * self.scale));
+                true
+            }
+            other => {
+                let had_search = self.search_focused;
+                self.search_focused = false;
+                if had_search {
+                    self.mark_hit(Some(Hit::SearchField));
+                }
+                self.pressed = other;
+                if let Some(bk) = Self::button_key_for(other) {
+                    let enabled = !matches!(
+                        other,
+                        Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none()
+                    );
+                    if enabled {
+                        self.buttons.set_pressed(Some(bk));
+                        if let Some(r) = self.button_damage_rect(bk) {
+                            self.mark_rect(r);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Completes a left-button release on non-drag/non-chrome controls.
+    fn handle_left_release(&mut self, x: f32, y: f32) {
+        let released_on = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+        let pressed = self.pressed.take();
+        self.buttons.set_pressed(None);
+        self.tab_glide.set_held(false);
+        self.mark_hit(pressed);
+
+        // Press-and-release on the same control activates; releasing elsewhere cancels.
+        if let (Some(p), Some(r)) = (pressed, released_on)
+            && p == r
+            && !matches!(p, Hit::Row(_) | Hit::SearchField)
+        {
+            self.activate_hit(r);
+        }
+    }
 }
 
 impl SettingsWindowHandler for ActivityApp {
@@ -1930,95 +2075,8 @@ impl SettingsWindowHandler for ActivityApp {
                 if button != 0 {
                     return;
                 }
-
-                // Traffic lights press.
-                if self.layout.lights.hit_button(x, y).is_some() {
-                    if self.chrome_state.on_pointer_down(&self.layout.lights, x, y) {
-                        self.chrome_anim.sync_targets(&self.chrome_state);
-                    }
+                if self.handle_left_press(x, y, mods, false) {
                     window.capture_pointer();
-                    self.mark_rect(self.lights_damage_rect());
-                    window.set_animating(self.needs_frame());
-                    return;
-                }
-
-                let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
-
-                // Clicking outside an open popup menu dismisses it cleanly.
-                if self.popup_menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_))) {
-                    self.close_popup_menu();
-                    window.set_animating(self.needs_frame());
-                    return;
-                }
-
-                // Start column resize drag with pointer capture.
-                if let Some(Hit::ColumnResize(col)) = hit {
-                    self.column_drag = Some(ColumnDrag {
-                        column: col,
-                        start_x: x,
-                        start_width_dips: self.prefs.column_width(col),
-                    });
-                    window.capture_pointer();
-                    self.mark_rect(self.layout.table_header);
-                    window.set_animating(self.needs_frame());
-                    return;
-                }
-
-                // Immediate row selection & search field focus on mouse down (macOS feel).
-                match hit {
-                    Some(Hit::Row(vidx)) => {
-                        self.activate_hit(Hit::Row(vidx));
-                        self.pressed = hit;
-                    }
-                    Some(Hit::SearchField) => {
-                        self.search_focused = true;
-                        let prev = self.keyboard_focus.replace(Hit::SearchField);
-                        let style = FieldStyle {
-                            face: mako_ui::text::FontFace::Regular,
-                            size_px: (mako_ui::tokens::Typography::CAPTION * self.scale).round(),
-                            text: 0,
-                            placeholder: 0,
-                            selection: 0,
-                            caret: 0,
-                        };
-                        let idx = self.search.index_at(
-                            &mut self.scene.text,
-                            self.layout.search_text,
-                            x,
-                            &style,
-                        );
-                        self.search.move_to(idx, mods.shift);
-                        self.pressed = hit;
-                        self.mark_hit(prev);
-                        self.mark_hit(Some(Hit::SearchField));
-                    }
-                    Some(Hit::Tab(tab)) if tab.is_ready() => {
-                        self.tab_glide.set_held(true);
-                        self.pressed = hit;
-                        window.capture_pointer();
-                        self.mark_rect(inflate(self.layout.tabs_track, 16.0 * self.scale));
-                    }
-                    other => {
-                        let had_search = self.search_focused;
-                        self.search_focused = false;
-                        if had_search {
-                            self.mark_hit(Some(Hit::SearchField));
-                        }
-                        self.pressed = other;
-                        if let Some(bk) = Self::button_key_for(other) {
-                            let enabled = !matches!(
-                                other,
-                                Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none()
-                            );
-                            if enabled {
-                                self.buttons.set_pressed(Some(bk));
-                                window.capture_pointer();
-                                if let Some(r) = self.button_damage_rect(bk) {
-                                    self.mark_rect(r);
-                                }
-                            }
-                        }
-                    }
                 }
             }
             SettingsWindowEvent::MouseUp { x, y, button, .. } => {
@@ -2058,38 +2116,15 @@ impl SettingsWindowHandler for ActivityApp {
                     return;
                 }
 
-                let released_on = self.layout.hit_test(x, y, self.popup_menu.as_ref());
-                let pressed = self.pressed.take();
-                self.buttons.set_pressed(None);
-                self.tab_glide.set_held(false);
                 window.release_pointer();
-                self.mark_hit(pressed);
-
-                // Press-and-release on the same control activates; releasing elsewhere cancels.
-                if let (Some(p), Some(r)) = (pressed, released_on)
-                    && p == r
-                    && !matches!(p, Hit::Row(_) | Hit::SearchField)
-                {
-                    self.activate_hit(r);
-                    if self.prefs_dirty {
-                        self.persist_preferences(window);
-                    }
+                self.handle_left_release(x, y);
+                if self.prefs_dirty {
+                    self.persist_preferences(window);
                 }
             }
-            SettingsWindowEvent::DoubleClick { x, y, .. } => {
-                if self.popup_menu.is_some()
-                    || self.quit_dialog_pid.is_some()
-                    || self.inspect_pid.is_some()
-                {
-                    return;
-                }
-                if let Some(Hit::Row(vidx)) = self.layout.hit_test(x, y, None) {
-                    self.activate_hit(Hit::Row(vidx));
-                    if let Some(pid) = self.selected_pid {
-                        self.inspect_pid = Some(pid);
-                        self.recompute_layout();
-                        self.mark_full();
-                    }
+            SettingsWindowEvent::DoubleClick { x, y, mods } => {
+                if self.handle_left_press(x, y, mods, true) {
+                    window.capture_pointer();
                 }
             }
             SettingsWindowEvent::Wheel { x, y, delta_y, .. } => {
@@ -2759,6 +2794,55 @@ mod tests {
         app.handle_key_down(vk::ENTER, none);
         assert!(app.popup_menu.is_none());
         assert_eq!(app.inspect_pid, Some(4096));
+    }
+
+    #[test]
+    fn rapid_repeated_clicks_on_more_button_and_headers_have_no_cooldown() {
+        let mut app = test_app(1060, 660, 1.0, true);
+        let none = WinModifiers::default();
+        let mx = app.layout.more_btn.center_x();
+        let my = app.layout.more_btn.center_y();
+
+        // Click 1 (WM_LBUTTONDOWN + WM_LBUTTONUP): opens menu.
+        assert!(app.handle_left_press(mx, my, none, false));
+        app.handle_left_release(mx, my);
+        assert!(app.popup_menu.is_some());
+
+        // Click 2 within double-click window (WM_LBUTTONDBLCLK + WM_LBUTTONUP): closes menu cleanly.
+        assert!(!app.handle_left_press(mx, my, none, true));
+        app.handle_left_release(mx, my);
+        assert!(app.popup_menu.is_none());
+
+        // Click 3 within double-click window (WM_LBUTTONDBLCLK + WM_LBUTTONUP): re-opens immediately!
+        assert!(app.handle_left_press(mx, my, none, true));
+        app.handle_left_release(mx, my);
+        assert!(app.popup_menu.is_some());
+
+        // Close by clicking outside, then immediately re-open via WM_LBUTTONDBLCLK.
+        assert!(!app.handle_left_press(20.0, 200.0, none, false));
+        app.handle_left_release(20.0, 200.0);
+        assert!(app.popup_menu.is_none());
+        assert!(app.handle_left_press(mx, my, none, true));
+        app.handle_left_release(mx, my);
+        assert!(app.popup_menu.is_some());
+
+        // Dismiss menu, then rapid-click a column header twice to flip sort direction.
+        app.close_popup_menu();
+        let col = app.layout.columns[1];
+        let initial_dir = app.prefs.sort_for(app.prefs.tab).direction;
+        app.handle_left_press(col.rect.center_x(), col.rect.center_y(), none, false);
+        app.handle_left_release(col.rect.center_x(), col.rect.center_y());
+        let after_first = app.prefs.sort_for(app.prefs.tab).direction;
+        assert_ne!(after_first, initial_dir);
+        app.handle_left_press(col.rect.center_x(), col.rect.center_y(), none, true);
+        app.handle_left_release(col.rect.center_x(), col.rect.center_y());
+        assert_eq!(app.prefs.sort_for(app.prefs.tab).direction, initial_dir);
+
+        // Double-clicking a table row still opens the Process Inspector `(i)`.
+        let row = app.layout.visible_rows[0];
+        app.handle_left_press(row.rect.center_x(), row.rect.center_y(), none, true);
+        app.handle_left_release(row.rect.center_x(), row.rect.center_y());
+        assert!(app.inspect_pid.is_some());
     }
 
     #[test]
