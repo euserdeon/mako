@@ -1456,6 +1456,8 @@ pub(crate) fn dwm_capture_loop(
     let mut built_with: Vec<isize> = Vec::new();
     // The display it was built for.
     let mut built_for: Option<ScreenRect> = None;
+    // The host went away before the visual was built at all.
+    let mut left_unbuilt = false;
     let mut catch_up = false;
     let mut catch_ups: u32 = 0;
     let mut front: Option<Front> = None;
@@ -1690,10 +1692,12 @@ pub(crate) fn dwm_capture_loop(
                     // SAFETY: Shows this thread's own 1x1 window without activating it.
                     let _ = unsafe { ShowWindow(host_hwnd.0, SW_SHOWNOACTIVATE) };
                 }
-                if built_for.replace(bounds).is_some_and(|before| before != bounds) {
+                if built_for.replace(bounds).map_or(left_unbuilt, |before| before != bounds) {
                     // Built for one display, DWM keeps its windows in the visual whatever other it
                     // is asked for: a menu had those of the main display behind it on the second.
-                    // Each display has a visual of its own.
+                    // Each display has a visual of its own. Nor does DWM ever put a window in one
+                    // whose host went away before it was first built: the menus of a capture that
+                    // rests from the start had the wallpaper alone behind them.
                     let device = dcomp_device_ptr(&compositor, &dcomp_dev2);
                     let next = shared_visual(&api, host_hwnd.0, device)
                         .and_then(|(thumb, visual)| {
@@ -2195,6 +2199,7 @@ pub(crate) fn dwm_capture_loop(
             && host_since.is_some_and(|since| since.elapsed() >= HOST_SHOWN_FOR)
         {
             host_since = None;
+            left_unbuilt |= built_for.is_none();
             // SAFETY: Hides this thread's own 1x1 window.
             let _ = unsafe { ShowWindow(host_hwnd.0, SW_HIDE) };
         }
@@ -3648,6 +3653,84 @@ mod tests {
         }
     }
 
+    /// A pink window of the test at `x`, `y`, never activated.
+    fn pink_window(x: i32, y: i32) -> HWND {
+        unsafe extern "system" fn plain(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: The defaults, with what Windows passed.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: A window of this thread, which the test ends.
+        let window = unsafe {
+            let name = w!("MakoMenuDisplayTest");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: name,
+                hbrBackground: CreateSolidBrush(COLORREF(0x00FF_00FF)),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            CreateWindowExW(ex, name, w!(""), WS_POPUP, x, y, 300, 260, None, None, None, None)
+                .unwrap()
+        };
+        // SAFETY: As above.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        pump(400);
+        window
+    }
+
+    /// Whether what a menu at `x`, `y` has behind it for `time` is pink, at first and at last.
+    fn pink_behind_a_menu(
+        source: &crate::dock_capture::CaptureSource,
+        (x, y): (i32, i32),
+        time: Duration,
+    ) -> Option<[bool; 2]> {
+        let (reader, context) = DCompContext::create_hardware(None).unwrap();
+        let crop = source.subscribe(HWND::default()).unwrap();
+        crop.request(ScreenRect::new(x, y, 8, 8), (8, 8));
+        let (asked, mut seen) = (Instant::now(), None::<[bool; 2]>);
+        while asked.elapsed() < time {
+            crop.with_frame(true, |frame| {
+                if let Some(frame) = frame {
+                    let (w, h) = (frame.region.width as u32, frame.region.height as u32);
+                    let (r, g, b) = read_center_rgb(&reader, &context, &frame.crop, w, h);
+                    let pink = r > 240 && g < 15 && b > 240;
+                    seen.get_or_insert([pink; 2])[1] = pink;
+                }
+            });
+            pump(3);
+        }
+        seen
+    }
+
+    /// The first menu of a capture that had rested for a while has the windows behind it, and so do
+    /// those after it: they had the wallpaper alone.
+    #[test]
+    #[ignore = "shows a window on the second display and captures a bit of it"]
+    fn the_first_menu_has_the_windows_behind_it() {
+        let _screen = the_screen();
+        let monitors = crate::dpi::all_monitors_metrics();
+        let Some(second) = monitors.iter().find(|m| !m.is_primary) else { return };
+        let second = second.metrics.screen_rect;
+        let ctx = crate::dcomp::DCompContext::new().unwrap();
+        let window = pink_window(second.x + 300, second.y + 200);
+        let adapter = crate::dock_capture::menu_adapter(&ctx).unwrap();
+        let source = crate::dock_capture::CaptureSource::for_menus(adapter).unwrap();
+        let seen = [1500, 300, 1500].map(|rest| {
+            pump(rest);
+            let at = (second.x + 396, second.y + 296);
+            pink_behind_a_menu(&source, at, Duration::from_millis(900))
+        });
+        // SAFETY: Our own window.
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!(seen, [Some([true; 2]); 3]);
+    }
+
     /// A menu on the second display after one on the main one has behind it what is on its own: it
     /// had the windows of the main one. A window of the test, on the second display, tells.
     #[test]
@@ -3660,57 +3743,17 @@ mod tests {
         };
         let (Some(main), Some(second)) = (place(true), place(false)) else { return };
         let ctx = crate::dcomp::DCompContext::new().unwrap();
-        let (reader, context) = DCompContext::create_hardware(None).unwrap();
-        unsafe extern "system" fn plain(
-            hwnd: HWND,
-            msg: u32,
-            wparam: WPARAM,
-            lparam: LPARAM,
-        ) -> LRESULT {
-            // SAFETY: The defaults, with what Windows passed.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        // SAFETY: A window of this thread, never activated, ended below.
-        let window = unsafe {
-            let name = w!("MakoMenuDisplayTest");
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(plain),
-                lpszClassName: name,
-                hbrBackground: CreateSolidBrush(COLORREF(0x00FF_00FF)),
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-            let (x, y) = (second.x + 300, second.y + 200);
-            CreateWindowExW(ex, name, w!(""), WS_POPUP, x, y, 300, 260, None, None, None, None)
-                .unwrap()
-        };
-        // SAFETY: As above.
-        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
-        pump(400);
+        let window = pink_window(second.x + 300, second.y + 200);
         let adapter = crate::dock_capture::menu_adapter(&ctx).unwrap();
         let source = crate::dock_capture::CaptureSource::for_menus(adapter).unwrap();
         pump(1500);
-        let is_pink = |display: ScreenRect| {
-            let crop = source.subscribe(HWND::default()).unwrap();
-            crop.request(ScreenRect::new(display.x + 396, display.y + 296, 8, 8), (8, 8));
-            let (asked, mut seen) = (Instant::now(), None);
-            while asked.elapsed() < Duration::from_millis(600) {
-                crop.with_frame(true, |frame| {
-                    if let Some(frame) = frame {
-                        let (w, h) = (frame.region.width as u32, frame.region.height as u32);
-                        let (r, g, b) = read_center_rgb(&reader, &context, &frame.crop, w, h);
-                        seen = Some(r > 240 && g < 15 && b > 240);
-                    }
-                });
-                pump(3);
-            }
-            drop(crop);
-            pump(300);
-            seen
-        };
         let order = [main, second, main, main, second, second, main];
-        let seen = order.map(is_pink);
+        let seen = order.map(|display| {
+            let at = (display.x + 396, display.y + 296);
+            let seen = pink_behind_a_menu(&source, at, Duration::from_millis(600));
+            pump(300);
+            seen.map(|[_, last]| last)
+        });
         // SAFETY: Our own window.
         let _ = unsafe { DestroyWindow(window) };
         assert_eq!(seen, order.map(|display| Some(display == second)));

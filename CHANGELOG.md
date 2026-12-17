@@ -148,6 +148,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 - **The Dock's glass** no longer keeps the app before behind it, nor misses the fade from one to the other, while the pointer rests on it and the menu bar changes: up to some seconds.
 - **Menus on the second display** no longer have behind them the windows of the main one, after a menu was open there: their glass was a flat grey of another app.
+- **Finder's menus** have what is behind them in their glass again, and not the wallpaper alone.
 - **Glass that nobody sees is no longer drawn** (#72, #73): once used, `Alt+Tab` and the volume panel went on following what moved behind them, hidden. With a full screen app over all of Mako's glass, what is behind is looked at once a second.
 - **The Dock no longer stops for a moment when a tray icon changes** (#80), and reading the sound devices no longer leaks memory.
 - **Marbles:** an app with something over its title bar, such as a palette, is not made to draw itself again and again for as long as it is there (#76).
