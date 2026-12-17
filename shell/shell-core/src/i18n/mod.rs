@@ -795,6 +795,153 @@ catalog! {
     }
 }
 
+catalog! {
+    /// Localized copy for Mako Activity Monitor.
+    pub struct ActivityStrings {
+        app_title,
+        tab_cpu,
+        tab_memory,
+        tab_energy,
+        tab_disk,
+        tab_network,
+        not_available_yet,
+        filter_all,
+        filter_hierarchical,
+        filter_my_processes,
+        filter_windowed,
+        refresh_fast,
+        refresh_normal,
+        refresh_slow,
+        kind_x64,
+        kind_x86,
+        kind_arm64,
+        kind_system,
+        kind_unknown,
+        col_process_name,
+        col_cpu_percent,
+        col_cpu_time,
+        col_threads,
+        col_wake_ups,
+        col_kind,
+        col_pid,
+        col_user,
+        col_handles,
+        col_memory,
+        col_commit,
+        col_shared,
+        col_gpu_percent,
+        col_gpu_time,
+        col_energy_impact,
+        col_avg_energy,
+        col_power_mode,
+        col_preventing_sleep,
+        col_bytes_written,
+        col_bytes_read,
+        col_write_rate,
+        col_read_rate,
+        col_io_ops,
+        col_sent_bytes,
+        col_rcvd_bytes,
+        col_sent_rate,
+        col_rcvd_rate,
+        col_connections,
+        value_yes,
+        value_no,
+        power_eco,
+        power_normal,
+        power_ac,
+        power_battery,
+        power_charging,
+        power_desktop,
+        search_placeholder,
+        no_matching_processes,
+        loading_processes,
+        footer_system,
+        footer_user,
+        footer_idle,
+        footer_cpu_load,
+        footer_threads,
+        footer_processes,
+        footer_physical_memory,
+        footer_memory_used,
+        footer_cached_files,
+        footer_swap_used,
+        footer_memory_pressure,
+        footer_app_memory,
+        footer_wired_memory,
+        footer_commit,
+        footer_energy_impact,
+        footer_energy_graph,
+        footer_battery,
+        footer_power_source,
+        footer_time_remaining,
+        footer_reads_in,
+        footer_writes_out,
+        footer_data_read,
+        footer_data_written,
+        footer_disk_activity,
+        footer_reads_per_sec,
+        footer_writes_per_sec,
+        footer_read_rate,
+        footer_write_rate,
+        footer_packets_in,
+        footer_packets_out,
+        footer_data_received,
+        footer_data_sent,
+        footer_network_graph,
+        footer_packets_in_sec,
+        footer_packets_out_sec,
+        footer_recv_rate,
+        footer_sent_rate,
+        footer_etw_hint,
+        menu_inspect,
+        menu_quit_process,
+        menu_open_location,
+        menu_copy_pid,
+        menu_copy_path,
+        menu_refresh_now,
+        menu_view_section,
+        menu_refresh_section,
+        menu_columns_section,
+        menu_reset_columns,
+        menu_expand_all,
+        menu_collapse_all,
+        quit_dialog_title,
+        quit_dialog_body,
+        quit_dialog_protected,
+        btn_cancel,
+        btn_quit,
+        btn_force_quit,
+        btn_close,
+        status_access_denied,
+        status_not_found,
+        status_quit_sent,
+        status_force_quit_done,
+        status_copied,
+        inspect_title,
+        inspect_pid,
+        inspect_parent,
+        inspect_user,
+        inspect_kind,
+        inspect_priority,
+        inspect_session,
+        inspect_path,
+        inspect_path_unavailable,
+        inspect_cpu_section,
+        inspect_memory_section,
+        inspect_private_mem,
+        inspect_peak_mem,
+        inspect_commit_mem,
+        inspect_shared_mem,
+        inspect_disk_read,
+        inspect_disk_written,
+        inspect_children,
+        inspect_no_children,
+        inspect_exited,
+        system_idle_process,
+    }
+}
+
 /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
 #[derive(Debug, Clone, Copy)]
 pub struct UiStrings {
@@ -816,6 +963,7 @@ pub struct UiStrings {
     pub theme_dynamic_light: &'static str,
     pub theme_dynamic_dark: &'static str,
     pub force_quit: &'static str,
+    pub activity_monitor: &'static str,
     pub sleep: &'static str,
     pub restart: &'static str,
     pub shutdown: &'static str,
@@ -949,6 +1097,7 @@ pub struct UiStrings {
     pub search_action_open_alarms: &'static str,
     pub search_action_open_stopwatch: &'static str,
     pub search_action_open_world_clock: &'static str,
+    pub search_action_open_activity_monitor: &'static str,
     pub search_footer_hint: &'static str,
 
     // Menu Bar Live Timer & Agenda Popover
@@ -1202,6 +1351,18 @@ pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
     }
 }
 
+/// Activity Monitor's texts in the language this process speaks.
+pub fn activity_strings() -> &'static ActivityStrings {
+    activity_strings_in(active_language())
+}
+
+pub const fn activity_strings_in(lang: Language) -> &'static ActivityStrings {
+    match lang {
+        Language::PtBr => &pt_br::ACTIVITY,
+        Language::EnUs => &en_us::ACTIVITY,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1264,6 +1425,7 @@ mod tests {
             let mut all = settings_strings(lang).entries();
             all.extend(with_language(lang, || finder_strings().entries()));
             all.extend(with_language(lang, || desktop_strings().entries()));
+            all.extend(activity_strings_in(lang).entries());
             all
         };
         let english = texts(Language::EnUs);

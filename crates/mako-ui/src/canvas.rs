@@ -322,18 +322,31 @@ impl<'a> Canvas<'a> {
         let r = radius.clamp(0.0, half_x.min(half_y));
         let span = continuous_corner_span(half, r);
         let inner_x = (half_x - span).max(0.0);
+        let straight_inner_x = (half_x - 1.5).max(0.0);
         let inv_spread = 1.0 / spread;
 
         for y in bounds.y0..bounds.y1 {
             let fy = y as f32 + 0.5;
             let dy = (fy - cy).abs();
             let row_off = (y as usize) * self.width;
-            for x in bounds.x0..bounds.x1 {
+            let skip_half = if dy <= half_y - span {
+                straight_inner_x
+            } else if dy < half_y - 2.0 {
+                inner_x
+            } else {
+                0.0
+            };
+            let (skip_x0, skip_x1) = if skip_half > 0.0 {
+                let x0 = (cx - skip_half - 0.5).ceil() as i32;
+                let x1 = (cx + skip_half - 0.5).floor() as i32 + 1;
+                let x0 = x0.clamp(bounds.x0, bounds.x1);
+                let x1 = x1.clamp(x0, bounds.x1);
+                (x0, x1)
+            } else {
+                (bounds.x1, bounds.x1)
+            };
+            for x in (bounds.x0..skip_x0).chain(skip_x1..bounds.x1) {
                 let fx = x as f32 + 0.5;
-                let dx = (fx - cx).abs();
-                if dx < inner_x && dy < half_y - 2.0 {
-                    continue;
-                }
                 let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.0 && d < spread {
                     let t = (1.0 - (d.max(0.0) * inv_spread)).clamp(0.0, 1.0);

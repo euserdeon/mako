@@ -7,9 +7,9 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use shell_ipc::{
-    CalendarMessage, DesktopMessage, DockMessage, FinderMessage, SettingsMessage, decode_line,
-    default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name, default_pipe_name,
-    default_settings_pipe_name, encode_line,
+    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, SettingsMessage,
+    decode_line, default_activity_pipe_name, default_calendar_pipe_name, default_desktop_pipe_name,
+    default_dock_pipe_name, default_pipe_name, default_settings_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, WAIT_OBJECT_0,
@@ -302,6 +302,32 @@ impl CalendarIpcServer {
     ) -> Option<Self> {
         let server = PipeServer::start("mako-calendar-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<CalendarMessage>(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-activity-<user>` for the
+/// Activity Monitor app (single-instance focus, tab navigation, live appearance updates).
+pub struct ActivityIpcServer {
+    _server: PipeServer,
+}
+
+impl ActivityIpcServer {
+    pub fn start(tx: Sender<ActivityMessage>, wake: SettingsWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_activity_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<ActivityMessage>,
+        wake: SettingsWakeHandle,
+    ) -> Option<Self> {
+        let server = PipeServer::start("mako-activity-ipc", pipe_name, move |line, _| {
+            if let Ok(msg) = decode_line::<ActivityMessage>(line) {
                 let _ = tx.send(msg);
                 wake.wake();
             }

@@ -158,6 +158,12 @@ impl AppWindowSpec {
         min_size: (880, 560),
         min_in_dips: true,
     };
+    pub(crate) const ACTIVITY: Self = Self {
+        class: "MakoActivityWindow",
+        title: "Activity Monitor",
+        min_size: (860, 520),
+        min_in_dips: true,
+    };
 
     /// The smallest window size in pixels at `dpi`.
     fn min_track_size(self, dpi: u32) -> (i32, i32) {
@@ -988,11 +994,13 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_APP_SETTINGS_VSYNC => {
-            ctx.window.vsync_pacer.clear_pending();
             if ctx.window.anim_active {
                 ctx.handler
                     .on_event(ctx.window, SettingsWindowEvent::AnimationTick);
             }
+            // Clear pending AFTER painting so a slow frame can never let the VSync thread
+            // immediately re-queue another tick and starve WinRT DispatcherQueue commits.
+            ctx.window.vsync_pacer.clear_pending();
             LRESULT(0)
         }
         WM_TIMER => {

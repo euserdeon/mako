@@ -43,6 +43,7 @@ try {
         "finder-bin",
         "settings-bin",
         "calendar-bin",
+        "activity-bin",
         "desktop-bin",
         "shell-recovery"
     )
@@ -51,6 +52,7 @@ try {
         "mako-finder.exe",
         "mako-settings.exe",
         "mako-calendar.exe",
+        "mako-activity.exe",
         "mako-desktop.exe",
         "shell-recovery.exe"
     )

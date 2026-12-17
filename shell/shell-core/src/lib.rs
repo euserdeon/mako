@@ -25,6 +25,7 @@ pub mod tray_filter;
 pub mod window;
 pub mod window_buttons;
 
+pub mod activity;
 pub mod appearance;
 pub mod calendar;
 pub mod clipboard;
@@ -61,7 +62,8 @@ pub use island::{ISLAND_BESIDE_WORDS, ISLAND_LYRICS, ISLAND_TAB_PITCH, ISLAND_TR
     IslandOpening, IslandPart, IslandPreferences, IslandShape, IslandSlide, IslandTab, IslandView,
 };
 pub use i18n::{
-    Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,
+    ActivityStrings, Language, LanguagePreference, UiStrings, active_language, activity_strings,
+    activity_strings_in, set_active_language, ui_strings,
 };
 pub use launcher::{
     AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,

@@ -3,6 +3,8 @@
 //! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
 
 #[cfg(windows)]
+mod activity;
+#[cfg(windows)]
 mod alerts;
 #[cfg(windows)]
 pub mod app_icons;
@@ -142,6 +144,8 @@ mod web;
 mod z_order;
 
 #[cfg(windows)]
+pub use activity::{default_activity_prefs_path, run_activity_app};
+#[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 
 #[cfg(windows)]
@@ -190,7 +194,9 @@ pub use finder_fs::{
     Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs,
 };
 #[cfg(windows)]
-pub use finder_ipc::{CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer};
+pub use finder_ipc::{
+    ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer,
+};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
@@ -279,7 +285,8 @@ pub use tiling::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_calendar, spawn_notify_finder, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar,
+    spawn_notify_activity, spawn_notify_calendar, spawn_notify_finder,
+    spawn_notify_finder_language, spawn_notify_settings, spawn_open_activity, spawn_open_calendar,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
 };
 #[cfg(windows)]

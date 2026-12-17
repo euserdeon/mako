@@ -52,6 +52,8 @@ pub enum SpotlightAction {
     OpenCalendarEvent { event_id: ItemId, date: Date },
     /// Open Mako Settings directly on a specific sidebar page.
     OpenSettingsPage(SettingsPage),
+    /// Open Mako Activity Monitor.
+    OpenActivityMonitor,
     /// Open a folder directly inside Mako Finder.
     OpenFinderPath(String),
     /// Switch Mako's interface theme live.
@@ -520,6 +522,11 @@ fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
         {
             SpotlightAction::OpenCalendarSection(Section::Calendar)
         }
+        SpotlightItemKind::App
+            if item.target.to_ascii_lowercase().ends_with("mako-activity.exe") =>
+        {
+            SpotlightAction::OpenActivityMonitor
+        }
         _ => SpotlightAction::LaunchTarget(item.target.clone()),
     };
     SpotlightEntry {
@@ -660,6 +667,18 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             kw,
         ));
     }
+
+    // Activity Monitor quick action.
+    entries.push((
+        SpotlightEntry {
+            kind: SpotlightItemKind::Action,
+            title: ui.search_action_open_activity_monitor.to_string(),
+            subtitle: ui.search_action_category.to_string(),
+            action: SpotlightAction::OpenActivityMonitor,
+            accent_rgb: None,
+        },
+        "activity monitor monitor de atividade task manager gerenciador de tarefas cpu memory processos",
+    ));
 
     // Quick Mako & System actions.
     for (title, action, kw) in [
@@ -1525,5 +1544,19 @@ mod tests {
             .filter(|e| e.action == SpotlightAction::OpenCalendarSection(Section::Calendar))
             .count();
         assert_eq!(cal_open_count, 1, "Calendar must not be duplicated: {cal_res:?}");
+
+        // Activity Monitor matches EN and PT-BR queries and deduplicates with catalog entry.
+        let act_catalog = vec![SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Monitor de Atividade".into(),
+            subtitle: "Aplicativos".into(),
+            target: r"C:\Mako\mako-activity.exe".into(),
+        }];
+        let act_res = build_spotlight_results("monitor de atividade", &act_catalog, &cal, &runtime, now, 0, Language::PtBr, true, true, 7);
+        let act_count = act_res
+            .iter()
+            .filter(|e| e.action == SpotlightAction::OpenActivityMonitor)
+            .count();
+        assert_eq!(act_count, 1, "Activity Monitor must not be duplicated: {act_res:?}");
     }
 }

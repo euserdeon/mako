@@ -57,7 +57,8 @@ mod windows_app {
         restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
-        spawn_move_paths_to_trash, started_app, spawn_notify_calendar, spawn_notify_finder, spawn_notify_finder_language,
+        spawn_move_paths_to_trash, started_app, spawn_notify_activity, spawn_notify_calendar,
+        spawn_notify_finder, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         system_prefers_24h_clock, system_ui_language,
@@ -2851,9 +2852,10 @@ mod windows_app {
                 if let DockRole::Main(main) = &mut self.role {
                     main.window_animator.apply_settings(appearance.animations);
                     self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
-                    // Whoever changed it (Settings, the Dock's menu, the top bar), an open
-                    // Calendar follows: theme, accent, glass and language.
+                    // Whoever changed it (Settings, the Dock's menu, the top bar), open
+                    // Calendar and Activity Monitor follow: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
+                    spawn_notify_activity(appearance);
                     if let Some(desktop) = &main.desktop {
                         desktop.apply(appearance);
                     }
