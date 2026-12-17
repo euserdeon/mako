@@ -76,8 +76,8 @@ use crate::recycle_bin::{WM_APP_TRASH_NOTIFY, WM_APP_TRASH_READY};
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tiling::tile_action_from_hotkey_id;
 use crate::tracker::{
-    WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
-    app_to_return_to,
+    WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOW_SHOWN,
+    WM_APP_WINDOWS_READY, app_to_return_to,
 };
 
 /// The class of both of a Dock's windows: the one it is drawn in and the one it is pressed in.
@@ -178,6 +178,7 @@ pub enum DockWindowEvent {
     IconsReady,
     WindowMoveSizeStart(isize),
     WindowMoveSizeEnd(isize),
+    WindowShown(isize),
     IpcWake,
     SystemThemeChanged,
     DisplayOrWallpaperChanged,
@@ -2968,6 +2969,11 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_APP_WINDOW_MOVESIZE_END => {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::WindowMoveSizeEnd(lparam.0));
+            return LRESULT(0);
+        }
+        WM_APP_WINDOW_SHOWN => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::WindowShown(lparam.0));
             return LRESULT(0);
         }
         WM_APP_DOCK_IPC => {

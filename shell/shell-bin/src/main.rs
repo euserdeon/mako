@@ -1814,6 +1814,35 @@ mod windows_app {
             }
         }
 
+        fn top_bar_settle_geometry(
+            &self,
+        ) -> (Vec<(isize, ScreenRect, ScreenRect)>, Vec<ScreenRect>) {
+            let bars = self
+                .top_bar
+                .bars
+                .iter()
+                .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
+                .collect();
+            let monitors = self
+                .monitors
+                .iter()
+                .map(|m| m.metrics.screen_rect)
+                .collect();
+            (bars, monitors)
+        }
+
+        fn recheck_newly_shown_under_top_bar(&mut self, window: &mut LayeredDockWindow) {
+            if !self.top_bar.is_empty() && self.window_settle.has_pending_newly_shown() {
+                let (bars, monitors) = self.top_bar_settle_geometry();
+                if self
+                    .window_settle
+                    .recheck_newly_shown(&bars, &monitors, self.shell_pid)
+                {
+                    self.wake_bar_animation(window);
+                }
+            }
+        }
+
         fn rebuild_top_bars(&mut self, window: &mut LayeredDockWindow) {
             // The bars belong to the main Dock, on whichever display.
             if !self.is_main() {
@@ -1853,6 +1882,17 @@ mod windows_app {
                 self.update_top_bar_window_context(window);
                 self.top_bar
                     .present_all(&self.theme, self.battery, &self.network);
+                if !self.top_bar.is_empty() {
+                    let (bars, monitors) = self.top_bar_settle_geometry();
+                    if self.window_settle.settle_open_windows(
+                        &self.windows,
+                        &bars,
+                        &monitors,
+                        self.shell_pid,
+                    ) {
+                        self.wake_bar_animation(window);
+                    }
+                }
                 if self.menu_bar_cfg.show_tray.is_visible(self.replace_taskbar)
                     && !self.pinned_tray_keys.is_empty()
                     && let Some(refresher) = &mut self.tray_refresher
@@ -4376,8 +4416,44 @@ mod windows_app {
                         for other in &main.others {
                             other.tell(DockNote::Windows(Arc::clone(&windows)));
                         }
+                        let newly_visible: Vec<isize> = if self.top_bar.is_empty() {
+                            Vec::new()
+                        } else {
+                            windows
+                                .iter()
+                                .filter(|w| {
+                                    w.is_visible
+                                        && !w.is_minimized
+                                        && !w.is_cloaked
+                                        && w.pid != self.shell_pid
+                                        && !self.windows.iter().any(|prev| {
+                                            prev.id == w.id
+                                                && prev.is_visible
+                                                && !prev.is_minimized
+                                                && !prev.is_cloaked
+                                        })
+                                })
+                                .map(|w| w.id.0 as isize)
+                                .collect()
+                        };
                         self.windows = windows;
                         self.track_active_apps();
+                        if !newly_visible.is_empty() {
+                            let (bars, monitors) = self.top_bar_settle_geometry();
+                            let mut started = false;
+                            for hwnd_raw in newly_visible {
+                                started |= self.window_settle.on_window_appeared(
+                                    hwnd_raw,
+                                    &bars,
+                                    &monitors,
+                                    self.shell_pid,
+                                );
+                            }
+                            if started {
+                                self.wake_bar_animation(window);
+                            }
+                        }
+                        self.recheck_newly_shown_under_top_bar(window);
                         if self.refresh_windows() {
                             if self.ui.is_animating() {
                                 self.wake_animation(window);
@@ -4399,22 +4475,32 @@ mod windows_app {
                 }
                 DockWindowEvent::WindowMoveSizeEnd(hwnd_raw) => {
                     if !self.top_bar.is_empty() {
-                        let bars: Vec<(isize, ScreenRect, ScreenRect)> = self
-                            .top_bar
-                            .bars
-                            .iter()
-                            .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
-                            .collect();
-                        if self
-                            .window_settle
-                            .on_window_released(hwnd_raw, &bars, self.shell_pid)
-                        {
+                        let (bars, monitors) = self.top_bar_settle_geometry();
+                        if self.window_settle.on_window_released(
+                            hwnd_raw,
+                            &bars,
+                            &monitors,
+                            self.shell_pid,
+                        ) {
                             self.wake_bar_animation(window);
                         }
                     }
                     // It may be on another display now.
                     self.track_active_apps();
                     self.update_top_bar_window_context(window);
+                }
+                DockWindowEvent::WindowShown(hwnd_raw) => {
+                    if !self.top_bar.is_empty() {
+                        let (bars, monitors) = self.top_bar_settle_geometry();
+                        if self.window_settle.on_window_appeared(
+                            hwnd_raw,
+                            &bars,
+                            &monitors,
+                            self.shell_pid,
+                        ) {
+                            self.wake_bar_animation(window);
+                        }
+                    }
                 }
                 DockWindowEvent::ClockMinuteTick => {
                     if !self.top_bar.is_empty() {
@@ -4857,6 +4943,7 @@ mod windows_app {
                 DockWindowEvent::WindowsMoved => {
                     // The app that came forward may have landed above the Dock itself.
                     self.keep_on_top(window);
+                    self.recheck_newly_shown_under_top_bar(window);
                     self.look_for_cover();
                     self.update_visibility(window);
                     self.update_top_bar_window_context(window);
