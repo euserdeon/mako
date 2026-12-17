@@ -13,8 +13,8 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON}
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, ReleaseCapture,
-    SendInput, SetCapture, VK_LBUTTON,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    SendInput, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HTMENU, HTSYSMENU, HWND_TOPMOST, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
@@ -58,6 +58,23 @@ pub(super) enum Held {
 }
 
 impl Strips {
+    /// Has `surface` get all of the pointer, wherever it goes.
+    fn capture(&mut self, surface: HWND) {
+        if let Some(surface) = self.strips.iter().find_map(|strip| strip.surface_of(surface)) {
+            surface.capture();
+            self.captured = Some(surface.hwnd());
+        }
+    }
+
+    fn release(&mut self) {
+        let Some(captured) = self.captured.take() else {
+            return;
+        };
+        if let Some(surface) = self.strips.iter().find_map(|strip| strip.surface_of(captured)) {
+            surface.release();
+        }
+    }
+
     pub(super) fn pointer(&mut self, pointer: Pointer) {
         #[cfg(test)]
         if !matches!(pointer.message, WM_MOUSELEAVE | WM_CAPTURECHANGED) {
@@ -149,8 +166,8 @@ impl Strips {
                 strip.retarget();
                 strip.pressed_at = Some(Instant::now());
                 let zooms = strip.chrome.pressed == Some(TrafficLightKind::Maximize);
-                // SAFETY: Our own window follows the press wherever it goes.
-                unsafe { SetCapture(strip.surface(Part::Lights).hwnd()) };
+                strip.surface(Part::Lights).capture();
+                self.captured = Some(strip.surface(Part::Lights).hwnd());
                 self.held = Held::Light(hwnd);
                 // A test leaves whoever is in front there.
                 if zooms && !cfg!(test) {
@@ -164,8 +181,7 @@ impl Strips {
                 let update = strip.chrome.on_pointer_up(&layout, x, y);
                 strip.retarget();
                 self.held = Held::Nothing;
-                // SAFETY: Ends what `SetCapture` began.
-                let _ = unsafe { ReleaseCapture() };
+                self.release();
                 if let Some(action) = update.action {
                     self.act(hwnd, action);
                 }
@@ -374,8 +390,7 @@ impl Strips {
 
     fn begin_drag(&mut self, hwnd: HWND, surface: HWND) {
         self.light(None);
-        // SAFETY: Our own window follows the press wherever it goes.
-        unsafe { SetCapture(surface) };
+        self.capture(surface);
         self.displays = all_monitors_metrics();
         self.held = Held::Window {
             strip: hwnd,
@@ -441,13 +456,13 @@ impl Strips {
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 self.held = Held::Nothing;
                 self.preview = None;
-                // SAFETY: Ends what `SetCapture` began.
-                let _ = unsafe { ReleaseCapture() };
+                self.release();
                 if let Some(action) = snap.filter(|_| message == WM_LBUTTONUP) {
                     let pid = std::process::id();
                     execute_tile_action(action, &self.displays, &mut self.history, pid);
                 }
                 self.follow(hwnd);
+                self.later(hwnd, Task::Still, 40);
                 self.later(hwnd, Task::Read, 60);
             }
             _ => {}

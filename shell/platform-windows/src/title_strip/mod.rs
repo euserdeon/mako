@@ -17,6 +17,7 @@
 
 mod along;
 mod dress;
+mod home;
 mod items;
 mod known;
 mod paint;
@@ -25,6 +26,7 @@ mod probe;
 mod read;
 mod strip;
 mod surface;
+mod under;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -62,7 +64,7 @@ use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
-use self::surface::{Seen, Surface, take_seen};
+use self::surface::{Seen, Sink, Surface};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::msg_wait::join_answering_messages;
 use crate::tracker::window_exe_path;
@@ -305,6 +307,14 @@ impl Drop for Pace {
     }
 }
 
+/// What was told of a window: it has another place, its text cursor has, or the user took hold of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Did {
+    Move,
+    Caret,
+    Grab,
+}
+
 struct Hooks(Vec<HWINEVENTHOOK>);
 
 impl Hooks {
@@ -386,6 +396,9 @@ struct Strips {
     opened: Opened,
     glow: Option<Surface>,
     lit: Option<(HWND, Item)>,
+    /// Where what happens to their windows is found, and the one that has the pointer captured.
+    sink: Sink,
+    captured: Option<HWND>,
     /// The app that was last told where the pointer is, over the piece that moved.
     given: Option<HWND>,
     tip: Option<Surface>,
@@ -426,6 +439,8 @@ impl Strips {
             opened: Opened::default(),
             glow: None,
             lit: None,
+            sink: Sink::new(),
+            captured: None,
             given: None,
             tip: None,
             preview: None,
@@ -442,17 +457,16 @@ impl Strips {
     }
 
     fn run(mut self, words: &Receiver<Word>) {
-        // The window, and whether it is its text cursor that moved.
-        let moved: Arc<Mutex<Vec<(isize, bool)>>> = Arc::default();
+        let moved: Arc<Mutex<Vec<(isize, Did)>>> = Arc::default();
         let _moves = {
             let (moved, thread) = (Arc::clone(&moved), self.line.thread);
             WindowMoves::watch(move |what| {
                 let what = match what {
                     WindowMove::Moved(hwnd) | WindowMove::DragEnded(hwnd) => {
-                        (hwnd.0 as isize, false)
+                        (hwnd.0 as isize, Did::Move)
                     }
-                    WindowMove::Caret(hwnd) => (hwnd.0 as isize, true),
-                    WindowMove::DragStarted(_) => return,
+                    WindowMove::Caret(hwnd) => (hwnd.0 as isize, Did::Caret),
+                    WindowMove::DragStarted(hwnd) => (hwnd.0 as isize, Did::Grab),
                 };
                 let Ok(mut moved) = moved.lock() else {
                     return;
@@ -471,6 +485,7 @@ impl Strips {
         // It has a frame at most to go after a window that moves, and does next to nothing else.
         // SAFETY: This very thread.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        self.sink.use_here();
         self.look_around();
 
         let pace = Pace::new();
@@ -506,11 +521,11 @@ impl Strips {
                 self.notice(event);
             }
             let went = moved.lock().map(|mut moved| std::mem::take(&mut *moved));
-            for (raw, caret) in went.unwrap_or_default() {
-                if caret {
-                    self.caret_moved(window(raw));
-                } else {
-                    self.follow(window(raw));
+            for (raw, did) in went.unwrap_or_default() {
+                match did {
+                    Did::Move => self.follow(window(raw)),
+                    Did::Caret => self.caret_moved(window(raw)),
+                    Did::Grab => self.grabbed(window(raw)),
                 }
             }
             for index in 0..self.strips.len() {
@@ -519,7 +534,7 @@ impl Strips {
                     self.follow(strip.target);
                 }
             }
-            for seen in take_seen() {
+            for seen in self.sink.take() {
                 match seen {
                     Seen::Pointer(pointer) => self.pointer(pointer),
                     Seen::Look => self.look_changed(),
@@ -580,7 +595,7 @@ impl Strips {
         if !app_of(hwnd).is_some_and(|app| wants(&self.preferences, app)) {
             return;
         }
-        if let Some(strip) = Strip::new(hwnd, window_pid(hwnd)) {
+        if let Some(strip) = Strip::new(hwnd, window_pid(hwnd), &self.sink) {
             self.strips.push(strip);
             let index = self.strips.len() - 1;
             self.show_as_known(index);
@@ -794,7 +809,7 @@ impl Strips {
         }
         // Every look is a hundred questions and a picture, while the app has all it can do to keep
         // up with the edge that is dragged. One that only starts is looked at once it is done.
-        if strip.is_dragged() && strip.shown.is_some() {
+        if (strip.is_dragged() || strip.is_lifted()) && strip.shown.is_some() {
             let hwnd = strip.target;
             return self.later(hwnd, Task::Read, 60);
         }
@@ -1099,6 +1114,14 @@ impl Strips {
         self.later(hwnd, Task::ReadLate, 700);
     }
 
+    /// The user took hold of a window, which did not move yet.
+    fn grabbed(&mut self, hwnd: HWND) {
+        if let Some(index) = self.index(hwnd) {
+            self.strips[index].lift();
+            self.later(hwnd, Task::Still, 400);
+        }
+    }
+
     fn follow(&mut self, hwnd: HWND) {
         let Some(index) = self.index(hwnd) else {
             self.popup(hwnd);
@@ -1114,6 +1137,7 @@ impl Strips {
         strip.keep_reflected();
         if strip.is_dragged() && !back {
             // Only its place counts until it rests. Then the rest of this comes, once.
+            strip.lift();
             if strip.frame != before {
                 let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
                 self.later(hwnd, Task::Still, caught_up);
@@ -1236,9 +1260,14 @@ impl Strips {
                 Task::OrderSoon | Task::Order | Task::OrderLate => {}
                 Task::Renew => self.strips[index].reflect(true),
                 Task::Still => {
-                    self.strips[index].came_to_rest();
+                    let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
+                    if held || !self.strips[index].came_to_rest() {
+                        self.later(hwnd, Task::Still, 120);
+                        continue;
+                    }
                     self.follow(hwnd);
-                    self.later(hwnd, Task::Read, 1);
+                    // By then nothing of ours is inside of it.
+                    self.later(hwnd, Task::Read, 80);
                     self.later(hwnd, Task::ReadLate, 600);
                 }
                 Task::TakeBack => self.take_back(hwnd),

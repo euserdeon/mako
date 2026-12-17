@@ -4,7 +4,7 @@
 //! input of both, and a hitch in Mako would hold back the app's clicks.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{
@@ -24,18 +24,22 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_PARENTOPENING, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_THEMECHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
+use super::home::Home;
 use super::paint::Side;
 use crate::gdi_dib::DibSurface;
 
@@ -58,20 +62,49 @@ pub(super) struct Pointer {
     pub held: usize,
 }
 
-thread_local! {
-    static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+// SAFETY: The handle in it is only a number to find the window by.
+unsafe impl Send for Pointer {}
+
+/// Where what happens to the windows goes, on whatever thread they live: to the one that made this,
+/// in the order it happened.
+#[derive(Clone)]
+pub(super) struct Sink {
+    seen: Arc<Mutex<Vec<Seen>>>,
+    thread: u32,
 }
 
-pub(super) fn take_seen() -> Vec<Seen> {
-    SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+impl Sink {
+    pub fn new() -> Self {
+        Self {
+            seen: Arc::default(),
+            // SAFETY: Plain read.
+            thread: unsafe { GetCurrentThreadId() },
+        }
+    }
+
+    /// Has the windows of this thread tell it.
+    pub fn use_here(&self) {
+        SINK.with(|sink| *sink.borrow_mut() = Some(self.clone()));
+    }
+
+    pub fn take(&self) -> Vec<Seen> {
+        std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 fn push(what: Seen) {
-    SEEN.with(|seen| {
-        if let Ok(mut seen) = seen.try_borrow_mut() {
-            seen.push(what);
-        }
-    });
+    let Some(sink) = SINK.with(|sink| sink.borrow().clone()) else {
+        return;
+    };
+    sink.seen.lock().unwrap_or_else(PoisonError::into_inner).push(what);
+    // SAFETY: Plain read.
+    if sink.thread != unsafe { GetCurrentThreadId() } {
+        super::wake(sink.thread);
+    }
 }
 
 unsafe extern "system" fn wndproc(
@@ -109,6 +142,9 @@ unsafe extern "system" fn wndproc(
             }));
             return LRESULT(0);
         }
+        // The window it belongs to is back. When it is shown is for the strip to say, as the app may
+        // come back with a picture of it in between.
+        WM_SHOWWINDOW if lparam.0 == SW_PARENTOPENING.0 as isize => return LRESULT(0),
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE => push(Seen::Look),
         _ => {}
     }
@@ -158,10 +194,55 @@ impl Backdrop {
 }
 
 /// One of those windows.
-pub(super) struct Surface(HWND);
+pub(super) struct Surface {
+    hwnd: HWND,
+    /// Where it lives, when not on the thread that uses it.
+    home: Option<Arc<Home>>,
+}
 
 impl Surface {
+    /// One on this thread that belongs to nobody.
     pub fn new(kind: Kind) -> Option<Self> {
+        let hwnd = Self::create(kind, None)?;
+        Some(Self { hwnd, home: None })
+    }
+
+    /// One at `home` that belongs to `owner`: it is over that, always. Windows does not let it with
+    /// an app that runs as administrator, unless Mako does.
+    pub fn of(owner: HWND, home: &Arc<Home>, kind: Kind) -> Option<Self> {
+        let raw = owner.0 as isize;
+        let made = home.ask(move || {
+            Self::create(kind, Some(super::window(raw))).map(|hwnd| hwnd.0 as isize)
+        });
+        let hwnd = super::window(made??);
+        Some(Self { hwnd, home: Some(Arc::clone(home)) })
+    }
+
+    /// Does what only the thread it lives on can do with it.
+    fn there(&self, what: impl FnOnce(HWND) + Send + 'static) {
+        let raw = self.hwnd.0 as isize;
+        match &self.home {
+            Some(home) => home.tell(move || what(super::window(raw))),
+            None => what(self.hwnd),
+        }
+    }
+
+    /// Has all of the pointer until it is released.
+    pub fn capture(&self) {
+        // SAFETY: Our own window, on its thread.
+        self.there(|hwnd| {
+            unsafe { SetCapture(hwnd) };
+        });
+    }
+
+    pub fn release(&self) {
+        // SAFETY: Ends what `SetCapture` began, on the same thread.
+        self.there(|_| {
+            let _ = unsafe { ReleaseCapture() };
+        });
+    }
+
+    fn create(kind: Kind, owner: Option<HWND>) -> Option<HWND> {
         static CLASS: OnceLock<bool> = OnceLock::new();
         let class = w!("MakoTitleStrip");
         // SAFETY: Our own module, class and window, destroyed when dropped on this thread.
@@ -197,7 +278,7 @@ impl Surface {
                 0,
                 1,
                 1,
-                None,
+                owner,
                 None,
                 Some(module),
                 None,
@@ -210,17 +291,17 @@ impl Surface {
                 (&raw const off).cast(),
                 size_of_val(&off) as u32,
             );
-            Some(Self(hwnd))
+            Some(hwnd)
         }
     }
 
     pub fn hwnd(&self) -> HWND {
-        self.0
+        self.hwnd
     }
 
     pub fn hide(&self) {
         // SAFETY: Our own window.
-        let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
     /// Has Windows draw `backdrop` behind what it shows, or nothing.
@@ -229,7 +310,7 @@ impl Surface {
             // SAFETY: Sets one number about our own window.
             let _ = unsafe {
                 DwmSetWindowAttribute(
-                    self.0,
+                    self.hwnd,
                     what,
                     (&raw const value).cast(),
                     size_of::<i32>() as u32,
@@ -244,14 +325,15 @@ impl Surface {
             cyBottomHeight: all,
         };
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
-        // SAFETY: Our own window. The message is what tells Windows how to draw it, and no window is
-        // active for it: `-1` has none of a frame drawn.
-        unsafe {
-            let _ = DwmExtendFrameIntoClientArea(self.0, &raw const margins);
-            if let Some(Backdrop { dark, front, .. }) = backdrop {
-                set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
-                DefWindowProcW(self.0, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1));
-            }
+        // SAFETY: Our own window.
+        let _ = unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &raw const margins) };
+        if let Some(Backdrop { dark, front, .. }) = backdrop {
+            set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+            // SAFETY: Our own window, on its thread. The message is what tells Windows how to draw
+            // it, and no window is active for it: `-1` has none of a frame drawn.
+            self.there(move |hwnd| {
+                unsafe { DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1)) };
+            });
         }
         set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.map_or(DWMSBT_NONE.0, |backdrop| backdrop.kind));
     }
@@ -262,7 +344,7 @@ impl Surface {
         // SAFETY: Our own window, which the region belongs to from then on.
         unsafe {
             let Some((area, radius)) = area else {
-                let _ = SetWindowRgn(self.0, None, true);
+                let _ = SetWindowRgn(self.hwnd, None, true);
                 return;
             };
             let more = 2 * radius;
@@ -272,7 +354,7 @@ impl Surface {
             };
             let bottom = area.bottom() + more;
             let region = CreateRoundRectRgn(left, area.y, right + 1, bottom + 1, more, more);
-            if SetWindowRgn(self.0, Some(region), true) == 0 {
+            if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
         }
@@ -307,7 +389,7 @@ impl Surface {
         // SAFETY: Our own window and a bitmap alive through the call.
         let _ = unsafe {
             UpdateLayeredWindow(
-                self.0,
+                self.hwnd,
                 None,
                 at.as_ref().map(std::ptr::from_ref),
                 Some(&size),
@@ -326,14 +408,16 @@ impl Surface {
         if cfg!(test) {
             return;
         }
-        let mut event = TRACKMOUSEEVENT {
-            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: self.0,
-            dwHoverTime: 0,
-        };
-        // SAFETY: Our own window.
-        let _ = unsafe { TrackMouseEvent(&mut event) };
+        self.there(|hwnd| {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: Our own window.
+            let _ = unsafe { TrackMouseEvent(&mut event) };
+        });
     }
 }
 
@@ -341,8 +425,10 @@ const BOOL_TRUE: i32 = 1;
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        // SAFETY: Made by this thread and destroyed once.
-        let _ = unsafe { DestroyWindow(self.0) };
+        // SAFETY: Destroyed once, on the thread that made it. It may have gone with its app.
+        self.there(|hwnd| {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
     }
 }
 

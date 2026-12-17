@@ -37,6 +37,10 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - The buttons an app draws itself are known by how they lie, a dash, something and a cross as far from each other, at any size, strength or distance. Vsync, which draws one smaller when maximized, keeps its marbles then.
   - What is behind the marbles and over the window's own buttons is the app's own bar, live, where that is of one colour: it goes dark and light again together with the app, as when a picture opens over it, at no cost for Mako.
   - What an app has under its bar, as a list that scrolls there, is no longer lit, named or pressed through the bar.
+  - An app that has Windows draw the wallpaper behind it, as the Task Manager and others with Mica do, has the same behind its marbles: they match from the first moment, wherever the window goes, in front and behind others.
+  - While an edge of a window is dragged, its own buttons stay covered also when the app is slow to draw itself, and the app is not asked anything until that is over, so it resizes as smoothly as without Mako.
+  - What covers them meanwhile is inside of the app's window, where Windows moves and cuts it with the window itself, and goes as soon as that rests. An app that does not take it has the marbles' own, as before.
+  - The marbles belong to the window they are on, and Windows keeps them over it: the app's own title and buttons no longer show for a moment as another window comes forward, a screenshot is taken or the window is clicked.
   - The marbles of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
   - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
   - In an app with a menu in its title bar, such as VEGAS Pro, the menus open under their names as those are shown, and the pointer goes from one to the next. Such a menu goes by where the pointer really is, so it is put where the app has the name, and its arrow is drawn where it was. On a display that is scaled the bar goes back where the app has it instead, for as long as a menu is open.
@@ -44,8 +48,6 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - An app that is busy as it opens is waited for, and one that stops answering for a while keeps its marbles.
   - Maximizing and restoring from the green marble is animated with the marbles on, and shows the app only once it has drawn itself at its new size.
   - The marbles of an app that went behind one that runs as administrator go behind it too, instead of staying over it; and a window that is always on top keeps its marbles when it is maximized.
-  - An app that has Windows draw the wallpaper behind it, as the Task Manager and others with Mica do, has the same behind its marbles: they match from the first moment, wherever the window goes, in front and behind others.
-  - While an edge of a window is dragged, its own buttons stay covered also when the app is slow to draw itself, and the app is not asked anything until that is over, so it resizes as smoothly as without Mako.
 - **Mako as administrator:** *Settings → General → Run Mako as administrator* (off by default) lets it reach the windows of apps that run as one: their bars, their place and their marbles. Windows asks for consent each time Mako starts. What is opened from the Dock and the launcher still runs as you, not as administrator, and so do Finder, Settings and the desktop. Windows lets no files be dragged to the Dock meanwhile.
 - **Launcher (Windows key):**
   - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.
