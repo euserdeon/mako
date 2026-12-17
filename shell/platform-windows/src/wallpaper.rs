@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use shell_core::{MonitorMetrics, ScreenRect, WallpaperFit};
 use shell_ports::{BackdropProvider, PortError};
@@ -1111,25 +1111,86 @@ fn explorers_copy(of: &WallpaperFingerprint) -> Option<PathBuf> {
     copy.is(&of.path, of.file_meta?).then(transcoded_wallpaper_path)?
 }
 
-/// The last picture decoded and what it is of.
-static LAST_PICTURE: Mutex<Option<(WallpaperFingerprint, DecodedWallpaper)>> = Mutex::new(None);
+/// How long a decoded picture is kept after it was last asked for: as long as a display's worth of
+/// them is wanted at once, and not the 8 MB of each for good.
+const PICTURE_KEPT_FOR: Duration = Duration::from_secs(30);
+const MOST_PICTURES: usize = 4;
+
+/// The pictures decoded lately, what each is of and when it was last asked for. Displays of two
+/// sizes have one each.
+struct Pictures {
+    kept: Vec<(WallpaperFingerprint, DecodedWallpaper, Instant)>,
+    /// A thread is there to forget them.
+    forgetting: bool,
+}
+
+static PICTURES: Mutex<Pictures> = Mutex::new(Pictures { kept: Vec::new(), forgetting: false });
+
+impl Pictures {
+    fn find(&mut self, wanted: &WallpaperFingerprint, now: Instant) -> Option<DecodedWallpaper> {
+        let (_, picture, asked) = self.kept.iter_mut().find(|(of, ..)| of == wanted)?;
+        *asked = now;
+        Some(picture.clone())
+    }
+
+    fn keep(&mut self, of: WallpaperFingerprint, picture: DecodedWallpaper, now: Instant) {
+        self.kept.retain(|(other, ..)| *other != of);
+        self.kept.push((of, picture, now));
+        if self.kept.len() > MOST_PICTURES {
+            self.kept.remove(0);
+        }
+    }
+
+    /// Whether there are any left.
+    fn forget_old(&mut self, now: Instant) -> bool {
+        self.kept.retain(|(.., asked)| now.saturating_duration_since(*asked) < PICTURE_KEPT_FOR);
+        !self.kept.is_empty()
+    }
+}
+
+fn pictures() -> std::sync::MutexGuard<'static, Pictures> {
+    PICTURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn forget_pictures_later() {
+    let made = std::thread::Builder::new()
+        .name("mako-wallpaper-forget".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            loop {
+                std::thread::sleep(PICTURE_KEPT_FOR);
+                let mut pictures = pictures();
+                if !pictures.forget_old(Instant::now()) {
+                    pictures.forgetting = false;
+                    return;
+                }
+            }
+        });
+    if made.is_err() {
+        pictures().forgetting = false;
+    }
+}
 
 /// The glass, the animations and the bar of every display want the same picture as Mako starts. A
 /// large one takes seconds and hundreds of megabytes: one decodes it, the others wait for it.
 fn decode_once(spec: &WallpaperSpec, bg_bgra: u32) -> Result<DecodedWallpaper, WallpaperDecodeError> {
     let wanted = spec.fingerprint.picture();
-    let mut last = LAST_PICTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut pictures = pictures();
     // Without its date and size a file may have changed under the same name.
-    if wanted.file_meta.is_some()
-        && let Some((of, picture)) = last.as_ref()
-        && *of == wanted
-    {
-        return Ok(picture.clone());
+    let known = wanted.file_meta.is_some();
+    if known && let Some(picture) = pictures.find(&wanted, Instant::now()) {
+        return Ok(picture);
     }
     let picture = explorers_copy(&spec.fingerprint)
         .and_then(|copy| decode_image_file_bgra(copy.to_str()?, spec, bg_bgra).ok())
         .map_or_else(|| decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra), Ok)?;
-    *last = Some((wanted, picture.clone()));
+    if known {
+        pictures.keep(wanted, picture.clone(), Instant::now());
+        if !std::mem::replace(&mut pictures.forgetting, true) {
+            drop(pictures);
+            forget_pictures_later();
+        }
+    }
     Ok(picture)
 }
 
@@ -1372,6 +1433,35 @@ pub fn apply_wallpaper_fit(fit: WallpaperFit) -> Result<(), PortError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_picture_serves_every_display_of_its_size_and_is_then_forgotten() {
+        let of = |width: i32| WallpaperFingerprint {
+            bounds: ScreenRect { x: 0, y: 0, width, height: 768 },
+            path: "picture.jpg".into(),
+            file_meta: Some((1, 1)),
+            position: WallpaperPosition::Fill,
+            bg_colorref: 0,
+            virtual_screen: ScreenRect { x: 0, y: 0, width: 0, height: 0 },
+        };
+        let picture = |width| DecodedWallpaper { width, height: 1, pixels_bgra: vec![0; width as usize] };
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut pictures = Pictures { kept: Vec::new(), forgetting: false };
+        pictures.keep(of(1920), picture(1920), at(0));
+        pictures.keep(of(1366), picture(1366), at(0));
+        // One of each size, whoever asks in whatever order.
+        for width in [1920, 1366, 1920] {
+            assert_eq!(pictures.find(&of(width), at(20)).map(|p| p.width), Some(width as u32));
+        }
+        assert!(pictures.forget_old(at(40)), "asked for a moment ago");
+        assert!(!pictures.forget_old(at(51)));
+        assert!(pictures.find(&of(1920), at(51)).is_none());
+        for width in 0..10 {
+            pictures.keep(of(width), picture(1), at(60));
+        }
+        assert_eq!(pictures.kept.len(), MOST_PICTURES);
+    }
 
     #[test]
     fn displays_of_one_size_share_a_picture_unless_it_goes_across_them() {
