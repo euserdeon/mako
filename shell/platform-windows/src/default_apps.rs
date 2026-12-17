@@ -3,26 +3,56 @@
 //! - **Finder as Windows folder handler** (`HKCU\Software\Classes\Folder\shell\open\command`):
 //!   per-user, requires no administrator privileges. Sets `(Default)` to `"<mako-finder.exe>" "%1"`
 //!   and `DelegateExecute` to `""` (empty string overrides `HKLM`'s Explorer `DelegateExecute`
-//!   CLSID). Prior values are snapshotted into `%APPDATA%\MakoShell\defaults-restore.json` so
+//!   CLSID). Prior values are snapshotted into `%APPDATA%\MakoShell\defaults-restore.txt` so
 //!   disabling or running `shell-recovery.exe` restores the user's previous configuration cleanly.
+//! - **Activity Monitor as Windows Task Manager** (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe` → `Debugger`):
+//!   system-wide IFEO redirect (same mechanism used by Sysinternals Process Explorer). Reading
+//!   requires no admin privileges; toggling elevates a one-shot helper (`--apply-taskmgr-default`)
+//!   via UAC when the current process is not already elevated, and backs up any prior `Debugger`
+//!   into `defaults-restore.txt`.
 
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SHChangeNotify, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
-use crate::tracker::to_wide_null;
+use crate::tracker::{ComStaGuard, shell_parameters, to_wide_null};
 
 const FOLDER_COMMAND_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell\open\command");
 const FOLDER_OPEN_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell\open");
 const FOLDER_SHELL_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell");
 const FOLDER_ROOT_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder");
 const DELEGATE_EXECUTE_VALUE: PCWSTR = w!("DelegateExecute");
+
+const TASKMGR_IFEO_SUBKEY: PCWSTR =
+    w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe");
+const DEBUGGER_VALUE: PCWSTR = w!("Debugger");
+
+const APPLY_TASKMGR_FLAG: &str = "--apply-taskmgr-default";
+const BACKUP_PATH_FLAG: &str = "--backup-path";
+const ELEVATED_HELPER_TIMEOUT_MS: u32 = 15_000;
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Handle returned by `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`) owned here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
 
 struct OwnedRegKey(HKEY);
 
@@ -52,11 +82,14 @@ pub struct FolderHandlerBackup {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DefaultAppsBackup {
     pub folder: Option<FolderHandlerBackup>,
+    /// Pre-existing `Debugger` string under IFEO `taskmgr.exe` (e.g. Process Explorer) if one
+    /// existed before Mako installed its override.
+    pub taskmgr_previous_debugger: Option<String>,
 }
 
 impl DefaultAppsBackup {
     fn is_empty(&self) -> bool {
-        self.folder.is_none()
+        self.folder.is_none() && self.taskmgr_previous_debugger.is_none()
     }
 
     pub(crate) fn encode(&self) -> String {
@@ -78,6 +111,11 @@ impl DefaultAppsBackup {
                 out.push('\n');
             }
         }
+        if let Some(dbg) = &self.taskmgr_previous_debugger {
+            out.push_str("taskmgr-debugger=");
+            out.push_str(dbg);
+            out.push('\n');
+        }
         out
     }
 
@@ -85,6 +123,7 @@ impl DefaultAppsBackup {
         let mut had_key: Option<bool> = None;
         let mut previous_command: Option<String> = None;
         let mut previous_delegate_execute: Option<String> = None;
+        let mut taskmgr_previous_debugger: Option<String> = None;
 
         for line in raw.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -100,6 +139,9 @@ impl DefaultAppsBackup {
                 "folder-delegate" => {
                     previous_delegate_execute = Some(value.to_string());
                 }
+                "taskmgr-debugger" => {
+                    taskmgr_previous_debugger = Some(value.to_string());
+                }
                 _ => {}
             }
         }
@@ -109,7 +151,10 @@ impl DefaultAppsBackup {
             previous_command,
             previous_delegate_execute,
         });
-        Self { folder }
+        Self {
+            folder,
+            taskmgr_previous_debugger,
+        }
     }
 }
 
@@ -165,6 +210,23 @@ pub fn folder_command_for_exe(exe: &Path) -> String {
 
 /// Returns whether a shell open command string invokes `mako-finder.exe`.
 pub fn command_targets_mako_finder(command: &str) -> bool {
+    command_targets_exe(command, "mako-finder.exe")
+}
+
+/// Formats the IFEO `Debugger` value for `mako-activity.exe`.
+///
+/// Windows automatically appends the original `taskmgr.exe` command line when launching an IFEO
+/// debugger, so quoting the binary path cleanly handles spaces in installation directories.
+pub fn taskmgr_debugger_for_exe(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Returns whether an IFEO `Debugger` string invokes `mako-activity.exe`.
+pub fn command_targets_mako_activity(command: &str) -> bool {
+    command_targets_exe(command, "mako-activity.exe")
+}
+
+fn command_targets_exe(command: &str, expected_file_name: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;
@@ -177,7 +239,7 @@ pub fn command_targets_mako_finder(command: &str) -> bool {
     Path::new(exe_token)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("mako-finder.exe"))
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected_file_name))
 }
 
 /// Pure predicate deciding whether `HKCU\Software\Classes\Folder\shell\open\command` actively
@@ -398,6 +460,234 @@ pub fn open_folder_in_explorer(path: &Path) {
     let _ = std::process::Command::new(explorer).arg(path).spawn();
 }
 
+fn read_taskmgr_ifeo_debugger() -> Option<String> {
+    let mut raw = HKEY::default();
+    // SAFETY: Read-only open of the IFEO `taskmgr.exe` key in `HKLM` (allowed for standard users).
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            TASKMGR_IFEO_SUBKEY,
+            None,
+            KEY_QUERY_VALUE,
+            &raw mut raw,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let key = OwnedRegKey(raw);
+    read_reg_sz(key.0, DEBUGGER_VALUE)
+}
+
+/// Returns whether Mako Activity Monitor is currently registered as the system-wide replacement
+/// for Windows Task Manager (`taskmgr.exe` IFEO `Debugger`). Requires no administrator privileges.
+pub fn is_activity_default_task_manager() -> bool {
+    read_taskmgr_ifeo_debugger()
+        .as_deref()
+        .is_some_and(command_targets_mako_activity)
+}
+
+/// Applies the `HKLM` IFEO `taskmgr.exe` override directly in-process (caller must be elevated).
+fn apply_taskmgr_default_direct(enabled: bool, backup_path: &Path) -> Result<(), String> {
+    let existing = read_taskmgr_ifeo_debugger();
+
+    if enabled {
+        let Some(activity_exe) = activity_exe_path() else {
+            return Err("mako-activity.exe was not found next to Mako".to_string());
+        };
+        if let Some(prev) = existing.as_ref()
+            && !command_targets_mako_activity(prev)
+        {
+            let mut backup = load_backup(backup_path);
+            backup.taskmgr_previous_debugger = Some(prev.clone());
+            save_backup(backup_path, &backup);
+        }
+        let mut raw = HKEY::default();
+        // SAFETY: Creates or opens `HKLM\...\IFEO\taskmgr.exe` with write rights (elevated).
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                TASKMGR_IFEO_SUBKEY,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &raw mut raw,
+                None,
+            )
+        }
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW(IFEO\\taskmgr.exe) failed: {e}"))?;
+        let key = OwnedRegKey(raw);
+        let value = taskmgr_debugger_for_exe(&activity_exe);
+        write_reg_sz(key.0, DEBUGGER_VALUE, &value)?;
+        return Ok(());
+    }
+
+    // Disabling: never clobber a different third-party Task Manager replacement.
+    let mut backup = load_backup(backup_path);
+    let prior = backup.taskmgr_previous_debugger.take();
+    if existing
+        .as_deref()
+        .is_some_and(command_targets_mako_activity)
+    {
+        let mut raw = HKEY::default();
+        // SAFETY: Opens IFEO `taskmgr.exe` with write rights to restore or delete `Debugger`.
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                TASKMGR_IFEO_SUBKEY,
+                None,
+                KEY_SET_VALUE,
+                &raw mut raw,
+            )
+        }
+        .ok()
+        .map_err(|e| format!("RegOpenKeyExW(IFEO\\taskmgr.exe) failed: {e}"))?;
+        let key = OwnedRegKey(raw);
+        match prior {
+            Some(prev) => write_reg_sz(key.0, DEBUGGER_VALUE, &prev)?,
+            None => {
+                // SAFETY: Deletes only the `Debugger` value created by Mako.
+                let _ = unsafe { RegDeleteValueW(key.0, DEBUGGER_VALUE) };
+                drop(key);
+                // SAFETY: Prunes `taskmgr.exe` IFEO key only if now empty.
+                let _ = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY) };
+            }
+        }
+    }
+    save_backup(backup_path, &backup);
+    Ok(())
+}
+
+/// Runs the current executable elevated (`runas`) with `--apply-taskmgr-default on|off` and waits
+/// for completion. Returns `Err` if the user cancels UAC or the helper exits non-zero.
+fn run_elevated_taskmgr_helper(enabled: bool, backup_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let args = vec![
+        APPLY_TASKMGR_FLAG.to_string(),
+        if enabled { "on" } else { "off" }.to_string(),
+        BACKUP_PATH_FLAG.to_string(),
+        backup_path.to_string_lossy().into_owned(),
+    ];
+    let _com = ComStaGuard::init();
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let params_w = to_wide_null(&shell_parameters("", &args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: `exe_w` and `params_w` outlive `ShellExecuteExW`.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|e| format!("elevation declined: {e}"))?;
+    if info.hProcess.is_invalid() {
+        return Err("elevated helper returned no process handle".to_string());
+    }
+    let proc_handle = OwnedHandle(info.hProcess);
+    // SAFETY: Bounded wait on the helper process handle owned by `proc_handle`.
+    let waited = unsafe { WaitForSingleObject(proc_handle.0, ELEVATED_HELPER_TIMEOUT_MS) };
+    if waited != WAIT_OBJECT_0 {
+        return Err("elevated helper timed out".to_string());
+    }
+    let mut exit_code = 1u32;
+    // SAFETY: Queries exit status of the finished helper process.
+    let _ = unsafe { GetExitCodeProcess(proc_handle.0, &raw mut exit_code) };
+    if exit_code != 0 {
+        return Err(format!("elevated helper exited with code {exit_code}"));
+    }
+    Ok(())
+}
+
+/// Registers (`enabled = true`) or restores (`enabled = false`) Mako Activity Monitor as the
+/// system-wide replacement for Windows Task Manager (`taskmgr.exe` IFEO).
+///
+/// Writes directly when already elevated; otherwise spawns a silent elevated one-shot helper via
+/// UAC (`--apply-taskmgr-default`).
+pub fn set_activity_default_task_manager(enabled: bool) -> Result<(), String> {
+    if enabled && activity_exe_path().is_none() {
+        return Err("mako-activity.exe was not found next to Mako".to_string());
+    }
+    let backup_path = defaults_backup_path();
+    if crate::elevation::is_elevated() {
+        apply_taskmgr_default_direct(enabled, &backup_path)
+    } else {
+        run_elevated_taskmgr_helper(enabled, &backup_path)
+    }
+}
+
+/// Restores all OS-level default-app overrides owned by Mako (per-user folder handler, and
+/// `taskmgr.exe` IFEO only if it is currently active so standard users see no unnecessary UAC).
+pub fn restore_all_windows_default_apps() -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    if let Err(err) = set_finder_default_folder_handler(false) {
+        first_err = Some(err);
+    }
+    if is_activity_default_task_manager()
+        && let Err(err) = set_activity_default_task_manager(false)
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TaskmgrCliCommand {
+    enabled: bool,
+    backup_path: Option<PathBuf>,
+}
+
+fn parse_default_apps_cli(args: &[String]) -> Option<TaskmgrCliCommand> {
+    let mut enabled: Option<bool> = None;
+    let mut backup_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            APPLY_TASKMGR_FLAG => {
+                if let Some(val) = args.get(i + 1) {
+                    enabled = match val.as_str() {
+                        "on" | "true" | "1" => Some(true),
+                        "off" | "false" | "0" => Some(false),
+                        _ => None,
+                    };
+                    i += 1;
+                }
+            }
+            BACKUP_PATH_FLAG => {
+                if let Some(path) = args.get(i + 1) {
+                    backup_path = Some(PathBuf::from(path));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    enabled.map(|enabled| TaskmgrCliCommand {
+        enabled,
+        backup_path,
+    })
+}
+
+/// Handles one-shot elevated helper CLI flags (`--apply-taskmgr-default on|off`) before an app
+/// acquires its single-instance mutex or creates any UI window.
+///
+/// Returns `None` for normal interactive launches, or `Some(Result)` when the helper ran and the
+/// process should exit immediately with the corresponding status.
+pub fn handle_default_apps_cli(args: &[String]) -> Option<Result<(), String>> {
+    let cmd = parse_default_apps_cli(args)?;
+    let backup_path = cmd.backup_path.unwrap_or_else(defaults_backup_path);
+    Some(apply_taskmgr_default_direct(cmd.enabled, &backup_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +725,58 @@ mod tests {
     }
 
     #[test]
+    fn formats_and_recognizes_mako_activity_debugger_command() {
+        let exe = Path::new(r"C:\Program Files\Mako\mako-activity.exe");
+        let dbg = taskmgr_debugger_for_exe(exe);
+        assert_eq!(dbg, r#""C:\Program Files\Mako\mako-activity.exe""#);
+
+        assert!(command_targets_mako_activity(&dbg));
+        assert!(command_targets_mako_activity(
+            r#""D:\Mako\MAKO-ACTIVITY.EXE" --from-ifeo"#
+        ));
+        assert!(command_targets_mako_activity(r"X:\mako\mako-activity.exe"));
+
+        assert!(!command_targets_mako_activity(""));
+        assert!(!command_targets_mako_activity(
+            r#""C:\Sysinternals\procexp64.exe""#
+        ));
+        assert!(!command_targets_mako_activity(
+            r#""C:\Program Files\Mako\mako-finder.exe""#
+        ));
+    }
+
+    #[test]
+    fn parses_one_shot_taskmgr_helper_cli_flags() {
+        assert_eq!(parse_default_apps_cli(&[]), None);
+        assert_eq!(
+            parse_default_apps_cli(&["--page".to_string(), "general".to_string()]),
+            None
+        );
+
+        assert_eq!(
+            parse_default_apps_cli(&[
+                "--apply-taskmgr-default".to_string(),
+                "on".to_string(),
+                "--backup-path".to_string(),
+                r"C:\Users\Daniel\AppData\Roaming\MakoShell\defaults-restore.txt".to_string(),
+            ]),
+            Some(TaskmgrCliCommand {
+                enabled: true,
+                backup_path: Some(PathBuf::from(
+                    r"C:\Users\Daniel\AppData\Roaming\MakoShell\defaults-restore.txt"
+                )),
+            })
+        );
+        assert_eq!(
+            parse_default_apps_cli(&["--apply-taskmgr-default".to_string(), "off".to_string()]),
+            Some(TaskmgrCliCommand {
+                enabled: false,
+                backup_path: None,
+            })
+        );
+    }
+
+    #[test]
     fn defaults_backup_format_round_trips_and_handles_empty_input() {
         let empty = DefaultAppsBackup::decode("");
         assert!(empty.is_empty());
@@ -445,6 +787,7 @@ mod tests {
                 previous_command: Some(r#""C:\Apps\Files.exe" "%1""#.to_string()),
                 previous_delegate_execute: Some(String::new()),
             }),
+            taskmgr_previous_debugger: Some(r#""C:\Tools\procexp64.exe""#.to_string()),
         };
         assert!(!backup.is_empty());
         let encoded = backup.encode();
@@ -457,6 +800,7 @@ mod tests {
                 previous_command: None,
                 previous_delegate_execute: None,
             }),
+            taskmgr_previous_debugger: None,
         };
         assert_eq!(DefaultAppsBackup::decode(&no_prior.encode()), no_prior);
     }
