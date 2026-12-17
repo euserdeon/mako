@@ -1854,9 +1854,9 @@ pub(crate) mod tests {
         assert_eq!(frames.last(), Some(&(1.0, false)), "it settles");
     }
 
-    /// Wherever its labels can be read without help, a dark menu is the Dock's glass to the pixel:
-    /// the same tint, colour and rim, at any glass setting. A light one is thicker: the same, a
-    /// little whiter, and never darker.
+    /// A menu is the Dock's glass at any glass setting, of the same tint and colour, with more light
+    /// of its own. Over what is dark a dark one is lighter by as much in every colour, as macOS 27's
+    /// is (`night_glass`); a light one is thicker, a little whiter, and never darker.
     #[test]
     fn a_menu_is_the_docks_own_glass_with_every_setting() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
@@ -1910,7 +1910,9 @@ pub(crate) mod tests {
                     let (a, b) = (unpack(menu_px[at]), unpack(dock_px[at]));
                     let parts = [(a.0, b.0), (a.1, b.1), (a.2, b.2)];
                     // A light menu is whiter than the Dock, which lets more through.
-                    let near = !dark || parts.iter().all(|&(menu, dock)| menu.abs_diff(dock) <= 12);
+                    let over = parts.map(|(menu, dock)| i32::from(menu) - i32::from(dock));
+                    let (least, most) = (over.iter().min().unwrap(), over.iter().max().unwrap());
+                    let near = !dark || (*least >= 10 && *most <= 45 && most - least <= 12);
                     let whiter = dark
                         || parts
                             .iter()
@@ -2168,6 +2170,45 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A dark menu over backdrops of a macOS 27 capture, seen beside the menu and through it: a
+    /// near-black window, a dark widget and a wallpaper. White text still reads over white.
+    #[test]
+    fn a_dark_menu_is_as_light_as_the_macs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let theme = DockTheme::dark();
+        let side = 240u32;
+        let menu = MenuMaterial::new(
+            GlassShape::rounded(Vec2::new(120.0, 120.0), Vec2::new(80.0, 80.0), 12.0, 4.0),
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [8.0, 0.0],
+            1.0,
+            &theme,
+            &MenuPalette::for_dock_theme(&theme),
+        )
+        .with_text(GlassText::of_theme(&theme), &theme);
+        let luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let seen = |backdrop: u32| {
+            let pixels = (side * side) as usize;
+            let out = gpu
+                .render((side, side), &vec![backdrop; pixels], &vec![0; pixels], menu)
+                .unwrap();
+            let (r, g, b, _) = unpack(out[(120 * side + 120) as usize]);
+            luma(f32::from(r), f32::from(g), f32::from(b))
+        };
+        for (backdrop, mac) in [
+            (0xFF32_302F, luma(76.0, 75.0, 75.0)),
+            (0xFF34_1801, luma(95.0, 64.0, 37.0)),
+            (0xFF72_5B42, luma(123.0, 98.0, 71.0)),
+        ] {
+            let ours = seen(backdrop);
+            assert!((ours - mac).abs() < 8.0, "{backdrop:#x}: {ours}, not {mac}");
+        }
+        assert!(seen(0xFFFF_FFFF) < 119.0);
     }
 
     #[test]

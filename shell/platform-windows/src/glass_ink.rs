@@ -77,12 +77,14 @@ pub(crate) struct Reach {
     /// Thick glass: a tone a little under the theme's own leaves it nearly as it is, and only the
     /// start of the slider clears it.
     thick: bool,
+    /// In the dark theme it has a grey light of its own (`menu_glass.hlsl`'s `night_glass`).
+    night: bool,
 }
 
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true };
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.
@@ -90,6 +92,13 @@ impl Reach {
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
+}
+
+/// How bright a dark menu is over something as bright as `luma` (`menu_glass.hlsl`'s `night_glass`).
+fn night_glass(luma: f32) -> f32 {
+    let lit = 0.19 + 0.58 * luma;
+    let off = lit - 0.46;
+    0.5 * (lit + 0.46 - (off * off + 0.003).sqrt())
 }
 
 /// How bright glass over something as bright as `luma` is once brought within reach of its text
@@ -133,9 +142,15 @@ impl GlassInk {
     /// is clear, and its text is light over the dark and dark over the light.
     pub(crate) fn following(self, behind: &Behind, theme: &DockTheme, reach: Reach) -> Self {
         let kept = reach.kept(theme);
+        let dark = theme.mode.is_dark();
         let mut seen = behind.colors.map(|color| {
             let own = luma(through_glass(color, theme));
-            own + (within_reach(own, theme.mode.is_dark(), reach.floor) - own) * kept
+            let reached = if dark && reach.night {
+                night_glass(own)
+            } else {
+                within_reach(own, dark, reach.floor)
+            };
+            own + (reached - own) * kept
         });
         // It takes more to change it than to keep it, so it never flickers between the two. (Glass
         // as light, or as dark, as the theme has it is never past these.)

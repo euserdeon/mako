@@ -661,12 +661,27 @@ float3 within_reach(float3 color, bool light_text, float3 floor_of) {
     return saturate(kept + hue);
 }
 
+// A dark menu, as measured on macOS 27's over backdrops seen beside it: never as dark as what is
+// behind. The glass has a grey light of its own, and half of what is behind comes through on top of
+// it, so it stands out from a black window as from a wallpaper; over the brightest it stops where
+// white text still reads. Faint colours come through whole, and strong ones a little quieter.
+float3 night_glass(float3 color) {
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float3 hue = color - luma;
+    float strong = max(hue.r, max(hue.g, hue.b)) - min(hue.r, min(hue.g, hue.b));
+    const float most = 0.46;
+    float lit = 0.19 + 0.58 * luma;
+    float kept = 0.5 * (lit + most - sqrt((lit - most) * (lit - most) + 0.003));
+    return saturate(kept + hue * lerp(1.05, 0.74, saturate(strong)));
+}
+
 // Glass of the theme that carries text: light glass is lifted and dark glass dimmed, as far as the
 // tone asks for (`dock_light.w`). With less of it the glass is clear, its text follows what is
 // behind (`glass_ink.rs`), and only where that goes against the text is it helped: a little on clear
 // glass, more on glass half way, which is neither dark nor light of itself.
-float3 for_text(float3 color, bool dark, float light_text, float3 floor_of) {
-    color = lerp(color, within_reach(color, dark, floor_of), dock_light.w);
+// `night`: a menu's in the dark theme (`night_glass`).
+float3 for_text(float3 color, bool dark, float light_text, float3 floor_of, bool night) {
+    color = lerp(color, night ? night_glass(color) : within_reach(color, dark, floor_of), dock_light.w);
     float help = lerp(0.35, 0.72, smoothstep(0.15, 0.50, dock_light.w)) * (1.0 - dock_light.w);
     float3 helped = lerp(within_reach(color, false, floor_of), within_reach(color, true, floor_of), light_text);
     return lerp(color, helped, help);
@@ -1112,6 +1127,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float deep = tiles_info.x > 0.5 ? 0.26 : 0.40;
     float cast = (dark ? 0.34 : deep) * wide_sh * wide_sh * wide_sh
         + (dark ? 0.14 : 0.12) * tight_sh * tight_sh;
+    // Dark glass is light enough to stand out by itself, and a heavy shadow would be a black frame
+    // around it: a menu's is faint, as measured on macOS 27's, and falls a little downward.
+    if (dark && tiles_info.x <= 0.5) {
+        float faint = saturate(1.0 - max(d_dip, 0.0) / (16.0 + 5.0 * normal.y));
+        cast = lerp(cast, (0.13 + 0.07 * normal.y) * faint * faint, frost_mix);
+    }
     // The Dock's line while it pours out of it, and a menu's once it is out; Control Center's pieces
     // keep theirs.
     float line_there = tiles_info.x > 0.5
@@ -1212,7 +1233,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // leaves the Dock, evenly to its edge: left darker there, the glass would have a dark
             // frame.
             float3 floor_of = tiles_info.x > 0.5 ? TILES_FLOOR : MENU_FLOOR;
-            color = lerp(color, for_text(color, dark, material.w, floor_of), frost_mix);
+            bool night = dark && tiles_info.x <= 0.5;
+            color = lerp(color, for_text(color, dark, material.w, floor_of, night), frost_mix);
         }
 
         if (tile_dye > 0.0) {
