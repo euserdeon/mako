@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::DockThemeMode;
 
-/// Top-level pages shown in Mako Settings' sidebar.
+/// The pages of Mako Settings: those in its sidebar, and those that open from one of them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPage {
@@ -17,9 +17,12 @@ pub enum SettingsPage {
     MenuBar,
     Spotlight,
     Wallpaper,
+    /// Which apps get Mako's marbles. Opens from Desktop & Dock.
+    WindowButtons,
 }
 
 impl SettingsPage {
+    /// Those in the sidebar.
     pub const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
@@ -41,6 +44,15 @@ impl SettingsPage {
             Self::MenuBar => t.menu_bar,
             Self::Spotlight => t.spotlight,
             Self::Wallpaper => t.wallpaper,
+            Self::WindowButtons => t.window_buttons_apps,
+        }
+    }
+
+    /// The page of the sidebar it is in: itself, or the one it opens from.
+    pub const fn in_sidebar(self) -> Self {
+        match self {
+            Self::WindowButtons => Self::DesktopDock,
+            page => page,
         }
     }
 }

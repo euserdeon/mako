@@ -21,7 +21,7 @@ use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
-use shell_core::{AppExe, Appearance, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
+use shell_core::{AppExe, Appearance, AppsLeftOut, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -242,18 +242,23 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
     }
 }
 
-/// What Settings says with `appearance`'s language.
-/// The apps in `open` and `left_out`, each once, by name.
+/// The apps in `open` and `left_out`, each once: those left out first, then by name. The ones
+/// `listed` already keep their places, so that none moves from under the pointer.
 fn listed_apps(
     open: impl IntoIterator<Item = AppExe>,
-    left_out: impl Iterator<Item = AppExe>,
+    left_out: AppsLeftOut,
+    listed: &[AppExe],
 ) -> Vec<AppExe> {
-    let mut apps: Vec<AppExe> = open.into_iter().chain(left_out).collect();
-    apps.sort_by_cached_key(|app| (app.label().to_lowercase(), *app));
+    let mut apps: Vec<AppExe> = open.into_iter().chain(left_out.iter()).collect();
+    let place = |app: &AppExe| listed.iter().position(|old| old == app).unwrap_or(usize::MAX);
+    apps.sort_by_cached_key(|app| {
+        (place(app), !left_out.contains(*app), app.label().to_lowercase(), *app)
+    });
     apps.dedup();
     apps
 }
 
+/// What Settings says with `appearance`'s language.
 fn strings_for(appearance: &Appearance) -> &'static SettingsStrings {
     settings_strings(appearance.menu_bar.language.resolve(system_ui_language()))
 }
@@ -981,6 +986,10 @@ impl SettingsApp {
             self.open_list(id, None);
             return;
         }
+        if let Control::Open(page) = control {
+            self.navigate(page);
+            return;
+        }
         if let Some((on, _)) = control.toggle_state_with(&self.view.appearance, self.view.general) {
             // The knob slides over from where it is drawn (keyboard flips included).
             self.switch.begin(control, on);
@@ -1169,7 +1178,8 @@ impl SettingsApp {
             | Control::WallpaperFit(_)
             | Control::WallpaperDynamic
             | Control::WallpaperPickLight
-            | Control::WallpaperPickDark => {}
+            | Control::WallpaperPickDark
+            | Control::Open(_) => {}
             Control::Interface(value) => appearance.interface = value,
             Control::Accent(value) => appearance.accent = value,
             Control::Mode(value) => appearance.glass.style = value,
@@ -1246,10 +1256,13 @@ impl SettingsApp {
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,
             Control::MenuBarShow => appearance.menu_bar.enabled = !appearance.menu_bar.enabled,
-            Control::MenuBarHide(full_screen) => {
-                appearance.menu_bar.auto_hide_fullscreen = full_screen;
-            }
+            Control::MenuBarHide(mode) => appearance.menu_bar.set_hide_mode(mode),
             Control::MenuBarDisplays(all) => appearance.menu_bar.multi_monitor = all,
+            Control::MenuBarStyle(style) => appearance.menu_bar.look.style = style,
+            Control::MenuBarShape(shape) => appearance.menu_bar.look.shape = shape,
+            Control::MenuBarBackground(when) => appearance.menu_bar.look.background = when,
+            Control::MenuBarTint(tint) => appearance.menu_bar.look.tint = tint,
+            Control::MenuBarTone(tone) => appearance.menu_bar.look.tone = tone,
             Control::MenuBarBattery(mode) => appearance.menu_bar.show_battery = mode,
             Control::MenuBarBatteryPercentage => {
                 appearance.menu_bar.show_battery_percentage =
@@ -1328,6 +1341,8 @@ impl SettingsApp {
         self.knob = KnobPhysics::default();
         self.switch = SwitchPhysics::default();
         self.scroll_goal = scroll;
+        // Put in order anew.
+        self.window_apps.clear();
         self.refresh_window_apps();
         self.update_layout(scroll);
         self.sync_nav();
@@ -1401,14 +1416,14 @@ impl SettingsApp {
             .fit_popups(&mut self.layout, &self.view.appearance, self.view.general);
     }
 
-    /// Lists the apps that have a window now, and those that were left out, for the switches
-    /// of `Window buttons`.
+    /// Lists the apps that have a window now, and those that were left out, on the page with a
+    /// switch for each.
     fn refresh_window_apps(&mut self) {
-        if !self.os_side_effects || self.page != Page::DesktopDock {
+        if !self.os_side_effects || self.page != Page::WindowButtons {
             return;
         }
         let left_out = self.view.appearance.window_buttons.left_out;
-        let apps = listed_apps(crate::title_strip::open_apps(), left_out.iter());
+        let apps = listed_apps(crate::title_strip::open_apps(), left_out, &self.window_apps);
         if apps != self.window_apps {
             self.window_apps = apps;
             self.update_layout(self.layout.scroll);
@@ -2527,11 +2542,35 @@ mod tests {
                 false,
                 Page::DesktopDock,
             ),
+            (
+                "window-buttons-apps-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::WindowButtons,
+            ),
+            (
+                "window-buttons-apps-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::WindowButtons,
+            ),
+            (
+                "window-buttons-apps-none-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::WindowButtons,
+            ),
         ] {
             let window_buttons = name.starts_with("window-buttons-");
             let apps: Vec<AppExe> = ["notepad.exe", "code.exe", "firefox.exe", "explorer.exe"]
                 .into_iter()
-                .filter(|_| window_buttons)
+                .filter(|_| window_buttons && !name.contains("-none-"))
                 .filter_map(AppExe::new)
                 .collect();
             let (w, h) = if name.ends_with("maximized") {
@@ -2600,6 +2639,8 @@ mod tests {
                     Some(Control::ToggleWindowSwitcher)
                 } else if menubar_live {
                     Some(Control::MenuBarNowPlaying)
+                } else if name == "window-buttons-dark@2x" {
+                    Some(Control::Open(Page::WindowButtons))
                 } else {
                     name.ends_with("list-light")
                         .then_some(Control::Popup(Popup::DockDisplays))
@@ -2641,6 +2682,8 @@ mod tests {
                     Some(Control::ToggleSystemHud)
                 } else if menubar_live {
                     Some(Control::MenuBarLiveTimer)
+                } else if window_buttons && page == Page::DesktopDock {
+                    Some(Control::Open(Page::WindowButtons))
                 } else {
                     None
                 },
@@ -3273,11 +3316,23 @@ mod tests {
     fn each_app_is_listed_once_by_name_and_switched_on_its_own() {
         let app_of = |name: &str| AppExe::new(name).unwrap();
         let open = ["notepad.exe", "code.exe", "notepad.exe"].map(app_of);
-        let apps = listed_apps(open, [app_of("gone.exe")].into_iter());
-        let names: Vec<_> = apps.iter().map(|app| app.as_str()).collect();
-        assert_eq!(names, ["gone.exe", "notepad.exe", "code.exe"], "by the name people know");
+        let mut left_out = AppsLeftOut::default();
+        left_out.set(app_of("zed.exe"), true);
+        let names = |apps: &[AppExe]| apps.iter().map(|app| app.as_str()).collect::<Vec<_>>();
+        let apps = listed_apps(open, left_out, &[]);
+        assert_eq!(
+            names(&apps),
+            ["zed.exe", "notepad.exe", "code.exe"],
+            "those left out, then by the name people know"
+        );
+        // Switched with the list in sight, and another opened: each stays where it was.
+        left_out.set(app_of("zed.exe"), false);
+        left_out.set(app_of("code.exe"), true);
+        let open = ["alpha.exe", "zed.exe", "code.exe", "notepad.exe"].map(app_of);
+        let after = listed_apps(open, left_out, &apps);
+        assert_eq!(names(&after), ["zed.exe", "notepad.exe", "code.exe", "alpha.exe"]);
 
-        let mut app = offscreen_app(Page::DesktopDock);
+        let mut app = offscreen_app(Page::WindowButtons);
         app.window_apps = apps;
         app.scroll_goal = f32::MAX;
         app.update_layout(f32::MAX);
@@ -3291,7 +3346,8 @@ mod tests {
         let state = |app: &SettingsApp| code.toggle_state(&app.view.appearance).unwrap();
         assert_eq!(state(&app), (true, true), "dimmed while the lights are off");
         run_and_check(&mut app, "as it opens");
-        app.activate(Control::ToggleWindowButtons);
+        app.change(|a| a.window_buttons.on_the_left = true);
+        app.damage = Damage::FULL;
         assert_eq!(state(&app), (true, false));
         run_and_check(&mut app, "the apps light up with the switch they depend on");
         app.activate(code);
@@ -3300,6 +3356,134 @@ mod tests {
         assert_eq!(notepad.toggle_state(&app.view.appearance), Some((true, false)));
         app.activate(code);
         assert_eq!(state(&app), (true, false));
+    }
+
+    #[test]
+    fn the_apps_open_on_a_page_of_their_own_and_desktop_and_dock_stays_as_it_is() {
+        let apps: Vec<AppExe> =
+            (0..40).map(|n| AppExe::new(&format!("app{n:02}.exe")).unwrap()).collect();
+        let t = strings_for(&Appearance::default());
+        let page = |page, apps: &[AppExe]| Layout::with_apps(782, 720, 1.0, 0.0, page, t, apps);
+        let long = page(Page::DesktopDock, &apps).max_scroll;
+        assert_eq!(long, page(Page::DesktopDock, &[]).max_scroll, "however many are open");
+        let list = page(Page::WindowButtons, &apps);
+        assert!(list.max_scroll > 0.0, "they scroll on their own page");
+        let listed = list.controls.iter().filter(|(c, _)| matches!(c, Control::WindowButtonsIn(_)));
+        assert_eq!(listed.count(), apps.len());
+
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.view.focused = true;
+        app.sidebar.snap(&app.layout);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "as it opens");
+        let open = Control::Open(Page::WindowButtons);
+        app.focus_and_scroll_to(open);
+        let (_, row) = *app.layout.controls.iter().find(|(c, _)| *c == open).unwrap();
+        assert!(row.width > app.layout.viewport.width * 0.8, "pressed anywhere on it");
+        run_and_check(&mut app, "the keyboard on the row");
+        app.set_hovered(Some(open));
+        run_and_check(&mut app, "and the pointer");
+        let left_at = app.scroll_goal;
+
+        app.activate(open);
+        assert_eq!((app.page, app.scroll_goal), (Page::WindowButtons, 0.0));
+        let lit: Vec<_> = app.layout.sidebar_rows.iter().filter(|r| r.active).collect();
+        assert_eq!(lit.iter().map(|r| r.page).collect::<Vec<_>>(), [Some(Page::DesktopDock)]);
+        run_and_check(&mut app, "its page");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+        app.go(NavButton::Back);
+        assert_eq!((app.page, app.scroll_goal), (Page::DesktopDock, left_at));
+        // The sidebar's own row goes back there as well.
+        app.go(NavButton::Forward);
+        assert_eq!(app.page, Page::WindowButtons);
+        app.navigate(Page::DesktopDock);
+        assert_eq!(app.page, Page::DesktopDock);
+    }
+
+    #[test]
+    fn how_the_menu_bar_hides_is_set_and_its_delay_goes_with_it() {
+        use shell_core::MenuBarHideMode;
+        let mut app = offscreen_app(Page::MenuBar);
+        let delay = SliderId::MenuBarRevealDelay;
+        for mode in MenuBarHideMode::ALL {
+            app.activate(Control::MenuBarHide(mode));
+            let appearance = &app.view.appearance;
+            assert_eq!(appearance.menu_bar.hide_mode(), mode);
+            let row = app.layout.popup(Popup::MenuBarHide).unwrap();
+            assert_eq!(row.choices[row.chosen(appearance).unwrap()].0, Control::MenuBarHide(mode));
+            assert_eq!(delay.matters(appearance), mode != MenuBarHideMode::Never);
+        }
+        app.change(|a| delay.set_fraction(a, 0.0));
+        let t = settings_strings(shell_core::Language::PtBr);
+        let said = |app: &SettingsApp| delay.value_text(&app.view.appearance, false, t);
+        assert_eq!(said(&app), t.instant);
+        app.change(|a| delay.set_fraction(a, 0.31));
+        assert_eq!(said(&app), "300 ms");
+    }
+
+    #[test]
+    fn the_look_of_the_menu_bar_is_set_and_recedes_when_there_is_nothing_behind_it() {
+        use shell_core::{AccentColor, MenuBarBackground, MenuBarShape, MenuBarStyle, MenuBarTone};
+        let mut app = offscreen_app(Page::MenuBar);
+        app.view.focused = true;
+        app.sidebar.snap(&app.layout);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "as it opens");
+        for control in [
+            Control::MenuBarStyle(MenuBarStyle::LiquidGlass),
+            Control::MenuBarShape(MenuBarShape::Floating),
+            Control::MenuBarBackground(MenuBarBackground::Always),
+            Control::MenuBarTint(Some(AccentColor::Blue)),
+            Control::MenuBarTone(MenuBarTone::Dark),
+        ] {
+            app.activate(control);
+            app.damage = Damage::FULL;
+        }
+        app.change(|a| SliderId::MenuBarOpacity.set_fraction(a, 0.2));
+        app.change(|a| SliderId::MenuBarBlur.set_fraction(a, 0.75));
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "all of it set");
+        let look = app.view.appearance.menu_bar.look;
+        let mut asked = shell_core::MenuBarLook {
+            style: MenuBarStyle::LiquidGlass,
+            shape: MenuBarShape::Floating,
+            background: MenuBarBackground::Always,
+            tone: MenuBarTone::Dark,
+            tint: Some(AccentColor::Blue),
+            ..Default::default()
+        };
+        asked.set_opacity(0.2);
+        asked.set_blur(0.75);
+        assert_eq!(look, asked);
+
+        let behind = [Popup::MenuBarBackground, Popup::MenuBarTint, Popup::MenuBarTone];
+        let dimmed = |app: &SettingsApp, id| {
+            app.layout.popup(id).unwrap().dimmed(&app.view.appearance)
+        };
+        assert!(behind.iter().all(|&id| !dimmed(&app, id)));
+        app.activate(Control::MenuBarStyle(MenuBarStyle::Clear));
+        assert!(behind.iter().all(|&id| dimmed(&app, id)), "nothing there to set");
+        assert!(!SliderId::MenuBarBlur.matters(&app.view.appearance));
+        assert!(!dimmed(&app, Popup::MenuBarShape) && !dimmed(&app, Popup::MenuBarStyle));
+        app.activate(Control::MenuBarShow);
+        assert!(dimmed(&app, Popup::MenuBarStyle), "with no bar at all");
+    }
+
+    #[test]
+    fn the_row_says_how_many_apps_are_off() {
+        let mut appearance = Appearance::default();
+        let t = settings_strings(shell_core::Language::PtBr);
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::DesktopDock, t);
+        let row = layout.links[0];
+        assert!(row.dimmed(&appearance), "nothing to choose while no app has them");
+        appearance.window_buttons.on_the_left = true;
+        assert!(!row.dimmed(&appearance));
+        let mut said = vec![row.value(&appearance, t)];
+        for name in ["a.exe", "b.exe"] {
+            appearance.window_buttons.left_out.set(AppExe::new(name).unwrap(), true);
+            said.push(row.value(&appearance, t));
+        }
+        assert_eq!(said, ["Todos", "1 desligado", "2 desligados"]);
     }
 
     #[test]

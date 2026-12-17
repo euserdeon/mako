@@ -85,7 +85,7 @@ mod windows_app {
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{
         DOCK_SHADOW_PAD_BOTTOM, DockDragOutcome, DockRenderScene, DockUiState, HitResult,
-        MENU_BAR_HEIGHT_DIP,
+        menu_bar_strip_dip,
     };
 
     /// Quitting the shell never takes longer: what is still running then ends with the process.
@@ -1779,13 +1779,14 @@ mod windows_app {
             }
             let bar_monitors: Vec<MonitorEntry> =
                 self.top_bar.bars.iter().map(|b| b.monitor).collect();
+            let strip = menu_bar_strip_dip(self.menu_bar_cfg.look.shape);
             let contexts =
-                probe_monitors_window_context(&bar_monitors, MENU_BAR_HEIGHT_DIP, self.shell_pid);
+                probe_monitors_window_context(&bar_monitors, strip, self.shell_pid);
             let mut needs_anim = false;
             for (bar, ctx) in self.top_bar.bars.iter_mut().zip(contexts) {
                 bar.update_window_context(
                     ctx,
-                    self.menu_bar_cfg.auto_hide_fullscreen,
+                    &self.menu_bar_cfg,
                     self.pending_modal.is_some(),
                 );
                 bar.ui.set_focus_state(
@@ -1817,10 +1818,13 @@ mod windows_app {
         fn top_bar_settle_geometry(
             &self,
         ) -> (Vec<(isize, ScreenRect, ScreenRect)>, Vec<ScreenRect>) {
+            // Windows are not moved from under a bar that gets out of their way.
+            let kept = self.menu_bar_cfg.hide_mode().keeps_its_place();
             let bars = self
                 .top_bar
                 .bars
                 .iter()
+                .filter(|_| kept)
                 .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
                 .collect();
             let monitors = self
@@ -1954,7 +1958,11 @@ mod windows_app {
                     None
                 };
             }
-            if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
+            let reshaped = previous.look.shape != next.look.shape;
+            let (hid, hides) = (previous.hide_mode(), next.hide_mode());
+            if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor)
+                || (reshaped && !self.top_bar.reshape(next.look.shape))
+            {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
                 self.sync_glass_captures(window, true);
@@ -1984,11 +1992,26 @@ mod windows_app {
             {
                 refresher.request_refresh(&self.pinned_tray_keys, true);
             }
-            if previous.auto_hide_fullscreen != next.auto_hide_fullscreen {
+            if hid != hides {
+                self.top_bar.keep_place(hides.keeps_its_place());
                 self.update_top_bar_window_context(window);
             }
             self.top_bar
                 .present_all(&self.theme, self.battery, &self.network);
+            if reshaped || hid.keeps_its_place() != hides.keeps_its_place() {
+                // Its strip is another, and what is kept out of it with it.
+                self.update_top_bar_window_context(window);
+                let (bars, monitors) = self.top_bar_settle_geometry();
+                let pid = self.shell_pid;
+                if self.window_settle.settle_open_windows(&self.windows, &bars, &monitors, pid) {
+                    self.wake_bar_animation(window);
+                }
+                self.refresh_geometry_and_buffers();
+                self.render_and_present(window);
+            }
+            if previous.look != next.look && self.top_bar.any_animating() {
+                self.wake_bar_animation(window);
+            }
         }
 
         fn open_finder_at(&self, path: PathBuf) {
@@ -3240,9 +3263,9 @@ mod windows_app {
                     {
                         self.top_bar.destroy_all();
                         window.request_quit();
-                    } else if self.top_bar.any_fullscreen_active()
-                        && self.top_bar.poll_fullscreen_peek(
-                            self.menu_bar_cfg.auto_hide_fullscreen,
+                    } else if self.top_bar.any_hiding(&self.menu_bar_cfg)
+                        && self.top_bar.poll_peek(
+                            &self.menu_bar_cfg,
                             self.pending_modal.is_some(),
                         )
                     {

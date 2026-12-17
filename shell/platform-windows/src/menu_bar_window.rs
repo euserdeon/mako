@@ -23,15 +23,21 @@ use shell_core::calendar::{
     compute_menu_bar_live_pill, next_timer_tick_ms,
 };
 use shell_core::{
-    ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus,
-    NowPlayingPill, ScreenRect, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
+    ActiveAppInfo, BatteryStatus, DockTheme, DockThemeMode, Language, MenuBarConfig, MenuBarLook,
+    MenuBarShape, MenuBarStyle, MenuBarTone, NetworkStatus, NowPlayingPill, ScreenRect, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
     WindowId, WindowInfo, format_menu_bar_clock,
 };
-use shell_ui::{BackdropLuma, BarVeil, MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
+use shell_ui::{
+    BackdropLuma, BarVeil, MenuBarLayout, MenuBarUiState, RectF, menu_bar_plate, menu_bar_strip_dip,
+};
+use tidal_glass::math::Vec2;
+use tidal_glass::tidal_glass::GlassShape;
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_RENDER_TARGET_BLEND_DESC, ID3D11BlendState, ID3D11ShaderResourceView,
     D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIEWPORT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
@@ -63,7 +69,7 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
 };
-use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
+use crate::dock_glass::{Program, RenderCrop, Texture, compile_source, dock_tint};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
@@ -72,6 +78,8 @@ use crate::menu_bar_icons::{
     draw_now_playing_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb,
     sd_rounded_box,
 };
+use crate::glass_blur::{Backdrop, GlassBlur};
+use crate::glass_menu::gpu::{GlassPane, PaneDesktop, PaneLook};
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{LocalClockNow, MonitorWindowContext, resolve_active_apps};
@@ -112,40 +120,84 @@ struct MenuBarShaderConstants {
     pill_fx: [f32; 4],
     crop: [f32; 4],
     sampling: [f32; 4],
-    /// The glass settings: blur scale, tint amount, saturation (`menu_bar_glass.hlsl`).
+    /// Blur, opacity and saturation (`menu_bar_glass.hlsl`).
     material: [f32; 4],
-    /// The glass settings' tint colour.
+    /// The bar's colour.
     tint: [f32; 4],
+    plate: [f32; 4],
+    plate_fx: [f32; 4],
+}
+
+/// The theme the bar is drawn in: the Dock's, but for what its own look has otherwise.
+fn bar_theme(theme: &DockTheme, look: &MenuBarLook) -> DockTheme {
+    let mode = match look.tone {
+        MenuBarTone::Mako => theme.mode,
+        MenuBarTone::Light => DockThemeMode::Light,
+        MenuBarTone::Dark => DockThemeMode::Dark,
+    };
+    let tint_color = look.tint.unwrap_or(theme.glass.tint_color);
+    if mode == theme.mode && tint_color == theme.glass.tint_color {
+        return theme.clone();
+    }
+    let mut own = theme.clone();
+    own.glass.tint_color = tint_color;
+    own.with_mode(mode)
 }
 
 impl MenuBarShaderConstants {
-    /// The user's glass settings for the bar's frost, as the Dock and the menus follow them:
-    /// its blur, its tint's strength and colour, and its saturation.
-    fn glass_settings(theme: &DockTheme) -> ([f32; 4], [f32; 4]) {
-        let palette = MenuPalette::for_dock_theme(theme);
-        let default_blur = if theme.mode.is_dark() { 0.78 } else { 1.20 };
-        let blur_scale = (theme.gpu_blur_dips() / default_blur).clamp(0.25, 3.0);
-        let base_tint = if theme.mode.is_dark() { 0.36 } else { 0.46 };
-        let level = theme.tint_level - theme.mode.default_tint_level();
-        let tint_amount = (base_tint + level * 0.55).clamp(0.05, 0.95);
-        let [r, g, b, _] = palette.tint;
+    /// What a frosted bar is made of, in its `theme`: its blur goes with the Dock's, and its colour
+    /// and saturation are the glass settings'.
+    fn frost(theme: &DockTheme, look: &MenuBarLook) -> ([f32; 4], [f32; 4]) {
+        let [r, g, b, _] = MenuPalette::for_dock_theme(theme).tint;
         (
-            [blur_scale, tint_amount, theme.glass.saturation_boost, 0.0],
+            [
+                (theme.soft_dips() * 2.4 * look.blur_scale()).min(24.0),
+                look.opacity(),
+                theme.glass.saturation_boost,
+                0.0,
+            ],
             [r, g, b, 0.0],
         )
     }
 
-    /// The frost `menubar_pixel` draws with `theme`, for the ink to be told by: over the desktop
-    /// when it is `captured`, plain otherwise.
-    fn veil(theme: &DockTheme, captured: bool) -> BarVeil {
+    /// What the bar draws under its text, for the ink to be told by: over the desktop when it is
+    /// `captured`, plain otherwise.
+    fn veil(theme: &DockTheme, look: &MenuBarLook, captured: bool) -> BarVeil {
         let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if look.style == MenuBarStyle::LiquidGlass {
+            let [r, g, b, much] = dock_tint(theme);
+            let colour = luma([r, g, b]);
+            if !captured {
+                return BarVeil { opacity: theme.flat_glass_opacity(), tint: 1.0, luma: colour };
+            }
+            // `menu_glass.hlsl`'s `glass_face`, as it turns black and white.
+            let tone = look.glass_tone(theme.tint_level);
+            let dark = theme.mode.is_dark();
+            let own = if dark { 0.055 } else { 0.12 };
+            let part = (tone / own).min(1.0);
+            let over = ((tone - own) / (1.0 - own)).clamp(0.0, 1.0);
+            let face = |c: f32| {
+                let (face, over) = if dark {
+                    let face = (c * (1.0 - 0.25 * c) * 0.87 + 0.05 * colour / 0.055) * 0.98;
+                    (face, over.max(much))
+                } else {
+                    ((c * 0.75 + 0.15) * (0.45 + 0.55 * colour / 0.97), over)
+                };
+                let seen = c + (face - c) * part;
+                seen + (colour - seen) * over
+            };
+            let (black, white) = (face(0.0), face(1.0));
+            let tint = (1.0 - (white - black)).clamp(0.0, 1.0);
+            let luma = if tint > 0.001 { black / tint } else { 0.0 };
+            return BarVeil { opacity: 1.0, tint, luma };
+        }
+        let (_, [r, g, b, _]) = Self::frost(theme, look);
+        let luma = luma([r, g, b]);
+        let opacity = look.opacity();
         if captured {
-            let (material, [r, g, b, _]) = Self::glass_settings(theme);
-            BarVeil { opacity: 0.86, tint: material[1], luma: luma([r, g, b]) }
-        } else if theme.mode.is_dark() {
-            BarVeil { opacity: 0.62, tint: 1.0, luma: luma([0.11, 0.125, 0.155]) }
+            BarVeil { opacity: 1.0, tint: opacity, luma }
         } else {
-            BarVeil { opacity: 0.56, tint: 1.0, luma: luma([0.95, 0.965, 0.99]) }
+            BarVeil { opacity: 0.35 + 0.65 * opacity, tint: 1.0, luma }
         }
     }
 }
@@ -191,9 +243,18 @@ struct GpuMenuBarPresenter {
     capture: Option<DockCapture>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    target: ID3D11RenderTargetView,
+    /// `None` only while the surface is given another size.
+    target: Option<ID3D11RenderTargetView>,
     surface: DCompWindowSurface,
     program: Program,
+    /// The Dock's glass under the bar, once it has had any.
+    glass: Option<GlassPane>,
+    /// Puts the bar over it.
+    over: ID3D11BlendState,
+    /// What is behind, blurred far, once it has had to be.
+    blur: Option<GlassBlur>,
+    /// Goes up with every new backdrop.
+    backdrops: u32,
     luma_program: Program,
     luma_rt: ID3D11Texture2D,
     luma_rtv: ID3D11RenderTargetView,
@@ -213,6 +274,16 @@ struct GpuMenuBarPresenter {
     last_luma: Option<BackdropLuma>,
 }
 
+fn render_target(
+    device: &ID3D11Device,
+    surface: &DCompWindowSurface,
+) -> Result<ID3D11RenderTargetView> {
+    let mut target = None;
+    // SAFETY: A view of the surface's own buffer.
+    unsafe { device.CreateRenderTargetView(&surface.backbuffer()?, None, Some(&mut target))? };
+    target.ok_or(E_FAIL.into())
+}
+
 impl GpuMenuBarPresenter {
     fn new(
         ctx: &DCompContext,
@@ -227,12 +298,25 @@ impl GpuMenuBarPresenter {
         let luma_program =
             Program::from_shaders(device, vs, ps_luma, size_of::<MenuBarShaderConstants>() as u32)?;
         let overlay = Texture::new(device, size)?;
+        let mut over = None;
+        let mut blend = D3D11_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        // SAFETY: A valid description; the state is kept with the device's other resources.
+        unsafe { device.CreateBlendState(&blend, Some(&mut over))? };
+        let over = over.ok_or(E_FAIL)?;
         let surface = ctx
             .create_surface(hwnd, size.0, size.1, false)
             .ok_or(E_FAIL)?;
-        let mut target = None;
-        unsafe { device.CreateRenderTargetView(&surface.backbuffer()?, None, Some(&mut target))? };
-        let target = target.ok_or(E_FAIL)?;
+        let target = Some(render_target(device, &surface)?);
 
         let mut luma_rt = None;
         let mut luma_rtv = None;
@@ -279,6 +363,10 @@ impl GpuMenuBarPresenter {
             target,
             surface,
             program,
+            glass: None,
+            over,
+            blur: None,
+            backdrops: 0,
             luma_program,
             luma_rt: luma_rt.ok_or(E_FAIL)?,
             luma_rtv: luma_rtv.ok_or(E_FAIL)?,
@@ -294,6 +382,29 @@ impl GpuMenuBarPresenter {
             uploaded: None,
             last_luma: None,
         })
+    }
+
+    /// Draws on a window that is now at `rect`. What is known of the desktop stays, so nothing
+    /// blinks: more of it is asked for, where there is more to see.
+    fn resize(&mut self, rect: ScreenRect) -> Result<()> {
+        let size = (rect.width.max(1) as u32, rect.height.max(1) as u32);
+        // The surface's buffers are only let go of once nothing points to them.
+        self.target = None;
+        // SAFETY: This thread's own context.
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context.Flush();
+        }
+        if !self.surface.resize_if_needed(size.0, size.1) {
+            return Err(E_FAIL.into());
+        }
+        self.target = Some(render_target(&self.device, &self.surface)?);
+        self.overlay = Texture::new(&self.device, size)?;
+        self.rect = rect;
+        if let Some(capture) = &self.capture {
+            capture.request(rect, size);
+        }
+        Ok(())
     }
 
     /// Follows the desktop through `source` from now on. What is drawn stays until its first
@@ -379,6 +490,7 @@ impl GpuMenuBarPresenter {
         }
         backdrop.region = frame.region;
         backdrop.rotation = frame.rotation;
+        self.backdrops = self.backdrops.wrapping_add(1);
         Ok(true)
     }
 
@@ -491,11 +603,39 @@ impl GpuMenuBarPresenter {
         self.luma_stale || self.luma_pending.contains(&true)
     }
 
+    /// What is behind, blurred `dips` far, and its scale (`GlassBlur`): `None` when the few taps
+    /// the shaders take themselves are enough for that, or nothing of it is seen.
+    fn wide_blur(
+        &mut self,
+        dips: f32,
+        scale: f32,
+        shown: f32,
+    ) -> Option<(ID3D11ShaderResourceView, [f32; 2])> {
+        let crop = self.backdrop.as_ref().filter(|crop| !crop.region.is_empty())?;
+        if shown <= 0.002 || DockTheme::frost_of(dips) <= 0.0 {
+            return None;
+        }
+        if self.blur.as_ref().is_none_or(|blur| !blur.fits(crop.size)) {
+            self.blur = GlassBlur::new(&self.device, crop.size).ok();
+        }
+        let blur = self.blur.as_mut()?;
+        let (w, h) = (crop.region.width as u32, crop.region.height as u32);
+        let backdrop = Backdrop {
+            view: &crop.texture.view,
+            size: crop.size,
+            used: if crop.rotation % 2 == 1 { (h, w) } else { (w, h) },
+            turn: self.backdrops,
+        };
+        Some((blur.of(&self.context, &backdrop, dips * scale), blur.scale()))
+    }
+
     fn present(
         &mut self,
         fg_pixels: Option<&[u32]>,
         mut constants: MenuBarShaderConstants,
+        glass: Option<PaneLook<'_>>,
     ) -> Result<()> {
+        let target = self.target.clone().ok_or(E_FAIL)?;
         if let Some(pixels) = fg_pixels {
             unsafe {
                 self.context.UpdateSubresource(
@@ -524,6 +664,20 @@ impl GpuMenuBarPresenter {
         } else {
             constants.sampling[3] = 0.0;
         }
+        if glass.is_some() && self.glass.is_none() {
+            self.glass = GlassPane::new(&self.device).ok();
+        }
+        let scale = constants.canvas[2];
+        let dips = glass.as_ref().map_or(constants.material[0], PaneLook::blur_dips);
+        let wide = self.wide_blur(dips, scale, constants.canvas[3]);
+        if let Some((_, [x, y])) = &wide {
+            constants.material[3] = DockTheme::frost_of(dips);
+            constants.plate_fx[2] = *x;
+            constants.plate_fx[3] = *y;
+        }
+        let pane = self.glass.as_mut().zip(glass);
+        constants.plate_fx[1] = f32::from(u8::from(pane.is_some()));
+        let under = pane.is_some();
 
         unsafe {
             if self.uploaded != Some(constants) {
@@ -543,8 +697,19 @@ impl GpuMenuBarPresenter {
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
+            if let Some((pane, look)) = pane {
+                let seen = self.backdrop.as_ref().filter(|_| constants.sampling[3] > 0.5);
+                let seen = seen.map(|behind| PaneDesktop {
+                    view: &behind.texture.view,
+                    crop: constants.crop,
+                    sampling: constants.sampling,
+                    wide: wide.as_ref().map(|(view, scale)| (view, *scale)),
+                });
+                pane.draw(&self.context, &target, look, seen);
+                self.context.OMSetBlendState(&self.over, None, u32::MAX);
+            }
             self.context
-                .OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+                .OMSetRenderTargets(Some(&[Some(target)]), None);
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.program.vertex, None);
@@ -558,10 +723,14 @@ impl GpuMenuBarPresenter {
                 Some(&[
                     self.backdrop.as_ref().map(|c| c.texture.view.clone()),
                     Some(self.overlay.view.clone()),
+                    wide.map(|(view, _)| view),
                 ]),
             );
             self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context.PSSetShaderResources(0, Some(&[None, None, None]));
+            if under {
+                self.context.OMSetBlendState(None, None, u32::MAX);
+            }
             self.context.OMSetRenderTargets(None, None);
         }
         self.surface.present_gpu()
@@ -885,7 +1054,9 @@ unsafe extern "system" fn menubar_wnd_proc(
 /// One monitor's top menu bar instance.
 pub struct MonitorMenuBar {
     pub monitor: MonitorEntry,
+    /// The strip it has to itself at the top of its display.
     pub rect: ScreenRect,
+    look: MenuBarLook,
     pub layout: MenuBarLayout,
     pub ui: MenuBarUiState,
     /// The app in front on this bar's display, whose name and menus it shows.
@@ -909,8 +1080,11 @@ pub struct MonitorMenuBar {
     last_cpu_ink_quant: u8,
     last_offset_y: i32,
     fullscreen_active: bool,
+    /// A window is at the top of its display.
+    window_under: bool,
     peek_dwell_start: Option<Instant>,
-    peeking_fullscreen: bool,
+    /// Hidden, but for the pointer that called it.
+    peeking: bool,
     live_kind: Option<MenuBarLiveKind>,
     now_playing_active: bool,
 }
@@ -922,10 +1096,11 @@ impl MonitorMenuBar {
         notify_hwnd: HWND,
         dcomp_ctx: Option<&Rc<DCompContext>>,
         register_appbar: bool,
+        look: MenuBarLook,
     ) -> Option<Self> {
         ensure_bar_window_class();
         let sr = monitor.metrics.screen_rect;
-        let bar_h = (MENU_BAR_HEIGHT_DIP * monitor.metrics.dpi_scale).round() as i32;
+        let bar_h = (menu_bar_strip_dip(look.shape) * monitor.metrics.dpi_scale).round() as i32;
         let rect = ScreenRect::new(sr.x, sr.y, sr.width.max(320), bar_h.max(22));
         let use_gpu = dcomp_ctx.is_some();
 
@@ -1008,8 +1183,13 @@ impl MonitorMenuBar {
         Some(Self {
             monitor,
             rect,
+            look,
             layout: MenuBarLayout::default(),
-            ui: MenuBarUiState::new(monitor.is_primary),
+            ui: {
+                let mut ui = MenuBarUiState::new(monitor.is_primary);
+                ui.set_look(look);
+                ui
+            },
             active_app: ActiveAppInfo::default(),
             front_window: None,
             hwnd,
@@ -1034,11 +1214,32 @@ impl MonitorMenuBar {
             last_cpu_ink_quant: 255,
             last_offset_y: 0,
             fullscreen_active: false,
+            window_under: false,
             peek_dwell_start: None,
-            peeking_fullscreen: false,
+            peeking: false,
             live_kind: None,
             now_playing_active: false,
         })
+    }
+
+    /// Takes another shape where it is. Laid out and drawn next, it is never gone meanwhile, and
+    /// neither is the strip it keeps windows out of. `false` when it could not.
+    fn reshape(&mut self, shape: MenuBarShape) -> bool {
+        let scale = self.monitor.metrics.dpi_scale;
+        self.look.shape = shape;
+        self.rect.height = ((menu_bar_strip_dip(shape) * scale).round() as i32).max(22);
+        // Its window follows as it is drawn.
+        self.last_offset_y = i32::MIN;
+        self.fg_dirty = true;
+        if let Some(gpu) = &mut self.gpu {
+            if gpu.resize(self.rect).is_err() {
+                return false;
+            }
+        } else if self.cpu.is_some() {
+            self.cpu = CpuLayeredBar::new(self.rect.width as u32, self.rect.height as u32);
+        }
+        self.reassert_appbar();
+        true
     }
 
     /// A refresh of the bar's own display (`clock`): moves it on, until it is at rest.
@@ -1171,9 +1372,13 @@ impl MonitorMenuBar {
         let np_pill = cfg.show_now_playing.then_some(now_playing).flatten();
         self.now_playing_active = np_pill.is_some_and(|p| p.playing);
         let np_text = np_pill.map(|p| p.label.as_str());
+        self.look = cfg.look;
+        self.ui.set_look(cfg.look);
+        let (width, height) = (self.rect.width as f32, self.rect.height as f32);
+        let plate = menu_bar_plate(self.look.shape, width, self.monitor.metrics.dpi_scale);
         let fonts = &self.fonts;
         self.layout = MenuBarLayout::compute(
-            self.rect.width as f32,
+            plate.width,
             self.monitor.metrics.dpi_scale,
             lang,
             &self.active_app.display_name,
@@ -1185,7 +1390,8 @@ impl MonitorMenuBar {
             np_text,
             clock_text,
             |text, bold| fonts.measure_width(text, bold),
-        );
+        )
+        .placed(plate, width, height);
         self.fg_dirty = true;
     }
 
@@ -1216,7 +1422,7 @@ impl MonitorMenuBar {
         };
 
         let s = self.monitor.metrics.dpi_scale;
-        let cy = (self.rect.height as f32) * 0.5;
+        let cy = self.layout.plate.center_y();
         let cy_i = cy.round() as i32;
 
         for slot in &self.layout.slots {
@@ -1485,7 +1691,8 @@ impl MonitorMenuBar {
             .and_then(|gpu| gpu.backdrop.as_ref())
             .is_some_and(|backdrop| !backdrop.region.is_empty());
         let dark_ink = self.ui.dark_ink_target;
-        self.ui.set_veil(MenuBarShaderConstants::veil(theme, captured));
+        let theme = &bar_theme(theme, &self.look);
+        self.ui.set_veil(MenuBarShaderConstants::veil(theme, &self.look, captured));
         if self.ui.dark_ink_target != dark_ink {
             // Another theme, and another ink with it.
             match &self.clock {
@@ -1532,7 +1739,21 @@ impl MonitorMenuBar {
         };
 
         if let Some(gpu) = &mut self.gpu {
-            let (material, tint) = MenuBarShaderConstants::glass_settings(theme);
+            let (material, tint) = MenuBarShaderConstants::frost(theme, &self.look);
+            let scale = self.monitor.metrics.dpi_scale;
+            let shape = pane_shape(self.look.shape, self.layout.plate, scale);
+            let frost = self.ui.frost_mix.value.clamp(0.0, 1.0);
+            let behind = gpu.last_luma.map_or(0.5, |luma| (luma.darker + luma.lighter) * 0.5);
+            let glassy = self.look.style == MenuBarStyle::LiquidGlass && frost > 0.002;
+            let glass = glassy.then(|| PaneLook {
+                shape,
+                theme,
+                scale,
+                tone: self.look.glass_tone(theme.tint_level),
+                blur: self.look.blur_scale(),
+                shown: frost,
+                ambient: behind,
+            });
             let constants = MenuBarShaderConstants {
                 canvas: [
                     self.rect.width as f32,
@@ -1551,8 +1772,10 @@ impl MonitorMenuBar {
                 sampling: [0.0; 4],
                 material,
                 tint,
+                plate: [shape.center.x, shape.center.y, shape.half_size.x, shape.half_size.y],
+                plate_fx: [shape.corner_radius, 0.0, 0.0, 0.0],
             };
-            let _ = gpu.present(if need_upload { Some(&self.fg_buf) } else { None }, constants);
+            let _ = gpu.present(need_upload.then_some(&self.fg_buf[..]), constants, glass);
             return;
         }
 
@@ -1565,12 +1788,19 @@ impl MonitorMenuBar {
             }
             let frost = self.ui.frost_mix.value.clamp(0.0, 1.0);
             if frost > 0.01 {
-                let (br, bg_c, bb, ba) = if theme.mode.is_dark() {
-                    (26u8, 30u8, 38u8, (175.0 * frost) as u8)
-                } else {
-                    (244u8, 247u8, 252u8, (170.0 * frost) as u8)
-                };
-                self.comp_buf.fill(premul_argb(br, bg_c, bb, ba));
+                // No blur and no glass here: its colour, as opaque as reads over anything.
+                let [r, g, b, _] = MenuPalette::for_dock_theme(theme).tint;
+                let byte = |part: f32| (part.clamp(0.0, 1.0) * 255.0).round();
+                let alpha = byte((0.35 + 0.65 * self.look.opacity()) * frost);
+                let plate = self.layout.plate;
+                let radius = pane_shape(self.look.shape, plate, 1.0).corner_radius;
+                for (i, px) in self.comp_buf.iter_mut().enumerate() {
+                    let (x, y) = ((i % bw) as f32 + 0.5, (i / bw) as f32 + 0.5);
+                    let from = (x - plate.center_x(), y - plate.center_y());
+                    let d = sd_rounded_box(from.0, from.1, plate.width * 0.5, plate.height * 0.5, radius);
+                    let cover = (0.5 - d).clamp(0.0, 1.0);
+                    *px = premul_argb(byte(r) as u8, byte(g) as u8, byte(b) as u8, (alpha * cover) as u8);
+                }
             } else {
                 self.comp_buf.fill(0);
             }
@@ -1659,65 +1889,85 @@ impl MonitorMenuBar {
     pub fn update_window_context(
         &mut self,
         ctx: MonitorWindowContext,
-        auto_hide_fullscreen: bool,
+        cfg: &MenuBarConfig,
         has_open_menu: bool,
     ) {
         self.fullscreen_active = ctx.fullscreen_active;
+        self.window_under = ctx.top_window_touching;
         self.ui.set_window_touching_top(ctx.top_window_touching);
-        let cursor = if auto_hide_fullscreen && ctx.fullscreen_active && !has_open_menu {
+        let cursor = if self.is_to_hide(cfg) && !has_open_menu {
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
         } else {
             None
         };
-        self.apply_fullscreen_peek(cursor, Instant::now(), auto_hide_fullscreen, has_open_menu);
+        self.apply_hiding(cursor, Instant::now(), cfg, has_open_menu);
     }
 
-    /// Lightweight cursor-only fullscreen top-peek check (zero `EnumWindows` / DWM ALPC).
+    /// Whether it is to be away now, but for a menu or the pointer that keeps it.
+    fn is_to_hide(&self, cfg: &MenuBarConfig) -> bool {
+        cfg.hide_mode().hides(self.fullscreen_active, self.window_under)
+    }
+
+    /// Takes, or gives back, the strip at the top of the display that windows are kept out of.
+    fn keep_place(&mut self, keep: bool) {
+        if keep && self.appbar.is_none() {
+            let screen = self.monitor.metrics.screen_rect;
+            self.appbar = Some(TopBarAppBarGuard::register(self.hwnd, screen, self.rect.height));
+        } else if !keep {
+            self.appbar = None;
+        }
+    }
+
+    /// Lightweight cursor-only check for a hidden bar (zero `EnumWindows` / DWM ALPC).
     /// Returns `true` when this bar is animating and needs VSync ticks.
-    pub fn poll_fullscreen_peek(
+    fn poll_peek(
         &mut self,
         cursor: Option<(i32, i32)>,
         now: Instant,
-        auto_hide_fullscreen: bool,
+        cfg: &MenuBarConfig,
         has_open_menu: bool,
     ) -> bool {
-        self.apply_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu);
+        self.apply_hiding(cursor, now, cfg, has_open_menu);
         self.ui.is_animating()
     }
 
-    fn apply_fullscreen_peek(
+    fn apply_hiding(
         &mut self,
         cursor: Option<(i32, i32)>,
         now: Instant,
-        auto_hide_fullscreen: bool,
+        cfg: &MenuBarConfig,
         has_open_menu: bool,
     ) {
-        let want_hide = auto_hide_fullscreen && self.fullscreen_active && !has_open_menu;
-        if want_hide {
-            let hidden = step_fullscreen_peek(
+        let to_hide = self.is_to_hide(cfg);
+        if to_hide && !has_open_menu {
+            let hidden = step_peek(
                 self.rect,
                 cursor,
                 now,
+                Duration::from_millis(u64::from(cfg.reveal_delay_ms)),
                 &mut self.peek_dwell_start,
-                &mut self.peeking_fullscreen,
+                &mut self.peeking,
             );
-            self.ui.set_hidden_for_fullscreen(hidden);
+            self.ui.set_hidden(hidden);
         } else {
             self.peek_dwell_start = None;
-            self.peeking_fullscreen = false;
-            self.ui.set_hidden_for_fullscreen(false);
+            // Its menu closed, it stays as long as the pointer is still on it.
+            self.peeking = to_hide;
+            self.ui.set_hidden(false);
         }
         self.sync_capture_pace();
     }
 }
 
-/// Pure fullscreen top-edge peek state transition for a single monitor's bar.
+/// Pure top-edge peek state transition for a single monitor's hidden bar, which comes once the
+/// pointer has been at the edge for `delay`.
 /// Returns `true` while the bar should remain hidden (`!peeking`).
-fn step_fullscreen_peek(
+fn step_peek(
     rect: ScreenRect,
     cursor: Option<(i32, i32)>,
     now: Instant,
+    delay: Duration,
     dwell_start: &mut Option<Instant>,
     peeking: &mut bool,
 ) -> bool {
@@ -1725,7 +1975,7 @@ fn step_fullscreen_peek(
         let in_monitor_x = px >= rect.x && px < rect.right();
         if in_monitor_x && py <= rect.y + 2 {
             let start = *dwell_start.get_or_insert(now);
-            if now.saturating_duration_since(start) >= Duration::from_millis(220) {
+            if now.saturating_duration_since(start) >= delay {
                 *peeking = true;
             }
         } else if in_monitor_x && py <= rect.bottom() + 14 && *peeking {
@@ -1758,6 +2008,25 @@ impl Drop for MonitorMenuBar {
             let _ = unsafe { Box::from_raw(self.tag_ptr) };
             self.tag_ptr = std::ptr::null_mut();
         }
+    }
+}
+
+/// The shape of what the bar at `plate` is made of. One attached reaches past the display on every
+/// side but its foot, so that its edge is seen only there.
+fn pane_shape(shape: MenuBarShape, plate: RectF, scale: f32) -> GlassShape {
+    let past = match shape {
+        MenuBarShape::Attached => 96.0 * scale,
+        MenuBarShape::Floating => 0.0,
+    };
+    let half_size = Vec2::new(plate.width * 0.5 + past, (plate.height + past) * 0.5);
+    GlassShape {
+        center: Vec2::new(plate.center_x(), plate.bottom() - half_size.y),
+        half_size,
+        corner_radius: match shape {
+            MenuBarShape::Attached => 0.0,
+            MenuBarShape::Floating => half_size.y,
+        },
+        exponent: 2.0,
     }
 }
 
@@ -1829,6 +2098,12 @@ impl TopMenuBarHost {
         self.bars.clear();
     }
 
+    /// Gives every bar another shape, to be laid out and drawn next. `false` when one could not
+    /// take it: they are to be made anew.
+    pub fn reshape(&mut self, shape: MenuBarShape) -> bool {
+        self.bars.iter_mut().all(|bar| bar.reshape(shape))
+    }
+
     /// A bar on each of `monitors` that has one, with no capture behind its glass yet
     /// (`MonitorMenuBar::share_capture`, `start_capture`).
     pub fn rebuild_monitors(
@@ -1852,7 +2127,8 @@ impl TopMenuBarHost {
                 idx,
                 notify_hwnd,
                 dcomp_ctx,
-                register_appbar,
+                register_appbar && cfg.hide_mode().keeps_its_place(),
+                cfg.look,
             ) {
                 self.bars.push(bar);
             }
@@ -2003,25 +2279,29 @@ impl TopMenuBarHost {
         }
     }
 
-    pub fn any_fullscreen_active(&self) -> bool {
+    /// Whether any bar is hidden, or to be: where the pointer is matters to it.
+    pub fn any_hiding(&self, cfg: &MenuBarConfig) -> bool {
         self.bars
             .iter()
-            .any(|b| b.fullscreen_active || b.ui.hide_fraction.target > 0.5 || b.peeking_fullscreen)
+            .any(|b| b.is_to_hide(cfg) || b.ui.hide_fraction.target > 0.5 || b.peeking)
     }
 
-    /// Lightweight cursor-only check for fullscreen top-edge peek across all bars.
+    /// Whether the bars keep windows out of their strips (`MenuBarHideMode::keeps_its_place`).
+    pub fn keep_place(&mut self, keep: bool) {
+        for bar in &mut self.bars {
+            bar.keep_place(keep);
+        }
+    }
+
+    /// Lightweight cursor-only check for the top-edge peek across all bars.
     /// Avoids calling `EnumWindows` / `DwmGetWindowAttribute` on the 10 Hz heartbeat timer.
-    pub fn poll_fullscreen_peek(
-        &mut self,
-        auto_hide_fullscreen: bool,
-        has_open_menu: bool,
-    ) -> bool {
+    pub fn poll_peek(&mut self, cfg: &MenuBarConfig, has_open_menu: bool) -> bool {
         let mut pt = POINT::default();
         let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
         let now = Instant::now();
         let mut needs_anim = false;
         for bar in &mut self.bars {
-            if bar.poll_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu) {
+            if bar.poll_peek(cursor, now, cfg, has_open_menu) {
                 needs_anim = true;
             }
         }
@@ -2053,11 +2333,11 @@ mod tests {
         settle(&mut ui);
         assert_eq!(capture_pace(&ui), CapturePace::Slow);
         ui.set_window_touching_top(true);
-        ui.set_hidden_for_fullscreen(true);
+        ui.set_hidden(true);
         assert_eq!(capture_pace(&ui), CapturePace::Live, "still sliding away");
         settle(&mut ui);
         assert_eq!(capture_pace(&ui), CapturePace::Asleep);
-        ui.set_hidden_for_fullscreen(false);
+        ui.set_hidden(false);
         assert_eq!(capture_pace(&ui), CapturePace::Live, "as it starts to come back");
     }
 
@@ -2080,11 +2360,71 @@ mod tests {
             let theme = theme.with_appearance(appearance, dark);
             for captured in [true, false] {
                 let mut ui = MenuBarUiState::new(true);
-                ui.set_veil(MenuBarShaderConstants::veil(&theme, captured));
+                let mut look = MenuBarLook::default();
+                look.set_opacity(0.8);
+                ui.set_look(look);
+                ui.set_veil(MenuBarShaderConstants::veil(&theme, &look, captured));
                 ui.update_backdrop_luminance(BackdropLuma { darker: 0.45, lighter: 0.59 });
                 ui.set_window_touching_top(true);
                 assert_eq!(ui.dark_ink_target, dark_ink, "{:?} {level} {captured}", theme.mode);
             }
+        }
+    }
+
+    /// Glass is told by what is seen through it: the ink turns with the desktop behind it, and
+    /// with enough colour on it, with that alone.
+    #[test]
+    fn ink_over_glass_goes_by_what_is_behind_until_its_colour_covers_it() {
+        let ink = |theme: &DockTheme, opacity: f32, behind: f32| {
+            let mut look = MenuBarLook { style: MenuBarStyle::LiquidGlass, ..Default::default() };
+            look.set_opacity(opacity);
+            let mut ui = MenuBarUiState::new(true);
+            ui.set_look(look);
+            ui.set_veil(MenuBarShaderConstants::veil(theme, &look, true));
+            ui.update_backdrop_luminance(BackdropLuma { darker: behind, lighter: behind });
+            ui.set_window_touching_top(true);
+            ui.dark_ink_target
+        };
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            assert!(!ink(&theme, 0.35, 0.05), "light words over a dark desktop");
+            let dark = theme.mode.is_dark();
+            for behind in [0.0, 0.5, 1.0] {
+                assert_eq!(ink(&theme, 1.0, behind), !dark, "its own colour alone, {behind}");
+            }
+        }
+        assert!(ink(&DockTheme::light(), 0.35, 0.95), "dark words over a light one");
+    }
+
+    #[test]
+    fn the_bar_takes_its_own_tone_and_colour_or_the_docks() {
+        let dock = DockTheme::light();
+        assert_eq!(bar_theme(&dock, &MenuBarLook::default()), dock);
+        let look = MenuBarLook {
+            tone: MenuBarTone::Dark,
+            tint: Some(shell_core::AccentColor::Green),
+            ..Default::default()
+        };
+        let own = bar_theme(&dock, &look);
+        assert!(own.mode.is_dark());
+        assert_eq!(own.glass.tint_color, shell_core::AccentColor::Green);
+        assert_eq!(own.glass.refraction_strength, dock.glass.refraction_strength);
+    }
+
+    /// Attached, its glass ends past the display but at its foot; floating, all around it.
+    #[test]
+    fn only_the_foot_of_an_attached_bar_has_an_edge() {
+        for scale in [1.0, 2.0] {
+            let edges = |shape| {
+                let plate = menu_bar_plate(shape, 1920.0 * scale, scale);
+                let pane = pane_shape(shape, plate, scale);
+                let (c, h) = (pane.center, pane.half_size);
+                (plate, [c.x - h.x, c.y - h.y, c.x + h.x, c.y + h.y])
+            };
+            let (plate, [left, top, right, bottom]) = edges(MenuBarShape::Attached);
+            assert!(left < -40.0 && top < -40.0 && right > plate.right() + 40.0);
+            assert_eq!(bottom, plate.bottom());
+            let (plate, sides) = edges(MenuBarShape::Floating);
+            assert_eq!(sides, [plate.x, plate.y, plate.right(), plate.bottom()]);
         }
     }
 
@@ -2098,46 +2438,49 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_peek_dwells_keeps_open_and_hides_again() {
+    fn a_hidden_bar_waits_for_the_pointer_stays_under_it_and_hides_again() {
+        const DELAY: Duration = Duration::from_millis(220);
         let bar = ScreenRect::new(0, 0, 1920, 28);
         let t0 = Instant::now();
         let mut dwell = None;
         let mut peeking = false;
 
         // Cursor away from top edge: stays hidden, no dwell armed.
-        assert!(step_fullscreen_peek(bar, Some((500, 300)), t0, &mut dwell, &mut peeking));
+        assert!(step_peek(bar, Some((500, 300)), t0, DELAY, &mut dwell, &mut peeking));
         assert!(dwell.is_none());
         assert!(!peeking);
 
         // Cursor hits top edge: starts dwell, still hidden until 220 ms pass.
-        assert!(step_fullscreen_peek(bar, Some((500, 1)), t0, &mut dwell, &mut peeking));
+        assert!(step_peek(bar, Some((500, 1)), t0, DELAY, &mut dwell, &mut peeking));
         assert_eq!(dwell, Some(t0));
         assert!(!peeking);
 
         let t_early = t0 + Duration::from_millis(150);
-        assert!(step_fullscreen_peek(bar, Some((500, 2)), t_early, &mut dwell, &mut peeking));
+        assert!(step_peek(bar, Some((500, 2)), t_early, DELAY, &mut dwell, &mut peeking));
         assert!(!peeking);
 
         // Past 220 ms dwell: bar peeks open (`hidden == false`).
         let t_open = t0 + Duration::from_millis(230);
-        assert!(!step_fullscreen_peek(bar, Some((500, 0)), t_open, &mut dwell, &mut peeking));
+        assert!(!step_peek(bar, Some((500, 0)), t_open, DELAY, &mut dwell, &mut peeking));
         assert!(peeking);
 
         // Moving down inside the bar keeps it peeking open.
-        assert!(!step_fullscreen_peek(
+        assert!(!step_peek(
             bar,
             Some((500, 40)),
             t_open + Duration::from_millis(50),
+            DELAY,
             &mut dwell,
             &mut peeking
         ));
         assert!(peeking);
 
         // Moving below bar + 14 px hysteresis (or to another monitor) hides again.
-        assert!(step_fullscreen_peek(
+        assert!(step_peek(
             bar,
             Some((500, 60)),
             t_open + Duration::from_millis(100),
+            DELAY,
             &mut dwell,
             &mut peeking
         ));
@@ -2145,7 +2488,7 @@ mod tests {
         assert!(dwell.is_none());
 
         // Missing cursor hides cleanly.
-        assert!(step_fullscreen_peek(bar, None, t_open, &mut dwell, &mut peeking));
+        assert!(step_peek(bar, None, t_open, DELAY, &mut dwell, &mut peeking));
         assert!(!peeking);
     }
 }

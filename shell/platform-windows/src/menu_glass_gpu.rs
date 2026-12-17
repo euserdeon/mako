@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC,
     D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Threading::{
@@ -516,6 +516,15 @@ impl MenuMaterial {
         self
     }
 
+    /// Glass of this tone (`0..=1`) that blurs `blur` times as far, drawn `shown` (`0..=1`) over
+    /// something as light as `ambient`. After `with_dock_pill`.
+    fn with_tone(mut self, tone: f32, blur: f32, shown: f32, ambient: f32) -> Self {
+        self.dock_pill[2] *= blur;
+        self.dock_pill[3] = tone;
+        self.morph_fx = [shown, 1.0, 0.0, 0.0];
+        self.with_ambient(ambient)
+    }
+
     /// How far what is behind is to be blurred, when it is to be at all.
     fn wants_blur(&self) -> Option<f32> {
         let any = self.frost[0] > 0.0 || self.frost[1] > 0.0 || self.material[2] > 0.0;
@@ -564,6 +573,98 @@ impl MenuMaterial {
             ..Self::default()
         }
         .with_dock_glass(theme, scale)
+    }
+}
+
+/// What a pane of the Dock's glass looks like ([`GlassPane`]).
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLook<'a> {
+    pub(crate) shape: GlassShape,
+    pub(crate) theme: &'a DockTheme,
+    pub(crate) scale: f32,
+    pub(crate) tone: f32,
+    /// How many times as far as the Dock's it blurs.
+    pub(crate) blur: f32,
+    pub(crate) shown: f32,
+    pub(crate) ambient: f32,
+}
+
+impl PaneLook<'_> {
+    /// How far it blurs: a deviation, in DIPs.
+    pub(crate) fn blur_dips(&self) -> f32 {
+        self.theme.soft_dips() * self.blur
+    }
+}
+
+/// What is behind a pane, and where that is in its window (`menu_glass.hlsl`'s `crop` and
+/// `sampling`).
+pub(crate) struct PaneDesktop<'a> {
+    pub(crate) view: &'a ID3D11ShaderResourceView,
+    pub(crate) crop: [f32; 4],
+    pub(crate) sampling: [f32; 4],
+    /// The same blurred as far as the pane blurs (`GlassBlur`), and its scale.
+    pub(crate) wide: Option<(&'a ID3D11ShaderResourceView, [f32; 2])>,
+}
+
+/// A pane of the Dock's glass drawn under something that draws the rest of its window itself
+/// (the menu bar), with the desktop it has.
+pub(crate) struct GlassPane {
+    program: Program,
+    uploaded: Option<MenuMaterial>,
+}
+
+impl GlassPane {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
+        let (vs, ps) = menu_shaders()?;
+        let program = Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)?;
+        Ok(Self { program, uploaded: None })
+    }
+
+    /// Draws it over all of `target`, whose viewport is set.
+    pub(crate) fn draw(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        target: &ID3D11RenderTargetView,
+        look: PaneLook<'_>,
+        desktop: Option<PaneDesktop<'_>>,
+    ) {
+        let palette = MenuPalette::for_dock_theme(look.theme);
+        let none = [0.0; 4];
+        let mut material = MenuMaterial::new(
+            look.shape, none, none, none, none, [0.0; 2], look.scale, look.theme, &palette,
+        )
+        .with_dock_pill(look.theme, look.scale)
+        .with_tone(look.tone, look.blur, look.shown, look.ambient);
+        material.material[2] = 0.0;
+        if let Some(desktop) = &desktop {
+            material.crop = desktop.crop;
+            material.sampling = desktop.sampling;
+            if let Some((_, [x, y])) = desktop.wide {
+                // Its own few taps are enough for a slight blur alone.
+                material.material[2] = DockTheme::frost_of(look.blur_dips());
+                material.page_fx[3] = look.blur_dips() * look.scale;
+                material.frost = [0.0, 0.0, x, y];
+            }
+        }
+        // SAFETY: The immediate context and these resources are used on the bar's thread alone.
+        unsafe {
+            if self.uploaded != Some(material) {
+                let constants = (&raw const material).cast();
+                context.UpdateSubresource(&self.program.constants, 0, None, constants, 0, 0);
+                self.uploaded = Some(material);
+            }
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            let seen = desktop.as_ref().map(|desktop| desktop.view.clone());
+            let wide = desktop.as_ref().and_then(|desktop| desktop.wide).map(|(view, _)| view.clone());
+            context.PSSetShaderResources(0, Some(&[seen, None, wide, None]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+        }
     }
 }
 

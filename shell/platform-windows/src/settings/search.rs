@@ -28,7 +28,7 @@ fn page_icon(page: Page) -> (SidebarGlyph, u32) {
     match page {
         Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
-        Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        Page::DesktopDock | Page::WindowButtons => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
         Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
         Page::Desktop => (SidebarGlyph::Desktop, 0xFF_34AADC),
         Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
@@ -264,6 +264,12 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.window_buttons_left,
         extras: &[|t| t.window_buttons, |t| t.window_buttons_left_hint],
     },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Open(Page::WindowButtons)),
+        title: |t| t.window_buttons_apps,
+        extras: &[|t| t.window_buttons, |t| t.window_buttons_apps_listed],
+    },
     // Launcher
     IndexedItem {
         page: Page::Launcher,
@@ -338,6 +344,54 @@ const INDEX: &[IndexedItem] = &[
         extras: &[|t| t.launcher, |t| t.reset, |t| t.launcher_reset_hint],
     },
     // Menu Bar & Spotlight
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Slider(SliderId::MenuBarRevealDelay)),
+        title: |t| t.menu_bar_reveal_delay,
+        extras: &[|t| t.menu_bar, |t| t.hide_menu_bar, |t| t.instant],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarStyle)),
+        title: |t| t.menu_bar_style,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look, |t| t.menu_bar_clear, |t| t.menu_bar_frosted, |t| t.liquid_glass],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarShape)),
+        title: |t| t.menu_bar_shape,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look, |t| t.menu_bar_attached, |t| t.menu_bar_floating],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarBackground)),
+        title: |t| t.menu_bar_background,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look, |t| t.menu_bar_with_window],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Slider(SliderId::MenuBarOpacity)),
+        title: |t| t.menu_bar_opacity,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look, |t| t.menu_bar_clear],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Slider(SliderId::MenuBarBlur)),
+        title: |t| t.blur,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarTint)),
+        title: |t| t.menu_bar_tint,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarTone)),
+        title: |t| t.menu_bar_tone,
+        extras: &[|t| t.menu_bar, |t| t.menu_bar_look, |t| t.light, |t| t.dark],
+    },
     IndexedItem {
         page: Page::MenuBar,
         control: Some(Control::MenuBarShow),

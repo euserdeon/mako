@@ -10,7 +10,7 @@
 //!   fullscreen auto-hide slide.
 
 use shell_core::{
-    Language, MAX_PINNED_TRAY_BAR_ICONS, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
+    Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarLook, MenuBarShape, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
     ui_strings,
 };
 use tidal_glass::math::{Spring1D, SpringParams};
@@ -19,6 +19,32 @@ use crate::dock_layout::RectF;
 
 /// Canonical logical height of the Mako top menu bar in DIPs.
 pub const MENU_BAR_HEIGHT_DIP: f32 = 28.0;
+
+/// How far a floating bar is from the top of the display and from what is below it, in DIPs.
+const FLOAT_GAP_DIP: f32 = 4.0;
+/// How far its ends are from the sides of the display, in DIPs.
+const FLOAT_SIDE_DIP: f32 = 8.0;
+
+/// How tall the strip is that the bar has to itself at the top of the display, in DIPs: a floating
+/// one has room above and below it.
+pub fn menu_bar_strip_dip(shape: MenuBarShape) -> f32 {
+    match shape {
+        MenuBarShape::Attached => MENU_BAR_HEIGHT_DIP,
+        MenuBarShape::Floating => MENU_BAR_HEIGHT_DIP + 2.0 * FLOAT_GAP_DIP,
+    }
+}
+
+/// The bar itself within that strip, `width` pixels wide, at `scale`.
+pub fn menu_bar_plate(shape: MenuBarShape, width: f32, scale: f32) -> RectF {
+    let height = (MENU_BAR_HEIGHT_DIP * scale).round();
+    match shape {
+        MenuBarShape::Attached => RectF::new(0.0, 0.0, width, height),
+        MenuBarShape::Floating => {
+            let side = (FLOAT_SIDE_DIP * scale).round();
+            RectF::new(side, (FLOAT_GAP_DIP * scale).round(), width - 2.0 * side, height)
+        }
+    }
+}
 
 /// Outer horizontal edge margin in DIPs.
 pub const MENU_BAR_EDGE_PAD_DIP: f32 = 10.0;
@@ -87,6 +113,8 @@ pub struct MenuBarLayout {
     pub height: f32,
     pub dpi_scale: f32,
     pub slots: Vec<MenuBarSlot>,
+    /// The bar itself: all of it but for the room around a floating one.
+    pub plate: RectF,
 }
 
 impl MenuBarLayout {
@@ -358,7 +386,21 @@ impl MenuBarLayout {
             height,
             dpi_scale: s,
             slots,
+            plate: RectF::new(0.0, 0.0, width_px, height),
         }
+    }
+
+    /// Laid out for a bar as wide as `plate`, it is put where `plate` is in its strip, which is
+    /// `width` by `height`.
+    pub fn placed(mut self, plate: RectF, width: f32, height: f32) -> Self {
+        for slot in &mut self.slots {
+            slot.rect.x += plate.x;
+            slot.rect.y += plate.y;
+        }
+        self.plate = plate;
+        self.width = width;
+        self.height = height;
+        self
     }
 
     /// Hit-tests local bar coordinates `(lx, ly)` against interactive item slots.
@@ -438,6 +480,9 @@ pub struct MenuBarUiState {
 
     // Contextual surface frost (0.0 = airy transparent over wallpaper, 1.0 = subtle frosted veil)
     pub frost_mix: Spring1D,
+    /// A window is right under the bar.
+    window_under: bool,
+    look: MenuBarLook,
 
     // Adaptive ink polarity (0.0 = luminous white ink, 1.0 = deep dark ink)
     pub dark_ink_target: bool,
@@ -445,7 +490,7 @@ pub struct MenuBarUiState {
     backdrop: Option<BackdropLuma>,
     veil: BarVeil,
 
-    // Fullscreen auto-hide slide (0.0 = visible, 1.0 = hidden above top edge)
+    // Auto-hide slide (0.0 = visible, 1.0 = hidden above top edge)
     pub hide_fraction: Spring1D,
 
     // Secondary monitor dimming (1.0 = full crispness, 0.72 = subtly quieter secondary bar)
@@ -478,6 +523,8 @@ impl MenuBarUiState {
             pill_alpha: Spring1D::new(0.0),
             pill_initialized: false,
             frost_mix: Spring1D::new(0.0),
+            window_under: false,
+            look: MenuBarLook::default(),
             dark_ink_target: false,
             ink_darkness: Spring1D::new(0.0),
             backdrop: None,
@@ -524,15 +571,26 @@ impl MenuBarUiState {
 
     /// Updates contextual frost target (`true` when a maximized or top-touching window sits below).
     pub fn set_window_touching_top(&mut self, touching: bool) {
-        let target = if touching { 1.0 } else { 0.0 };
+        self.window_under = touching;
+        self.follow_look();
+    }
+
+    /// The look chosen in Settings: what the bar is made of comes or goes with it.
+    pub fn set_look(&mut self, look: MenuBarLook) {
+        self.look = look;
+        self.follow_look();
+    }
+
+    fn follow_look(&mut self) {
+        let target = if self.look.shows(self.window_under) { 1.0 } else { 0.0 };
         if self.frost_mix.target != target {
             self.frost_mix.set_target(target);
             self.choose_ink();
         }
     }
 
-    /// Updates fullscreen hide target (`true` hides smoothly above the screen edge).
-    pub fn set_hidden_for_fullscreen(&mut self, hidden: bool) {
+    /// Slides it above the edge of the screen (`true`) or back.
+    pub fn set_hidden(&mut self, hidden: bool) {
         self.hide_fraction.set_target(if hidden { 1.0 } else { 0.0 });
     }
 
@@ -610,8 +668,8 @@ impl MenuBarUiState {
         }
         let s = layout.dpi_scale;
         let pad_y = (3.0 * s).round();
-        let h = (layout.height - pad_y * 2.0).max(16.0);
-        let y = ((layout.height - h) * 0.5).floor();
+        let h = (layout.plate.height - pad_y * 2.0).max(16.0);
+        let y = layout.plate.y + ((layout.plate.height - h) * 0.5).floor();
         Some((RectF::new(self.pill_x.value, y, self.pill_w.value, h), alpha))
     }
 }
@@ -623,6 +681,61 @@ mod tests {
     fn fake_measure(text: &str, bold: bool) -> f32 {
         let per_char = if bold { 7.6 } else { 7.0 };
         text.chars().count() as f32 * per_char
+    }
+
+    #[test]
+    fn a_floating_bar_is_pressed_up_to_the_top_edge_and_its_pill_is_in_it() {
+        for scale in [1.0, 1.5, 2.0] {
+            let width = 1920.0 * scale;
+            let at = |shape| {
+                let plate = menu_bar_plate(shape, width, scale);
+                let height = (menu_bar_strip_dip(shape) * scale).round();
+                let layout = MenuBarLayout::compute(
+                    plate.width, scale, Language::EnUs, "Finder", false, None, false, 0, None, None,
+                    "09:41", fake_measure,
+                );
+                layout.placed(plate, width, height)
+            };
+            let attached = at(MenuBarShape::Attached);
+            assert_eq!((attached.plate.x, attached.plate.y), (0.0, 0.0));
+            assert_eq!((attached.plate.width, attached.plate.height), (width, attached.height));
+
+            let floating = at(MenuBarShape::Floating);
+            let plate = floating.plate;
+            assert!(plate.x > 0.0 && plate.y > 0.0);
+            assert!(plate.right() < width && plate.bottom() < floating.height);
+            assert_eq!(plate.height, attached.plate.height, "as tall either way");
+            for slot in &floating.slots {
+                assert!(slot.rect.x >= plate.x && slot.rect.right() <= plate.right());
+                assert!(slot.rect.y >= plate.y && slot.rect.bottom() <= plate.bottom());
+                let hit = floating.hit_test(slot.rect.center_x(), 0.0);
+                assert_eq!(hit, Some(slot.id), "the pointer against the top of the display");
+            }
+            let mut ui = MenuBarUiState::new(true);
+            let clock = floating.slots.last().unwrap();
+            ui.set_focus_state(Some(clock.id), None, true, &floating);
+            while ui.step(0.016) {}
+            let (pill, _) = ui.pill_visual(&floating).unwrap();
+            assert_eq!((pill.y, pill.height), (clock.rect.y, clock.rect.height));
+        }
+    }
+
+    #[test]
+    fn what_the_bar_is_made_of_shows_when_its_look_has_it() {
+        use shell_core::{MenuBarBackground, MenuBarStyle};
+        let of = |style, background| MenuBarLook { style, background, ..Default::default() };
+        let mut ui = MenuBarUiState::new(true);
+        ui.set_look(of(MenuBarStyle::Frosted, MenuBarBackground::Always));
+        assert_eq!(ui.frost_mix.target, 1.0, "with no window under it");
+        ui.set_look(of(MenuBarStyle::LiquidGlass, MenuBarBackground::WithWindow));
+        assert_eq!(ui.frost_mix.target, 0.0);
+        ui.set_window_touching_top(true);
+        assert_eq!(ui.frost_mix.target, 1.0);
+        ui.set_look(of(MenuBarStyle::Clear, MenuBarBackground::Always));
+        assert_eq!(ui.frost_mix.target, 0.0, "never");
+        // Settled, it asks for no more frames.
+        while ui.step(0.016) {}
+        assert!(!ui.is_animating());
     }
 
     #[test]

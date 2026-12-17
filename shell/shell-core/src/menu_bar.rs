@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::AccentColor;
 use crate::i18n::{Language, LanguagePreference, ui_strings};
 use crate::window::{IconBitmap, WindowId};
 
@@ -90,6 +91,161 @@ impl SpotlightHotkey {
     }
 }
 
+/// When the bar slides away, to come back with the pointer at the top of its display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarHideMode {
+    Never,
+    /// Over an app in full screen.
+    #[default]
+    FullScreen,
+    /// With a window at the top of its display.
+    WithWindow,
+    Always,
+}
+
+impl MenuBarHideMode {
+    pub const ALL: [Self; 4] = [Self::Always, Self::WithWindow, Self::FullScreen, Self::Never];
+
+    /// Whether the bar is to be away now.
+    pub const fn hides(self, full_screen: bool, window_under: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::FullScreen => full_screen,
+            Self::WithWindow => full_screen || window_under,
+            Self::Always => true,
+        }
+    }
+
+    /// Whether windows are kept below the bar. One that gets out of their way keeps no place.
+    pub const fn keeps_its_place(self) -> bool {
+        matches!(self, Self::Never | Self::FullScreen)
+    }
+}
+
+/// What the bar is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarStyle {
+    /// Nothing: its text straight on the desktop.
+    Clear,
+    /// What is behind it, blurred, with some of its colour over it.
+    #[default]
+    Frosted,
+    /// The Dock's glass, which bends and lights what is behind it at its edge.
+    LiquidGlass,
+}
+
+/// Where the bar lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarShape {
+    /// Along the whole top edge.
+    #[default]
+    Attached,
+    /// A little off the edges, with round ends, as the Dock is.
+    Floating,
+}
+
+/// When what the bar is made of shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarBackground {
+    /// With a window right under it.
+    #[default]
+    WithWindow,
+    Always,
+}
+
+/// Whether the bar is light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarTone {
+    /// As the rest of Mako's glass.
+    #[default]
+    Mako,
+    Light,
+    Dark,
+}
+
+/// How the bar looks (Settings → Menu Bar → Appearance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuBarLook {
+    pub style: MenuBarStyle,
+    pub shape: MenuBarShape,
+    pub background: MenuBarBackground,
+    pub tone: MenuBarTone,
+    /// How much of its colour there is over what is behind it, in hundredths.
+    pub opacity: u8,
+    /// How far what is behind it is blurred, in hundredths: half is as the Dock's glass has it.
+    pub blur: u8,
+    /// Its colour, when it is not the Dock's.
+    pub tint: Option<AccentColor>,
+}
+
+impl MenuBarLook {
+    const OPACITY: u8 = 35;
+    const BLUR: u8 = 50;
+
+    /// `0..=1`.
+    pub fn opacity(&self) -> f32 {
+        f32::from(self.opacity.min(100)) / 100.0
+    }
+
+    /// `0..=1`.
+    pub fn blur(&self) -> f32 {
+        f32::from(self.blur.min(100)) / 100.0
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = (opacity.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+
+    pub fn set_blur(&mut self, blur: f32) {
+        self.blur = (blur.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+
+    /// How many times as far as the Dock's glass it blurs.
+    pub fn blur_scale(&self) -> f32 {
+        self.blur() * 100.0 / f32::from(Self::BLUR)
+    }
+
+    /// The tone of its glass where the Dock's is `own`: the Dock's at the opacity it comes with,
+    /// clear at the start of the slider and all colour at its end.
+    pub fn glass_tone(&self, own: f32) -> f32 {
+        let start = f32::from(Self::OPACITY) / 100.0;
+        let opacity = self.opacity();
+        if opacity <= start {
+            own * opacity / start
+        } else {
+            own + (1.0 - own) * (opacity - start) / (1.0 - start)
+        }
+    }
+
+    /// Whether what it is made of shows, with a window right under it or not.
+    pub const fn shows(&self, window_under: bool) -> bool {
+        match self.style {
+            MenuBarStyle::Clear => false,
+            _ => window_under || matches!(self.background, MenuBarBackground::Always),
+        }
+    }
+}
+
+impl Default for MenuBarLook {
+    fn default() -> Self {
+        Self {
+            style: MenuBarStyle::default(),
+            shape: MenuBarShape::default(),
+            background: MenuBarBackground::default(),
+            tone: MenuBarTone::default(),
+            opacity: Self::OPACITY,
+            blur: Self::BLUR,
+            tint: None,
+        }
+    }
+}
+
 /// Persistent configuration for the Mako top menu bar, embedded inside `dock.json`.
 ///
 /// Settings → Menu Bar edits it; it travels with [`crate::Appearance`] to the Dock.
@@ -97,6 +253,8 @@ impl SpotlightHotkey {
 pub struct MenuBarConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub look: MenuBarLook,
     /// Show the menu bar on all connected monitors (secondary monitors subtly dimmed until focused).
     #[serde(default = "default_true")]
     pub multi_monitor: bool,
@@ -113,8 +271,17 @@ pub struct MenuBarConfig {
     /// What all of Mako speaks, not only the menu bar.
     #[serde(default)]
     pub language: LanguagePreference,
+    /// Whether it hides over an app in full screen: all there was to choose before `hide`, which
+    /// a file of then still says.
     #[serde(default = "default_true")]
     pub auto_hide_fullscreen: bool,
+    /// When it hides otherwise: both are read as `hide_mode`.
+    #[serde(default)]
+    pub hide: MenuBarHideMode,
+    /// How long the pointer rests at the top of the display before a hidden bar comes, in
+    /// milliseconds.
+    #[serde(default = "MenuBarConfig::default_reveal_delay")]
+    pub reveal_delay_ms: u32,
     #[serde(default = "default_true")]
     pub search_hotkey_enabled: bool,
     /// Global shortcut key combination that opens Spotlight when `search_hotkey_enabled` is on.
@@ -144,10 +311,26 @@ const fn default_true() -> bool {
     true
 }
 
+impl MenuBarConfig {
+    const fn default_reveal_delay() -> u32 {
+        200
+    }
+
+    pub const fn hide_mode(&self) -> MenuBarHideMode {
+        if self.auto_hide_fullscreen { self.hide } else { MenuBarHideMode::Never }
+    }
+
+    pub const fn set_hide_mode(&mut self, mode: MenuBarHideMode) {
+        self.hide = mode;
+        self.auto_hide_fullscreen = !matches!(mode, MenuBarHideMode::Never);
+    }
+}
+
 impl Default for MenuBarConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            look: MenuBarLook::default(),
             multi_monitor: true,
             show_battery: BatteryDisplayMode::Auto,
             show_battery_percentage: false,
@@ -155,6 +338,8 @@ impl Default for MenuBarConfig {
             clock_24h: None,
             language: LanguagePreference::default(),
             auto_hide_fullscreen: true,
+            hide: MenuBarHideMode::default(),
+            reveal_delay_ms: Self::default_reveal_delay(),
             search_hotkey_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             show_live_timer: true,
@@ -1074,6 +1259,90 @@ fn format_calc_number(val: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_look_of_the_bar_is_kept_and_an_old_file_has_the_default_one() {
+        let old: MenuBarConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.look, MenuBarLook::default());
+        let part: MenuBarLook = serde_json::from_str(r#"{"style":"liquid_glass"}"#).unwrap();
+        assert_eq!(part, MenuBarLook { style: MenuBarStyle::LiquidGlass, ..Default::default() });
+
+        let mut look = MenuBarLook {
+            style: MenuBarStyle::LiquidGlass,
+            shape: MenuBarShape::Floating,
+            background: MenuBarBackground::Always,
+            tone: MenuBarTone::Dark,
+            tint: Some(AccentColor::Purple),
+            ..MenuBarLook::default()
+        };
+        look.set_opacity(0.123);
+        look.set_blur(7.0);
+        assert_eq!((look.opacity(), look.blur()), (0.12, 1.0));
+        let config = MenuBarConfig { look, ..MenuBarConfig::default() };
+        let back: MenuBarConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back, config);
+        // Written by hand: never past the end of its slider.
+        let wild: MenuBarLook = serde_json::from_str(r#"{"opacity":250,"blur":180}"#).unwrap();
+        assert_eq!((wild.opacity(), wild.blur()), (1.0, 1.0));
+    }
+
+    #[test]
+    fn when_the_bar_hides_is_kept_and_an_old_file_still_says_it() {
+        let read = |json: &str| serde_json::from_str::<MenuBarConfig>(json).unwrap();
+        assert_eq!(read("{}").hide_mode(), MenuBarHideMode::FullScreen);
+        assert_eq!(read(r#"{"auto_hide_fullscreen":true}"#).hide_mode(), MenuBarHideMode::FullScreen);
+        assert_eq!(read(r#"{"auto_hide_fullscreen":false}"#).hide_mode(), MenuBarHideMode::Never);
+        for mode in MenuBarHideMode::ALL {
+            let mut config = MenuBarConfig::default();
+            config.set_hide_mode(mode);
+            config.reveal_delay_ms = 75;
+            let back = read(&serde_json::to_string(&config).unwrap());
+            assert_eq!((back.hide_mode(), back.reveal_delay_ms), (mode, 75));
+        }
+    }
+
+    #[test]
+    fn the_bar_hides_for_what_it_was_told_to() {
+        use MenuBarHideMode::{Always, FullScreen, Never, WithWindow};
+        let hides = |mode: MenuBarHideMode| {
+            [(false, false), (false, true), (true, false)].map(|(full, under)| mode.hides(full, under))
+        };
+        assert_eq!(hides(Never), [false, false, false]);
+        assert_eq!(hides(FullScreen), [false, false, true]);
+        assert_eq!(hides(WithWindow), [false, true, true]);
+        assert_eq!(hides(Always), [true, true, true]);
+        let keep = MenuBarHideMode::ALL.map(MenuBarHideMode::keeps_its_place);
+        assert_eq!(keep, [false, false, true, true]);
+    }
+
+    #[test]
+    fn the_bar_shows_what_it_is_made_of_when_it_is_asked_to() {
+        let of = |style, background| MenuBarLook { style, background, ..Default::default() };
+        for style in [MenuBarStyle::Frosted, MenuBarStyle::LiquidGlass] {
+            assert!(!of(style, MenuBarBackground::WithWindow).shows(false));
+            assert!(of(style, MenuBarBackground::WithWindow).shows(true));
+            assert!(of(style, MenuBarBackground::Always).shows(false));
+        }
+        assert!(!of(MenuBarStyle::Clear, MenuBarBackground::Always).shows(true));
+    }
+
+    #[test]
+    fn its_glass_is_the_docks_until_its_opacity_is_changed() {
+        let mut look = MenuBarLook::default();
+        assert!((look.glass_tone(0.12) - 0.12).abs() < 1e-6);
+        assert!((look.blur_scale() - 1.0).abs() < 1e-6);
+        let mut last = -1.0;
+        for step in 0..=20 {
+            look.set_opacity(step as f32 / 20.0);
+            let tone = look.glass_tone(0.12);
+            assert!(tone > last, "more colour with every step");
+            last = tone;
+        }
+        assert_eq!(last, 1.0);
+        look.set_opacity(0.0);
+        assert_eq!(look.glass_tone(0.12), 0.0);
+    }
 
     #[test]
     fn clock_formats_localized_date_and_time() {

@@ -83,7 +83,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `max_magnification` | `f32` | `1.75` | Peak hover magnification multiplier. |
 | `edge_gap` | `f32` | `8.0` | How far from its edge of the screen the Dock floats, `0` to `72` points. |
 | `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
-| `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
+| `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, its `look` (`style`, `shape`, `background`, `tone`, `opacity`, `blur`, `tint`), when it hides (`auto_hide_fullscreen`, `hide`, `reveal_delay_ms`), language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
 | `desktop` | `object` | off | The macOS-style desktop (*Settings → Desktop*): `enabled`, `use_stacks`, `stack_by`, `sort_by`, `icon_size` (16 to 128), `grid_spacing` (0 to 1), `text_size` (10 to 16), `label_right`, `item_info`, `icon_preview`, `show_hard_disks`, `show_external_disks`, `show_optical_disks`, `show_servers`, `click_reveals`. |
 | `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |

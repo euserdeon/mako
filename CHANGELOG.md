@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **The look of the menu bar:** *Settings → Menu Bar → Appearance* makes it transparent, frosted or the Dock's own Liquid Glass, attached to the top or floating. Its opacity, blur, color and theme are its own, and its background can always be there. As it comes, it lets more of what is behind through than it did.
+- **A menu bar that hides:** always, or with a window below it, besides in full screen. It comes back with the pointer at the top of the display, after as long as *Delay before it comes back* has it, and windows then have the whole display.
 - **Launcher in the Dock:** it has an icon of its own after Finder, Mako's eyes over the apps. A click opens it out of the Dock and another sends it back; it can be dragged elsewhere or taken out, and *Settings → Launcher → Show the launcher in the Dock* brings it back.
 - **Icons of your own for apps:** `.icns` files (or `.png`) in `%APPDATA%\MakoShell\icons`, or in `icons` beside `mako-shell.exe`, are shown in the Dock, the launcher and `Alt+Tab` in place of the icons of the apps they are named after. `names.txt` beside them gives an app more names (`code = vscode`). *Settings → Desktop & Dock → Use Mako's icons for the apps it knows* turns them off.
 - **Marbles on the left (beta):** *Settings → Desktop & Dock* can give other apps' windows the marbles Finder has, the three round buttons that close, minimize and zoom, on the left. Off by default; any app can be left out, and turning it off puts everything back. Apps that run as administrator keep their own, unless Mako runs as one too. An app that has its buttons on the left already, by a theme or a style of yours, is left alone.
@@ -104,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Changed
 
+- **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
 ### Fixed

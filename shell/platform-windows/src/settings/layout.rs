@@ -4,7 +4,8 @@ use shell_core::{
     AccentColor, AppExe, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
     LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherTab,
-    MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
+    MenuBarBackground, MenuBarEventMode, MenuBarHideMode, MenuBarShape, MenuBarStyle, MenuBarTone, SpotlightHotkey,
+    TrayDisplayMode, WallpaperFit,
 };
 use shell_ui::RectF;
 
@@ -25,12 +26,27 @@ pub(super) enum SliderId {
     DockEdgeGap,
     DockRevealDelay,
     LauncherBlur,
+    /// How long a hidden menu bar waits for the pointer at the top of the display.
+    MenuBarRevealDelay,
+    /// How much of its colour the menu bar has over what is behind it.
+    MenuBarOpacity,
+    /// How far the menu bar blurs what is behind it.
+    MenuBarBlur,
     /// One of Settings → Desktop.
     Desktop(DesktopSlider),
 }
 
 /// The steps of `SliderId::DockRevealDelay`, in milliseconds (also one arrow key press).
 const REVEAL_DELAY_STEP_MS: f32 = 25.0;
+
+fn reveal_delay_at(fraction: f32) -> u32 {
+    let ms = fraction * DockPreferences::MAX_REVEAL_DELAY_MS as f32;
+    ((ms / REVEAL_DELAY_STEP_MS).round() * REVEAL_DELAY_STEP_MS) as u32
+}
+
+fn reveal_delay_text(ms: u32, t: &SettingsStrings) -> String {
+    if ms == 0 { t.instant.to_string() } else { format!("{ms} ms") }
+}
 
 impl SliderId {
     pub fn label(self, t: &SettingsStrings) -> &'static str {
@@ -41,6 +57,9 @@ impl SliderId {
             Self::DockEdgeGap => t.edge_gap,
             Self::DockRevealDelay => t.reveal_delay,
             Self::LauncherBlur => t.launcher_blur,
+            Self::MenuBarRevealDelay => t.menu_bar_reveal_delay,
+            Self::MenuBarOpacity => t.menu_bar_opacity,
+            Self::MenuBarBlur => t.blur,
             Self::Desktop(slider) => slider.label(t),
         }
     }
@@ -53,6 +72,11 @@ impl SliderId {
             Self::DockRevealDelay => appearance.dock.hide_mode != DockHideMode::Never,
             // Moved, it is the one that counts again.
             Self::LauncherBlur => !appearance.launcher.blur_dynamic,
+            Self::MenuBarRevealDelay => {
+                let bar = &appearance.menu_bar;
+                bar.enabled && bar.hide_mode() != MenuBarHideMode::Never
+            }
+            Self::MenuBarOpacity | Self::MenuBarBlur => bar_has_background(appearance),
             Self::Desktop(_) => appearance.desktop.enabled,
             _ => true,
         }
@@ -78,6 +102,11 @@ impl SliderId {
                 dock.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
             }
             Self::LauncherBlur => appearance.launcher.blur,
+            Self::MenuBarRevealDelay => {
+                appearance.menu_bar.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
+            }
+            Self::MenuBarOpacity => appearance.menu_bar.look.opacity(),
+            Self::MenuBarBlur => appearance.menu_bar.look.blur(),
             Self::Desktop(slider) => slider.fraction(&appearance.desktop),
         }
         .clamp(0.0, 1.0)
@@ -104,15 +133,16 @@ impl SliderId {
             Self::DockEdgeGap => {
                 dock.edge_gap = (fraction * DockPreferences::MAX_EDGE_GAP).round();
             }
-            Self::DockRevealDelay => {
-                let ms = fraction * DockPreferences::MAX_REVEAL_DELAY_MS as f32;
-                dock.reveal_delay_ms =
-                    ((ms / REVEAL_DELAY_STEP_MS).round() * REVEAL_DELAY_STEP_MS) as u32;
+            Self::DockRevealDelay => dock.reveal_delay_ms = reveal_delay_at(fraction),
+            Self::MenuBarRevealDelay => {
+                appearance.menu_bar.reveal_delay_ms = reveal_delay_at(fraction);
             }
             Self::LauncherBlur => {
                 appearance.launcher.blur_dynamic = false;
                 appearance.launcher.blur = (fraction * 100.0).round() / 100.0;
             }
+            Self::MenuBarOpacity => appearance.menu_bar.look.set_opacity(fraction),
+            Self::MenuBarBlur => appearance.menu_bar.look.set_blur(fraction),
         }
     }
 
@@ -130,8 +160,9 @@ impl SliderId {
             Self::DockSize => (t.small, t.large),
             Self::DockMagnification => (t.off, t.large),
             Self::DockEdgeGap => (t.near, t.far),
-            Self::DockRevealDelay => (t.instant, "1 s"),
-            Self::LauncherBlur => (t.low_blur, t.high_blur),
+            Self::DockRevealDelay | Self::MenuBarRevealDelay => (t.instant, "1 s"),
+            Self::LauncherBlur | Self::MenuBarBlur => (t.low_blur, t.high_blur),
+            Self::MenuBarOpacity => (t.menu_bar_low_opacity, t.menu_bar_high_opacity),
             Self::Desktop(slider) => slider.captions(t),
         }
     }
@@ -151,15 +182,23 @@ impl SliderId {
             Self::DockMagnification if !appearance.dock.magnifies() => t.off.to_string(),
             Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
             Self::DockEdgeGap => format!("{:.0} pt", appearance.dock.edge_gap),
-            Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => t.instant.to_string(),
-            Self::DockRevealDelay => format!("{} ms", appearance.dock.reveal_delay_ms),
+            Self::DockRevealDelay => reveal_delay_text(appearance.dock.reveal_delay_ms, t),
+            Self::MenuBarRevealDelay => reveal_delay_text(appearance.menu_bar.reveal_delay_ms, t),
             Self::LauncherBlur if appearance.launcher.blur_dynamic => {
                 t.launcher_blur_auto.to_string()
             }
             Self::LauncherBlur => format!("{:.0}%", appearance.launcher.blur * 100.0),
+            Self::MenuBarOpacity | Self::MenuBarBlur => {
+                format!("{:.0}%", self.fraction(appearance, os_dark) * 100.0)
+            }
             Self::Desktop(slider) => slider.value_text(&appearance.desktop),
         }
     }
+}
+
+/// Whether the menu bar shows, and has something behind its text to set.
+fn bar_has_background(appearance: &Appearance) -> bool {
+    appearance.menu_bar.enabled && appearance.menu_bar.look.style != MenuBarStyle::Clear
 }
 
 /// How windows minimize into the Dock.
@@ -201,6 +240,11 @@ pub(super) enum Popup {
     DockApps,
     MenuBarHide,
     MenuBarDisplays,
+    MenuBarStyle,
+    MenuBarShape,
+    MenuBarBackground,
+    MenuBarTint,
+    MenuBarTone,
     MenuBarBattery,
     MenuBarTray,
     MenuBarClock,
@@ -240,6 +284,8 @@ pub(super) enum Control {
     ToggleWindowButtons,
     /// Whether one app gets them.
     WindowButtonsIn(AppExe),
+    /// A row that opens a page of its own.
+    Open(Page),
     /// The button that opens a row's list. The choices in it are controls of their own.
     Popup(Popup),
     Minimize(MinimizeEffect),
@@ -260,10 +306,20 @@ pub(super) enum Control {
     DockApps(DockAppsScope),
     /// Menu Bar → `Show menu bar`.
     MenuBarShow,
-    /// Menu Bar → `Automatically hide the menu bar`: in full screen (`true`) or never.
-    MenuBarHide(bool),
+    /// Menu Bar → `Automatically hide the menu bar`.
+    MenuBarHide(MenuBarHideMode),
     /// Menu Bar → `Show menu bar on`: every display (`true`) or the main one.
     MenuBarDisplays(bool),
+    /// Menu Bar → Appearance: what it is made of.
+    MenuBarStyle(MenuBarStyle),
+    /// Attached to the top, or floating.
+    MenuBarShape(MenuBarShape),
+    /// When what it is made of shows.
+    MenuBarBackground(MenuBarBackground),
+    /// Its colour: the Dock's (`None`) or its own.
+    MenuBarTint(Option<AccentColor>),
+    /// Light, dark, or as the rest of Mako.
+    MenuBarTone(MenuBarTone),
     /// Menu Bar → `Show battery`.
     MenuBarBattery(BatteryDisplayMode),
     /// Menu Bar → `Show battery percentage`.
@@ -432,8 +488,13 @@ impl Control {
             Self::DockHide(mode) => appearance.dock.hide_mode == mode,
             Self::DockDisplays(displays) => appearance.dock.displays == displays,
             Self::DockApps(scope) => appearance.dock.apps_scope == scope,
-            Self::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
+            Self::MenuBarHide(mode) => bar.hide_mode() == mode,
             Self::MenuBarDisplays(all) => bar.multi_monitor == all,
+            Self::MenuBarStyle(style) => bar.look.style == style,
+            Self::MenuBarShape(shape) => bar.look.shape == shape,
+            Self::MenuBarBackground(when) => bar.look.background == when,
+            Self::MenuBarTint(tint) => bar.look.tint == tint,
+            Self::MenuBarTone(tone) => bar.look.tone == tone,
             Self::MenuBarBattery(mode) => bar.show_battery == mode,
             Self::MenuBarTray(mode) => bar.show_tray == mode,
             Self::MenuBarClock(format) => bar.clock_24h == format,
@@ -475,6 +536,7 @@ pub(super) enum CardKind {
     WindowButtons,
     SystemOverlays,
     MenuBar,
+    MenuBarLook,
     MenuBarControls,
     Spotlight,
     SpotlightCategories,
@@ -563,8 +625,13 @@ impl PopupRow {
                 // Which apps each Dock shows only matters with a Dock on every display.
                 Popup::DockApps => appearance.dock.displays == DockDisplays::Main,
                 // The bar's own options only matter while it shows.
+                Popup::MenuBarBackground | Popup::MenuBarTint | Popup::MenuBarTone => {
+                    !bar_has_background(appearance)
+                }
                 Popup::MenuBarHide
                 | Popup::MenuBarDisplays
+                | Popup::MenuBarStyle
+                | Popup::MenuBarShape
                 | Popup::MenuBarBattery
                 | Popup::MenuBarTray
                 | Popup::MenuBarClock
@@ -612,6 +679,38 @@ pub(super) struct ActionRow {
     pub divider: bool,
 }
 
+/// A row that opens a page of its own: what is set there on its right, then an arrow. All of it
+/// is pressed.
+#[derive(Clone, Copy)]
+pub(super) struct LinkRow {
+    pub opens: Page,
+    pub label: &'static str,
+    /// Where its label starts and its arrow ends.
+    pub rect: RectF,
+    /// What lights up under the pointer, out to near the card's edges.
+    pub press: RectF,
+    pub divider: bool,
+}
+
+impl LinkRow {
+    /// What is set on the page it opens.
+    pub fn value(&self, appearance: &Appearance, t: &SettingsStrings) -> String {
+        match self.opens {
+            Page::WindowButtons => match appearance.window_buttons.left_out.iter().count() {
+                0 => t.window_buttons_apps_all.to_string(),
+                1 => t.window_buttons_apps_one_off.to_string(),
+                many => format!("{many} {}", t.window_buttons_apps_off),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Whether it recedes: what is set there does not apply right now.
+    pub fn dimmed(&self, appearance: &Appearance) -> bool {
+        self.opens == Page::WindowButtons && !appearance.window_buttons.on_the_left
+    }
+}
+
 /// A read-only informational row with a right-aligned status pill (e.g. Recovery watchdog).
 #[derive(Clone, Copy)]
 pub(super) struct StatusRow {
@@ -656,6 +755,7 @@ pub(super) struct Layout {
     pub popups: Vec<PopupRow>,
     pub actions: Vec<ActionRow>,
     pub statuses: Vec<StatusRow>,
+    pub links: Vec<LinkRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
@@ -694,6 +794,7 @@ const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
             Page::MenuBar => |t| t.menu_bar,
             Page::Spotlight => |t| t.spotlight,
             Page::Wallpaper => |t| t.wallpaper,
+            Page::WindowButtons => |t| t.window_buttons_apps,
         },
         page: Some(page),
         glyph,
@@ -836,7 +937,7 @@ impl Layout {
                     glyph: entry.glyph,
                     color: entry.color,
                     page: entry.page,
-                    active: entry.page == Some(page),
+                    active: entry.page == Some(page.in_sidebar()),
                     rect: snap(RectF::new(
                         sidebar.x + 8.0 * scale,
                         row_y,
@@ -903,6 +1004,7 @@ impl Layout {
         let mut popups: Vec<PopupRow> = Vec::with_capacity(6);
         let mut actions: Vec<ActionRow> = Vec::with_capacity(4);
         let mut statuses: Vec<StatusRow> = Vec::with_capacity(2);
+        let mut links: Vec<LinkRow> = Vec::with_capacity(1);
         let y = if page == Page::Appearance {
             let appearance_top = 68.0;
             let mut y = appearance_top + 12.0;
@@ -1218,33 +1320,20 @@ impl Layout {
                 divider: false,
                 enabled: true,
             });
-            let buttons_h = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE + 6.0;
+            let buttons_top = y;
+            y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            links.push(LinkRow {
+                opens: Page::WindowButtons,
+                label: t.window_buttons_apps,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT),
+                press: RectF::new(inner_x - 10.0, y + 4.0, inner_w + 20.0, TOGGLE_ROW_HEIGHT - 4.0),
+                divider: true,
+            });
+            y += TOGGLE_ROW_HEIGHT + 4.0;
             cards.push((
                 CardKind::WindowButtons,
-                RectF::new(content_x, y, card_w, buttons_h),
+                RectF::new(content_x, buttons_top, card_w, y - buttons_top),
             ));
-            y += buttons_h;
-            if !apps.is_empty() {
-                y += 12.0;
-                sections.push((t.window_buttons_apps, RectF::new(content_x, y, card_w, 18.0)));
-                y += 24.0;
-                let apps_top = y;
-                for (index, app) in apps.iter().enumerate() {
-                    toggles.push(ToggleRow {
-                        control: Control::WindowButtonsIn(*app),
-                        label: app.label(),
-                        subtitle: "",
-                        rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT),
-                        divider: index > 0,
-                        enabled: true,
-                    });
-                    y += TOGGLE_ROW_HEIGHT;
-                }
-                cards.push((
-                    CardKind::WindowButtons,
-                    RectF::new(content_x, apps_top, card_w, y - apps_top),
-                ));
-            }
 
             y += 16.0;
             sections.push((t.system_overlays, RectF::new(content_x, y, card_w, 18.0)));
@@ -1281,6 +1370,33 @@ impl Layout {
             cards.push((
                 CardKind::SystemOverlays,
                 RectF::new(content_x, overlays_top, card_w, y - overlays_top),
+            ));
+            y
+        } else if page == Page::WindowButtons {
+            let top = 68.0;
+            actions.push(ActionRow {
+                label: t.window_buttons_apps_listed,
+                subtitle: t.window_buttons_apps_hint,
+                dynamic_sub: None,
+                rect: RectF::new(inner_x, top, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                buttons: Vec::new(),
+                divider: false,
+            });
+            let mut y = top + TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            for app in apps {
+                toggles.push(ToggleRow {
+                    control: Control::WindowButtonsIn(*app),
+                    label: app.label(),
+                    subtitle: "",
+                    rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT),
+                    divider: true,
+                    enabled: true,
+                });
+                y += TOGGLE_ROW_HEIGHT;
+            }
+            cards.push((
+                CardKind::WindowButtons,
+                RectF::new(content_x, top, card_w, y - top),
             ));
             y
         } else if page == Page::General {
@@ -1440,8 +1556,13 @@ impl Layout {
                     Popup::MenuBarHide,
                     t.hide_menu_bar,
                     &[
-                        (Control::MenuBarHide(true), t.in_full_screen),
-                        (Control::MenuBarHide(false), t.never),
+                        (Control::MenuBarHide(MenuBarHideMode::Always), t.always),
+                        (
+                            Control::MenuBarHide(MenuBarHideMode::WithWindow),
+                            t.menu_bar_with_window,
+                        ),
+                        (Control::MenuBarHide(MenuBarHideMode::FullScreen), t.in_full_screen),
+                        (Control::MenuBarHide(MenuBarHideMode::Never), t.never),
                     ][..],
                 ),
                 (
@@ -1456,11 +1577,90 @@ impl Layout {
                 let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
                 popups.push(row);
                 y = bottom;
+                if id == Popup::MenuBarHide {
+                    let rect = RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT);
+                    sliders.push(SliderRow {
+                        id: SliderId::MenuBarRevealDelay,
+                        rect,
+                        divider: true,
+                    });
+                    y += SLIDER_ROW_HEIGHT;
+                }
             }
             y += 6.0;
             cards.push((
                 CardKind::MenuBar,
                 RectF::new(content_x, bar_top, card_w, y - bar_top),
+            ));
+
+            // Not on macOS, which has one switch for a background: what the bar is made of.
+            y += 16.0;
+            sections.push((t.menu_bar_look, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let look_top = y;
+            for (id, label, choices) in [
+                (
+                    Popup::MenuBarStyle,
+                    t.menu_bar_style,
+                    &[
+                        (Control::MenuBarStyle(MenuBarStyle::Clear), t.menu_bar_clear),
+                        (Control::MenuBarStyle(MenuBarStyle::Frosted), t.menu_bar_frosted),
+                        (Control::MenuBarStyle(MenuBarStyle::LiquidGlass), t.liquid_glass),
+                    ][..],
+                ),
+                (
+                    Popup::MenuBarShape,
+                    t.menu_bar_shape,
+                    &[
+                        (Control::MenuBarShape(MenuBarShape::Attached), t.menu_bar_attached),
+                        (Control::MenuBarShape(MenuBarShape::Floating), t.menu_bar_floating),
+                    ][..],
+                ),
+                (
+                    Popup::MenuBarBackground,
+                    t.menu_bar_background,
+                    &[
+                        (
+                            Control::MenuBarBackground(MenuBarBackground::WithWindow),
+                            t.menu_bar_with_window,
+                        ),
+                        (Control::MenuBarBackground(MenuBarBackground::Always), t.always),
+                    ][..],
+                ),
+            ] {
+                let divider = id != Popup::MenuBarStyle;
+                let (row, bottom) =
+                    popup_row(id, label, choices, inner_x, y, inner_w, true, divider);
+                popups.push(row);
+                y = bottom;
+            }
+            for id in [SliderId::MenuBarOpacity, SliderId::MenuBarBlur] {
+                let rect = RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT);
+                sliders.push(SliderRow { id, rect, divider: true });
+                y += SLIDER_ROW_HEIGHT;
+            }
+            let mut colours = vec![(Control::MenuBarTint(None), t.menu_bar_as_dock)];
+            // `Multicolor` is no colour of its own: the Dock's, with none chosen, is as neutral.
+            colours.extend(
+                AccentColor::ALL[1..].iter().map(|&c| (Control::MenuBarTint(Some(c)), c.label(t))),
+            );
+            let tones = [
+                (Control::MenuBarTone(MenuBarTone::Mako), t.menu_bar_as_mako),
+                (Control::MenuBarTone(MenuBarTone::Light), t.light),
+                (Control::MenuBarTone(MenuBarTone::Dark), t.dark),
+            ];
+            for (id, label, choices) in [
+                (Popup::MenuBarTint, t.menu_bar_tint, &colours[..]),
+                (Popup::MenuBarTone, t.menu_bar_tone, &tones[..]),
+            ] {
+                let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
+                y = bottom;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::MenuBarLook,
+                RectF::new(content_x, look_top, card_w, y - look_top),
             ));
 
             y += 16.0;
@@ -2033,6 +2233,10 @@ impl Layout {
         for row in &mut statuses {
             row.rect = map(row.rect);
         }
+        for row in &mut links {
+            row.rect = map(row.rect);
+            row.press = map(row.press);
+        }
 
         let mut controls = Vec::with_capacity(42);
         for choice in &interface {
@@ -2067,6 +2271,7 @@ impl Layout {
                 controls.push((control, rect));
             }
         }
+        controls.extend(links.iter().map(|row| (Control::Open(row.opens), row.press)));
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
@@ -2102,6 +2307,7 @@ impl Layout {
             popups,
             actions,
             statuses,
+            links,
             controls,
             scroll,
             max_scroll,
@@ -2640,10 +2846,18 @@ mod tests {
                 .map(|row| row.label)
                 .collect();
             assert_eq!(active, vec!["Menu Bar"]);
-            assert!(bar.interface.is_empty() && bar.sliders.is_empty() && bar.colors.is_empty());
+            assert!(bar.interface.is_empty() && bar.colors.is_empty());
             let controls: Vec<_> = bar.controls.iter().map(|&(control, _)| control).collect();
             for wanted in [
                 Control::MenuBarShow,
+                Control::Slider(SliderId::MenuBarRevealDelay),
+                Control::Popup(Popup::MenuBarStyle),
+                Control::Popup(Popup::MenuBarShape),
+                Control::Popup(Popup::MenuBarBackground),
+                Control::Slider(SliderId::MenuBarOpacity),
+                Control::Slider(SliderId::MenuBarBlur),
+                Control::Popup(Popup::MenuBarTint),
+                Control::Popup(Popup::MenuBarTone),
                 Control::Popup(Popup::MenuBarHide),
                 Control::Popup(Popup::MenuBarDisplays),
                 Control::Popup(Popup::MenuBarBattery),
@@ -2669,7 +2883,7 @@ mod tests {
             for (id, choices) in [
                 (
                     Popup::MenuBarHide,
-                    &[true, false].map(Control::MenuBarHide)[..],
+                    &MenuBarHideMode::ALL.map(Control::MenuBarHide)[..],
                 ),
                 (
                     Popup::MenuBarDisplays,
