@@ -348,6 +348,8 @@ struct Strips {
     opened: Opened,
     glow: Option<Surface>,
     lit: Option<(HWND, Item)>,
+    /// The app that was last told where the pointer is, over the piece that moved.
+    given: Option<HWND>,
     tip: Option<Surface>,
     preview: Option<Surface>,
     displays: Vec<MonitorEntry>,
@@ -386,6 +388,7 @@ impl Strips {
             opened: Opened::default(),
             glow: None,
             lit: None,
+            given: None,
             tip: None,
             preview: None,
             displays: all_monitors_metrics(),
@@ -562,6 +565,7 @@ impl Strips {
             told: false,
             grips: Vec::new(),
             menu: known.menu,
+            pressed: paint::Pressed::default(),
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
@@ -1311,6 +1315,7 @@ mod tests {
             told: true,
             grips: Vec::new(),
             menu: false,
+            pressed: paint::Pressed::default(),
         }
     }
 

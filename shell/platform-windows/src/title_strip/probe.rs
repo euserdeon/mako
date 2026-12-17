@@ -17,12 +17,13 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
-    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, IsZoomed, OBJID_CARET,
     SMTO_ABORTIFHUNG,
     SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::core::Interface;
 
+use super::paint::Pressed;
 use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
@@ -48,6 +49,8 @@ pub(super) struct Probe {
     pub grips: Vec<(i32, i32)>,
     /// The app has a menu of its own in the bar, which only follows the real pointer.
     pub menu: bool,
+    /// Where its buttons go on to the edge of the window.
+    pub pressed: Pressed,
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
@@ -383,6 +386,7 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
                     .all(|&x| dragged(x) == Some(true))
         })
         .collect();
+    let (buttons, middle) = (reading.buttons, reading.middle);
     Some(Look::Bar(Box::new(Probe {
         frame,
         reading,
@@ -390,7 +394,19 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         told: told.standard || told.exact,
         grips,
         menu,
+        pressed: pressed(hwnd, frame, buttons, middle),
     })))
+}
+
+/// Whether what is at the very edge of the window, by its buttons, is one of them. Maximized it is
+/// in every app, and says nothing of how the window is otherwise.
+fn pressed(hwnd: HWND, frame: ScreenRect, buttons: i32, middle: i32) -> Pressed {
+    // SAFETY: Plain read.
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        return Pressed::default();
+    }
+    let at = |x: i32, y: i32| hit(hwnd, frame.x + x, frame.y + y).is_some_and(is_button);
+    Pressed { top: at((buttons + frame.width) / 2, 0), right: at(frame.width - 1, middle) }
 }
 
 /// What the probe found in words, and the bar before and after in one picture.

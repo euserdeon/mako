@@ -12,11 +12,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen, CreateRoundRectRgn, DeleteObject,
+    SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -185,6 +188,23 @@ impl Surface {
         let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
     }
 
+    /// Leaves its top right corner out, as round as that of the window under it.
+    pub fn round(&self, width: i32, height: i32, radius: i32) {
+        // SAFETY: Our own window, which the region belongs to from then on.
+        unsafe {
+            if radius <= 0 {
+                let _ = SetWindowRgn(self.0, None, true);
+                return;
+            }
+            let (across, down) = (width + 1, height + 2 * radius);
+            let region =
+                CreateRoundRectRgn(-2 * radius, 0, across, down, 2 * radius, 2 * radius);
+            if SetWindowRgn(self.0, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
+    }
+
     /// Paints it with premultiplied pixels, at the size they have.
     pub fn paint(&self, pixels: &[u32], width: i32, height: i32) {
         if width <= 0 || height <= 0 || pixels.len() < (width * height) as usize {
@@ -250,8 +270,6 @@ impl Drop for Surface {
 /// A live piece of another app's window, shown in a [`Kind::Mirror`]. Windows draws it, so it
 /// costs Mako no frame.
 pub(super) struct Mirror {
-    host: HWND,
-    source: HWND,
     id: isize,
     /// Alternates, so that asking for the same thing again still draws it again.
     odd: bool,
@@ -261,12 +279,7 @@ impl Mirror {
     pub fn new(host: HWND, source: HWND) -> Option<Self> {
         // SAFETY: Two live windows; unregistered when dropped.
         let id = unsafe { DwmRegisterThumbnail(host, source) }.ok()?;
-        Some(Self {
-            host,
-            source,
-            id,
-            odd: false,
-        })
+        Some(Self { id, odd: false })
     }
 
     /// Shows `from` of the source at `to` of the host. `whole` counts `from` from the corner of
@@ -295,17 +308,6 @@ impl Mirror {
         let _ = unsafe { DwmUpdateThumbnailProperties(self.id, &properties) };
     }
 
-    /// Makes it anew: Windows at times stops drawing one after its window was resized. The old
-    /// one goes once the new one is up, so nothing blinks.
-    pub fn renew(&mut self, from: ScreenRect, to: ScreenRect, whole: bool) {
-        let Some(mut fresh) = Self::new(self.host, self.source) else {
-            return;
-        };
-        fresh.show(from, to, whole);
-        // SAFETY: Waits for the next frame.
-        let _ = unsafe { DwmFlush() };
-        *self = fresh;
-    }
 }
 
 impl Drop for Mirror {

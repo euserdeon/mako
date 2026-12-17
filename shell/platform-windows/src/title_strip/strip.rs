@@ -56,6 +56,15 @@ impl Reach {
     }
 }
 
+/// A piece of the app's window, and where in the strip it is shown. `whole` counts it from the
+/// corner of the window with its frame, rather than from its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reflected {
+    from: ScreenRect,
+    to: ScreenRect,
+    whole: bool,
+}
+
 /// Which of the strip's windows the pointer is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
@@ -138,7 +147,7 @@ pub(super) struct Strip {
     /// Windows let it go nowhere but over the windows in front of its own: it is not to be seen.
     stuck: bool,
     /// What the mirror shows, and where.
-    mirrored: Option<(ScreenRect, ScreenRect, bool)>,
+    mirrored: [Option<Reflected>; 4],
     /// How wide the patch over the window's own buttons was painted.
     patched: i32,
     on_top: Option<bool>,
@@ -153,8 +162,12 @@ pub(super) struct Strip {
     ground: Surface,
     moved: Surface,
     patch: Surface,
+    /// The same, live: over the patch, which is seen where the bar has no one colour to show.
+    cover: Surface,
+    /// The size and the round corner it was last given.
+    rounded: (i32, i32, i32),
     lights: Surface,
-    mirror: Option<Mirror>,
+    mirrors: [Option<Mirror>; 4],
 }
 
 pub(super) fn metrics(frame: ScreenRect) -> MonitorMetrics {
@@ -203,19 +216,21 @@ impl Strip {
             hidden: true,
             stuck: false,
             patched: 1,
-            mirrored: None,
+            mirrored: [None; 4],
             on_top: None,
             chrome,
             anim: ChromeAnimation::from_state(&chrome),
             layout: paint::lights_layout(16, scale),
             dark: true,
             squared: false,
-            outline: Outline { rim: 0, corner: 0 },
+            outline: Outline::new(0, false, 1.0),
             painted: 0,
             ground: Surface::new(Kind::Painted)?,
             patch: Surface::new(Kind::Painted)?,
+            cover: Surface::new(Kind::Mirror)?,
+            rounded: (0, 0, 0),
             lights: Surface::new(Kind::Painted)?,
-            mirror: None,
+            mirrors: [const { None }; 4],
             moved,
         };
         strip.chrome.focused = strip.in_front();
@@ -267,7 +282,10 @@ impl Strip {
             Some(Part::Lights)
         } else if surface == self.moved.hwnd() {
             Some(Part::Moved)
-        } else if surface == self.ground.hwnd() || surface == self.patch.hwnd() {
+        } else if [&self.ground, &self.patch, &self.cover]
+            .iter()
+            .any(|bar| surface == bar.hwnd())
+        {
             Some(Part::Bar)
         } else {
             None
@@ -349,6 +367,7 @@ impl Strip {
                 && shown.reading.right_ink == probe.reading.right_ink
                 && shown.grips == probe.grips
                 && shown.menu == probe.menu
+                && shown.pressed == probe.pressed
                 && shown.reading.plain() == probe.reading.plain()
                 && shown.reading.across == probe.reading.across
         });
@@ -362,6 +381,8 @@ impl Strip {
             self.items = None;
             self.shown = Some(probe);
             self.repaint();
+        } else if let Some(shown) = &mut self.shown {
+            shown.reading.live = probe.reading.live;
         }
     }
 
@@ -379,6 +400,7 @@ impl Strip {
         self.squared = zoomed || unsafe { IsWindowArranged(self.target) }.as_bool();
         let rim = if zoomed { 0 } else { border_of(self.target) };
         self.outline = Outline::new(rim, !self.squared, self.scale);
+        self.outline.pressed = shown.pressed;
         self.painted = shape.width;
         let own_place = matches!(self.aside, Aside::Tabs | Aside::Menu);
         let (wide, grips) = if self.over.is_some() || own_place {
@@ -390,7 +412,8 @@ impl Strip {
         let ground =
             paint::ground(&reading.left_ink, tint, wide, shape.solid, grips, self.outline);
         self.ground.paint(&ground, wide, shape.height);
-        let patch = paint::band(&reading.right_ink, shape.own, self.outline);
+        let tint = (&reading.tint[..], reading.middle);
+        let patch = paint::band(&reading.right_ink, tint, shape.own, self.outline);
         self.patch.paint(&patch, shape.own, shape.height);
         self.patched = shape.own;
         self.dark = paint::is_dark(&reading.left_ink);
@@ -430,8 +453,7 @@ impl Strip {
             cut: shape.cut,
             edge: self.edge(),
             buttons: shape.own,
-            rim: self.outline.rim,
-            corner: self.outline.corner,
+            outline: self.outline,
             lights,
             ink: shown.reading.right_ink.clone(),
         };
@@ -443,41 +465,64 @@ impl Strip {
         (2.0 * self.scale).round() as i32
     }
 
-    /// Draws the piece of the app's bar where it moved to.
+    /// Draws the piece of the app's bar where it moved to, and the bar itself behind the lights
+    /// and over the window's own buttons: Windows does, with every frame of the app's, so nothing
+    /// trails it as it fades.
+    ///
+    /// `anew` as Windows at times stops drawing one after its window was resized. The old ones go
+    /// once the new ones are up, so nothing blinks.
     pub fn reflect(&mut self, anew: bool) {
         let now = self.reflected();
+        let covered = now[3].is_some() != self.mirrored[3].is_some();
         self.mirrored = now;
-        let Some((from, to, whole)) = now else {
-            self.mirror = None;
-            return;
-        };
-        match &mut self.mirror {
-            Some(mirror) if anew => mirror.renew(from, to, whole),
-            Some(mirror) => mirror.show(from, to, whole),
-            None => {
-                self.mirror = Mirror::new(self.moved.hwnd(), self.target);
-                if let Some(mirror) = &mut self.mirror {
-                    mirror.show(from, to, whole);
+        let mut old = [const { None }; 4];
+        for (n, now) in now.into_iter().enumerate() {
+            let Some(Reflected { from, to, whole }) = now else {
+                self.mirrors[n] = None;
+                continue;
+            };
+            if anew || self.mirrors[n].is_none() {
+                let host = if n == 3 { &self.cover } else { &self.moved };
+                if let Some(fresh) = Mirror::new(host.hwnd(), self.target) {
+                    old[n] = self.mirrors[n].replace(fresh);
                 }
             }
+            if let Some(mirror) = &mut self.mirrors[n] {
+                mirror.show(from, to, whole);
+            }
+        }
+        if old.iter().any(Option::is_some) {
+            // SAFETY: Waits for the next frame.
+            let _ = unsafe { DwmFlush() };
+        }
+        drop(old);
+        if covered && !self.hidden {
+            self.place();
         }
     }
 
     /// The same when the app's contents are elsewhere in its window by now, as when it took the
     /// place of the bar Windows drew for it: the window is of the same size, and nothing tells.
     pub fn keep_reflected(&mut self) {
-        if self.mirror.is_some() && self.reflected() != self.mirrored {
+        if self.reflected() != self.mirrored {
             self.reflect(false);
         }
     }
 
-    /// What of the window is drawn, where, and whether it is counted from the corner of its frame.
-    fn reflected(&self) -> Option<(ScreenRect, ScreenRect, bool)> {
+    /// What goes over the window's own buttons, live.
+    fn covered(&self) -> Option<(i32, i32)> {
+        self.shown.as_ref()?.reading.live[1]
+    }
+
+    /// What is drawn of the window: the piece that moved, the bar behind the lights, without the
+    /// round corner and then beside that, and the bar over the buttons.
+    fn reflected(&self) -> [Option<Reflected>; 4] {
+        self.all_reflected().unwrap_or_default()
+    }
+
+    fn all_reflected(&self) -> Option<[Option<Reflected>; 4]> {
         let shown = self.shown.as_ref()?;
-        let Shape { cut, height, .. } = self.shape()?;
-        if cut <= 0 {
-            return None;
-        }
+        let Shape { cut, height, width, .. } = self.shape()?;
         let corner = if shown.standard {
             window_rect(self.target).map(|rect| (rect.x, rect.y))
         } else {
@@ -489,14 +534,37 @@ impl Strip {
         };
         let (x, y) = corner?;
         let (edge, rim) = (self.edge(), self.outline.rim);
-        let from = ScreenRect::new(
-            self.frame.x - x + edge,
-            self.frame.y - y + rim,
-            cut - edge,
-            height - rim,
-        );
-        let to = ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim);
-        Some((from, to, shown.standard))
+        let (x, y) = (self.frame.x - x, self.frame.y - y);
+        // So much of the window from a place in it, as tall as what it goes to.
+        let piece = |(left, wide): (i32, i32), top: i32, to: ScreenRect| {
+            (wide > 0 && to.width > 0 && to.height > 0).then_some(Reflected {
+                from: ScreenRect::new(x + left, y + top, wide, to.height),
+                to,
+                whole: shown.standard,
+            })
+        };
+        let [left, right] = shown.reading.live;
+        let round = self.outline.corner.max(rim).min(height);
+        // All of it up to what moved, which starts a little after the lights.
+        let end = self.shift + if cut > 0 { edge } else { 0 };
+        let bar = |from: i32, top: i32, bottom: i32| {
+            piece(left?, top, ScreenRect::new(from, top, end - from, bottom - top))
+        };
+        Some([
+            piece(
+                (edge, cut - edge),
+                rim,
+                ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim),
+            ),
+            bar(rim, round, height),
+            bar(round, rim, round),
+            right.and_then(|(from, wide)| {
+                // The buttons stay at the right end at any width.
+                let from = from + width - shown.reading.width;
+                let to = ScreenRect::new(0, 0, self.patched - rim, height - rim);
+                piece((from, wide), rim, to)
+            }),
+        ])
     }
 
     fn fills_the_screen(&self) -> bool {
@@ -543,24 +611,36 @@ impl Strip {
         };
         let (x, y) = (self.frame.x, self.frame.y);
         let common = SWP_NOZORDER | SWP_NOACTIVATE;
+        let live = self.covered().is_some();
+        let (rim, wide) = (self.outline.rim, (self.patched - self.outline.rim).max(1));
+        let rounded = (wide, height - rim, (self.outline.corner - rim).max(0));
+        if live && self.rounded != rounded {
+            self.rounded = rounded;
+            self.cover.round(rounded.0, rounded.1, rounded.2);
+        }
         let shown = |piece: HWND| {
             let all = self.aside != Aside::Menu;
-            if show && (all || piece == self.patch.hwnd()) { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
+            let cover = piece == self.cover.hwnd();
+            let there = if cover { live } else { all || piece == self.patch.hwnd() };
+            if show && there { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
         };
         // SAFETY: Our own windows, moved in one step.
         unsafe {
-            let Ok(mut batch) = BeginDeferWindowPos(4) else {
+            let Ok(mut batch) = BeginDeferWindowPos(5) else {
                 return came_back;
             };
+            let sized = SET_WINDOW_POS_FLAGS(0);
+            let right = self.frame.right() - self.patched;
             let places = [
-                (self.ground.hwnd(), x, SWP_NOSIZE, 0),
-                (self.moved.hwnd(), x, SET_WINDOW_POS_FLAGS(0), solid),
-                (self.patch.hwnd(), self.frame.right() - self.patched, SWP_NOSIZE, 0),
-                (self.lights.hwnd(), x, SWP_NOSIZE, 0),
+                (self.ground.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
+                (self.moved.hwnd(), (x, y), sized, (solid, height)),
+                (self.patch.hwnd(), (right, y), SWP_NOSIZE, (0, 0)),
+                (self.cover.hwnd(), (right, y + rim), sized, (wide, height - rim)),
+                (self.lights.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
             ];
-            for (window, left, flags, width) in places {
+            for (window, (left, top), flags, (width, height)) in places {
                 let flags = common | flags | shown(window);
-                match DeferWindowPos(batch, window, None, left, y, width, height, flags) {
+                match DeferWindowPos(batch, window, None, left, top, width, height, flags) {
                     Ok(next) => batch = next,
                     Err(_) => return came_back,
                 }
@@ -578,10 +658,10 @@ impl Strip {
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: The app's window goes where the user drags it; the rest are ours.
         unsafe {
-            let Ok(mut batch) = BeginDeferWindowPos(5) else {
+            let Ok(mut batch) = BeginDeferWindowPos(6) else {
                 return;
             };
-            let ours = [&self.ground, &self.moved, &self.patch, &self.lights]
+            let ours = [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights]
                 .into_iter()
                 .filter_map(|surface| Some((surface.hwnd(), window_rect(surface.hwnd())?)));
             for (window, rect) in std::iter::once((self.target, outer)).chain(ours) {
@@ -601,8 +681,8 @@ impl Strip {
     }
 
     /// From the front to the back.
-    fn layers(&self) -> [HWND; 4] {
-        [&self.lights, &self.patch, &self.moved, &self.ground].map(Surface::hwnd)
+    fn layers(&self) -> [HWND; 5] {
+        [&self.lights, &self.cover, &self.patch, &self.moved, &self.ground].map(Surface::hwnd)
     }
 
     /// Whether the strip is right over the window, with nothing of others in between.
@@ -613,12 +693,12 @@ impl Strip {
         unsafe {
             let mut at = GetWindow(self.target, GW_HWNDFIRST);
             while let Ok(window) = at {
-                if next < 4 && window == layers[next] {
+                if next < layers.len() && window == layers[next] {
                     next += 1;
                 } else if layers.contains(&window) {
                     return false;
                 } else if window == self.target {
-                    return next == 4;
+                    return next == layers.len();
                 } else if next > 0 && !top && IsWindowVisible(window).as_bool() {
                     return false;
                 }
@@ -704,7 +784,7 @@ impl Strip {
         let mut above = match anchor {
             Some(anchor) => anchor,
             None => {
-                for window in [layers[3], layers[0]] {
+                for window in [layers[layers.len() - 1], layers[0]] {
                     Self::ask_for_top(window);
                 }
                 layers[0]
@@ -752,7 +832,7 @@ impl Strip {
         true
     }
 
-    fn follow_each_other(mut after: HWND, layers: [HWND; 4]) -> bool {
+    fn follow_each_other(mut after: HWND, layers: [HWND; 5]) -> bool {
         layers.into_iter().all(|layer| Self::restack(layer, std::mem::replace(&mut after, layer)))
     }
 
@@ -794,7 +874,8 @@ impl Strip {
         self.shift = (ROOM * scale).round() as i32;
         self.shown = None;
         self.over = None;
-        self.mirror = None;
+        self.mirrors = [const { None }; 4];
+        self.mirrored = [None; 4];
         self.hide();
         true
     }
@@ -802,7 +883,11 @@ impl Strip {
     pub fn hide(&mut self) {
         self.hidden = true;
         dress::take_off(self.target.0 as isize);
-        for surface in [&self.ground, &self.moved, &self.patch, &self.lights] {
+        self.hide_all();
+    }
+
+    fn hide_all(&self) {
+        for surface in [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights] {
             surface.hide();
         }
     }
@@ -857,9 +942,7 @@ impl Strip {
 
     /// Not to be seen until the window has changed its place.
     pub fn step_out(&mut self) {
-        for surface in [&self.ground, &self.moved, &self.patch, &self.lights] {
-            surface.hide();
-        }
+        self.hide_all();
         self.hidden = true;
     }
 

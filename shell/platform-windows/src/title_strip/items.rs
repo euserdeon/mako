@@ -12,14 +12,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomation2,
+    CUIAutomation8, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker,
     TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
     UIA_IsInvokePatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindowVisible};
 use windows::core::{BOOL, Interface};
@@ -126,6 +127,60 @@ fn automation() -> Option<IUIAutomation> {
     }
 }
 
+/// Whether something inside of `area`, which scrolls, is of the page and not of the bar: a list
+/// goes on under the bar as it scrolls, and the app does not show it there. An area as wide as the
+/// window may have the bar in it as well, and tells nothing.
+fn is_of_the_page(area: ScreenRect, bar: ScreenRect, window: i32, scale: f32) -> bool {
+    area.bottom() > bar.height + (14.0 * scale).round() as i32
+        && area.width < window - (4.0 * scale).round() as i32
+}
+
+/// Whether something in the window scrolls with a part of it that goes on below the bar.
+///
+/// # Safety
+///
+/// Calls on live interfaces, bounded by their timeouts.
+unsafe fn scrolls(
+    walker: &IUIAutomationTreeWalker,
+    cache: &IUIAutomationCacheRequest,
+    element: &IUIAutomationElement,
+    of_the_page: impl Fn(ScreenRect) -> bool,
+) -> bool {
+    let mut inner = element.clone();
+    for _ in 0..24 {
+        // SAFETY: As the caller says.
+        let Ok(outer) = (unsafe { walker.GetParentElementBuildCache(&inner, cache) }) else {
+            return false;
+        };
+        // SAFETY: As above.
+        let (moves, at) = unsafe {
+            (
+                outer.GetCachedPropertyValue(UIA_ScrollVerticallyScrollablePropertyId),
+                outer.CachedBoundingRectangle(),
+            )
+        };
+        let moves = moves.is_ok_and(|value| bool::try_from(&value).unwrap_or(false));
+        if moves
+            && let Ok(at) = at
+            && of_the_page(ScreenRect::new(
+                at.left,
+                at.top,
+                at.right - at.left,
+                at.bottom - at.top,
+            ))
+        {
+            return true;
+        }
+        inner = outer;
+    }
+    false
+}
+
+/// Whether two places have any of it in common.
+fn overlap(a: ScreenRect, b: ScreenRect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
 /// What can be pressed, selected, opened or switched.
 fn pressable(uia: &IUIAutomation) -> Option<IUIAutomationCondition> {
     let conditions: Vec<Option<IUIAutomationCondition>> = [
@@ -193,6 +248,24 @@ fn find(
             cache
                 .AddProperty(UIA_IsSelectionItemPatternAvailablePropertyId)
                 .ok()?;
+            cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+            let around = uia.CreateCacheRequest().ok()?;
+            around.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+            around.AddProperty(UIA_ScrollVerticallyScrollablePropertyId).ok()?;
+            // What scrolls may be there for layout alone, which the usual view leaves out.
+            let walker = uia.RawViewWalker().ok()?;
+            around.SetTreeFilter(&uia.RawViewCondition().ok()?).ok()?;
+            let moves = uia
+                .CreatePropertyCondition(
+                    UIA_ScrollVerticallyScrollablePropertyId,
+                    &VARIANT::from(true),
+                )
+                .ok()?;
+            let wide = window_rect(hwnd)?.width;
+            let of_the_page = |area: ScreenRect| {
+                let area = ScreenRect::new(area.x - bar.x, area.y - bar.y, area.width, area.height);
+                is_of_the_page(area, bar, wide, scale)
+            };
             for window in windows_at(hwnd, bar) {
                 let Ok(root) = uia.ElementFromHandle(window) else {
                     continue;
@@ -201,7 +274,7 @@ fn find(
                 else {
                     continue;
                 };
-                let found: Vec<_> = (0..all.Length().unwrap_or(0))
+                let mut found: Vec<_> = (0..all.Length().unwrap_or(0))
                     .filter_map(|n| {
                         let element = all.GetElement(n).ok()?;
                         let at = element.CachedBoundingRectangle().ok()?;
@@ -222,6 +295,31 @@ fn find(
                             .then_some((Item { rect, name, tab }, element))
                     })
                     .collect();
+                // Scrolled out of sight, it still has a place, and that may be in the bar. An app
+                // that says so of all it has does not know.
+                let seen = |element: &IUIAutomationElement| {
+                    !element.CachedIsOffscreen().is_ok_and(|hidden| hidden.as_bool())
+                };
+                if found.iter().any(|(_, element)| seen(element)) {
+                    found.retain(|(_, element)| seen(element));
+                }
+                // Asked of the app at once, and one by one only for what lies over such a part.
+                let parts: Vec<ScreenRect> = root
+                    .FindAllBuildCache(TreeScope_Descendants, &moves, &around)
+                    .map(|parts| {
+                        (0..parts.Length().unwrap_or(0))
+                            .filter_map(|n| parts.GetElement(n).ok()?.CachedBoundingRectangle().ok())
+                            .map(|at| {
+                                let (w, h) = (at.right - at.left, at.bottom - at.top);
+                                ScreenRect::new(at.left - bar.x, at.top - bar.y, w, h)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                found.retain(|(item, element)| {
+                    !parts.iter().any(|part| overlap(*part, item.rect))
+                        || !scrolls(&walker, &around, element, of_the_page)
+                });
                 if !found.is_empty() {
                     return Some(found);
                 }
@@ -251,7 +349,8 @@ impl Found {
         // SAFETY: A COM call on a live element.
         let now = unsafe { element.CurrentBoundingRectangle() }.ok()?;
         let same = (now.left - self.bar.x - item.rect.x).abs() <= 2
-            && (now.right - self.bar.x - item.rect.right()).abs() <= 2;
+            && (now.right - self.bar.x - item.rect.right()).abs() <= 2
+            && (now.top - self.bar.y - item.rect.y).abs() <= 2;
         same.then_some(element)
     }
 }
@@ -413,5 +512,22 @@ mod tests {
         assert!(!one(900, 40, 0), "the row of tabs");
         assert!(!one(300, 600, 0), "a whole page");
         assert!(!one(120, 30, 44), "what is under the bar");
+    }
+
+    /// The list at the side of the Claude app goes on under the bar as it scrolls.
+    #[test]
+    fn what_scrolls_under_the_bar_is_not_in_it() {
+        let bar = ScreenRect::new(0, 0, 200, 44);
+        let page = |x, y, width, height| {
+            is_of_the_page(ScreenRect::new(x, y, width, height), bar, 1000, 1.0)
+        };
+        // One that shows a pixel below the bar is asked about, one that ends with it is not.
+        let list = ScreenRect::new(0, 48, 260, 700);
+        assert!(overlap(list, ScreenRect::new(230, 26, 24, 23)));
+        assert!(!overlap(list, ScreenRect::new(230, 8, 24, 40)));
+        assert!(page(0, 44, 260, 700), "it starts where the bar ends");
+        assert!(page(0, 0, 260, 744), "the bar lies over it");
+        assert!(!page(40, 0, 600, 44), "a row of tabs that scrolls");
+        assert!(!page(0, 0, 1000, 744), "all of the window, bar and all");
     }
 }

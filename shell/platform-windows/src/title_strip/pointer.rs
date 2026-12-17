@@ -9,6 +9,7 @@ use shell_core::ScreenRect;
 use shell_core::tiling::{TileAction, compute_tile_rect};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
@@ -115,7 +116,7 @@ impl Strips {
                 }
             }
             Part::Moved => {
-                if strip.reach == Reach::Messages {
+                if self.given.take() == Some(hwnd) {
                     post(hwnd, WM_MOUSELEAVE, 0, 0);
                 }
                 self.light(None);
@@ -249,7 +250,18 @@ impl Strips {
             {
                 return self.drag_item(index, from, pointer.surface);
             }
+            // Over the bar itself an app is told of no pointer, and what it has under there stays
+            // as it is. What was pressed follows the pointer anywhere.
+            let buttons = (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON).0 as usize;
+            let free = self.held == Held::Nothing && pointer.held & buttons == 0;
+            if free && (x < 0 || self.is_bar(index, x, y)) {
+                if self.given.take() == Some(hwnd) {
+                    post(hwnd, WM_MOUSELEAVE, 0, 0);
+                }
+                return self.light(None);
+            }
             if reach == Reach::Messages {
+                self.given = Some(hwnd);
                 forward(hwnd, pointer, app);
             }
             return self.hover(index, x, y);
