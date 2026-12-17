@@ -166,6 +166,26 @@ impl Grid {
         )
     }
 
+    /// The column, from the right, and the row of a cell.
+    fn place_of(&self, n: usize) -> [u16; 2] {
+        let n = n % self.cells();
+        [n / self.rows, n % self.rows].map(|n| n.min(usize::from(u16::MAX)) as u16)
+    }
+
+    /// The cell at a column and a row, if there are as many.
+    fn cell_at(&self, [column, row]: [u16; 2]) -> Option<usize> {
+        let (column, row) = (usize::from(column), usize::from(row));
+        (column < self.columns && row < self.rows).then_some(column * self.rows + row)
+    }
+
+    /// Where the cell at a column and a row would be, also past the last ones.
+    fn corner_at(&self, [column, row]: [u16; 2]) -> (f32, f32) {
+        (
+            self.area.right() - MARGIN_X - (f32::from(column) + 1.0) * self.metrics.cell_w,
+            self.area.y + MARGIN_Y + f32::from(row) * self.metrics.cell_h,
+        )
+    }
+
     /// The cells by how near they are to a cell put at `at`.
     fn nearest_free(&self, at: (f32, f32), taken: &[bool]) -> Option<usize> {
         (0..self.cells()).filter(|&n| !taken[n]).min_by(|&a, &b| {
@@ -196,6 +216,10 @@ pub struct Spot {
     pub display: String,
     pub right: f32,
     pub top: f32,
+    /// The column and the row it has while items snap to the grid, which counts then: with larger
+    /// icons the cells are elsewhere, and each item stays in its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[u16; 2]>,
 }
 
 /// The user's places, kept by Mako in a file of its own. Explorer's are never touched.
@@ -238,8 +262,16 @@ impl Places {
                 display: display.id.clone(),
                 right: display.area.right() - (at.0 + metrics.cell_w * 0.5),
                 top: at.1 + metrics.cell_h * 0.5 - display.area.y,
+                cell: None,
             },
         );
+    }
+
+    /// The cell an item has from now on, where it already has a place.
+    fn settle(&mut self, key: &ItemKey, cell: [u16; 2]) {
+        if let Some(spot) = self.spots.get_mut(&key.0) {
+            spot.cell = Some(cell);
+        }
     }
 
     /// An item was renamed: it stays where it is.
@@ -352,30 +384,78 @@ pub fn arrange(
 
     let snap = prefs.sort_by == DesktopSort::SnapToGrid;
     let mut taken: Vec<Vec<bool>> = grids.iter().map(|grid| vec![false; grid.cells()]).collect();
-    let mut nodes: Vec<Node> = Vec::with_capacity(items.len());
+    // By their place in `order`, which is the order they are drawn in.
+    let mut laid: Vec<Option<Node>> = vec![None; order.len()];
     let mut homeless = Vec::new();
-    for at in order {
+    let mut unsettled = Vec::new();
+    let mut crowded_out = Vec::new();
+    for (n, &at) in order.iter().enumerate() {
         let item = &items[at];
         let Some((display, spot)) = home(item, places).zip(places.get(&item.key)) else {
-            homeless.push(at);
+            homeless.push(n);
             continue;
         };
         let grid = &grids[display];
-        let mut corner = grid.inside(Places::corner(spot, &displays[display], &metrics));
-        if snap && let Some(cell) = grid.nearest_free(corner, &taken[display]) {
-            corner = grid.cell(cell);
+        if snap {
+            // Those that have a cell keep it. What was just put down, or finds no cell there with
+            // icons this large, looks for a free one after that.
+            match spot.cell {
+                None => unsettled.push((n, display)),
+                Some(place) => match grid.cell_at(place).filter(|&cell| !taken[display][cell]) {
+                    Some(cell) => {
+                        taken[display][cell] = true;
+                        laid[n] = Some(of_item(at, display, grid.cell(cell)));
+                    }
+                    None => crowded_out.push((n, display, place)),
+                },
+            }
+            continue;
         }
+        let corner = match spot.cell {
+            // It was in a cell until now: from here on it has a place of its own.
+            Some(place) => {
+                let corner = grid.corner_at(place);
+                places.put(&item.key, &displays[display], &metrics, corner);
+                corner
+            }
+            None => Places::corner(spot, &displays[display], &metrics),
+        };
+        let corner = grid.inside(corner);
         // Whatever cells it lies over are no place for a new item.
         for (n, cell) in taken[display].iter_mut().enumerate() {
             let (x, y) = grid.cell(n);
             *cell |= (x - corner.0).abs() < metrics.cell_w * 0.5
                 && (y - corner.1).abs() < metrics.cell_h * 0.5;
         }
-        nodes.push(of_item(at, display, corner));
+        laid[n] = Some(of_item(at, display, corner));
+    }
+    for (n, display) in unsettled {
+        let (item, grid) = (&items[order[n]], &grids[display]);
+        let mut corner = places.get(&item.key).map_or((0.0, 0.0), |spot| {
+            grid.inside(Places::corner(spot, &displays[display], &metrics))
+        });
+        if let Some(cell) = grid.nearest_free(corner, &taken[display]) {
+            taken[display][cell] = true;
+            corner = grid.cell(cell);
+            places.settle(&item.key, grid.place_of(cell));
+        }
+        laid[n] = Some(of_item(order[n], display, corner));
+    }
+    // Their own cells are not forgotten: with smaller icons they are back in them.
+    for (n, display, place) in crowded_out {
+        let grid = &grids[display];
+        let mut corner = grid.inside(grid.corner_at(place));
+        if let Some(cell) = grid.nearest_free(corner, &taken[display]) {
+            taken[display][cell] = true;
+            corner = grid.cell(cell);
+        }
+        laid[n] = Some(of_item(order[n], display, corner));
     }
     let mut past = grids[main].cells();
-    for at in homeless {
-        let cell = taken[main].iter().position(|taken| !taken).unwrap_or_else(|| {
+    for n in homeless {
+        let item = &items[order[n]];
+        let free = taken[main].iter().position(|taken| !taken);
+        let cell = free.unwrap_or_else(|| {
             past += 1;
             past - 1
         });
@@ -384,12 +464,15 @@ pub fn arrange(
         }
         let corner = grids[main].cell(cell);
         // An item whose display is away keeps its place there for when it is back.
-        if places.get(&items[at].key).is_none() {
-            places.put(&items[at].key, &displays[main], &metrics, corner);
+        if places.get(&item.key).is_none() {
+            places.put(&item.key, &displays[main], &metrics, corner);
+            if snap && free.is_some() {
+                places.settle(&item.key, grids[main].place_of(cell));
+            }
         }
-        nodes.push(of_item(at, main, corner));
+        laid[n] = Some(of_item(order[n], main, corner));
     }
-    nodes
+    laid.into_iter().flatten().collect()
 }
 
 fn lay_stacks(

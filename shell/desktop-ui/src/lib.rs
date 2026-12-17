@@ -8,6 +8,7 @@ pub mod grid;
 pub mod items;
 pub mod labels;
 pub mod menu;
+mod motion;
 pub mod scene;
 pub mod stacks;
 pub mod ui;

@@ -337,6 +337,65 @@ fn save(name: &str, (w, h): (usize, usize), pixels: &[u32]) {
     std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
 }
 
+/// The slider of the icons' size dragged from 48 to 96 in half a second, at 120 frames a second:
+/// some of the frames, one over the other, and what each took.
+#[test]
+#[ignore = "writes pictures to look at"]
+fn desktop_resize_film() {
+    let fonts = Win32FontSource.load_ui_fonts();
+    with_language(Language::PtBr, || {
+        for (sort, sort_by) in [("grid", DesktopSort::SnapToGrid), ("name", DesktopSort::Name)] {
+            let mut prefs = DesktopPreferences {
+                sort_by,
+                icon_size: 48.0,
+                item_info: true,
+                ..DesktopPreferences::default()
+            };
+            let mut ui = DesktopUi::new(TextEngine::from_system_fonts(&fonts), prefs, Places::default(), TODAY);
+            ui.set_displays(vec![Display {
+                id: "a".into(),
+                width: 1920.0,
+                height: 1080.0,
+                area: RectF::new(0.0, 28.0, 1920.0, 960.0),
+                scale: 1.0,
+                main: true,
+            }]);
+            let mut files = items();
+            files.extend((1..9).map(|n| item(&format!("Relatório {n}.docx"), n % 3 == 0, &[])));
+            ui.set_files(files);
+            let look = Look::new(&Appearance::default(), false);
+            let mut scene = Scene::new();
+            let mut film: Vec<u32> = Vec::new();
+            let (mut took, mut size) = (Vec::new(), (0, 0));
+            const FROM: usize = 1330;
+            for frame in 0..220 {
+                let start = std::time::Instant::now();
+                if frame % 5 == 1 && prefs.icon_size < 96.0 {
+                    prefs.icon_size += 4.0;
+                    ui.set_prefs(prefs);
+                }
+                ui.tick(1.0 / 120.0);
+                for (n, want) in scene.wants(&ui).into_iter().enumerate() {
+                    let raw = photo(320, 200, n as u32);
+                    scene.put_icon(want.key, finder_render::frame_image_thumbnail(&raw, want.size));
+                }
+                let (pixels, (w, _), _) = scene.draw(&mut ui, 0, &look);
+                took.push(start.elapsed().as_secs_f32() * 1000.0);
+                if [0, 12, 30, 48, 66, 219].contains(&frame) {
+                    let part = (28..330).flat_map(|y| &pixels[y * w + FROM..(y + 1) * w]);
+                    film.extend(desktop_ui::scene::over(&part.copied().collect::<Vec<_>>(), |_| 0xFF_4878A8));
+                    size = (w - FROM, size.1 + 302);
+                }
+            }
+            assert!(!ui.is_moving());
+            save(&format!("film-{sort}"), size, &film);
+            let moving = &mut took[1..100];
+            moving.sort_by(f32::total_cmp);
+            println!("film {sort}: middle {:.1} ms, 95% {:.1} ms, longest {:.1} ms", moving[49], moving[94], moving[98]);
+        }
+    });
+}
+
 /// Quick Look's window with each kind of file, and the picture of a drag.
 #[test]
 #[ignore = "writes pictures to look at"]

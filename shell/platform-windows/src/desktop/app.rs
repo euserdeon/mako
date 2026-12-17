@@ -46,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::explorer_icons::ExplorerIconsHidden;
 use super::files::{Files, News, Teller};
+use super::frames::Frames;
 use super::keep_alive::ShellHold;
 use super::surface::Surface;
 use super::window::{self, DesktopWindow, WM_APP_JOBS, WM_APP_NEWS};
@@ -78,6 +79,8 @@ pub(super) enum Input {
     /// Whether a window of the desktop got the keyboard, and the window on the other side.
     Active(bool, isize),
     News,
+    /// The display refreshed, and something moves.
+    Frame,
     Timer(usize),
     DisplaysChanged,
     SettingsChanged,
@@ -385,6 +388,7 @@ struct App {
     places_path: PathBuf,
     windows: Vec<DesktopWindow>,
     surfaces: Vec<Option<Surface>>,
+    frames: Frames,
     gpu: Option<std::sync::Arc<DCompContext>>,
     /// What the menus' glass sees what is behind through, as Finder's.
     menu_capture: MenuCapture,
@@ -454,6 +458,11 @@ impl App {
                 }
             }
             Input::News => return self.hear(),
+            Input::Frame => {
+                let dt = self.frames.next();
+                self.ui.tick(dt);
+                Vec::new()
+            }
             Input::Timer(which) => return self.timer(which),
             Input::DisplaysChanged => {
                 self.set_timer(TIMER_DISPLAYS, 120);
@@ -1034,8 +1043,21 @@ impl App {
         self.set_timer(TIMER_DAY, ms_to_midnight(self.ui.today));
     }
 
+    /// Has frames follow for as long as something moves.
+    fn pace(&mut self) {
+        let mut place: Option<ScreenRect> = None;
+        for display in self.ui.moving_displays() {
+            if let Some(rect) = self.windows.get(display).map(|window| window.rect) {
+                // On two displays at once it goes by no single one's refresh.
+                place = Some(place.map_or(rect, |_| ScreenRect::new(0, 0, 0, 0)));
+            }
+        }
+        self.frames.follow(place);
+    }
+
     /// Draws what changed, and nothing when nothing did.
     fn draw(&mut self) {
+        self.pace();
         if (0..self.windows.len()).all(|display| !self.ui.take_dirty(display)) {
             return;
         }
@@ -1297,6 +1319,7 @@ pub fn run_desktop_app() -> Result<(), PortError> {
         stack_checks: 0,
         icon_tries: 0,
         gpu_tries: 0,
+        frames: Frames::new(hub),
         options,
     };
     // Disks first: they take the first places.

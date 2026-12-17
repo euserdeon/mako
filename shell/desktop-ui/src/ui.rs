@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use finder_core::{FileEntry, RenameState, TagColor, compare_natural};
-use mako_ui::{RectF, TextEngine, inflate};
+use mako_ui::{RectF, TextEngine, inflate, snap_rect};
 use shell_core::{DesktopPreferences, DesktopSort};
 
 use crate::grid::{
@@ -15,6 +15,7 @@ use crate::grid::{
 use crate::items::{DesktopItem, DiskKind, ItemKey};
 use crate::labels::{Labels, Lines};
 use crate::menu::{MenuAction, MenuKind};
+use crate::motion::{Motion, Pose, pose};
 use crate::stacks::Today;
 
 /// The keys held down with a click or another key.
@@ -187,6 +188,8 @@ pub struct Parts {
     /// Around everything that is drawn.
     pub all: RectF,
     pub lines: Lines,
+    /// On its way to where it lies, so between two pixels too.
+    pub moving: bool,
 }
 
 /// How far the pointer moves before a press is a drag.
@@ -237,6 +240,7 @@ pub struct DesktopUi {
     held: bool,
     /// The displays to draw again.
     dirty: Vec<bool>,
+    motion: Motion,
 }
 
 impl DesktopUi {
@@ -266,6 +270,7 @@ impl DesktopUi {
             expected: None,
             held: false,
             dirty: Vec::new(),
+            motion: Motion::default(),
         }
     }
 
@@ -283,6 +288,8 @@ impl DesktopUi {
         self.press = None;
         self.band = None;
         self.displays = displays;
+        // Nothing glides over a display that is only just there, or of another size.
+        self.motion = Motion::default();
         self.refresh_items()
     }
 
@@ -301,8 +308,8 @@ impl DesktopUi {
         if self.prefs == prefs {
             return Vec::new();
         }
-        // From an order to places of one's own, everything stays where it lies.
-        if prefs.sort_by.is_free() && !self.prefs.sort_by.is_free() && !self.prefs.use_stacks {
+        // From an order or the grid to places of one's own, everything stays where it lies.
+        if prefs.sort_by.is_free() && prefs.sort_by != self.prefs.sort_by && !self.prefs.use_stacks {
             self.keep_places();
         }
         self.prefs = prefs;
@@ -419,7 +426,24 @@ impl DesktopUi {
         if renamed.is_some_and(|key| !here.contains(key)) {
             self.renaming = None;
         }
+        let nodes = std::mem::take(&mut self.nodes);
+        let lying = nodes
+            .iter()
+            .map(|node| (node.key.clone(), node.display, self.pose(node)))
+            .collect();
+        self.nodes = nodes;
+        self.motion.lie(lying);
         self.draw_all();
+    }
+
+    /// Where a node comes to rest, on whole pixels as it is drawn then.
+    fn pose(&mut self, node: &Node) -> Pose {
+        let parts = self.parts(node);
+        let scale = self.displays.get(node.display).map_or(1.0, |display| display.scale);
+        let pixels = |rect: RectF, by: f32| {
+            RectF::new(rect.x * by, rect.y * by, rect.width * by, rect.height * by)
+        };
+        pose(pixels(snap_rect(pixels(parts.icon, scale)), 1.0 / scale), parts.label)
     }
 
     /// These names will appear: they lie where they were let go, the first one at `at`.
@@ -535,6 +559,48 @@ impl DesktopUi {
             // The shadows reach a little further.
             all: RectF::new(left - 8.0, top - 4.0, right - left + 16.0, bottom - top + 12.0),
             lines,
+            moving: false,
+        }
+    }
+
+    /// The same as it is right now, while it glides there.
+    pub fn parts_shown(&mut self, node: &Node) -> Parts {
+        let parts = self.parts(node);
+        let Some([x, y, size, name_x, name_y]) = self.motion.shown(&node.key) else {
+            return parts;
+        };
+        let icon = RectF::new(x - size * 0.5, y - size * 0.5, size, size);
+        let by = (name_x - parts.label.center_x(), name_y - parts.label.y);
+        let moved = |rect: RectF| RectF::new(rect.x + by.0, rect.y + by.1, rect.width, rect.height);
+        // What goes with the name, and what goes with the icon.
+        let (all, boxed) = (moved(parts.all), inflate(icon, ICON_PAD + 4.0));
+        let (left, top) = (all.x.min(boxed.x), all.y.min(boxed.y));
+        let (right, bottom) = (all.right().max(boxed.right()), all.bottom().max(boxed.bottom()));
+        Parts {
+            icon,
+            label: moved(parts.label),
+            all: RectF::new(left, top, right - left, bottom - top),
+            lines: parts.lines,
+            moving: true,
+        }
+    }
+
+    /// Whether something glides, so that frames are to follow.
+    pub fn is_moving(&self) -> bool {
+        !self.motion.displays().is_empty()
+    }
+
+    /// The displays something glides on.
+    pub fn moving_displays(&self) -> BTreeSet<usize> {
+        self.motion.displays()
+    }
+
+    /// `dt` seconds went by since the last frame.
+    pub fn tick(&mut self, dt: f32) {
+        for display in self.motion.step(dt) {
+            if let Some(dirty) = self.dirty.get_mut(display) {
+                *dirty = true;
+            }
         }
     }
 
@@ -1067,13 +1133,20 @@ impl DesktopUi {
         }
         let moved = (at.0 - press.at.0, at.1 - press.at.1);
         let metrics = self.metrics();
+        let mut let_go = Vec::new();
         for node in &self.nodes {
             if let NodeKind::Item(item) = node.kind
                 && self.chosen.contains(&node.key)
             {
                 let corner = (node.at.0 + moved.0, node.at.1 + moved.1);
                 self.places.put(&self.items[item].key, to, &metrics, corner);
+                let_go.push(Node { display, at: corner, ..node.clone() });
             }
+        }
+        // They go to their cells from where they were let go, not from where they lay.
+        for node in let_go {
+            let pose = self.pose(&node);
+            self.motion.put(&node.key, display, pose);
         }
         self.lay_out();
         (DropPlan::Placed, vec![Effect::SavePlaces])

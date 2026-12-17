@@ -41,6 +41,8 @@ const HUB_CLASS: PCWSTR = w!("MakoDesktopHub");
 pub(super) const WM_APP_NEWS: u32 = 0x8000 + 1;
 /// Something to do once no other message is being handled.
 pub(super) const WM_APP_JOBS: u32 = 0x8000 + 2;
+/// The display refreshed, and something moves.
+pub(super) const WM_APP_FRAME: u32 = 0x8000 + 3;
 
 /// A window of the desktop, gone with this.
 pub(super) struct DesktopWindow {
@@ -271,6 +273,7 @@ unsafe extern "system" fn hub_proc(
 ) -> LRESULT {
     let input = match message {
         WM_APP_NEWS => Input::News,
+        WM_APP_FRAME => Input::Frame,
         WM_APP_JOBS => {
             app::run_jobs();
             return LRESULT(0);
