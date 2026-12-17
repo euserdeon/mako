@@ -126,6 +126,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **Finder:** in columns, the details of the selected file fill the room left beside them and follow the window's size, with a bigger picture where it fits. The preview pane follows it too, and its buttons never climb over the tags in a short window.
 - **Desktop:** icons and names glide to their new place and size, also after *Clean Up*, another order, or a drop on the grid.
 - **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
