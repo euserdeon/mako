@@ -1523,10 +1523,16 @@ impl LayeredDockWindow {
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
-        if let Some(glass) = &self.gpu_glass {
-            glass.set_suppress_live_notify(animating);
-        }
         self.refresh_pacer();
+    }
+
+    /// Whether the Dock itself is drawn at each tick, and so takes what is behind it by itself.
+    /// Still, as under a pointer at rest while the menu bar moves, it is told of each change: else
+    /// its glass kept the app before until the bar was done.
+    pub fn set_drawn_each_tick(&self, drawn: bool) {
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_suppress_live_notify(drawn);
+        }
     }
 
     fn refresh_pacer(&mut self) {

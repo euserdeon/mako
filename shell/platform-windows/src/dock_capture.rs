@@ -581,6 +581,21 @@ impl CaptureClient {
             suppress_notify: false,
         }
     }
+
+    /// A frame came. Whether its window is to be told: one told already, or that looks by itself,
+    /// is not.
+    fn arrived(&mut self) -> bool {
+        let tell = !self.unread && !self.suppress_notify;
+        self.unread = true;
+        tell
+    }
+
+    /// The window looks by itself from now on, or no longer. Whether it is to be told of the frame
+    /// that came meanwhile: with that one unread it would be told of no other.
+    fn looks_by_itself(&mut self, itself: bool) -> bool {
+        let before = std::mem::replace(&mut self.suppress_notify, itself);
+        before && !itself && self.unread
+    }
 }
 
 pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
@@ -1237,12 +1252,31 @@ impl DockCapture {
         }
     }
 
+    /// While `suppress`, the window draws at each tick and takes the newest frame by itself.
     pub(crate) fn set_suppress_notify(&self, suppress: bool) {
-        if let Ok(mut state) = self.source.0.shared.state.lock()
-            && let Some(client) = &mut state.clients[self.slot]
-            && client.request.generation == self.generation
-        {
-            client.suppress_notify = suppress;
+        let missed = {
+            let Ok(mut state) = self.source.0.shared.state.lock() else {
+                return;
+            };
+            let Some(client) = state.clients[self.slot]
+                .as_mut()
+                .filter(|client| client.request.generation == self.generation)
+            else {
+                return;
+            };
+            let hwnd = client.request.hwnd;
+            client.looks_by_itself(suppress).then_some(hwnd)
+        };
+        if let Some(hwnd) = missed {
+            // SAFETY: Posts to a window that may be gone by now, which only fails.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_APP_LIVE_FRAME,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
         }
     }
 
@@ -1734,9 +1768,7 @@ pub(crate) fn publish_crop(
             return;
         }
         client.frame = Some(frame);
-        let notify = !client.unread && !client.suppress_notify;
-        client.unread = true;
-        notify.then_some(request.hwnd)
+        client.arrived().then_some(request.hwnd)
     };
     if let Some(hwnd_raw) = post_hwnd {
         // SAFETY: `PostMessageW` runs outside `shared.state` lock; client unregisters before destroy.
@@ -1834,6 +1866,24 @@ mod tests {
             client.request.requested = ScreenRect::new(600, 950, 700, 130);
         }
         state
+    }
+
+    /// The Dock kept the app before behind it, for as long as the menu bar moved.
+    #[test]
+    fn a_frame_that_came_unheard_is_told_of_once_the_window_listens_again() {
+        let mut client = CaptureClient::new(HWND::default(), 1);
+        assert!(client.arrived(), "a still glass is told of a change");
+        assert!(!client.arrived(), "once, until it looks");
+        client.unread = false;
+        assert!(!client.looks_by_itself(true));
+        assert!(!client.arrived(), "it draws at each tick by itself");
+        assert!(client.looks_by_itself(false), "that one is not to be lost");
+        assert!(!client.looks_by_itself(false), "nor told of twice");
+        client.unread = false;
+        assert!(client.arrived(), "and the next ones are told of again");
+        client.unread = false;
+        client.looks_by_itself(true);
+        assert!(!client.looks_by_itself(false), "nothing came meanwhile");
     }
 
     #[test]

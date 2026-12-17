@@ -136,6 +136,8 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **The Dock's glass** no longer keeps the app before behind it, nor misses the fade from one to the other, while the pointer rests on it and the menu bar changes: up to some seconds.
+- **Menus on the second display** no longer have behind them the windows of the main one, after a menu was open there: their glass was a flat grey of another app.
 - **A window restored from the Dock no longer turns blank as its animation ends.** An app that was slow to draw itself could be seen with only its background for a moment.
 - **The Dock no longer blinks as a window animation starts.** It could be gone for one frame as a window was minimized, restored or brought forward.
 - **Desktop, icon size:** icons that snap to the grid stay in their column and row when their size, the spacing or the text changes, instead of trading places at every step of the slider. One that no longer fits takes the nearest free cell and goes back once there is room.

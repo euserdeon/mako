@@ -3414,7 +3414,10 @@ mod windows_app {
                     ) {
                         self.render_and_present(window);
                     }
-                    self.dock_was_moving = dock_moving;
+                    if self.dock_was_moving != dock_moving {
+                        self.dock_was_moving = dock_moving;
+                        window.set_drawn_each_tick(dock_moving);
+                    }
                     let bar_moving =
                         self.top_bar
                             .step_and_present(dt, &self.theme, self.battery, &self.network);
@@ -3433,8 +3436,7 @@ mod windows_app {
                         }
                         if window.has_gpu_glass() {
                             self.install_gpu_hit_region(window, true);
-                            // Drain any unread live backdrop frame that arrived while animating so
-                            // `publish_crop` can never stall with `unread == true`.
+                            // A frame that came while animating is drawn now.
                             let _ = window.present_gpu_backdrop();
                         }
                         self.anim_telemetry.finish(window.has_gpu_glass());

@@ -996,6 +996,28 @@ fn create_shared_thumbnail() -> Option<DwmpCreateSharedThumbnailVisualFn> {
     })
 }
 
+/// The visual DWM draws the windows of a display into, with the thumbnail that rules it.
+fn shared_visual(
+    api: &DwmPrivateApi,
+    host: HWND,
+    dcomp_device: *mut c_void,
+) -> Result<(OwnedThumbnail, IDCompositionVisual2), String> {
+    let mut raw_visual: *mut c_void = std::ptr::null_mut();
+    let mut raw_thumb: isize = 0;
+    // SAFETY: `host` is visible and owned by this worker thread, and `dcomp_device` is alive.
+    let hr = unsafe {
+        (api.create_shared_visual)(host, dcomp_device, &mut raw_visual, &mut raw_thumb)
+    };
+    if hr.is_err() || raw_visual.is_null() {
+        return Err(format!(
+            "DwmpCreateSharedMultiWindowVisual failed: hr=0x{:08X}",
+            hr.0 as u32
+        ));
+    }
+    // SAFETY: Ordinal 163 returns an owning IDCompositionVisual2 pointer.
+    Ok((OwnedThumbnail(raw_thumb), unsafe { IDCompositionVisual2::from_raw(raw_visual) }))
+}
+
 /// The window being dragged, in a live layer of its own over the shared visual. That one keeps
 /// each window where it was when it was built, and building it holds the glass still for
 /// `REFRESH_SETTLE_WINDOW`; this layer is put where the window is at each of its steps instead.
@@ -1278,23 +1300,7 @@ pub(crate) fn dwm_capture_loop(
         let dcomp_dev_ptr = dcomp_device_ptr(&compositor, &dcomp_dev2);
 
         let host_hwnd = create_host_window(&api)?;
-        let mut raw_visual: *mut c_void = std::ptr::null_mut();
-        let mut raw_thumb: isize = 0;
-        // SAFETY: `host_hwnd` is visible and owned by this worker thread; `dcomp_dev_ptr`
-        // stays alive through `compositor`.
-        let hr_create = unsafe {
-            (api.create_shared_visual)(host_hwnd.0, dcomp_dev_ptr, &mut raw_visual, &mut raw_thumb)
-        };
-        if hr_create.is_err() || raw_visual.is_null() {
-            return Err(format!(
-                "DwmpCreateSharedMultiWindowVisual failed: hr=0x{:08X}",
-                hr_create.0 as u32
-            ));
-        }
-        let thumb = OwnedThumbnail(raw_thumb);
-        // SAFETY: Ordinal 163 returns an owning IDCompositionVisual2 pointer.
-        let dcomp_visual2: IDCompositionVisual2 =
-            unsafe { IDCompositionVisual2::from_raw(raw_visual) };
+        let (thumb, dcomp_visual2) = shared_visual(&api, host_hwnd.0, dcomp_dev_ptr)?;
         let direct_visual: Visual = dcomp_visual2
             .cast()
             .map_err(|e| format!("IDCompositionVisual2 QI -> Visual: {e}"))?;
@@ -1364,8 +1370,8 @@ pub(crate) fn dwm_capture_loop(
         compositor,
         dcomp_dev2,
         host_hwnd,
-        thumb,
-        direct_visual,
+        mut thumb,
+        mut direct_visual,
         capture_root,
         _desktop_target,
     ) = match init {
@@ -1433,6 +1439,8 @@ pub(crate) fn dwm_capture_loop(
     // front some milliseconds before its window is (up to 144 were seen), so a visual built on that word
     // may have it behind still: it is then built again (`catch_up`), a few times in a row at most.
     let mut built_with: Vec<isize> = Vec::new();
+    // The display it was built for.
+    let mut built_for: Option<ScreenRect> = None;
     let mut catch_up = false;
     let mut catch_ups: u32 = 0;
     let mut front: Option<Front> = None;
@@ -1645,6 +1653,27 @@ pub(crate) fn dwm_capture_loop(
                 if host_since.replace(Instant::now()).is_none() {
                     // SAFETY: Shows this thread's own 1x1 window without activating it.
                     let _ = unsafe { ShowWindow(host_hwnd.0, SW_SHOWNOACTIVATE) };
+                }
+                if built_for.replace(bounds).is_some_and(|before| before != bounds) {
+                    // Built for one display, DWM keeps its windows in the visual whatever other it
+                    // is asked for: a menu had those of the main display behind it on the second.
+                    // Each display has a visual of its own.
+                    let device = dcomp_device_ptr(&compositor, &dcomp_dev2);
+                    let next = shared_visual(&api, host_hwnd.0, device)
+                        .and_then(|(thumb, visual)| {
+                            let visual: Visual = visual.cast().map_err(|e| e.to_string())?;
+                            let layers = capture_root.Children().map_err(|e| e.to_string())?;
+                            layers.InsertAtBottom(&visual).map_err(|e| e.to_string())?;
+                            let _ = layers.Remove(&direct_visual);
+                            Ok((thumb, visual))
+                        });
+                    match next {
+                        Ok(next) => (thumb, direct_visual) = next,
+                        Err(err) => crate::probe_dwm_visual::capture_log(&format!(
+                            "no visual for the display at {},{}: {err}",
+                            bounds.x, bounds.y
+                        )),
+                    }
                 }
                 let excluded_hwnds: Vec<HWND> = desired_excluded
                     .iter()
@@ -2245,7 +2274,7 @@ mod tests {
         PAINTSTRUCT, UpdateWindow,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowDisplayAffinity, WM_PAINT, WS_EX_TOPMOST,
+        GetWindowDisplayAffinity, RegisterClassW, WM_PAINT, WNDCLASSW, WS_EX_TOPMOST,
     };
 
     static BG_COLORREF: AtomicU32 = AtomicU32::new(0x00FF_B400); // Cyan #00B4FF
@@ -3527,6 +3556,74 @@ mod tests {
             println!("menu: at x={}: first frame after {after:?}, {first:?}, and at last {last:?}", display.x);
             assert_eq!(first, last);
         }
+    }
+
+    /// A menu on the second display after one on the main one has behind it what is on its own: it
+    /// had the windows of the main one. A window of the test, on the second display, tells.
+    #[test]
+    #[ignore = "shows a window on the second display and captures a bit of each"]
+    fn a_menu_sees_the_display_it_is_on_after_one_on_another() {
+        let _screen = the_screen();
+        let monitors = crate::dpi::all_monitors_metrics();
+        let place = |main: bool| {
+            monitors.iter().find(|m| m.is_primary == main).map(|m| m.metrics.screen_rect)
+        };
+        let (Some(main), Some(second)) = (place(true), place(false)) else { return };
+        let ctx = crate::dcomp::DCompContext::new().unwrap();
+        let (device, context) = (ctx.device(), ctx.immediate_context());
+        unsafe extern "system" fn plain(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: The defaults, with what Windows passed.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: A window of this thread, never activated, ended below.
+        let window = unsafe {
+            let name = w!("MakoMenuDisplayTest");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: name,
+                hbrBackground: CreateSolidBrush(COLORREF(0x00FF_00FF)),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            let (x, y) = (second.x + 300, second.y + 200);
+            CreateWindowExW(ex, name, w!(""), WS_POPUP, x, y, 300, 260, None, None, None, None)
+                .unwrap()
+        };
+        // SAFETY: As above.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        pump(400);
+        let adapter = crate::dock_capture::menu_adapter(&ctx).unwrap();
+        let source = crate::dock_capture::CaptureSource::for_menus(adapter).unwrap();
+        pump(1500);
+        let is_pink = |display: ScreenRect| {
+            let crop = source.subscribe(HWND::default()).unwrap();
+            crop.request(ScreenRect::new(display.x + 396, display.y + 296, 8, 8), (8, 8));
+            let (asked, mut seen) = (Instant::now(), None);
+            while asked.elapsed() < Duration::from_millis(600) {
+                crop.with_frame(true, |frame| {
+                    if let Some(frame) = frame {
+                        let (w, h) = (frame.region.width as u32, frame.region.height as u32);
+                        let (r, g, b) = read_center_rgb(device, context, &frame.crop, w, h);
+                        seen = Some(r > 240 && g < 15 && b > 240);
+                    }
+                });
+                pump(3);
+            }
+            drop(crop);
+            pump(300);
+            seen
+        };
+        let order = [main, second, main, main, second, second, main];
+        let seen = order.map(is_pink);
+        // SAFETY: Our own window.
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!(seen, order.map(|display| Some(display == second)));
     }
 
     /// Recovery paths (device lost, monitor change) rebuild the capture. Each worker is the only
