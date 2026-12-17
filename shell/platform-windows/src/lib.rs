@@ -58,6 +58,7 @@ mod foreign_window;
 mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;
+#[cfg(windows)]
 mod glyph_fallback;
 #[cfg(windows)]
 mod glass_ink;
@@ -69,6 +70,7 @@ pub mod glass_panels;
 pub mod hotkey;
 #[cfg(windows)]
 mod hud;
+#[cfg(windows)]
 mod island;
 #[cfg(windows)]
 pub mod icons;
@@ -141,6 +143,7 @@ mod window_query;
 mod window_shadows;
 #[cfg(windows)]
 mod web;
+#[cfg(windows)]
 mod z_order;
 
 #[cfg(windows)]
@@ -215,6 +218,7 @@ pub use hotkey::{
 };
 #[cfg(windows)]
 pub use hud::SystemHudService;
+#[cfg(windows)]
 pub use island::{CARRIES_FOR_ISLAND, IslandHandle, IslandService, carry_for_island};
 #[cfg(windows)]
 pub use icons::{
