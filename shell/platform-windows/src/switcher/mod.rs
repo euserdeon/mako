@@ -763,17 +763,24 @@ impl SwitcherRuntime {
     /// opening, so rapid `Alt+Tab` presses right after switching windows never lag behind async sync.
     fn promote_live_foreground(&mut self) {
         // SAFETY: Read-only foreground HWND query.
-        let fg_raw = unsafe { GetForegroundWindow() }.0 as u64;
-        if fg_raw == 0 {
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        if fg_hwnd.is_invalid() {
             return;
         }
-        let fg_id = WindowId(fg_raw);
+        let fg_id = WindowId(fg_hwnd.0 as u64);
         if let Some(pos) = self
             .cached_entries
             .iter()
             .position(|e| e.windows.contains(&fg_id))
             && pos > 0
         {
+            let primary = self.cached_entries[pos].primary_window;
+            let fg_topmost = crate::z_order::is_topmost(fg_hwnd);
+            let primary_topmost =
+                crate::z_order::is_topmost(HWND(primary.0 as usize as *mut c_void));
+            if !should_promote_live_foreground(fg_id, primary, fg_topmost, primary_topmost) {
+                return;
+            }
             let entry = self.cached_entries.remove(pos);
             self.cached_entries.insert(0, entry);
         }
@@ -985,6 +992,19 @@ impl SwitcherRuntime {
         self.key_hook = None;
         self.window = None;
     }
+}
+
+/// Whether focusing `fg_id` should promote its application to MRU index 0 before opening Alt+Tab.
+///
+/// A floating topmost overlay (such as Picture-in-Picture) does not represent the app's regular
+/// main window already being active in front.
+fn should_promote_live_foreground(
+    fg_id: WindowId,
+    primary_window: WindowId,
+    fg_topmost: bool,
+    primary_topmost: bool,
+) -> bool {
+    fg_id == primary_window || !fg_topmost || primary_topmost
 }
 
 /// How long a frame of motion lasts: whole refreshes, not the time since the last one was drawn.
@@ -1203,7 +1223,8 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameWait, PointerEvent, PointerRest, refresh_dt};
+    use super::{FrameWait, PointerEvent, PointerRest, refresh_dt, should_promote_live_foreground};
+    use shell_core::WindowId;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -1245,6 +1266,19 @@ mod tests {
         let refresh = crate::dwm_capture::WakeEvent::new().unwrap();
         refresh.signal();
         assert_eq!(turns_until_a_frame(&mut frames, Some(refresh.handle())), Some(1));
+    }
+
+    #[test]
+    fn focusing_a_topmost_overlay_does_not_promote_an_app_with_a_regular_primary_window() {
+        let pip = WindowId(10);
+        let main = WindowId(11);
+        // PiP focused while the app's primary window is non-topmost: do not treat app as active.
+        assert!(!should_promote_live_foreground(pip, main, true, false));
+        // Focusing the primary window itself (normal or solo always-on-top) promotes as usual.
+        assert!(should_promote_live_foreground(main, main, false, false));
+        assert!(should_promote_live_foreground(pip, pip, true, true));
+        // Focusing another non-topmost window of the same app promotes as usual.
+        assert!(should_promote_live_foreground(WindowId(12), main, false, false));
     }
 
     #[test]

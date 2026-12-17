@@ -21,7 +21,8 @@ use crate::policy::should_show_in_dock;
 use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
 use crate::theme::DockThemeMode;
 use crate::window::{
-    WindowId, WindowInfo, display_name_from_exe, normalize_app_id, runs_from_temp,
+    WindowId, WindowInfo, app_windows_focused, display_name_from_exe, normalize_app_id,
+    order_app_window_ids, primary_app_window, runs_from_temp,
 };
 
 /// A user-pinned application entry persisted in `dock.json`.
@@ -1115,13 +1116,10 @@ impl DockModel {
         for pin in &self.pinned {
             let key = pin.id.to_ascii_lowercase();
             let wins = grouped.remove(&key).unwrap_or_default();
-            let active_window = wins
-                .iter()
-                .find(|w| w.is_focused)
-                .or_else(|| wins.first())
-                .map(|w| w.id);
-            let is_focused = wins.iter().any(|w| w.is_focused);
-            let window_ids: Vec<WindowId> = wins.iter().map(|w| w.id).collect();
+            let primary = primary_app_window(&wins);
+            let active_window = primary.map(|w| w.id);
+            let is_focused = app_windows_focused(&wins);
+            let window_ids = order_app_window_ids(&wins);
             if is_focused {
                 for w in &window_ids {
                     self.attention_windows.remove(w);
@@ -1132,7 +1130,7 @@ impl DockModel {
             let exec = if !pin.exec.is_empty() {
                 pin.exec.clone()
             } else {
-                wins.first().map(|w| w.exe_path.clone()).unwrap_or_default()
+                primary.map(|w| w.exe_path.clone()).unwrap_or_default()
             };
 
             next_items.push(DockItem {
@@ -1161,14 +1159,10 @@ impl DockModel {
 
         for key in &self.unpinned_order {
             if let Some(wins) = grouped.remove(key) {
-                let first = wins[0];
-                let active_window = wins
-                    .iter()
-                    .find(|w| w.is_focused)
-                    .map(|w| w.id)
-                    .or(Some(first.id));
-                let is_focused = wins.iter().any(|w| w.is_focused);
-                let window_ids: Vec<WindowId> = wins.iter().map(|w| w.id).collect();
+                let primary = primary_app_window(&wins).unwrap_or(wins[0]);
+                let active_window = Some(primary.id);
+                let is_focused = app_windows_focused(&wins);
+                let window_ids = order_app_window_ids(&wins);
                 if is_focused {
                     for w in &window_ids {
                         self.attention_windows.remove(w);
@@ -1179,8 +1173,8 @@ impl DockModel {
 
                 next_items.push(DockItem {
                     app_id: key.clone(),
-                    display_name: display_name_from_exe(&first.exe_path, &first.title),
-                    exec: first.exe_path.clone(),
+                    display_name: display_name_from_exe(&primary.exe_path, &primary.title),
+                    exec: primary.exe_path.clone(),
                     args: Vec::new(),
                     pinned: false,
                     is_recent: false,
@@ -1642,6 +1636,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         }
     }
 
@@ -1919,6 +1914,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
         model.sync_windows(std::slice::from_ref(&running), 1);
         assert!(model.has_separator());
@@ -1961,6 +1957,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
         let wins = vec![mk_win(1, "alpha"), mk_win(2, "beta"), mk_win(3, "gamma")];
         model.sync_windows(&wins, 999);
@@ -2143,6 +2140,7 @@ mod tests {
                 is_cloaked: false,
                 is_no_activate: false,
                 is_bare_popup: false,
+                is_topmost: false,
                 has_owner: false,
             }
         };
@@ -2214,6 +2212,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
 
         let a = win(1, "alpha", r"C:\Apps\Alpha.exe", "Alpha");
@@ -2276,5 +2275,56 @@ mod tests {
         // Legacy dock.json without `onboarding_completed` assumes an existing user (true).
         let legacy: DockConfig = serde_json::from_str(r#"{"version":7}"#).expect("legacy");
         assert!(legacy.onboarding_completed);
+    }
+
+    #[test]
+    fn dock_prefers_main_window_over_topmost_pip_for_pinned_and_unpinned_apps() {
+        let cfg = DockConfig {
+            pinned: vec![PinnedApp {
+                id: "chrome".to_string(),
+                name: "Google Chrome".to_string(),
+                exec: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+                args: vec![],
+            }],
+            ..DockConfig::default_windows_pins()
+        };
+        let mut model = DockModel::from_config(&cfg);
+
+        // Topmost PiP appears before the minimized main window in EnumWindows Z-order.
+        let mut chrome_pip = mk_win(10, "chrome", r"C:\Apps\chrome.exe", true);
+        chrome_pip.title = "Picture in picture".into();
+        chrome_pip.is_app_window = true;
+        chrome_pip.is_topmost = true;
+        let mut chrome_main = mk_win(11, "chrome", r"C:\Apps\chrome.exe", false);
+        chrome_main.is_minimized = true;
+
+        let mut ff_pip = mk_win(20, "firefox", r"C:\Apps\firefox.exe", false);
+        ff_pip.title = "Picture-in-Picture".into();
+        ff_pip.is_app_window = true;
+        ff_pip.is_topmost = true;
+        let mut ff_main = mk_win(21, "firefox", r"C:\Apps\firefox.exe", false);
+        ff_main.is_minimized = true;
+
+        model.sync_windows(&[chrome_pip, chrome_main, ff_pip, ff_main], 999);
+
+        // Pinned Chrome: clicking targets minimized main window (11), not the focused PiP (10).
+        let chrome_idx = model.index_of("chrome").unwrap();
+        assert_eq!(
+            model.click_action(chrome_idx),
+            Some(DockCommand::FocusOrToggleWindow(WindowId(11)))
+        );
+        assert!(!model.items()[chrome_idx].is_focused);
+        assert_eq!(
+            model.items()[chrome_idx].windows,
+            vec![WindowId(11), WindowId(10)]
+        );
+
+        // Unpinned Firefox: clicking targets minimized main window (21), not PiP (20).
+        let ff_idx = model.index_of("firefox").unwrap();
+        assert_eq!(
+            model.click_action(ff_idx),
+            Some(DockCommand::FocusOrToggleWindow(WindowId(21)))
+        );
+        assert_eq!(model.items()[ff_idx].windows, vec![WindowId(21), WindowId(20)]);
     }
 }

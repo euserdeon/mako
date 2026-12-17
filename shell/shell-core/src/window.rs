@@ -102,6 +102,73 @@ pub struct WindowInfo {
     pub is_no_activate: bool,
     /// `true` for raw `WS_POPUP` windows lacking caption/frame/minimize/maximize chrome (menus, flyouts).
     pub is_bare_popup: bool,
+    /// `true` when the window carries `WS_EX_TOPMOST` (always-on-top windows, floating overlays, PiP).
+    pub is_topmost: bool,
+}
+
+/// Returns whether `wins` contains at least one non-topmost (regular) window.
+fn has_regular_window(wins: &[&WindowInfo]) -> bool {
+    wins.iter().any(|w| !w.is_topmost)
+}
+
+/// Selects the primary window to activate or restore for an application's grouped windows.
+///
+/// Whenever the app has at least one regular (non-topmost) window, selection is scoped to those
+/// regular windows so a floating topmost overlay (such as Picture-in-Picture) never shadows a
+/// minimized or background main window. Apps whose only windows are always-on-top (for example
+/// Task Manager or VLC pinned on top) fall back to all windows normally.
+pub fn primary_app_window<'a>(wins: &[&'a WindowInfo]) -> Option<&'a WindowInfo> {
+    let prefer_regular = has_regular_window(wins);
+    let mut candidates = wins
+        .iter()
+        .copied()
+        .filter(|w| !prefer_regular || !w.is_topmost);
+    let first = candidates.next()?;
+    let mut best_visible = (!first.is_minimized).then_some(first);
+    if first.is_focused {
+        return Some(first);
+    }
+    for win in candidates {
+        if win.is_focused {
+            return Some(win);
+        }
+        if best_visible.is_none() && !win.is_minimized {
+            best_visible = Some(win);
+        }
+    }
+    best_visible.or(Some(first))
+}
+
+/// Orders an application's window IDs with regular (non-topmost) windows before topmost overlays,
+/// preserving relative Z-order within each group.
+pub fn order_app_window_ids(wins: &[&WindowInfo]) -> Vec<WindowId> {
+    wins.iter()
+        .filter(|w| !w.is_topmost)
+        .chain(wins.iter().filter(|w| w.is_topmost))
+        .map(|w| w.id)
+        .collect()
+}
+
+/// Whether the application's primary window set holds focus.
+///
+/// When regular (non-topmost) windows exist, focus on a floating topmost overlay alone does not
+/// mark the app's main window as active.
+pub fn app_windows_focused(wins: &[&WindowInfo]) -> bool {
+    let prefer_regular = has_regular_window(wins);
+    wins.iter()
+        .filter(|w| !prefer_regular || !w.is_topmost)
+        .any(|w| w.is_focused)
+}
+
+/// Whether all of the application's primary windows are minimized.
+///
+/// When regular (non-topmost) windows exist, a visible topmost overlay (such as PiP) does not
+/// mask that every main window of the app is minimized.
+pub fn app_windows_all_minimized(wins: &[&WindowInfo]) -> bool {
+    let prefer_regular = has_regular_window(wins);
+    wins.iter()
+        .filter(|w| !prefer_regular || !w.is_topmost)
+        .all(|w| w.is_minimized)
 }
 
 /// Normalizes an executable path (or title fallback) into a stable lowercase grouping key.
@@ -189,5 +256,77 @@ mod tests {
         assert!(!runs_from_temp(r"C:\Downloads\setup.exe"));
         assert!(!runs_from_temp(r"C:\Apps\Temperature\temp.exe"));
         assert!(!runs_from_temp(""));
+    }
+
+    fn mk_win(id: u64, focused: bool, minimized: bool, topmost: bool) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            title: format!("Window {id}"),
+            exe_path: r"C:\Apps\chrome.exe".to_string(),
+            app_id: "chrome".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            pid: 100,
+            is_visible: true,
+            is_minimized: minimized,
+            is_focused: focused,
+            is_tool_window: false,
+            is_app_window: false,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+            is_topmost: topmost,
+        }
+    }
+
+    #[test]
+    fn regular_window_beats_topmost_overlay_even_when_main_is_minimized_or_pip_is_focused() {
+        let pip_unfocused = mk_win(1, false, false, true);
+        let pip_focused = mk_win(1, true, false, true);
+        let main_minimized = mk_win(2, false, true, false);
+        let main_background = mk_win(3, false, false, false);
+
+        // EnumWindows visits topmost PiP before the minimized main window.
+        let minimized_pair = [&pip_unfocused, &main_minimized];
+        assert_eq!(primary_app_window(&minimized_pair).map(|w| w.id), Some(WindowId(2)));
+        assert!(app_windows_all_minimized(&minimized_pair));
+        assert!(!app_windows_focused(&minimized_pair));
+        assert_eq!(order_app_window_ids(&minimized_pair), vec![WindowId(2), WindowId(1)]);
+
+        // Clicking PiP focuses it, but the app's primary target is still its main window.
+        let focused_pip_pair = [&pip_focused, &main_minimized];
+        assert_eq!(primary_app_window(&focused_pip_pair).map(|w| w.id), Some(WindowId(2)));
+        assert!(app_windows_all_minimized(&focused_pip_pair));
+        assert!(!app_windows_focused(&focused_pip_pair));
+
+        // Among regular windows, visible beats minimized and focused beats both.
+        let main_focused = mk_win(4, true, false, false);
+        let mixed = [&pip_unfocused, &main_minimized, &main_background];
+        assert_eq!(primary_app_window(&mixed).map(|w| w.id), Some(WindowId(3)));
+        assert!(!app_windows_all_minimized(&mixed));
+        let with_focused = [&pip_unfocused, &main_minimized, &main_background, &main_focused];
+        assert_eq!(primary_app_window(&with_focused).map(|w| w.id), Some(WindowId(4)));
+        assert!(app_windows_focused(&with_focused));
+    }
+
+    #[test]
+    fn solo_always_on_top_app_keeps_normal_selection_and_state() {
+        let aot_open = mk_win(10, false, false, true);
+        let aot_focused = mk_win(11, true, false, true);
+        let aot_minimized = mk_win(12, false, true, true);
+
+        let only_open = [&aot_open];
+        assert_eq!(primary_app_window(&only_open).map(|w| w.id), Some(WindowId(10)));
+        assert!(!app_windows_all_minimized(&only_open));
+        assert!(!app_windows_focused(&only_open));
+
+        let both = [&aot_minimized, &aot_focused];
+        assert_eq!(primary_app_window(&both).map(|w| w.id), Some(WindowId(11)));
+        assert!(!app_windows_all_minimized(&both));
+        assert!(app_windows_focused(&both));
+
+        let only_min = [&aot_minimized];
+        assert_eq!(primary_app_window(&only_min).map(|w| w.id), Some(WindowId(12)));
+        assert!(app_windows_all_minimized(&only_min));
     }
 }

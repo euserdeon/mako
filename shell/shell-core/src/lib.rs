@@ -89,6 +89,7 @@ pub use theme::{DockTheme, DockThemeMode};
 pub use tiling::{TileAction, TileHistory, compute_cross_monitor_rect, compute_tile_rect};
 pub use window_buttons::{AppExe, AppsLeftOut, WindowButtonsPreferences};
 pub use window::{
-    IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, display_name_from_exe,
-    normalize_app_id,
+    IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, app_windows_all_minimized,
+    app_windows_focused, display_name_from_exe, normalize_app_id, order_app_window_ids,
+    primary_app_window,
 };

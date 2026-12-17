@@ -1852,9 +1852,10 @@ fn desktop_is_focused() -> bool {
 
 /// The window in front for each bar, told from the windows open on its display, front to back:
 /// the one with the focus, else the one that had it there last (the focus is on another display
-/// or on Mako's own menus), else the frontmost. `None` where the display shows the desktop.
+/// or on Mako's own menus), else the frontmost regular (non-topmost) window, else the frontmost
+/// window. `None` where the display shows the desktop.
 fn front_windows(
-    open: &[(WindowId, bool, usize)],
+    open: &[(WindowId, bool, bool, usize)],
     desktop: Option<usize>,
     last: &[Option<WindowId>],
 ) -> Vec<Option<WindowId>> {
@@ -1864,12 +1865,13 @@ fn front_windows(
             if desktop == Some(bar) {
                 return None;
             }
-            let here = || open.iter().filter(move |(_, _, on)| *on == bar);
+            let here = || open.iter().filter(move |(_, _, _, on)| *on == bar);
             here()
-                .find(|(_, focused, _)| *focused)
-                .or_else(|| here().find(|(id, _, _)| Some(*id) == *last))
+                .find(|(_, focused, _, _)| *focused)
+                .or_else(|| here().find(|(id, _, _, _)| Some(*id) == *last))
+                .or_else(|| here().find(|(_, _, topmost, _)| !*topmost))
                 .or_else(|| here().next())
-                .map(|(id, _, _)| *id)
+                .map(|(id, _, _, _)| *id)
         })
         .collect()
 }
@@ -1901,10 +1903,17 @@ pub fn resolve_active_apps(
     let display_of = |id: WindowId| unsafe {
         MonitorFromWindow(HWND(id.0 as usize as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as isize
     };
-    let open: Vec<(WindowId, bool, usize)> = eligible
+    let open: Vec<(WindowId, bool, bool, usize)> = eligible
         .iter()
         .filter(|w| !w.is_minimized)
-        .map(|w| (w.id, w.is_focused, bar_of_display(monitors, display_of(w.id))))
+        .map(|w| {
+            (
+                w.id,
+                w.is_focused,
+                w.is_topmost,
+                bar_of_display(monitors, display_of(w.id)),
+            )
+        })
         .collect();
     if desktop_is_focused() {
         // The desktop is one window across the displays: the one it was clicked on tells.
@@ -3169,16 +3178,20 @@ mod tests {
     fn each_bar_follows_the_window_in_front_on_its_own_display() {
         let [claude, editor, browser] = [1, 2, 3].map(WindowId);
         // Claude and the editor on display 0, the browser on display 1.
-        let open = [(claude, true, 0), (browser, false, 1), (editor, false, 0)];
+        let open = [
+            (claude, true, false, 0),
+            (browser, false, false, 1),
+            (editor, false, false, 0),
+        ];
         let last = front_windows(&open, None, &[None, None]);
         assert_eq!(last, [Some(claude), Some(browser)]);
 
         // Claude minimized: Windows gives the focus to the browser, on the other display.
-        let open = [(browser, true, 1), (editor, false, 0)];
+        let open = [(browser, true, false, 1), (editor, false, false, 0)];
         assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
 
         // Nothing else open there: its bar is the desktop's, and the other keeps its own app.
-        let open = [(browser, true, 1)];
+        let open = [(browser, true, false, 1)];
         assert_eq!(front_windows(&open, None, &last), [None, Some(browser)]);
     }
 
@@ -3186,11 +3199,21 @@ mod tests {
     fn a_bar_keeps_its_app_while_the_focus_is_elsewhere() {
         let [video, editor, browser] = [1, 2, 3].map(WindowId);
         // A window always on top is frontmost, but the editor is the one last used there.
-        let open = [(video, false, 0), (browser, true, 1), (editor, false, 0)];
+        let open = [
+            (video, false, true, 0),
+            (browser, true, false, 1),
+            (editor, false, false, 0),
+        ];
         let last = [Some(editor), None];
         assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
+        // Even with no prior active window on display 0, an unfocused topmost overlay yields to
+        // the regular window behind it.
+        assert_eq!(
+            front_windows(&open, None, &[None, None]),
+            [Some(editor), Some(browser)]
+        );
         // The focus on one of Mako's menus changes neither.
-        let open = open.map(|(id, _, bar)| (id, false, bar));
+        let open = open.map(|(id, _, topmost, bar)| (id, false, topmost, bar));
         let last = [Some(editor), Some(browser)];
         assert_eq!(front_windows(&open, None, &last), last);
         // The desktop clicked on one display is that display's alone.

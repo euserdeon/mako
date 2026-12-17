@@ -127,9 +127,12 @@ fn is_held_by_owner(class_name: &str, owner_visible: bool) -> bool {
 
 /// Pure eligibility predicate used before expensive DWM / `OpenProcess` calls.
 /// Preserves the `WS_EX_APPWINDOW` override from `shell-core/src/policy.rs:90-95`.
-/// A topmost window with no window chrome: a desktop pet, an overlay, a floating widget (an
-/// Electron app hides these from the Windows taskbar through `ITaskbarList`, which only the
-/// taskbar sees, so their styles are all the Dock has to go on).
+/// A topmost floating widget or Picture-in-Picture overlay: a desktop pet, a captionless topmost
+/// popup with a resize border (Chrome/Edge/Firefox Video PiP), or a topmost overlay with neither
+/// minimize nor maximize chrome (Document PiP). Browsers and Electron apps hide these from the
+/// Windows taskbar through `ITaskbarList`, which only Explorer sees, so their styles are all the
+/// Dock and Alt+Tab have to go on. Regular always-on-top app windows keep `WS_MINIMIZEBOX` or
+/// `WS_MAXIMIZEBOX` and a caption, so they remain eligible.
 pub(crate) fn is_floating_widget(style: u32, ex_style: u32) -> bool {
     if ex_style & WS_EX_TOPMOST.0 == 0 {
         return false;
@@ -137,8 +140,14 @@ pub(crate) fn is_floating_widget(style: u32, ex_style: u32) -> bool {
     let frame_mask =
         WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0;
     let chrome_mask = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0;
+    let min_max_mask = WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
     let bare_popup = (style & WS_POPUP.0) != 0 && (style & frame_mask) == 0;
-    bare_popup || (style & chrome_mask) == 0
+    let chromeless = (style & chrome_mask) == 0;
+    let captionless_popup = (style & WS_POPUP.0) != 0 && (style & WS_CAPTION.0) != WS_CAPTION.0;
+    // Not a dialog of a fixed size: the main window of an installer may be one, always on top.
+    let non_minimizable_overlay =
+        (style & min_max_mask) == 0 && (style & WS_THICKFRAME.0) != 0;
+    bare_popup || chromeless || captionless_popup || non_minimizable_overlay
 }
 
 pub(crate) fn should_skip_before_expensive_queries(
@@ -1360,6 +1369,7 @@ fn inspect_window_cached(
     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
     let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
     let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    let is_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
     let is_bare_popup = is_floating_widget(style, ex_style);
 
     let mut class_buf = [0u16; 128];
@@ -1445,6 +1455,7 @@ fn inspect_window_cached(
         has_owner,
         is_no_activate,
         is_bare_popup,
+        is_topmost,
     })
 }
 
@@ -1498,10 +1509,22 @@ mod tests {
         assert!(is_floating_widget(0x1402_0000, 0x0020_0008));
         // A topmost bare popup.
         assert!(is_floating_widget(0x9400_0000, 0x0000_0008));
+        // Chrome / Edge / Firefox Video PiP: topmost resizable popup without caption/min/max.
+        assert!(is_floating_widget(0x9604_0000, 0x0000_0008));
+        // Firefox PiP with WS_BORDER (only half of WS_CAPTION) + WS_THICKFRAME + WS_POPUP.
+        assert!(is_floating_widget(0x9084_0000, 0x0000_0008));
+        // Chrome / Edge Document PiP: topmost captioned resizable frame without min/max boxes.
+        assert!(is_floating_widget(0x16cc_0000, 0x0000_0008));
+        // Borderless topmost PiP popup that still sets WS_MINIMIZEBOX but has no caption.
+        assert!(is_floating_widget(0x9006_0000, 0x0000_0008));
         // Clawd's settings window: a captioned, resizable window.
         assert!(!is_floating_widget(0x16cf_0000, 0x0020_0100));
-        // An always-on-top app window keeps its frame.
+        // An always-on-top regular app window (Task Manager, VLC, PowerToys) keeps min/max chrome.
         assert!(!is_floating_widget(0x16cf_0000, 0x0000_0008));
+        // So does a dialog of a fixed size with only a close button, as an installer's.
+        assert!(!is_floating_widget(0x94c8_0000, 0x0000_0008));
+        // An always-on-top fixed-size app window with caption + minimize box stays eligible.
+        assert!(!is_floating_widget(0x10ca_0000, 0x0000_0008));
         // A chromeless window that is not topmost (a custom-drawn app) is left to other checks.
         assert!(!is_floating_widget(0x1402_0000, 0x0020_0000));
     }

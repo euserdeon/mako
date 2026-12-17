@@ -1327,6 +1327,7 @@ mod tests {
                 has_owner: false,
                 is_no_activate: false,
                 is_bare_popup: false,
+                is_topmost: false,
             },
             WindowInfo {
                 id: WindowId(88),
@@ -1344,6 +1345,7 @@ mod tests {
                 has_owner: false,
                 is_no_activate: false,
                 is_bare_popup: false,
+                is_topmost: false,
             },
         ];
         let mut catalog = build_open_window_spotlight_items(&windows, 9999, Language::EnUs);
@@ -1456,6 +1458,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         }];
         let mut catalog = build_open_window_spotlight_items(&windows, 9999, Language::PtBr);
         catalog.push(SpotlightItem {
@@ -1496,6 +1499,7 @@ mod tests {
                 has_owner: false,
                 is_no_activate: false,
                 is_bare_popup: false,
+                is_topmost: false,
             }],
             9999,
             Language::PtBr,
