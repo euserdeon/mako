@@ -135,7 +135,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
 - **Mako takes less of the computer** (#72, #74, #78):
-  - The Docks of all displays share one graphics device, and the volume and brightness panel has one only while it is used: each takes 16 threads, 17 MB of memory and 3 MB of the graphics card's.
+  - The Docks, the menu bars, the panels, the island, `Alt+Tab` and the captures behind their glass share one graphics device, where each had its own of 16 threads and 16 to 48 MB. Only the window animations keep theirs.
   - The desktop takes 93 MB and not 141, until its first menu is opened.
   - The glass lets go of the pictures of a menu or the launcher 5 s after it closed, and Mako of the decoded wallpaper after 30 s.
 - **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
