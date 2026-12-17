@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use shell_core::activity::ActivityTab;
 use shell_core::calendar::{Date, DateTime, ItemId, Section, TimeOfDay};
 use shell_core::{Appearance, DesktopPreferences, Language, ScreenRect, SettingsPage};
 use thiserror::Error;
@@ -146,6 +147,18 @@ pub enum CalendarMessage {
     },
 }
 
+/// Messages sent to the Activity Monitor app (`\\.\pipe\mako-activity-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ActivityMessage {
+    /// Bring the existing Activity Monitor window forward (single instance).
+    Focus,
+    /// Open a specific tab and bring the window forward.
+    ShowTab { tab: ActivityTab },
+    /// The shell's appearance changed (theme, accent, glass, language).
+    AppearanceChanged { appearance: Appearance },
+}
+
 /// Messages sent to the desktop (`\\.\pipe\mako-desktop-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -224,6 +237,12 @@ pub fn calendar_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-calendar-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-activity-<user>`.
+pub fn activity_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-activity-{suffix}")
+}
+
 /// Builds the per-user Windows named pipe path `\\.\pipe\mako-desktop-<user>`.
 pub fn desktop_pipe_name_for_user(username: &str) -> String {
     let suffix = sanitize_username(username);
@@ -268,6 +287,11 @@ pub fn default_decorator_pipe_name() -> String {
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
     decorator_pipe_name_for_user(&user)
+}
+
+/// Returns `\\.\pipe\mako-activity-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_activity_pipe_name() -> String {
+    activity_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-desktop-<current_user>` using `USERNAME` / `USER` env vars.
@@ -339,6 +363,11 @@ pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(
 
 /// Sends a single `CalendarMessage` to a listening Calendar named pipe.
 pub fn send_calendar_message(pipe_path: &str, msg: &CalendarMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `ActivityMessage` to a listening Activity Monitor named pipe.
+pub fn send_activity_message(pipe_path: &str, msg: &ActivityMessage) -> Result<(), IpcError> {
     send_line(pipe_path, msg)
 }
 
@@ -433,6 +462,26 @@ mod tests {
         assert_eq!(
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
+
+    #[test]
+    fn activity_messages_round_trip_json() {
+        for msg in [
+            ActivityMessage::Focus,
+            ActivityMessage::ShowTab {
+                tab: ActivityTab::Memory,
+            },
+            ActivityMessage::AppearanceChanged {
+                appearance: Appearance::default(),
+            },
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<ActivityMessage>(&line).unwrap(), msg);
+        }
+        assert_eq!(
+            activity_pipe_name_for_user("Daniel Silva"),
+            r"\\.\pipe\mako-activity-daniel_silva"
         );
     }
 
