@@ -22,6 +22,10 @@ Mako ships as a cohesive six-binary Liquid Glass suite:
 - **`mako-desktop.exe`** — The macOS-style desktop (*Settings → Desktop*, off by default): icons from the top right, Stacks, Sort By, Clean Up, rename in place, Quick Look, drag and drop, and the Finder's menus, in place of Explorer's icons, which come back when it is turned off, on exit and after a crash.
 - **`shell-recovery.exe`** — Standalone emergency recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog.
 
+## Version
+
+The first version, `0.1.0`, is named **MakoOS Carina**. What is in it is in the [changelog](CHANGELOG.md).
+
 ## Workspace Layout
 
 ```text
