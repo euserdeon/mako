@@ -839,13 +839,14 @@ impl Layout {
             15.0 * scale,
         ));
 
-        // Sidebar rows: grouped macOS Tahoe panes.
+        // Sidebar rows: grouped macOS Tahoe panes sized to fit cleanly inside the sidebar card.
         let row_count: usize = SIDEBAR_GROUPS.iter().map(|group| group.len()).sum();
-        let row_h = 28.0 * scale;
-        let stride = ((h - 184.0) / row_count as f32).clamp(25.0, 34.0) * scale;
-        let row_h = row_h.min(stride - scale);
         let group_gap = 10.0 * scale;
         let mut row_y = avatar.bottom() + 18.0 * scale;
+        let group_gaps = (SIDEBAR_GROUPS.len().saturating_sub(1) as f32) * group_gap;
+        let avail_dips = ((sidebar.bottom() - 6.0 * scale - row_y - group_gaps) / scale).max(1.0);
+        let stride = (avail_dips / row_count as f32).clamp(24.0, 34.0) * scale;
+        let row_h = (28.0 * scale).min(stride - scale);
         let mut sidebar_rows = Vec::with_capacity(row_count);
         for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
             if group_index > 0 {
@@ -2533,7 +2534,7 @@ mod tests {
                 layout
                     .sidebar_rows
                     .iter()
-                    .all(|row| row.rect.bottom() <= layout.sidebar.bottom())
+                    .all(|row| row.rect.bottom() <= layout.sidebar.bottom() - 4.0 * dpi)
             );
             assert_eq!(
                 layout
