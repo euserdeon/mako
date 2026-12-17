@@ -379,6 +379,11 @@ impl CropComparison {
         })
     }
 
+    /// Gives its target back, which was as large as the largest crop so far.
+    pub(crate) fn let_go(&mut self) {
+        self.target = None;
+    }
+
     fn target(
         &mut self,
         device: &ID3D11Device,
@@ -1379,6 +1384,11 @@ impl CropLane {
     pub(crate) fn clear_copied(&mut self) {
         self.copied = None;
         self.last_private = None;
+    }
+
+    /// Whether it holds no picture.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.last_private.is_none() && self.crops.iter().all(Option::is_none)
     }
 
     pub(crate) fn needs_seed(&self, region: CaptureRegion) -> bool {

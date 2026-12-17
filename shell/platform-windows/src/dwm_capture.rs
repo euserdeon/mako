@@ -69,7 +69,7 @@ use crate::wallpaper::{
     WallpaperDecodeError, WallpaperFingerprint, current_desktop_bg_bgra,
     decode_monitor_wallpaper_bgra, query_monitor_wallpaper,
 };
-use crate::window_moves::WindowMoves;
+use crate::window_moves::{WindowMove, WindowMoves};
 use crate::window_query;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -900,17 +900,20 @@ enum Rest {
     Light,
     /// Nothing has for a while, nor has any window moved.
     Deep,
+    /// As `Deep`, with no glass on the screen at all, as under a game or a video that fills it.
+    Unseen,
 }
 
 impl Rest {
     /// How long a capture rests lightly before it rests deeply.
     const DEEP_AFTER: Duration = Duration::from_secs(5);
 
-    fn after(quiet: Duration) -> Self {
-        if quiet >= Self::DEEP_AFTER {
-            Self::Deep
-        } else {
-            Self::Light
+    /// `seen` is whether any glass is on the screen.
+    fn after(quiet: Duration, seen: bool) -> Self {
+        match quiet >= Self::DEEP_AFTER {
+            true if seen => Self::Deep,
+            true => Self::Unseen,
+            false => Self::Light,
         }
     }
 
@@ -920,9 +923,15 @@ impl Rest {
             Self::Awake => None,
             Self::Light => Some(Duration::from_millis(66)),
             Self::Deep => Some(Duration::from_millis(150)),
+            Self::Unseen => Some(Duration::from_secs(1)),
         }
     }
 }
+
+/// How long what nobody uses any more is kept: the crops of a menu that closed, for the next one,
+/// and the texture that frames are held in while the visual is rebuilt. A launcher over a whole
+/// display leaves 19 MB behind.
+const SPARE_FOR: Duration = Duration::from_secs(5);
 
 /// How long a dragged window stays in its own layer after it was let go and has stopped: its frame
 /// where it came to rest is there by then, for the glass to show while the visual is rebuilt.
@@ -1407,7 +1416,8 @@ pub(crate) fn dwm_capture_loop(
             (Arc::clone(&deep), Arc::clone(wake_event), Arc::clone(shared));
         move |what| {
             shared.hear(what);
-            if deep.swap(false, Ordering::AcqRel) {
+            // A text cursor that goes on moves nothing behind the glass, as long as someone types.
+            if !matches!(what, WindowMove::Caret(_)) && deep.swap(false, Ordering::AcqRel) {
                 wake.signal();
             }
         }
@@ -1419,6 +1429,8 @@ pub(crate) fn dwm_capture_loop(
     // What `State::drag_followed` was last set to.
     let mut told_followed = false;
     let mut was_deep = false;
+    // When what is not used any more goes (`SPARE_FOR`).
+    let mut spare_until: Option<Instant> = None;
     // Since when the host is on screen for the visual's last build; `None` while it is not.
     let mut host_since: Option<Instant> = Some(Instant::now());
     let mut msg = MSG::default();
@@ -1513,6 +1525,23 @@ pub(crate) fn dwm_capture_loop(
                 let _ = unsafe { ShowWindow(host_hwnd.0, SW_HIDE) };
             }
             glass_trace(format_args!("capture rests: no crop is asked for"));
+        }
+        if spare_until.is_some_and(|until| Instant::now() >= until) {
+            spare_until = None;
+            if settle_until.is_none() {
+                held_desktop = None;
+            }
+            for (slot, lane) in lanes.iter_mut().enumerate() {
+                if requests[slot].is_none() && !lane.is_empty() {
+                    (*lane, clocks[slot]) = Default::default();
+                    comparison.let_go();
+                }
+            }
+        } else if spare_until.is_none()
+            && (held_desktop.is_some()
+                || lanes.iter().zip(&requests).any(|(lane, used)| used.is_none() && !lane.is_empty()))
+        {
+            spare_until = Some(Instant::now() + SPARE_FOR);
         }
 
         // A window taken hold of goes into a layer of its own, moved along with it; let go, it
@@ -2121,7 +2150,9 @@ pub(crate) fn dwm_capture_loop(
                 .map_or_else(Vec::new, |f| f.parts.iter().map(|p| p.rect).collect());
         }
 
-        if wgc.is_some()
+        // One that rests from the start (`CaptureSource::for_menus`) had it on the screen until the
+        // first menu closed.
+        if (wgc.is_some() || rests_unused)
             && lifted.is_none()
             && host_since.is_some_and(|since| since.elapsed() >= HOST_SHOWN_FOR)
         {
@@ -2153,11 +2184,15 @@ pub(crate) fn dwm_capture_loop(
         } else if quiet_since.is_none() || (was_deep && !deep.load(Ordering::Acquire)) {
             quiet_since = Some(looked);
         }
+        let seen = requests
+            .iter()
+            .zip(&paces)
+            .any(|(request, pace)| request.is_some() && *pace != CapturePace::Asleep);
         let pace = match quiet_since {
-            Some(since) if !rebuilding => Rest::after(since.elapsed()),
+            Some(since) if !rebuilding => Rest::after(since.elapsed(), seen),
             _ => Rest::Awake,
         };
-        was_deep = pace == Rest::Deep;
+        was_deep = matches!(pace, Rest::Deep | Rest::Unseen);
         deep.store(was_deep, Ordering::Release);
         if let Some(session) = &mut wgc {
             session.rest(pace);
@@ -2195,7 +2230,7 @@ pub(crate) fn dwm_capture_loop(
                 .filter_map(|(wait, _)| wait.filter(|wait| !wait.is_zero()))
                 .min();
             let host_wait = host_since
-                .filter(|_| wgc.is_some() && lifted.is_none())
+                .filter(|_| (wgc.is_some() || rests_unused) && lifted.is_none())
                 .map(|since| HOST_SHOWN_FOR.saturating_sub(since.elapsed()));
             let rest_wait = at_rest_at.map(|at| at.saturating_duration_since(Instant::now()));
             let lifted_wait = lifted.as_ref().and_then(|window| {
@@ -2216,6 +2251,10 @@ pub(crate) fn dwm_capture_loop(
                 .chain(slow_wait)
                 .min()
                 .map_or(INFINITE, |rem| rem.as_millis().clamp(1, 120) as u32);
+            let spare_wait = spare_until.map_or(INFINITE, |until| {
+                until.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
+            });
+            let wait_ms = wait_ms.min(spare_wait);
             let handles = [wake_event.handle()];
             // SAFETY: `wake_event` stays valid for the lifetime of the loop.
             unsafe {
@@ -2279,11 +2318,52 @@ mod tests {
     #[test]
     fn a_capture_rests_more_the_longer_nothing_moves() {
         let secs = Duration::from_secs;
-        assert_eq!(Rest::after(secs(0)), Rest::Light);
-        assert_eq!(Rest::after(secs(4)), Rest::Light);
-        assert_eq!(Rest::after(secs(5)), Rest::Deep);
+        assert_eq!(Rest::after(secs(0), true), Rest::Light);
+        assert_eq!(Rest::after(secs(4), true), Rest::Light);
+        assert_eq!(Rest::after(secs(5), true), Rest::Deep);
         assert!(Rest::Awake.interval().is_none());
         assert!(Rest::Light.interval() < Rest::Deep.interval());
+        // With no glass to be seen it rests as soon, and more.
+        assert_eq!(Rest::after(secs(4), false), Rest::Light);
+        assert_eq!(Rest::after(secs(5), false), Rest::Unseen);
+        assert!(Rest::Deep.interval() < Rest::Unseen.interval());
+    }
+
+    #[test]
+    #[ignore = "captures the second display"]
+    fn a_menu_that_closed_leaves_none_of_its_pictures_behind() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+        };
+        let _screen = the_screen();
+        let (x, y) = test_monitor_origin();
+        let adapter = adapter_for_rect(ScreenRect::new(x, y, 64, 64)).expect("an adapter");
+        let memory: IDXGIAdapter3 = adapter.cast().expect("one that tells what is used");
+        let used = || {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: Fills the structure with what this process has on the display's adapter.
+            unsafe { memory.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+                .expect("what is used");
+            info.CurrentUsage
+        };
+        let dock = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).expect("a capture");
+        dock.request(ScreenRect::new(x, y, 64, 64), (64, 64));
+        pump(1500);
+        let before = used();
+        let launcher = dock.source().subscribe(HWND::default()).expect("a place");
+        let all = ScreenRect::new(x, y, 1280, 720);
+        launcher.request(all, (1280, 720));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while launcher.with_frame(true, |frame| frame.is_some()) != Some(true) {
+            assert!(Instant::now() < deadline, "its first picture came");
+            pump(20);
+        }
+        let open = used();
+        assert!(open > before + 4 * 1024 * 1024, "{before} and {open}");
+        drop(launcher);
+        pump(SPARE_FOR.as_millis() as u64 * 2 + 500);
+        let after = used();
+        assert!(after < before + 1024 * 1024, "{before}, open {open}, then {after}");
     }
 
     #[test]
