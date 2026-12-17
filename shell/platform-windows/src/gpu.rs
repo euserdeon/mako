@@ -1,0 +1,263 @@
+//! The graphics device, one for all of a process that is shown by the same adapter.
+//!
+//! A device costs some 16 threads of the driver's, 550 handles and 16 MB, three times that once it
+//! draws, however little that is. So the Docks, the panels, the island, `Alt+Tab` and what captures
+//! the desktop for their glass share one, each on its own thread.
+//!
+//! Drawing is many calls in a row that mean something only together, so one thread does all of its
+//! own before another begins: there is no way to the context but through a [`Turn`]. One is held for
+//! a frame, never while something is waited for: what waits for the GPU, as the window animations do
+//! to look at a picture, has a device of its own ([`Gpu::alone`]).
+
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
+};
+use windows::core::{Interface, Result};
+
+/// Which adapter one is, for as long as Windows runs.
+type AdapterId = (u32, i32);
+
+struct Device {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    turns: ID3D11Multithread,
+    /// How many turns whoever draws now has, one within another: only looked at within one.
+    within: AtomicU32,
+}
+
+// SAFETY: The device is free-threaded, and so is what hands out the turns. The context is reached
+// only through a `Turn`, which one thread at a time has, or for a call that stands for itself.
+unsafe impl Send for Device {}
+// SAFETY: As above.
+unsafe impl Sync for Device {}
+
+/// A graphics device and the way to draw with it.
+#[derive(Clone)]
+pub(crate) struct Gpu(Arc<Device>);
+
+static SHARED: Mutex<Vec<(AdapterId, Weak<Device>)>> = Mutex::new(Vec::new());
+
+impl Gpu {
+    /// The one everybody draws with on `adapter`, or on the first there is.
+    pub(crate) fn shared(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
+        let first = adapter.is_none().then(first_adapter).flatten();
+        let Some(id) = adapter.or(first.as_ref()).and_then(adapter_id) else {
+            return Self::make(adapter, true);
+        };
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.retain(|(_, device)| device.strong_count() > 0);
+        let there = shared
+            .iter()
+            .filter(|(of, _)| *of == id)
+            .find_map(|(_, device)| device.upgrade().map(Self).filter(Self::works));
+        there.or_else(|| {
+            let made = Self::make(adapter, true)?;
+            shared.push((id, Arc::downgrade(&made.0)));
+            Some(made)
+        })
+    }
+
+    /// One that nobody else draws with.
+    pub(crate) fn alone(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
+        Self::make(adapter, false)
+    }
+
+    fn make(adapter: Option<&IDXGIAdapter>, by_many: bool) -> Option<Self> {
+        let levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let kind =
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        let (mut device, mut context) = (None, None);
+        // SAFETY: Creates a hardware BGRA-capable D3D11 device owned by this struct.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                kind,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .ok()?;
+        }
+        let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device?, context?);
+        let turns: ID3D11Multithread = context.cast().ok()?;
+        if let Ok(queue) = device.cast::<IDXGIDevice1>() {
+            // SAFETY: Keep frame queue depth at 1 for minimal input-to-photon latency.
+            let _ = unsafe { queue.SetMaximumFrameLatency(1) };
+        }
+        if by_many {
+            // SAFETY: Has each call wait for whoever has its turn, those of Windows' own too, as
+            // when it presents or captures.
+            let _ = unsafe { turns.SetMultithreadProtected(true) };
+        }
+        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0) })))
+    }
+
+    pub(crate) fn device(&self) -> &ID3D11Device {
+        &self.0.device
+    }
+
+    /// The context, for whoever has a device to themselves (`Gpu::alone`).
+    pub(crate) fn context_alone(&self) -> &ID3D11DeviceContext {
+        // SAFETY: Plain query of a live device.
+        debug_assert!(!unsafe { self.0.turns.GetMultithreadProtected() }.as_bool());
+        &self.0.context
+    }
+
+    /// Waits until nobody else draws, and keeps it so until what it gives is dropped. It begins
+    /// with nothing bound, whatever was drawn before. One taken within another is the same one.
+    pub(crate) fn turn(&self) -> Turn<'_> {
+        // SAFETY: Left in `Turn::drop`, on this same thread as it cannot leave it.
+        unsafe { self.0.turns.Enter() };
+        if self.0.within.fetch_add(1, Ordering::Relaxed) == 0 {
+            // SAFETY: Nobody else draws now.
+            unsafe { self.0.context.ClearState() };
+        }
+        Turn { of: self, _here: std::marker::PhantomData }
+    }
+
+    /// What `query` found, once it is there: never waits, and is asked without a turn.
+    pub(crate) fn answer(&self, query: &ID3D11Predicate) -> Result<Option<bool>> {
+        let mut found = 0u32;
+        // SAFETY: An occlusion predicate writes one four-byte BOOL. No image resource is mapped.
+        let status = unsafe {
+            (self.0.context.vtable().GetData)(
+                self.0.context.as_raw(),
+                query.as_raw(),
+                (&raw mut found).cast(),
+                size_of::<u32>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )
+        };
+        if status.0 == 0 {
+            return Ok(Some(found != 0));
+        }
+        status.ok()?;
+        Ok(None)
+    }
+
+    /// Whether the driver still has it: one that was reset or updated takes its devices along.
+    fn works(&self) -> bool {
+        // SAFETY: Plain query of a live device.
+        unsafe { self.0.device.GetDeviceRemovedReason() }.is_ok()
+    }
+
+    pub(crate) fn adapter(&self) -> Result<IDXGIAdapter> {
+        // SAFETY: Plain query of a live device.
+        unsafe { self.0.device.cast::<IDXGIDevice>()?.GetAdapter() }
+    }
+}
+
+
+/// The context, for as long as it is this thread's to draw with.
+pub(crate) struct Turn<'a> {
+    of: &'a Gpu,
+    /// It ends on the thread it began on.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+impl Deref for Turn<'_> {
+    type Target = ID3D11DeviceContext;
+
+    fn deref(&self) -> &ID3D11DeviceContext {
+        &self.of.0.context
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.of.0.within.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: Entered in `Gpu::turn`, on this thread.
+        unsafe { self.of.0.turns.Leave() };
+    }
+}
+
+/// The adapter a device is made on when none is named.
+fn first_adapter() -> Option<IDXGIAdapter> {
+    // SAFETY: A factory of our own, asked for its first adapter.
+    unsafe { CreateDXGIFactory1::<IDXGIFactory1>().and_then(|all| all.EnumAdapters(0)) }.ok()
+}
+
+fn adapter_id(adapter: &IDXGIAdapter) -> Option<AdapterId> {
+    // SAFETY: Reads the description of a live adapter.
+    let about = unsafe { adapter.GetDesc() }.ok()?;
+    Some((about.AdapterLuid.LowPart, about.AdapterLuid.HighPart))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn everyone_shares_the_device_of_an_adapter_but_for_whoever_wants_one_alone() {
+        let Some(first) = Gpu::shared(None) else {
+            return;
+        };
+        let adapter = first.adapter().expect("the adapter it is on");
+        let named = Gpu::shared(Some(&adapter)).expect("a device");
+        let elsewhere = std::thread::spawn(|| Gpu::shared(None).expect("a device")).join();
+        assert!(Arc::ptr_eq(&first.0, &named.0), "named or not, it is the same adapter");
+        assert!(Arc::ptr_eq(&first.0, &elsewhere.expect("the thread went well").0));
+        let alone = Gpu::alone(None).expect("a device");
+        assert!(!Arc::ptr_eq(&first.0, &alone.0));
+        assert_eq!(alone.context_alone(), &alone.0.context);
+    }
+
+    #[test]
+    fn nobody_draws_within_the_turn_of_another_and_each_begins_with_nothing_bound() {
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        let Some(gpu) = Gpu::shared(None) else {
+            return;
+        };
+        static MINE: AtomicBool = AtomicBool::new(false);
+        let turn = gpu.turn();
+        MINE.store(true, Ordering::SeqCst);
+        // SAFETY: This thread's turn.
+        unsafe { turn.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+        let other = std::thread::spawn({
+            let gpu = gpu.clone();
+            move || {
+                let turn = gpu.turn();
+                assert!(!MINE.load(Ordering::SeqCst), "it waited");
+                // SAFETY: This thread's turn.
+                let left = unsafe { turn.IAGetPrimitiveTopology() };
+                assert_ne!(left, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, "nothing was left behind");
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            // One within it ends without ending it, nor what it had set.
+            let within = gpu.turn();
+            // SAFETY: This thread's turn.
+            let kept = unsafe { within.IAGetPrimitiveTopology() };
+            assert_eq!(kept, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        MINE.store(false, Ordering::SeqCst);
+        drop(turn);
+        other.join().expect("the other had its turn after");
+    }
+}

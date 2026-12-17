@@ -134,10 +134,20 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
+- **Mako takes less of the computer** (#72, #74, #78):
+  - The Docks, the menu bars, the panels, the island, `Alt+Tab` and the captures behind their glass share one graphics device, where each had its own of 16 threads and 16 to 48 MB. Only the window animations keep theirs.
+  - The desktop takes 93 MB and not 141, until its first menu is opened.
+  - The glass lets go of the pictures of a menu or the launcher 5 s after it closed, and Mako of the decoded wallpaper after 30 s.
+- **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
+
 ### Fixed
 
 - **The Dock's glass** no longer keeps the app before behind it, nor misses the fade from one to the other, while the pointer rests on it and the menu bar changes: up to some seconds.
 - **Menus on the second display** no longer have behind them the windows of the main one, after a menu was open there: their glass was a flat grey of another app.
+- **Glass that nobody sees is no longer drawn** (#72, #73): once used, `Alt+Tab` and the volume panel went on following what moved behind them, hidden. With a full screen app over all of Mako's glass, what is behind is looked at once a second.
+- **The Dock no longer stops for a moment when a tray icon changes** (#80), and reading the sound devices no longer leaks memory.
+- **Marbles:** an app with something over its title bar, such as a palette, is not made to draw itself again and again for as long as it is there (#76).
+- **Logs** no longer grow without end, and nothing waits for the disk to write one (#81).
 - **A window restored from the Dock no longer turns blank as its animation ends.** An app that was slow to draw itself could be seen with only its background for a moment.
 - **The Dock no longer blinks as a window animation starts.** It could be gone for one frame as a window was minimized, restored or brought forward.
 - **Desktop, icon size:** icons that snap to the grid stay in their column and row when their size, the spacing or the text changes, instead of trading places at every step of the slider. One that no longer fits takes the nearest free cell and goes back once there is room.

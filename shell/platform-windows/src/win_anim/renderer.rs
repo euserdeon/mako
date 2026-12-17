@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, s, w};
 
-use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dcomp::{DCompAlone, DCompWindowSurface};
 use crate::dock_capture::{CaptureSource, intersection};
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
@@ -1110,7 +1110,7 @@ const STILL_FOR: Duration = Duration::from_millis(160);
 
 /// Manages the dedicated click-through DirectComposition overlay window and active animations.
 pub(crate) struct OverlayRenderer {
-    dcomp: DCompContext,
+    dcomp: DCompAlone,
     pipeline: GpuAnimPipeline,
     gpu_event_query: Option<ID3D11Query>,
     overlay_hwnd: HWND,
@@ -1152,7 +1152,7 @@ pub(crate) struct LaunchCover {
 
 impl OverlayRenderer {
     pub(crate) fn new() -> Option<Self> {
-        let dcomp = DCompContext::new()?;
+        let dcomp = DCompAlone::new()?;
         let pipeline = GpuAnimPipeline::new(dcomp.device()).ok()?;
         let overlay_hwnd = create_overlay_window()?;
         let mut query = None;
@@ -1224,7 +1224,7 @@ impl OverlayRenderer {
         Some((hole, self.docks.get(at)?.capture.as_ref()))
     }
 
-    pub(crate) fn dcomp(&self) -> &DCompContext {
+    pub(crate) fn dcomp(&self) -> &DCompAlone {
         &self.dcomp
     }
 
@@ -2533,7 +2533,7 @@ mod tests {
 
     #[test]
     fn gpu_anim_pipeline_initializes_headless() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let pipeline = GpuAnimPipeline::new(dcomp.device());
@@ -2864,7 +2864,7 @@ mod tests {
 
     #[test]
     fn a_screen_copy_is_left_out_under_the_docks_glass() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -2928,7 +2928,7 @@ mod tests {
 
     #[test]
     fn the_docks_glass_keeps_what_it_saw_while_a_window_comes_forward() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3003,7 +3003,7 @@ mod tests {
     /// funnel, and nothing of it after that.
     #[test]
     fn the_docks_glass_sees_a_genie_as_the_screen_does_until_it_is_a_funnel() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3068,7 +3068,7 @@ mod tests {
     /// takes over.
     #[test]
     fn the_last_restore_frame_is_the_capture_pixel_for_pixel() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3142,7 +3142,7 @@ mod tests {
 
     #[test]
     fn scale_quad_matches_capture_pixel_for_pixel_and_skips_zero_alpha_pass() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3236,7 +3236,7 @@ mod tests {
 
     #[test]
     fn scale_unmaximize_masks_real_window_with_excluded_backdrop() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();

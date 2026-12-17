@@ -57,6 +57,8 @@ use windows::core::{BOOL, GUID, HRESULT, HSTRING, IInspectable, Interface, PCSTR
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows_numerics::Vector2;
 
+use crate::logs::{self, Log};
+
 const WCA_EXCLUDED_FROM_LIVEPREVIEW: u32 = 13;
 const PROBE_WIN_X: i32 = 80;
 const PROBE_WIN_Y: i32 = 80;
@@ -281,22 +283,13 @@ fn probe_cache_path() -> Option<PathBuf> {
 
 const PROBE_CACHE_VERSION: &str = "2";
 
-/// Appends a lightweight diagnostic line to `%APPDATA%\MakoShell\capture.log`.
+/// Appends a lightweight diagnostic line to `%APPDATA%\MakoShell\capture.log`, without waiting for
+/// it (`logs`).
 pub(crate) fn capture_log(msg: &str) {
-    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
-        return;
-    };
-    let dir = base.join("MakoShell");
-    let _ = std::fs::create_dir_all(&dir);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let line = format!("[{ts}] {msg}\n");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("capture.log"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    logs::write(Log::Capture, format!("[{ts}] {msg}\n"));
 }
 
 fn read_probe_cache(path: &Path, expected_build: &str) -> Option<bool> {
@@ -328,38 +321,36 @@ fn write_probe_cache(path: &Path, build: &str, passed: bool) {
     let _ = std::fs::write(path, body);
 }
 
-fn run_isolated_probe_child() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
+/// Whether a process of its own got through it. `None` when it could not be tried: only the shell
+/// knows how to, and what another app of Mako's has to do without says nothing of Windows.
+fn run_isolated_probe_child() -> Option<bool> {
+    let exe = std::env::current_exe().ok()?;
     let is_mako_shell = exe
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("mako-shell"));
     if !is_mako_shell {
-        return false;
+        return None;
     }
-    let Ok(mut child) = Command::new(exe)
+    let mut child = Command::new(exe)
         .arg("--probe-dwm-visual")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
+        .ok()?;
     let deadline = Instant::now() + PROBE_CHILD_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some(status.success()),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Some(false);
             }
         }
     }
@@ -382,7 +373,9 @@ pub(crate) fn dwm_visual_capture_supported() -> (bool, String) {
                     format!("cached(build={build}, version={PROBE_CACHE_VERSION}, passed={cached})"),
                 );
             }
-            let passed = run_isolated_probe_child();
+            let Some(passed) = run_isolated_probe_child() else {
+                return (false, format!("not probed yet(build={build})"));
+            };
             if let Some(path) = cache.as_deref() {
                 write_probe_cache(path, &build, passed);
             }

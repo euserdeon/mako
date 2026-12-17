@@ -202,7 +202,6 @@ pub(crate) fn prewarm() {
 
 /// Reads the colours behind a surface on the GPU that draws it.
 pub(crate) struct InkMeter {
-    context: ID3D11DeviceContext,
     program: Program,
     cells: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
@@ -215,7 +214,7 @@ pub(crate) struct InkMeter {
 }
 
 impl InkMeter {
-    pub(crate) fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let (vertex, pixel) = shaders()?;
         let program =
             Program::from_shaders(device, vertex, pixel, std::mem::size_of::<Place>() as u32)?;
@@ -249,7 +248,6 @@ impl InkMeter {
             cells
         };
         Ok(Self {
-            context: context.clone(),
             program,
             cells,
             target: target.ok_or(E_FAIL)?,
@@ -264,6 +262,7 @@ impl InkMeter {
     /// backdrop newer than them (`backdrop` goes up with each).
     pub(crate) fn read(
         &mut self,
+        context: &ID3D11DeviceContext,
         desktop: &ID3D11ShaderResourceView,
         area: [f32; 4],
         crop: [f32; 4],
@@ -271,12 +270,12 @@ impl InkMeter {
         backdrop: u32,
     ) -> (Option<Behind>, bool) {
         if self.waiting {
-            self.fetch();
+            self.fetch(context);
         }
         let newer = self.seen.is_none_or(|(seen, _)| seen != backdrop);
         let due = self.seen.is_none_or(|(_, at)| at.elapsed() >= EVERY);
         if newer && due && !self.waiting {
-            self.ask(desktop, &Place {
+            self.ask(context, desktop, &Place {
                 area,
                 crop,
                 sampling,
@@ -288,11 +287,15 @@ impl InkMeter {
         (self.last, self.waiting || newer)
     }
 
-    fn ask(&mut self, desktop: &ID3D11ShaderResourceView, place: &Place) {
-        // SAFETY: The surface's immediate context on its own thread, with resources of its device;
-        // whoever draws next binds its own.
+    fn ask(
+        &mut self,
+        c: &ID3D11DeviceContext,
+        desktop: &ID3D11ShaderResourceView,
+        place: &Place,
+    ) {
+        // SAFETY: The context is this thread's to draw with, with resources of its device; whoever
+        // draws next binds its own.
         unsafe {
-            let c = &self.context;
             c.UpdateSubresource(
                 &self.program.constants,
                 0,
@@ -324,11 +327,11 @@ impl InkMeter {
     }
 
     /// Takes what was asked for if the GPU is done with it.
-    fn fetch(&mut self) {
+    fn fetch(&mut self, context: &ID3D11DeviceContext) {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: Never waits; a mapping taken is given back below.
         let ready = unsafe {
-            self.context.Map(
+            context.Map(
                 &self.staging,
                 0,
                 D3D11_MAP_READ,
@@ -355,7 +358,7 @@ impl InkMeter {
             read.detail += strays / (COLS * ROWS) as f32;
         }
         // SAFETY: Mapped above.
-        unsafe { self.context.Unmap(&self.staging, 0) };
+        unsafe { context.Unmap(&self.staging, 0) };
         self.waiting = false;
         self.last = Some(read);
     }

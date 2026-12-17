@@ -89,6 +89,11 @@ impl Hearing {
         self.sound.is_some_and(|at| now.duration_since(at) > QUIET_AFTER)
     }
 
+    /// How long ago there last was a sound, if any was heard.
+    pub fn silent_for(&self, now: Instant) -> Duration {
+        self.sound.map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    }
+
     /// `0..=1`, as it is felt.
     pub const fn loud(&self) -> f32 {
         self.loud

@@ -632,12 +632,13 @@ impl Drop for OwnedRegKey {
 
 /// Scoped COM MTA guard that never double-uninitializes if the calling thread already initialized
 /// COM with a different apartment model (`RPC_E_CHANGED_MODE`).
-struct ScopedComGuard {
+/// COM on this thread, in the Multi-Threaded Apartment unless it is in another one already.
+pub(crate) struct ScopedComGuard {
     should_uninit: bool,
 }
 
 impl ScopedComGuard {
-    fn init() -> Self {
+    pub(crate) fn init() -> Self {
         // SAFETY: `CoInitializeEx` is safe per-thread; only call `CoUninitialize` on S_OK / S_FALSE.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self {
@@ -1606,6 +1607,17 @@ struct RefreshShared {
     stop: bool,
 }
 
+impl RefreshShared {
+    /// What was found last, if not taken yet. With `news` the thread is to look again, whatever
+    /// it found before.
+    fn take(&mut self, news: bool, pinned_keys: &[String]) -> Option<Vec<TrayIconEntry>> {
+        if news {
+            self.pending_pins = Some(pinned_keys.to_vec());
+        }
+        self.latest_items.take()
+    }
+}
+
 /// Owns the live `Shell_TrayWnd` `WM_COPYDATA` proxy host AND offloads tray snapshot merging off
 /// the 120 Hz Dock/Menu Bar UI thread (`0.00%` CPU at idle).
 pub struct AsyncTrayRefresher {
@@ -1684,15 +1696,17 @@ impl AsyncTrayRefresher {
         }
     }
 
-    /// Takes the most recent finished tray snapshot, or builds a fresh live view when woken by
-    /// the real-time `WM_COPYDATA` proxy.
+    /// Takes the most recent finished tray snapshot. Woken by the real-time `WM_COPYDATA` proxy,
+    /// it asks for a new one, which comes with a `WM_APP_TRAY_READY` of its own: looking at the
+    /// tray takes tens of milliseconds, too long for the thread the Dock is drawn on.
     pub fn take_latest(&self, pinned_keys: &[String]) -> Option<Vec<TrayIconEntry>> {
         let proxy_woke = LIVE_NOTIFY_PENDING.swap(false, Ordering::AcqRel);
-        let (lock, _) = &*self.shared;
-        if let Some(items) = lock.lock().ok().and_then(|mut g| g.latest_items.take()) {
-            return Some(items);
+        let (lock, wake) = &*self.shared;
+        let found = lock.lock().ok()?.take(proxy_woke, pinned_keys);
+        if proxy_woke {
+            wake.notify_one();
         }
-        proxy_woke.then(|| query_tray_icons(pinned_keys))
+        found
     }
 }
 
@@ -1711,6 +1725,20 @@ impl Drop for AsyncTrayRefresher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_of_the_tray_are_looked_at_by_the_thread_behind_and_never_lost() {
+        let pins = ["one".to_string()];
+        let mut shared = RefreshShared::default();
+        assert!(shared.take(false, &pins).is_none());
+        assert!(shared.pending_pins.is_none(), "with no news nothing is asked");
+        assert!(shared.take(true, &pins).is_none(), "nobody waits for it");
+        assert_eq!(shared.pending_pins.take().as_deref(), Some(&pins[..]));
+        // It found something, and then there were news again.
+        shared.latest_items = Some(Vec::new());
+        assert!(shared.take(true, &pins).is_some());
+        assert!(shared.pending_pins.is_some(), "what was found is from before them");
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn build_fake_shell_tray_packet(

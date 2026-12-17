@@ -130,8 +130,11 @@ const LYRICS_MOVE_EVERY: Duration = Duration::from_millis(16);
 const PRESSED_EVERY: Duration = Duration::from_millis(16);
 /// How often the moving bars are drawn.
 const BARS_EVERY: Duration = Duration::from_millis(40);
-/// And how often it is listened whether a song that went quiet goes on.
+/// And how often it is listened whether a song that went quiet goes on: a pause in it is short, and
+/// a player that says it plays, with no sound for longer than `LONG_QUIET`, may go on saying so.
 const QUIET_EVERY: Duration = Duration::from_millis(120);
+const LONG_QUIET: Duration = Duration::from_secs(10);
+const LONG_QUIET_EVERY: Duration = Duration::from_millis(600);
 /// How long a player has to do as it was told, until which it is taken for done.
 const PLAYER_ANSWERS: Duration = Duration::from_millis(1200);
 /// What is coming up takes the island this many minutes before.
@@ -527,6 +530,8 @@ struct Runtime {
     /// When it was last asked where what plays is, and how often of this song.
     timeline_asked: Option<Instant>,
     timeline_asks: u32,
+    /// The player has not answered yet: it is not asked again on top of that.
+    timeline_awaited: bool,
     hearing: Hearing,
     /// What plays has no sound: it was paused, whatever its player says.
     quiet: bool,
@@ -673,10 +678,10 @@ impl Runtime {
         self.island.set_timer(soon.is_some());
         let clock = format!("{:02}:{:02}", now.hour, now.minute);
         self.facts.day = (now.day, usize::from(now.weekday_sun0 % 7));
-        if (&self.facts.soon, &self.facts.agenda, &self.facts.clock) != (&soon, &next, &clock) {
-            (self.facts.soon, self.facts.agenda, self.facts.clock) = (soon, next, clock);
-            self.dirty = true;
-        }
+        // Small it has no clock, and nothing is drawn for a minute that went by.
+        self.dirty |= (&self.facts.soon, &self.facts.agenda) != (&soon, &next)
+            || (self.facts.clock != clock && has_clock(self.island.view()));
+        (self.facts.soon, self.facts.agenda, self.facts.clock) = (soon, next, clock);
     }
 
     /// The display it is to be on.
@@ -990,6 +995,8 @@ impl Runtime {
         if quiet != self.quiet {
             self.quiet = quiet;
             self.dirty = true;
+            // It goes on from wherever it is by now.
+            self.timeline_asked = None;
         }
     }
 
@@ -1133,7 +1140,12 @@ impl Runtime {
                 self.island.view(),
                 IslandView::Timer | IslandView::Open(IslandTab::Home | IslandTab::Agenda)
             )
-            || (self.shows_time() && self.facts.media.playing)
+            || (self.shows_time() && self.facts.media.playing && !self.quiet)
+    }
+
+    /// Whether where what plays is makes what is seen another: its line, or the words.
+    fn draws_time(&self) -> bool {
+        self.island.view() == IslandView::Open(IslandTab::Music) || self.shows_lyrics()
     }
 
     /// Whether how far what plays is can be seen, or is to be known for its words.
@@ -1237,9 +1249,14 @@ impl Runtime {
             (_, true) => TIMELINE_FOR_LYRICS,
             (_, false) => TIMELINE_EVERY,
         };
-        if self.shows_time() && asked.is_none_or(|at| now.duration_since(at) >= every) {
+        // In silence it stays where it is, whatever its player says.
+        let due = self.shows_time()
+            && !self.quiet
+            && asked.is_none_or(|at| now.duration_since(at) >= every);
+        if due && !self.timeline_awaited {
             self.timeline_asked = Some(now);
             self.timeline_asks += 1;
+            self.timeline_awaited = true;
             let own = self.own.clone();
             off_thread("mako-island-time", move || {
                 own.send(Command::Timeline(query_media_timeline()));
@@ -1355,7 +1372,7 @@ impl Runtime {
             rest = rest.min(BARS_EVERY);
         }
         if self.quiet {
-            rest = rest.min(QUIET_EVERY);
+            rest = rest.min(listens_every(self.hearing.silent_for(Instant::now())));
         }
         if self.told_player.is_some() {
             rest = rest.min(PLAYER_ANSWERS);
@@ -1364,7 +1381,7 @@ impl Runtime {
             let moves = self.facts.lyric_row.fract() != 0.0 || self.facts.lyric_there.fract() != 0.0;
             rest = rest.min(if moves { LYRICS_MOVE_EVERY } else { LYRICS_EVERY });
         }
-        if self.timeline_asks == 1 && self.shows_time() {
+        if self.timeline_asks == 1 && !self.timeline_awaited && self.shows_time() && !self.quiet {
             rest = rest.min(TIMELINE_AGAIN);
         }
         Some(rest)
@@ -1460,7 +1477,7 @@ impl Runtime {
         {
             *now = Instant::now();
         }
-        let (lang, bars_move) = (self.lang(), self.bars_move());
+        let (lang, bars_move, has_words) = (self.lang(), self.bars_move(), self.shows_lyrics());
         let Some(drawn) = &mut self.drawn else {
             self.dirty = false;
             return;
@@ -1532,7 +1549,7 @@ impl Runtime {
                 Vec::new()
             } else {
                 let at = place(view);
-                paint::moving(view, at.size, self.facts.lyrics.is_some())
+                paint::moving(view, at.size, has_words)
                     .into_iter()
                     .filter_map(|part| {
                         let on = at.pixels(part).intersect(ClipRect::from_size(w, h));
@@ -1618,6 +1635,9 @@ impl Runtime {
         if drawn.glass {
             material = material.with_text(words, theme);
         }
+        let size = (drawn.rect.width, drawn.rect.height);
+        let on = MenuMaterial::island_is_on(&body, shoulder, drop, dpi, size);
+        drawn.shader.draw_only_on(on);
         let pixels = upload.map(|region| (&drawn.overlay[..], Some(region)));
         let moving = self.island.is_moving();
         if let Err(error) = drawn.shader.present_region(pixels, material, moving) {
@@ -1635,6 +1655,16 @@ impl Runtime {
         }
         self.worn = None;
     }
+}
+
+/// How often it is listened for a song that has been silent for so long.
+fn listens_every(silent_for: Duration) -> Duration {
+    if silent_for < LONG_QUIET { QUIET_EVERY } else { LONG_QUIET_EVERY }
+}
+
+/// Whether what time it is can be seen on `view`.
+fn has_clock(view: IslandView) -> bool {
+    matches!(view, IslandView::Clock | IslandView::Open(_))
 }
 
 /// What of the window the island and its drop are on, in the window's pixels.
@@ -1841,6 +1871,7 @@ fn run(
         media: None,
         timeline_asked: None,
         timeline_asks: 0,
+        timeline_awaited: false,
         hearing: Hearing::default(),
         quiet: false,
         told_player: None,
@@ -1923,11 +1954,12 @@ fn run(
                     runtime.dirty |= runtime.shows_system();
                 }
                 Command::Timeline(timeline) => {
+                    runtime.timeline_awaited = false;
                     let before = runtime.facts.timeline.map(|(before, _)| before);
                     let now = Instant::now();
                     runtime.facts.timeline =
                         timeline.map(|said| (steady(before, said, now), now));
-                    runtime.dirty = true;
+                    runtime.dirty |= runtime.draws_time();
                 }
                 Command::Media(media) => runtime.take_media(*media),
                 Command::Lyrics(song, found) => runtime.take_lyrics(&song, found),
@@ -2035,6 +2067,19 @@ mod tests {
         let mut none = vec![0; w * h];
         add_shrunk(&mut none, &square, 1.0, at(0.0, (32.0, 20.0)), w, whole);
         assert!(none.iter().all(|px| *px == 0));
+    }
+
+    #[test]
+    fn a_minute_is_drawn_only_where_there_is_a_clock_and_silence_listened_to_less_and_less() {
+        for view in [IslandView::Small, IslandView::Away, IslandView::Music, IslandView::Timer] {
+            assert!(!has_clock(view), "{view:?}");
+        }
+        for view in [IslandView::Clock, IslandView::Open(IslandTab::Home)] {
+            assert!(has_clock(view), "{view:?}");
+        }
+        let secs = Duration::from_secs;
+        assert_eq!(listens_every(secs(2)), QUIET_EVERY);
+        assert_eq!(listens_every(secs(3600)), LONG_QUIET_EVERY);
     }
 
     #[test]

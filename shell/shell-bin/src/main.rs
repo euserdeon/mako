@@ -20,8 +20,8 @@ mod windows_app {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -35,6 +35,7 @@ mod windows_app {
         DockGlass, DockSide, LauncherKey, close_launcher, dock_glass_on, forget_dock_glass,
         launcher_open, launcher_open_on, publish_dock_glass,
     };
+    use platform_windows::logs::{self, Log};
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
@@ -151,43 +152,12 @@ mod windows_app {
         base.join("MakoShell").join("dock.json")
     }
 
-    fn sentinel_log_path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("MakoShell").join("sentinel.log")
-    }
 
     fn diag_log(msg: &str) {
         #[cfg(debug_assertions)]
         eprintln!("[mako-shell] {msg}");
 
-        static LOGGER: OnceLock<SyncSender<String>> = OnceLock::new();
-        let tx = LOGGER.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<String>(256);
-            let _ = std::thread::Builder::new()
-                .name("mako-diag-log".to_string())
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    let path = std::env::var_os("LOCALAPPDATA")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("MakoShell")
-                        .join("mako-shell.log");
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    while let Ok(line) = rx.recv() {
-                        let _ = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-                    }
-                });
-            tx
-        });
-        let _ = tx.try_send(format!("[{}] {msg}\n", now_epoch_ms()));
+        logs::write(Log::Shell, format!("[{}] {msg}\n", now_epoch_ms()));
     }
 
     fn now_epoch_ms() -> u64 {
@@ -214,7 +184,6 @@ mod windows_app {
                 .name("mako-sentinel".to_string())
                 .stack_size(256 * 1024)
                 .spawn(move || {
-                    let log_path = sentinel_log_path();
                     let mut warned_stall = false;
                     while !stop_bg.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(125));
@@ -225,21 +194,12 @@ mod windows_app {
                         let elapsed = now_epoch_ms().saturating_sub(last);
                         if elapsed >= 250 && !warned_stall {
                             warned_stall = true;
-                            if let Some(parent) = log_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
                             let line = format!(
                                 "[{}] sentinel: UI heartbeat stalled for {} ms\n",
                                 now_epoch_ms(),
                                 elapsed
                             );
-                            let _ = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&log_path)
-                                .and_then(|mut f| {
-                                    std::io::Write::write_all(&mut f, line.as_bytes())
-                                });
+                            logs::write(Log::Sentinel, line);
                         } else if elapsed < 200 {
                             warned_stall = false;
                         }

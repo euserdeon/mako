@@ -125,6 +125,8 @@ pub(super) struct Strip {
     pub looks: [Option<Reading>; 2],
     /// Where something of the app's that lies over the bar starts: the strip ends there.
     pub over: Option<i32>,
+    /// How many looks in a row found the same over it.
+    pub covered_looks: u32,
     /// Whether the app's text cursor is in the bar, and when it was last asked for, with the
     /// window inside the app that has it.
     pub typing_in_bar: bool,
@@ -212,6 +214,7 @@ impl Strip {
             draws_late: true,
             looks: [None, None],
             over: None,
+            covered_looks: 0,
             typing_in_bar: false,
             caret: None,
             pending: None,
@@ -1099,7 +1102,8 @@ impl Strip {
     }
 
     /// Something of the app's came over the bar, or moved there: the strip makes way for it.
-    pub fn make_way(&mut self, from: i32, ink: Option<Vec<u32>>) {
+    /// Whether it was not there, or elsewhere, until now.
+    pub fn make_way(&mut self, from: i32, ink: Option<Vec<u32>>) -> bool {
         self.tries = 0;
         let mut other = self.over != Some(from);
         if let (Some(shown), Some(ink)) = (&mut self.shown, ink)
@@ -1114,6 +1118,7 @@ impl Strip {
             self.repaint();
             self.place();
         }
+        other
     }
 }
 

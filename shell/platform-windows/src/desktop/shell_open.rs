@@ -479,6 +479,20 @@ unsafe extern "system" fn menu_owner_proc(
     }
 }
 
+/// The window a menu of Windows' belongs to, gone with it however it ends.
+struct MenuWindow(HWND);
+
+impl Drop for MenuWindow {
+    fn drop(&mut self) {
+        // SAFETY: Made by this thread, which is the one that drops it; nothing is to be told of
+        // what its messages went to.
+        unsafe {
+            SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 fn windows_menu(folder: &Path, paths: &[PathBuf], at: (i32, i32)) -> WinResult<()> {
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
@@ -506,6 +520,7 @@ fn windows_menu(folder: &Path, paths: &[PathBuf], at: (i32, i32)) -> WinResult<(
             None,
             None,
         )?;
+        let window = MenuWindow(hwnd);
         let menu: IContextMenu = if paths.is_empty() {
             let folder: IShellFolder =
                 shell_item(folder)?.BindToHandler(None::<&IBindCtx>, &windows::Win32::UI::Shell::BHID_SFObject)?;
@@ -556,9 +571,8 @@ fn windows_menu(folder: &Path, paths: &[PathBuf], at: (i32, i32)) -> WinResult<(
             }
         }
         let _ = DestroyMenu(popup);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(menu);
-        let _ = DestroyWindow(hwnd);
+        drop(window);
         drop(owner);
     }
     Ok(())

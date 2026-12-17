@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CopyIcon, CreateIconIndirect, DispatchMessageW, GetCursorPos, GetIconInfo,
+    CallNextHookEx, CopyIcon, CreateIconIndirect, DestroyIcon, DispatchMessageW, GetCursorPos, GetIconInfo,
     GetMessageW, HC_ACTION, HCURSOR, HICON, ICONINFO, IDC_ARROW, LoadCursorW, MSG, MSLLHOOKSTRUCT,
     OCR_NORMAL, PostThreadMessageW, SPI_SETCURSORS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx,
@@ -38,19 +38,29 @@ fn step(aside: bool, at: POINT, bar: ScreenRect, shift: i32) -> Option<(i32, boo
     }
 }
 
+/// An arrow of our own, which goes with it.
+struct OwnArrow(HICON);
+
+impl Drop for OwnArrow {
+    fn drop(&mut self) {
+        // SAFETY: Ours: Windows only ever gets copies of it.
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
 struct Pointer {
     bar: ScreenRect,
     shift: i32,
     aside: bool,
-    plain: HICON,
-    drawn_aside: HICON,
+    plain: OwnArrow,
+    drawn_aside: OwnArrow,
 }
 
 impl Pointer {
     /// Both at once, so the arrow stays where it is on the screen.
     fn go(&mut self, x: i32, y: i32, aside: bool) {
         self.aside = aside;
-        let arrow = if aside { self.drawn_aside } else { self.plain };
+        let arrow = if aside { self.drawn_aside.0 } else { self.plain.0 };
         // SAFETY: Windows takes the copy for its own.
         unsafe {
             if let Ok(copy) = CopyIcon(arrow) {
@@ -140,6 +150,14 @@ fn arrow_aside(arrow: HICON, by: i32) -> Option<HICON> {
     }
 }
 
+/// The system's arrow as it is, and drawn aside.
+fn arrows(shift: i32) -> Option<(OwnArrow, OwnArrow)> {
+    // SAFETY: The system's arrow, only read, and a copy of it for us.
+    let plain = unsafe { CopyIcon(LoadCursorW(None, IDC_ARROW).ok()?.into()) }.ok().map(OwnArrow)?;
+    let aside = arrow_aside(plain.0, shift).map(OwnArrow)?;
+    Some((plain, aside))
+}
+
 /// The same picture with `by` clear columns before it.
 fn put_aside(pixels: &[u32], width: usize, by: usize) -> Vec<u32> {
     pixels
@@ -224,16 +242,12 @@ impl Drop for Along {
 
 /// Runs on a thread of its own, which Windows asks about every move of the mouse.
 fn follow(bar: ScreenRect, shift: i32, ready: &Sender<Option<u32>>) {
-    // SAFETY: The system's arrow, copied, and a hook that is taken off below.
-    let started = unsafe {
-        let copied = LoadCursorW(None, IDC_ARROW).and_then(|arrow| CopyIcon(arrow.into()));
-        copied.ok().and_then(|plain| {
-            let drawn_aside = arrow_aside(plain, shift)?;
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(moved), None, 0).ok()?;
-            Some((plain, drawn_aside, hook))
-        })
-    };
-    let Some((plain, drawn_aside, hook)) = started else {
+    let started = arrows(shift).and_then(|arrows| {
+        // SAFETY: A hook that is taken off below.
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(moved), None, 0) }.ok()?;
+        Some((arrows, hook))
+    });
+    let Some(((plain, drawn_aside), hook)) = started else {
         let _ = ready.send(None);
         return;
     };
@@ -312,6 +326,19 @@ mod tests {
     #[test]
     fn the_arrow_is_put_after_as_many_clear_columns() {
         assert_eq!(put_aside(&[1, 2, 3, 4], 2, 3), [0, 0, 0, 1, 2, 0, 0, 0, 3, 4]);
+    }
+
+    #[test]
+    fn the_arrows_go_with_the_menu_they_were_made_for() {
+        use windows::Win32::System::Threading::{GR_USEROBJECTS, GetCurrentProcess, GetGuiResources};
+        // SAFETY: Counts what this process has.
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };
+        let before = count();
+        for _ in 0..300 {
+            assert!(arrows(70).is_some());
+        }
+        // Other tests have windows of their own meanwhile.
+        assert!(count() < before + 200, "{before}, then {}", count());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use shell_core::ScreenRect;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BOX, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION_PREDICATE,
     D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIEWPORT, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11Predicate,
@@ -35,6 +35,7 @@ use crate::dcomp::DCompContext;
 use crate::dock_glass::{blob_bytes, compile};
 use crate::dwm_capture::{StartupLatch, WakeEvent, dwm_capture_loop};
 use crate::glass_menu::HighResTimer;
+use crate::gpu::Gpu;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::probe_dwm_visual::{capture_log, dwm_visual_capture_supported};
 use crate::window_moves::WindowMove;
@@ -379,6 +380,11 @@ impl CropComparison {
         })
     }
 
+    /// Gives its target back, which was as large as the largest crop so far.
+    pub(crate) fn let_go(&mut self) {
+        self.target = None;
+    }
+
     fn target(
         &mut self,
         device: &ID3D11Device,
@@ -427,14 +433,15 @@ impl CropComparison {
             .ok_or_else(|| E_FAIL.into())
     }
 
-    fn changed(
+    /// Has the GPU look whether two pictures differ, which `changed` then tells.
+    fn compare(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         old_view: &ID3D11ShaderResourceView,
         next_view: &ID3D11ShaderResourceView,
         (width, height): (u32, u32),
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let target = self.target(device, (width, height))?.clone();
         // SAFETY: The capture worker owns the device context, `old_view` is a private GPU
         // texture (no keyed mutex), and `next_view` is under the worker's exclusive lock.
@@ -458,24 +465,12 @@ impl CropComparison {
             context.OMSetRenderTargets(None, None);
             context.Flush();
         }
-        let mut visible = 0u32;
-        let mut poll = || -> Result<Option<bool>> {
-            // SAFETY: An occlusion predicate writes one four-byte BOOL. No image resource is mapped.
-            let status = unsafe {
-                (context.vtable().GetData)(
-                    context.as_raw(),
-                    self.query.as_raw(),
-                    (&raw mut visible).cast(),
-                    size_of::<u32>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                )
-            };
-            if status.0 == 0 {
-                return Ok(Some(visible != 0));
-            }
-            status.ok()?;
-            Ok(None)
-        };
+        Ok(())
+    }
+
+    /// What `compare` came to. Waits for the GPU, and so is never asked within a turn.
+    fn changed(&self, gpu: &Gpu) -> Result<bool> {
+        let poll = || gpu.answer(&self.query);
 
         // Fast yield loop (typically resolves in < 100 us on modern GPUs without sleeping).
         for _ in 0..4 {
@@ -1415,6 +1410,11 @@ impl CropLane {
         self.last_private = None;
     }
 
+    /// Whether it holds no picture.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.last_private.is_none() && self.crops.iter().all(Option::is_none)
+    }
+
     pub(crate) fn needs_seed(&self, region: CaptureRegion) -> bool {
         self.copied.is_none_or(|(generation, copied, rotation)| {
             generation != region.request.generation
@@ -1425,19 +1425,19 @@ impl CropLane {
 
     pub(crate) fn update(
         &mut self,
-        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        gpu: &Gpu,
         desktop: &ID3D11Texture2D,
         region: CaptureRegion,
         comparison: &mut CropComparison,
         cursor: Option<&mut DesktopCursor>,
     ) -> Result<Option<CaptureFrame>> {
         self.update_with_writer(
-            (device, context),
+            gpu,
             region,
             comparison,
             cursor,
             false,
-            |crop, source, _| {
+            |context, crop, source, _| {
                 // SAFETY: The source lies inside the acquired DXGI frame and the locked crop holds it.
                 unsafe {
                     context.CopySubresourceRegion(
@@ -1458,30 +1458,35 @@ impl CropLane {
 
     pub(crate) fn update_composited<F>(
         &mut self,
-        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        gpu: &Gpu,
         region: CaptureRegion,
         comparison: &mut CropComparison,
         write: F,
     ) -> Result<Option<CaptureFrame>>
     where
-        F: FnOnce(&ID3D11RenderTargetView, (u32, u32), (u32, u32)) -> Result<()>,
+        F: FnOnce(
+            &ID3D11DeviceContext,
+            &ID3D11RenderTargetView,
+            (u32, u32),
+            (u32, u32),
+        ) -> Result<()>,
     {
         self.update_with_writer(
-            (device, context),
+            gpu,
             region,
             comparison,
             None,
             true,
-            |crop, source, size| {
+            |context, crop, source, size| {
                 let rtv = crop.rtv.as_ref().ok_or(E_FAIL)?;
-                write(rtv, (source.left, source.top), size)
+                write(context, rtv, (source.left, source.top), size)
             },
         )
     }
 
     fn update_with_writer<F>(
         &mut self,
-        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        gpu: &Gpu,
         region: CaptureRegion,
         comparison: &mut CropComparison,
         cursor: Option<&mut DesktopCursor>,
@@ -1489,8 +1494,9 @@ impl CropLane {
         write: F,
     ) -> Result<Option<CaptureFrame>>
     where
-        F: FnOnce(&SharedCrop, D3D11_BOX, (u32, u32)) -> Result<()>,
+        F: FnOnce(&ID3D11DeviceContext, &SharedCrop, D3D11_BOX, (u32, u32)) -> Result<()>,
     {
+        let device = gpu.device();
         let source = region.output.source_box(region.screen);
         let size = (source.right - source.left, source.bottom - source.top);
         let next = (self.active + 1) % CROP_SLOTS;
@@ -1512,7 +1518,8 @@ impl CropLane {
         }
         let crop = self.crops[next].as_ref().ok_or(E_FAIL)?;
         let lock = CropLock::acquire(&crop.mutex)?.ok_or(E_FAIL)?;
-        write(crop, source, size)?;
+        let turn = gpu.turn();
+        write(&turn, crop, source, size)?;
         let key = (
             region.request.generation,
             region.screen,
@@ -1525,13 +1532,16 @@ impl CropLane {
             && prev_priv.size.0 >= size.0
             && prev_priv.size.1 >= size.1
         {
-            comparison
-                .changed(device, context, &prev_priv.view, &crop.view, size)
-                .unwrap_or(true)
+            let asked = comparison.compare(device, &turn, &prev_priv.view, &crop.view, size);
+            // Whoever else draws does so while the GPU looks.
+            drop(turn);
+            asked.and_then(|()| comparison.changed(gpu)).unwrap_or(true)
         } else {
+            drop(turn);
             true
         };
         if pixels_changed {
+            let turn = gpu.turn();
             let needs_priv = self
                 .last_private
                 .as_ref()
@@ -1556,7 +1566,7 @@ impl CropLane {
                 };
                 // SAFETY: Both textures are at least `size` and `lock` covers `crop.texture`.
                 unsafe {
-                    context.CopySubresourceRegion(
+                    turn.CopySubresourceRegion(
                         &priv_crop.texture,
                         0,
                         0,
@@ -1569,7 +1579,7 @@ impl CropLane {
                 }
             }
             // SAFETY: Flush the crop write + private copy before releasing the keyed mutex.
-            unsafe { context.Flush() };
+            unsafe { turn.Flush() };
         }
         drop(lock);
         if !pixels_changed {
@@ -1590,9 +1600,11 @@ impl CropLane {
 }
 
 fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
-    let Some((device, context)) = DCompContext::create_hardware(Some(adapter)) else {
+    // Desktop duplication waits for the next frame with the device: it has one of its own.
+    let Some(gpu) = Gpu::alone(Some(adapter)) else {
         return;
     };
+    let device = gpu.device().clone();
     let Ok(mut comparison) = CropComparison::new(&device) else {
         return;
     };
@@ -1703,7 +1715,7 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
                 continue;
             }
             match lane.update(
-                (&device, &context),
+                &gpu,
                 &desktop,
                 region,
                 &mut comparison,
@@ -2028,9 +2040,10 @@ mod tests {
         use std::time::Instant;
         use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, D3D11_USAGE_IMMUTABLE};
 
-        let Some((device, context)) = DCompContext::create_hardware(None) else {
+        let Some(gpu) = Gpu::shared(None) else {
             return;
         };
+        let device = gpu.device().clone();
         let mut comparison = CropComparison::new(&device).expect("CropComparison");
         let mut lane = CropLane::default();
         let make_tex = |bgra: u32| -> ID3D11Texture2D {
@@ -2084,7 +2097,7 @@ mod tests {
         let tex_b = make_tex(0xFF_804020);
 
         let f1 = lane
-            .update((&device, &context), &tex_a, region, &mut comparison, None)
+            .update(&gpu, &tex_a, region, &mut comparison, None)
             .expect("frame 1")
             .expect("first frame publishes");
 
@@ -2098,7 +2111,7 @@ mod tests {
         // fastest of a short burst: any 15.6 ms OS timer sleep inside `CropComparison` would
         // affect every iteration, whereas single-call VM/WARP scheduler jitter will not.
         let warmup = lane
-            .update((&device, &context), &tex_a, region, &mut comparison, None)
+            .update(&gpu, &tex_a, region, &mut comparison, None)
             .expect("identical frame warmup");
         assert!(warmup.is_none(), "identical frame must return None");
 
@@ -2106,7 +2119,7 @@ mod tests {
         for _ in 0..5 {
             let t0 = Instant::now();
             let dup = lane
-                .update((&device, &context), &tex_a, region, &mut comparison, None)
+                .update(&gpu, &tex_a, region, &mut comparison, None)
                 .expect("identical frame");
             best = best.min(t0.elapsed());
             assert!(dup.is_none(), "identical frame must return None");
@@ -2118,7 +2131,7 @@ mod tests {
 
         // Changed frame must publish into the next triple-buffer slot while UI still holds `f1`!
         let f2 = lane
-            .update((&device, &context), &tex_b, region, &mut comparison, None)
+            .update(&gpu, &tex_b, region, &mut comparison, None)
             .expect("changed frame")
             .expect("changed frame must publish without waiting on active slot");
         assert_ne!(f1.slot, f2.slot);
