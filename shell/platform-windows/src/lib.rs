@@ -37,6 +37,8 @@ mod dock_glass;
 #[cfg(windows)]
 mod dock_launch_log;
 #[cfg(windows)]
+pub mod logs;
+#[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
 mod dwm_capture;

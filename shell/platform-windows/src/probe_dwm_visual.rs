@@ -57,6 +57,8 @@ use windows::core::{BOOL, GUID, HRESULT, HSTRING, IInspectable, Interface, PCSTR
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows_numerics::Vector2;
 
+use crate::logs::{self, Log};
+
 const WCA_EXCLUDED_FROM_LIVEPREVIEW: u32 = 13;
 const PROBE_WIN_X: i32 = 80;
 const PROBE_WIN_Y: i32 = 80;
@@ -281,22 +283,13 @@ fn probe_cache_path() -> Option<PathBuf> {
 
 const PROBE_CACHE_VERSION: &str = "2";
 
-/// Appends a lightweight diagnostic line to `%APPDATA%\MakoShell\capture.log`.
+/// Appends a lightweight diagnostic line to `%APPDATA%\MakoShell\capture.log`, without waiting for
+/// it (`logs`).
 pub(crate) fn capture_log(msg: &str) {
-    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
-        return;
-    };
-    let dir = base.join("MakoShell");
-    let _ = std::fs::create_dir_all(&dir);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let line = format!("[{ts}] {msg}\n");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("capture.log"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    logs::write(Log::Capture, format!("[{ts}] {msg}\n"));
 }
 
 fn read_probe_cache(path: &Path, expected_build: &str) -> Option<bool> {

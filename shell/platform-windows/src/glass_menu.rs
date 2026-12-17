@@ -51,6 +51,7 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
+use crate::logs::{self, Log};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame};
 use crate::ui_text::{self, Align, TextStyle};
@@ -906,13 +907,6 @@ impl GlassMenuRuntime {
         } else {
             0.0
         };
-        let Some(local_app) = std::env::var_os("LOCALAPPDATA") else {
-            return;
-        };
-        let mut path = std::path::PathBuf::from(local_app);
-        path.push("MakoShell");
-        let _ = std::fs::create_dir_all(&path);
-        path.push("mako-shell.log");
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -930,11 +924,7 @@ impl GlassMenuRuntime {
             self.hover_frames,
             self.first_live_opening_frame.unwrap_or(0)
         );
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        logs::write(Log::Shell, line);
     }
 
     /// Updates the optical silhouette, selection and premultiplied foreground.

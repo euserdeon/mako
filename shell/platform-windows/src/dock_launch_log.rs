@@ -1,11 +1,9 @@
 use std::fmt;
-use std::fs::{OpenOptions, create_dir_all};
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::logs::{self, Log};
 
 /// Carries the same click ID from the Dock message loop to its launch worker.
 #[derive(Clone, Copy)]
@@ -18,66 +16,37 @@ impl DockLaunchTrace {
     }
 
     pub fn record(self, event: fmt::Arguments<'_>) {
-        static LOGGER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
-        let Some(sender) =
-            LOGGER.get_or_init(|| start_writer("MAKO_DOCK_TRACE", "dock_launch.log"))
-        else {
+        static WANTED: OnceLock<bool> = OnceLock::new();
+        if !*WANTED.get_or_init(|| is_on("MAKO_DOCK_TRACE")) {
             return;
-        };
+        }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
         // SAFETY: Reads only the current thread's ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        let _ = sender.try_send(format!(
-            "{ts} pid={} tid={tid} click={} {event}\n",
-            std::process::id(),
-            self.0,
-        ));
+        let line =
+            format!("{ts} pid={} tid={tid} click={} {event}\n", std::process::id(), self.0);
+        logs::write(Log::LaunchTrace, line);
     }
 }
 
 /// Records one line of the Liquid Glass capture timeline to `%APPDATA%\MakoShell\glass_trace.log`
 /// when `MAKO_GLASS_TRACE=1`. Disabled, it costs one cached check per call.
 pub(crate) fn glass_trace(event: fmt::Arguments<'_>) {
-    static LOGGER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
-    let Some(sender) = LOGGER.get_or_init(|| start_writer("MAKO_GLASS_TRACE", "glass_trace.log"))
-    else {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    if !*WANTED.get_or_init(|| is_on("MAKO_GLASS_TRACE")) {
         return;
-    };
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros();
-    let _ = sender.try_send(format!("{ts} {event}\n"));
+    logs::write(Log::GlassTrace, format!("{ts} {event}\n"));
 }
 
-/// Starts a background writer for `%APPDATA%\MakoShell\<file>`. Tracing is opt-in (`<env>=1`)
-/// so normal use never writes to disk.
-fn start_writer(env: &str, file: &'static str) -> Option<SyncSender<String>> {
-    if std::env::var_os(env).is_none_or(|value| value != "1") {
-        return None;
-    }
-    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("MakoShell");
-    let (sender, receiver) = sync_channel::<String>(256);
-    std::thread::Builder::new()
-        .name("mako-trace-log".into())
-        .spawn(move || {
-            if create_dir_all(&dir).is_err() {
-                return;
-            }
-            let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(file))
-            else {
-                return;
-            };
-            while let Ok(line) = receiver.recv() {
-                let _ = file.write_all(line.as_bytes());
-            }
-        })
-        .ok()?;
-    Some(sender)
+/// Tracing is asked for (`<env>=1`), so normal use never writes it to disk.
+fn is_on(env: &str) -> bool {
+    std::env::var_os(env).is_some_and(|value| value == "1")
 }

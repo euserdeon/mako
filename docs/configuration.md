@@ -207,4 +207,7 @@ Where each item of the desktop was put, by its path: the display, and how far it
 | --- | --- |
 | `%LOCALAPPDATA%\MakoShell\mako-shell.log` | Diagnostic lifecycle and capture backend logs from `mako-shell.exe`. |
 | `%LOCALAPPDATA%\MakoShell\sentinel.log` | UI heartbeat stall warnings (`>= 250 ms`) recorded by `SentinelGuard`. |
+| `%APPDATA%\MakoShell\capture.log` | What the desktop captures, the glass surfaces and the window animations do. |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Registry key toggled when enabling or disabling **Start with Windows** from the Dock context menu. |
+
+A log that reaches 1 MB is renamed to `<name>.log.old`, replacing the one before, and starts again.
