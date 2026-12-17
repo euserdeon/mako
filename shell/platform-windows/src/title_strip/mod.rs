@@ -80,6 +80,12 @@ const MOST_READS: u8 = 14;
 const TABS_SETTLE_MS: u64 = 1200;
 /// How many apps' bars are remembered.
 const MOST_KNOWN: usize = 48;
+/// How soon a bar with something over it is looked at again, and at most how often in a row with
+/// nothing new: a palette goes after a while, but what covers the bar may also be there to stay, and
+/// each look has the app draw itself once more.
+const COVERED_LOOK: Duration = Duration::from_millis(220);
+const COVERED_LOOK_LATE: Duration = Duration::from_millis(1500);
+const MOST_COVERED_LOOKS: u32 = 30;
 /// The least between two questions about the text cursor of one app.
 const CARET_EVERY: Duration = Duration::from_millis(250);
 
@@ -713,7 +719,10 @@ impl Strips {
                 self.looked(window(raw), look);
             }
             Word::Looked(raw, None) => {
-                if let Some(index) = self.index(window(raw)) {
+                if !alive(window(raw)) {
+                    // Nothing told that it went.
+                    self.forget(window(raw));
+                } else if let Some(index) = self.index(window(raw)) {
                     self.strips[index].reading = false;
                 }
             }
@@ -843,6 +852,9 @@ impl Strips {
         strip.stack(false);
         strip.tries = strip.tries.saturating_add(1);
         let tries = strip.tries;
+        if !matches!(look, Look::Covered(..)) {
+            strip.covered_looks = 0;
+        }
         let probe = match look {
             Look::Bar(probe) => Some(*probe),
             Look::Nothing => None,
@@ -856,9 +868,13 @@ impl Strips {
                 return;
             }
             Look::Covered(from, ink) => {
-                strip.make_way(from, ink);
-                // It may have been on its way there.
-                self.later(hwnd, Task::ReadLate, 220);
+                // It may have been on its way there, or goes again. Once it is left at that, the
+                // text cursor tells of it, the name of the window or the window itself.
+                let news = strip.make_way(from, ink);
+                strip.covered_looks = if news { 0 } else { strip.covered_looks.saturating_add(1) };
+                if let Some(wait) = look_under_cover(strip.covered_looks) {
+                    self.later(hwnd, Task::ReadLate, wait.as_millis() as u64);
+                }
                 return;
             }
         };
@@ -1300,6 +1316,13 @@ fn verdict(
     Verdict::GiveUp
 }
 
+/// The wait before the next look at a bar with something over it, after `looks` in a row that found
+/// it as it was: ever longer, and none in the end.
+fn look_under_cover(looks: u32) -> Option<Duration> {
+    let longer = COVERED_LOOK * 2u32.pow(looks.min(8));
+    (looks < MOST_COVERED_LOOKS).then(|| longer.min(COVERED_LOOK_LATE))
+}
+
 /// Whether nothing of the window is on the screen: there is nothing to look at.
 fn is_away(hwnd: HWND) -> bool {
     // SAFETY: Plain reads.
@@ -1425,6 +1448,17 @@ mod tests {
         let (kept, mut tries) = (bar(40, false), MOST_READS);
         assert_eq!(verdict(&bar(52, false), Some(&kept), None, false, &mut tries), Verdict::GiveUp);
         assert_eq!(tries, 0);
+    }
+
+    #[test]
+    fn a_bar_that_stays_covered_is_looked_at_ever_less_and_then_no_more() {
+        let waits: Vec<Duration> = (0..1000).map_while(look_under_cover).collect();
+        assert_eq!(waits[0], COVERED_LOOK, "it may still be moving");
+        assert!(waits.is_sorted() && waits.last() == Some(&COVERED_LOOK_LATE));
+        assert_eq!(waits.len(), MOST_COVERED_LOOKS as usize);
+        assert!(look_under_cover(u32::MAX).is_none());
+        let all: Duration = waits.iter().sum();
+        assert!(all > Duration::from_secs(30), "longer than one looks for something: {all:?}");
     }
 
     /// Puts the lights on the windows of some apps for a while, without the Dock, to look at

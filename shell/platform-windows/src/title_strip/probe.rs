@@ -27,7 +27,7 @@ use super::paint::Pressed;
 use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
-use crate::window_query::{alive, class_name, frame_rect, window_rect};
+use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
 
 /// How long one answer is waited for.
 const ANSWER_MS: u32 = 120;
@@ -305,7 +305,9 @@ pub(super) fn wait_for(hwnd: HWND) -> Option<bool> {
         }
         // SAFETY: Reads why.
         let refused = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-        if refused || !alive(hwnd) || Instant::now() > until {
+        // One that Windows hid and put to sleep answers once it is back, which is told of.
+        let asleep = turn > 0 && is_cloaked(hwnd);
+        if refused || asleep || !alive(hwnd) || Instant::now() > until {
             return None;
         }
     }
