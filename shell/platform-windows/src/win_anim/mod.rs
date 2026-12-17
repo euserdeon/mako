@@ -9,6 +9,8 @@
 //!   (decoupled from Win32 message wakeups -> zero premature double-presents and zero 24 ms stalls).
 //! - Dedicated `mako-win-anim` STA thread owning its own `DCompContext` + `WGC` + `SetWinEventHook`.
 
+#[cfg(test)]
+mod blink_tests;
 mod caption;
 mod watchdog;
 #[cfg(test)]
@@ -62,7 +64,7 @@ use capture::{
     PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
     create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
     is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
-    rects_on_screen, screen_crop_to_gpu,
+    rects_on_screen, screen_crop_to_gpu, is_blank_beside, picture_detail,
 };
 use hooks::{
     AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_drag_change,
@@ -84,6 +86,8 @@ const ZOOM_ANSWER: Duration = Duration::from_millis(400);
 /// shows its parts at their old places and black between them until then. The picture it fades into
 /// is from after that.
 const NEW_SIZE_SETTLE: Duration = Duration::from_millis(230);
+/// How long the capture of a window that came back with nothing drawn is kept for it to draw.
+const UNDRAWN_WAIT: Duration = Duration::from_millis(500);
 /// How long a window waits to be maximized for what its animation needs, which is asked for as
 /// the button goes down: a click takes most of it.
 const ZOOM_WAIT: Duration = Duration::from_millis(220);
@@ -3271,9 +3275,28 @@ fn poll_in_flight_captures(
             } => {
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.take_settled_frame(*settle) {
-                        if let Ok(tex) =
+                        let tex =
                             copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
-                        {
+                                .ok();
+                        // An app that just came back may show nothing but its background until it
+                        // has drawn itself: the picture stays over it, and is not replaced by that.
+                        let blank = tex.as_ref().is_some_and(|tex| {
+                            let detail = |picture| picture_detail(&device, &context, picture);
+                            cache
+                                .peek(*hwnd)
+                                .and_then(|before| detail(tex).zip(detail(&before.texture)))
+                                .is_some_and(|(fresh, before)| is_blank_beside(fresh, before))
+                        });
+                        if blank {
+                            if renderer.wait_until_drawn(*hwnd) {
+                                capture_log(&format!("genie: hwnd={hwnd:#x} has not drawn itself yet"));
+                                *deadline = now + UNDRAWN_WAIT;
+                            }
+                            done = now >= *deadline;
+                        } else {
+                            done = true;
+                        }
+                        if let Some(tex) = tex.filter(|_| !blank) {
                             let cached_rc = extended_frame_bounds(HWND(*hwnd as *mut c_void))
                                 .filter(|r| (r.width, r.height) == (ext_rc.width, ext_rc.height))
                                 .unwrap_or(*ext_rc);
@@ -3293,7 +3316,6 @@ fn poll_in_flight_captures(
                             }
                             sync_cached_hwnd_set(cached_hwnds, cache);
                         }
-                        done = true;
                     } else if now >= *deadline {
                         done = true;
                     }

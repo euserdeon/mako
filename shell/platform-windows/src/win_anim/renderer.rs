@@ -30,8 +30,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
     WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -359,14 +359,17 @@ pub(crate) struct RenderFrameReport {
 }
 
 /// Whether the fresh frame of a restored window has finished fading in, or waiting for it has
-/// run out: `attached_at` is when it arrived.
+/// run out: `attached_at` is when it arrived. One that is `undrawn` has only its background to show
+/// so far, and is waited for until the safety deadline.
 fn restore_live_frame_settled(
     now: Instant,
     confirmed_at: Option<Instant>,
     attached_at: Option<Instant>,
+    undrawn: bool,
 ) -> bool {
     match (confirmed_at, attached_at) {
         (_, Some(at)) => now.saturating_duration_since(at) >= RESTORE_LIVE_CROSSFADE,
+        (Some(_), None) if undrawn => false,
         (Some(at), None) => now.saturating_duration_since(at) >= RESTORE_LIVE_WAIT,
         // Not shown yet: only the safety deadline can end it.
         (None, None) => true,
@@ -1132,6 +1135,8 @@ pub(crate) struct OverlayRenderer {
     glass_feed: GlassFeed,
     /// Until when the glass is shown a still window instead (`show_still_to_glass`).
     still_until: Option<Instant>,
+    /// The window last seen back on screen with nothing drawn in it (`wait_until_drawn`).
+    undrawn: Option<isize>,
 }
 
 /// The screen copy held for an app opening from the Dock (`take_launch_cover`).
@@ -1174,6 +1179,7 @@ impl OverlayRenderer {
             glass_captures: Vec::new(),
             glass_feed: GlassFeed::new(),
             still_until: None,
+            undrawn: None,
         })
     }
 
@@ -1424,6 +1430,12 @@ impl OverlayRenderer {
         }
     }
 
+    /// Keeps the picture over `hwnd` until a drawn frame of it comes, within the safety deadline.
+    /// `false`: it was waited for already.
+    pub(crate) fn wait_until_drawn(&mut self, hwnd: isize) -> bool {
+        self.undrawn.replace(hwnd) != Some(hwnd)
+    }
+
     pub(crate) fn idle_release_deadline(&self) -> Option<Instant> {
         if !self.has_active() && self.surface.is_some() {
             self.idle_since.map(|at| at + IDLE_SURFACE_RELEASE_DELAY)
@@ -1434,6 +1446,7 @@ impl OverlayRenderer {
 
     pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
         self.last_present_static = false;
+        self.undrawn.take_if(|hwnd| *hwnd == anim.hwnd);
         for slot in &mut self.anims {
             if slot.as_ref().is_some_and(|a| a.hwnd == anim.hwnd) {
                 *slot = Some(anim);
@@ -1927,6 +1940,7 @@ impl OverlayRenderer {
                         now,
                         anim.restore_confirmed_at,
                         anim.secondary_attached_at,
+                        self.undrawn == Some(anim.hwnd),
                     );
                     if should_retire_genie_restore(
                         now,
@@ -2099,30 +2113,44 @@ impl OverlayRenderer {
         true
     }
 
-    /// Bulletproof Z-order placement: promotes `overlay_hwnd` into the topmost band FIRST so it
-    /// can never fall behind normal app windows, then tucks it right behind the Docks that show
-    /// on its displays.
+    /// Shows the overlay always on top, over the app windows and right behind the Docks that show
+    /// on its displays. It takes its place before it shows: a frame composed with it over the Dock
+    /// would have the Dock gone from the screen.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
         crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
-        // SAFETY: Positions click-through overlay without stealing activation.
-        unsafe {
-            let _ = SetWindowPos(
-                self.overlay_hwnd,
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
         let docks: Vec<HWND> = self
             .docks
             .iter()
             .filter(|dock| !intersection(dock.display, bounds).is_empty())
             .map(|dock| HWND(dock.hwnd as *mut c_void))
             .collect();
+        if !self.visible {
+            // SAFETY: Restacks our own window, hidden still, without activating it.
+            let _ = unsafe {
+                SetWindowPos(
+                    self.overlay_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                )
+            };
+        }
         crate::z_order::put_behind(self.overlay_hwnd, &docks);
+        // SAFETY: Places and shows our click-through overlay where it is in the z-order.
+        let _ = unsafe {
+            SetWindowPos(
+                self.overlay_hwnd,
+                None,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
+        };
         self.visible = true;
         self.hidden_at = None;
     }
@@ -2517,14 +2545,16 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         // Not shown yet: the live frame does not hold anything up.
-        assert!(restore_live_frame_settled(t0, None, None));
+        assert!(restore_live_frame_settled(t0, None, None, false));
         // Shown, no fresh frame yet: wait, then give up.
-        assert!(!restore_live_frame_settled(t0 + ms(60), Some(t0), None));
-        assert!(restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None));
+        assert!(!restore_live_frame_settled(t0 + ms(60), Some(t0), None, false));
+        assert!(restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None, false));
+        // One came with nothing drawn: the picture stays, and the safety deadline ends it.
+        assert!(!restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None, true));
         // A fresh frame arrived: hold until its crossfade is done, even past the wait.
         let at = t0 + ms(130);
-        assert!(!restore_live_frame_settled(t0 + ms(180), Some(t0), Some(at)));
-        assert!(restore_live_frame_settled(at + RESTORE_LIVE_CROSSFADE, Some(t0), Some(at)));
+        assert!(!restore_live_frame_settled(t0 + ms(180), Some(t0), Some(at), false));
+        assert!(restore_live_frame_settled(at + RESTORE_LIVE_CROSSFADE, Some(t0), Some(at), true));
     }
 
     #[test]
