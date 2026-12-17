@@ -1531,6 +1531,9 @@ pub(crate) fn dwm_capture_loop(
             if settle_until.is_none() {
                 held_desktop = None;
             }
+            if feed.is_none() && lingering.is_none() {
+                opened_feed = None;
+            }
             for (slot, lane) in lanes.iter_mut().enumerate() {
                 if requests[slot].is_none() && !lane.is_empty() {
                     (*lane, clocks[slot]) = Default::default();
@@ -1539,6 +1542,7 @@ pub(crate) fn dwm_capture_loop(
             }
         } else if spare_until.is_none()
             && (held_desktop.is_some()
+                || (opened_feed.is_some() && feed.is_none() && lingering.is_none())
                 || lanes.iter().zip(&requests).any(|(lane, used)| used.is_none() && !lane.is_empty()))
         {
             spare_until = Some(Instant::now() + SPARE_FOR);
