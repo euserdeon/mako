@@ -27,6 +27,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, Result};
 
+use crate::dock_glass::Program;
+
 /// Which adapter one is, for as long as Windows runs.
 type AdapterId = (u32, i32);
 
@@ -38,6 +40,8 @@ struct Device {
     within: AtomicU32,
     /// Others draw with it too (`Gpu::shared`).
     by_many: bool,
+    /// What is drawn with later (`Gpu::keep`).
+    ahead: Mutex<Vec<Program>>,
 }
 
 // SAFETY: The device is free-threaded, and so is what hands out the turns. The context is reached
@@ -113,11 +117,18 @@ impl Gpu {
             // when it presents or captures.
             let _ = unsafe { turns.SetMultithreadProtected(true) };
         }
-        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0), by_many })))
+        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0), by_many, ahead: Mutex::default() })))
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
         &self.0.device
+    }
+
+    /// Keeps `program`, made with this device, for as long as that lives. The display's driver turns
+    /// a shader into its own code meanwhile, holding nobody up, and has it once that is drawn with.
+    /// What it made for another device is of no use to one that was there before.
+    pub(crate) fn keep(&self, program: Program) {
+        self.0.ahead.lock().unwrap_or_else(PoisonError::into_inner).push(program);
     }
 
     /// The context, for whoever has a device to themselves (`Gpu::alone`).

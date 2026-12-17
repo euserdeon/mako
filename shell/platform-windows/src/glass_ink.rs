@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXG
 use windows::core::{Error, Result, s};
 
 use crate::dock_glass::{Program, compile, compile_source, dock_tint};
+use crate::gpu::Gpu;
 
 const COLS: usize = 8;
 const ROWS: usize = 4;
@@ -196,8 +197,12 @@ fn shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
 }
 
 /// Gets the meter's shaders ahead, on a thread.
-pub(crate) fn prewarm() {
-    let _ = shaders();
+pub(crate) fn prewarm(gpu: Option<&Gpu>) {
+    if let (Some(gpu), Ok((vertex, pixel))) = (gpu, shaders())
+        && let Ok(program) = Program::from_shaders(gpu.device(), vertex, pixel, size_of::<Place>() as u32)
+    {
+        gpu.keep(program);
+    }
 }
 
 /// Reads the colours behind a surface on the GPU that draws it.

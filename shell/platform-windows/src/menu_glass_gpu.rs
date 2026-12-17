@@ -868,8 +868,17 @@ pub(super) fn prewarm() {
                 // SAFETY: This thread's own priority: it gives way to whatever the user does.
                 let _ =
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                crate::glass_ink::prewarm();
-                crate::glass_blur::prewarm();
+                // The one the menus and the panels draw with is there already: what the driver makes
+                // for another comes too late for it.
+                let gpu = Gpu::shared(None);
+                if let (Some(gpu), Ok((vertex, pixel))) = (&gpu, menu_shaders())
+                    && let Ok(program) =
+                        Program::from_shaders(gpu.device(), vertex, pixel, size_of::<MenuMaterial>() as u32)
+                {
+                    gpu.keep(program);
+                }
+                crate::glass_ink::prewarm(gpu.as_ref());
+                crate::glass_blur::prewarm(gpu.as_ref());
                 let started = Instant::now();
                 let drawn = warm_driver();
                 set();

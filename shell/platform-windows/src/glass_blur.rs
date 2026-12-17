@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::core::{Error, Result, s};
 
 use crate::dock_glass::{Program, Texture, compile, compile_source};
+use crate::gpu::Gpu;
 
 /// How much smaller than the backdrop it is blurred.
 const SHRUNK: u32 = 4;
@@ -40,9 +41,13 @@ fn shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
         .map_err(|error| Error::new(error.code(), error.message()))
 }
 
-/// Gets its shaders ahead, on a thread.
-pub(crate) fn prewarm() {
-    let _ = shaders();
+/// Gets its shaders ahead, on a thread, for `gpu` to draw with.
+pub(crate) fn prewarm(gpu: Option<&Gpu>) {
+    if let (Some(gpu), Ok((vertex, pixel))) = (gpu, shaders())
+        && let Ok(program) = Program::from_shaders(gpu.device(), vertex, pixel, size_of::<Pass>() as u32)
+    {
+        gpu.keep(program);
+    }
 }
 
 struct Layer {
