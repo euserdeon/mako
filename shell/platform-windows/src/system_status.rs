@@ -69,7 +69,7 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
@@ -107,12 +107,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
-use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
 use crate::probe_dwm_visual::capture_log;
-use crate::tracker::to_wide_null;
+use crate::system_tray::ScopedComGuard;
+use crate::tracker::{ComStaGuard, to_wide_null};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
@@ -403,20 +404,22 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
                             )
                         } == 0
                             && !data_ptr.is_null()
-                            && data_size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
                         {
-                            let conn = unsafe { &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES) };
-                            let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
-                                .min(conn.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
-                            let ssid = String::from_utf8_lossy(
-                                &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
-                            )
-                            .trim()
-                            .to_string();
-                            let signal_pct =
-                                conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                            status.kind = NetworkKind::Wifi { ssid, signal_pct };
-                            // SAFETY: Buffer allocated by `WlanQueryInterface`.
+                            if data_size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                                // SAFETY: The buffer holds all of the structure.
+                                let conn =
+                                    unsafe { &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES) };
+                                let about = &conn.wlanAssociationAttributes;
+                                let ssid_len = (about.dot11Ssid.uSSIDLength as usize)
+                                    .min(about.dot11Ssid.ucSSID.len());
+                                let ssid =
+                                    String::from_utf8_lossy(&about.dot11Ssid.ucSSID[..ssid_len])
+                                        .trim()
+                                        .to_string();
+                                let signal_pct = about.wlanSignalQuality.min(100) as u8;
+                                status.kind = NetworkKind::Wifi { ssid, signal_pct };
+                            }
+                            // SAFETY: Buffer allocated by `WlanQueryInterface`, whatever its size.
                             unsafe { WlanFreeMemory(data_ptr) };
                         }
                     }
@@ -677,13 +680,18 @@ pub fn set_dnd_enabled(dnd_on: bool) {
 // Core Audio Volume, Mute & Output Devices
 // ---------------------------------------------------------------------------
 
-fn ensure_com_init() {
-    // SAFETY: Idempotent per-thread COM initialization.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+/// A string COM made for its caller, who has to free it.
+fn take_com_string(made: PWSTR) -> String {
+    // SAFETY: A terminated string of ours, read before it is freed, and freed once.
+    unsafe {
+        let string = made.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(made.0.cast()));
+        string
+    }
 }
 
 pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     // SAFETY: Standard Core Audio `MMDeviceEnumerator` COM activation.
     let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
@@ -696,9 +704,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
     let mut default_id = String::new();
 
     if let Ok(default_dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
-        if let Ok(id_pwstr) = unsafe { default_dev.GetId() } {
-            default_id = unsafe { id_pwstr.to_string().unwrap_or_default() };
-        }
+        default_id = unsafe { default_dev.GetId() }.map(take_com_string).unwrap_or_default();
         if let Ok(ep_vol) = unsafe { default_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         {
             if let Ok(scalar) = unsafe { ep_vol.GetMasterVolumeLevelScalar() } {
@@ -716,8 +722,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
     {
         for i in 0..count.min(8) {
             if let Ok(dev) = unsafe { collection.Item(i) } {
-                let id = unsafe { dev.GetId().ok().and_then(|p| p.to_string().ok()) }
-                    .unwrap_or_default();
+                let id = unsafe { dev.GetId() }.map(take_com_string).unwrap_or_default();
                 let mut name = String::new();
                 if let Ok(store) = unsafe { dev.OpenPropertyStore(STGM_READ) }
                     && let Ok(mut pv) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }
@@ -741,7 +746,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
 }
 
 pub fn set_master_volume(percent: u8) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     let scalar = (f32::from(percent.min(100)) / 100.0).clamp(0.0, 1.0);
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -756,7 +761,7 @@ pub fn set_master_volume(percent: u8) {
 }
 
 pub fn set_master_mute(muted: bool) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
         && let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
@@ -1389,9 +1394,8 @@ fn decode_media_cover(encoded: &[u8]) -> Option<IconBitmap> {
 
 /// An encoded picture as a square, premultiplied bitmap.
 pub(crate) fn decode_picture(encoded: &[u8]) -> Option<IconBitmap> {
-    // WIC needs COM on this thread; harmless when it is already initialised.
-    // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    // WIC needs COM on this thread, which may have none, or the other kind.
+    let _com = ScopedComGuard::init();
     let fitted =
         crate::finder_fs::decode_wic_bytes_scaled(encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
             .ok()?;
@@ -3390,11 +3394,9 @@ impl SystemStatusWorker {
             .name("mako-sys-status".to_string())
             .stack_size(512 * 1024)
             .spawn(move || {
-                // SAFETY: Initialize this worker thread in the Multi-Threaded Apartment so WinRT
-                // `IAsyncOperation::join()` NEVER deadlocks with the UI thread's STA message pump.
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                // This worker is in the Multi-Threaded Apartment so WinRT `IAsyncOperation::join()`
+                // NEVER deadlocks with the UI thread's STA message pump.
+                let _com = ScopedComGuard::init();
                 loop {
                     let (do_basic, do_net_scan, do_cc, do_spot) = {
                         let Ok(mut guard) = bg.jobs.lock() else {
@@ -3603,6 +3605,21 @@ mod context_probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_is_as_it_was_on_a_thread_that_asked_for_the_sound_or_a_picture() {
+        std::thread::spawn(|| {
+            let _ = query_audio_state();
+            let _ = decode_picture(&[]);
+            // SAFETY: Ended below, on this same thread.
+            let other_kind = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert_eq!(other_kind, windows::Win32::Foundation::S_OK, "nothing was left begun");
+            // SAFETY: As above.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .expect("the thread went well");
+    }
 
     #[test]
     fn each_bar_follows_the_window_in_front_on_its_own_display() {
