@@ -9,6 +9,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
 use shell_core::i18n::{active_language, fill, finder_strings, ui_strings};
@@ -191,16 +192,33 @@ pub(crate) type MenuCapture = Arc<OnceLock<Option<CaptureSource>>>;
 /// Starts it on a thread of its own, as that takes longer than a frame.
 pub(crate) fn start_menu_capture(ctx: &DCompContext) -> MenuCapture {
     let capture = MenuCapture::default();
-    if let Some(adapter) = menu_adapter(ctx) {
-        let into = Arc::clone(&capture);
-        let _ = std::thread::Builder::new()
+    let into = Arc::clone(&capture);
+    let started = menu_adapter(ctx).is_some_and(|adapter| {
+        std::thread::Builder::new()
             .name("mako-menu-capture".into())
             .spawn(move || {
                 crate::glass_menu::prewarm_shader();
                 let _ = into.set(CaptureSource::for_menus(adapter));
-            });
+            })
+            .is_ok()
+    });
+    if !started {
+        // There will be none, and nobody is to wait for it.
+        let _ = capture.set(None);
     }
     capture
+}
+
+/// How long the first menu waits for a capture that was started for it, which takes some 80 ms.
+const CAPTURE_STARTS_WITHIN: Duration = Duration::from_millis(250);
+
+/// The capture, once it is there.
+pub(crate) fn wait_for_menu_capture(capture: &MenuCapture) -> Option<CaptureSource> {
+    let until = Instant::now() + CAPTURE_STARTS_WITHIN;
+    while capture.get().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    capture.get().cloned().flatten()
 }
 
 #[derive(Default)]
