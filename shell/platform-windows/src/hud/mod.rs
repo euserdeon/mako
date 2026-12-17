@@ -64,8 +64,8 @@ use self::key_hook::{HudKeyAction, VolumeKeyHook};
 use self::render::{HudLayout, above_dock, hud_morph_frame, paint_hud_overlay, paint_media_hud_overlay};
 
 const HOLD_TIMER_ID: usize = 1;
-/// Goes off once nothing was shown for `RESTS_AFTER_MS`: its window goes then, and the device it is
-/// drawn with, which costs 16 threads and as many MB.
+/// Goes off once nothing was shown for `RESTS_AFTER_MS`: its window goes then, with its surface and
+/// its place in the capture.
 const REST_TIMER_ID: usize = 2;
 const RESTS_AFTER_MS: u32 = 60_000;
 const WM_HUD_COMMAND: u32 = WM_APP + 60;
