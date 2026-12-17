@@ -21,7 +21,9 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{
+    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
@@ -970,6 +972,14 @@ impl MenuShader {
 
     pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
         self.surface.waitable_handle()
+    }
+
+    /// Whether its window is on the screen. One that is kept for the next time, hidden, needs none
+    /// of what changes behind it: the capture follows the desktop for whoever does.
+    pub(crate) fn set_seen(&self, seen: bool) {
+        if let Some(capture) = &self.capture {
+            capture.set_pace(if seen { CapturePace::Live } else { CapturePace::Asleep });
+        }
     }
 
     pub(super) fn capture_source(&self) -> Option<CaptureSource> {

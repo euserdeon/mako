@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -42,10 +44,41 @@ impl DCompContext {
         Self::on_adapter(None)
     }
 
-    pub(crate) fn for_dock(rect: ScreenRect) -> Option<Self> {
-        crate::dock_capture::adapter_for_rect(rect)
-            .and_then(|adapter| Self::on_adapter(Some(&adapter)))
-            .or_else(Self::new)
+    /// The one the Docks are drawn with, on the adapter `rect` is shown by. All of them are drawn
+    /// on one thread, and share it: a device of their own costs each 16 threads of the driver's,
+    /// 570 handles and 17 MB.
+    pub(crate) fn for_dock(rect: ScreenRect) -> Option<Rc<Self>> {
+        thread_local! {
+            static SHARED: RefCell<Vec<Weak<DCompContext>>> = const { RefCell::new(Vec::new()) };
+        }
+        let adapter = crate::dock_capture::adapter_for_rect(rect);
+        let wanted = adapter.as_ref().and_then(adapter_id);
+        SHARED.with_borrow_mut(|shared| {
+            shared.retain(|one| one.strong_count() > 0);
+            let there = shared
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|one| wanted.is_some() && one.adapter_id() == wanted && one.works());
+            there.or_else(|| {
+                let made = adapter
+                    .and_then(|adapter| Self::on_adapter(Some(&adapter)))
+                    .or_else(Self::new)
+                    .map(Rc::new)?;
+                shared.push(Rc::downgrade(&made));
+                Some(made)
+            })
+        })
+    }
+
+    fn adapter_id(&self) -> Option<(u32, i32)> {
+        // SAFETY: Plain query of a live device.
+        adapter_id(&unsafe { self.dxgi_device().ok()?.GetAdapter() }.ok()?)
+    }
+
+    /// Whether the driver still has it: one that was reset or updated takes its devices along.
+    fn works(&self) -> bool {
+        // SAFETY: Plain query of a live device.
+        unsafe { self._device.GetDeviceRemovedReason() }.is_ok()
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
@@ -200,6 +233,13 @@ impl DCompContext {
     }
 }
 
+/// Which adapter it is, for as long as Windows runs.
+fn adapter_id(adapter: &IDXGIAdapter) -> Option<(u32, i32)> {
+    // SAFETY: Reads the description of a live adapter.
+    let about = unsafe { adapter.GetDesc() }.ok()?;
+    Some((about.AdapterLuid.LowPart, about.AdapterLuid.HighPart))
+}
+
 /// Per-window DirectComposition Flip-Model surface (`DXGI_FORMAT_B8G8R8A8_UNORM` premultiplied).
 pub struct DCompWindowSurface {
     context: ID3D11DeviceContext,
@@ -301,5 +341,24 @@ impl Drop for DCompWindowSurface {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_docks_of_one_adapter_share_a_device_for_as_long_as_one_is_there() {
+        let place = ScreenRect::new(0, 0, 64, 64);
+        let Some(first) = DCompContext::for_dock(place) else {
+            return;
+        };
+        let second = DCompContext::for_dock(place).expect("as the first");
+        assert!(Rc::ptr_eq(&first, &second));
+        let gone = Rc::downgrade(&first);
+        drop((first, second));
+        assert!(gone.upgrade().is_none(), "nothing else holds it");
+        assert!(DCompContext::for_dock(place).is_some(), "and the next one gets another");
     }
 }

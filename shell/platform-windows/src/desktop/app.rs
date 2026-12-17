@@ -25,7 +25,7 @@ use shell_core::{
 };
 use shell_ipc::{DesktopMessage, FinderMessage};
 use shell_ports::{FilesystemPort, FontSourcePort, PortError};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
@@ -1182,6 +1182,7 @@ fn follow_parent(pid: u32) {
             unsafe {
                 if let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
                     WaitForSingleObject(parent, INFINITE);
+                    let _ = CloseHandle(parent);
                 }
                 let _ = PostMessageW(
                     Some(HWND(hub as *mut std::ffi::c_void)),
