@@ -52,7 +52,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
@@ -209,8 +209,10 @@ impl SnapshotCache {
 ///
 /// SAFETY INVARIANT (B4): `FrameArrived` runs on the WinRT threadpool and ONLY sets
 /// `ready: AtomicBool` + signals `WakeEvent`. All D3D11/FramePool calls happen exclusively
-/// on the `mako-win-anim` STA thread.
+/// on the `mako-win-anim` STA thread, but for closing the capture of a window (`close_apart`).
 pub(crate) struct PendingWgcSession {
+    /// The window it is of, or 0 for something of Mako's own.
+    window: isize,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
@@ -229,7 +231,9 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        Self::start_for_item(winrt_device, &item, 1, wake)
+        let mut session = Self::start_for_item(winrt_device, &item, 1, wake)?;
+        session.window = hwnd.0 as isize;
+        Ok(session)
     }
 
     /// Of a window whose frame is taken with `take_settled_frame`: with room for one buffer only,
@@ -240,7 +244,9 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        Self::start_for_item(winrt_device, &item, 2, wake)
+        let mut session = Self::start_for_item(winrt_device, &item, 2, wake)?;
+        session.window = hwnd.0 as isize;
+        Ok(session)
     }
 
     pub(crate) fn start_for_visual(
@@ -293,6 +299,7 @@ impl PendingWgcSession {
             started_at: Instant::now(),
             held: std::cell::RefCell::new(None),
             _host: None,
+            window: 0,
         })
     }
 
@@ -330,9 +337,34 @@ impl Drop for PendingWgcSession {
         if let Some(frame) = self.held.get_mut().take() {
             let _ = frame.Close();
         }
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if self.window == 0 {
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        } else {
+            close_apart(self.window, &self.session, &self.pool);
+        }
     }
+}
+
+/// How long after a window is gone its capture is closed.
+const GONE_WINDOW_SETTLE: Duration = Duration::from_millis(400);
+
+/// Closes a window's capture on a thread of its own. Windows may take seconds over it, and when
+/// the window was destroyed a moment before it may never come back from it: the animations, and
+/// every click in the Dock that goes through them, must not wait for that.
+fn close_apart(window: isize, session: &GraphicsCaptureSession, pool: &Direct3D11CaptureFramePool) {
+    let (session, pool) = (session.clone(), pool.clone());
+    let close = move || {
+        // No apartment of its own: these belong to none, and the process always has one to use.
+        // SAFETY: Read-only window state query.
+        if !unsafe { IsWindow(Some(HWND(window as *mut c_void))) }.as_bool() {
+            std::thread::sleep(GONE_WINDOW_SETTLE);
+        }
+        let _ = session.Close();
+        let _ = pool.Close();
+    };
+    // With no thread to be had they are let go of as they are, which ends them as well.
+    let _ = std::thread::Builder::new().name("mako-capture-close".into()).spawn(close);
 }
 
 /// What a live capture last saw of its window, and where the window was then (its rect and its
@@ -692,8 +724,7 @@ impl Drop for LiveWindowCapture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
         self.let_go();
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        close_apart(self.hwnd, &self.session, &self.pool);
     }
 }
 

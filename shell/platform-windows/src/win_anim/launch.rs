@@ -181,6 +181,7 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
             watch: HoldWatch::Launch,
             bounds: work,
             deadline: now + COVER_WAIT,
+            enabled: true,
         }),
     });
     // SAFETY: Read-only visibility query.

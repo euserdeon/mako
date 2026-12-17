@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32_FLOAT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
@@ -298,6 +299,9 @@ pub(crate) struct Hold {
     pub(crate) bounds: ScreenRect,
     /// Dropped here if the window has done nothing (the click was not a minimize or close).
     pub(crate) deadline: Instant,
+    /// Whether the window took input when the hold began. One that stops taking it has a
+    /// question up ("save the changes?"), which the held picture must not cover.
+    pub(crate) enabled: bool,
 }
 
 /// What a held window did since the last frame.
@@ -315,6 +319,7 @@ pub(crate) fn hold_outcome(
     now: Instant,
     iconic: bool,
     gone: bool,
+    asks: bool,
     bounds: Option<ScreenRect>,
 ) -> HoldOutcome {
     if hold.watch == HoldWatch::Launch {
@@ -332,9 +337,9 @@ pub(crate) fn hold_outcome(
         return HoldOutcome::Closed;
     }
     // The window did the other thing (it closed while a minimize was awaited, or the
-    // reverse), moved or resized, or did nothing in time: let it go.
+    // reverse), moved or resized, asks something, or did nothing in time: let it go.
     let moved = bounds.is_some_and(|b| b != hold.bounds);
-    if iconic || gone || moved || now >= hold.deadline {
+    if iconic || gone || moved || asks || now >= hold.deadline {
         return HoldOutcome::Drop;
     }
     HoldOutcome::Wait
@@ -1789,7 +1794,9 @@ impl OverlayRenderer {
                     || !unsafe { IsWindowVisible(hwnd) }.as_bool()
                     || is_window_cloaked(hwnd);
                 let bounds = if alive { extended_frame_bounds(hwnd) } else { None };
-                let outcome = hold_outcome(&hold, now, iconic, gone, bounds);
+                // SAFETY: Read-only state query.
+                let asks = hold.enabled && alive && !unsafe { IsWindowEnabled(hwnd) }.as_bool();
+                let outcome = hold_outcome(&hold, now, iconic, gone, asks, bounds);
                 match outcome {
                     HoldOutcome::Wait => {}
                     HoldOutcome::Drop => {
@@ -3188,6 +3195,7 @@ mod tests {
             watch: HoldWatch::Launch,
             bounds: overlay,
             deadline: now + Duration::from_secs(1),
+            enabled: true,
         });
         let pixels_hold = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.5, now);
         assert!(
@@ -3286,6 +3294,7 @@ mod tests {
                 watch: HoldWatch::Launch,
                 bounds,
                 deadline: now + Duration::from_secs(1),
+                enabled: true,
             }),
         };
 
@@ -3391,6 +3400,7 @@ mod hold_tests {
             watch,
             bounds: ScreenRect::new(10, 20, 800, 600),
             deadline: now + Duration::from_millis(150),
+            enabled: true,
         }
     }
 
@@ -3399,14 +3409,14 @@ mod hold_tests {
         let now = Instant::now();
         let cover = hold(HoldWatch::Launch, now);
         // The window it waits for is hidden ("gone"), elsewhere, or not even known: it waits.
-        assert_eq!(hold_outcome(&cover, now, false, true, None), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&cover, now, false, true, false, None), HoldOutcome::Wait);
         assert_eq!(
-            hold_outcome(&cover, now, false, true, Some(ScreenRect::new(0, 0, 50, 50))),
+            hold_outcome(&cover, now, false, true, false, Some(ScreenRect::new(0, 0, 50, 50))),
             HoldOutcome::Wait
         );
-        assert_eq!(hold_outcome(&cover, now, true, false, None), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&cover, now, true, false, false, None), HoldOutcome::Wait);
         assert_eq!(
-            hold_outcome(&cover, cover.deadline, false, true, None),
+            hold_outcome(&cover, cover.deadline, false, true, false, None),
             HoldOutcome::Drop
         );
     }
@@ -3416,24 +3426,28 @@ mod hold_tests {
         let now = Instant::now();
         let b = Some(ScreenRect::new(10, 20, 800, 600));
         let either = hold(HoldWatch::Either, now);
-        assert_eq!(hold_outcome(&either, now, false, false, b), HoldOutcome::Wait);
-        assert_eq!(hold_outcome(&either, now, true, false, b), HoldOutcome::Minimized);
-        assert_eq!(hold_outcome(&either, now, false, true, None), HoldOutcome::Closed);
+        assert_eq!(hold_outcome(&either, now, false, false, false, b), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&either, now, true, false, false, b), HoldOutcome::Minimized);
+        assert_eq!(hold_outcome(&either, now, false, true, false, None), HoldOutcome::Closed);
         // Maximized or dragged: let go at once, the window is changing under the frame.
         let moved = Some(ScreenRect::new(0, 0, 1920, 1032));
-        assert_eq!(hold_outcome(&either, now, false, false, moved), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&either, now, false, false, false, moved), HoldOutcome::Drop);
         // Nothing happened: let go at the deadline.
         let late = now + Duration::from_millis(151);
-        assert_eq!(hold_outcome(&either, late, false, false, b), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&either, late, false, false, false, b), HoldOutcome::Drop);
     }
 
     #[test]
     fn a_known_button_only_waits_for_its_own_action() {
         let now = Instant::now();
         let min = hold(HoldWatch::Minimize, now);
-        assert_eq!(hold_outcome(&min, now, false, true, None), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&min, now, false, true, false, None), HoldOutcome::Drop);
         let close = hold(HoldWatch::Close, now);
-        assert_eq!(hold_outcome(&close, now, true, false, None), HoldOutcome::Drop);
-        assert_eq!(hold_outcome(&close, now, false, true, None), HoldOutcome::Closed);
+        // It asks something first: the question is not to be covered. Gone is gone all the same.
+        let there = Some(close.bounds);
+        assert_eq!(hold_outcome(&close, now, false, false, true, there), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&close, now, false, true, true, None), HoldOutcome::Closed);
+        assert_eq!(hold_outcome(&close, now, true, false, false, None), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&close, now, false, true, false, None), HoldOutcome::Closed);
     }
 }

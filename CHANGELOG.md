@@ -108,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Fixed
 
+- **Closing a window with a marble or from the Dock** no longer blinks: it was gone for a moment, with its marbles left behind, before its animation began.
+- **A window that closes behind others** goes quietly, where its animation used to come out over them.
+- **A click in the Dock always does what it is for:** should the window animations get stuck, the Dock goes on without them, and a window closing can no longer get them stuck.
 - **An app with its video floating (Picture-in-Picture):** the Dock and `Alt+Tab` bring its window forward again, where the little one was taken for it.
 - **Windows that open under the menu bar,** or above the display, glide down below it. Only the ones let go of there by hand did.
 - **Menus of the desktop and Finder:** the first one shows its glass at once. The wallpaper behind it was only read as that menu opened, which took seconds with a large picture: it is read as Mako starts now, from the copy Windows keeps of it.

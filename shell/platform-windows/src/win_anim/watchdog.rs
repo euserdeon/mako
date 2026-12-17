@@ -35,7 +35,8 @@ struct Shared {
     /// transition (Dekker `SeqCst` handshake with `busy_since`).
     parked: AtomicBool,
     overlay: AtomicIsize,
-    fired: AtomicBool,
+    /// The worker is stuck. The Dock looks at it too, to do without the worker meanwhile.
+    fired: Arc<AtomicBool>,
     #[cfg(test)]
     unparks: AtomicU64,
 }
@@ -46,14 +47,14 @@ pub(super) struct Watchdog {
 }
 
 impl Watchdog {
-    pub(super) fn start(overlay: HWND) -> Self {
+    pub(super) fn start(overlay: HWND, fired: Arc<AtomicBool>) -> Self {
         let shared = Arc::new(Shared {
             base: Instant::now(),
             busy_since: AtomicU64::new(0),
             busy_epoch: AtomicU64::new(0),
             parked: AtomicBool::new(false),
             overlay: AtomicIsize::new(overlay.0 as isize),
-            fired: AtomicBool::new(false),
+            fired,
             #[cfg(test)]
             unparks: AtomicU64::new(0),
         });
@@ -158,7 +159,7 @@ mod tests {
     #[test]
     fn a_stuck_round_is_reported_once_and_a_quick_one_never() {
         // A window handle that is not a window: hiding it does nothing.
-        let dog = Watchdog::start(HWND(std::ptr::null_mut::<c_void>().wrapping_add(1)));
+        let dog = Watchdog::start(HWND(std::ptr::null_mut::<c_void>().wrapping_add(1)), Arc::default());
         dog.busy();
         dog.idle();
         thread::sleep(STALL_AFTER + CHECK_EVERY);
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn rapid_frames_unpark_watchdog_at_most_once_per_burst() {
-        let dog = Watchdog::start(HWND(std::ptr::null_mut::<c_void>().wrapping_add(1)));
+        let dog = Watchdog::start(HWND(std::ptr::null_mut::<c_void>().wrapping_add(1)), Arc::default());
         // Let the watchdog thread park initially.
         thread::sleep(Duration::from_millis(30));
         for _ in 0..120 {

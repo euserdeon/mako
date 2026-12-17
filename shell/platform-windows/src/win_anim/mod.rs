@@ -22,7 +22,7 @@ mod renderer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     WaitForSingleObject,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MWMO_INPUTAVAILABLE,
@@ -585,6 +586,8 @@ struct WorkerHandle {
     queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
     wake: Arc<WakeEvent>,
     cached_hwnds: Arc<RwLock<HashSet<isize>>>,
+    /// Set by the watchdog while the worker does not come back from something.
+    stuck: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -661,9 +664,15 @@ impl WindowAnimator {
         }
     }
 
+    /// The worker, if it answers. While it is stuck, what is asked of windows is done with no
+    /// animation: a click in the Dock always does what it is for.
+    fn awake(&self) -> Option<&WorkerHandle> {
+        self.worker.as_ref().filter(|worker| !worker.stuck.load(Ordering::Acquire))
+    }
+
     /// Maximizes a window, or restores it, with its animation: `on_zoom` is what does it.
     pub fn start_zoom(&self, win_id: WindowId, on_zoom: Box<dyn FnOnce() + Send>) {
-        match &self.worker {
+        match self.awake() {
             Some(worker) => worker.send(WorkerCmd::Zoom {
                 hwnd: win_id.0 as isize,
                 on_zoom,
@@ -710,7 +719,7 @@ impl WindowAnimator {
             on_minimize();
             return false;
         }
-        let Some(worker) = &self.worker else {
+        let Some(worker) = self.awake() else {
             on_minimize();
             return false;
         };
@@ -735,7 +744,7 @@ impl WindowAnimator {
         if !self.settings.genie_active() {
             return false;
         }
-        let Some(worker) = &self.worker else {
+        let Some(worker) = self.awake() else {
             return false;
         };
         let raw = win_id.0 as isize;
@@ -762,11 +771,11 @@ impl WindowAnimator {
         true
     }
 
-    /// Pre-captures a window before `WM_CLOSE` from the Dock context menu without prematurely
-    /// animating (safe if the app shows a "Save changes?" prompt).
+    /// Closes a window from a marble or the Dock: its picture goes over it before `on_close`, held
+    /// until it is gone (and let go of at once if the app asks whether to save).
     pub fn notify_dock_close(&self, win_id: WindowId, on_close: Box<dyn FnOnce() + Send>) {
         if self.settings.top_scale_active()
-            && let Some(worker) = &self.worker
+            && let Some(worker) = self.awake()
         {
             worker.send(WorkerCmd::DockPreCaptureClose {
                 hwnd: win_id.0 as isize,
@@ -786,7 +795,7 @@ impl WindowAnimator {
         if !self.settings.top_scale_active() {
             return false;
         }
-        let Some(worker) = &self.worker else {
+        let Some(worker) = self.awake() else {
             return false;
         };
         let restore_signal = Arc::new(AtomicU8::new(RESTORE_SIGNAL_PENDING));
@@ -827,11 +836,13 @@ fn spawn_worker(
     let wake_t = Arc::clone(&wake);
     let queue_t = Arc::clone(&queue);
     let cached_t = Arc::clone(&cached_hwnds);
+    let stuck = Arc::new(AtomicBool::new(false));
+    let stuck_t = Arc::clone(&stuck);
 
     let thread = thread::Builder::new()
         .name("mako-win-anim".into())
         .spawn(move || {
-            worker_main(targets, initial_settings, wake_t, queue_t, cached_t);
+            worker_main(targets, initial_settings, wake_t, queue_t, cached_t, stuck_t);
         })
         .ok()?;
 
@@ -839,6 +850,7 @@ fn spawn_worker(
         queue,
         wake,
         cached_hwnds,
+        stuck,
         thread: Some(thread),
     })
 }
@@ -906,6 +918,7 @@ fn worker_main(
     wake: Arc<WakeEvent>,
     queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
     cached_hwnds: Arc<RwLock<HashSet<isize>>>,
+    stuck: Arc<AtomicBool>,
 ) {
     // STRICT LIFO DROP ORDER (B4): `_ro` and `_dq` are declared FIRST so every D3D11/WinRT/DComp
     // object is dropped cleanly BEFORE `DispatcherQueue` shutdown and `RoUninitialize`.
@@ -924,7 +937,7 @@ fn worker_main(
         capture_log("genie: worker exit: overlay renderer unavailable");
         return;
     };
-    let watchdog = watchdog::Watchdog::start(renderer.overlay_hwnd());
+    let watchdog = watchdog::Watchdog::start(renderer.overlay_hwnd(), stuck);
     let Ok(dxgi_dev) = renderer.dcomp().dxgi_device() else {
         capture_log("genie: worker exit: no DXGI device");
         return;
@@ -1222,16 +1235,40 @@ fn worker_main(
                     hwnd: raw,
                     on_close,
                 } => {
-                    handle_dock_close(
-                        raw,
-                        on_close,
-                        &winrt_device,
-                        &wake,
-                        &mut registry,
-                        &mut cache,
-                        &mut renderer,
-                        &mut in_flight,
-                    );
+                    // As on a close button of the window's own: its picture is over it before it
+                    // is told to close, and it is never seen gone with nothing in its place.
+                    if can_close_under_picture(raw, &mut registry)
+                        && caption_hold(
+                            raw,
+                            Some(caption::CaptionButton::Close),
+                            KEY_CAPTURE_WAIT,
+                            settings,
+                            &targets,
+                            &winrt_device,
+                            &wake,
+                            &mut registry,
+                            &mut cache,
+                            &cached_hwnds,
+                            &mut in_flight,
+                            live.as_ref().filter(|cap| cap.hwnd == raw),
+                            &mut renderer,
+                        )
+                    {
+                        on_close();
+                        next_frame_at = Some(Instant::now() + frame_period);
+                        force_immediate_frame = false;
+                    } else {
+                        handle_dock_close(
+                            raw,
+                            on_close,
+                            &winrt_device,
+                            &wake,
+                            &mut registry,
+                            &mut cache,
+                            &mut renderer,
+                            &mut in_flight,
+                        );
+                    }
                 }
             }
         }
@@ -1303,7 +1340,21 @@ fn worker_main(
         {
             save_live_look(cap, &mut cache, &cached_hwnds, &renderer);
         }
+        // Anything that may have put one window over another, or is about a window known of.
+        let mut order_changed = hook_events.iter().any(|ev| match *ev {
+            HookEvent::CaptureStart(_) | HookEvent::MoveSizeStart(_) => false,
+            HookEvent::Show(raw)
+            | HookEvent::Hide(raw)
+            | HookEvent::Cloaked(raw)
+            | HookEvent::Uncloaked(raw)
+            | HookEvent::Destroy(raw) => registry.contains(raw),
+            _ => true,
+        });
         for ev in hook_events.drain(..) {
+            let shown = match ev {
+                HookEvent::Show(raw) | HookEvent::Uncloaked(raw) => Some(raw),
+                _ => None,
+            };
             handle_hook_event(
                 ev,
                 settings,
@@ -1325,6 +1376,7 @@ fn worker_main(
                 &mut batch_hides,
                 &mut force_immediate_frame,
             );
+            order_changed |= shown.is_some_and(|raw| registry.contains(raw));
         }
 
         let now = Instant::now();
@@ -1344,6 +1396,10 @@ fn worker_main(
             let Some(meta) = registry.check_hide_for_provisional_close(raw, now) else {
                 continue;
             };
+            // Closed behind other windows: its picture would come out over them.
+            if meta.covered {
+                continue;
+            }
             let Some(snap) = cache.get(raw) else {
                 continue;
             };
@@ -1383,6 +1439,11 @@ fn worker_main(
                 hold: None,
             });
             force_immediate_frame = true;
+        }
+
+        // 4c. Only now: the windows that went above were judged by what was over them until then.
+        if order_changed {
+            registry.look_at_order();
         }
 
         // 5. Process deferred foreground snapshot settle (120 ms after focus change).
@@ -1765,6 +1826,7 @@ fn zoom_under_picture(
             watch: HoldWatch::Zoom,
             bounds: now_at,
             deadline: now + ZOOM_ANSWER,
+            enabled: true,
         }),
     });
     shown.map_or(ZoomPicture::Never, ZoomPicture::Shown)
@@ -2281,6 +2343,8 @@ fn start_caption_hold(
             watch,
             bounds: src,
             deadline: now + hold_for,
+            // SAFETY: Read-only state query.
+            enabled: unsafe { IsWindowEnabled(hwnd) }.as_bool(),
         }),
     });
     capture_log(&format!(
@@ -2348,6 +2412,20 @@ fn handle_dock_restore(
         hold: None,
     });
     *force_immediate_frame = true;
+}
+
+/// Whether a window told to close from outside it (a marble, the Dock) may have its picture put
+/// over it first: it is on screen with nothing over it, which the picture would hide.
+fn can_close_under_picture(raw: isize, registry: &mut KnownWindowRegistry) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Read-only window state queries.
+    let shown = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    shown
+        && registry.refresh_if_eligible(hwnd).is_some()
+        && extended_frame_bounds(hwnd).is_some_and(|rect| {
+            !is_fullscreen_or_game(hwnd, rect, monitor_bounds_for_hwnd(hwnd))
+                && !covered_by_app_window(hwnd, rect, registry)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2645,7 +2723,7 @@ fn handle_hook_event(
                 return;
             };
             sync_cached_hwnd_set(cached_hwnds, cache);
-            if !settings.top_scale_active() {
+            if !settings.top_scale_active() || meta.covered {
                 return;
             }
             let bounds = if !meta.extended_bounds.is_empty() {
@@ -3806,8 +3884,6 @@ fn activation_target(
 /// Whether an app window stacked above `hwnd` (always-on-top ones aside) covers a noticeable
 /// part of it.
 fn covered_by_app_window(hwnd: HWND, ext_rc: ScreenRect, registry: &mut KnownWindowRegistry) -> bool {
-    let area = i64::from(ext_rc.width) * i64::from(ext_rc.height);
-    let noticeable = (area / 50).max(48 * 48);
     // SAFETY: Read-only z-order walk.
     let mut above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
     for _ in 0..512 {
@@ -3823,7 +3899,7 @@ fn covered_by_app_window(hwnd: HWND, ext_rc: ScreenRect, registry: &mut KnownWin
         if candidate
             && registry.refresh_if_eligible(other).is_some()
             && let Some(rc) = extended_frame_bounds(other)
-            && overlap_area(ext_rc, rc) >= noticeable
+            && hooks::covers(rc, ext_rc)
         {
             return true;
         }
@@ -3838,10 +3914,9 @@ fn covered_by_app_window(hwnd: HWND, ext_rc: ScreenRect, registry: &mut KnownWin
 fn was_behind(before: HWND, ext_rc: ScreenRect) -> bool {
     // SAFETY: Read-only state queries; a window that is gone answers no.
     let there = unsafe { IsWindowVisible(before).as_bool() && !IsIconic(before).as_bool() };
-    let area = i64::from(ext_rc.width) * i64::from(ext_rc.height);
     there
         && !is_window_cloaked(before)
-        && extended_frame_bounds(before).is_some_and(|rc| overlap_area(ext_rc, rc) >= (area / 50).max(48 * 48))
+        && extended_frame_bounds(before).is_some_and(|rc| hooks::covers(rc, ext_rc))
 }
 
 fn overlap_area(a: ScreenRect, b: ScreenRect) -> i64 {
@@ -3864,6 +3939,39 @@ fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &Snap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_dock_asks_is_done_while_the_worker_is_stuck() {
+        let stuck = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut animator = WindowAnimator::new(DockIconTargets::default());
+        animator.settings = WindowAnimationSettings::default();
+        animator.worker = Some(WorkerHandle {
+            queue: Arc::clone(&queue),
+            wake: Arc::new(WakeEvent::new().unwrap()),
+            cached_hwnds: Arc::default(),
+            stuck: Arc::clone(&stuck),
+            thread: None,
+        });
+        let (done, told) = std::sync::mpsc::channel();
+        let ask = |animator: &WindowAnimator| {
+            let [close, zoom, minimize] = std::array::from_fn(|_| done.clone());
+            let id = WindowId(0x10);
+            animator.notify_dock_close(id, Box::new(move || close.send("close").unwrap()));
+            animator.start_zoom(id, Box::new(move || zoom.send("zoom").unwrap()));
+            let to = ScreenRect::new(0, 0, 10, 10);
+            animator.start_dock_minimize(id, to, Box::new(move || minimize.send("minimize").unwrap()));
+            animator.try_start_dock_activate(id, DockLaunchTrace::begin())
+        };
+        assert!(ask(&animator), "the worker takes it");
+        assert!(told.try_recv().is_err(), "and does it in its own time");
+        assert_eq!(queue.lock().unwrap().len(), 4);
+
+        stuck.store(true, Ordering::Release);
+        assert!(!ask(&animator), "left to the Dock");
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), ["close", "zoom", "minimize"]);
+        assert_eq!(queue.lock().unwrap().len(), 4, "nothing more for a worker that is not there");
+    }
 
     #[test]
     fn a_window_goes_into_its_own_icon_then_its_apps_then_the_dock() {
