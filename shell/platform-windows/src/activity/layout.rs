@@ -682,8 +682,9 @@ impl Layout {
             out.push(Hit::InspectBtn);
         }
         out.push(Hit::MoreBtn);
-        out.push(Hit::Tab(ActivityTab::Cpu));
-        out.push(Hit::Tab(ActivityTab::Memory));
+        for tab in ActivityTab::ALL {
+            out.push(Hit::Tab(tab));
+        }
         out.push(Hit::SearchField);
         if !self.visible_rows.is_empty() {
             out.push(Hit::Row(0));

@@ -16,7 +16,7 @@ use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use shell_core::activity::{
     ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKind,
     SortDirection, SystemSummary, TelemetryHistory, format_bytes, format_cell, format_count,
-    format_cpu_percent, format_cpu_time, format_percent_two,
+    format_cpu_percent, format_cpu_time, format_duration_hm, format_percent_two, format_rate,
 };
 use shell_core::i18n::fill;
 use shell_core::{ActivityStrings, Appearance, IconBitmap};
@@ -281,16 +281,7 @@ impl Scene {
             dark,
             s,
         );
-        // Visually dim tabs that are not available yet (Energy, Disk, Network) per complete-system.
-        let veil = if dark {
-            with_alpha(0xFF_1F1F22, 0.54)
-        } else {
-            with_alpha(0xFF_F0F0F3, 0.54)
-        };
         for (tab, rect) in layout.tabs {
-            if !tab.is_ready() {
-                canvas.fill_rounded_rect(rect, rect.height * 0.5, veil);
-            }
             if view.keyboard_focus == Some(Hit::Tab(tab)) {
                 canvas.focus_ring(rect, rect.height * 0.5, with_alpha(palette.blue, 0.75), s);
             }
@@ -697,51 +688,18 @@ impl Scene {
         let sum = view.summary;
         let red = if dark { 0xFF_FF453A } else { 0xFF_E53935 };
         let blue = if dark { 0xFF_30A5FF } else { 0xFF_007AFF };
+        let green = if dark { 0xFF_30D158 } else { 0xFF_34C759 };
+        let amber = if dark { 0xFF_FF9F0A } else { 0xFF_FF9500 };
         let label_px = (Typography::FOOTNOTE * s).round();
+        let title_rect = RectF::new(
+            layout.footer_graph_area.x,
+            layout.footer.y + 6.0 * s,
+            layout.footer_graph_area.width,
+            14.0 * s,
+        );
 
         match view.prefs.tab {
-            ActivityTab::Memory => {
-                let left_rows = [
-                    (view.strings.footer_physical_memory, format_bytes(sum.physical_memory_bytes), palette.primary),
-                    (view.strings.footer_memory_used, format_bytes(sum.memory_used_bytes), palette.primary),
-                    (view.strings.footer_cached_files, format_bytes(sum.memory_cached_bytes), palette.secondary),
-                    (view.strings.footer_swap_used, format_bytes(sum.swap_used_bytes), palette.secondary),
-                ];
-                self.draw_stat_column(canvas, layout.footer_left, &left_rows, label_px, palette, s);
-
-                let right_rows = [
-                    (view.strings.footer_app_memory, format_bytes(sum.app_memory_bytes), palette.primary),
-                    (view.strings.footer_wired_memory, format_bytes(sum.wired_memory_bytes), palette.primary),
-                    (view.strings.footer_commit, format_bytes(sum.commit_total_bytes), palette.secondary),
-                ];
-                self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
-
-                let title_rect = RectF::new(
-                    layout.footer_graph_area.x,
-                    layout.footer.y + 6.0 * s,
-                    layout.footer_graph_area.width,
-                    14.0 * s,
-                );
-                self.text.draw_text_centered(
-                    canvas,
-                    view.strings.footer_memory_pressure,
-                    title_rect,
-                    FontFace::Semibold,
-                    (Typography::MICRO * s).round(),
-                    palette.secondary,
-                );
-                draw_memory_pressure_graph(
-                    canvas,
-                    layout.footer_graph_box,
-                    view.history.samples(),
-                    view.history.capacity(),
-                    sum.memory_pressure_pct,
-                    palette,
-                    dark,
-                    s,
-                );
-            }
-            _ => {
+            ActivityTab::Cpu => {
                 let left_rows = [
                     (view.strings.footer_system, format_percent_two(sum.cpu_system_pct), red),
                     (view.strings.footer_user, format_percent_two(sum.cpu_user_pct), blue),
@@ -755,12 +713,6 @@ impl Scene {
                 ];
                 self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
 
-                let title_rect = RectF::new(
-                    layout.footer_graph_area.x,
-                    layout.footer.y + 6.0 * s,
-                    layout.footer_graph_area.width,
-                    14.0 * s,
-                );
                 self.text.draw_text_centered(
                     canvas,
                     view.strings.footer_cpu_load,
@@ -780,6 +732,200 @@ impl Scene {
                     dark,
                     s,
                 );
+            }
+            ActivityTab::Memory => {
+                let left_rows = [
+                    (view.strings.footer_physical_memory, format_bytes(sum.physical_memory_bytes), palette.primary),
+                    (view.strings.footer_memory_used, format_bytes(sum.memory_used_bytes), palette.primary),
+                    (view.strings.footer_cached_files, format_bytes(sum.memory_cached_bytes), palette.secondary),
+                    (view.strings.footer_swap_used, format_bytes(sum.swap_used_bytes), palette.secondary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_left, &left_rows, label_px, palette, s);
+
+                let right_rows = [
+                    (view.strings.footer_app_memory, format_bytes(sum.app_memory_bytes), palette.primary),
+                    (view.strings.footer_wired_memory, format_bytes(sum.wired_memory_bytes), palette.primary),
+                    (view.strings.footer_commit, format_bytes(sum.commit_total_bytes), palette.secondary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
+
+                self.text.draw_text_centered(
+                    canvas,
+                    view.strings.footer_memory_pressure,
+                    title_rect,
+                    FontFace::Semibold,
+                    (Typography::MICRO * s).round(),
+                    palette.secondary,
+                );
+                draw_memory_pressure_graph(
+                    canvas,
+                    layout.footer_graph_box,
+                    view.history.samples(),
+                    view.history.capacity(),
+                    sum.memory_pressure_pct,
+                    palette,
+                    dark,
+                    s,
+                );
+            }
+            ActivityTab::Energy => {
+                let charge_str = sum
+                    .battery_percent
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| view.strings.power_desktop.to_string());
+                let source_str = if !sum.battery_present {
+                    view.strings.power_desktop
+                } else if sum.battery_charging {
+                    view.strings.power_charging
+                } else if sum.battery_plugged_in {
+                    view.strings.power_ac
+                } else {
+                    view.strings.power_battery
+                };
+                let left_rows = [
+                    (
+                        view.strings.footer_energy_impact,
+                        format_cpu_percent(sum.energy_impact_total),
+                        amber,
+                    ),
+                    (view.strings.footer_battery, charge_str, green),
+                    (view.strings.footer_power_source, source_str.to_string(), palette.primary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_left, &left_rows, label_px, palette, s);
+
+                let rem_str = sum
+                    .battery_remaining_secs
+                    .map(format_duration_hm)
+                    .unwrap_or_else(|| view.strings.kind_unknown.to_string());
+                let right_rows = [
+                    (view.strings.footer_time_remaining, rem_str, palette.primary),
+                    (
+                        view.strings.footer_processes,
+                        format_count(u64::from(sum.total_processes)),
+                        palette.primary,
+                    ),
+                ];
+                self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
+
+                self.text.draw_text_centered(
+                    canvas,
+                    view.strings.footer_energy_graph,
+                    title_rect,
+                    FontFace::Semibold,
+                    (Typography::MICRO * s).round(),
+                    palette.secondary,
+                );
+                draw_energy_impact_graph(
+                    canvas,
+                    layout.footer_graph_box,
+                    view.history.samples(),
+                    view.history.capacity(),
+                    amber,
+                    palette,
+                    dark,
+                    s,
+                );
+            }
+            ActivityTab::Disk => {
+                let left_rows = [
+                    (view.strings.footer_reads_in, format_count(sum.disk_reads_in), blue),
+                    (view.strings.footer_writes_out, format_count(sum.disk_writes_out), red),
+                    (view.strings.footer_data_read, format_bytes(sum.disk_data_read), palette.primary),
+                    (view.strings.footer_data_written, format_bytes(sum.disk_data_written), palette.primary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_left, &left_rows, label_px, palette, s);
+
+                let right_rows = [
+                    (view.strings.footer_reads_per_sec, format_count(sum.disk_reads_ops_per_sec), blue),
+                    (view.strings.footer_writes_per_sec, format_count(sum.disk_writes_ops_per_sec), red),
+                    (view.strings.footer_read_rate, format_rate(sum.disk_read_per_sec), palette.primary),
+                    (view.strings.footer_write_rate, format_rate(sum.disk_write_per_sec), palette.primary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
+
+                self.text.draw_text_centered(
+                    canvas,
+                    view.strings.footer_disk_activity,
+                    title_rect,
+                    FontFace::Semibold,
+                    (Typography::MICRO * s).round(),
+                    palette.secondary,
+                );
+                draw_dual_rate_graph(
+                    canvas,
+                    layout.footer_graph_box,
+                    view.history.samples(),
+                    view.history.capacity(),
+                    |sample| (sample.disk_read_per_sec, sample.disk_write_per_sec),
+                    blue,
+                    red,
+                    palette,
+                    dark,
+                    s,
+                );
+            }
+            ActivityTab::Network => {
+                let left_rows = [
+                    (view.strings.footer_packets_in, format_count(sum.net_packets_in), green),
+                    (view.strings.footer_packets_out, format_count(sum.net_packets_out), red),
+                    (view.strings.footer_data_received, format_bytes(sum.net_data_rcvd), palette.primary),
+                    (view.strings.footer_data_sent, format_bytes(sum.net_data_sent), palette.primary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_left, &left_rows, label_px, palette, s);
+
+                let right_rows = [
+                    (view.strings.footer_packets_in_sec, format_count(sum.net_packets_in_per_sec), green),
+                    (view.strings.footer_packets_out_sec, format_count(sum.net_packets_out_per_sec), red),
+                    (view.strings.footer_recv_rate, format_rate(sum.net_rcvd_per_sec), palette.primary),
+                    (view.strings.footer_sent_rate, format_rate(sum.net_sent_per_sec), palette.primary),
+                ];
+                self.draw_stat_column(canvas, layout.footer_right, &right_rows, label_px, palette, s);
+
+                self.text.draw_text_centered(
+                    canvas,
+                    view.strings.footer_network_graph,
+                    title_rect,
+                    FontFace::Semibold,
+                    (Typography::MICRO * s).round(),
+                    palette.secondary,
+                );
+                let graph_box = if sum.net_etw_active {
+                    layout.footer_graph_box
+                } else {
+                    RectF::new(
+                        layout.footer_graph_box.x,
+                        layout.footer_graph_box.y,
+                        layout.footer_graph_box.width,
+                        (layout.footer_graph_box.height - 13.0 * s).max(20.0),
+                    )
+                };
+                draw_dual_rate_graph(
+                    canvas,
+                    graph_box,
+                    view.history.samples(),
+                    view.history.capacity(),
+                    |sample| (sample.net_rcvd_per_sec, sample.net_sent_per_sec),
+                    green,
+                    red,
+                    palette,
+                    dark,
+                    s,
+                );
+                if !sum.net_etw_active {
+                    self.text.draw_text_centered(
+                        canvas,
+                        view.strings.footer_etw_hint,
+                        RectF::new(
+                            layout.footer_graph_area.x + 8.0 * s,
+                            graph_box.bottom() + 2.0 * s,
+                            layout.footer_graph_area.width - 16.0 * s,
+                            13.0 * s,
+                        ),
+                        FontFace::Regular,
+                        (9.5 * s).round(),
+                        palette.muted,
+                    );
+                }
             }
         }
     }
@@ -1179,10 +1325,10 @@ impl Scene {
         );
         let cpu_rows = [
             (view.strings.col_cpu_percent, format!("{}%", format_cpu_percent(proc.cpu_percent))),
+            (view.strings.col_gpu_percent, format!("{}%", format_cpu_percent(proc.gpu_percent))),
             (view.strings.col_cpu_time, format_cpu_time(proc.cpu_time_secs)),
-            (view.strings.col_threads, format_count(u64::from(proc.threads))),
-            (view.strings.col_wake_ups, format_count(proc.wake_ups_per_sec)),
-            (view.strings.col_handles, format_count(u64::from(proc.handles))),
+            (view.strings.col_energy_impact, format_cpu_percent(proc.energy_impact)),
+            (view.strings.col_threads, format!("{} · {} {}", format_count(u64::from(proc.threads)), format_count(u64::from(proc.handles)), view.strings.col_handles)),
         ];
         self.draw_kv_rows(
             canvas,
@@ -1204,9 +1350,9 @@ impl Scene {
         let mem_rows = [
             (view.strings.inspect_private_mem, format_bytes(proc.memory_private_bytes)),
             (view.strings.inspect_peak_mem, format_bytes(proc.memory_peak_bytes)),
-            (view.strings.inspect_commit_mem, format_bytes(proc.memory_commit_bytes)),
             (view.strings.inspect_disk_read, format_bytes(proc.read_bytes)),
             (view.strings.inspect_disk_written, format_bytes(proc.write_bytes)),
+            (view.strings.col_connections, format_count(u64::from(proc.net_connections))),
         ];
         self.draw_kv_rows(
             canvas,
@@ -1603,6 +1749,176 @@ fn draw_memory_pressure_graph(
         }
         for d in 0..stroke {
             clip.blend_pixel(px, y_top + d, line_premul);
+        }
+    }
+}
+
+/// Draws the auto-scaled Energy Impact area graph.
+#[allow(clippy::too_many_arguments)]
+fn draw_energy_impact_graph(
+    canvas: &mut Canvas<'_>,
+    box_rect: RectF,
+    samples: &[HistorySample],
+    capacity: usize,
+    accent: u32,
+    palette: &Palette,
+    dark: bool,
+    s: f32,
+) {
+    let well = if dark { 0xFF_18181B } else { 0xFF_FFFFFF };
+    let radius = (5.0 * s).round();
+    canvas.fill_rounded_rect(box_rect, radius, well);
+    canvas.stroke_rounded_rect_specular(box_rect, radius, palette.separator, palette.separator);
+    canvas.fill_rect(
+        RectF::new(
+            box_rect.x + 2.0 * s,
+            box_rect.center_y().round(),
+            (box_rect.width - 4.0 * s).max(1.0),
+            s.round().max(1.0),
+        ),
+        with_alpha(palette.separator, 0.45),
+    );
+    if samples.is_empty() {
+        return;
+    }
+
+    let peak = samples
+        .iter()
+        .map(|s| s.energy_impact)
+        .fold(50.0f32, f32::max);
+    let inner = RectF::new(
+        box_rect.x + 1.0,
+        box_rect.y + 1.0,
+        (box_rect.width - 2.0).max(2.0),
+        (box_rect.height - 2.0).max(2.0),
+    );
+    let mut clip = canvas.with_clip(RenderClip::from_rect_f(inner));
+    let cap = capacity.max(2) as f32;
+    let x0 = inner.x.floor() as i32;
+    let x1 = inner.right().ceil() as i32;
+    let w = (x1 - x0).max(1) as f32;
+    let start_slot = capacity.saturating_sub(samples.len());
+    let stroke = s.round().max(1.0) as i32;
+    let top_col = with_alpha(accent, if dark { 0.46 } else { 0.34 });
+    let bot_col = with_alpha(accent, if dark { 0.12 } else { 0.08 });
+    let line_premul = straight_to_premul(accent);
+
+    for px in x0..x1 {
+        let u = (px - x0) as f32 / w;
+        let slot_f = u * (cap - 1.0);
+        if slot_f < start_slot as f32 {
+            continue;
+        }
+        let local_f = (slot_f - start_slot as f32).clamp(0.0, (samples.len() - 1) as f32);
+        let i0 = local_f.floor() as usize;
+        let i1 = (i0 + 1).min(samples.len() - 1);
+        let t = local_f - i0 as f32;
+        let val = (samples[i0].energy_impact * (1.0 - t) + samples[i1].energy_impact * t)
+            .clamp(0.0, peak);
+        let frac = (val / peak).clamp(0.0, 1.0);
+
+        let y_bot = inner.bottom().floor() as i32;
+        let y_top = (inner.bottom() - frac * inner.height).round() as i32;
+        let span = (y_bot - y_top).max(1) as f32;
+        for py in y_top.max(inner.y as i32)..y_bot {
+            let gt = ((py - y_top) as f32 / span).clamp(0.0, 1.0);
+            clip.blend_pixel(px, py, straight_to_premul(blend_straight(top_col, bot_col, gt)));
+        }
+        for d in 0..stroke {
+            clip.blend_pixel(px, y_top + d, line_premul);
+        }
+    }
+}
+
+/// Draws an auto-scaled dual-series area graph (used by Disk Read/Write and Network Recv/Sent).
+#[allow(clippy::too_many_arguments)]
+fn draw_dual_rate_graph(
+    canvas: &mut Canvas<'_>,
+    box_rect: RectF,
+    samples: &[HistorySample],
+    capacity: usize,
+    extract: impl Fn(&HistorySample) -> (u64, u64),
+    color_in: u32,
+    color_out: u32,
+    palette: &Palette,
+    dark: bool,
+    s: f32,
+) {
+    let well = if dark { 0xFF_18181B } else { 0xFF_FFFFFF };
+    let radius = (5.0 * s).round();
+    canvas.fill_rounded_rect(box_rect, radius, well);
+    canvas.stroke_rounded_rect_specular(box_rect, radius, palette.separator, palette.separator);
+    canvas.fill_rect(
+        RectF::new(
+            box_rect.x + 2.0 * s,
+            box_rect.center_y().round(),
+            (box_rect.width - 4.0 * s).max(1.0),
+            s.round().max(1.0),
+        ),
+        with_alpha(palette.separator, 0.45),
+    );
+    if samples.is_empty() {
+        return;
+    }
+
+    let peak = samples
+        .iter()
+        .map(|sample| {
+            let (a, b) = extract(sample);
+            a.max(b)
+        })
+        .max()
+        .unwrap_or(1)
+        .max(64 * 1024) as f32;
+
+    let inner = RectF::new(
+        box_rect.x + 1.0,
+        box_rect.y + 1.0,
+        (box_rect.width - 2.0).max(2.0),
+        (box_rect.height - 2.0).max(2.0),
+    );
+    let mut clip = canvas.with_clip(RenderClip::from_rect_f(inner));
+    let cap = capacity.max(2) as f32;
+    let x0 = inner.x.floor() as i32;
+    let x1 = inner.right().ceil() as i32;
+    let w = (x1 - x0).max(1) as f32;
+    let start_slot = capacity.saturating_sub(samples.len());
+    let stroke = s.round().max(1.0) as i32;
+
+    let fill_in = straight_to_premul(with_alpha(color_in, if dark { 0.34 } else { 0.26 }));
+    let fill_out = straight_to_premul(with_alpha(color_out, if dark { 0.34 } else { 0.26 }));
+    let line_in = straight_to_premul(color_in);
+    let line_out = straight_to_premul(color_out);
+
+    for px in x0..x1 {
+        let u = (px - x0) as f32 / w;
+        let slot_f = u * (cap - 1.0);
+        if slot_f < start_slot as f32 {
+            continue;
+        }
+        let local_f = (slot_f - start_slot as f32).clamp(0.0, (samples.len() - 1) as f32);
+        let i0 = local_f.floor() as usize;
+        let i1 = (i0 + 1).min(samples.len() - 1);
+        let t = local_f - i0 as f32;
+
+        let (a0, b0) = extract(&samples[i0]);
+        let (a1, b1) = extract(&samples[i1]);
+        let va = (a0 as f32 * (1.0 - t) + a1 as f32 * t) / peak;
+        let vb = (b0 as f32 * (1.0 - t) + b1 as f32 * t) / peak;
+
+        let y_bot = inner.bottom().floor() as i32;
+        let y_a = (inner.bottom() - va.clamp(0.0, 1.0) * inner.height).round() as i32;
+        let y_b = (inner.bottom() - vb.clamp(0.0, 1.0) * inner.height).round() as i32;
+
+        for py in y_a.max(inner.y as i32)..y_bot {
+            clip.blend_pixel(px, py, fill_in);
+        }
+        for py in y_b.max(inner.y as i32)..y_bot {
+            clip.blend_pixel(px, py, fill_out);
+        }
+        for d in 0..stroke {
+            clip.blend_pixel(px, y_a + d, line_in);
+            clip.blend_pixel(px, y_b + d, line_out);
         }
     }
 }

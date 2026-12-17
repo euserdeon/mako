@@ -7,7 +7,10 @@
 //! - `sampler.rs`: `NtQuerySystemInformation` / `GetSystemTimes` / `K32GetPerformanceInfo`
 //!   background worker, icon extraction, and Quit / Force Quit actions.
 
+mod energy;
+mod gpu;
 mod layout;
+mod network;
 mod sampler;
 mod scene;
 
@@ -66,6 +69,9 @@ const VK_I: u16 = b'I' as u16;
 const VK_R: u16 = b'R' as u16;
 const VK_1: u16 = b'1' as u16;
 const VK_2: u16 = b'2' as u16;
+const VK_3: u16 = b'3' as u16;
+const VK_4: u16 = b'4' as u16;
+const VK_5: u16 = b'5' as u16;
 
 /// `%APPDATA%\MakoShell\activity.json`: persisted tab, filter, columns, refresh cadence, and bounds.
 pub fn default_activity_prefs_path() -> PathBuf {
@@ -464,6 +470,11 @@ impl ActivityApp {
             cpu_system_pct: self.summary.cpu_system_pct,
             cpu_user_pct: self.summary.cpu_user_pct,
             memory_pressure_pct: self.summary.memory_pressure_pct,
+            energy_impact: self.summary.energy_impact_total,
+            disk_read_per_sec: self.summary.disk_read_per_sec,
+            disk_write_per_sec: self.summary.disk_write_per_sec,
+            net_rcvd_per_sec: self.summary.net_rcvd_per_sec,
+            net_sent_per_sec: self.summary.net_sent_per_sec,
         });
         for (k, bmp) in new_icons {
             self.icons.insert(k, bmp);
@@ -1258,6 +1269,18 @@ impl ActivityApp {
                     self.select_tab(ActivityTab::Memory);
                     return;
                 }
+                VK_3 => {
+                    self.select_tab(ActivityTab::Energy);
+                    return;
+                }
+                VK_4 => {
+                    self.select_tab(ActivityTab::Disk);
+                    return;
+                }
+                VK_5 => {
+                    self.select_tab(ActivityTab::Network);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1769,6 +1792,12 @@ mod tests {
                 is_current_user: false,
                 cpu_percent: 4.8,
                 cpu_time_secs: 14.0 * 3600.0 + 27.0 * 60.0 + 20.04,
+                gpu_percent: 0.4,
+                gpu_time_secs: 45.2,
+                energy_impact: 8.6,
+                avg_energy_impact: 7.4,
+                eco_qos: false,
+                preventing_sleep: false,
                 threads: 312,
                 handles: 4820,
                 wake_ups_per_sec: 1458,
@@ -1778,6 +1807,14 @@ mod tests {
                 memory_peak_bytes: 30 * 1024 * 1024,
                 read_bytes: 180 * 1024 * 1024,
                 write_bytes: 95 * 1024 * 1024,
+                read_bytes_per_sec: 1_240 * 1024,
+                write_bytes_per_sec: 480 * 1024,
+                io_ops: 84_210,
+                net_sent_bytes: 0,
+                net_rcvd_bytes: 0,
+                net_sent_per_sec: 0,
+                net_rcvd_per_sec: 0,
+                net_connections: 6,
                 base_priority: 8,
                 session_id: 0,
             },
@@ -1793,6 +1830,12 @@ mod tests {
                 is_current_user: true,
                 cpu_percent: 12.4,
                 cpu_time_secs: 35.0 * 60.0 + 12.40,
+                gpu_percent: 6.2,
+                gpu_time_secs: 5.0 * 60.0 + 35.43,
+                energy_impact: 29.8,
+                avg_energy_impact: 24.1,
+                eco_qos: false,
+                preventing_sleep: true,
                 threads: 28,
                 handles: 642,
                 wake_ups_per_sec: 325,
@@ -1802,6 +1845,14 @@ mod tests {
                 memory_peak_bytes: 180 * 1024 * 1024,
                 read_bytes: 42 * 1024 * 1024,
                 write_bytes: 12 * 1024 * 1024,
+                read_bytes_per_sec: 320 * 1024,
+                write_bytes_per_sec: 84 * 1024,
+                io_ops: 14_320,
+                net_sent_bytes: 0,
+                net_rcvd_bytes: 0,
+                net_sent_per_sec: 0,
+                net_rcvd_per_sec: 0,
+                net_connections: 4,
                 base_priority: 8,
                 session_id: 1,
             },
@@ -1817,6 +1868,12 @@ mod tests {
                 is_current_user: true,
                 cpu_percent: 3.2,
                 cpu_time_secs: 4.0 * 60.0 + 18.10,
+                gpu_percent: 0.8,
+                gpu_time_secs: 18.4,
+                energy_impact: 6.2,
+                avg_energy_impact: 5.1,
+                eco_qos: false,
+                preventing_sleep: false,
                 threads: 14,
                 handles: 280,
                 wake_ups_per_sec: 92,
@@ -1826,6 +1883,14 @@ mod tests {
                 memory_peak_bytes: 96 * 1024 * 1024,
                 read_bytes: 14 * 1024 * 1024,
                 write_bytes: 4 * 1024 * 1024,
+                read_bytes_per_sec: 128 * 1024,
+                write_bytes_per_sec: 16 * 1024,
+                io_ops: 6_180,
+                net_sent_bytes: 0,
+                net_rcvd_bytes: 0,
+                net_sent_per_sec: 0,
+                net_rcvd_per_sec: 0,
+                net_connections: 2,
                 base_priority: 8,
                 session_id: 1,
             },
@@ -1841,6 +1906,12 @@ mod tests {
                 is_current_user: true,
                 cpu_percent: 1.9,
                 cpu_time_secs: 2.26,
+                gpu_percent: 0.2,
+                gpu_time_secs: 0.90,
+                energy_impact: 3.1,
+                avg_energy_impact: 2.8,
+                eco_qos: false,
+                preventing_sleep: false,
                 threads: 10,
                 handles: 194,
                 wake_ups_per_sec: 14,
@@ -1850,6 +1921,14 @@ mod tests {
                 memory_peak_bytes: 64 * 1024 * 1024,
                 read_bytes: 6 * 1024 * 1024,
                 write_bytes: 1024 * 1024,
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                io_ops: 840,
+                net_sent_bytes: 0,
+                net_rcvd_bytes: 0,
+                net_sent_per_sec: 0,
+                net_rcvd_per_sec: 0,
+                net_connections: 1,
                 base_priority: 8,
                 session_id: 1,
             },
@@ -1865,6 +1944,12 @@ mod tests {
                 is_current_user: true,
                 cpu_percent: 18.7,
                 cpu_time_secs: 6.0 * 3600.0 + 18.0 * 60.0 + 4.16,
+                gpu_percent: 9.4,
+                gpu_time_secs: 14.0 * 60.0 + 12.23,
+                energy_impact: 46.2,
+                avg_energy_impact: 38.5,
+                eco_qos: false,
+                preventing_sleep: true,
                 threads: 46,
                 handles: 1210,
                 wake_ups_per_sec: 410,
@@ -1874,6 +1959,14 @@ mod tests {
                 memory_peak_bytes: 1_520 * 1024 * 1024,
                 read_bytes: 420 * 1024 * 1024,
                 write_bytes: 190 * 1024 * 1024,
+                read_bytes_per_sec: 4_820 * 1024,
+                write_bytes_per_sec: 2_310 * 1024,
+                io_ops: 245_900,
+                net_sent_bytes: 18 * 1024 * 1024,
+                net_rcvd_bytes: 142 * 1024 * 1024,
+                net_sent_per_sec: 48 * 1024,
+                net_rcvd_per_sec: 612 * 1024,
+                net_connections: 24,
                 base_priority: 8,
                 session_id: 1,
             },
@@ -1896,6 +1989,12 @@ mod tests {
                 is_current_user: i % 3 != 0,
                 cpu_percent: (1.5 - i as f32 * 0.06).max(0.0),
                 cpu_time_secs: 120.0 + f64::from(i) * 37.2,
+                gpu_percent: 0.0,
+                gpu_time_secs: 0.0,
+                energy_impact: (2.2 - i as f32 * 0.08).max(0.1),
+                avg_energy_impact: (1.9 - i as f32 * 0.07).max(0.1),
+                eco_qos: i % 2 == 0,
+                preventing_sleep: false,
                 threads: 6 + (i % 7),
                 handles: 90 + i * 17,
                 wake_ups_per_sec: u64::from(12 + i * 5),
@@ -1903,8 +2002,16 @@ mod tests {
                 memory_commit_bytes: (32 + u64::from(i) * 11) * 1024 * 1024,
                 memory_shared_bytes: 8 * 1024 * 1024,
                 memory_peak_bytes: (40 + u64::from(i) * 10) * 1024 * 1024,
-                read_bytes: 1024 * 1024,
-                write_bytes: 512 * 1024,
+                read_bytes: (u64::from(i) + 1) * 1024 * 1024,
+                write_bytes: (u64::from(i) + 1) * 512 * 1024,
+                read_bytes_per_sec: u64::from(i % 4) * 24 * 1024,
+                write_bytes_per_sec: u64::from(i % 3) * 12 * 1024,
+                io_ops: u64::from(300 + i * 45),
+                net_sent_bytes: 0,
+                net_rcvd_bytes: 0,
+                net_sent_per_sec: 0,
+                net_rcvd_per_sec: 0,
+                net_connections: i % 5,
                 base_priority: 8,
                 session_id: 1,
             });
@@ -1928,6 +2035,29 @@ mod tests {
                 commit_total_bytes: 21_500 * 1024 * 1024,
                 commit_limit_bytes: 38 * 1024 * 1024 * 1024,
                 memory_pressure_pct: 55.0,
+                energy_impact_total: 104.2,
+                battery_present: true,
+                battery_percent: Some(84),
+                battery_charging: false,
+                battery_plugged_in: false,
+                battery_remaining_secs: Some(4 * 3600 + 18 * 60),
+                disk_reads_in: 412_890,
+                disk_writes_out: 219_450,
+                disk_data_read: 4_820 * 1024 * 1024,
+                disk_data_written: 1_940 * 1024 * 1024,
+                disk_read_per_sec: 6_540 * 1024,
+                disk_write_per_sec: 2_890 * 1024,
+                disk_reads_ops_per_sec: 184,
+                disk_writes_ops_per_sec: 92,
+                net_packets_in: 1_240_910,
+                net_packets_out: 682_400,
+                net_data_rcvd: 1_420 * 1024 * 1024,
+                net_data_sent: 248 * 1024 * 1024,
+                net_rcvd_per_sec: 1_840 * 1024,
+                net_sent_per_sec: 420 * 1024,
+                net_packets_in_per_sec: 1_420,
+                net_packets_out_per_sec: 610,
+                net_etw_active: false,
             },
         }
     }
@@ -1965,6 +2095,11 @@ mod tests {
                 cpu_system_pct: (11.0 + (t * 0.7).sin() * 5.0 + (t * 1.9).cos() * 2.0).clamp(4.0, 28.0),
                 cpu_user_pct: (22.0 + (t * 0.5).cos() * 11.0 + (t * 1.3).sin() * 6.0).clamp(8.0, 48.0),
                 memory_pressure_pct: (50.0 + (t * 0.4).sin() * 9.0).clamp(25.0, 75.0),
+                energy_impact: (64.0 + (t * 0.6).sin() * 28.0 + (t * 1.4).cos() * 14.0).clamp(12.0, 120.0),
+                disk_read_per_sec: ((4.0 + (t * 0.8).sin() * 3.2).max(0.2) * 1024.0 * 1024.0) as u64,
+                disk_write_per_sec: ((2.0 + (t * 1.1).cos() * 1.6).max(0.1) * 1024.0 * 1024.0) as u64,
+                net_rcvd_per_sec: ((1.8 + (t * 0.9).sin() * 1.2).max(0.1) * 1024.0 * 1024.0) as u64,
+                net_sent_per_sec: ((0.5 + (t * 1.3).cos() * 0.35).max(0.05) * 1024.0 * 1024.0) as u64,
             });
         }
         app.apply_snapshot(snap, Vec::new());
@@ -1992,14 +2127,33 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_tabs_never_activate_and_report_status() {
+    fn all_five_tabs_switch_via_shortcuts_and_settle_to_zero_idle() {
         let mut app = test_app(1060, 660, 1.0, false);
-        app.select_tab(ActivityTab::Network);
-        assert_eq!(app.prefs.tab, ActivityTab::Cpu);
-        assert_eq!(
-            app.status.as_ref().map(|s| s.text.as_str()),
-            Some(app.strings().not_available_yet)
-        );
+        let ctrl = WinModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let cases = [
+            (VK_2, ActivityTab::Memory),
+            (VK_3, ActivityTab::Energy),
+            (VK_4, ActivityTab::Disk),
+            (VK_5, ActivityTab::Network),
+            (VK_1, ActivityTab::Cpu),
+        ];
+        let mut now = Instant::now();
+        for (key, expected) in cases {
+            app.handle_key_down(key, ctrl);
+            assert_eq!(app.prefs.tab, expected);
+            assert_eq!(app.layout.columns.len(), expected.available_columns().len());
+            let mut frames = 0;
+            while app.needs_animation() {
+                now += Duration::from_millis(8);
+                app.step_animations(now);
+                frames += 1;
+                assert!(frames < 300, "{expected:?} springs must settle quickly");
+            }
+            assert!(!app.needs_animation());
+        }
     }
 
     #[test]
@@ -2135,5 +2289,38 @@ mod tests {
         light_2x.selected_pid = Some(1024);
         light_2x.open_more_menu();
         write_shot("light-2x-menu", &mut light_2x);
+
+        // 7. Light Energy tab (EcoQoS, Preventing Sleep, Battery, Energy Impact graph)
+        let mut light_energy = test_app(1060, 660, 1.0, false);
+        light_energy.select_tab(ActivityTab::Energy);
+        let mut now = Instant::now();
+        while light_energy.needs_animation() {
+            now += Duration::from_millis(8);
+            light_energy.step_animations(now);
+        }
+        light_energy.selected_pid = Some(4096);
+        write_shot("light-energy", &mut light_energy);
+
+        // 8. Dark Disk tab (Read/Write rates + dual Disk Activity graph)
+        let mut dark_disk = test_app(1060, 660, 1.0, true);
+        dark_disk.select_tab(ActivityTab::Disk);
+        let mut now = Instant::now();
+        while dark_disk.needs_animation() {
+            now += Duration::from_millis(8);
+            dark_disk.step_animations(now);
+        }
+        dark_disk.selected_pid = Some(4096);
+        write_shot("dark-disk", &mut dark_disk);
+
+        // 9. Dark Network tab (Connections, rates, dual Network graph + ETW hint)
+        let mut dark_net = test_app(1060, 660, 1.0, true);
+        dark_net.select_tab(ActivityTab::Network);
+        let mut now = Instant::now();
+        while dark_net.needs_animation() {
+            now += Duration::from_millis(8);
+            dark_net.step_animations(now);
+        }
+        dark_net.selected_pid = Some(4096);
+        write_shot("dark-network", &mut dark_net);
     }
 }
