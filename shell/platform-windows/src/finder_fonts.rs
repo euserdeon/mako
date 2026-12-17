@@ -45,6 +45,7 @@ impl FontSourcePort for Win32FontSource {
             regular,
             semibold,
             mono: Vec::new(),
+            fallback: Some(crate::glyph_fallback::SystemGlyphs::boxed),
         }
     }
 

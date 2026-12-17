@@ -56,6 +56,7 @@ mod foreign_window;
 mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;
+mod glyph_fallback;
 #[cfg(windows)]
 mod glass_ink;
 #[cfg(windows)]
