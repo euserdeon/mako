@@ -1,0 +1,463 @@
+//! OS-level default-app registrations managed by Mako (Settings -> Default Apps).
+//!
+//! - **Finder as Windows folder handler** (`HKCU\Software\Classes\Folder\shell\open\command`):
+//!   per-user, requires no administrator privileges. Sets `(Default)` to `"<mako-finder.exe>" "%1"`
+//!   and `DelegateExecute` to `""` (empty string overrides `HKLM`'s Explorer `DelegateExecute`
+//!   CLSID). Prior values are snapshotted into `%APPDATA%\MakoShell\defaults-restore.json` so
+//!   disabling or running `shell-recovery.exe` restores the user's previous configuration cleanly.
+
+use std::path::{Path, PathBuf};
+
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
+use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+use windows::core::{PCWSTR, w};
+
+use crate::tracker::to_wide_null;
+
+const FOLDER_COMMAND_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell\open\command");
+const FOLDER_OPEN_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell\open");
+const FOLDER_SHELL_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell");
+const FOLDER_ROOT_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder");
+const DELEGATE_EXECUTE_VALUE: PCWSTR = w!("DelegateExecute");
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Key handle was returned by `RegOpenKeyExW`/`RegCreateKeyExW` and owned here.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+/// Snapshot of pre-existing `HKCU\Software\Classes\Folder\shell\open\command` values saved before
+/// Mako writes its own folder handler, so turning the toggle off or running `shell-recovery.exe`
+/// restores the exact prior state.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FolderHandlerBackup {
+    pub had_key: bool,
+    pub previous_command: Option<String>,
+    pub previous_delegate_execute: Option<String>,
+}
+
+/// Persisted backup of OS-level default-app overrides at `%APPDATA%\MakoShell\defaults-restore.txt`.
+///
+/// Uses a simple `key=value` line format (matching `taskbar-restore.txt`) so the zero-dependency
+/// `tools/shell-recovery` executable can parse and restore it directly.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DefaultAppsBackup {
+    pub folder: Option<FolderHandlerBackup>,
+}
+
+impl DefaultAppsBackup {
+    fn is_empty(&self) -> bool {
+        self.folder.is_none()
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        let mut out = String::new();
+        if let Some(folder) = &self.folder {
+            out.push_str(if folder.had_key {
+                "folder-had-key=1\n"
+            } else {
+                "folder-had-key=0\n"
+            });
+            if let Some(cmd) = &folder.previous_command {
+                out.push_str("folder-command=");
+                out.push_str(cmd);
+                out.push('\n');
+            }
+            if let Some(del) = &folder.previous_delegate_execute {
+                out.push_str("folder-delegate=");
+                out.push_str(del);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(raw: &str) -> Self {
+        let mut had_key: Option<bool> = None;
+        let mut previous_command: Option<String> = None;
+        let mut previous_delegate_execute: Option<String> = None;
+
+        for line in raw.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "folder-had-key" => {
+                    had_key = Some(value.trim() == "1");
+                }
+                "folder-command" => {
+                    previous_command = Some(value.to_string());
+                }
+                "folder-delegate" => {
+                    previous_delegate_execute = Some(value.to_string());
+                }
+                _ => {}
+            }
+        }
+
+        let folder = had_key.map(|had_key| FolderHandlerBackup {
+            had_key,
+            previous_command,
+            previous_delegate_execute,
+        });
+        Self { folder }
+    }
+}
+
+/// Path to `%APPDATA%\MakoShell\defaults-restore.txt`.
+pub fn defaults_backup_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MakoShell")
+        .join("defaults-restore.txt")
+}
+
+fn load_backup(path: &Path) -> DefaultAppsBackup {
+    std::fs::read_to_string(path)
+        .map(|raw| DefaultAppsBackup::decode(&raw))
+        .unwrap_or_default()
+}
+
+fn save_backup(path: &Path, backup: &DefaultAppsBackup) {
+    if backup.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, backup.encode());
+}
+
+/// Resolves a sibling Mako executable (`mako-finder.exe`, `mako-activity.exe`, etc.) next to the
+/// currently running Mako binary.
+pub fn sibling_mako_exe(file_name: &str) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(file_name))
+        .filter(|candidate| candidate.is_file())
+}
+
+/// Resolves `mako-finder.exe` sitting next to the current Mako executable.
+pub fn finder_exe_path() -> Option<PathBuf> {
+    sibling_mako_exe("mako-finder.exe")
+}
+
+/// Resolves `mako-activity.exe` sitting next to the current Mako executable.
+pub fn activity_exe_path() -> Option<PathBuf> {
+    sibling_mako_exe("mako-activity.exe")
+}
+
+/// Formats the `HKCU\Software\Classes\Folder\shell\open\command` value for `mako-finder.exe`.
+pub fn folder_command_for_exe(exe: &Path) -> String {
+    format!("\"{}\" \"%1\"", exe.display())
+}
+
+/// Returns whether a shell open command string invokes `mako-finder.exe`.
+pub fn command_targets_mako_finder(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    Path::new(exe_token)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("mako-finder.exe"))
+}
+
+/// Pure predicate deciding whether `HKCU\Software\Classes\Folder\shell\open\command` actively
+/// routes folders to Mako Finder (Windows 11 requires `DelegateExecute` to be `""` so `HKLM`'s
+/// Explorer CLSID is suppressed).
+pub(crate) fn is_mako_folder_registration_active(
+    command: Option<&str>,
+    delegate_execute: Option<&str>,
+) -> bool {
+    command.is_some_and(command_targets_mako_finder)
+        && delegate_execute.is_some_and(|val| val.trim().is_empty())
+}
+
+fn read_reg_sz(key: HKEY, name: PCWSTR) -> Option<String> {
+    let mut byte_len = 0u32;
+    let mut reg_type = REG_SZ;
+    // SAFETY: Queries required buffer size for a string value on an open registry handle.
+    let size_status = unsafe {
+        RegQueryValueExW(key, name, None, Some(&raw mut reg_type), None, Some(&raw mut byte_len))
+    };
+    if size_status.is_err() || reg_type != REG_SZ {
+        return None;
+    }
+    if byte_len == 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut read_len = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is sized for `read_len` bytes and aligned for UTF-16.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&raw mut reg_type),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&raw mut read_len),
+        )
+    };
+    if read_status.is_err() || reg_type != REG_SZ {
+        return None;
+    }
+    let units = (read_len as usize) / 2;
+    let slice = &buf[..units.min(buf.len())];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |nul| &slice[..nul]);
+    Some(String::from_utf16_lossy(trimmed))
+}
+
+fn write_reg_sz(key: HKEY, name: PCWSTR, value: &str) -> Result<(), String> {
+    let wide = to_wide_null(value);
+    // SAFETY: `wide` is NUL-terminated UTF-16; slice length in bytes matches `wide.len() * 2`.
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+    // SAFETY: `key` is an open handle with `KEY_SET_VALUE`, and `bytes` is a valid `REG_SZ`.
+    unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(bytes)) }
+        .ok()
+        .map_err(|e| format!("RegSetValueExW failed: {e}"))
+}
+
+fn notify_shell_associations_changed() {
+    // SAFETY: Standard Windows notification that file/folder shell associations changed.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
+fn read_hkcu_folder_state() -> (bool, Option<String>, Option<String>) {
+    let mut raw = HKEY::default();
+    // SAFETY: Read-only open of the per-user folder command key.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            FOLDER_COMMAND_SUBKEY,
+            None,
+            KEY_QUERY_VALUE,
+            &raw mut raw,
+        )
+    };
+    if opened.is_err() {
+        return (false, None, None);
+    }
+    let key = OwnedRegKey(raw);
+    let command = read_reg_sz(key.0, PCWSTR::null());
+    let delegate = read_reg_sz(key.0, DELEGATE_EXECUTE_VALUE);
+    (true, command, delegate)
+}
+
+/// Returns whether Mako Finder is currently registered as the per-user Windows folder handler.
+pub fn is_finder_default_folder_handler() -> bool {
+    let (exists, command, delegate) = read_hkcu_folder_state();
+    exists && is_mako_folder_registration_active(command.as_deref(), delegate.as_deref())
+}
+
+/// Registers (`enabled = true`) or restores (`enabled = false`) Mako Finder as the per-user
+/// Windows folder handler under `HKCU\Software\Classes\Folder\shell\open\command`.
+///
+/// Requires no administrator privileges. Never overwrites a different third-party folder handler
+/// when disabling.
+pub fn set_finder_default_folder_handler(enabled: bool) -> Result<(), String> {
+    let backup_path = defaults_backup_path();
+    let (had_key, existing_cmd, existing_delegate) = read_hkcu_folder_state();
+
+    if enabled {
+        let Some(finder_exe) = finder_exe_path() else {
+            return Err("mako-finder.exe was not found next to Mako".to_string());
+        };
+        if !existing_cmd
+            .as_deref()
+            .is_some_and(command_targets_mako_finder)
+        {
+            let mut backup = load_backup(&backup_path);
+            backup.folder = Some(FolderHandlerBackup {
+                had_key,
+                previous_command: existing_cmd,
+                previous_delegate_execute: existing_delegate,
+            });
+            save_backup(&backup_path, &backup);
+        }
+
+        let mut raw = HKEY::default();
+        // SAFETY: Creates or opens the per-user folder command key with write rights.
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                FOLDER_COMMAND_SUBKEY,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &raw mut raw,
+                None,
+            )
+        }
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW(Folder\\shell\\open\\command) failed: {e}"))?;
+        let key = OwnedRegKey(raw);
+
+        let command = folder_command_for_exe(&finder_exe);
+        write_reg_sz(key.0, PCWSTR::null(), &command)?;
+        // Empty `DelegateExecute` overrides `HKLM`'s Explorer handler CLSID on Windows 11.
+        write_reg_sz(key.0, DELEGATE_EXECUTE_VALUE, "")?;
+        notify_shell_associations_changed();
+        return Ok(());
+    }
+
+    // Disabling: only touch the registry if it still points to Mako Finder.
+    let mut backup = load_backup(&backup_path);
+    let saved = backup.folder.take();
+    if had_key
+        && existing_cmd
+            .as_deref()
+            .is_some_and(command_targets_mako_finder)
+    {
+        match saved {
+            Some(prev) if prev.had_key => {
+                let mut raw = HKEY::default();
+                // SAFETY: Opens existing per-user key to restore prior values.
+                if unsafe {
+                    RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        FOLDER_COMMAND_SUBKEY,
+                        None,
+                        KEY_SET_VALUE,
+                        &raw mut raw,
+                    )
+                }
+                .is_ok()
+                {
+                    let key = OwnedRegKey(raw);
+                    match prev.previous_command {
+                        Some(cmd) => {
+                            let _ = write_reg_sz(key.0, PCWSTR::null(), &cmd);
+                        }
+                        None => {
+                            // SAFETY: Removes default value we wrote.
+                            let _ = unsafe { RegDeleteValueW(key.0, PCWSTR::null()) };
+                        }
+                    }
+                    match prev.previous_delegate_execute {
+                        Some(del) => {
+                            let _ = write_reg_sz(key.0, DELEGATE_EXECUTE_VALUE, &del);
+                        }
+                        None => {
+                            // SAFETY: Removes empty `DelegateExecute` we wrote.
+                            let _ = unsafe { RegDeleteValueW(key.0, DELEGATE_EXECUTE_VALUE) };
+                        }
+                    }
+                }
+            }
+            _ => {
+                // No prior HKCU override existed: remove our key and prune empty parents only.
+                // `RegDeleteKeyW` refuses to delete any key that still contains other subkeys.
+                for subkey in [
+                    FOLDER_COMMAND_SUBKEY,
+                    FOLDER_OPEN_SUBKEY,
+                    FOLDER_SHELL_SUBKEY,
+                    FOLDER_ROOT_SUBKEY,
+                ] {
+                    // SAFETY: Deletes empty per-user key created by Mako; fails harmlessly if non-empty.
+                    let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey) };
+                }
+            }
+        }
+        notify_shell_associations_changed();
+    }
+    save_backup(&backup_path, &backup);
+    Ok(())
+}
+
+/// Opens `path` directly in Windows File Explorer (`explorer.exe`), bypassing any `HKCU` folder
+/// handler override. Used when the user turns off Mako Finder for internal Mako folders.
+pub fn open_folder_in_explorer(path: &Path) {
+    let explorer = std::env::var_os("WINDIR")
+        .map(|dir| PathBuf::from(dir).join("explorer.exe"))
+        .filter(|exe| exe.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    let _ = std::process::Command::new(explorer).arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_and_recognizes_mako_finder_folder_command() {
+        let exe = Path::new(r"C:\Program Files\Mako\mako-finder.exe");
+        let cmd = folder_command_for_exe(exe);
+        assert_eq!(cmd, r#""C:\Program Files\Mako\mako-finder.exe" "%1""#);
+
+        assert!(command_targets_mako_finder(&cmd));
+        assert!(command_targets_mako_finder(
+            r#""D:\Build\MAKO-FINDER.EXE" "%1""#
+        ));
+        assert!(command_targets_mako_finder(r"X:\mako\mako-finder.exe %1"));
+
+        assert!(!command_targets_mako_finder(""));
+        assert!(!command_targets_mako_finder(r#""C:\Windows\explorer.exe" "%1""#));
+        assert!(!command_targets_mako_finder(r#""C:\Apps\Files\Files.exe" "%1""#));
+    }
+
+    #[test]
+    fn registration_predicate_requires_empty_delegate_execute() {
+        let cmd = r#""C:\Mako\mako-finder.exe" "%1""#;
+        assert!(is_mako_folder_registration_active(Some(cmd), Some("")));
+        assert!(!is_mako_folder_registration_active(Some(cmd), None));
+        assert!(!is_mako_folder_registration_active(
+            Some(cmd),
+            Some("{11dbb47c-a525-400b-9e80-a54615a090c0}")
+        ));
+        assert!(!is_mako_folder_registration_active(
+            Some(r#""C:\Windows\explorer.exe" "%1""#),
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn defaults_backup_format_round_trips_and_handles_empty_input() {
+        let empty = DefaultAppsBackup::decode("");
+        assert!(empty.is_empty());
+
+        let backup = DefaultAppsBackup {
+            folder: Some(FolderHandlerBackup {
+                had_key: true,
+                previous_command: Some(r#""C:\Apps\Files.exe" "%1""#.to_string()),
+                previous_delegate_execute: Some(String::new()),
+            }),
+        };
+        assert!(!backup.is_empty());
+        let encoded = backup.encode();
+        let decoded = DefaultAppsBackup::decode(&encoded);
+        assert_eq!(decoded, backup);
+
+        let no_prior = DefaultAppsBackup {
+            folder: Some(FolderHandlerBackup {
+                had_key: false,
+                previous_command: None,
+                previous_delegate_execute: None,
+            }),
+        };
+        assert_eq!(DefaultAppsBackup::decode(&no_prior.encode()), no_prior);
+    }
+}

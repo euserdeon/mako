@@ -23,6 +23,8 @@ mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
+pub mod default_apps;
+#[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
 mod display_clock;
@@ -167,6 +169,11 @@ pub use calendar::{default_calendar_data_path, run_calendar_app};
 pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
 pub use dcomp::DCompContext;
+#[cfg(windows)]
+pub use default_apps::{
+    activity_exe_path, finder_exe_path, is_finder_default_folder_handler, open_folder_in_explorer,
+    set_finder_default_folder_handler,
+};
 #[cfg(windows)]
 pub use desktop::{DesktopService, restore_explorer_icons, run_desktop_app};
 #[cfg(windows)]
