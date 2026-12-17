@@ -13,15 +13,16 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND,
     DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen, CreateRoundRectRgn, DeleteObject,
-    SetWindowRgn,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -40,7 +41,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::home::Home;
-use super::paint::Side;
 use crate::gdi_dib::DibSurface;
 
 /// Something that happened to one of these windows, handled after its message returned.
@@ -169,13 +169,15 @@ pub(super) struct Backdrop {
     kind: i32,
     dark: i32,
     /// It loses its colour behind other windows.
-    pub front: bool,
+    front: bool,
+    /// The window under it has round corners.
+    round: bool,
 }
 
 impl Backdrop {
     /// That of an app's window. One that shows what is behind the window is none of these: behind
     /// the strip that is the app.
-    pub fn of(hwnd: HWND, front: bool) -> Option<Self> {
+    pub fn of(hwnd: HWND, front: bool, round: bool) -> Option<Self> {
         let read = |what: DWMWINDOWATTRIBUTE| {
             let mut value = 0i32;
             // SAFETY: Reads one number about the window.
@@ -189,6 +191,7 @@ impl Backdrop {
             kind,
             dark: i32::from(read(DWMWA_USE_IMMERSIVE_DARK_MODE).unwrap_or(0) != 0),
             front,
+            round,
         })
     }
 }
@@ -309,13 +312,6 @@ impl Surface {
         self.there(move |hwnd| back(hwnd, backdrop));
     }
 
-    /// Shows only `area` of it, less its top corner at one `side`, as round as that of the window
-    /// under it; all of it without one. Windows takes that from the thread the window lives on alone,
-    /// and says nothing to the others.
-    pub fn round(&self, area: Option<(ScreenRect, i32)>, side: Side) {
-        self.there(move |hwnd| round(hwnd, area, side));
-    }
-
     /// Paints it with premultiplied pixels, at the size they have.
     pub fn paint(&self, pixels: &[u32], width: i32, height: i32) {
         self.paint_at(None, pixels, width, height);
@@ -391,7 +387,14 @@ fn back(hwnd: HWND, backdrop: Option<Backdrop>) {
         cyTopHeight: all,
         cyBottomHeight: all,
     };
-    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+    // Only Windows itself cuts this at a corner: what a window says of its shape does not count for it.
+    // The other three corners are cut as well, over a bar that looks the same.
+    let round = backdrop.is_some_and(|backdrop| backdrop.round);
+    let corner = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, corner.0);
+    set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
+    // It is drawn as of a window in front or behind from when it is asked for, and no other time.
+    set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
     // SAFETY: Our own window. The message is what tells Windows how to draw it, and no window is
     // active for it: `-1` has none of a frame drawn.
     unsafe {
@@ -401,26 +404,8 @@ fn back(hwnd: HWND, backdrop: Option<Backdrop>) {
             DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1));
         }
     }
-    set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.map_or(DWMSBT_NONE.0, |backdrop| backdrop.kind));
-}
-
-fn round(hwnd: HWND, area: Option<(ScreenRect, i32)>, side: Side) {
-    // SAFETY: Our own window, which the region belongs to from then on.
-    unsafe {
-        let Some((area, radius)) = area else {
-            let _ = SetWindowRgn(hwnd, None, true);
-            return;
-        };
-        let more = 2 * radius;
-        let (left, right) = match side {
-            Side::Left => (area.x, area.right() + more),
-            Side::Right => (area.x - more, area.right()),
-        };
-        let bottom = area.bottom() + more;
-        let region = CreateRoundRectRgn(left, area.y, right + 1, bottom + 1, more, more);
-        if SetWindowRgn(hwnd, Some(region), true) == 0 {
-            let _ = DeleteObject(region.into());
-        }
+    if let Some(backdrop) = backdrop {
+        set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.kind);
     }
 }
 

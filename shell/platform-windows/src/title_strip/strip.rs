@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::along::Along;
+use super::bare;
 use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
@@ -193,8 +194,6 @@ pub(super) struct Strip {
     cover: Surface,
     /// What covers the buttons from inside of the window, while that is dragged.
     under: Option<Under>,
-    /// The parts of the cover and of the moved piece that are shown, with their round corners.
-    rounded: [Option<(ScreenRect, i32)>; 2],
     /// What Windows draws behind the app's bar, and behind ours.
     backdrop: Option<Backdrop>,
     lights: Surface,
@@ -281,7 +280,6 @@ impl Strip {
             patch: patch?,
             cover: cover?,
             under: None,
-            rounded: [None; 2],
             backdrop: None,
             lights: lights?,
             mirrors: Vec::new(),
@@ -382,8 +380,8 @@ impl Strip {
         let (Some(shown), Some(shape)) = (&self.shown, self.shape()) else {
             return;
         };
-        // What Windows draws is not inside of the window.
-        if shown.standard {
+        // What Windows draws is not inside of the window, and what is gone need not be covered.
+        if shown.standard || shown.bare {
             return;
         }
         let reading = &shown.reading;
@@ -404,6 +402,11 @@ impl Strip {
             corner: POINT { x: self.frame.x, y: self.frame.y },
             from: self.frame.width - own,
         });
+    }
+
+    /// Whether its own buttons are gone.
+    pub fn is_bare(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.bare)
     }
 
     /// Whether something of ours is inside of the window, and would be in a picture of it.
@@ -552,11 +555,13 @@ impl Strip {
                 && shown.grips == probe.grips
                 && shown.menu == probe.menu
                 && shown.pressed == probe.pressed
+                && shown.bare == probe.bare
                 && shown.reading.plain() == probe.reading.plain()
                 && shown.reading.across == probe.reading.across
         });
-        if self.over.take().is_some() {
-            // What lay over the bar is gone.
+        let bare = self.is_bare() != probe.bare;
+        if self.over.take().is_some() || bare {
+            // What lay over the bar is gone, or the buttons that were covered.
             self.shown = Some(probe);
             self.items = None;
             self.repaint();
@@ -574,7 +579,7 @@ impl Strip {
     pub fn back(&mut self) -> bool {
         let [behind, front] = &self.looks;
         let backdrop = lets_through(behind.as_ref(), front.as_ref())
-            .then(|| Backdrop::of(self.target, self.chrome.focused))
+            .then(|| Backdrop::of(self.target, self.chrome.focused, self.outline.corner > 0))
             .flatten();
         if self.backdrop == backdrop {
             return false;
@@ -586,14 +591,12 @@ impl Strip {
     }
 
     pub fn repaint(&mut self) {
-        self.back();
         let Some(shown) = &self.shown else {
             return;
         };
         let Some(shape) = self.shape() else {
             return;
         };
-        let reading = &shown.reading;
         // SAFETY: Plain reads.
         let zoomed = unsafe { IsZoomed(self.target) }.as_bool();
         // SAFETY: As above.
@@ -601,6 +604,11 @@ impl Strip {
         let rim = if zoomed { 0 } else { border_of(self.target) };
         self.outline = Outline::new(rim, !self.squared, self.scale);
         self.outline.pressed = shown.pressed;
+        self.back();
+        let Some(shown) = &self.shown else {
+            return;
+        };
+        let reading = &shown.reading;
         self.painted = shape.width;
         let own_place = matches!(self.aside, Aside::Tabs | Aside::Menu);
         let (wide, grips) = if self.over.is_some() || own_place {
@@ -655,7 +663,7 @@ impl Strip {
             shift: self.shift,
             cut: shape.cut,
             edge: self.edge(),
-            buttons: shape.own,
+            buttons: if shown.bare { 0 } else { shape.own },
             outline: self.outline,
             lights,
             ink: shown.reading.right_ink.clone(),
@@ -759,14 +767,13 @@ impl Strip {
                 whole: shown.standard,
             })
         };
-        let left = shown.reading.live[0];
+        // What lets the wallpaper through has the same behind ours, and nothing to show of it.
+        let left = shown.reading.live[0].filter(|_| self.backdrop.is_none());
         let round = self.outline.corner.max(rim).min(height);
         // All of it up to what moved, which starts a little after the lights.
         let end = self.shift + if cut > 0 { edge } else { 0 };
-        // With something of its own behind it, the piece is cut to the round corner itself.
-        let round = if self.backdrop.is_some() { rim } else { round };
         let bar = |from: i32, top: i32, bottom: i32| {
-            piece(left?, top, ScreenRect::new(from, top, end - from, bottom - top))
+            piece(left?, top, ScreenRect::new(from - rim, top - rim, end - from, bottom - top))
         };
         // Windows cuts what it shows live at no round corner: it goes around it, in rows.
         let over_buttons = self.covered().map(|source| {
@@ -779,7 +786,7 @@ impl Strip {
             piece(
                 (edge, cut - edge),
                 rim,
-                ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim),
+                ScreenRect::new(self.shift + edge - rim, 0, cut - edge, height - rim),
             ),
             bar(rim, round, height),
             bar(round, rim, round),
@@ -849,25 +856,15 @@ impl Strip {
             self.under = None;
         }
         let inside = self.is_covered_inside();
-        let live = !inside && (self.covered().is_some() || self.backdrop.is_some());
+        // With no buttons there is nothing to cover.
+        let bare = self.is_bare();
+        let live = !bare && !inside && (self.covered().is_some() || self.backdrop.is_some());
         let (rim, wide) = (self.outline.rim, (self.patched - self.outline.rim).max(1));
-        let radius = (self.outline.corner - rim).max(0);
-        // With something behind it, all of the moved piece is seen: not over the outline.
-        let rounded = [
-            (radius > 0).then(|| (ScreenRect::new(0, 0, wide, height - rim), radius)),
-            (self.backdrop.is_some() && rim + radius > 0)
-                .then(|| (ScreenRect::new(rim, rim, solid - rim, height - rim), radius)),
-        ];
-        if self.rounded != rounded {
-            self.cover.round(rounded[0], paint::Side::Right);
-            self.moved.round(rounded[1], paint::Side::Left);
-            self.rounded = rounded;
-        }
         let shown = |piece: HWND| {
             let all = self.aside != Aside::Menu;
             let cover = piece == self.cover.hwnd();
             let patch = piece == self.patch.hwnd();
-            let there = if cover { live } else { !(patch && inside) && (all || patch) };
+            let there = if cover { live } else { !(patch && (inside || bare)) && (all || patch) };
             if show && there { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
         };
         let sized = SET_WINDOW_POS_FLAGS(0);
@@ -875,7 +872,7 @@ impl Strip {
         let mut moves = Vec::with_capacity(5);
         for (window, (left, top), flags, (width, height)) in [
             (self.ground.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
-            (self.moved.hwnd(), (x, y), sized, (solid, height)),
+            (self.moved.hwnd(), (x + rim, y + rim), sized, (solid - rim, height - rim)),
             (self.patch.hwnd(), (right, y), SWP_NOSIZE, (0, 0)),
             (self.cover.hwnd(), (right, y + rim), sized, (wide, height - rim)),
             (self.lights.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
@@ -1246,6 +1243,7 @@ impl Strip {
 impl Drop for Strip {
     fn drop(&mut self) {
         dress::take_off(self.target.0 as isize);
+        bare::dress(self.target);
     }
 }
 

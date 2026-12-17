@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::along::Along;
+use super::bare;
 use super::items::{self, Ask, Dragged, Item, item_at};
 use super::paint;
 use super::probe::{drags, hangs_from_bar, hit, in_menu};
@@ -836,6 +837,9 @@ fn forward(hwnd: HWND, pointer: Pointer, at: POINT) {
 }
 
 fn system_menu(hwnd: HWND) {
+    if bare::is(hwnd) {
+        return bare::menu(hwnd);
+    }
     // SAFETY: The menu needs its window in front to close when the user clicks elsewhere.
     let _ = unsafe { SetForegroundWindow(hwnd) };
     post(hwnd, WM_POPUPSYSTEMMENU, 0, packed(cursor()));

@@ -16,6 +16,7 @@
 //! nothing moving the thread sleeps.
 
 mod along;
+mod bare;
 mod dress;
 mod home;
 mod items;
@@ -396,6 +397,8 @@ struct Strips {
     opened: Opened,
     glow: Option<Surface>,
     lit: Option<(HWND, Item)>,
+    /// Apps, and kinds of window of theirs, whose buttons did not go as Windows was to take them.
+    draw_their_own: Vec<(AppExe, String)>,
     /// Where what happens to their windows is found, and the one that has the pointer captured.
     sink: Sink,
     captured: Option<HWND>,
@@ -439,6 +442,7 @@ impl Strips {
             opened: Opened::default(),
             glow: None,
             lit: None,
+            draw_their_own: Vec::new(),
             sink: Sink::new(),
             captured: None,
             given: None,
@@ -585,6 +589,10 @@ impl Strips {
             for strip in &mut self.strips[before..] {
                 strip.draws_late = is_away(hwnd);
             }
+            // Mako was cut short before, and the marbles are not for this window any more.
+            if self.index(hwnd).is_none() {
+                bare::dress(hwnd);
+            }
         }
     }
 
@@ -639,6 +647,8 @@ impl Strips {
             grips: Vec::new(),
             menu: known.menu,
             pressed: paint::Pressed::default(),
+            bare: bare::is(strip.target),
+            stays_dressed: false,
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
@@ -828,12 +838,14 @@ impl Strips {
             guessed: strip.guessed,
             exact: !strip.guessed && shown.told && !shown.standard,
         });
+        let undress = !app_of(strip.target)
+            .is_some_and(|app| self.draw_their_own.contains(&(app, class_name(strip.target))));
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
             .name("mako-title-read".into())
             .spawn(move || {
                 let seen = wait_for(window(raw))
-                    .map(|busy| (look(window(raw), shift, scale, shown), busy));
+                    .map(|busy| (look(window(raw), shift, scale, shown, undress), busy));
                 line.say(Word::Looked(raw, seen));
             });
         if spawned.is_err() {
@@ -917,6 +929,11 @@ impl Strips {
             return;
         }
         let strip = &mut self.strips[index];
+        if probe.stays_dressed
+            && let Some(app) = app_of(strip.target)
+        {
+            self.draw_their_own.push((app, class_name(strip.target)));
+        }
         let late = strip.draws_late && !strip.settled();
         let (shown, pending) = (strip.shown.as_ref(), strip.pending.as_ref());
         match verdict(&probe, shown, pending, late, &mut strip.tries) {
@@ -1077,6 +1094,9 @@ impl Strips {
             }
             strip.keep_reflected();
             strip.stack(false);
+            if strip.is_bare() && bare::came_back(strip.target) {
+                turned.push(strip.target);
+            }
         }
         // A bar has other colours in front and behind, and some fade from one to the other.
         for hwnd in turned {
@@ -1157,7 +1177,7 @@ impl Strips {
             }
             return;
         }
-        if strip.rescale() {
+        if strip.rescale() || strip.is_bare() && bare::came_back(hwnd) {
             self.later(hwnd, Task::Read, 40);
             return;
         }
@@ -1462,6 +1482,8 @@ mod tests {
             grips: Vec::new(),
             menu: false,
             pressed: paint::Pressed::default(),
+            bare: false,
+            stays_dressed: false,
         }
     }
 

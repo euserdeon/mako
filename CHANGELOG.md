@@ -44,6 +44,11 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - The colour of the bar is no longer taken from the ground of the app's own buttons, as the Task
     Manager has in front, nor from one that was just lit; what covers them goes around the round
     corner of the window; and what an app says of its buttons as it closes is not kept.
+  - Where Windows draws an app's buttons over the app's own bar, as in the Task Manager, they are
+    gone instead of covered: nothing of them shows or trails there, in front or behind, and it costs
+    nothing. They are back as the marbles are turned off or Mako ends. What is behind the marbles
+    there changes with the window as it goes behind others, and leaves its round corner and its
+    outline free.
   - The marbles of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
   - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
   - In an app with a menu in its title bar, such as VEGAS Pro, the menus open under their names as those are shown, and the pointer goes from one to the next. Such a menu goes by where the pointer really is, so it is put where the app has the name, and its arrow is drawn where it was. On a display that is scaled the bar goes back where the app has it instead, for as long as a menu is open.

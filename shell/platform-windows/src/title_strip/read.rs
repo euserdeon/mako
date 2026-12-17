@@ -190,13 +190,20 @@ impl Reading {
     /// Takes the colours of another look at the same kind of bar, in a window of any width. `false`
     /// when they are of another bar.
     pub fn take_colours_of(&mut self, other: &Self) -> bool {
-        if self.height != other.height || other.tint.is_empty() {
+        // A bar may be told to be a little less tall behind others than in front: it is the same one.
+        let near = (self.height - other.height).abs() <= 16;
+        if !near || other.tint.is_empty() || other.left_ink.is_empty() || other.right_ink.is_empty()
+        {
             return false;
         }
+        let as_tall = |ink: &[u32]| {
+            let last = ink[ink.len() - 1];
+            (0..self.height as usize).map(|y| ink.get(y).copied().unwrap_or(last)).collect()
+        };
+        let (left_ink, right_ink) = (as_tall(&other.left_ink), as_tall(&other.right_ink));
         let (here, there) = (self.width.max(1) as usize, other.tint.len());
         self.tint = (0..here).map(|x| other.tint[x * there / here]).collect();
-        self.left_ink.clone_from(&other.left_ink);
-        self.right_ink.clone_from(&other.right_ink);
+        (self.left_ink, self.right_ink) = (left_ink, right_ink);
         true
     }
 
@@ -311,6 +318,11 @@ fn shapes(ink: &mut [bool], w: i32, h: i32) -> Vec<Mark> {
         }
     }
     found
+}
+
+/// The middle of the window's own buttons as drawn, where all three are.
+pub(super) fn glyphs_middle(picture: &Picture, scale: f32) -> Option<i32> {
+    drawn_buttons(picture, scale).filter(|(.., count)| *count == 3).map(|(_, middle, _)| middle)
 }
 
 /// The window's own buttons as drawn: where they start, their middle and how many were found.

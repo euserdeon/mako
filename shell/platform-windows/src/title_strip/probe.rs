@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Interface;
 
+use super::bare;
 use super::paint::Pressed;
-use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
+use super::read::{Picture, Reading, Room, Told, across, glyphs_middle, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
 use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
@@ -51,6 +52,10 @@ pub(super) struct Probe {
     pub menu: bool,
     /// Where its buttons go on to the edge of the window.
     pub pressed: Pressed,
+    /// Its own buttons are gone: there is nothing to cover.
+    pub bare: bool,
+    /// They were to go, and did not.
+    pub stays_dressed: bool,
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
@@ -152,7 +157,7 @@ pub(super) fn drags(hit: u32) -> bool {
     hit == HTCAPTION || hit == HTTOP
 }
 
-fn is_button(hit: u32) -> bool {
+pub(super) fn is_button(hit: u32) -> bool {
     matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
@@ -221,6 +226,16 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
             buttons: Some((left, end_of_standard(bottom, client.y - frame.y, px(4.0)))),
             exact: false,
             standard: true,
+            many,
+        });
+    }
+
+    // Where they are gone, they are kept free for all that: the app has nothing there.
+    if let Some((own, bottom)) = bare::was(hwnd, scale) {
+        return Some(Told {
+            buttons: Some(((frame.width - own).max(0), bottom)),
+            exact: true,
+            standard: false,
             many,
         });
     }
@@ -341,11 +356,23 @@ fn has_menu(hwnd: HWND, frame: ScreenRect, row: i32, to: i32, scale: f32) -> boo
 }
 
 /// Looks at the bar of `hwnd`. What is `shown` of it now is kept if it still fits.
-pub(super) fn look(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Look {
-    look_at(hwnd, shift, scale, shown).unwrap_or(Look::Nothing)
+pub(super) fn look(
+    hwnd: HWND,
+    shift: i32,
+    scale: f32,
+    shown: Option<Shown>,
+    undress: bool,
+) -> Look {
+    look_at(hwnd, shift, scale, shown, undress).unwrap_or(Look::Nothing)
 }
 
-fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<Look> {
+fn look_at(
+    hwnd: HWND,
+    shift: i32,
+    scale: f32,
+    shown: Option<Shown>,
+    undress: bool,
+) -> Option<Look> {
     // SAFETY: Plain read.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         return None;
@@ -413,6 +440,16 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         })
         .collect();
     let (buttons, middle) = (reading.buttons, reading.middle);
+    let pressed = pressed(hwnd, frame, buttons, middle);
+    // Those Windows draws need not be covered: they can go.
+    let drawn = (undress && told.exact && !bare::is(hwnd)).then(|| bare::drawn_at(hwnd)).flatten();
+    let by_windows = drawn.is_some_and(|at| {
+        let near = |a: i32, b: i32, off: f32| (a - b).abs() <= (off * scale).round() as i32;
+        near(at.left, buttons, 6.0)
+            && glyphs_middle(&picture, scale)
+                .is_some_and(|glyphs| near((at.top + at.bottom) / 2, glyphs, 2.0))
+    });
+    let taken = by_windows && bare::undress(hwnd, (frame.width - buttons, reading.height), scale);
     Some(Look::Bar(Box::new(Probe {
         frame,
         reading,
@@ -420,7 +457,9 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         told: told.standard || told.exact,
         grips,
         menu,
-        pressed: pressed(hwnd, frame, buttons, middle),
+        pressed,
+        bare: bare::is(hwnd),
+        stays_dressed: by_windows && !taken,
     })))
 }
 
@@ -445,7 +484,7 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
     let before = picture(hwnd, window, frame, 60).unwrap();
     let (w, h) = (before.width, before.height);
     let mut after = before.pixels.clone();
-    let look = look(hwnd, shift, scale, None);
+    let look = look(hwnd, shift, scale, None, false);
     let other = format!("{look:?}").chars().take(20).collect::<String>();
     let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
     let words = probe.as_ref().map_or_else(
