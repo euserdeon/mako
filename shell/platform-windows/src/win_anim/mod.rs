@@ -16,6 +16,7 @@ mod watchdog;
 #[cfg(test)]
 mod genie_geometry;
 mod capture;
+mod gaps;
 mod glass_feed;
 mod hooks;
 mod launch;
@@ -70,6 +71,7 @@ use hooks::{
     AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_drag_change,
     foreground_maximize_change, push_hook_event,
 };
+use gaps::Part;
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
     MAX_OVERLAY_WIDTH, OverlayRenderer, UNDRAWN_WAIT, activate_start_rect, union_screen_rects,
@@ -1017,6 +1019,7 @@ fn worker_main(
     }
 
     while running {
+        gaps::spent(Part::Wait);
         watchdog.busy();
         if watchdog.take_fired() {
             // The worker was stuck and its overlay was hidden: whatever it was showing is stale.
@@ -1491,6 +1494,7 @@ fn worker_main(
         );
 
         // 6. Complete any ready or timed-out one-shot WGC captures.
+        gaps::spent(Part::Asked);
         poll_in_flight_captures(
             now,
             frame_period,
@@ -1526,6 +1530,8 @@ fn worker_main(
                 }
             }
         }
+
+        gaps::spent(Part::Pictures);
 
         // 7. Render active animations strictly locked to `frame_period` (120.0 / 144.0 Hz),
         //    with immediate Frame 0 kickoff whenever a new animation starts.
@@ -1614,6 +1620,7 @@ fn worker_main(
 
         // 8. Exact kernel wait waking immediately on messages/WGC/commands OR exact `HighResTimer` tick.
         watchdog.idle();
+        gaps::spent(Part::Rest);
         wait_next_cycle(
             &wake,
             pace_timer.as_ref(),

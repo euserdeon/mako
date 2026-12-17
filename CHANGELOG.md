@@ -146,6 +146,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **The Dock and the island are no longer drawn for what moves beside them**: something animated on the desktop next to the Dock, or an app changing under the closed island, had all their glass drawn again for nothing, at about 3.5 % of the GPU with nobody at the computer. What moves behind the glass is still followed frame by frame.
 - **The Dock's glass** no longer keeps the app before behind it, nor misses the fade from one to the other, while the pointer rests on it and the menu bar changes: up to some seconds.
 - **Menus on the second display** no longer have behind them the windows of the main one, after a menu was open there: their glass was a flat grey of another app.
 - **Finder's menus** have what is behind them in their glass again, and not the wallpaper alone.

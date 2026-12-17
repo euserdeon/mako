@@ -3566,6 +3566,101 @@ mod tests {
         }
     }
 
+    /// A Dock on the second display with something animated near it: how often it draws. For
+    /// `MAKO_BENCH_SECS` (6) each, with that beside its glass and behind it.
+    #[test]
+    #[ignore = "shows a Dock and something animated on the second display"]
+    fn a_dock_draws_for_what_is_animated_behind_it_and_not_beside_it() {
+        let _screen = the_screen();
+        use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWLP_USERDATA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        };
+        // SAFETY: This thread's own setting.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let (ox, oy) = test_monitor_origin();
+        if (ox, oy) == (0, 0) {
+            return;
+        }
+        let secs = std::env::var("MAKO_BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+        let canvas = ScreenRect::new(ox, oy + 80, 1366, 200);
+        let pill = [341.0, 100.0, 684.0, 66.0];
+        let beside = (canvas.right() - 161, canvas.y + 60);
+        let behind = (canvas.x + 600, canvas.y + 60);
+        let window = |class, ex, rect: ScreenRect| {
+            // SAFETY: A window of this thread's, that takes neither the focus nor the mouse.
+            unsafe {
+                let hmod = GetModuleHandleW(None).unwrap();
+                RegisterClassExW(&WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(test_paint_proc),
+                    hInstance: hmod.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | ex,
+                    class, w!("MakoTestDock"), WS_POPUP,
+                    rect.x, rect.y, rect.width, rect.height, None, None, Some(hmod.into()), None,
+                )
+                .unwrap();
+                show_without_transition(hwnd);
+                OwnedHwnd(hwnd)
+            }
+        };
+        let moving = window(
+            w!("MakoBenchMoving"),
+            Default::default(),
+            ScreenRect::new(beside.0, beside.1, 160, 160),
+        );
+        let dock = window(w!("MakoBenchDock"), WS_EX_NOREDIRECTIONBITMAP, canvas);
+        let ctx = DCompContext::new().unwrap();
+        let mut glass = GpuDockGlass::new(&ctx, dock.0, dock.0, canvas).unwrap();
+        let theme = shell_core::DockTheme::dark();
+        let overlay = GpuDockOverlay { icons: &[], separators: &[] };
+        let mut draws_in = |at: (i32, i32), secs: u64| {
+            // SAFETY: The test's own window.
+            let _ = unsafe {
+                SetWindowPos(moving.0, None, at.0, at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            };
+            let scene = glass.present_scene(
+                canvas, pill, (0.0, 0.0), shell_core::DockPosition::Bottom, 18.0, &theme, &overlay,
+            );
+            scene.unwrap();
+            glass.refresh_capture();
+            let (start, mut drawn, mut painted, mut msg) = (Instant::now(), 0u32, 0u32, MSG::default());
+            while start.elapsed() < Duration::from_secs(secs) {
+                painted += 1;
+                // SAFETY: The test's own windows, and the messages of this thread.
+                unsafe {
+                    SetWindowLongPtrW(moving.0, GWLP_USERDATA, (painted.wrapping_mul(37) & 0xFF_FFFF) as isize);
+                    let _ = InvalidateRect(Some(moving.0), None, true);
+                    let _ = UpdateWindow(moving.0);
+                    let next = start + Duration::from_millis(u64::from(painted) * 16);
+                    while Instant::now() < next {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == crate::live_backdrop::WM_APP_LIVE_FRAME {
+                                glass.present_backdrop().unwrap();
+                                drawn += u32::from(start.elapsed() > Duration::from_secs(2));
+                            }
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+            drawn / (secs as u32 - 2)
+        };
+        let (beside, behind) = (draws_in(beside, secs), draws_in(behind, secs));
+        println!("draws a second: {beside} beside it, {behind} behind it");
+        assert_eq!(beside, 0, "drawn for what is beside it");
+        assert!(behind >= 30, "{behind} a second for what is behind it");
+    }
+
     /// What Finder's menus wait for: the capture starts once, rests with no crop asked for, and
     /// has the next menu's crop soon after it is. Prints how long each takes, on the display at
     /// `MAKO_CAPTURE_AT=x,y`, `MAKO_CAPTURE_ROUNDS` times over.
@@ -3911,6 +4006,7 @@ mod tests {
                 generation: 1,
                 requested: ScreenRect::new(12, 8, 32, 32),
                 capacity: (32, 32),
+                watched: None,
             },
             CaptureOutput {
                 bounds,
@@ -4026,6 +4122,7 @@ mod tests {
                 generation: 1,
                 requested: ScreenRect::new(12, 8, 32, 32),
                 capacity: (32, 32),
+                watched: None,
             },
             CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),

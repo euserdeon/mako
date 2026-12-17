@@ -43,6 +43,7 @@ use crate::dock_glass::{blob_bytes, compile_source};
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
+use super::gaps::{self, Part};
 use super::glass_feed::GlassFeed;
 use super::DockPlace;
 
@@ -627,30 +628,6 @@ fn genie_log(line: &str) {
     } else {
         crate::probe_dwm_visual::capture_log(line);
     }
-}
-
-/// Presents since the last finished animation, for the diagnostics log.
-static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Longest time between two presents since the last finished animation, and when the last one
-/// went out (microseconds since `PRESENT_CLOCK`; 0 = none yet): a stutter shows up in the log.
-static WORST_PRESENT_GAP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PRESENT_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
-fn note_present() {
-    let now = PRESENT_CLOCK.get_or_init(Instant::now).elapsed().as_micros().max(1) as u64;
-    let last = LAST_PRESENT_US.swap(now, Ordering::Relaxed);
-    if last != 0 {
-        WORST_PRESENT_GAP_US.fetch_max(now.saturating_sub(last), Ordering::Relaxed);
-    }
-}
-
-/// "N presents, worst gap M ms" for the animation that just ended; starts the next count.
-fn take_present_stats() -> String {
-    let presents = PRESENTS.swap(0, Ordering::Relaxed);
-    let worst = WORST_PRESENT_GAP_US.swap(0, Ordering::Relaxed);
-    LAST_PRESENT_US.store(0, Ordering::Relaxed);
-    format!("{presents} presents, worst gap {:.1} ms", worst as f32 / 1000.0)
 }
 
 /// Where the Dock genie lands, the way the macOS Dock places it: a square tile as tall as the
@@ -1695,11 +1672,8 @@ impl OverlayRenderer {
         self.glass_feed.publish();
         self.last_present_static = self.all_active_held();
         // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
-        PRESENTS.swap(0, Ordering::Relaxed);
-        WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
-        LAST_PRESENT_US.store(0, Ordering::Relaxed);
-        PRESENTS.fetch_add(1, Ordering::Relaxed);
-        note_present();
+        gaps::start();
+        gaps::presented();
         if let Some(q) = &self.gpu_event_query {
             let sync_deadline = Instant::now() + GPU_EVENT_SYNC_TIMEOUT;
             let mut gpu_done: u32 = 0;
@@ -1983,7 +1957,7 @@ impl OverlayRenderer {
                             "genie: {:?} hwnd={:#x} done after {} (confirmed={})",
                             anim.kind,
                             anim.hwnd,
-                            take_present_stats(),
+                            gaps::take(),
                             anim.restore_confirmed_at.is_some()
                         ));
                         *slot = None;
@@ -1997,7 +1971,7 @@ impl OverlayRenderer {
                         "genie: {:?} hwnd={:#x} done after {}",
                         anim.kind,
                         anim.hwnd,
-                        take_present_stats()
+                        gaps::take()
                     ));
                     *slot = None;
                     continue;
@@ -2007,7 +1981,7 @@ impl OverlayRenderer {
                     "genie: {:?} hwnd={:#x} done after {}",
                     anim.kind,
                     anim.hwnd,
-                    take_present_stats()
+                    gaps::take()
                 ));
                 if anim.kind == AnimKind::ScaleClose && anim.needs_close_cleanup {
                     report.completed_closes.push(anim.hwnd);
@@ -2047,6 +2021,7 @@ impl OverlayRenderer {
         };
 
         let drawn = self.draw_frame(&rtv, &progresses, now);
+        gaps::spent(Part::Draw);
         drop(rtv);
         for anim in self.anims.iter_mut().flatten() {
             if anim.kind.hands_off_to_window() && anim.restore_confirmed_at.is_some() {
@@ -2063,10 +2038,10 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return report;
         }
+        gaps::spent(Part::Present);
         self.glass_feed.publish();
         self.last_present_static = self.all_active_held();
-        PRESENTS.fetch_add(1, Ordering::Relaxed);
-        note_present();
+        gaps::presented();
 
         if need_show {
             self.show_overlay_in_z_order(bounds);

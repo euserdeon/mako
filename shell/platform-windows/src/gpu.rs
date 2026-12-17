@@ -36,6 +36,8 @@ struct Device {
     turns: ID3D11Multithread,
     /// How many turns whoever draws now has, one within another: only looked at within one.
     within: AtomicU32,
+    /// Others draw with it too (`Gpu::shared`).
+    by_many: bool,
 }
 
 // SAFETY: The device is free-threaded, and so is what hands out the turns. The context is reached
@@ -111,7 +113,7 @@ impl Gpu {
             // when it presents or captures.
             let _ = unsafe { turns.SetMultithreadProtected(true) };
         }
-        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0) })))
+        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0), by_many })))
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
@@ -120,8 +122,9 @@ impl Gpu {
 
     /// The context, for whoever has a device to themselves (`Gpu::alone`).
     pub(crate) fn context_alone(&self) -> &ID3D11DeviceContext {
-        // SAFETY: Plain query of a live device.
-        debug_assert!(!unsafe { self.0.turns.GetMultithreadProtected() }.as_bool());
+        // Not told by whether its calls wait for each other: Windows has them do so on any device
+        // it captures with.
+        debug_assert!(!self.0.by_many);
         &self.0.context
     }
 
@@ -223,6 +226,10 @@ mod tests {
         assert!(Arc::ptr_eq(&first.0, &elsewhere.expect("the thread went well").0));
         let alone = Gpu::alone(None).expect("a device");
         assert!(!Arc::ptr_eq(&first.0, &alone.0));
+        assert_eq!(alone.context_alone(), &alone.0.context);
+        // As Windows does once it captures with it.
+        // SAFETY: A device of the test's own.
+        let _ = unsafe { alone.0.turns.SetMultithreadProtected(true) };
         assert_eq!(alone.context_alone(), &alone.0.context);
     }
 

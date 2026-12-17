@@ -89,6 +89,17 @@ pub(crate) fn intersection(a: ScreenRect, b: ScreenRect) -> ScreenRect {
     )
 }
 
+/// The part of the desktop a glass reads, `part` of the screen, as it is told to the capture
+/// (`DockCapture::watch`): larger by up to a step each way. The capture looks again each time it
+/// grows, which a glass that moves does in a few steps then, each a little before it is there.
+pub(crate) fn watched_around(part: ScreenRect) -> ScreenRect {
+    const STEP: i32 = 32;
+    let down = |at: i32| at.div_euclid(STEP) * STEP;
+    let up = |at: i32| -down(-at);
+    let (x, y) = (down(part.x), down(part.y));
+    ScreenRect::new(x, y, up(part.right()) - x, up(part.bottom()) - y)
+}
+
 pub(crate) fn output_for(
     adapter: &IDXGIAdapter,
     target: ScreenRect,
@@ -433,22 +444,26 @@ impl CropComparison {
             .ok_or_else(|| E_FAIL.into())
     }
 
-    /// Has the GPU look whether two pictures differ, which `changed` then tells.
+    /// Has the GPU look whether two pictures of a size differ in `part`, which `changed` then tells.
     fn compare(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         old_view: &ID3D11ShaderResourceView,
         next_view: &ID3D11ShaderResourceView,
-        (width, height): (u32, u32),
+        size: (u32, u32),
+        part: D3D11_BOX,
     ) -> Result<()> {
-        let target = self.target(device, (width, height))?.clone();
+        let target = self.target(device, size)?.clone();
         // SAFETY: The capture worker owns the device context, `old_view` is a private GPU
         // texture (no keyed mutex), and `next_view` is under the worker's exclusive lock.
         unsafe {
+            // The pixels keep their places in the pictures: only those of the part are looked at.
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: part.left as f32,
+                TopLeftY: part.top as f32,
+                Width: (part.right - part.left) as f32,
+                Height: (part.bottom - part.top) as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
@@ -523,6 +538,9 @@ pub(crate) struct CaptureRequest {
     pub(crate) generation: u64,
     pub(crate) requested: ScreenRect,
     pub(crate) capacity: (u32, u32),
+    /// The part of it that a change has to reach for the client to be told: what its glass reads
+    /// now. `None` for all of it.
+    pub(crate) watched: Option<ScreenRect>,
 }
 
 /// How soon a client needs the desktop's changes.
@@ -569,6 +587,7 @@ impl CaptureClient {
                 generation,
                 requested: ScreenRect::default(),
                 capacity: (0, 0),
+                watched: None,
             },
             pace: CapturePace::Live,
             frame: None,
@@ -1231,6 +1250,26 @@ impl DockCapture {
         }
     }
 
+    /// Tells which part of the crop the glass reads now (`None`: all of it). What changes in the
+    /// rest alone is kept but not told, so nothing is drawn for it; once more of it is read, it is
+    /// looked at again. Desktop duplication would have to start anew for that: there all of it is
+    /// told.
+    pub(crate) fn watch(&self, part: Option<ScreenRect>) {
+        if self.source.0.backend != CaptureBackend::DwmVisual {
+            return;
+        }
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+            && client.request.watched != part
+        {
+            client.request.watched = part;
+            drop(state);
+            shared.notify();
+        }
+    }
+
     /// How soon this crop needs what changes behind it. The shared-visual backend leaves the
     /// desktop's frames alone, at no GPU cost, while no client needs them; the newest is at hand
     /// for when one does.
@@ -1338,6 +1377,8 @@ impl Drop for Acquired<'_> {
 pub(crate) struct CaptureRegion {
     pub(crate) request: CaptureRequest,
     pub(crate) screen: ScreenRect,
+    /// The part of `screen` the client is told the changes of (`CaptureRequest::watched`).
+    pub(crate) watched: ScreenRect,
     pub(crate) output: CaptureOutput,
 }
 
@@ -1346,9 +1387,16 @@ impl CaptureRegion {
         if !contains_center(output.bounds, request.requested) {
             return None;
         }
+        let screen = intersection(output.bounds, request.requested);
+        let watched = request
+            .watched
+            .map(|part| intersection(screen, part))
+            .filter(|part| !part.is_empty())
+            .unwrap_or(screen);
         Some(Self {
             request,
-            screen: intersection(output.bounds, request.requested),
+            screen,
+            watched,
             output,
         })
     }
@@ -1401,6 +1449,8 @@ pub(crate) struct CropLane {
     last_private: Option<PrivateCrop>,
     active: usize,
     copied: Option<(u64, ScreenRect, u32)>,
+    /// What the last look compared (`CaptureRegion::watched`): the rest may have changed since.
+    watched: ScreenRect,
     serial: u64,
 }
 
@@ -1420,6 +1470,7 @@ impl CropLane {
             generation != region.request.generation
                 || rotation != region.output.rotation
                 || intersection(copied, region.screen) != region.screen
+                || intersection(self.watched, region.watched) != region.watched
         })
     }
 
@@ -1532,7 +1583,21 @@ impl CropLane {
             && prev_priv.size.0 >= size.0
             && prev_priv.size.1 >= size.1
         {
-            let asked = comparison.compare(device, &turn, &prev_priv.view, &crop.view, size);
+            let part = region.output.source_box(region.watched);
+            let asked = comparison.compare(
+                device,
+                &turn,
+                &prev_priv.view,
+                &crop.view,
+                size,
+                D3D11_BOX {
+                    left: part.left - source.left,
+                    top: part.top - source.top,
+                    right: part.right - source.left,
+                    bottom: part.bottom - source.top,
+                    ..part
+                },
+            );
             // Whoever else draws does so while the GPU looks.
             drop(turn);
             asked.and_then(|()| comparison.changed(gpu)).unwrap_or(true)
@@ -1540,6 +1605,7 @@ impl CropLane {
             drop(turn);
             true
         };
+        self.watched = region.watched;
         if pixels_changed {
             let turn = gpu.turn();
             let needs_priv = self
@@ -2035,6 +2101,139 @@ mod tests {
         }
     }
 
+    /// A lane looking at pictures 64 x 64 of one colour with a spot of another at `spot`.
+    fn look_at(
+        gpu: &Gpu,
+        lane: &mut CropLane,
+        comparison: &mut CropComparison,
+        spot: Option<(usize, usize)>,
+        watched: Option<ScreenRect>,
+    ) -> Option<CaptureFrame> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, D3D11_USAGE_IMMUTABLE};
+        let mut pixels = vec![0xFF_204080u32; 64 * 64];
+        if let Some((x, y)) = spot {
+            pixels[y * 64 + x] = 0xFF_FFFFFF;
+        }
+        let mut picture = None;
+        // SAFETY: `pixels` holds the whole picture until it is made.
+        unsafe {
+            gpu.device()
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: 64,
+                        Height: 64,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_IMMUTABLE,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: pixels.as_ptr().cast(),
+                        SysMemPitch: 64 * 4,
+                        SysMemSlicePitch: 0,
+                    }),
+                    Some(&mut picture),
+                )
+                .expect("a picture");
+        }
+        let request = CaptureRequest {
+            hwnd: 0,
+            generation: 1,
+            requested: ScreenRect::new(0, 0, 64, 64),
+            capacity: (64, 64),
+            watched,
+        };
+        let output = CaptureOutput {
+            bounds: ScreenRect::new(0, 0, 64, 64),
+            rotation: 0,
+        };
+        let region = CaptureRegion::new(request, output).expect("a region");
+        lane.update(gpu, &picture.expect("a picture"), region, comparison, None)
+            .expect("a look")
+    }
+
+    #[test]
+    fn a_change_only_where_the_glass_does_not_read_brings_no_frame() {
+        let Some(gpu) = Gpu::shared(None) else {
+            return;
+        };
+        let mut comparison = CropComparison::new(gpu.device()).expect("the comparison");
+        let mut lane = CropLane::default();
+        let glass = Some(ScreenRect::new(16, 8, 24, 40));
+        let mut look = |spot| look_at(&gpu, &mut lane, &mut comparison, spot, glass).is_some();
+
+        assert!(look(None), "the first is always told");
+        for beside in [(0, 0), (15, 20), (40, 20), (20, 7), (20, 48), (63, 63)] {
+            assert!(!look(Some(beside)), "{beside:?} is not behind the glass");
+        }
+        // Its very corners count, each time one changes.
+        for behind in [(16, 8), (39, 8), (16, 47), (39, 47)] {
+            assert!(look(Some(behind)), "{behind:?} is behind the glass");
+            assert!(!look(Some(behind)), "{behind:?} is told once");
+        }
+    }
+
+    #[test]
+    fn what_changed_beside_the_glass_is_told_once_the_glass_reaches_it() {
+        let Some(gpu) = Gpu::shared(None) else {
+            return;
+        };
+        let mut comparison = CropComparison::new(gpu.device()).expect("the comparison");
+        let mut lane = CropLane::default();
+        let narrow = Some(ScreenRect::new(16, 0, 24, 64));
+        let wide = Some(ScreenRect::new(8, 0, 48, 64));
+        let region = |watched| {
+            let request = CaptureRequest {
+                hwnd: 0,
+                generation: 1,
+                requested: ScreenRect::new(0, 0, 64, 64),
+                capacity: (64, 64),
+                watched,
+            };
+            let output = CaptureOutput {
+                bounds: ScreenRect::new(0, 0, 64, 64),
+                rotation: 0,
+            };
+            CaptureRegion::new(request, output).expect("a region")
+        };
+        let beside = Some((50, 30));
+
+        assert!(look_at(&gpu, &mut lane, &mut comparison, None, narrow).is_some());
+        assert!(look_at(&gpu, &mut lane, &mut comparison, beside, narrow).is_none());
+        assert!(!lane.needs_seed(region(narrow)), "nothing is left to look at");
+        assert!(lane.needs_seed(region(wide)), "more is read: it is looked at again");
+        assert!(look_at(&gpu, &mut lane, &mut comparison, beside, wide).is_some());
+        assert!(!lane.needs_seed(region(wide)));
+        assert!(!lane.needs_seed(region(narrow)), "less of it needs no look");
+        assert!(lane.needs_seed(region(None)), "all of it was never compared");
+    }
+
+    #[test]
+    fn a_glass_elsewhere_than_its_crop_is_told_of_all_of_it() {
+        let request = |watched| CaptureRequest {
+            hwnd: 0,
+            generation: 1,
+            requested: ScreenRect::new(-20, 40, 100, 60),
+            capacity: (100, 60),
+            watched,
+        };
+        let output = CaptureOutput {
+            bounds: ScreenRect::new(0, 0, 200, 80),
+            rotation: 0,
+        };
+        let watched = |part| CaptureRegion::new(request(part), output).expect("a region").watched;
+        let all = ScreenRect::new(0, 40, 80, 40);
+        assert_eq!(watched(None), all);
+        assert_eq!(watched(Some(ScreenRect::new(300, 300, 10, 10))), all);
+        assert_eq!(
+            watched(Some(ScreenRect::new(30, 0, 20, 200))),
+            ScreenRect::new(30, 40, 20, 40)
+        );
+    }
+
     #[test]
     fn crop_lane_triple_buffers_without_locking_active_slot_and_compares_sub_millisecond() {
         use std::time::Instant;
@@ -2085,6 +2284,7 @@ mod tests {
                 generation: 1,
                 requested: ScreenRect::new(0, 0, 64, 64),
                 capacity: (64, 64),
+                watched: None,
             },
             CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),

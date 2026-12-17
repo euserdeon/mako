@@ -1638,6 +1638,10 @@ impl Runtime {
         let size = (drawn.rect.width, drawn.rect.height);
         let on = MenuMaterial::island_is_on(&body, shoulder, drop, dpi, size);
         drawn.shader.draw_only_on(on);
+        if drawn.glass {
+            let reads = material.island_reads(&body, shoulder, drop, dpi, size);
+            drawn.shader.watch_only(reads);
+        }
         let pixels = upload.map(|region| (&drawn.overlay[..], Some(region)));
         let moving = self.island.is_moving();
         if let Err(error) = drawn.shader.present_region(pixels, material, moving) {

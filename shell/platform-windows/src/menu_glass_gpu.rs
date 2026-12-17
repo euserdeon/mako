@@ -24,8 +24,11 @@ use windows::core::{BOOL, Error, Result, s};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+    watched_around,
 };
-use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
+use crate::dock_glass::{
+    Program, RenderCrop, Texture, compile, compile_source, dock_tint, glass_reach,
+};
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
 use crate::gpu::Gpu;
@@ -636,7 +639,30 @@ impl MenuMaterial {
         scale: f32,
         size: (i32, i32),
     ) -> ScreenRect {
-        let around = ISLAND_SHADOW * scale;
+        Self::island_within(body, shoulder, drop, ISLAND_SHADOW * scale, size)
+    }
+
+    /// What of what is behind the same surface this glass of the island's reads.
+    pub(crate) fn island_reads(
+        &self,
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
+        let reach = glass_reach(scale, self.wants_blur().unwrap_or(0.0));
+        Self::island_within(body, shoulder, drop, reach, size)
+    }
+
+    /// The island and what lies up to `around` pixels from it.
+    fn island_within(
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        around: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
         let side = body.half_size.x + shoulder.max(0.0);
         let left = body.center.x - side.max(body.center.x - drop[0] + drop[2]) - around;
         let right = (body.center.x + side).max(drop[0] + drop[2]) + around;
@@ -1112,6 +1138,16 @@ impl MenuShader {
             };
         }
         self.only_on = Some(part);
+    }
+
+    /// From now on only what changes behind `part` of the surface is drawn anew, as its glass reads
+    /// no more than that.
+    pub(crate) fn watch_only(&self, part: ScreenRect) {
+        if let Some(capture) = &self.capture {
+            let (x, y) = (self.rect.x + part.x, self.rect.y + part.y);
+            let part = ScreenRect::new(x, y, part.width, part.height);
+            capture.watch(Some(watched_around(part)));
+        }
     }
 
     /// Whether its window is on the screen. One that is kept for the next time, hidden, needs none
@@ -1606,6 +1642,78 @@ pub(crate) mod tests {
                     if wide < 200.0 {
                         let part = on.width * on.height;
                         assert!(part * 5 < within.0 * within.1, "{what}: most of it is left out");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `desktop` with stripes over all of it but `part`.
+    pub(crate) fn striped_but_for(desktop: &[u32], width: u32, part: ScreenRect) -> Vec<u32> {
+        let place = |i: usize| (i as i32 % width as i32, i as i32 / width as i32);
+        desktop
+            .iter()
+            .enumerate()
+            .map(|(i, px)| match place(i) {
+                (x, y) if part.contains(x, y) => *px,
+                (x, y) if (x / 8 + y / 8) % 2 == 0 => 0xFF_FFFFFF,
+                _ => 0xFF_000000,
+            })
+            .collect()
+    }
+
+    /// The most any channel of two pictures differs by.
+    pub(crate) fn furthest_apart(one: &[u32], other: &[u32]) -> u32 {
+        let channels = |px: u32| [px >> 24, (px >> 16) & 255, (px >> 8) & 255, px & 255];
+        one.iter()
+            .zip(other)
+            .flat_map(|(a, b)| channels(*a).into_iter().zip(channels(*b)))
+            .map(|(a, b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn what_changes_beside_what_the_island_reads_shows_nowhere_on_it() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0f32, 1.5] {
+            let size = ((640.0 * scale) as u32, (400.0 * scale) as u32);
+            let middle = size.0 as f32 * 0.5;
+            let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+            let nothing = vec![0u32; desktop.len()];
+            for (wide, tall, radius, drop) in [
+                (164.0, 30.0, 15.0, [0.0; 3]),
+                (182.0, 33.0, 16.0, [120.0, 17.0, 15.0]),
+                (500.0, 248.0, 24.0, [0.0; 3]),
+            ] {
+                let mut blurry = DockTheme::dark();
+                blurry.glass.blur_radius = Some(30.0);
+                for theme in [DockTheme::dark(), DockTheme::light(), blurry] {
+                    let half = Vec2::new(wide * 0.5 * scale, (tall + 80.0) * 0.5 * scale);
+                    let center = Vec2::new(middle, tall * scale - half.y);
+                    let body = GlassShape::rounded(center, half, radius * scale, 4.0);
+                    let drop: [f32; 3] = if drop[2] > 0.0 {
+                        [middle + drop[0] * scale, drop[1] * scale, drop[2] * scale]
+                    } else {
+                        [middle, 0.0, 0.0]
+                    };
+                    let shoulder = 8.0 * scale;
+                    let words = GlassText { light: true, shade: 1.0, busy: 1.0, moving: false };
+                    let material =
+                        MenuMaterial::island(body, shoulder, drop, scale, &theme, 1.0, false)
+                            .with_text(words, &theme);
+                    let within = (size.0 as i32, size.1 as i32);
+                    let part = material.island_reads(&body, shoulder, drop, scale, within);
+                    let other = striped_but_for(&desktop, size.0, part);
+                    let [one, other] = [&desktop, &other]
+                        .map(|behind| gpu.render(size, behind, &nothing, material).expect("drawn"));
+                    let apart = furthest_apart(&one, &other);
+                    assert!(apart <= 2, "{wide}x{tall}, {scale}x: {apart} with {part:?}");
+                    if wide < 200.0 && material.wants_blur().is_none_or(|blur| blur <= 10.0) {
+                        let much = part.width * part.height;
+                        assert!(much * 2 < within.0 * within.1, "{part:?} is most of it");
                     }
                 }
             }
