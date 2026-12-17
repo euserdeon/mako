@@ -19,6 +19,7 @@ members = [
     "shell/desktop-bin",
     "shell/desktop-ui",
     "shell/calendar-bin",
+    "shell/activity-bin",
     "shell/settings-bin",
     "tools/shell-recovery",
     "decorator/decorator-policy",
