@@ -48,11 +48,15 @@ pub(super) fn lets_through(behind: Option<&Reading>, front: Option<&Reading>) ->
     let (Some(behind), Some(front)) = (behind, front) else {
         return false;
     };
+    // Up to the buttons: those may be lit.
+    let bar = |look: &'_ Reading| {
+        let end = look.tint.len() * look.buttons.max(0) as usize / look.width.max(1) as usize;
+        look.tint[..end.min(look.tint.len())].to_vec()
+    };
+    let (behind, front) = (bar(behind), bar(front));
     let only = |tint: &[u32], plain: u32| tint.iter().all(|ink| difference(*ink, plain) == 0);
-    !behind.tint.is_empty()
-        && PLAIN_BACKDROPS
-            .iter()
-            .any(|plain| only(&behind.tint, *plain) && !only(&front.tint, *plain))
+    !behind.is_empty()
+        && PLAIN_BACKDROPS.iter().any(|plain| only(&behind, *plain) && !only(&front, *plain))
 }
 
 /// What the window itself tells about its buttons, before its picture is looked at.
@@ -880,30 +884,60 @@ fn panels_begin(picture: &Picture, from: i32, end: i32, buttons: i32) -> Option<
 }
 
 /// The columns among the window's own buttons that have nothing but the bar, with `behind`, the one
-/// its colour is taken from. Those of a lit button are left out.
+/// its colour is taken from.
 fn between_buttons(
     picture: &Picture,
     (buttons, behind): (i32, i32),
     (middle, height): (i32, i32),
     skip: i32,
 ) -> Vec<i32> {
-    let bar = picture.at(behind, middle);
-    // What is drawn has softer edges, which are none of the bar.
-    let even = |x: i32| difference(picture.at(x, middle), picture.at(x - 1, middle)) <= 6;
-    let mut found: Vec<i32> = (buttons + skip..picture.width - skip)
-        .filter(|&x| {
-            x > 1
-                && x < picture.width - 3
-                && even(x)
-                && even(x + 1)
-                && picture.plain(x, 4, height - 3)
-                && difference(picture.at(x, middle), bar) < 26
-        })
-        .chain((behind >= buttons).then_some(behind))
-        .collect();
+    let mut found = follow_the_bar(picture, buttons, (middle, height), skip).unwrap_or_default();
+    found.extend((behind >= buttons).then_some(behind));
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// The columns from its buttons on that go on as the bar is right before them. `None` when something
+/// is drawn there, so that nobody can tell.
+///
+/// A button has a ground of its own as the pointer is on it, and for a moment after, and in some apps
+/// all of them have one as their window is in front: it is the bar but for a shade, from one end of
+/// the button to the other. So the bar is followed from before them on, and what does not go on from
+/// there as it was is left out.
+fn follow_the_bar(
+    picture: &Picture,
+    buttons: i32,
+    (middle, height): (i32, i32),
+    skip: i32,
+) -> Option<Vec<i32>> {
+    let ink = |x: i32| picture.at(x, middle);
+    // What is drawn has softer edges, which are none of the bar.
+    let free = |x: i32| {
+        x > 1
+            && x < picture.width - 3
+            && picture.plain(x, 4, height - 3)
+            && difference(ink(x), ink(x - 1)) <= 6
+            && difference(ink(x + 1), ink(x)) <= 6
+    };
+    let step = |a: u32, b: u32| {
+        [0, 8, 16].map(|at| ((a >> at) & 255).abs_diff((b >> at) & 255)).into_iter().fold(0, u32::max)
+    };
+    let before = (buttons - 4 * skip..buttons - 1).rev().find(|&x| free(x))?;
+    let (mut last, mut at, mut lit) = (ink(before), before, false);
+    let mut found = Vec::new();
+    for x in (buttons - 1..picture.width - skip).filter(|&x| free(x)) {
+        // Over a glyph the bar may have gone on a little; from one column to the next it has not.
+        let most = if x - at > 2 && !lit { 2 } else { 1 };
+        lit = step(ink(x), last) > most;
+        if !lit {
+            (last, at) = (ink(x), x);
+            if x >= buttons {
+                found.push(x);
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The columns around `x` that have nothing but the bar in them and are all the same, if the bar
@@ -940,6 +974,13 @@ fn behind_buttons(
     middle: i32,
     skip: i32,
 ) -> i32 {
+    if let Some(bar) = follow_the_bar(picture, buttons, (middle, height), skip) {
+        // With a ground under all of them there is none.
+        return bar.get(bar.len() / 2).copied().unwrap_or_else(|| {
+            let whole = |x: &i32| *x > 2 && picture.plain(*x, 4, height - 3);
+            (buttons - 4 * skip..buttons - 1).rev().find(whole).unwrap_or(buttons - 4)
+        });
+    }
     let each = ((picture.width - buttons) / 3).max(1);
     let bottom = (2 * middle - 2).min(picture.height);
     let whole = |x: i32| picture.plain(x, 4, height - 3);
@@ -1198,6 +1239,42 @@ mod tests {
         let read = look(&draw, told);
         assert!(read.height >= 42, "{} leaves some of it to be pressed", read.height);
         assert!(read.height <= 48, "{} goes over what is below", read.height);
+    }
+
+    /// The Task Manager, looked at as the red of its close button went.
+    #[test]
+    fn a_button_that_was_lit_gives_the_bar_none_of_its_colour() {
+        let told = Told { buttons: Some((862, 42)), exact: true, standard: false, many: true };
+        for (shade, name) in [(0x24_2020, "nearly gone"), (0x30_1E1E, "red"), (0x2D_2D2D, "grey")] {
+            for button in 0..3 {
+                let mut draw = Draw::bar(1000, 48);
+                draw.fill(0, 0, 1000, 48, 0x20_2020);
+                draw.fill(862 + 46 * button, 0, 862 + 46 * (button + 1), 42, shade);
+                let seen = look(&draw.words(60, 180, 26).buttons(15, 46, 10), told);
+                assert!(
+                    seen.tint.iter().all(|ink| *ink == 0xFF20_2020),
+                    "{name} on {button}: {:x?}",
+                    seen.tint.iter().find(|ink| **ink != 0xFF20_2020)
+                );
+                assert!(seen.right_ink.iter().all(|ink| *ink == 0xFF20_2020), "{name} {button}");
+            }
+        }
+    }
+
+    /// The Task Manager in front: its buttons answer as far down as their ground goes, so that there
+    /// is nothing of the bar below them to tell the two apart by.
+    #[test]
+    fn a_ground_as_tall_as_the_buttons_is_not_the_bar() {
+        let told = Told { buttons: Some((796, 31)), exact: true, standard: false, many: true };
+        for (ground, name) in [(0x26_2B34, "a shade"), (0x1E_232C, "a little"), (0x5A_5A5A, "a lot")] {
+            let mut draw = Draw::bar(936, 48);
+            draw.fill(0, 0, 936, 48, 0x1B_2029);
+            draw.fill(796, 0, 936, 31, ground);
+            let seen = look(&draw.words(88, 250, 24).buttons(15, 46, 10), told);
+            let off = |ink: &&u32| **ink != 0xFF1B_2029;
+            assert_eq!(seen.right_ink.iter().find(off), None, "{name}");
+            assert_eq!(seen.tint.iter().find(off), None, "{name}");
+        }
     }
 
     /// As the Task Manager, Notepad, Claude and Vsync were read.

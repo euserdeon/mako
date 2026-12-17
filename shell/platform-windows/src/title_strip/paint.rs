@@ -60,6 +60,20 @@ impl Outline {
         ((self.corner - self.rim) as f32 - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
     }
 
+    /// The rows of a bar down to `height`, from the line around the window on, as from one to the
+    /// next and how far each is from the right end: those beside the round corner, then the rest.
+    pub fn rows(self, height: i32) -> Vec<(i32, i32, i32)> {
+        let mut rows: Vec<(i32, i32, i32)> = Vec::new();
+        for y in self.rim..height {
+            let inset = if y < self.corner { self.inset(y) } else { self.rim };
+            match rows.last_mut() {
+                Some((_, to, last)) if *last == inset => *to = y + 1,
+                _ => rows.push((y, y + 1, inset)),
+            }
+        }
+        rows
+    }
+
     /// Where row `y` of the bar is whole, from the right end.
     pub fn inset(self, y: i32) -> i32 {
         (0..self.corner).find(|&n| self.within(n, y) >= 1.0).unwrap_or(self.corner.max(self.rim))
@@ -373,6 +387,20 @@ mod tests {
         assert_eq!(at(98, 1), HANDLE, "outside of it nothing is seen, nor pressed");
         let full = band(&[0xFFFF_FFFF; 30], (&[], 15), 100, Outline::new(0, false, 1.0));
         assert!(full.iter().all(|pixel| *pixel == 0xFFFF_FFFF), "maximized it has none");
+    }
+
+    #[test]
+    fn what_is_shown_live_goes_around_the_round_corner() {
+        let outline = Outline::new(1, true, 1.0);
+        let rows = outline.rows(42);
+        assert_eq!((rows[0].0, rows[rows.len() - 1].1), (1, 42), "{rows:?}");
+        assert!(rows.windows(2).all(|two| two[0].1 == two[1].0), "with no gap: {rows:?}");
+        assert!(rows.windows(2).all(|two| two[0].2 > two[1].2), "ever wider: {rows:?}");
+        assert!(rows[0].2 >= 7 && rows.len() <= 7, "{rows:?}");
+        for &(from, to, inset) in &rows {
+            assert!((from..to).all(|y| outline.within(inset, y) >= 1.0), "{rows:?}");
+        }
+        assert_eq!(Outline::new(0, false, 1.0).rows(42), [(0, 42, 0)], "maximized");
     }
 
     /// In the Task Manager the button that closes goes on to the last pixel of the corner.

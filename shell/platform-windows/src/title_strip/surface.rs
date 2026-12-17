@@ -306,58 +306,14 @@ impl Surface {
 
     /// Has Windows draw `backdrop` behind what it shows, or nothing.
     pub fn back(&self, backdrop: Option<Backdrop>) {
-        let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
-            // SAFETY: Sets one number about our own window.
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    self.hwnd,
-                    what,
-                    (&raw const value).cast(),
-                    size_of::<i32>() as u32,
-                )
-            };
-        };
-        let all = if backdrop.is_some() { -1 } else { 0 };
-        let margins = MARGINS {
-            cxLeftWidth: all,
-            cxRightWidth: all,
-            cyTopHeight: all,
-            cyBottomHeight: all,
-        };
-        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
-        // SAFETY: Our own window.
-        let _ = unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &raw const margins) };
-        if let Some(Backdrop { dark, front, .. }) = backdrop {
-            set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
-            // SAFETY: Our own window, on its thread. The message is what tells Windows how to draw
-            // it, and no window is active for it: `-1` has none of a frame drawn.
-            self.there(move |hwnd| {
-                unsafe { DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1)) };
-            });
-        }
-        set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.map_or(DWMSBT_NONE.0, |backdrop| backdrop.kind));
+        self.there(move |hwnd| back(hwnd, backdrop));
     }
 
     /// Shows only `area` of it, less its top corner at one `side`, as round as that of the window
-    /// under it; all of it without one.
+    /// under it; all of it without one. Windows takes that from the thread the window lives on alone,
+    /// and says nothing to the others.
     pub fn round(&self, area: Option<(ScreenRect, i32)>, side: Side) {
-        // SAFETY: Our own window, which the region belongs to from then on.
-        unsafe {
-            let Some((area, radius)) = area else {
-                let _ = SetWindowRgn(self.hwnd, None, true);
-                return;
-            };
-            let more = 2 * radius;
-            let (left, right) = match side {
-                Side::Left => (area.x, area.right() + more),
-                Side::Right => (area.x - more, area.right()),
-            };
-            let bottom = area.bottom() + more;
-            let region = CreateRoundRectRgn(left, area.y, right + 1, bottom + 1, more, more);
-            if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(region.into());
-            }
-        }
+        self.there(move |hwnd| round(hwnd, area, side));
     }
 
     /// Paints it with premultiplied pixels, at the size they have.
@@ -418,6 +374,53 @@ impl Surface {
             // SAFETY: Our own window.
             let _ = unsafe { TrackMouseEvent(&mut event) };
         });
+    }
+}
+
+fn back(hwnd: HWND, backdrop: Option<Backdrop>) {
+    let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
+        // SAFETY: Sets one number about our own window.
+        let _ = unsafe {
+            DwmSetWindowAttribute(hwnd, what, (&raw const value).cast(), size_of::<i32>() as u32)
+        };
+    };
+    let all = if backdrop.is_some() { -1 } else { 0 };
+    let margins = MARGINS {
+        cxLeftWidth: all,
+        cxRightWidth: all,
+        cyTopHeight: all,
+        cyBottomHeight: all,
+    };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+    // SAFETY: Our own window. The message is what tells Windows how to draw it, and no window is
+    // active for it: `-1` has none of a frame drawn.
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+        if let Some(Backdrop { dark, front, .. }) = backdrop {
+            set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+            DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1));
+        }
+    }
+    set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.map_or(DWMSBT_NONE.0, |backdrop| backdrop.kind));
+}
+
+fn round(hwnd: HWND, area: Option<(ScreenRect, i32)>, side: Side) {
+    // SAFETY: Our own window, which the region belongs to from then on.
+    unsafe {
+        let Some((area, radius)) = area else {
+            let _ = SetWindowRgn(hwnd, None, true);
+            return;
+        };
+        let more = 2 * radius;
+        let (left, right) = match side {
+            Side::Left => (area.x, area.right() + more),
+            Side::Right => (area.x - more, area.right()),
+        };
+        let bottom = area.bottom() + more;
+        let region = CreateRoundRectRgn(left, area.y, right + 1, bottom + 1, more, more);
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
     }
 }
 

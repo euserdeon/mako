@@ -50,6 +50,9 @@ const DRAGGED_OVER: f32 = 160.0;
 /// How much wider a window may get between two looks at it while an edge is dragged, in points.
 const GROWS: f32 = 1200.0;
 
+/// How many live pieces are in the window of the moved one; the others are over the buttons.
+const IN_MOVED: usize = 3;
+
 /// How an app is told of a press on the piece that moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
@@ -163,7 +166,7 @@ pub(super) struct Strip {
     /// Windows let it go nowhere but over the windows in front of its own: it is not to be seen.
     stuck: bool,
     /// What the mirror shows, and where.
-    mirrored: [Option<Reflected>; 4],
+    mirrored: Vec<Option<Reflected>>,
     /// How wide the patch over the window's own buttons was painted.
     patched: i32,
     on_top: Option<bool>,
@@ -179,6 +182,8 @@ pub(super) struct Strip {
     narrowest: (i32, Option<Instant>, i32),
     /// When it last was elsewhere than before, and how often while it kept moving.
     went: (Option<Instant>, u32),
+    /// The app said once where its buttons are.
+    pub has_told: bool,
     /// Its windows belong to the app's: Windows keeps them over it.
     pub owned: bool,
     ground: Surface,
@@ -193,7 +198,8 @@ pub(super) struct Strip {
     /// What Windows draws behind the app's bar, and behind ours.
     backdrop: Option<Backdrop>,
     lights: Surface,
-    mirrors: [Option<Mirror>; 4],
+    /// Those in the moved piece, then those in the cover.
+    mirrors: Vec<Option<Mirror>>,
 }
 
 pub(super) fn metrics(frame: ScreenRect) -> MonitorMetrics {
@@ -258,7 +264,7 @@ impl Strip {
             hidden: true,
             stuck: false,
             patched: 1,
-            mirrored: [None; 4],
+            mirrored: Vec::new(),
             on_top: None,
             chrome,
             anim: ChromeAnimation::from_state(&chrome),
@@ -269,6 +275,7 @@ impl Strip {
             painted: 0,
             narrowest: (0, None, 0),
             went: (None, 0),
+            has_told: false,
             owned,
             ground: ground?,
             patch: patch?,
@@ -277,7 +284,7 @@ impl Strip {
             rounded: [None; 2],
             backdrop: None,
             lights: lights?,
-            mirrors: [const { None }; 4],
+            mirrors: Vec::new(),
             moved: moved?,
         };
         strip.chrome.focused = strip.in_front();
@@ -520,6 +527,7 @@ impl Strip {
 
     /// Shows a new reading.
     pub fn adopt(&mut self, probe: Probe) {
+        self.has_told |= probe.told;
         let old = self.shown.replace(probe);
         self.pending = None;
         self.guessed = false;
@@ -668,18 +676,21 @@ impl Strip {
     /// once the new ones are up, so nothing blinks.
     pub fn reflect(&mut self, anew: bool) {
         let now = self.reflected();
-        let covered = now[3].is_some() != self.mirrored[3].is_some();
-        self.mirrored = now;
-        let mut old = [const { None }; 4];
+        let over = |all: &[Option<Reflected>]| all.get(IN_MOVED).is_some_and(Option::is_some);
+        let covered = over(&now) != over(&self.mirrored);
+        self.mirrored.clone_from(&now);
+        // What is no more shown goes with the rest of the old ones.
+        let mut old = self.mirrors.split_off(now.len().min(self.mirrors.len()));
+        self.mirrors.resize_with(now.len(), || None);
         for (n, now) in now.into_iter().enumerate() {
             let Some(Reflected { from, to, whole }) = now else {
                 self.mirrors[n] = None;
                 continue;
             };
             if anew || self.mirrors[n].is_none() {
-                let host = if n == 3 { &self.cover } else { &self.moved };
+                let host = if n < IN_MOVED { &self.moved } else { &self.cover };
                 if let Some(fresh) = Mirror::new(host.hwnd(), self.target) {
-                    old[n] = self.mirrors[n].replace(fresh);
+                    old.push(self.mirrors[n].replace(fresh));
                 }
             }
             if let Some(mirror) = &mut self.mirrors[n] {
@@ -721,11 +732,11 @@ impl Strip {
 
     /// What is drawn of the window: the piece that moved, the bar behind the lights, without the
     /// round corner and then beside that, and the bar over the buttons.
-    fn reflected(&self) -> [Option<Reflected>; 4] {
+    fn reflected(&self) -> Vec<Option<Reflected>> {
         self.all_reflected().unwrap_or_default()
     }
 
-    fn all_reflected(&self) -> Option<[Option<Reflected>; 4]> {
+    fn all_reflected(&self) -> Option<Vec<Option<Reflected>>> {
         let shown = self.shown.as_ref()?;
         let Shape { cut, height, .. } = self.shape()?;
         let corner = if shown.standard {
@@ -757,7 +768,14 @@ impl Strip {
         let bar = |from: i32, top: i32, bottom: i32| {
             piece(left?, top, ScreenRect::new(from, top, end - from, bottom - top))
         };
-        Some([
+        // Windows cuts what it shows live at no round corner: it goes around it, in rows.
+        let over_buttons = self.covered().map(|source| {
+            let rows = self.outline.rows(height).into_iter();
+            rows.map(move |(from, to, inset)| {
+                piece(source, from, ScreenRect::new(0, from - rim, self.patched - inset, to - from))
+            })
+        });
+        let in_moved = [
             piece(
                 (edge, cut - edge),
                 rim,
@@ -765,11 +783,8 @@ impl Strip {
             ),
             bar(rim, round, height),
             bar(round, rim, round),
-            self.covered().and_then(|(from, wide)| {
-                let to = ScreenRect::new(0, 0, self.patched - rim, height - rim);
-                piece((from, wide), rim, to)
-            }),
-        ])
+        ];
+        Some(in_moved.into_iter().chain(over_buttons.into_iter().flatten()).collect())
     }
 
     fn fills_the_screen(&self) -> bool {
@@ -1129,8 +1144,8 @@ impl Strip {
         self.shift = (ROOM * scale).round() as i32;
         self.shown = None;
         self.over = None;
-        self.mirrors = [const { None }; 4];
-        self.mirrored = [None; 4];
+        self.mirrors.clear();
+        self.mirrored.clear();
         self.hide();
         true
     }

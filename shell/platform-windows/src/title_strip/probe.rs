@@ -63,6 +63,8 @@ pub(super) struct Shown {
     pub tabs: bool,
     /// It is how the last window like this one was: this one has not been seen yet.
     pub guessed: bool,
+    /// The app itself told of it.
+    pub exact: bool,
 }
 
 impl Shown {
@@ -225,7 +227,14 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
 
     // One that does not answer is not asked again for every point.
     hit(hwnd, frame.x + frame.width / 2, frame.y + px(10.0))?;
-    let at = |x: i32, y: i32| hit(hwnd, frame.x + x, frame.y + y).is_some_and(is_button);
+    // One that did not answer once, busy as it opens or closes, told nothing of where its buttons
+    // end: what is known of it is better than half of that.
+    let silent = std::cell::Cell::new(false);
+    let at = |x: i32, y: i32| {
+        let answer = hit(hwnd, frame.x + x, frame.y + y);
+        silent.set(silent.get() || answer.is_none());
+        answer.is_some_and(is_button)
+    };
     let from = (frame.width - px(230.0)).max(0);
     for row in [10.0, 18.0, 6.0, 26.0].map(px) {
         let Some(mut left) = (from..frame.width)
@@ -242,6 +251,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
         while bottom < px(120.0) && at(close, bottom) {
             bottom += 1;
         }
+        if silent.get() {
+            return None;
+        }
         if bottom > px(20.0) {
             return Some(Told {
                 buttons: Some((left, bottom)),
@@ -250,6 +262,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
                 many,
             });
         }
+    }
+    if silent.get() {
+        return None;
     }
     Some(Told {
         buttons: by_windows,
@@ -336,7 +351,16 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         return None;
     }
     let (window, frame) = (window_rect(hwnd)?, frame_rect(hwnd)?);
-    let told = told(hwnd, window, frame, scale)?;
+    let mut told = told(hwnd, window, frame, scale)?;
+    // Its buttons may answer less far down in front than behind others. The strip stays as tall as
+    // the taller of the two: it is the bar there all the same, and does not jump.
+    if let (Some(shown), Some((_, bottom))) = (&shown, &mut told.buttons)
+        && told.exact
+        && shown.exact
+        && (1..=(16.0 * scale) as i32).contains(&(shown.height - *bottom))
+    {
+        *bottom = shown.height;
+    }
     let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
     if !told.standard && has_own_lights(&picture, scale) {
         return Some(Look::Own);
@@ -494,6 +518,7 @@ mod tests {
     #[test]
     fn what_was_over_a_bar_before_it_was_seen_is_part_of_it() {
         let shown = |across, guessed| Shown {
+            exact: false,
             cut: 60,
             middle: 16,
             height: 32,

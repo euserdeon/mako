@@ -669,6 +669,10 @@ impl Strips {
         let (Some(shown), Some(app)) = (&strip.shown, app_of(strip.target)) else {
             return;
         };
+        // It told before what it no longer does.
+        if strip.has_told && !shown.told {
+            return;
+        }
         let known = Known {
             app,
             class: class_name(strip.target),
@@ -822,6 +826,7 @@ impl Strips {
             across: shown.reading.across,
             tabs: shown.reading.tabs,
             guessed: strip.guessed,
+            exact: !strip.guessed && shown.told && !shown.standard,
         });
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
@@ -1062,7 +1067,10 @@ impl Strips {
         for strip in &mut self.strips {
             let front = strip.in_front();
             if strip.chrome.on_focus_changed(front) {
-                strip.back();
+                if strip.back() {
+                    strip.place();
+                    strip.reflect(false);
+                }
                 strip.show_kept_look();
                 strip.retarget();
                 turned.push(strip.target);
@@ -1138,6 +1146,10 @@ impl Strips {
         if strip.is_dragged() && !back {
             // Only its place counts until it rests. Then the rest of this comes, once.
             strip.lift();
+            if strip.corners_changed() {
+                strip.repaint();
+                strip.place();
+            }
             if strip.frame != before {
                 let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
                 self.later(hwnd, Task::Still, caught_up);
@@ -1333,9 +1345,15 @@ fn verdict(
     if shown.is_some_and(like) {
         return Verdict::Same;
     }
+    // An app that told where its buttons are and no longer does is closing, or has no time: they
+    // are still there.
+    let less = shown.is_some_and(|shown| shown.told) && !probe.told;
     // What Windows or the app itself says of the buttons needs no second look to be believed, and
     // so the lights are there as soon as the window is.
-    if (shown.is_none() && probe.told) || pending.is_some_and(like) {
+    // That goes for a window that has those of the last one so far, too.
+    if (shown.is_none_or(|shown| !shown.told) && probe.told)
+        || (pending.is_some_and(like) && !less)
+    {
         return Verdict::Show;
     }
     if *tries < MOST_READS {
