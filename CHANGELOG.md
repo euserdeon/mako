@@ -44,6 +44,8 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - An app that is busy as it opens is waited for, and one that stops answering for a while keeps its marbles.
   - Maximizing and restoring from the green marble is animated with the marbles on, and shows the app only once it has drawn itself at its new size.
   - The marbles of an app that went behind one that runs as administrator go behind it too, instead of staying over it; and a window that is always on top keeps its marbles when it is maximized.
+  - An app that has Windows draw the wallpaper behind it, as the Task Manager and others with Mica do, has the same behind its marbles: they match from the first moment, wherever the window goes, in front and behind others.
+  - While an edge of a window is dragged, its own buttons stay covered also when the app is slow to draw itself, and the app is not asked anything until that is over, so it resizes as smoothly as without Mako.
 - **Mako as administrator:** *Settings → General → Run Mako as administrator* (off by default) lets it reach the windows of apps that run as one: their bars, their place and their marbles. Windows asks for consent each time Mako starts. What is opened from the Dock and the launcher still runs as you, not as administrator, and so do Finder, Settings and the desktop. Windows lets no files be dragged to the Dock meanwhile.
 - **Launcher (Windows key):**
   - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.
@@ -70,6 +72,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **The Dock's glass keeps up with an app that leaves full screen:** the video no longer stays behind it for a moment after it is gone from the screen.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
 - **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
+- **Menus in dark mode** have a soft grey light of their own, as macOS 27's: they stand out from what is dark behind them instead of sinking into it, and their shadow is faint instead of a black frame.
 - **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
 - **No more freeze at the first menu, launcher or `Alt+Tab`** after Mako starts: the glass was compiled anew with each start, some 18 seconds during which whatever opened first stood still. It now comes compiled, and is drawn once out of sight so that the display's driver is ready for it too.
 - **Text on glass no longer jumps between light and dark** as a live wallpaper changes behind it, where *Tone* is set low enough for it to follow that: it melts from the one into the other, and the glass with it, in the launcher, Spotlight, Control Center, the menu bar's panels and menus.

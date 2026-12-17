@@ -23,9 +23,9 @@ impl Picture {
 
     fn column(&self, x: i32, height: i32) -> Vec<u32> {
         let x = x.clamp(0, self.width - 1);
-        // The first rows are the window's edge, not its bar.
+        // The first row is the window's edge, not its bar.
         (0..height)
-            .map(|y| self.at(x, y.max(2).min(height - 1)) | 0xFF00_0000)
+            .map(|y| self.at(x, y.max(1).min(height - 1)) | 0xFF00_0000)
             .collect()
     }
 }
@@ -36,6 +36,23 @@ fn difference(a: u32, b: u32) -> u32 {
         .map(|shift| ((a >> shift) & 255).abs_diff((b >> shift) & 255))
         .iter()
         .sum()
+}
+
+/// What Windows puts in place of the wallpaper behind a window that is not the one in front: dark,
+/// light, and light in a window with tabs.
+const PLAIN_BACKDROPS: [u32; 3] = [0x20_2020, 0xF3_F3F3, 0xE8_E8E8];
+
+/// Whether a bar lets through what Windows draws behind its window, told from how it was `behind`
+/// others and in `front`. Many an app asks for that and paints over it.
+pub(super) fn lets_through(behind: Option<&Reading>, front: Option<&Reading>) -> bool {
+    let (Some(behind), Some(front)) = (behind, front) else {
+        return false;
+    };
+    let only = |tint: &[u32], plain: u32| tint.iter().all(|ink| difference(*ink, plain) == 0);
+    !behind.tint.is_empty()
+        && PLAIN_BACKDROPS
+            .iter()
+            .any(|plain| only(&behind.tint, *plain) && !only(&front.tint, *plain))
 }
 
 /// What the window itself tells about its buttons, before its picture is looked at.
@@ -83,6 +100,9 @@ pub(super) struct Reading {
     /// Where there is nothing but the bar, and how wide that is: at its left end, and by its
     /// buttons. Shown live in place of what is painted there, where one colour goes for all of it.
     pub live: [Option<(i32, i32)>; 2],
+    /// The bar is the same at both ends: the left one, which stays where it is at any width, goes
+    /// for both.
+    pub even: bool,
     /// Where something starts that goes on from the bar into what is below it.
     pub across: Option<i32>,
     /// It has tabs.
@@ -112,6 +132,7 @@ impl Reading {
             tint,
             plain: if blank { vec![(2, buttons)] } else { Vec::new() },
             live: [None; 2],
+            even: false,
             across: None,
             tabs,
         }
@@ -145,14 +166,21 @@ impl Reading {
             && (self.cut() - other.cut()).abs() <= 1
     }
 
+    /// How much of the bar right before its buttons has nothing in it.
+    pub fn free_before_buttons(&self) -> i32 {
+        self.plain
+            .iter()
+            .find(|(from, to)| *from < self.buttons && *to >= self.buttons - 2)
+            .map_or(0, |(from, _)| (self.buttons - from - 6).max(0))
+    }
+
     pub fn plain(&self) -> &[(i32, i32)] {
         &self.plain
     }
 
-    /// Whether the bar has the same colour in both at every place, or one nobody could tell from it.
+    /// Whether the bar has the very same colour in both at every place.
     pub fn is_of_the_tint_of(&self, other: &Self) -> bool {
-        let both = self.tint.iter().zip(&other.tint).step_by(16);
-        self.tint.len() == other.tint.len() && both.fold(0, |most, (a, b)| most.max(difference(*a, *b))) <= 6
+        self.tint == other.tint
     }
 
     /// Takes the colours of another look at the same kind of bar, in a window of any width. `false`
@@ -433,8 +461,8 @@ pub(super) fn left_ink(picture: &Picture, height: i32, scale: f32) -> Option<Vec
     plain_end(picture, height, scale).map(|x| picture.column(x, height))
 }
 
-/// The colour of the bar in every column of `picture`: that of the free ones, and between two of
-/// them the steps from one to the other. `behind` are the free ones among the window's buttons.
+/// The colour of the bar in every column of `picture`: that of each free one as it is, and between
+/// two of them, where something is drawn, the steps from one to the other. `behind` are the free ones among the window's buttons.
 /// With none free it is `end`, that of the left end, all over.
 fn tint(
     picture: &Picture,
@@ -443,7 +471,7 @@ fn tint(
     behind: &[i32],
     end: u32,
 ) -> Vec<u32> {
-    let free = plain.iter().flat_map(|&(from, to)| [from + 1, (from + to) / 2, to - 2]);
+    let free = plain.iter().flat_map(|&(from, to)| from + 1..to - 1);
     let known: Vec<(i32, u32)> = free
         .chain(behind.iter().copied())
         .map(|x| (x, picture.at(x, middle) | 0xFF00_0000))
@@ -767,6 +795,8 @@ pub(super) fn read(
         buttons,
         room,
         live,
+        even: (2..height)
+            .all(|y| difference(picture.at(left, y), picture.at(behind, y)) == 0),
         left_ink: picture.column(left, height),
         right_ink: picture.column(behind, height),
         tint,
@@ -849,24 +879,23 @@ fn panels_begin(picture: &Picture, from: i32, end: i32, buttons: i32) -> Option<
     })
 }
 
-/// The columns on both sides of each of the window's own buttons that have nothing but the bar,
-/// with `behind`, the one its colour is taken from. Those of a lit button are left out.
+/// The columns among the window's own buttons that have nothing but the bar, with `behind`, the one
+/// its colour is taken from. Those of a lit button are left out.
 fn between_buttons(
     picture: &Picture,
     (buttons, behind): (i32, i32),
     (middle, height): (i32, i32),
     skip: i32,
 ) -> Vec<i32> {
-    let each = ((picture.width - buttons) / 3).max(1);
     let bar = picture.at(behind, middle);
-    let mut found: Vec<i32> = (0..3)
-        .flat_map(|button| {
-            let start = buttons + each * button;
-            [start + skip, start + each - skip]
-        })
+    // What is drawn has softer edges, which are none of the bar.
+    let even = |x: i32| difference(picture.at(x, middle), picture.at(x - 1, middle)) <= 6;
+    let mut found: Vec<i32> = (buttons + skip..picture.width - skip)
         .filter(|&x| {
-            x > 0
+            x > 1
                 && x < picture.width - 3
+                && even(x)
+                && even(x + 1)
                 && picture.plain(x, 4, height - 3)
                 && difference(picture.at(x, middle), bar) < 26
         })
@@ -888,10 +917,10 @@ fn same_around(
     const WIDE: i32 = 6;
     let same = |other: i32| {
         (2..picture.width - 2).contains(&other)
-            && (2..height).all(|y| difference(picture.at(other, y), picture.at(x, y)) <= 3)
+            && (1..height).all(|y| difference(picture.at(other, y), picture.at(x, y)) == 0)
     };
     let ink = picture.at(x, middle);
-    if !picture.plain(x, 4, height - 3) || tint.iter().any(|at| difference(*at, ink) > 6) {
+    if !picture.plain(x, 4, height - 3) || tint.iter().any(|at| difference(*at, ink) > 0) {
         return None;
     }
     let from = (1..WIDE).take_while(|n| same(x - n)).last().map_or(x, |n| x - n);
@@ -1171,6 +1200,25 @@ mod tests {
         assert!(read.height <= 48, "{} goes over what is below", read.height);
     }
 
+    /// As the Task Manager, Notepad, Claude and Vsync were read.
+    #[test]
+    fn a_bar_that_lets_the_wallpaper_through_is_told_by_its_two_looks() {
+        let look = |tint: &[u32]| {
+            let sizes = (900, 42, 21, 762);
+            let tint = tint.iter().map(|ink| ink | 0xFF00_0000).collect();
+            Reading::kept(sizes, Room::Free, false, true, vec![], vec![], tint)
+        };
+        let told = |behind: &[u32], front: &[u32]| {
+            lets_through(Some(&look(behind)), Some(&look(front)))
+        };
+        assert!(told(&[0x202020; 4], &[0x1C2029, 0x1B212B, 0x1A212C, 0x1A212C]));
+        assert!(told(&[0xF3F3F3; 4], &[0xF6F2F0, 0xF7F1EF, 0xF7F2F0, 0xF8F1EE]));
+        assert!(!told(&[0x1F1F1F, 0x191919, 0x191919], &[0x1F1F1F, 0x191919, 0x191919]));
+        assert!(!told(&[0x121214; 4], &[0x121214; 4]));
+        assert!(!told(&[0x202020; 4], &[0x202020; 4]), "with no wallpaper there is nothing to see");
+        assert!(!lets_through(None, Some(&look(&[0x1C2029; 4]))), "not yet known");
+    }
+
     /// A bar of one colour is shown live behind the lights and over the buttons, from where there
     /// is nothing but the bar. One that changes along its length is painted.
     #[test]
@@ -1191,6 +1239,17 @@ mod tests {
         }
         let seen = look(&draw.words(90, 200, 20).buttons(20, 46, 10), told);
         assert_eq!(seen.live[1], None);
+        assert!(!seen.even, "its ends are not alike");
+    }
+
+    #[test]
+    fn what_is_free_before_the_buttons_is_known() {
+        let told = Told { buttons: Some((862, 42)), exact: true, standard: false, many: true };
+        let seen = look(&Draw::bar(1000, 48).words(90, 600, 20).buttons(20, 46, 10), told);
+        assert!(seen.even);
+        assert!((250..=262).contains(&seen.free_before_buttons()), "{}", seen.free_before_buttons());
+        let full = look(&Draw::bar(1000, 48).words(90, 861, 20).buttons(20, 46, 10), told);
+        assert_eq!(full.free_before_buttons(), 0);
     }
 
     /// Vsync says nothing of its buttons, and maximized draws the middle one 6 pixels wide.

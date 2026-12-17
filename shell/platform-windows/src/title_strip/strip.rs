@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GW_HWNDFIRST,
     GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindow,
     GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowArranged, IsWindowVisible,
-    IsZoomed, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    IsZoomed, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
@@ -24,8 +24,8 @@ use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
 use super::probe::{Probe, answers};
-use super::read::{Reading, Room};
-use super::surface::{Kind, Mirror, Surface};
+use super::read::{Reading, Room, lets_through};
+use super::surface::{Backdrop, Kind, Mirror, Surface};
 use crate::dpi::monitor_metrics_at;
 use crate::window_query::{class_name, frame_rect, is_cloaked, window_rect};
 
@@ -35,6 +35,13 @@ pub(super) const A_CHANGE: Duration = Duration::from_millis(2500);
 
 /// How long after something happened in a bar it counts as at rest.
 const AT_REST: Duration = Duration::from_millis(900);
+
+/// How long after its size last changed a window may still show what it drew for the one before.
+pub(super) const CATCHES_UP: Duration = Duration::from_millis(260);
+
+/// How much of the free bar before its buttons is covered while an edge of a window is dragged, in
+/// points: how far a slow app may be behind.
+const DRAGGED_OVER: f32 = 160.0;
 
 /// How an app is told of a press on the piece that moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,13 +166,19 @@ pub(super) struct Strip {
     outline: Outline,
     /// The width of the window all this was painted for.
     painted: i32,
+    /// The least width it had while its size kept changing, when that last did, and by how much.
+    narrowest: (i32, Option<Instant>, i32),
+    /// When it last was elsewhere than before, and how often while it kept moving.
+    went: (Option<Instant>, u32),
     ground: Surface,
     moved: Surface,
     patch: Surface,
     /// The same, live: over the patch, which is seen where the bar has no one colour to show.
     cover: Surface,
-    /// The size and the round corner it was last given.
-    rounded: (i32, i32, i32),
+    /// The parts of the cover and of the moved piece that are shown, with their round corners.
+    rounded: [Option<(ScreenRect, i32)>; 2],
+    /// What Windows draws behind the app's bar, and behind ours.
+    backdrop: Option<Backdrop>,
     lights: Surface,
     mirrors: [Option<Mirror>; 4],
 }
@@ -225,10 +238,13 @@ impl Strip {
             squared: false,
             outline: Outline::new(0, false, 1.0),
             painted: 0,
+            narrowest: (0, None, 0),
+            went: (None, 0),
             ground: Surface::new(Kind::Painted)?,
             patch: Surface::new(Kind::Painted)?,
             cover: Surface::new(Kind::Mirror)?,
-            rounded: (0, 0, 0),
+            rounded: [None; 2],
+            backdrop: None,
             lights: Surface::new(Kind::Painted)?,
             mirrors: [const { None }; 4],
             moved,
@@ -310,6 +326,62 @@ impl Strip {
         Some((shape.height, shape.cut))
     }
 
+    /// The app had time to draw itself at the size its window has now.
+    pub fn came_to_rest(&mut self) {
+        if !self.is_sized() && self.narrowest.1.take().is_some() {
+            self.went = (None, 0);
+            self.repaint();
+            self.place();
+            self.reflect(false);
+        }
+    }
+
+    /// The window is to be `width` wide.
+    fn resized(&mut self, width: i32) {
+        if width == self.frame.width {
+            return;
+        }
+        let least = if self.is_sized() { self.narrowest.0 } else { i32::MAX };
+        let step = (width - self.frame.width).abs();
+        self.narrowest = (least.min(self.frame.width), Some(Instant::now()), step);
+    }
+
+    fn is_away_from_rest(&self) -> bool {
+        self.went.0.is_some_and(|at| at.elapsed() < CATCHES_UP)
+    }
+
+    /// Whether it, or an edge of it, is being dragged: one that is maximized has one new place, not
+    /// many. It is followed frame by frame then, as Windows tells of it late.
+    pub fn is_dragged(&self) -> bool {
+        self.went.1 > 2 && self.is_away_from_rest()
+    }
+
+    /// Whether it went on since the strip was last put over it.
+    pub fn is_elsewhere(&self) -> bool {
+        frame_rect(self.target).is_some_and(|frame| frame != self.frame)
+    }
+
+    /// Whether the size of the window is changing, or just did: the app may be behind.
+    pub fn is_sized(&self) -> bool {
+        self.narrowest.1.is_some_and(|at| at.elapsed() < CATCHES_UP)
+    }
+
+    /// How much further to the left than now its buttons may still be seen. Only where the bar has
+    /// nothing in it: covering that hides nothing of the app's.
+    fn trail(&self, reading: &Reading) -> i32 {
+        if !self.is_sized() {
+            return 0;
+        }
+        // One width for all of a drag: what is over the buttons is then only moved, not painted at
+        // every step, and that is what keeps it with the window.
+        if self.is_dragged() {
+            return reading.free_before_buttons().min((DRAGGED_OVER * self.scale).round() as i32);
+        }
+        // The strip itself may be a frame or two behind as well.
+        let behind = (self.frame.width - self.narrowest.0).max(0) + 3 * self.narrowest.2;
+        behind.min(reading.free_before_buttons())
+    }
+
     /// What was read of the bar, at the width the window has by now.
     fn shape(&self) -> Option<Shape> {
         let reading = &self.shown.as_ref()?.reading;
@@ -331,7 +403,7 @@ impl Strip {
             height: reading.height,
             width,
             cut,
-            own: (width - buttons.max(covered)).max(1),
+            own: (width - (buttons - self.trail(reading)).max(covered)).max(1),
             solid,
         })
     }
@@ -386,7 +458,23 @@ impl Strip {
         }
     }
 
+    /// Has the same behind it as the app's window, in front or behind others as that is.
+    pub fn back(&mut self) -> bool {
+        let [behind, front] = &self.looks;
+        let backdrop = lets_through(behind.as_ref(), front.as_ref())
+            .then(|| Backdrop::of(self.target, self.chrome.focused))
+            .flatten();
+        if self.backdrop == backdrop {
+            return false;
+        }
+        self.backdrop = backdrop;
+        self.moved.back(backdrop);
+        self.cover.back(backdrop);
+        true
+    }
+
     pub fn repaint(&mut self) {
+        self.back();
         let Some(shown) = &self.shown else {
             return;
         };
@@ -412,9 +500,18 @@ impl Strip {
         let ground =
             paint::ground(&reading.left_ink, tint, wide, shape.solid, grips, self.outline);
         self.ground.paint(&ground, wide, shape.height);
-        let tint = (&reading.tint[..], reading.middle);
+        // The colour at each place from the left end: that is where an app that is behind with a
+        // new width still has it, and what is further than it was is as the last of it.
+        let own = (shape.width - shape.own)..shape.width;
+        let last = reading.tint.last().copied();
+        let tint: Vec<u32> = own
+            .filter_map(|x| reading.tint.get(x.max(0) as usize).copied().or(last))
+            .collect();
+        let tint = (&tint[..], reading.middle);
         let patch = paint::band(&reading.right_ink, tint, shape.own, self.outline);
-        self.patch.paint(&patch, shape.own, shape.height);
+        // It is held by the right end of the window: wider, it starts elsewhere.
+        let at = POINT { x: self.frame.right() - shape.own, y: self.frame.y };
+        self.patch.paint_at(Some(at), &patch, shape.own, shape.height);
         self.patched = shape.own;
         self.dark = paint::is_dark(&reading.left_ink);
         self.layout = paint::lights_layout(reading.middle, self.scale);
@@ -511,7 +608,17 @@ impl Strip {
 
     /// What goes over the window's own buttons, live.
     fn covered(&self) -> Option<(i32, i32)> {
-        self.shown.as_ref()?.reading.live[1]
+        let reading = &self.shown.as_ref()?.reading;
+        let [left, right] = reading.live;
+        if self.backdrop.is_some() {
+            return None;
+        }
+        if reading.even && left.is_some() {
+            return left;
+        }
+        // It is as far from the right end as it was, but for an app that is behind: what is there
+        // then may be anything, and what was painted is right.
+        right.filter(|_| self.frame.width == reading.width && !self.is_sized())
     }
 
     /// What is drawn of the window: the piece that moved, the bar behind the lights, without the
@@ -522,7 +629,7 @@ impl Strip {
 
     fn all_reflected(&self) -> Option<[Option<Reflected>; 4]> {
         let shown = self.shown.as_ref()?;
-        let Shape { cut, height, width, .. } = self.shape()?;
+        let Shape { cut, height, .. } = self.shape()?;
         let corner = if shown.standard {
             window_rect(self.target).map(|rect| (rect.x, rect.y))
         } else {
@@ -543,10 +650,12 @@ impl Strip {
                 whole: shown.standard,
             })
         };
-        let [left, right] = shown.reading.live;
+        let left = shown.reading.live[0];
         let round = self.outline.corner.max(rim).min(height);
         // All of it up to what moved, which starts a little after the lights.
         let end = self.shift + if cut > 0 { edge } else { 0 };
+        // With something of its own behind it, the piece is cut to the round corner itself.
+        let round = if self.backdrop.is_some() { rim } else { round };
         let bar = |from: i32, top: i32, bottom: i32| {
             piece(left?, top, ScreenRect::new(from, top, end - from, bottom - top))
         };
@@ -558,9 +667,7 @@ impl Strip {
             ),
             bar(rim, round, height),
             bar(round, rim, round),
-            right.and_then(|(from, wide)| {
-                // The buttons stay at the right end at any width.
-                let from = from + width - shown.reading.width;
+            self.covered().and_then(|(from, wide)| {
                 let to = ScreenRect::new(0, 0, self.patched - rim, height - rim);
                 piece((from, wide), rim, to)
             }),
@@ -580,6 +687,11 @@ impl Strip {
     /// back into view.
     pub fn place(&mut self) -> bool {
         if let Some(frame) = frame_rect(self.target) {
+            self.resized(frame.width);
+            if frame != self.frame {
+                let times = if self.is_away_from_rest() { self.went.1 } else { 0 };
+                self.went = (Some(Instant::now()), times + 1);
+            }
             self.frame = frame;
         }
         // SAFETY: Plain reads.
@@ -597,7 +709,13 @@ impl Strip {
             dress::take_off(self.target.0 as isize);
         }
         // Of another width than it was painted for, it would end short of the window or past it.
-        if show && self.painted != self.frame.width {
+        // While it is dragged that waits, but for what is over the buttons.
+        let outdated = if self.is_dragged() {
+            self.shape().is_some_and(|shape| shape.own != self.patched)
+        } else {
+            self.painted != self.frame.width
+        };
+        if show && outdated {
             self.repaint();
             self.reflect(false);
         }
@@ -611,12 +729,22 @@ impl Strip {
         };
         let (x, y) = (self.frame.x, self.frame.y);
         let common = SWP_NOZORDER | SWP_NOACTIVATE;
-        let live = self.covered().is_some();
+        // Nothing of one that is seen already is to be drawn again for it: that is time the window
+        // is ahead.
+        let moved_only = SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_NOSENDCHANGING;
+        let live = self.covered().is_some() || self.backdrop.is_some();
         let (rim, wide) = (self.outline.rim, (self.patched - self.outline.rim).max(1));
-        let rounded = (wide, height - rim, (self.outline.corner - rim).max(0));
-        if live && self.rounded != rounded {
+        let radius = (self.outline.corner - rim).max(0);
+        // With something behind it, all of the moved piece is seen: not over the outline.
+        let rounded = [
+            (radius > 0).then(|| (ScreenRect::new(0, 0, wide, height - rim), radius)),
+            (self.backdrop.is_some() && rim + radius > 0)
+                .then(|| (ScreenRect::new(rim, rim, solid - rim, height - rim), radius)),
+        ];
+        if self.rounded != rounded {
+            self.cover.round(rounded[0], paint::Side::Right);
+            self.moved.round(rounded[1], paint::Side::Left);
             self.rounded = rounded;
-            self.cover.round(rounded.0, rounded.1, rounded.2);
         }
         let shown = |piece: HWND| {
             let all = self.aside != Aside::Menu;
@@ -624,28 +752,47 @@ impl Strip {
             let there = if cover { live } else { all || piece == self.patch.hwnd() };
             if show && there { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
         };
-        // SAFETY: Our own windows, moved in one step.
-        unsafe {
-            let Ok(mut batch) = BeginDeferWindowPos(5) else {
-                return came_back;
-            };
-            let sized = SET_WINDOW_POS_FLAGS(0);
-            let right = self.frame.right() - self.patched;
-            let places = [
-                (self.ground.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
-                (self.moved.hwnd(), (x, y), sized, (solid, height)),
-                (self.patch.hwnd(), (right, y), SWP_NOSIZE, (0, 0)),
-                (self.cover.hwnd(), (right, y + rim), sized, (wide, height - rim)),
-                (self.lights.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
-            ];
-            for (window, (left, top), flags, (width, height)) in places {
-                let flags = common | flags | shown(window);
-                match DeferWindowPos(batch, window, None, left, top, width, height, flags) {
-                    Ok(next) => batch = next,
-                    Err(_) => return came_back,
-                }
+        let sized = SET_WINDOW_POS_FLAGS(0);
+        let right = self.frame.right() - self.patched;
+        let mut moves = Vec::with_capacity(5);
+        for (window, (left, top), flags, (width, height)) in [
+            (self.ground.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
+            (self.moved.hwnd(), (x, y), sized, (solid, height)),
+            (self.patch.hwnd(), (right, y), SWP_NOSIZE, (0, 0)),
+            (self.cover.hwnd(), (right, y + rim), sized, (wide, height - rim)),
+            (self.lights.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
+        ] {
+            let show = shown(window);
+            // SAFETY: Plain read.
+            let seen = unsafe { IsWindowVisible(window) }.as_bool();
+            // One that is where it is to be would only hold up the others.
+            let there = window_rect(window).is_some_and(|now| {
+                let size = flags == SWP_NOSIZE || (now.width, now.height) == (width, height);
+                (now.x, now.y) == (left, top) && size
+            });
+            match (seen, show == SWP_SHOWWINDOW) {
+                (false, false) => continue,
+                (true, true) if there => continue,
+                (true, true) => moves.push((window, left, top, width, height, flags | moved_only)),
+                _ => moves.push((window, left, top, width, height, flags | show)),
             }
-            let _ = EndDeferWindowPos(batch);
+        }
+        // SAFETY: Our own windows, moved in one step.
+        let together = unsafe {
+            BeginDeferWindowPos(moves.len() as i32)
+                .and_then(|batch| {
+                    moves.iter().try_fold(batch, |batch, &(window, x, y, w, h, flags)| {
+                        DeferWindowPos(batch, window, None, x, y, w, h, common | flags)
+                    })
+                })
+                .and_then(|batch| EndDeferWindowPos(batch))
+                .is_ok()
+        };
+        if !together {
+            for (window, x, y, w, h, flags) in moves {
+                // SAFETY: As above, one by one: none may stay behind.
+                let _ = unsafe { SetWindowPos(window, None, x, y, w, h, common | flags) };
+            }
         }
         came_back
     }
@@ -911,6 +1058,11 @@ impl Strip {
     pub fn keep_look(&mut self) {
         let now = self.shown.as_ref().map(|shown| shown.reading.clone());
         self.looks[usize::from(self.chrome.focused)] = now;
+        // Both looks are known by now, and what they tell of the bar.
+        if self.back() {
+            self.place();
+            self.reflect(false);
+        }
     }
 
     /// The window came to the front, or went behind others: its bar has the colours it had then,

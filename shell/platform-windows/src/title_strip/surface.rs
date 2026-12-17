@@ -12,7 +12,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
@@ -21,18 +24,19 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
     MA_NOACTIVATE, RegisterClassExW, SW_HIDE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
+use super::paint::Side;
 use crate::gdi_dib::DibSurface;
 
 /// Something that happened to one of these windows, handled after its message returned.
@@ -122,6 +126,37 @@ pub(super) enum Kind {
     Mirror,
 }
 
+/// What Windows draws behind a window that lets it: the wallpaper, dimmed, as it is at that very
+/// place of the screen. Two windows with the same one have no seam between them, wherever they go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Backdrop {
+    kind: i32,
+    dark: i32,
+    /// It loses its colour behind other windows.
+    pub front: bool,
+}
+
+impl Backdrop {
+    /// That of an app's window. One that shows what is behind the window is none of these: behind
+    /// the strip that is the app.
+    pub fn of(hwnd: HWND, front: bool) -> Option<Self> {
+        let read = |what: DWMWINDOWATTRIBUTE| {
+            let mut value = 0i32;
+            // SAFETY: Reads one number about the window.
+            let read = unsafe {
+                DwmGetWindowAttribute(hwnd, what, (&raw mut value).cast(), size_of::<i32>() as u32)
+            };
+            read.is_ok().then_some(value)
+        };
+        let kind = read(DWMWA_SYSTEMBACKDROP_TYPE)?;
+        [DWMSBT_MAINWINDOW.0, DWMSBT_TABBEDWINDOW.0].contains(&kind).then(|| Self {
+            kind,
+            dark: i32::from(read(DWMWA_USE_IMMERSIVE_DARK_MODE).unwrap_or(0) != 0),
+            front,
+        })
+    }
+}
+
 /// One of those windows.
 pub(super) struct Surface(HWND);
 
@@ -188,17 +223,55 @@ impl Surface {
         let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
     }
 
-    /// Leaves its top right corner out, as round as that of the window under it.
-    pub fn round(&self, width: i32, height: i32, radius: i32) {
+    /// Has Windows draw `backdrop` behind what it shows, or nothing.
+    pub fn back(&self, backdrop: Option<Backdrop>) {
+        let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
+            // SAFETY: Sets one number about our own window.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    self.0,
+                    what,
+                    (&raw const value).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+        };
+        let all = if backdrop.is_some() { -1 } else { 0 };
+        let margins = MARGINS {
+            cxLeftWidth: all,
+            cxRightWidth: all,
+            cyTopHeight: all,
+            cyBottomHeight: all,
+        };
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+        // SAFETY: Our own window. The message is what tells Windows how to draw it, and no window is
+        // active for it: `-1` has none of a frame drawn.
+        unsafe {
+            let _ = DwmExtendFrameIntoClientArea(self.0, &raw const margins);
+            if let Some(Backdrop { dark, front, .. }) = backdrop {
+                set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+                DefWindowProcW(self.0, WM_NCACTIVATE, WPARAM(front.into()), LPARAM(-1));
+            }
+        }
+        set(DWMWA_SYSTEMBACKDROP_TYPE, backdrop.map_or(DWMSBT_NONE.0, |backdrop| backdrop.kind));
+    }
+
+    /// Shows only `area` of it, less its top corner at one `side`, as round as that of the window
+    /// under it; all of it without one.
+    pub fn round(&self, area: Option<(ScreenRect, i32)>, side: Side) {
         // SAFETY: Our own window, which the region belongs to from then on.
         unsafe {
-            if radius <= 0 {
+            let Some((area, radius)) = area else {
                 let _ = SetWindowRgn(self.0, None, true);
                 return;
-            }
-            let (across, down) = (width + 1, height + 2 * radius);
-            let region =
-                CreateRoundRectRgn(-2 * radius, 0, across, down, 2 * radius, 2 * radius);
+            };
+            let more = 2 * radius;
+            let (left, right) = match side {
+                Side::Left => (area.x, area.right() + more),
+                Side::Right => (area.x - more, area.right()),
+            };
+            let bottom = area.bottom() + more;
+            let region = CreateRoundRectRgn(left, area.y, right + 1, bottom + 1, more, more);
             if SetWindowRgn(self.0, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
@@ -207,6 +280,12 @@ impl Surface {
 
     /// Paints it with premultiplied pixels, at the size they have.
     pub fn paint(&self, pixels: &[u32], width: i32, height: i32) {
+        self.paint_at(None, pixels, width, height);
+    }
+
+    /// The same, and puts it at a place of the screen in one step: no frame has it at one with the
+    /// size it is to have at the other.
+    pub fn paint_at(&self, at: Option<POINT>, pixels: &[u32], width: i32, height: i32) {
         if width <= 0 || height <= 0 || pixels.len() < (width * height) as usize {
             return;
         }
@@ -230,7 +309,7 @@ impl Surface {
             UpdateLayeredWindow(
                 self.0,
                 None,
-                None,
+                at.as_ref().map(std::ptr::from_ref),
                 Some(&size),
                 Some(dib.mem_dc()),
                 Some(&POINT::default()),

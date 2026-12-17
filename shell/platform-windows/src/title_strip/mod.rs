@@ -36,9 +36,13 @@ use std::time::{Duration, Instant};
 use mako_chrome::TrafficLightRasterCache;
 use shell_core::tiling::TileHistory;
 use shell_core::{AccentColor, AppExe, WindowButtonsPreferences, WindowId};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
+    GetCurrentThreadId, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
+    TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
@@ -269,6 +273,32 @@ unsafe extern "system" fn heard(
     });
 }
 
+/// Wakes a thread after half a millisecond, where the usual waits are as long as a frame.
+struct Pace(HANDLE);
+
+impl Pace {
+    fn new() -> Option<Self> {
+        let flags = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+        // SAFETY: A timer of our own, closed when dropped.
+        unsafe { CreateWaitableTimerExW(None, None, flags, TIMER_ALL_ACCESS.0) }.ok().map(Self)
+    }
+
+    fn next(&self) -> Option<HANDLE> {
+        // In tenths of microseconds, from now.
+        let soon = -5_000;
+        // SAFETY: Our own timer, and a time read during the call.
+        unsafe { SetWaitableTimer(self.0, &raw const soon, 0, None, None, false) }.ok()?;
+        Some(self.0)
+    }
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        // SAFETY: Our own timer.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 struct Hooks(Vec<HWINEVENTHOOK>);
 
 impl Hooks {
@@ -317,6 +347,8 @@ enum Task {
     Order,
     OrderLate,
     Renew,
+    /// The app has caught up with the size its window was given.
+    Still,
     /// Takes the strip back once a gesture given to the app is over.
     TakeBack,
     Tip,
@@ -430,12 +462,23 @@ impl Strips {
             })
         };
         let _hooks = Hooks::listen();
+        // It has a frame at most to go after a window that moves, and does next to nothing else.
+        // SAFETY: This very thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         self.look_around();
 
+        let pace = Pace::new();
         loop {
             let wait = self.wait();
-            // SAFETY: Waits for messages only.
-            unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            // A window that is dragged is looked for all the time: Windows tells of each step some
+            // milliseconds late, and a frame has few.
+            let chased = self.strips.iter().any(Strip::is_dragged);
+            let turn = pace.as_ref().filter(|_| chased).and_then(Pace::next);
+            // SAFETY: Waits for messages, and for a timer of ours.
+            unsafe {
+                let turn = turn.as_ref().map(std::slice::from_ref);
+                MsgWaitForMultipleObjectsEx(turn, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
             let mut msg = MSG::default();
             // SAFETY: The usual pump of this thread.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -464,6 +507,12 @@ impl Strips {
                     self.follow(window(raw));
                 }
             }
+            for index in 0..self.strips.len() {
+                let strip = &self.strips[index];
+                if strip.is_dragged() && strip.is_elsewhere() {
+                    self.follow(strip.target);
+                }
+            }
             for seen in take_seen() {
                 match seen {
                     Seen::Pointer(pointer) => self.pointer(pointer),
@@ -482,12 +531,15 @@ impl Strips {
         if self.strips.iter().any(moving) {
             return 0;
         }
+        // Less than a frame, for as long as a window is dragged and a moment after.
+        let most = if self.strips.iter().any(Strip::is_dragged) { 3 } else { u32::MAX };
         let now = Instant::now();
         self.due
             .iter()
             .map(|(at, ..)| at.saturating_duration_since(now).as_millis() as u32 + 1)
             .min()
             .unwrap_or(u32::MAX)
+            .min(most)
     }
 
     fn later(&mut self, hwnd: HWND, task: Task, after_ms: u64) {
@@ -731,6 +783,12 @@ impl Strips {
         if strip.reading || strip.aside != Aside::No || strip.menu.is_some() || away {
             return;
         }
+        // Every look is a hundred questions and a picture, while the app has all it can do to keep
+        // up with the edge that is dragged. One that only starts is looked at once it is done.
+        if strip.is_dragged() && strip.shown.is_some() {
+            let hwnd = strip.target;
+            return self.later(hwnd, Task::Read, 60);
+        }
         strip.reading = true;
         let (raw, shift, scale) = (strip.target.0 as isize, strip.shift, strip.scale);
         let shown = strip.shown.as_ref().map(|shown| Shown {
@@ -973,6 +1031,7 @@ impl Strips {
         for strip in &mut self.strips {
             let front = strip.in_front();
             if strip.chrome.on_focus_changed(front) {
+                strip.back();
                 strip.show_kept_look();
                 strip.retarget();
                 turned.push(strip.target);
@@ -1037,6 +1096,15 @@ impl Strips {
         let before = strip.frame;
         let back = strip.place();
         strip.keep_reflected();
+        if strip.is_dragged() && !back {
+            // Only its place counts until it rests. Then the rest of this comes, once.
+            if strip.frame != before {
+                let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
+                self.later(hwnd, Task::Still, caught_up);
+                self.unlight(hwnd);
+            }
+            return;
+        }
         if strip.rescale() {
             self.later(hwnd, Task::Read, 40);
             return;
@@ -1054,6 +1122,8 @@ impl Strips {
             self.unlight(hwnd);
         }
         if (before.width, before.height) != (now.width, now.height) {
+            let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
+            self.later(hwnd, Task::Still, caught_up);
             self.later(hwnd, Task::Read, 40);
             self.later(hwnd, Task::ReadLate, 900);
         } else if (before.x, before.y) != (now.x, now.y) {
@@ -1149,6 +1219,12 @@ impl Strips {
                 Task::Read | Task::ReadLate => self.read(index),
                 Task::OrderSoon | Task::Order | Task::OrderLate => {}
                 Task::Renew => self.strips[index].reflect(true),
+                Task::Still => {
+                    self.strips[index].came_to_rest();
+                    self.follow(hwnd);
+                    self.later(hwnd, Task::Read, 1);
+                    self.later(hwnd, Task::ReadLate, 600);
+                }
                 Task::TakeBack => self.take_back(hwnd),
                 Task::Tip => self.show_tip(),
                 Task::Caret => self.ask_caret(index),
