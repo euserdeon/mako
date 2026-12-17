@@ -107,6 +107,8 @@ mod started_app;
 #[cfg(windows)]
 mod switcher;
 #[cfg(windows)]
+pub mod system_shortcuts;
+#[cfg(windows)]
 pub mod system_status;
 #[cfg(windows)]
 pub mod system_tray;
@@ -257,6 +259,10 @@ pub use stack_fs::{
 pub use started_app::started_app;
 #[cfg(windows)]
 pub use switcher::{SwitcherAction, WindowSwitcherService};
+#[cfg(windows)]
+pub use system_shortcuts::{
+    ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
+};
 #[cfg(windows)]
 pub use system_status::{
     CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
