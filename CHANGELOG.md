@@ -150,6 +150,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **The Dock no longer stops for a moment when a tray icon changes** (#80), and reading the sound devices no longer leaks memory.
 - **Marbles:** an app with something over its title bar, such as a palette, is not made to draw itself again and again for as long as it is there (#76).
 - **Logs** no longer grow without end, and nothing waits for the disk to write one (#81).
+- **An app not used for long comes forward without a blank frame.** Its last picture stays until it has drawn itself again, for as long as that takes within about a second.
 - **A window restored from the Dock no longer turns blank as its animation ends.** An app that was slow to draw itself could be seen with only its background for a moment.
 - **The Dock no longer blinks as a window animation starts.** It could be gone for one frame as a window was minimized, restored or brought forward.
 - **Desktop, icon size:** icons that snap to the grid stay in their column and row when their size, the spacing or the text changes, instead of trading places at every step of the slider. One that no longer fits takes the nearest free cell and goes back once there is room.

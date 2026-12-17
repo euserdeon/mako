@@ -963,7 +963,7 @@ const DETAIL_STEP: u8 = 4;
 
 /// How much of a picture has something drawn on it, from 0 (one flat colour) to 1, judged by a
 /// version of it small enough to read back at once. `None` when it has no such version.
-pub(crate) fn picture_detail(
+fn picture_detail(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     picture: &GpuTexture,
@@ -1022,8 +1022,21 @@ fn detail_of(pixels: &[[u8; 4]], width: usize) -> f32 {
 
 /// Whether a frame with `fresh` detail is of a window that has not drawn what its `picture` from
 /// before has. One that is as plain as it was is not.
-pub(crate) fn is_blank_beside(fresh: f32, picture: f32) -> bool {
+fn is_blank_beside(fresh: f32, picture: f32) -> bool {
     picture >= 0.04 && fresh < picture * 0.25
+}
+
+/// Whether `fresh`, a window as it is now, has next to nothing of what `before` has.
+pub(crate) fn shows_nothing_of(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    fresh: &GpuTexture,
+    before: &GpuTexture,
+) -> bool {
+    let detail = |picture| picture_detail(device, context, picture);
+    detail(fresh)
+        .zip(detail(before))
+        .is_some_and(|(fresh, before)| is_blank_beside(fresh, before))
 }
 
 pub(crate) fn copy_window_frame_to_gpu(

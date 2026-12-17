@@ -2,10 +2,12 @@
 
 use super::renderer::{ActiveAnimation, AnimKind, OverlayRenderer};
 use super::capture::{
-    CachedSnapshot, GpuTexture, PendingWgcSession, SnapshotCache,
-    copy_window_frame_to_gpu, create_winrt_d3d_device,
+    GpuTexture, SnapshotCache, create_winrt_d3d_device,
 };
-use super::{DockPlace, poll_in_flight_captures, schedule_live_secondary_capture};
+use super::{
+    DockPlace, follow_activation, look_before_activation, poll_in_flight_captures,
+    schedule_live_secondary_capture,
+};
 use super::hooks::KnownWindowRegistry;
 use crate::dwm_capture::{WakeEvent, create_immutable_bgra_srv};
 use shell_core::ScreenRect;
@@ -22,6 +24,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 const MAGENTA: u32 = 0x00FF_00FF;
 const BLUE: u32 = 0x0000_00FF;
+const GREEN: u32 = 0x0000_FF00;
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: Plain default handling.
@@ -199,7 +202,7 @@ fn anim(kind: AnimKind, hwnd: isize, tex: GpuTexture, display: ScreenRect, src: 
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: None,
@@ -317,47 +320,48 @@ unsafe extern "system" fn drawing_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
     LRESULT(0)
 }
 
-/// An app that is slow to draw itself as it comes back shows only its background until then. The
-/// genie used to melt into that, and the window cut in after it.
-#[test]
-#[ignore = "draws on the second display"]
-fn a_window_that_comes_back_undrawn_is_never_seen_so() {
-    let Some((_, _, display)) = second_display() else { return };
-    let _ro = crate::dwm_capture::RoGuard::new().unwrap();
-    let _dq = crate::dwm_capture::DispatcherGuard::new().unwrap();
+/// Brings a window back with `kind` while its app has only its background to show, until `slow`
+/// after it is in front; with `asleep`, since before that. Returns what was wrong on the screen.
+fn comes_back(kind: AnimKind, asleep: bool, slow: Duration) -> Vec<String> {
+    let Some((_, _, display)) = second_display() else { return Vec::new() };
     let src = ScreenRect::new(display.x + 160, display.y + 80, 640, 400);
-    let class = w!("MakoBlinkSlow");
-    let window = colour_window(class, 0x0040_4040, src);
+    let window = colour_window(w!("MakoBlinkSlow"), 0x0040_4040, src);
+    let other = colour_window(w!("MakoBlinkOther"), GREEN, src);
     // SAFETY: The test's own window paints itself from here on.
     unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, drawing_proc as *const () as isize) };
+    let redraw = move |drawn: bool| {
+        DRAWN.store(drawn, Ordering::Release);
+        // SAFETY: The test's own window.
+        unsafe {
+            let window = HWND(window.0);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, true);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(window);
+        }
+    };
     let raw = window.0 as isize;
     let mut r = OverlayRenderer::new().expect("renderer");
     let winrt = create_winrt_d3d_device(&r.dcomp().dxgi_device().unwrap()).unwrap();
     let wake = Arc::new(WakeEvent::new().unwrap());
-    let mut cache = SnapshotCache::default();
+    let (mut cache, cached) = (SnapshotCache::default(), Default::default());
+    let mut in_flight = Vec::new();
 
+    // Its picture from when it was last in use.
     DRAWN.store(true, Ordering::Release);
     show(window, true);
+    redraw(true);
     std::thread::sleep(Duration::from_millis(100));
-    let session = PendingWgcSession::start_for_window(&winrt, window, &wake).unwrap();
-    let frame = (0..100)
-        .find_map(|_| {
-            std::thread::sleep(Duration::from_millis(5));
-            session.try_take_frame()
-        })
-        .expect("a picture of the window");
-    let (device, context) = (r.dcomp().device().clone(), r.dcomp().immediate_context().clone());
-    let picture = copy_window_frame_to_gpu(&device, &context, raw, &frame, src, src).unwrap();
-    drop((frame, session));
-    let now = Instant::now();
-    cache.insert(raw, CachedSnapshot {
-        texture: picture.clone(),
-        extended_bounds: src,
-        is_minimized: true,
-        captured_at: now,
-        last_used_at: now,
-    });
-    show(window, false);
+    look_before_activation(raw, src, &winrt, &wake, &mut cache, &cached, &r);
+    let from_before = cache.peek(raw).expect("a picture of the window").texture.clone();
+    let activates = kind == AnimKind::ScaleActivate;
+    if activates {
+        show(other, true);
+    } else {
+        show(window, false);
+    }
+    if asleep {
+        redraw(false);
+    }
+    std::thread::sleep(Duration::from_millis(60));
 
     let (stop, ready) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let screen = std::thread::spawn({
@@ -367,20 +371,34 @@ fn a_window_that_comes_back_undrawn_is_never_seen_so() {
     while !ready.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let mut a = anim(AnimKind::GenieRestore, raw, picture, display, src);
-    a.on_restore = Some(Box::new(move || {
-        DRAWN.store(false, Ordering::Release);
-        show(HWND(raw as *mut _), true);
-    }));
-    r.push_animation(a);
-    let (mut in_flight, mut shown_at) = (Vec::new(), None);
-    let until = Instant::now() + Duration::from_secs(3);
+    let started = Instant::now();
+    let mut shown_at = None;
+    if activates {
+        let look = look_before_activation(raw, src, &winrt, &wake, &mut cache, &cached, &r);
+        let mut a = anim(kind, raw, cache.peek(raw).unwrap().texture.clone(), display, src);
+        a.backdrop_tex = Some(picture(&r, GREEN));
+        a.backdrop_rect = src;
+        a.restore_fired = true;
+        r.present_frame_zero_and_flush(a);
+        follow_activation(raw, src, look, &mut in_flight, &mut r);
+        show(other, false);
+        redraw(false);
+        shown_at = Some(Instant::now());
+    } else {
+        let mut a = anim(kind, raw, from_before, display, src);
+        a.on_restore = Some(Box::new(move || {
+            DRAWN.store(false, Ordering::Release);
+            show(HWND(raw as *mut _), true);
+        }));
+        r.push_animation(a);
+    }
+    let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         pump();
         let now = Instant::now();
         poll_in_flight_captures(
             now, Duration::from_millis(8), &winrt, &wake, None, &mut in_flight, &mut None, &mut cache,
-            &Default::default(), &mut KnownWindowRegistry::new(0), &mut Default::default(), &mut r,
+            &cached, &mut KnownWindowRegistry::new(0), &mut Default::default(), &mut r,
             &mut None, &mut false,
         );
         if r.has_active() {
@@ -392,9 +410,8 @@ fn a_window_that_comes_back_undrawn_is_never_seen_so() {
                 schedule_live_secondary_capture(raw, src, Duration::ZERO, &winrt, &wake, &mut in_flight);
             }
         }
-        if shown_at.is_some_and(|at| now - at > Duration::from_millis(180)) && !DRAWN.swap(true, Ordering::AcqRel) {
-            // SAFETY: The test's own window.
-            let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, true) };
+        if shown_at.is_some_and(|at| now - at > slow) && !DRAWN.load(Ordering::Acquire) {
+            redraw(true);
         }
         // SAFETY: Waits for the next composed frame.
         let _ = unsafe { DwmFlush() };
@@ -402,22 +419,53 @@ fn a_window_that_comes_back_undrawn_is_never_seen_so() {
             break;
         }
     }
-    let ended = Instant::now();
+    let took = started.elapsed();
     std::thread::sleep(Duration::from_millis(100));
     stop.store(true, Ordering::Release);
     let seen = screen.join().unwrap();
     r.cancel_all();
-    // SAFETY: Test-owned window.
-    let _ = unsafe { DestroyWindow(window) };
-    let shown_at = shown_at.expect("the window came back");
-    let after: Vec<_> = seen
-        .iter()
-        .filter(|(t, _)| *t >= shown_at)
-        .map(|(t, c)| ((*t - shown_at).as_millis(), c[0]))
-        .collect();
-    // Magenta all along: any of the background in it lowers its red.
-    let grey: Vec<_> = after.iter().filter(|(_, c)| c >> 16 < 0xE0).map(|(t, c)| format!("{t}:{c:06x}")).collect();
-    eprintln!("{} frames, {} with the background; ended at {} ms", after.len(), grey.len(), (ended - shown_at).as_millis());
-    assert!(after.len() > 5, "the screen was not watched");
-    assert!(grey.is_empty(), "{}", grey.join(" "));
+    // SAFETY: Test-owned windows.
+    unsafe {
+        let _ = DestroyWindow(window);
+        let _ = DestroyWindow(other);
+    }
+    // The point is magenta once the window is there, and stays so; its background is a dark grey.
+    let mut whole = false;
+    let (mut frames, mut wrong) = (0, Vec::new());
+    for (t, c) in seen.iter().filter(|(t, _)| *t >= started) {
+        let [_, red, green, blue] = c[0].to_be_bytes();
+        let background = [red, green, blue].iter().all(|v| (0x30..0x58).contains(v));
+        let left = whole && (red < 0xE0 || green > 0x20);
+        whole |= red >= 0xF0 && green < 0x10;
+        frames += 1;
+        if background || left {
+            wrong.push(format!("{}:{:06x}", (*t - started).as_millis(), c[0]));
+        }
+    }
+    eprintln!("{kind:?} asleep={asleep} slow={slow:?}: {frames} frames, {} wrong, {took:.0?}", wrong.len());
+    assert!(whole, "the window was not seen");
+    wrong
+}
+
+/// An app that is slow to draw itself as it comes back shows only its background until then. The
+/// animation used to melt into that, or leave it, and the window cut in after it.
+#[test]
+#[ignore = "draws on the second display"]
+fn a_window_that_comes_back_undrawn_is_never_seen_so() {
+    let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+    let _dq = crate::dwm_capture::DispatcherGuard::new().unwrap();
+    let mut wrong = Vec::new();
+    for slow in [0, 180, 700].map(Duration::from_millis) {
+        for (kind, asleep) in [
+            (AnimKind::GenieRestore, false),
+            (AnimKind::ScaleActivate, false),
+            (AnimKind::ScaleActivate, true),
+        ] {
+            let seen = comes_back(kind, asleep, slow);
+            if !seen.is_empty() {
+                wrong.push(format!("{kind:?} asleep={asleep} slow={slow:?}: {}", seen.join(" ")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

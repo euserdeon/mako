@@ -93,6 +93,9 @@ const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
 const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
 /// Hard safety cap after `progress >= 1.0` so a hung app can never freeze the overlay.
 const RESTORE_HANDOFF_SAFETY_TIMEOUT: Duration = Duration::from_millis(360);
+/// The same for a window that shows nothing of what it had drawn. Its picture stands for it until
+/// it draws, which may take an app that was not used for long a while.
+pub(super) const UNDRAWN_WAIT: Duration = Duration::from_millis(1200);
 const GPU_EVENT_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
 /// After hiding the overlay, how long until DWM has surely composed a frame without it (a few
 /// vblanks even at 48 Hz). A screen copy taken sooner waits for the compositor first.
@@ -263,7 +266,7 @@ pub(crate) struct ActiveAnimation {
     pub(crate) restore_signal: Option<Arc<AtomicU8>>,
     pub(crate) restore_confirmed_at: Option<Instant>,
     pub(crate) restore_confirmed_frames: u8,
-    pub(crate) restore_deadline: Option<Instant>,
+    pub(crate) restore_ended_at: Option<Instant>,
     /// Provisional `ScaleClose` window (`40 ms`) for immediate 0 ms `EVENT_OBJECT_HIDE` handling.
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
@@ -1418,7 +1421,10 @@ impl OverlayRenderer {
             if anim.hwnd == hwnd
                 && matches!(
                     anim.kind,
-                    AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize | AnimKind::GenieRestore
+                    AnimKind::ScaleMaximize
+                        | AnimKind::ScaleUnmaximize
+                        | AnimKind::GenieRestore
+                        | AnimKind::ScaleActivate
                 )
                 && anim.secondary_tex.is_none()
             {
@@ -1434,6 +1440,26 @@ impl OverlayRenderer {
     /// `false`: it was waited for already.
     pub(crate) fn wait_until_drawn(&mut self, hwnd: isize) -> bool {
         self.undrawn.replace(hwnd) != Some(hwnd)
+    }
+
+    /// Whether `hwnd` was last seen with nothing drawn.
+    pub(crate) fn is_undrawn(&self, hwnd: isize) -> bool {
+        self.undrawn == Some(hwnd)
+    }
+
+    /// The picture that stands for `hwnd` on the overlay.
+    pub(crate) fn picture_of(&self, hwnd: isize) -> Option<&GpuTexture> {
+        self.anims.iter().flatten().find(|a| a.hwnd == hwnd).map(|a| &a.primary_tex)
+    }
+
+    /// Whether `hwnd` is in front already, under the animation that brings it there. `None`: there
+    /// is no such animation.
+    pub(crate) fn activation_confirmed(&self, hwnd: isize) -> Option<bool> {
+        self.anims
+            .iter()
+            .flatten()
+            .find(|a| a.hwnd == hwnd && a.kind == AnimKind::ScaleActivate)
+            .map(|a| a.restore_confirmed_at.is_some())
     }
 
     pub(crate) fn idle_release_deadline(&self) -> Option<Instant> {
@@ -1933,14 +1959,15 @@ impl OverlayRenderer {
                 }
 
                 if progress >= 1.0 {
-                    let deadline = *anim
-                        .restore_deadline
-                        .get_or_insert(now + RESTORE_HANDOFF_SAFETY_TIMEOUT);
+                    let undrawn = self.undrawn == Some(anim.hwnd);
+                    let ended = *anim.restore_ended_at.get_or_insert(now);
+                    let deadline =
+                        ended + if undrawn { UNDRAWN_WAIT } else { RESTORE_HANDOFF_SAFETY_TIMEOUT };
                     let live_settled = restore_live_frame_settled(
                         now,
                         anim.restore_confirmed_at,
                         anim.secondary_attached_at,
-                        self.undrawn == Some(anim.hwnd),
+                        undrawn,
                     );
                     if should_retire_genie_restore(
                         now,
@@ -2632,7 +2659,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -2674,7 +2701,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2707,7 +2734,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2743,7 +2770,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2897,7 +2924,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -2964,7 +2991,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3036,7 +3063,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3113,7 +3140,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3198,7 +3225,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3271,7 +3298,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3317,7 +3344,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: Some(Hold {
@@ -3403,7 +3430,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,

@@ -64,7 +64,7 @@ use capture::{
     PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
     create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
     is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
-    rects_on_screen, screen_crop_to_gpu, is_blank_beside, picture_detail,
+    rects_on_screen, screen_crop_to_gpu, shows_nothing_of,
 };
 use hooks::{
     AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_drag_change,
@@ -72,7 +72,7 @@ use hooks::{
 };
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
-    MAX_OVERLAY_WIDTH, OverlayRenderer, activate_start_rect, union_screen_rects,
+    MAX_OVERLAY_WIDTH, OverlayRenderer, UNDRAWN_WAIT, activate_start_rect, union_screen_rects,
 };
 
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
@@ -86,8 +86,8 @@ const ZOOM_ANSWER: Duration = Duration::from_millis(400);
 /// shows its parts at their old places and black between them until then. The picture it fades into
 /// is from after that.
 const NEW_SIZE_SETTLE: Duration = Duration::from_millis(230);
-/// How long the capture of a window that came back with nothing drawn is kept for it to draw.
-const UNDRAWN_WAIT: Duration = Duration::from_millis(500);
+/// How long the capture of a window that is in front again has for a new frame of it.
+const LIVE_FRAME_WAIT: Duration = Duration::from_millis(160);
 /// How long a window waits to be maximized for what its animation needs, which is asked for as
 /// the button goes down: a click takes most of it.
 const ZOOM_WAIT: Duration = Duration::from_millis(220);
@@ -875,6 +875,13 @@ enum CapturePurpose {
         settle: Duration,
         deadline: Instant,
     },
+    /// The capture a window's picture was taken from as it was brought forward, kept running under
+    /// the animation: what the window shows once it is in front is judged as a `LiveSecondary`.
+    ActivateLive {
+        hwnd: isize,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+    },
     DockMinimize {
         hwnd: isize,
         win_rc: ScreenRect,
@@ -1437,7 +1444,7 @@ fn worker_main(
                 restore_signal: None,
                 restore_confirmed_at: None,
                 restore_confirmed_frames: 0,
-                restore_deadline: None,
+                restore_ended_at: None,
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
                 needs_close_cleanup: true,
                 hold: None,
@@ -1741,7 +1748,9 @@ fn wait_next_cycle(
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
                 }
-                CapturePurpose::CacheRefresh { .. } => now + Duration::from_millis(30),
+                CapturePurpose::CacheRefresh { .. } | CapturePurpose::ActivateLive { .. } => {
+                    now + Duration::from_millis(30)
+                }
             };
             next_due = Some(next_due.map_or(due, |a| a.min(due)));
         }
@@ -1823,7 +1832,7 @@ fn zoom_under_picture(
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: Some(Hold {
@@ -1913,7 +1922,7 @@ fn launch_dock_minimize(
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: None,
@@ -2340,7 +2349,7 @@ fn start_caption_hold(
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: kind == AnimKind::ScaleClose,
         hold: Some(Hold {
@@ -2410,7 +2419,7 @@ fn handle_dock_restore(
         restore_signal: Some(restore_signal),
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: None,
@@ -2639,7 +2648,7 @@ fn handle_hook_event(
                 restore_signal: None,
                 restore_confirmed_at: None,
                 restore_confirmed_frames: 0,
-                restore_deadline: None,
+                restore_ended_at: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
                 hold: None,
@@ -2760,7 +2769,7 @@ fn handle_hook_event(
                 restore_signal: None,
                 restore_confirmed_at: None,
                 restore_confirmed_frames: 0,
-                restore_deadline: None,
+                restore_ended_at: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
                 hold: None,
@@ -2856,7 +2865,7 @@ fn handle_hook_event(
                     restore_signal: None,
                     restore_confirmed_at: None,
                     restore_confirmed_frames: 0,
-                    restore_deadline: None,
+                    restore_ended_at: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
                     hold: None,
@@ -2908,7 +2917,7 @@ fn handle_hook_event(
                     restore_signal: None,
                     restore_confirmed_at: None,
                     restore_confirmed_frames: 0,
-                    restore_deadline: None,
+                    restore_ended_at: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
                     hold: None,
@@ -3266,6 +3275,26 @@ fn poll_in_flight_captures(
                     done = true;
                 }
             }
+            CapturePurpose::ActivateLive { hwnd, win_rc, ext_rc } => {
+                // Only the newest frame counts, and only once the window is in front.
+                if let Some(session) = &cap.win_session {
+                    let _ = session.take_settled_frame(Duration::MAX);
+                }
+                match renderer.activation_confirmed(*hwnd) {
+                    None => done = true,
+                    Some(false) => {}
+                    Some(true) => {
+                        let wait = if renderer.is_undrawn(*hwnd) { UNDRAWN_WAIT } else { LIVE_FRAME_WAIT };
+                        becomes = Some(CapturePurpose::LiveSecondary {
+                            hwnd: *hwnd,
+                            win_rc: *win_rc,
+                            ext_rc: *ext_rc,
+                            settle: Duration::ZERO,
+                            deadline: now + wait,
+                        });
+                    }
+                }
+            }
             CapturePurpose::LiveSecondary {
                 hwnd,
                 win_rc,
@@ -3281,11 +3310,10 @@ fn poll_in_flight_captures(
                         // An app that just came back may show nothing but its background until it
                         // has drawn itself: the picture stays over it, and is not replaced by that.
                         let blank = tex.as_ref().is_some_and(|tex| {
-                            let detail = |picture| picture_detail(&device, &context, picture);
-                            cache
-                                .peek(*hwnd)
-                                .and_then(|before| detail(tex).zip(detail(&before.texture)))
-                                .is_some_and(|(fresh, before)| is_blank_beside(fresh, before))
+                            renderer
+                                .picture_of(*hwnd)
+                                .or_else(|| cache.peek(*hwnd).map(|before| &before.texture))
+                                .is_some_and(|before| shows_nothing_of(&device, &context, tex, before))
                         });
                         if blank {
                             if renderer.wait_until_drawn(*hwnd) {
@@ -3567,7 +3595,7 @@ fn start_open_animation(
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: None,
@@ -3742,8 +3770,9 @@ fn activate_window(
         return None;
     }
     renderer.prewarm_surface(target.monitor);
-    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
+    // One asked for before would put its frame, of whatever the window shows by then, in the cache.
+    in_flight.retain(|c| !matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw));
+    let look = look_before_activation(raw, target.ext_rc, winrt_device, wake, cache, cached_hwnds, renderer);
 
     // SAFETY: Read-only window state queries.
     let unchanged = unsafe {
@@ -3826,11 +3855,12 @@ fn activate_window(
         restore_signal: Some(restore_signal),
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: None,
     });
+    follow_activation(raw, target.ext_rc, look, in_flight, renderer);
     on_activate();
     capture_log(&format!(
         "genie: activate hwnd={raw:#x} covered {} ms after the click (frame zero {})",
@@ -3838,6 +3868,88 @@ fn activate_window(
         if started_at.is_some() { "presented" } else { "NOT presented" }
     ));
     started_at
+}
+
+/// What was seen of a window about to be brought forward: the capture it was seen with, which goes
+/// on, and whether the window had nothing drawn.
+struct ActivationLook {
+    session: Option<PendingWgcSession>,
+    undrawn: bool,
+}
+
+/// Puts a fresh picture of `raw` in the cache, unless an app long behind others let go of what it
+/// had drawn: then the picture from before stays, which is what it looks like once it draws again.
+fn look_before_activation(
+    raw: isize,
+    ext_rc: ScreenRect,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &OverlayRenderer,
+) -> ActivationLook {
+    let hwnd = HWND(raw as *mut c_void);
+    let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
+    let Ok(session) = PendingWgcSession::start_for_settling_window(winrt_device, hwnd, wake) else {
+        return ActivationLook { session: None, undrawn: false };
+    };
+    let (device, context) = (renderer.dcomp().device(), renderer.dcomp().immediate_context());
+    let deadline = Instant::now() + ACTIVATE_WINDOW_CAPTURE_WAIT;
+    let frame = loop {
+        let frame = session.take_settled_frame(Duration::ZERO);
+        if frame.is_some() || Instant::now() >= deadline {
+            break frame;
+        }
+        wait_for_frame(wake, deadline);
+    };
+    // As in `finish_cache_refresh_now`.
+    wake.signal();
+    let mut undrawn = false;
+    if let Some(frame) = frame {
+        if let Ok(texture) = copy_window_frame_to_gpu(device, context, raw, &frame, win_rc, ext_rc) {
+            undrawn = cache
+                .peek(raw)
+                .filter(|before| before.extended_bounds == ext_rc)
+                .is_some_and(|before| shows_nothing_of(device, context, &texture, &before.texture));
+            if !undrawn {
+                let now = Instant::now();
+                cache.insert(
+                    raw,
+                    CachedSnapshot {
+                        texture,
+                        extended_bounds: ext_rc,
+                        is_minimized: false,
+                        captured_at: now,
+                        last_used_at: now,
+                    },
+                );
+                sync_cached_hwnd_set(cached_hwnds, cache);
+            }
+        }
+        let _ = frame.Close();
+    }
+    ActivationLook { session: Some(session), undrawn }
+}
+
+/// With the first frame of the animation of `raw` up: what the window shows under it is followed
+/// from here on, for the overlay not to leave one that has nothing drawn.
+fn follow_activation(
+    raw: isize,
+    ext_rc: ScreenRect,
+    look: ActivationLook,
+    in_flight: &mut Vec<InFlightCapture>,
+    renderer: &mut OverlayRenderer,
+) {
+    if look.undrawn && renderer.wait_until_drawn(raw) {
+        capture_log(&format!("genie: hwnd={raw:#x} has not drawn itself yet"));
+    }
+    if look.session.is_some() {
+        let win_rc = raw_window_rect(HWND(raw as *mut c_void)).unwrap_or(ext_rc);
+        in_flight.push(InFlightCapture {
+            win_session: look.session,
+            purpose: CapturePurpose::ActivateLive { hwnd: raw, win_rc, ext_rc },
+        });
+    }
 }
 
 /// How long an activation waits for the Dock's glass capture to hand over what it sees.
