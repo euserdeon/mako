@@ -38,7 +38,11 @@ cbuffer MenuGlass : register(b0) {
     float4 aside;       // unused, the colour of the dyed cards
     float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), unused, how much of the launcher's glass is its theme's own (0..1)
     float4 cards[32];   // per raised card: centre.xy, half-size.xy
-    float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4); how much of the dye it has (0..1)
+    float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4), or stays and gives way to what splits (5); how much of the dye it has (0..1)
+    float4 split_room;  // where what splits into drops is (`GlassSplit`), with its shadow: left, top, right, bottom
+    float4 split_fx;    // how many pieces, how far apart they still run into each other (px), how much there is of the cards that give way to them
+    float4 split[6];    // per piece: centre.xy, radius, lift (0..1)
+    float4 split_dye[6]; // its colour, and how much of that it has (0..1)
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -253,6 +257,61 @@ float2 desktop_place(float2 p) {
 
 float3 sample_desktop(float2 p) {
     return desktop.SampleLevel(bilinear, desktop_place(p) * sampling.xy, 0.0).rgb;
+}
+
+// What splits into drops: round pieces that run into each other as evenly as `split_fx.y` pixels have
+// it, however many of them lie on one another (so no crease is left where a third one joins two).
+// `piece` is the box of the nearest, `dye` its colour and how much of it there is, run into those of
+// the ones beside it as the glass itself does.
+float split_distance(float2 p, out float2 normal, out float4 piece, out float lift, out float4 dye) {
+    float best = 1.0e6;
+    float d[6] = { 1.0e6, 1.0e6, 1.0e6, 1.0e6, 1.0e6, 1.0e6 };
+    float2 n[6] = { 0.0.xx, 0.0.xx, 0.0.xx, 0.0.xx, 0.0.xx, 0.0.xx };
+    normal = float2(0.0, -1.0);
+    piece = split[0].xyzz;
+    lift = 0.0;
+    float3 colour = 0.0;
+    float coloured = 0.0;
+    float dyed = 0.0;
+    float weights = 0.0;
+    int count = (int)split_fx.x;
+    [loop] for (int i = 0; i < 6; ++i) {
+        if (i >= count) {
+            break;
+        }
+        float2 from = p - split[i].xy;
+        float len = max(length(from), 0.0001);
+        d[i] = len - split[i].z;
+        n[i] = from / len;
+        if (d[i] < best) {
+            best = d[i];
+            normal = n[i];
+            piece = split[i].xyzz;
+        }
+        float near = len / split[i].z;
+        float weight = exp(-3.4 * near * near);
+        float much = weight * split_dye[i].w;
+        colour += split_dye[i].rgb * much;
+        coloured += much;
+        dyed += much;
+        lift += weight * split[i].w;
+        weights += weight;
+    }
+    weights = max(weights, 1.0e-12);
+    dye = float4(colour / max(coloured, 1.0e-12), dyed / weights);
+    lift /= weights;
+    if (split_fx.y <= 0.05) {
+        return best;
+    }
+    float all_of = 0.0;
+    float2 faces = 0.0;
+    [loop] for (int j = 0; j < 6; ++j) {
+        float part = exp((best - d[j]) / split_fx.y);
+        all_of += part;
+        faces += n[j] * part;
+    }
+    normal = faces * rsqrt(max(dot(faces, faces), 1.0e-6));
+    return best - split_fx.y * log(all_of);
 }
 
 // What is behind, blurred far and wide (`glass_blur.rs`).
@@ -731,6 +790,15 @@ float3 dyed_glass(float3 color, float light, float depth, float2 normal, float d
     return lerp(color, saturate(colour), much * lerp(0.93, 0.78, near_edge));
 }
 
+// A drop of coloured glass, `much` of it: full of its colour, lighter toward its foot, where the light
+// that falls in gathers, and clearer at its very edge.
+float3 drop_glass(float3 color, float3 colour, float light, float depth, float down, float much) {
+    float3 lit = colour * lerp(0.95, 1.05, light);
+    lit = lerp(lit, 1.0, 0.26 * down * down + 0.05 * (1.0 - down));
+    float rim = exp(-depth / 1.8);
+    return lerp(color, saturate(lit), much * lerp(0.94, 0.80, rim));
+}
+
 // The launcher: the Dock's own glass (`dock_pill_pixel`), as frosted as it is set to be, its raised
 // cards and its page on it.
 float4 launcher_pixel(float2 p) {
@@ -838,7 +906,9 @@ float4 launcher_pixel(float2 p) {
             float4 fx = card_fx[c];
             float2 r = still - card.xy;
             float here = shown;
-            if (fx.z > 0.5) {
+            if (fx.z > 4.5) {
+                here *= split_fx.z;
+            } else if (fx.z > 0.5) {
                 // It goes with its page, and is cut where that ends.
                 bool left = fx.z > 2.5;
                 bool scrolled = left ? fx.z > 3.5 : fx.z > 1.5;
@@ -869,6 +939,28 @@ float4 launcher_pixel(float2 p) {
                 raised_down = saturate(r.y / max(card.w * 2.0, 1.0) + 0.5);
                 raised_n = n;
             }
+        }
+    }
+
+    // What splits into drops lies over them.
+    float4 split_colour = 0.0;
+    if (coverage > 0.0 && split_fx.x > 0.5 && all(still > split_room.xy) && all(still < split_room.zw)) {
+        float2 n;
+        float4 piece;
+        float lift;
+        float4 dye;
+        float sd = split_distance(still, n, piece, lift, dye);
+        float far = saturate((sd - n.y * 3.5 * dpi) / (13.0 * dpi));
+        cast = max(cast, (1.0 - far) * (1.0 - far) * shown * (0.7 + 0.6 * lift));
+        float in_it = saturate(0.5 - sd) * shown;
+        if (in_it > 0.0 && in_it >= raised) {
+            raised = in_it;
+            raised_depth = max(-sd, 0.0) / dpi;
+            raised_lift = lift;
+            raised_dyed = 0.0;
+            raised_down = saturate((still.y - piece.y) / max(piece.w * 2.0, 1.0) + 0.5);
+            raised_n = n;
+            split_colour = dye;
         }
     }
 
@@ -970,6 +1062,13 @@ float4 launcher_pixel(float2 p) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
             glass.rgb = dyed_glass(glass.rgb / max(glass.a, 0.001), light_there, raised_depth,
                 raised_n, raised_down, dyed) * glass.a;
+        }
+        if (split_colour.w > 0.0) {
+            float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
+            glass.rgb = drop_glass(glass.rgb / max(glass.a, 0.001), split_colour.rgb, light_there,
+                raised_depth, raised_down, raised * split_colour.w) * glass.a;
+            raised_dyed = split_colour.w;
+            dyed = raised * split_colour.w;
         }
         if (raised > 0.0) {
             float sunken = saturate(-raised_lift);

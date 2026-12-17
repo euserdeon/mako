@@ -57,6 +57,8 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - Its cards, buttons and filters are Liquid Glass of their own. Its glass is a menu's, a little clearer: light in the light theme and dark in the dark one over any desktop, with the colours behind it showing through, and blurred the more the more there is behind it. With the rest of the display blurred, all of it blurs in one motion, behind the glass of the launcher and the Dock too.
   - Its blur is *Dynamic*: the Dock's own over something calm, and more over a page of text. Switched off, a slider sets it.
   - What is playing is on glass of its cover's colour.
+  - Its tabs are named under their icons, the chosen one in a glass lens and in the accent colour. The icons are Mako's own, drawn around a drop: in lines, and filled on the chosen tab.
+  - Its power button comes apart into liquid drops, *Sleep*, *Restart* and *Shut Down*, each with its colour and its name, and turns into the cross that has them run back into it; it can be turned back half way. *Restart* and *Shut Down* still ask first. With animations off, in Mako or in Windows, it changes at once.
   - Its tabs slide as one strip, the page that comes pushing out the one that goes, and what is scrolled fades at the ends of its view all the while.
   - It lies behind the Dock and the menu bar, so a magnified Dock is never covered.
   - Opens on the display the pointer is on, over borderless full-screen apps too, bringing a hidden Dock up with it. `Win+…` shortcuts are unchanged.

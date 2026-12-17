@@ -6784,6 +6784,10 @@ struct SpotlightPanel {
 }
 
 fn current_ui_modifiers() -> UiModifiers {
+    // Tests press keys of their own: whoever types on the PC meanwhile is not part of them.
+    if cfg!(test) {
+        return UiModifiers { ctrl: false, shift: false, alt: false };
+    }
     // SAFETY: `GetKeyState` queries the thread's synchronous key state table without side effects.
     unsafe {
         UiModifiers {

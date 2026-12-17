@@ -5,14 +5,19 @@ use shell_core::{LauncherCard, LauncherPreferences, LauncherSize, LauncherTab, S
 
 use super::UiRect;
 use super::deeds::Board;
+use super::split;
 use crate::launcher::docks::{DockGlass, DockSide};
 use crate::launcher::pour::{CORNER, GAP};
 
 /// Between the panel's edge and what is on it.
 pub(super) const INSET: f32 = 20.0;
-/// The search field's and the tabs' height. The field's round ends go around the panel's own corner
-/// evenly: that has `CORNER`, and the field lies `INSET` in from it.
+/// The search field's height. Its round ends go around the panel's own corner evenly: that has
+/// `CORNER`, and the field lies `INSET` in from it.
 pub(super) const BAR_H: f32 = 2.0 * (CORNER - INSET);
+/// The height of what is along the bottom, the tabs, the account and the power button: an icon with its
+/// name under it. Larger, it lies nearer to the edge, around the same corner as evenly.
+pub(super) const FOOT_H: f32 = 56.0;
+pub(super) const FOOT_INSET: f32 = CORNER - FOOT_H * 0.5;
 /// Between either and the page.
 const BAR_GAP: f32 = 16.0;
 /// Between the account and the power button.
@@ -27,6 +32,11 @@ pub(super) const CHIP_H: f32 = 34.0;
 const SECTION_GAP: f32 = 14.0;
 /// A tab bar's ends, outside its first and last button.
 pub(super) const TABS_PAD: f32 = 5.0;
+/// A tab's button: as wide as it likes, and the least its name fits in.
+const TAB_W: f32 = 74.0;
+const TAB_LEAST: f32 = 56.0;
+/// Between the tabs and the drops the power button splits into.
+const SPLIT_GAP: f32 = 8.0;
 
 /// Kept free above the panel, for the top bar, and beside it.
 const TOP_MARGIN: f32 = 44.0;
@@ -55,7 +65,7 @@ impl Choice {
             cards: preferences.shown_cards(),
             size: preferences.size,
             power: preferences.show_power,
-            account: BAR_H,
+            account: FOOT_H,
             most_used: preferences.show_most_used,
             recent_files: preferences.show_recent_files,
         }
@@ -161,32 +171,37 @@ impl Plan {
         // The search field along the top, where one looks first.
         let field = UiRect::new(INSET, INSET, w - 2.0 * INSET, BAR_H);
         // At the bottom, from the right end: the power button, and the account beside it.
-        let bar_y = h - INSET - BAR_H;
-        let mut right = w - INSET;
+        let bar_y = h - FOOT_INSET - FOOT_H;
+        let mut right = w - FOOT_INSET;
         let mut power = None;
         if choice.power {
-            power = Some(UiRect::new(right - BAR_H, bar_y, BAR_H, BAR_H));
-            right -= BAR_H + POWER_GAP;
+            power = Some(UiRect::new(right - FOOT_H, bar_y, FOOT_H, FOOT_H));
+            right -= FOOT_H + POWER_GAP;
         }
         let count = choice.tabs.len() as f32;
-        let tabs_want = if choice.tabs.len() > 1 { count * 66.0 + 2.0 * TABS_PAD } else { 0.0 };
-        let named = choice.account.max(BAR_H);
-        let account_w = if INSET + tabs_want + APART + named <= right { named } else { BAR_H };
-        let account = UiRect::new(right - account_w, bar_y, account_w, BAR_H);
+        let tabs_want = if choice.tabs.len() > 1 { count * TAB_W + 2.0 * TABS_PAD } else { 0.0 };
+        let named = choice.account.max(FOOT_H);
+        let account_w = if FOOT_INSET + tabs_want + APART + named <= right { named } else { FOOT_H };
+        let account = UiRect::new(right - account_w, bar_y, account_w, FOOT_H);
         let mut tabs = Vec::new();
         let mut tab_bar = None;
         if choice.tabs.len() > 1 {
-            let fits = (account.x - APART * 0.25 - INSET - 2.0 * TABS_PAD) / count;
-            let tab_w = fits.clamp(44.0, 66.0);
+            // Clear of the account, and of the drops that take its place.
+            let end = match power {
+                Some(power) => account.x.min(power.right() - split::REACH + APART * 0.25 - SPLIT_GAP),
+                None => account.x,
+            };
+            let fits = (end - APART * 0.25 - FOOT_INSET - 2.0 * TABS_PAD) / count;
+            let tab_w = fits.clamp(TAB_LEAST, TAB_W);
             let bar_w = count * tab_w + 2.0 * TABS_PAD;
-            let bar = UiRect::new(INSET, bar_y, bar_w, BAR_H);
+            let bar = UiRect::new(FOOT_INSET, bar_y, bar_w, FOOT_H);
             tabs = choice
                 .tabs
                 .iter()
                 .enumerate()
                 .map(|(i, &tab)| {
                     let x = bar.x + TABS_PAD + i as f32 * tab_w;
-                    (tab, UiRect::new(x, bar.y + TABS_PAD, tab_w, BAR_H - 2.0 * TABS_PAD))
+                    (tab, UiRect::new(x, bar.y, tab_w, FOOT_H))
                 })
                 .collect();
             tab_bar = Some(bar);

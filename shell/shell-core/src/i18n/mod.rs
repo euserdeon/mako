@@ -347,6 +347,8 @@ catalog! {
         launcher_tab_files,
         launcher_tab_actions,
         launcher_tab_clipboard,
+        // The same, short enough to go under its icon.
+        launcher_tab_clipboard_short,
         launcher_home_section,
         launcher_show_most_used,
         launcher_show_recent_files,

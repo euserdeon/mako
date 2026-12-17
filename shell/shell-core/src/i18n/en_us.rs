@@ -643,6 +643,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     launcher_tab_files: "Files",
     launcher_tab_actions: "Actions",
     launcher_tab_clipboard: "Clipboard",
+    launcher_tab_clipboard_short: "Clipboard",
     launcher_home_section: "Home tab",
     launcher_show_most_used: "Show the apps used most",
     launcher_show_recent_files: "Show recent files",

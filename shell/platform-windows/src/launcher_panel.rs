@@ -1,6 +1,6 @@
 //! What the launcher shows on its glass: a column with the time, the music and the quick controls,
 //! its tabs (the apps used most and the files opened last, every app, every recent file, actions
-//! and the clipboard), the power page and, as soon as one types, the same search as Spotlight.
+//! and the clipboard), the account's page and, as soon as one types, the same search as Spotlight.
 //! Which of them, and how large, is for `Settings -> Launcher` to say (`LauncherPreferences`).
 //!
 //! The glass itself (the drop out of the Dock, its neck, the raised cards, the drop under the
@@ -11,6 +11,7 @@
 //! - `side` is the column, `paint` draws the pages and the bar.
 //! - `files` reads what is in the files opened last.
 //! - `deeds` is what the actions do and where they are, `tiles` draws them.
+//! - `split` is the power button coming apart into its options, `tab_icons` the bar's own icons.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +27,9 @@ use tidal_glass::math::{Spring1D, SpringParams};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
     VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use super::page_turn::{PageLeft, PageLook};
@@ -64,6 +68,10 @@ mod paint;
 mod plan;
 #[path = "launcher/side.rs"]
 mod side;
+#[path = "launcher/split.rs"]
+mod split;
+#[path = "launcher/tab_icons.rs"]
+mod tab_icons;
 #[path = "launcher/tiles.rs"]
 mod tiles;
 
@@ -72,6 +80,7 @@ use files::{FileKind, FileLook, FileReader};
 use paint::{Baked, width};
 use plan::{CHIPS_H, Choice, Grid, HEADER_H, INSET, Plan, dock_below, place};
 use side::{Part, Side};
+use split::Split;
 
 /// The raised drop gliding to what is pointed at.
 const LENS_SPRING: SpringParams = SpringParams {
@@ -117,6 +126,8 @@ const PAGE_EDGE: f32 = 26.0;
 /// How far what is scrolled fades at the ends of its view.
 const SCROLL_FADE: f32 = 20.0;
 const GLOW_RADIUS: f32 = 190.0;
+/// How far the lens on the chosen tab reaches past its button, all round.
+const TAB_LENS: f32 = 2.0;
 /// The blur's deviation with its slider at the end.
 const MOST_BLUR: f32 = 36.0;
 /// The least the display around is blurred by, when it is.
@@ -160,13 +171,14 @@ pub struct LauncherOpening {
     pub updates: CatalogUpdates,
     /// The PC's state as last read; it is read afresh as the launcher opens.
     pub control_center: ControlCenterState,
+    /// Mako's animations are on (`Settings -> Desktop & Dock`).
+    pub animated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Tab(LauncherTab),
     Account,
-    Power,
     Confirm(PowerAction),
 }
 
@@ -195,6 +207,7 @@ enum Control {
     Part(Part),
 }
 
+/// What the power button splits into, from the left.
 const POWER_CHOICES: [Control; 3] = [
     Control::Choose(PowerAction::Sleep),
     Control::Choose(PowerAction::Restart),
@@ -352,6 +365,10 @@ struct LauncherPanel {
     lens_radius: f32,
     /// The front and the back of the drop under the chosen tab, and how much of it is there.
     drop: [Spring1D; 3],
+    /// The power button, whole or split into its options.
+    split: Split,
+    /// Everything moves: without it, what the bar does is done at once.
+    animated: bool,
     /// How many minutes the timer's dial shows.
     dial: Spring1D,
     /// The desktop's wallpaper, as a file.
@@ -454,6 +471,8 @@ impl LauncherPanel {
             lens: [Spring1D::new(0.0); 5],
             lens_radius: 0.0,
             drop: [Spring1D::new(0.0); 3],
+            split: Split::new(!opening.animated),
+            animated: opening.animated,
             dial: Spring1D::new(deeds::MINUTES[0] as f32),
             wallpaper: None,
             glow: [Spring1D::new(0.0); 3],
@@ -641,11 +660,10 @@ impl LauncherPanel {
         UiRect::new(self.page_rect().right() - w, y - 2.0 * s, w, 30.0 * s)
     }
 
-    /// What there is to choose from on the account's page and the power page.
+    /// What there is to choose from on the account's page.
     fn choices(&self) -> &'static [Control] {
         match self.page {
             Page::Account => &ACCOUNT_CHOICES,
-            Page::Power => &POWER_CHOICES,
             _ => &[],
         }
     }
@@ -701,7 +719,7 @@ impl LauncherPanel {
         } else {
             match self.page {
                 Page::Tab(LauncherTab::Home) => self.home_controls(&mut all),
-                Page::Account | Page::Power | Page::Confirm(_) => {
+                Page::Account | Page::Confirm(_) => {
                     let w = (width(self.back_title(), (true, 15.0), s) + 46.0 * s).min(page.w);
                     let back = UiRect::new(page.x - 4.0 * s, page.y - 2.0 * s, w, 30.0 * s);
                     all.push((Control::Back, back));
@@ -732,7 +750,7 @@ impl LauncherPanel {
                     let r = UiRect::new(page.right() - w, page.y - 2.0 * s, w, 30.0 * s);
                     all.push((Control::ClearClips, r));
                 }
-                Page::Account | Page::Power => {
+                Page::Account => {
                     let choices = self.choices().iter().enumerate();
                     all.extend(choices.map(|(i, &control)| (control, self.choice_rect(i))));
                 }
@@ -749,8 +767,18 @@ impl LauncherPanel {
                 .iter()
                 .map(|&(tab, r)| (Control::Tab(tab), self.px(r))),
         );
-        all.push((Control::Account, self.px(self.plan.account)));
-        all.extend(self.plan.power.map(|r| (Control::Power, self.px(r))));
+        // Split, the power button has its drops where the account is.
+        match self.plan.power.map(|r| self.px(r)) {
+            Some(whole) if self.split.is_open() => {
+                let drops = POWER_CHOICES.into_iter().enumerate();
+                all.extend(drops.map(|(at, own)| (own, Split::place(at, whole, s))));
+                all.push((Control::Power, Split::cross(whole, s)));
+            }
+            power => {
+                all.push((Control::Account, self.px(self.plan.account)));
+                all.extend(power.map(|r| (Control::Power, r)));
+            }
+        }
         let parts = self.side.parts(&self.side_cards(), s);
         all.extend(parts.into_iter().map(|(part, r)| (Control::Part(part), r)));
         all
@@ -790,7 +818,10 @@ impl LauncherPanel {
             .into_iter()
             .find(|&(control, r)| {
                 let cut = self.scrolls(control) && !view.contains(x, y);
-                r.contains(x, y) && !cut
+                // A drop is there to press once it is out.
+                let drop = POWER_CHOICES.iter().position(|&own| own == control);
+                let gone = drop.is_some_and(|at| !self.split.is_out(at));
+                r.contains(x, y) && !cut && !gone
             })
             .map(|(control, _)| control)
     }
@@ -811,12 +842,33 @@ impl LauncherPanel {
                 let r = self.rect_of(Control::Part(part))?;
                 Some(r.inflate(12.0 * self.scale))
             }
-            Control::Tab(_) | Control::Account | Control::Power => self.tip_room(),
+            Control::Account => self.tip_room(),
             // The timer's tile says which of the two it is.
             Control::Deed(Deed::Stopwatch) => Some(self.dial_rects().1),
             Control::Deed(Deed::Wallpaper) => self.rect_of(self.active?),
             _ => None,
         }
+    }
+
+    /// Where the power button and its drops are drawn.
+    fn split_room(&self) -> Option<UiRect> {
+        self.plan.power.map(|power| Split::room(self.px(power), self.scale))
+    }
+
+    /// Splits the power button into its options, or has them run back into it.
+    fn set_split(&mut self, open: bool) {
+        if !self.split.set_open(open) {
+            return;
+        }
+        self.mark(self.split_room());
+        // What was pointed at may be gone, or be something else.
+        let there = self.active.filter(|&active| self.rect_of(active).is_some());
+        self.point_at(there);
+    }
+
+    /// Whether `control` is the power button or one of its drops.
+    fn of_split(control: Option<Control>) -> bool {
+        control.is_some_and(|control| control == Control::Power || POWER_CHOICES.contains(&control))
     }
 
     fn mark(&mut self, r: Option<UiRect>) {
@@ -831,10 +883,15 @@ impl LauncherPanel {
             return;
         }
         let before = self.pointed_room();
+        let was = self.active;
         self.active = control;
         let after = self.pointed_room();
         self.mark(before);
         self.mark(after);
+        // The ring the keyboard has around them.
+        if self.by_keys && (Self::of_split(was) || Self::of_split(control)) {
+            self.mark(self.split_room());
+        }
         if let Some(Control::Deed(Deed::Timer(minutes))) = control {
             self.dial.set_target(minutes as f32);
         }
@@ -844,7 +901,7 @@ impl LauncherPanel {
         });
     }
 
-    /// Where a page is among the tabs; the power pages come after them all.
+    /// Where a page is among the tabs; the account's and the questions come after them all.
     fn order(&self, page: Page) -> usize {
         match page {
             Page::Tab(tab) => {
@@ -852,8 +909,7 @@ impl LauncherPanel {
                 at.unwrap_or(0)
             }
             Page::Account => self.choice.tabs.len(),
-            Page::Power => self.choice.tabs.len() + 1,
-            Page::Confirm(_) => self.choice.tabs.len() + 2,
+            Page::Confirm(_) => self.choice.tabs.len() + 1,
         }
     }
 
@@ -873,6 +929,7 @@ impl LauncherPanel {
         self.lay_chips();
         self.aim_chip(true);
         self.scroll = Spring1D::new(scrolled.clamp(0.0, self.scroll_end()));
+        self.set_split(false);
         // The safe answer first.
         let safe = matches!(page, Page::Confirm(_)).then_some(Control::Cancel);
         self.point_at(safe);
@@ -882,7 +939,9 @@ impl LauncherPanel {
     }
 
     fn go(&mut self, page: Page) -> PanelAction {
-        if page != self.page {
+        // One question takes the place of another: answering it leads back to what was before both.
+        let asks = |page| matches!(page, Page::Confirm(_));
+        if page != self.page && !(asks(page) && asks(self.page)) {
             self.past.push((self.page, self.scroll.target));
             self.ahead.clear();
         }
@@ -923,7 +982,7 @@ impl LauncherPanel {
             ..card
         };
         let own = self.raised().into_iter();
-        let own = own.filter(|card| card.place != CardPlace::Still);
+        let own = own.filter(|card| !matches!(card.place, CardPlace::Still | CardPlace::Yielding));
         let mut cards: Vec<Raised> = own.map(|card| moved(card, shift)).collect();
         if let Some(leaving) = &self.leaving {
             cards.extend(leaving.cards.iter().map(|&card| moved(card, before[0])));
@@ -1006,6 +1065,7 @@ impl LauncherPanel {
     /// The query changed: what it finds, or the page it covered once it is empty.
     fn search(&mut self) {
         self.pressed = None;
+        self.set_split(false);
         // The results come in once, then follow what is typed in place.
         let searching = !self.query.text().trim().is_empty();
         if searching != self.sought {
@@ -1115,6 +1175,37 @@ impl LauncherPanel {
         };
         self.point_at(Some(controls[next].0));
         self.show_active();
+    }
+
+    /// The keys while the power button is split: they stay among its options, as in a menu. Whether
+    /// `vk` was one of them.
+    fn split_key(&mut self, vk: u16, shift: bool) -> bool {
+        let count = POWER_CHOICES.len() + 1;
+        let own = |at: usize| POWER_CHOICES.get(at).copied().unwrap_or(Control::Power);
+        let at = (0..count).find(|&at| self.active == Some(own(at)));
+        let back = vk == VK_LEFT.0 || vk == VK_UP.0 || (vk == VK_TAB.0 && shift);
+        let next = vk == VK_RIGHT.0 || vk == VK_DOWN.0 || vk == VK_TAB.0;
+        let to = if vk == VK_ESCAPE.0 {
+            self.by_keys = true;
+            self.set_split(false);
+            self.point_at(Some(Control::Power));
+            return true;
+        } else if vk == VK_HOME.0 {
+            0
+        } else if vk == VK_END.0 {
+            count - 1
+        } else if back {
+            at.map_or(count - 1, |at| (at + count - 1) % count)
+        } else if next {
+            at.map_or(0, |at| (at + 1) % count)
+        } else {
+            return false;
+        };
+        // The ring comes with the first key, even onto what was pointed at already.
+        self.by_keys = true;
+        self.mark(self.split_room());
+        self.point_at(Some(own(to)));
+        true
     }
 
     /// The tab beside the one shown, round and round.
@@ -1230,15 +1321,10 @@ impl LauncherPanel {
                 }
                 _ => self.go(Page::Account),
             },
-            Control::Power => match self.page {
-                Page::Power | Page::Confirm(PowerAction::Restart | PowerAction::ShutDown)
-                    if !self.searching() =>
-                {
-                    let first = self.choice.tabs[0];
-                    self.go(Page::Tab(first))
-                }
-                _ => self.go(Page::Power),
-            },
+            Control::Power => {
+                self.set_split(!self.split.is_open());
+                PanelAction::None
+            }
             Control::Choose(action) => match action {
                 PowerAction::Lock | PowerAction::Sleep => {
                     PanelAction::Close(PanelOutcome::Power(action))
@@ -1348,12 +1434,14 @@ impl LauncherPanel {
                 ..piece(r, radius, CardPlace::Still)
             })
             .collect();
-        let bar = [Some(self.plan.field), self.plan.tab_bar, Some(self.plan.account), self.plan.power];
+        let bar = [Some(self.plan.field), self.plan.tab_bar, Some(self.plan.account)];
         all.extend(bar.into_iter().flatten().map(|r| {
             // The field is let into the glass: one writes in it. The others lie on it.
             let lift = if r == self.plan.field { -1.0 } else { 0.0 };
+            let yields = r == self.plan.account;
             let r = self.px(r);
-            Raised { lift, ..piece(r, r.h * 0.5, CardPlace::Still) }
+            let place = if yields { CardPlace::Yielding } else { CardPlace::Still };
+            Raised { lift, ..piece(r, r.h * 0.5, place) }
         }));
         if self.searching() {
             return all;
@@ -1388,7 +1476,7 @@ impl LauncherPanel {
                     }
                 }));
             }
-            Page::Account | Page::Power => all.extend((0..self.choices().len()).map(|i| {
+            Page::Account => all.extend((0..self.choices().len()).map(|i| {
                 piece(self.choice_rect(i), side::CARD_RADIUS * s, CardPlace::OnPage)
             })),
             Page::Confirm(_) => all.extend((0..2).map(|i| {
@@ -1466,6 +1554,7 @@ impl LauncherPanel {
             edge: PAGE_EDGE * s,
             dye: self.side.dye.now(),
             drop: self.tab_drop(),
+            split: self.plan.power.map(|r| self.split.glass(self.px(r), s)).unwrap_or_default(),
             ..GlassFace::default()
         };
         if let Some(leaving) = &self.leaving {
@@ -1508,7 +1597,7 @@ impl LauncherPanel {
             self.drop[2].set_target(0.0);
             return;
         };
-        let appearing = self.drop[2].value < 0.02;
+        let appearing = self.drop[2].value < 0.02 || !self.animated;
         send(&mut self.drop[0], r.cx(), appearing);
         send(&mut self.drop[1], r.cx(), appearing);
         self.drop[2].set_target(1.0);
@@ -1521,7 +1610,9 @@ impl LauncherPanel {
         let r = self.px(r);
         let [lead, tail, shown] = self.drop.map(|spring| spring.value);
         let shown = shown.clamp(0.0, 1.0);
-        let (half_w, half_h) = (r.w * 0.5, r.h * 0.5);
+        // A little larger than the bar it lies on, as a lens laid over it.
+        let over = TAB_LENS * self.scale;
+        let (half_w, half_h) = (r.w * 0.5 + over, r.h * 0.5 + over);
         // Drawn out it thins, as a drop does.
         let apart = (lead - tail).abs() / r.w;
         let tall = half_h * (1.0 - 0.10 * apart.min(1.0));
@@ -1561,8 +1652,11 @@ impl LauncherPanel {
             Control::Deed(Deed::Wallpaper) => None,
             Control::Deed(_) => cut(r, deeds::corner(r.h / s) * s),
             Control::Result(_) => Some((r.inflate(-s), 18.0 * s)),
+            // Those have glass of their own, which rises to the pointer.
+            control if Self::of_split(Some(control)) => None,
             Control::Choose(_) | Control::AccountSettings => Some((r, side::CARD_RADIUS * s)),
             Control::Tab(tab) if self.page == Page::Tab(tab) && !self.searching() => None,
+            Control::Tab(_) => Some((r.inflate(-4.0 * s), r.h * 0.5 - 4.0 * s)),
             Control::Part(part) if self.side.paints(part) => None,
             Control::Part(Part::Clock) => Some((r, side::CARD_RADIUS * s)),
             Control::Part(Part::Coming(_)) => Some((r, 20.0 * s)),
@@ -1572,6 +1666,7 @@ impl LauncherPanel {
 
     /// Sends the raised drop to the selection; one just appearing starts there.
     fn aim_lens(&mut self) {
+        self.split.point_at(self.active.filter(|_| !self.closing), self.pressed.is_some());
         let target = self.lens_target().filter(|_| !self.closing);
         let Some((r, radius)) = target else {
             self.lens[4].set_target(0.0);
@@ -1823,7 +1918,8 @@ impl GlassPanelController for LauncherPanel {
             .chain(&self.chip)
             .chain(&self.glow)
             .any(|spring| !spring.is_settled());
-        moving || self.stale.is_dirty() || self.side.is_moving() || self.dock_sliding()
+        let parts = self.side.is_moving() || self.split.is_moving();
+        moving || parts || self.stale.is_dirty() || self.dock_sliding()
     }
 
     fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
@@ -1878,6 +1974,14 @@ impl GlassPanelController for LauncherPanel {
                 self.mark(self.side_card(card).map(|r| r.inflate(6.0 * self.scale)));
             }
         }
+        if self.split.is_moving() {
+            // Its signs and its names ride on the glass; a drop that only rises has none to move.
+            let parting = self.split.is_parting();
+            self.split.step(dt);
+            if parting || (self.by_keys && Self::of_split(self.active)) {
+                self.mark(self.split_room());
+            }
+        }
         if scrolls {
             // The raised drop stays on what it is on as the page slides under it.
             self.aim_lens();
@@ -1893,7 +1997,8 @@ impl GlassPanelController for LauncherPanel {
     fn draw(&mut self, c: &mut PanelCanvas<'_>, _hover_pt: Option<(f32, f32)>) {
         self.stale = ContentDirty::None;
         if self.draws_cards {
-            for raised in self.raised() {
+            let shut = self.split.room_left() > 0.5;
+            for raised in self.raised().into_iter().filter(|r| shut || r.place != CardPlace::Yielding) {
                 c.draw_card(raised.r, raised.radius, raised.lift > 0.0);
                 if raised.dyed > 0.0 {
                     let [r, g, b, _] = self.side.dye.now().map(|part| (part * 255.0) as u8);
@@ -1901,8 +2006,16 @@ impl GlassPanelController for LauncherPanel {
                 }
             }
             if let Some(r) = self.chosen_tab() {
+                let r = r.inflate(-4.0 * self.scale);
                 c.draw_card(r, r.h * 0.5, true);
             }
+        }
+        // The page is not drawn again for what only the bar under it does.
+        let foot = c.oy + self.px(self.plan.account).y - 8.0 * self.scale;
+        if c.clip.is_some_and(|clip| clip[1] >= foot - 1.0) {
+            self.draw_bar(c);
+            self.draw_tip(c);
+            return;
         }
         self.draw_page(c);
         let active = match self.active {
@@ -1919,6 +2032,9 @@ impl GlassPanelController for LauncherPanel {
         let over = pt.and_then(|(x, y)| self.hit(x, y));
         // Off everything, a search keeps the result Enter would open.
         if over.is_some() || !self.searching() {
+            if self.by_keys && Self::of_split(self.active) {
+                self.mark(self.split_room());
+            }
             self.by_keys = matches!(over, Some(Control::Result(_)));
             self.point_at(over);
         }
@@ -1933,6 +2049,10 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        // A press on anything else has the drops run back, and is still a press there.
+        if self.split.is_open() && !Self::of_split(self.hit(lx, ly)) {
+            self.set_split(false);
+        }
         if self.px(self.plan.field).contains(lx, ly) {
             self.selecting = true;
             let at = self.char_at(lx);
@@ -2015,6 +2135,10 @@ impl GlassPanelController for LauncherPanel {
             Some(Control::Part(Part::Level(level))) => Some(level),
             _ => None,
         };
+        if !mods.ctrl && self.split.is_open() && self.split_key(vk, mods.shift) {
+            self.aim_lens();
+            return PanelAction::None;
+        }
         let mut action = PanelAction::None;
         // Ctrl+1 to Ctrl+5: the tabs in order.
         let numbered = (mods.ctrl && (0x31..=0x39).contains(&vk))
@@ -2043,7 +2167,7 @@ impl GlassPanelController for LauncherPanel {
             self.step(1.0, 0.0);
         } else if vk == VK_TAB.0 {
             self.step_in_order(mods.shift);
-        } else if vk == VK_RETURN.0 || (vk == VK_SPACE.0 && !typed) {
+        } else if vk == VK_RETURN.0 || (vk == VK_SPACE.0 && (!typed || self.split.is_open())) {
             if let Some(control) = self.active.filter(|_| self.by_keys) {
                 action = self.activate(control);
                 self.by_keys = true;
@@ -2071,7 +2195,7 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn on_char(&mut self, ch: char) -> bool {
-        if ch == ' ' && self.query.is_empty() {
+        if ch == ' ' && (self.query.is_empty() || self.split.is_open()) {
             return false;
         }
         let changed = match self.query.char(ch) {
@@ -2085,6 +2209,21 @@ impl GlassPanelController for LauncherPanel {
         self.aim_lens();
         changed
     }
+}
+
+/// Whether Windows animates what is in windows (`Settings -> Accessibility -> Visual effects`).
+fn windows_animates() -> bool {
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: It writes one BOOL, which `on` is.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
 }
 
 /// Opens the launcher out of the Dock on its display, and returns once it is back in it.
@@ -2107,6 +2246,10 @@ pub fn show_launcher_panel(
         crate::ecosystem::load_calendar_snapshot(),
         now,
     );
+    if !windows_animates() {
+        panel.animated = false;
+        panel.split = Split::new(true);
+    }
     run_glass_panel(
         (display.x, display.y),
         AnchorPlacement::Above,

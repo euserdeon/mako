@@ -74,6 +74,10 @@ pub(crate) struct MenuMaterial {
     turn_fx: [f32; 4],
     cards: [[f32; 4]; MAX_GLASS_CARDS],
     card_fx: [[f32; 4]; MAX_GLASS_CARDS],
+    split_room: [f32; 4],
+    split_fx: [f32; 4],
+    split: [[f32; 4]; MAX_SPLIT_PIECES],
+    split_dye: [[f32; 4]; MAX_SPLIT_PIECES],
 }
 
 /// The most cards of raised glass one surface has on it (`menu_glass.hlsl`'s `cards`).
@@ -93,6 +97,55 @@ pub(crate) enum CardPlace {
     Going,
     /// And was scrolled there.
     GoingScrolled,
+    /// It stays where it is, and gives way to what splits there (`GlassSplit::others`).
+    Yielding,
+}
+
+/// The most pieces of one `GlassSplit` (`menu_glass.hlsl`'s `split`).
+pub(crate) const MAX_SPLIT_PIECES: usize = 6;
+
+/// One round piece of a `GlassSplit`, in the surface's pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SplitPiece {
+    pub(crate) center: [f32; 2],
+    pub(crate) radius: f32,
+    /// What it is coloured with, and how much of that it has (`0`: clear glass as the others).
+    pub(crate) colour: [f32; 3],
+    pub(crate) dyed: f32,
+    /// How far it rises to the eye (`0..=1`).
+    pub(crate) lift: f32,
+}
+
+/// Raised glass that splits into drops and is one again: round pieces that run into each other
+/// where they come near, their colours with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GlassSplit {
+    pub(crate) pieces: [SplitPiece; MAX_SPLIT_PIECES],
+    pub(crate) count: usize,
+    /// How readily they flow into each other, in pixels: two do from about one and a half times that
+    /// apart.
+    pub(crate) blend: f32,
+    /// How much is there of the cards that give way to it (`CardPlace::Yielding`).
+    pub(crate) others: f32,
+}
+
+impl GlassSplit {
+    pub(crate) fn lay(&mut self, piece: SplitPiece) {
+        if self.count < MAX_SPLIT_PIECES {
+            self.pieces[self.count] = piece;
+            self.count += 1;
+        }
+    }
+
+    /// The box all of it is in, with its shadow: left, top, right, bottom.
+    fn room(&self, scale: f32) -> [f32; 4] {
+        let around = 2.0 * self.blend + 14.0 * scale;
+        let pieces = self.pieces[..self.count].iter();
+        pieces.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[l, t, r, b], piece| {
+            let ([x, y], far) = (piece.center, piece.radius + around);
+            [l.min(x - far), t.min(y - far), r.max(x + far), b.max(y + far)]
+        })
+    }
 }
 
 /// What lies on the glass of a `GlassFuse` surface and moves there on the GPU alone, in the
@@ -135,6 +188,8 @@ pub(crate) struct GlassFace {
     pub(crate) places: [CardPlace; MAX_GLASS_CARDS],
     /// How much of `dye` each has.
     pub(crate) dyed: [f32; MAX_GLASS_CARDS],
+    /// What splits into drops on it, over the cards.
+    pub(crate) split: GlassSplit,
 }
 
 impl GlassFace {
@@ -153,6 +208,10 @@ impl GlassFace {
         for card in &mut self.cards[..self.count] {
             card.center[0] += by[0];
             card.center[1] += by[1];
+        }
+        for piece in &mut self.split.pieces[..self.split.count] {
+            piece.center[0] += by[0];
+            piece.center[1] += by[1];
         }
         for place in [&mut self.drop.lead, &mut self.drop.tail, &mut self.glow] {
             place[0] += by[0];
@@ -512,10 +571,22 @@ impl MenuMaterial {
                 CardPlace::Scrolled => 2.0,
                 CardPlace::Going => 3.0,
                 CardPlace::GoingScrolled => 4.0,
+                CardPlace::Yielding => 5.0,
             };
             let radius = card.radius.min(half[0]).min(half[1]);
             // Below none it is let into the glass instead of lying on it.
             self.card_fx[i] = [radius, card.lift.clamp(-1.0, 1.0), turns, face.dyed[i].clamp(0.0, 1.0)];
+        }
+        let split = &face.split;
+        self.split_fx = [split.count as f32, split.blend.max(0.0), split.others.clamp(0.0, 1.0), 0.0];
+        if split.count > 0 {
+            self.split_room = split.room(scale);
+        }
+        for (i, piece) in split.pieces.iter().take(split.count).enumerate() {
+            let [x, y] = piece.center;
+            let [r, g, b] = piece.colour;
+            self.split[i] = [x, y, piece.radius.max(0.5), piece.lift.clamp(0.0, 1.0)];
+            self.split_dye[i] = [r, g, b, piece.dyed.clamp(0.0, 1.0)];
         }
         self
     }

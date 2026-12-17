@@ -3660,7 +3660,7 @@ mod tests {
         };
         let (Some(main), Some(second)) = (place(true), place(false)) else { return };
         let ctx = crate::dcomp::DCompContext::new().unwrap();
-        let (device, context) = (ctx.device(), ctx.immediate_context());
+        let (reader, context) = DCompContext::create_hardware(None).unwrap();
         unsafe extern "system" fn plain(
             hwnd: HWND,
             msg: u32,
@@ -3699,7 +3699,7 @@ mod tests {
                 crop.with_frame(true, |frame| {
                     if let Some(frame) = frame {
                         let (w, h) = (frame.region.width as u32, frame.region.height as u32);
-                        let (r, g, b) = read_center_rgb(device, context, &frame.crop, w, h);
+                        let (r, g, b) = read_center_rgb(&reader, &context, &frame.crop, w, h);
                         seen = Some(r > 240 && g < 15 && b > 240);
                     }
                 });

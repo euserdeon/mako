@@ -5110,6 +5110,7 @@ mod windows_app {
                         catalog,
                         updates,
                         control_center: Box::new(worker.control_center()),
+                        animated: self.appearance.animations.enabled,
                         notify_hwnd_raw: window.hwnd().0 as isize,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),

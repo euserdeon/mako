@@ -5,6 +5,7 @@ use shell_core::calendar::{Date, Event};
 use shell_core::{LauncherSize, MediaPlaybackState};
 
 use super::super::{MenuPalette, PanelFonts, xrgb_to_rgb};
+use super::plan::FOOT_INSET;
 use super::side::{Level, Quick};
 use super::*;
 use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
@@ -104,6 +105,7 @@ fn opening(display: ScreenRect, scale: f32, lang: Language) -> LauncherOpening {
             brightness: Some(80),
             ..ControlCenterState::default()
         },
+        animated: true,
     }
 }
 
@@ -241,9 +243,10 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
             let mut panel = panel_for(&opening, side);
             panel.side.play(side::playing(None));
             let mut pages: Vec<Page> = panel.choice.tabs.iter().copied().map(Page::Tab).collect();
-            pages.extend([Page::Power, Page::Confirm(PowerAction::Restart)]);
-            for page in pages {
+            pages.extend([Page::Account, Page::Confirm(PowerAction::Restart)]);
+            for (page, split) in pages.into_iter().flat_map(|page| [(page, false), (page, true)]) {
                 panel.turn_to(page, 0.0);
+                panel.set_split(split && panel.plan.power.is_some());
                 let view = panel.view_rect();
                 let (w, h) = (panel.card.width as f32, panel.card.height as f32);
                 let mut controls = panel.controls();
@@ -252,7 +255,7 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
                     !panel.scrolls(control) || r.bottom() <= view.bottom() + 0.5
                 });
                 let field = panel.px(panel.plan.field);
-                let at = format!("{page:?} on {display:?} at {scale} {side:?} {preferences:?}");
+                let at = format!("{page:?} {split} on {display:?} at {scale} {side:?} {preferences:?}");
                 for (i, (control, r)) in controls.iter().enumerate() {
                     assert!(r.x >= 0.0 && r.y >= 0.0, "{control:?} {at}");
                     assert!(r.right() <= w && r.bottom() <= h, "{control:?} {r:?} {at}");
@@ -342,14 +345,15 @@ fn the_arrows_reach_everything_and_escape_goes_back_a_step_at_a_time() {
 
     panel.point_at(Some(Control::Power));
     panel.on_key(VK_RETURN.0);
-    assert_eq!(panel.page, Page::Power);
+    assert!(panel.split.is_open());
+    assert_eq!(panel.page, Page::Tab(LauncherTab::Home), "the page stays");
+    settle(&mut panel);
     click(&mut panel, Control::Choose(PowerAction::ShutDown));
     assert_eq!(panel.page, Page::Confirm(PowerAction::ShutDown));
     panel.on_key(VK_ESCAPE.0);
-    assert_eq!(panel.page, Page::Power);
+    assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
     panel.on_navigate_history(1);
     assert_eq!(panel.page, Page::Confirm(PowerAction::ShutDown));
-    panel.on_navigate_history(-1);
     panel.on_navigate_history(-1);
     assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
     type_in(&mut panel, "st");
@@ -412,17 +416,22 @@ fn the_tabs_turn_and_the_drop_goes_with_them() {
 fn shutting_down_and_restarting_ask_first_and_the_safe_answer_is_chosen() {
     for action in [PowerAction::ShutDown, PowerAction::Restart] {
         let mut panel = panel();
-        click(&mut panel, Control::Power);
-        assert!(matches!(
-            click(&mut panel, Control::Choose(action)),
-            PanelAction::Redraw
-        ));
-        panel.go(Page::Power);
-        panel.go(Page::Confirm(action));
-        assert_eq!(panel.active, Some(Control::Cancel));
+        let choose = |panel: &mut LauncherPanel, action| {
+            click(panel, Control::Power);
+            settle(panel);
+            assert!(matches!(click(panel, Control::Choose(action)), PanelAction::Redraw));
+            assert!(!panel.split.is_open(), "its drops run back as it asks");
+            assert_eq!((panel.page, panel.active), (Page::Confirm(action), Some(Control::Cancel)));
+        };
+        choose(&mut panel, action);
         panel.on_key(VK_RETURN.0);
-        assert_eq!(panel.page, Page::Power);
-        panel.go(Page::Confirm(action));
+        assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
+        // Another one chosen while it asks takes its place, and cancelling leaves both.
+        choose(&mut panel, PowerAction::ShutDown);
+        choose(&mut panel, action);
+        click(&mut panel, Control::Cancel);
+        assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
+        choose(&mut panel, action);
         assert!(matches!(
             click(&mut panel, Control::Confirm),
             PanelAction::Close(PanelOutcome::Power(chosen)) if chosen == action
@@ -440,11 +449,142 @@ fn shutting_down_and_restarting_ask_first_and_the_safe_answer_is_chosen() {
         click(&mut panel, Control::Choose(PowerAction::Lock)),
         PanelAction::Close(PanelOutcome::Power(PowerAction::Lock))
     ));
-    // Its button again leaves the power page.
+    // Sleep goes at once.
     let mut panel = self::panel();
     click(&mut panel, Control::Power);
+    settle(&mut panel);
+    assert!(matches!(
+        click(&mut panel, Control::Choose(PowerAction::Sleep)),
+        PanelAction::Close(PanelOutcome::Power(PowerAction::Sleep))
+    ));
+}
+
+#[test]
+fn the_power_button_splits_into_its_options_and_is_whole_again() {
+    let mut panel = panel();
+    settle(&mut panel);
+    let whole = panel.face();
+    assert_eq!((whole.split.count, whole.split.others), (1, 1.0));
+    assert!(panel.rect_of(Control::Account).is_some());
+    assert!(matches!(click(&mut panel, Control::Power), PanelAction::None));
+    assert!(panel.is_animating() && panel.split.is_open());
+    // No drop can be pressed before it is out, whatever is under it.
+    let sleep = panel.rect_of(Control::Choose(PowerAction::Sleep)).unwrap();
+    assert_eq!(panel.hit(sleep.cx(), sleep.cy()), None);
+    // Only the bar is drawn again on the way, not the page.
+    let room = panel.split_room().unwrap();
+    while panel.is_animating() {
+        if let ContentDirty::Rect(r) = panel.animate_dirty(1.0 / 120.0) {
+            assert!(r.y >= panel.page_rect().bottom() && r.h <= room.h + 1.0, "{r:?}");
+        }
+    }
+    let open = panel.face().split;
+    assert_eq!((open.count, open.blend, open.others), (1 + split::DROPS, 0.0, 0.0));
+    assert!(panel.rect_of(Control::Account).is_none(), "the drops have its place");
+    assert_eq!(panel.hit(sleep.cx(), sleep.cy()), Some(Control::Choose(PowerAction::Sleep)));
+    // Pointed at, one rises, and nothing is drawn again for it.
+    panel.on_hover(Some((sleep.cx(), sleep.cy())));
+    while panel.is_animating() {
+        assert!(!panel.animate_dirty(1.0 / 120.0).is_dirty());
+    }
+    assert!(panel.face().split.pieces[1].lift > 0.2);
+    // Its button again, a press elsewhere, another page and a search all have it whole.
+    let ways: [fn(&mut LauncherPanel); 5] = [
+        |panel| drop(click(panel, Control::Power)),
+        |panel| drop(panel.on_click(panel.page_rect().right() - 1.0, panel.page_rect().bottom() + 2.0)),
+        |panel| drop(click(panel, Control::Tab(LauncherTab::Files))),
+        |panel| type_in(panel, "s"),
+        |panel| drop(panel.on_key(VK_ESCAPE.0)),
+    ];
+    for (nth, way) in ways.into_iter().enumerate() {
+        panel.set_split(true);
+        for _ in 0..20 {
+            panel.animate_dirty(1.0 / 120.0);
+        }
+        way(&mut panel);
+        panel.on_drag_end();
+        assert!(!panel.split.is_open(), "way {nth}");
+        settle(&mut panel);
+        assert_eq!(panel.face().split.count, 1, "way {nth}");
+        assert!(panel.rect_of(Control::Account).is_some());
+        panel.query.set_text("");
+        panel.search();
+    }
+}
+
+#[test]
+fn the_keyboard_stays_among_the_drops_until_escape() {
+    let mut panel = panel();
+    panel.point_at(Some(Control::Power));
+    panel.by_keys = true;
+    panel.on_key(VK_RETURN.0);
+    settle(&mut panel);
+    assert_eq!(panel.active, Some(Control::Power), "the button it was, now the cross");
+    let of = |action| Some(Control::Choose(action));
+    panel.on_key(VK_LEFT.0);
+    assert_eq!(panel.active, of(PowerAction::ShutDown));
+    panel.on_key(VK_LEFT.0);
+    panel.on_key(VK_LEFT.0);
+    assert_eq!(panel.active, of(PowerAction::Sleep));
+    panel.on_key(VK_LEFT.0);
+    assert_eq!(panel.active, Some(Control::Power), "round and round");
+    panel.on_key(VK_TAB.0);
+    assert_eq!(panel.active, of(PowerAction::Sleep));
+    panel.on_key(VK_END.0);
+    assert_eq!(panel.active, Some(Control::Power));
+    panel.on_key(VK_HOME.0);
+    panel.on_key(VK_RIGHT.0);
+    assert_eq!(panel.active, of(PowerAction::Restart));
+    // Escape has them run back first, and only then leaves.
+    assert!(matches!(panel.on_key(VK_ESCAPE.0), PanelAction::None));
+    assert!(!panel.split.is_open());
+    assert_eq!(panel.active, Some(Control::Power));
+    assert!(matches!(panel.on_key(VK_ESCAPE.0), PanelAction::Close(PanelOutcome::Closed)));
+    // Enter asks, with the safe answer chosen.
+    panel.on_key(VK_RETURN.0);
+    panel.on_key(VK_HOME.0);
+    panel.on_key(VK_RIGHT.0);
+    panel.on_key(VK_RETURN.0);
+    assert_eq!(panel.page, Page::Confirm(PowerAction::Restart));
+    assert_eq!(panel.active, Some(Control::Cancel));
+    // A space presses, while something is typed too.
+    type_in(&mut panel, "st");
+    panel.set_split(true);
+    assert!(!panel.on_char(' '));
+    assert_eq!(panel.query.text(), "st");
+}
+
+#[test]
+fn without_animations_the_bar_changes_at_once() {
+    let mut opening = opening(DISPLAY, 1.0, Language::PtBr);
+    opening.animated = false;
+    let mut panel = panel_for(&opening, DockSide::Bottom);
+    settle(&mut panel);
     click(&mut panel, Control::Power);
-    assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
+    assert!(!panel.split.is_moving() && panel.face().split.others == 0.0);
+    assert!(panel.animate_dirty(1.0 / 120.0).is_dirty(), "and is drawn so");
+    click(&mut panel, Control::Tab(LauncherTab::Files));
+    let files = panel.rect_of(Control::Tab(LauncherTab::Files)).unwrap();
+    assert!((panel.face().drop.tail[0] - files.cx()).abs() < 0.5);
+}
+
+/// Every name along the bottom is whole in its place, in every language, however narrow it gets.
+#[test]
+fn the_names_along_the_bottom_fit() {
+    for lang in Language::ALL {
+        for (display, scale, side) in places() {
+            for preferences in choices() {
+                let mut opening = opening(display, scale, lang);
+                opening.preferences = preferences;
+                let panel = panel_for(&opening, side);
+                let at = format!("{lang:?} on {display:?} at {scale} {side:?} {preferences:?}");
+                for (name, room) in panel.foot_names() {
+                    let w = paint::foot_width(name, scale);
+                    assert!(w <= room, "{name} is {w} of {room}: {at}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -705,8 +845,17 @@ fn pointing_moves_only_the_glass_and_comes_to_rest() {
         }
         assert!((panel.lens[0].value - r.cx()).abs() < 0.5);
     }
-    // A tab has its name shown, drawn once; gone with the pointer.
-    let r = panel.rect_of(Control::Tab(LauncherTab::Files)).unwrap();
+    // A tab and the power button have their names under them, and nothing more to show.
+    for named in [Control::Tab(LauncherTab::Files), Control::Power] {
+        let r = panel.rect_of(named).unwrap();
+        panel.on_hover(Some((r.cx(), r.cy())));
+        assert!(panel.tip().is_none(), "{named:?}");
+        while panel.is_animating() {
+            assert!(!panel.animate_dirty(1.0 / 120.0).is_dirty(), "{named:?}");
+        }
+    }
+    // The account says what it is, drawn once; gone with the pointer.
+    let r = panel.rect_of(Control::Account).unwrap();
     panel.on_hover(Some((r.cx(), r.cy())));
     assert!(panel.tip().is_some());
     let drawn = |panel: &mut LauncherPanel| {
@@ -792,13 +941,13 @@ fn the_glass_on_the_chosen_chip_runs_to_the_next_one() {
 
 /// The name over the bar stays whole and where it is while the page under it turns.
 #[test]
-fn the_name_of_a_tab_does_not_turn_with_the_page() {
+fn the_name_over_the_bar_does_not_turn_with_the_page() {
     let mut panel = panel();
     settle(&mut panel);
-    assert_eq!(panel.face().tip, [0.0; 4], "none without a tab pointed at");
+    assert_eq!(panel.face().tip, [0.0; 4], "none without the account pointed at");
     click(&mut panel, Control::Tab(LauncherTab::Files));
-    let files = panel.rect_of(Control::Tab(LauncherTab::Apps)).unwrap();
-    panel.on_hover(Some((files.cx(), files.cy())));
+    let account = panel.rect_of(Control::Account).unwrap();
+    panel.on_hover(Some((account.cx(), account.cy())));
     panel.animate_dirty(1.0 / 120.0);
     let face = panel.face();
     let (name, _) = panel.tip().expect("its name");
@@ -1388,7 +1537,9 @@ fn the_search_is_on_top_and_the_account_across_from_the_tabs() {
         assert_eq!((plan.field.x, plan.field.y), (INSET, INSET));
         assert_eq!(plan.field.h * 0.5 + INSET, CORNER, "both round about one point");
         assert!(plan.field.bottom() < plan.page.y && plan.page.bottom() < tabs.y, "{size:?}");
-        assert_eq!((tabs.x, tabs.bottom(), power.right()), (INSET, plan.h - INSET, plan.w - INSET));
+        assert_eq!((tabs.x, tabs.bottom()), (FOOT_INSET, plan.h - FOOT_INSET));
+        assert_eq!(power.right(), plan.w - FOOT_INSET);
+        assert_eq!(tabs.h * 0.5 + FOOT_INSET, CORNER, "as round about that point too");
         assert!(plan.account.right() < power.x && plan.account.x - tabs.right() >= 40.0, "{size:?}");
         assert!(plan.account.w > plan.account.h, "the name has room at {size:?}");
     }
@@ -1502,6 +1653,106 @@ fn launcher_edges_snapshot() {
     }
 }
 
+/// The power button coming apart and running back, frame by frame, one under the other, and the bar
+/// with each tab, to look at:
+/// `MAKO_LAUNCHER_SNAPSHOT_DIR=<dir> cargo test -p platform-windows launcher_split_snapshot -- --ignored`
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn launcher_split_snapshot() {
+    let Some(dir) = snapshot_dir() else { return };
+    let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+    // The bottom of the launcher alone, `wide` of it from its right end.
+    let strip = |p: &mut LauncherPanel, theme: &DockTheme, on: usize, wide: f32| {
+        let ((w, h), out) = shoot(&gpu, p, theme, on);
+        let around = (40.0 * p.scale) as usize;
+        let foot = h as usize - around / 3 - (p.dock.now[3] + (8.0 + GAP) * p.scale) as usize;
+        let (cw, ch) = ((wide * p.scale) as usize, (96.0 * p.scale) as usize);
+        let left = w as usize - around - (cw.min(w as usize - around));
+        let rows = (foot - ch..foot + 6).flat_map(|y| out[y * w as usize + left..][..cw].to_vec());
+        (cw, rows.collect::<Vec<u32>>())
+    };
+    let pile = |name: String, strips: Vec<(usize, Vec<u32>)>| {
+        let w = strips[0].0;
+        let all: Vec<u32> = strips.into_iter().flat_map(|(_, rows)| rows).collect();
+        write_png(&dir.join(format!("split-{name}.png")), (w as u32, (all.len() / w) as u32), &all);
+    };
+    for (look, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+        for (kind, scale) in [(0, 2.0), (2, 1.0), (3, 1.5)] {
+            let display = ScreenRect::new(-9000, 0, 3840, 2160);
+            let mut p = panel_for(&opening(display, scale, Language::PtBr), DockSide::Bottom);
+            p.side.mode = theme.mode;
+            settle(&mut p);
+            // The first close enough to one another to be played.
+            let every = if kind == 0 { 2 } else { 4 };
+            let mut frames = Vec::new();
+            for open in [true, false] {
+                p.set_split(open);
+                for at in 0..36 {
+                    if at % every == 0 && (open || at < 28) {
+                        frames.push(strip(&mut p, &theme, kind, 420.0));
+                    }
+                    p.animate_dirty(1.0 / 60.0);
+                }
+                settle(&mut p);
+                frames.push(strip(&mut p, &theme, kind, 420.0));
+            }
+            pile(format!("{look}-{kind}-{scale}x"), frames);
+        }
+        for lang in Language::ALL {
+            let display = ScreenRect::new(-9000, 0, 3840, 2160);
+            let mut opening = opening(display, 2.0, lang);
+            opening.preferences = all_cards();
+            let mut p = panel_for(&opening, DockSide::Bottom);
+            p.side.mode = theme.mode;
+            let mut bars = Vec::new();
+            for tab in LauncherTab::ALL {
+                p.go(Page::Tab(tab));
+                settle(&mut p);
+                bars.push(strip(&mut p, &theme, 0, 1110.0));
+            }
+            p.by_keys = true;
+            p.set_split(true);
+            p.point_at(Some(Control::Choose(PowerAction::Restart)));
+            p.aim_lens();
+            settle(&mut p);
+            bars.push(strip(&mut p, &theme, 0, 1110.0));
+            pile(format!("bar-{look}-{lang:?}"), bars);
+        }
+    }
+}
+
+/// What a frame of the power button coming apart costs the CPU, at 200%:
+/// `cargo test --release -p platform-windows split_frame_times -- --ignored --nocapture`
+#[test]
+#[ignore = "measures, for --release"]
+fn split_frame_times() {
+    let display = ScreenRect::new(-9000, 0, 3840, 2160);
+    let mut p = panel_for(&opening(display, 2.0, Language::PtBr), DockSide::Bottom);
+    settle(&mut p);
+    dress(&mut p);
+    let (w, h) = (p.card.width as usize, p.card.height as usize);
+    let (mut buf, mut fonts) = (vec![0u32; w * h], PanelFonts::new(2.0));
+    let room = p.split_room().unwrap();
+    for open in [true, false] {
+        p.set_split(open);
+        let mut times = Vec::new();
+        while p.is_animating() {
+            let began = Instant::now();
+            p.animate_dirty(1.0 / 120.0);
+            for row in room.y as usize..room.bottom() as usize {
+                buf[row * w + room.x as usize..row * w + room.right() as usize].fill(0);
+            }
+            let mut canvas = canvas_over(&mut buf, (w, h), &mut fonts);
+            canvas.scale = 2.0;
+            canvas.clip = Some([room.x, room.y, room.right(), room.bottom()]);
+            p.draw(&mut canvas, None);
+            times.push(began.elapsed().as_secs_f32() * 1000.0);
+        }
+        times.sort_by(f32::total_cmp);
+        println!("open {open}: {} frames, {:.2} ms median, {:.2} ms worst", times.len(), times[times.len() / 2], times[times.len() - 1]);
+    }
+}
+
 /// A page turning into another, frame by frame, to look at:
 /// `MAKO_LAUNCHER_SNAPSHOT_DIR=<dir> cargo test -p platform-windows launcher_turn_snapshot -- --ignored`
 #[test]
@@ -1585,8 +1836,9 @@ fn launcher_pages_snapshot() {
         p.go(tab(LauncherTab::Clipboard));
         p.active = Some(Control::Tab(LauncherTab::Files));
         save(format!("{look}-clipboard"), &mut p, &theme, 0);
-        p.go(Page::Power);
-        p.active = Some(Control::Choose(PowerAction::Sleep));
+        p.set_split(true);
+        settle(&mut p);
+        p.active = Some(Control::Choose(PowerAction::Restart));
         save(format!("{look}-power"), &mut p, &theme, 1);
         p.go(Page::Confirm(PowerAction::ShutDown));
         save(format!("{look}-confirm"), &mut p, &theme, 0);

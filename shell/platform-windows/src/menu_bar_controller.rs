@@ -350,6 +350,8 @@ pub enum TopBarModalJob {
         catalog: Arc<[SpotlightItem]>,
         updates: CatalogUpdates,
         control_center: Box<ControlCenterState>,
+        /// Mako's animations are on.
+        animated: bool,
         /// The Dock's window, told of an appearance picked in it.
         notify_hwnd_raw: isize,
         dcomp_ctx: Option<Rc<DCompContext>>,
@@ -495,6 +497,7 @@ impl TopBarModalJob {
                 catalog,
                 updates,
                 control_center,
+                animated,
                 notify_hwnd_raw,
                 dcomp_ctx,
                 capture_source,
@@ -520,6 +523,7 @@ impl TopBarModalJob {
                     catalog,
                     updates,
                     control_center: *control_center,
+                    animated,
                 };
                 run_launcher(&opening, &theme, backdrop, &|mode| {
                     if notify_hwnd_raw == 0 {
