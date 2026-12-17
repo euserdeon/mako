@@ -9,10 +9,7 @@ use mako_chrome::{ChromeHitTarget, ChromeLayout, TrafficLightMetrics};
 use shell_core::{GlassProfile, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmSetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -50,8 +47,9 @@ const SMOKE_TIMER_ID: usize = 2;
 
 pub(crate) use crate::app_window::{WinCursor, WinModifiers};
 use crate::app_window::{
-    WindowButtonKind, apply_golden_gate_frame, is_immersive_color_or_null, map_chrome_hit_to_ht,
-    vk, window_button_query_message, windows_apps_use_dark_theme,
+    WindowButtonKind, apply_golden_gate_frame, apply_system_rounded_corners,
+    is_immersive_color_or_null, map_chrome_hit_to_ht, vk, window_button_query_message,
+    windows_apps_use_dark_theme,
 };
 
 /// High-level events dispatched by `SettingsWindow`.
@@ -305,19 +303,10 @@ impl SettingsWindow {
             (create_hwnd(Default::default())?, None)
         };
 
-        // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        // SAFETY: Optional DWM attributes; safely ignored on older Windows 10 builds.
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
-                std::mem::size_of_val(&corner_pref) as u32,
-            )
-        };
         if settings && host_backdrop.is_some() {
             apply_golden_gate_frame(hwnd, SETTINGS_CORNER_RADIUS, dark_mode);
+        } else {
+            apply_system_rounded_corners(hwnd);
         }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_SETTINGS_VSYNC, 0, None);
         let mut win = Self {
