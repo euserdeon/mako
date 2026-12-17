@@ -56,7 +56,7 @@ use windows::core::{HRESULT, Interface, PCSTR, s, w};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::dock_capture::{
-    CaptureOutput, CapturePace, CaptureRegion, CropComparison, CropLane, CropLock,
+    CROP_TAKEN, CaptureOutput, CapturePace, CaptureRegion, CropComparison, CropLane, CropLock,
     MAX_CAPTURE_CLIENTS, MAX_FEED_SHEETS, OverlayFeed, OverlayFeedPart, Shared, SharedCrop, intersection, output_for,
     publish_crop,
 };
@@ -1242,6 +1242,8 @@ struct LaneClock {
     behind: bool,
     /// Since when every look has found the same behind it; `None` if the last one did not.
     still_since: Option<Instant>,
+    /// How many looks in a row found somebody with the crop (`CROP_TAKEN`).
+    missed: u32,
 }
 
 impl LaneClock {
@@ -1260,9 +1262,29 @@ impl LaneClock {
         pace.wait(self.last.map(|last| now.saturating_duration_since(last)))
     }
 
+    /// Takes in how a look at the crop went. With the crop taken there was none: what it was for is
+    /// still to be seen, as nothing else may change for it to be seen by.
+    fn went<T>(&mut self, now: Instant, look: &windows::core::Result<Option<T>>) {
+        match look {
+            Err(error) if error.code() == CROP_TAKEN => {
+                self.behind = true;
+                self.missed += 1;
+            }
+            _ => self.looked(now, matches!(look, Ok(Some(_)))),
+        }
+    }
+
+    /// How long until a look that found the crop taken is tried again: soon, and less and less
+    /// often while whoever has it does not let go.
+    fn tries_again_in(&self) -> Option<Duration> {
+        let doubled = self.missed.checked_sub(1)?.min(6);
+        Some(Duration::from_millis(1 << doubled))
+    }
+
     fn looked(&mut self, now: Instant, changed: bool) {
         self.last = Some(now);
         self.behind = false;
+        self.missed = 0;
         if changed {
             self.still_since = None;
         } else {
@@ -2115,7 +2137,7 @@ pub(crate) fn dwm_capture_loop(
                         )
                     },
                 );
-                clocks[slot].looked(looked, matches!(updated, Ok(Some(_))));
+                clocks[slot].went(looked, &updated);
                 if let Ok(Some(frame)) = updated {
                     publish_crop(shared, slot, region.request, frame);
                 }
@@ -2169,7 +2191,7 @@ pub(crate) fn dwm_capture_loop(
                         )
                     },
                 );
-                clocks[slot].looked(looked, matches!(updated, Ok(Some(_))));
+                clocks[slot].went(looked, &updated);
                 if let Ok(Some(frame)) = updated {
                     publish_crop(shared, slot, region.request, frame);
                 }
@@ -2270,6 +2292,11 @@ pub(crate) fn dwm_capture_loop(
                 })
             });
             let retry_wait = feed_retry.then_some(Duration::from_millis(1));
+            let taken_wait = due
+                .iter()
+                .zip(&clocks)
+                .filter_map(|(due, clock)| clock.tries_again_in().filter(|_| *due))
+                .min();
             // A slow crop with something new to see wakes this when its time comes.
             let slow_wait = waits
                 .iter()
@@ -2296,6 +2323,7 @@ pub(crate) fn dwm_capture_loop(
                 .chain(held_wait)
                 .chain(linger_wait)
                 .chain(retry_wait)
+                .chain(taken_wait)
                 .chain(slow_wait)
                 .min()
                 .map_or(INFINITE, |rem| rem.as_millis().clamp(1, 120) as u32);
@@ -2362,6 +2390,31 @@ mod tests {
         clock.looked(at(8100), false);
         clock.wait(8, CapturePace::Live, at(9900));
         assert!(clock.follows(at(9900)), "another client in its place");
+    }
+
+    /// The last change there is, with nothing after it to be seen by.
+    #[test]
+    fn a_look_that_finds_the_crop_taken_is_still_to_be_made() {
+        let now = Instant::now();
+        let failed = |code: HRESULT| Err::<Option<()>, _>(windows::core::Error::from(code));
+        let mut clock = LaneClock::default();
+        clock.went(now, &Ok(Some(())));
+        assert!(!clock.behind && clock.tries_again_in().is_none());
+
+        let waits: Vec<u128> = (0..9)
+            .map(|_| {
+                clock.went(now, &failed(CROP_TAKEN));
+                assert!(clock.behind);
+                clock.tries_again_in().expect("another try").as_millis()
+            })
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
+        clock.went(now, &Ok(None::<()>));
+        assert!(!clock.behind && clock.tries_again_in().is_none(), "it was looked at");
+
+        // What will not be better in a moment is left for the next change.
+        clock.went(now, &failed(E_FAIL));
+        assert!(!clock.behind && clock.tries_again_in().is_none());
     }
 
     #[test]
@@ -3529,7 +3582,10 @@ mod tests {
             let t0 = Instant::now();
             let (mut drew, mut woke, mut moved) = (None, false, 0);
             let mut seen: Vec<(u128, (u8, u8, u8))> = Vec::new();
-            while t0.elapsed() < Duration::from_millis(1100) {
+            // A machine without a GPU may show it later than that (`slower`).
+            let shown = |seen: &[(u128, (u8, u8, u8))]| seen.iter().any(|(_, rgb)| *rgb == blue);
+            let whole = Duration::from_millis(1100);
+            while t0.elapsed() < whole || (!shown(&seen) && t0.elapsed() < whole * slower()) {
                 let at = t0.elapsed().as_millis() as u64;
                 if moved < moves.len() && at >= moves[moved] {
                     place(false);
@@ -3569,6 +3625,102 @@ mod tests {
                 "the glass is behind the screen by (ms): {behind:?}"
             );
         }
+    }
+
+    /// The last change there is comes while somebody has the lock of every crop it could go to. The
+    /// capture took the look it had no crop for as done, and the glass kept the picture from before.
+    #[test]
+    fn a_change_that_finds_its_crop_taken_reaches_the_glass_once_it_is_free() {
+        let _screen = the_screen();
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWLP_USERDATA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        };
+        // SAFETY: This thread's own setting.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let (ox, oy) = test_monitor_origin();
+        let roi = ScreenRect::new(ox + 660, oy + 140, 160, 100);
+        let adapter = adapter_for_rect(roi).unwrap();
+        let (device, context) = DCompContext::create_hardware(Some(&adapter)).unwrap();
+        // SAFETY: A window of this thread's, that takes neither the focus nor the mouse.
+        let window = unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let cls = w!("MakoDwmCaptureTakenWin");
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_paint_proc),
+                hInstance: hmod.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            });
+            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let hwnd = CreateWindowExW(
+                ex, cls, w!("MakoTestTaken"), WS_POPUP,
+                roi.x - 40, roi.y - 40, 240, 180, None, None, Some(hmod.into()), None,
+            )
+            .unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0x0000_00FF);
+            let keep = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+            let _ = SetWindowPos(hwnd, None, roi.x - 40, roi.y - 40, 0, 0, keep);
+            show_without_transition(hwnd);
+            OwnedHwnd(hwnd)
+        };
+        // SAFETY: As above.
+        let paint = |color: u32| unsafe {
+            SetWindowLongPtrW(window.0, GWLP_USERDATA, color as isize);
+            let _ = InvalidateRect(Some(window.0), None, true);
+            let _ = UpdateWindow(window.0);
+        };
+        paint(0x0000_00FF);
+        pump(60);
+        let glass = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).unwrap();
+        glass.request(roi, (160, 100));
+        let reader = (&device, &context);
+        let (red, yellow, green) = ((255, 0, 0), (255, 255, 0), (0, 255, 0));
+        assert_eq!(wait_for_center(&glass, reader, red, Duration::from_secs(3)), Some(red));
+        pump(800);
+
+        // Every crop the frames take turns in.
+        let mut crops = Vec::<Arc<crate::dock_capture::SharedCrop>>::new();
+        let asked = Instant::now();
+        while crops.len() < crate::dock_capture::CROP_SLOTS {
+            assert!(asked.elapsed() < Duration::from_secs(5) * slower(), "{} crops", crops.len());
+            paint(if crops.len().is_multiple_of(2) { 0x00FF_0000 } else { 0x0000_00FF });
+            pump(60);
+            glass.with_frame(false, |frame| {
+                if let Some(frame) = frame
+                    && !crops.iter().any(|crop| Arc::ptr_eq(crop, &frame.crop))
+                {
+                    crops.push(Arc::clone(&frame.crop));
+                }
+            });
+        }
+        paint(0x0000_FFFF);
+        assert_eq!(wait_for_center(&glass, reader, yellow, Duration::from_secs(3)), Some(yellow));
+        pump(200);
+
+        let mutexes: Vec<IDXGIKeyedMutex> = crops
+            .iter()
+            .map(|crop| crop.open(&device).unwrap().cast().unwrap())
+            .collect();
+        let taken: Vec<_> = mutexes
+            .iter()
+            .map(|mutex| loop {
+                if let Some(lock) = CropLock::acquire(mutex).unwrap() {
+                    break lock;
+                }
+            })
+            .collect();
+        let _ = glass.with_frame(true, |_| {});
+        paint(0x0000_FF00);
+        pump(u64::from(300 * slower()));
+        assert!(glass.with_frame(true, |_| {}).is_none(), "there was no crop for it");
+        drop(taken);
+        let seen = wait_for_center(&glass, reader, green, Duration::from_secs(1));
+        assert_eq!(seen, Some(green), "the change is looked at again");
     }
 
     /// A Dock on the second display with something animated near it: how often it draws. For

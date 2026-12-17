@@ -154,6 +154,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **The glass no longer keeps an old picture when the last change behind it comes at a bad time**: if somebody had the glass's picture at that moment, the change was taken as shown, and the Dock, the menus or the menu bar went on with the one from before until something else moved. Now they look again.
 - **The genie and an app coming forward no longer lose frames, nor does the Dock's glass under them**: when the glass was busy they waited for it for up to 15 ms instead of one, and the glass went without that frame. Bringing a window back also stopped for a moment near its end.
 - **The Dock and the island are no longer drawn for what moves beside them**: something animated on the desktop next to the Dock, or an app changing under the closed island, had all their glass drawn again for nothing, at about 3.5 % of the GPU with nobody at the computer. What moves behind the glass is still followed frame by frame.
 - **The Dock's glass** no longer keeps the app before behind it, nor misses the fade from one to the other, while the pointer rests on it and the menu bar changes: up to some seconds.

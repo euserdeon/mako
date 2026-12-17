@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, PostMessageW,
 };
-use windows::core::{Interface, Result, s};
+use windows::core::{HRESULT, Interface, Result, s};
 
 use crate::dcomp::DCompContext;
 use crate::dock_glass::{blob_bytes, compile};
@@ -1463,6 +1463,10 @@ impl PrivateCrop {
     }
 }
 
+/// Why a look failed when somebody had the crop it was to go to (`CropLane`): it is free again in
+/// a moment. Windows' own for a wait that ran out (`WAIT_TIMEOUT`).
+pub(crate) const CROP_TAKEN: HRESULT = HRESULT(0x8007_0102_u32 as i32);
+
 #[derive(Default)]
 pub(crate) struct CropLane {
     crops: [Option<Arc<SharedCrop>>; CROP_SLOTS],
@@ -1588,7 +1592,7 @@ impl CropLane {
             )?));
         }
         let crop = self.crops[next].as_ref().ok_or(E_FAIL)?;
-        let lock = CropLock::acquire(&crop.mutex)?.ok_or(E_FAIL)?;
+        let lock = CropLock::acquire(&crop.mutex)?.ok_or(CROP_TAKEN)?;
         let turn = gpu.turn();
         write(&turn, crop, source, size)?;
         let key = (

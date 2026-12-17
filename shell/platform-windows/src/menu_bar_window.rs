@@ -91,8 +91,10 @@ use crate::window::DwmVsyncPacer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// The bar window's timer for a luminance still to be asked for or read.
-const LUMA_TIMER: usize = 1;
+/// How soon a crop the capture had is asked for again: the soonest a timer comes.
+const CROP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+/// The bar window's timer for a crop still to be copied, or a luminance to be asked for or read.
+const LOOK_AGAIN_TIMER: usize = 1;
 
 /// Custom message posted from a top menu bar HWND to the primary Dock HWND on bar interaction.
 pub const WM_APP_MENUBAR_EVENT: u32 = 0x8000 + 40;
@@ -269,6 +271,8 @@ struct GpuMenuBarPresenter {
     overlay: Texture,
     /// One per capture buffer (`CROP_SLOTS`): a frame names the buffer it arrived in.
     crops: [Option<RenderCrop>; CROP_SLOTS],
+    /// The capture had the crop of the last frame: it is still to be copied.
+    retry_crop: bool,
     backdrop: Option<BarCrop>,
     rect: ScreenRect,
     uploaded: Option<MenuBarShaderConstants>,
@@ -378,6 +382,7 @@ impl GpuMenuBarPresenter {
             luma_stale: false,
             overlay,
             crops: std::array::from_fn(|_| None),
+            retry_crop: false,
             backdrop: None,
             rect,
             uploaded: None,
@@ -436,12 +441,12 @@ impl GpuMenuBarPresenter {
         let cap = self.capture.take();
         let copied = cap
             .as_ref()
-            .and_then(|c| c.with_frame(true, |frame| frame.map(|f| self.copy_crop(f))))
+            .and_then(|c| c.with_frame(!self.retry_crop, |frame| frame.map(|f| self.copy_crop(f))))
             .flatten()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+            .and_then(Result::ok);
         self.capture = cap;
-        copied
+        self.retry_crop = copied == Some(false);
+        copied.unwrap_or(false)
     }
 
     fn copy_crop(&mut self, frame: &CaptureFrame) -> Result<bool> {
@@ -1864,21 +1869,22 @@ impl MonitorMenuBar {
         };
         let changed = gpu.pull_live_backdrop();
         gpu.luma_stale |= changed;
-        if !gpu.luma_unfinished() {
+        if !gpu.luma_unfinished() && !gpu.retry_crop {
             return false;
         }
         let prev_dark = self.ui.dark_ink_target;
         if let Some(luma) = gpu.poll_luminance() {
             self.ui.update_backdrop_luminance(luma);
         }
-        if gpu.luma_unfinished() {
-            // The last change there is has no other after it to have its luminance read by.
+        if gpu.luma_unfinished() || gpu.retry_crop {
+            let soon = if gpu.retry_crop { CROP_RETRY_INTERVAL } else { LUMA_POLL_INTERVAL };
+            // The last change there is has no other after it to be copied or measured by.
             // SAFETY: A timer on this thread's own window, the same one each time.
             unsafe {
                 SetTimer(
                     Some(self.hwnd),
-                    LUMA_TIMER,
-                    LUMA_POLL_INTERVAL.as_millis() as u32,
+                    LOOK_AGAIN_TIMER,
+                    soon.as_millis() as u32,
                     None,
                 )
             };
