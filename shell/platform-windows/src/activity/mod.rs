@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeAction, ChromeAnimation, WindowCapabilities, WindowChromeState};
+use mako_ui::geom::inflate;
 use mako_ui::motion::SmoothScroller;
 use mako_ui::widgets::chrome::Lights;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
@@ -33,6 +34,7 @@ use shell_core::{
     ActivityStrings, Appearance, DockConfig, IconBitmap, Language, MonitorMetrics, ScreenRect,
     set_active_language,
 };
+use shell_ui::RectF;
 use shell_ipc::ActivityMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 
@@ -151,6 +153,94 @@ struct StatusBanner {
     expires_at: Instant,
 }
 
+/// What part of the Activity Monitor window needs repainting & uploading on the next frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Damage {
+    full: bool,
+    parts: Vec<RectF>,
+}
+
+impl Damage {
+    const CLEAN: Self = Self {
+        full: false,
+        parts: Vec::new(),
+    };
+    const FULL: Self = Self {
+        full: true,
+        parts: Vec::new(),
+    };
+
+    fn is_dirty(&self) -> bool {
+        self.full || !self.parts.is_empty()
+    }
+
+    fn mark_full(&mut self) {
+        self.full = true;
+        self.parts.clear();
+    }
+
+    fn mark(&mut self, rect: RectF) {
+        if !self.full && rect.width > 0.0 && rect.height > 0.0 && !self.parts.contains(&rect) {
+            self.parts.push(rect);
+        }
+    }
+
+    /// Converts accumulated damage into non-overlapping physical-pixel rectangles.
+    /// `whole` lists small glass pills that should be drawn completely if touched.
+    fn take_rects(&mut self, width: u32, height: u32, whole: &[RectF]) -> Vec<ScreenRect> {
+        let w = width as i32;
+        let h = height as i32;
+        if w <= 0 || h <= 0 {
+            *self = Self::CLEAN;
+            return Vec::new();
+        }
+        let window = ScreenRect::new(0, 0, w, h);
+        let damage = std::mem::take(self);
+        if damage.full {
+            return vec![window];
+        }
+        let snap = |r: &RectF| {
+            let x = (r.x.floor() as i32).max(0);
+            let y = (r.y.floor() as i32).max(0);
+            let right = (r.right().ceil() as i32).min(w);
+            let bottom = (r.bottom().ceil() as i32).min(h);
+            Some(ScreenRect::new(x, y, right - x, bottom - y)).filter(|sr| !sr.is_empty())
+        };
+        let meet = |a: ScreenRect, b: ScreenRect| {
+            a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+        };
+        let join = |a: ScreenRect, b: ScreenRect| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            let right = a.right().max(b.right());
+            let bottom = a.bottom().max(b.bottom());
+            ScreenRect::new(x, y, right - x, bottom - y)
+        };
+        let whole: Vec<ScreenRect> = whole.iter().filter_map(snap).collect();
+        let mut rects: Vec<ScreenRect> = Vec::new();
+        for mut rect in damage.parts.iter().filter_map(snap) {
+            loop {
+                let before = rect;
+                for &glass in whole.iter().filter(|&&glass| meet(glass, before)) {
+                    rect = join(rect, glass);
+                }
+                rects.retain(|&other| {
+                    let apart = !meet(other, rect);
+                    if !apart {
+                        rect = join(rect, other);
+                    }
+                    apart
+                });
+                if rect == before {
+                    break;
+                }
+            }
+            rects.push(rect);
+        }
+        rects
+    }
+}
+
 /// Runs the native Mako Activity Monitor window until closed.
 pub fn run_activity_app() -> Result<(), PortError> {
     let prefs_path = default_activity_prefs_path();
@@ -214,7 +304,7 @@ pub fn run_activity_app() -> Result<(), PortError> {
         drop(window);
         window = SettingsWindow::create_app(AppWindowSpec::ACTIVITY, rect, app.host_dark, false)?;
         app.present_failures = 0;
-        app.dirty = true;
+        app.mark_full();
     }
 }
 
@@ -235,7 +325,7 @@ struct ActivityApp {
     height: u32,
     scale: f32,
     frame: Vec<u32>,
-    dirty: bool,
+    damage: Damage,
     scene: Scene,
     layout: Layout,
 
@@ -321,7 +411,7 @@ impl ActivityApp {
             height,
             scale,
             frame: vec![0; (width.max(1) as usize) * (height.max(1) as usize)],
-            dirty: true,
+            damage: Damage::FULL,
             scene: Scene::new(&fonts),
             layout,
             ipc_rx,
@@ -429,13 +519,110 @@ impl ActivityApp {
             .aim(self.prefs.tab, self.layout.tab_rect(self.prefs.tab));
     }
 
+    fn mark_full(&mut self) {
+        self.damage.mark_full();
+        self.scene.forget_overlay_glass();
+    }
+
+    fn mark_rect(&mut self, rect: RectF) {
+        self.damage.mark(rect);
+    }
+
+    fn lights_damage_rect(&self) -> RectF {
+        inflate(
+            RectF::new(
+                self.layout.lights.group_rect.x,
+                self.layout.lights.group_rect.y,
+                self.layout.lights.group_rect.width,
+                self.layout.lights.group_rect.height,
+            ),
+            8.0 * self.scale,
+        )
+    }
+
+    fn button_damage_rect(&self, key: ButtonKey) -> Option<RectF> {
+        let pad = 14.0 * self.scale;
+        let rect = match key {
+            ButtonKey::Quit => self.layout.quit_btn,
+            ButtonKey::Inspect => self.layout.inspect_btn,
+            ButtonKey::More => self.layout.more_btn,
+            ButtonKey::QuitDialogCancel => self.layout.quit_dialog?.cancel_btn,
+            ButtonKey::QuitDialogQuit => self.layout.quit_dialog?.quit_btn?,
+            ButtonKey::QuitDialogForce => self.layout.quit_dialog?.force_btn?,
+            ButtonKey::InspectClose => self.layout.inspect_sheet.as_ref()?.close_btn,
+            ButtonKey::InspectCopyPath => self.layout.inspect_sheet.as_ref()?.copy_path_btn,
+            ButtonKey::InspectReveal => self.layout.inspect_sheet.as_ref()?.reveal_btn,
+            ButtonKey::InspectQuit => self.layout.inspect_sheet.as_ref()?.quit_btn,
+        };
+        Some(inflate(rect, pad))
+    }
+
+    fn hit_damage_rect(&self, hit: Hit) -> Option<RectF> {
+        match hit {
+            Hit::QuitBtn => self.button_damage_rect(ButtonKey::Quit),
+            Hit::InspectBtn => self.button_damage_rect(ButtonKey::Inspect),
+            Hit::MoreBtn => self.button_damage_rect(ButtonKey::More),
+            Hit::Tab(_) => Some(inflate(self.layout.tabs_track, 16.0 * self.scale)),
+            Hit::SearchField | Hit::SearchClear => {
+                Some(inflate(self.layout.search_pill, 6.0 * self.scale))
+            }
+            Hit::ColumnHeader(_) | Hit::ColumnResize(_) => Some(self.layout.table_header),
+            Hit::Row(vidx) | Hit::Disclosure(vidx) => self
+                .layout
+                .visible_rows
+                .iter()
+                .find(|r| r.visible_idx == vidx)
+                .map(|r| r.rect)
+                .or(Some(self.layout.table_viewport)),
+            Hit::QuitDialogCancel => self.button_damage_rect(ButtonKey::QuitDialogCancel),
+            Hit::QuitDialogQuit => self.button_damage_rect(ButtonKey::QuitDialogQuit),
+            Hit::QuitDialogForce => self.button_damage_rect(ButtonKey::QuitDialogForce),
+            Hit::InspectClose => self.button_damage_rect(ButtonKey::InspectClose),
+            Hit::InspectCopyPath => self.button_damage_rect(ButtonKey::InspectCopyPath),
+            Hit::InspectReveal => self.button_damage_rect(ButtonKey::InspectReveal),
+            Hit::InspectQuit => self.button_damage_rect(ButtonKey::InspectQuit),
+            Hit::InspectChild(pid) => self
+                .layout
+                .inspect_sheet
+                .as_ref()
+                .and_then(|ins| ins.child_rows.iter().find(|&&(p, _)| p == pid).map(|&(_, r)| r)),
+            Hit::MenuItem(idx) => self
+                .layout
+                .menu
+                .as_ref()
+                .and_then(|ml| ml.row_rects.get(idx).copied()),
+        }
+    }
+
+    fn mark_hit(&mut self, hit: Option<Hit>) {
+        if let Some(h) = hit
+            && let Some(rect) = self.hit_damage_rect(h)
+        {
+            self.mark_rect(rect);
+        }
+    }
+
+    fn mark_row_by_pid(&mut self, pid: Option<u32>) {
+        let Some(pid) = pid else {
+            return;
+        };
+        if let Some(row) = self
+            .layout
+            .visible_rows
+            .iter()
+            .find(|r| self.processes.get(r.process_idx).is_some_and(|p| p.pid == pid))
+        {
+            self.mark_rect(row.rect);
+        }
+    }
+
     fn set_status(&mut self, text: String) {
         self.status = Some(StatusBanner {
             text,
             expires_at: Instant::now() + STATUS_DURATION,
         });
         self.recompute_layout();
-        self.dirty = true;
+        self.mark_full();
     }
 
     fn selected_process(&self) -> Option<&ProcessEntry> {
@@ -459,7 +646,7 @@ impl ActivityApp {
         self.scroller.jump_to(0.0);
         self.rebuild_rows();
         self.tab_glide.aim(tab, self.layout.tab_rect(tab));
-        self.dirty = true;
+        self.mark_full();
     }
 
     fn apply_snapshot(&mut self, snapshot: ActivitySnapshot, new_icons: Vec<(String, IconBitmap)>) {
@@ -485,7 +672,7 @@ impl ActivityApp {
             self.status = None;
         }
         self.rebuild_rows();
-        self.dirty = true;
+        self.mark_full();
     }
 
     fn drain_background(&mut self, window: &mut SettingsWindow) {
@@ -540,7 +727,7 @@ impl ActivityApp {
                 if let Some(w) = window {
                     w.set_glass(appearance.glass, dark);
                 }
-                self.dirty = true;
+                self.mark_full();
                 false
             }
         }
@@ -553,6 +740,10 @@ impl ActivityApp {
             || self.scroller.is_animating()
     }
 
+    fn needs_frame(&self) -> bool {
+        !self.minimized && (self.damage.is_dirty() || self.needs_animation())
+    }
+
     fn step_animations(&mut self, now: Instant) -> bool {
         let dt = self
             .last_anim_tick
@@ -562,28 +753,45 @@ impl ActivityApp {
         let mut moved = false;
         if self.chrome_anim.is_animating() {
             self.chrome_anim.step(dt);
+            self.mark_rect(self.lights_damage_rect());
             moved = true;
         }
         if self.tab_glide.step(now) {
+            self.mark_rect(inflate(self.layout.tabs_track, 16.0 * self.scale));
             moved = true;
         }
-        if self.buttons.step(now) {
-            moved = true;
+        if self.buttons.is_moving() {
+            let moving_rects: Vec<RectF> = self
+                .buttons
+                .moving()
+                .filter_map(|k| self.button_damage_rect(k))
+                .collect();
+            if self.buttons.step(now) {
+                for r in moving_rects {
+                    self.mark_rect(r);
+                }
+                moved = true;
+            }
         }
         if self.scroller.step(dt) {
             self.recompute_layout();
+            self.scene.forget_overlay_glass();
+            self.mark_rect(self.layout.table_viewport);
             moved = true;
         }
         if !self.needs_animation() {
             self.last_anim_tick = None;
         }
-        if moved {
-            self.dirty = true;
-        }
         moved
     }
 
+    #[cfg(test)]
     fn render_frame(&mut self) {
+        let full = ScreenRect::new(0, 0, self.width as i32, self.height as i32);
+        self.render_rect(full);
+    }
+
+    fn render_rect(&mut self, dirty: ScreenRect) {
         let len = (self.width.max(1) as usize) * (self.height.max(1) as usize);
         if self.frame.len() != len {
             self.frame.resize(len, 0);
@@ -619,35 +827,51 @@ impl ActivityApp {
             popup_menu: self.popup_menu.as_ref(),
             sampled_once: self.sampled_once,
         };
-        self.scene.render(
+        self.scene.render_rect(
             &mut self.frame,
             self.width as usize,
             self.height as usize,
             &self.layout,
             &view,
+            dirty,
         );
     }
 
     fn paint(&mut self, window: &mut SettingsWindow) {
-        if !self.dirty {
-            window.set_animating(self.needs_animation());
+        if self.closing || window.is_minimized() {
+            window.set_animating(false);
             return;
         }
-        self.render_frame();
-        let full = ScreenRect::new(0, 0, self.width as i32, self.height as i32);
-        match window.present_rects(self.width, self.height, &self.frame, &[full]) {
+        let pad = 14.0 * self.scale;
+        let whole_glass = [
+            inflate(self.layout.quit_btn, pad),
+            inflate(self.layout.inspect_btn, pad),
+            inflate(self.layout.more_btn, pad),
+            inflate(self.layout.tabs_track, 16.0 * self.scale),
+        ];
+        let rects = self
+            .damage
+            .take_rects(self.width, self.height, &whole_glass);
+        if rects.is_empty() {
+            window.set_animating(self.needs_frame());
+            return;
+        }
+        for &rect in &rects {
+            self.render_rect(rect);
+        }
+        match window.present_rects(self.width, self.height, &self.frame, &rects) {
             Ok(()) => {
                 self.present_failures = 0;
-                self.dirty = false;
             }
             Err(_) => {
+                self.mark_full();
                 self.present_failures = self.present_failures.saturating_add(1);
                 if self.present_failures >= PRESENT_ATTEMPTS {
                     window.request_close();
                 }
             }
         }
-        window.set_animating(self.needs_animation());
+        window.set_animating(self.needs_frame());
     }
 
     fn button_key_for(hit: Option<Hit>) -> Option<ButtonKey> {
@@ -768,13 +992,78 @@ impl ActivityApp {
             destructive: false,
         });
 
-        self.popup_menu = Some(PopupMenu {
+        self.open_popup_menu(PopupMenu {
             anchor: (self.layout.more_btn.x, self.layout.more_btn.bottom() + 4.0 * self.scale),
             rows,
             hovered: None,
         });
+    }
+
+    fn open_popup_menu(&mut self, menu: PopupMenu) {
+        let pad = 28.0 * self.scale;
+        if let Some(old_ml) = self.layout.menu.as_ref() {
+            self.mark_rect(inflate(old_ml.card, pad));
+        }
+        self.scene.forget_menu_glass();
+        self.popup_menu = Some(menu);
         self.recompute_layout();
-        self.dirty = true;
+        if let Some(new_ml) = self.layout.menu.as_ref() {
+            self.mark_rect(inflate(new_ml.card, pad));
+        }
+    }
+
+    fn close_popup_menu(&mut self) {
+        let pad = 28.0 * self.scale;
+        if let Some(old_ml) = self.layout.menu.clone() {
+            self.popup_menu = None;
+            self.scene.forget_menu_glass();
+            self.recompute_layout();
+            self.mark_rect(inflate(old_ml.card, pad));
+        } else if self.popup_menu.take().is_some() {
+            self.scene.forget_menu_glass();
+            self.recompute_layout();
+            self.mark_full();
+        }
+    }
+
+    fn step_popup_hover(&mut self, delta: isize) {
+        let Some(ref mut pm) = self.popup_menu else {
+            return;
+        };
+        let enabled_indices: Vec<usize> = pm
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| match row {
+                MenuRow::Action { enabled: true, .. } => Some(i),
+                _ => None,
+            })
+            .collect();
+        if enabled_indices.is_empty() {
+            return;
+        }
+        let prev = pm.hovered;
+        let next = match prev.and_then(|cur| enabled_indices.iter().position(|&i| i == cur)) {
+            Some(pos) => {
+                let len = enabled_indices.len() as isize;
+                enabled_indices[(pos as isize + delta).rem_euclid(len) as usize]
+            }
+            None if delta >= 0 => enabled_indices[0],
+            None => *enabled_indices.last().unwrap(),
+        };
+        if prev != Some(next) {
+            pm.hovered = Some(next);
+            if let Some(ml) = self.layout.menu.as_ref() {
+                if let Some(old_idx) = prev
+                    && let Some(&r) = ml.row_rects.get(old_idx)
+                {
+                    self.damage.mark(r);
+                }
+                if let Some(&r) = ml.row_rects.get(next) {
+                    self.damage.mark(r);
+                }
+            }
+        }
     }
 
     fn open_row_context_menu(&mut self, x: f32, y: f32) {
@@ -822,13 +1111,11 @@ impl ActivityApp {
                 destructive: false,
             },
         ];
-        self.popup_menu = Some(PopupMenu {
+        self.open_popup_menu(PopupMenu {
             anchor: (x, y),
             rows,
             hovered: None,
         });
-        self.recompute_layout();
-        self.dirty = true;
     }
 
     fn open_columns_menu(&mut self, x: f32, y: f32) {
@@ -851,26 +1138,27 @@ impl ActivityApp {
             enabled: !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
             destructive: false,
         });
-        self.popup_menu = Some(PopupMenu {
+        self.open_popup_menu(PopupMenu {
             anchor: (x, y),
             rows,
             hovered: None,
         });
-        self.recompute_layout();
-        self.dirty = true;
     }
 
     fn execute_menu_action(&mut self, action: MenuAction) {
-        self.popup_menu = None;
+        self.close_popup_menu();
+        let mut full_repaint = false;
         match action {
             MenuAction::InspectSelected => {
                 if let Some(pid) = self.selected_pid {
                     self.inspect_pid = Some(pid);
+                    full_repaint = true;
                 }
             }
             MenuAction::QuitSelected => {
                 if let Some(pid) = self.selected_pid {
                     self.quit_dialog_pid = Some(pid);
+                    full_repaint = true;
                 }
             }
             MenuAction::RevealSelected => {
@@ -911,6 +1199,7 @@ impl ActivityApp {
                     self.prefs_dirty = true;
                     self.scroller.jump_to(0.0);
                     self.rebuild_rows();
+                    full_repaint = true;
                 }
             }
             MenuAction::SetRefresh(refresh) => {
@@ -925,25 +1214,31 @@ impl ActivityApp {
             MenuAction::ToggleColumn(col) => {
                 if self.prefs.toggle_column(col) {
                     self.prefs_dirty = true;
+                    full_repaint = true;
                 }
             }
             MenuAction::ResetColumnWidths => {
                 self.prefs.column_widths.clear();
                 self.prefs.hidden_columns.clear();
                 self.prefs_dirty = true;
+                full_repaint = true;
             }
             MenuAction::ExpandAll => {
                 self.collapsed_pids.clear();
                 self.rebuild_rows();
+                full_repaint = true;
             }
             MenuAction::CollapseAll => {
                 let parents: HashSet<u32> = self.processes.iter().map(|p| p.parent_pid).collect();
                 self.collapsed_pids = parents;
                 self.rebuild_rows();
+                full_repaint = true;
             }
         }
-        self.recompute_layout();
-        self.dirty = true;
+        if full_repaint {
+            self.recompute_layout();
+            self.mark_full();
+        }
     }
 
     fn toggle_disclosure(&mut self, visible_idx: usize) {
@@ -959,7 +1254,7 @@ impl ActivityApp {
                 self.collapsed_pids.insert(pid);
             }
             self.rebuild_rows();
-            self.dirty = true;
+            self.mark_full();
         }
     }
 
@@ -1032,9 +1327,24 @@ impl ActivityApp {
             None => last,
         };
         if let Some(proc) = self.processes.get(self.visible_rows[next].index) {
+            let prev = self.selected_pid;
             self.selected_pid = Some(proc.pid);
+            let prev_scroll = self.scroller.offset();
             self.scroll_selected_into_view();
-            self.dirty = true;
+            if prev.is_none() {
+                if let Some(r) = self.button_damage_rect(ButtonKey::Quit) {
+                    self.mark_rect(r);
+                }
+                if let Some(r) = self.button_damage_rect(ButtonKey::Inspect) {
+                    self.mark_rect(r);
+                }
+            }
+            if (self.scroller.offset() - prev_scroll).abs() > 0.5 || self.scroller.is_animating() {
+                self.mark_rect(self.layout.table_viewport);
+            } else {
+                self.mark_row_by_pid(prev);
+                self.mark_row_by_pid(self.selected_pid);
+            }
         }
     }
 
@@ -1044,21 +1354,19 @@ impl ActivityApp {
                 if let Some(pid) = self.selected_pid {
                     self.quit_dialog_pid = Some(pid);
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             Hit::InspectBtn => {
                 if let Some(pid) = self.selected_pid {
                     self.inspect_pid = Some(pid);
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             Hit::MoreBtn => {
                 if self.popup_menu.is_some() {
-                    self.popup_menu = None;
-                    self.recompute_layout();
-                    self.dirty = true;
+                    self.close_popup_menu();
                 } else {
                     self.open_more_menu();
                 }
@@ -1066,20 +1374,21 @@ impl ActivityApp {
             Hit::Tab(tab) => self.select_tab(tab),
             Hit::SearchField => {
                 self.search_focused = true;
-                self.keyboard_focus = Some(Hit::SearchField);
-                self.dirty = true;
+                let prev = self.keyboard_focus.replace(Hit::SearchField);
+                self.mark_hit(prev);
+                self.mark_hit(Some(Hit::SearchField));
             }
             Hit::SearchClear => {
                 self.search.set_text("");
                 self.rebuild_rows();
-                self.dirty = true;
+                self.mark_full();
             }
             Hit::ColumnHeader(col) => {
                 let next = self.prefs.sort_for(self.prefs.tab).clicked(col);
                 *self.prefs.sort_mut(self.prefs.tab) = next;
                 self.prefs_dirty = true;
                 self.rebuild_rows();
-                self.dirty = true;
+                self.mark_full();
             }
             Hit::ColumnResize(_) => {}
             Hit::Disclosure(vidx) => self.toggle_disclosure(vidx),
@@ -1087,23 +1396,41 @@ impl ActivityApp {
                 if let Some(row) = self.visible_rows.get(vidx)
                     && let Some(proc) = self.processes.get(row.index)
                 {
+                    let prev_sel = self.selected_pid;
+                    let had_search = self.search_focused;
+                    let prev_focus = self.keyboard_focus;
                     self.selected_pid = Some(proc.pid);
                     self.search_focused = false;
                     self.keyboard_focus = Some(Hit::Row(vidx));
-                    self.dirty = true;
+                    self.mark_row_by_pid(prev_sel);
+                    self.mark_row_by_pid(self.selected_pid);
+                    if prev_sel.is_none() {
+                        if let Some(r) = self.button_damage_rect(ButtonKey::Quit) {
+                            self.mark_rect(r);
+                        }
+                        if let Some(r) = self.button_damage_rect(ButtonKey::Inspect) {
+                            self.mark_rect(r);
+                        }
+                    }
+                    if had_search || prev_focus == Some(Hit::SearchField) {
+                        self.mark_hit(Some(Hit::SearchField));
+                    }
+                    if prev_focus != Some(Hit::Row(vidx)) {
+                        self.mark_hit(prev_focus);
+                    }
                 }
             }
             Hit::QuitDialogCancel => {
                 self.quit_dialog_pid = None;
                 self.recompute_layout();
-                self.dirty = true;
+                self.mark_full();
             }
             Hit::QuitDialogQuit => self.perform_quit(false),
             Hit::QuitDialogForce => self.perform_quit(true),
             Hit::InspectClose => {
                 self.inspect_pid = None;
                 self.recompute_layout();
-                self.dirty = true;
+                self.mark_full();
             }
             Hit::InspectCopyPath => {
                 if let Some(pid) = self.inspect_pid
@@ -1141,14 +1468,14 @@ impl ActivityApp {
                 {
                     self.quit_dialog_pid = Some(pid);
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             Hit::InspectChild(cpid) => {
                 self.inspect_pid = Some(cpid);
                 self.selected_pid = Some(cpid);
                 self.recompute_layout();
-                self.dirty = true;
+                self.mark_full();
             }
             Hit::MenuItem(idx) => {
                 let action = self.popup_menu.as_ref().and_then(|pm| match pm.rows.get(idx) {
@@ -1170,22 +1497,35 @@ impl ActivityApp {
         // Escape closes overlays top-down, then clears search.
         if key == vk::ESCAPE {
             if self.popup_menu.is_some() {
-                self.popup_menu = None;
-                self.recompute_layout();
-                self.dirty = true;
+                self.close_popup_menu();
             } else if self.quit_dialog_pid.is_some() {
                 self.quit_dialog_pid = None;
                 self.recompute_layout();
-                self.dirty = true;
+                self.mark_full();
             } else if self.inspect_pid.is_some() {
                 self.inspect_pid = None;
                 self.recompute_layout();
-                self.dirty = true;
+                self.mark_full();
             } else if self.search_focused || !self.search.is_empty() {
                 self.search_focused = false;
                 self.search.set_text("");
                 self.rebuild_rows();
-                self.dirty = true;
+                self.mark_full();
+            }
+            return;
+        }
+
+        // Open popup menu captures Up/Down/Enter/Space keyboard navigation.
+        if self.popup_menu.is_some() {
+            match key {
+                vk::DOWN => self.step_popup_hover(1),
+                vk::UP => self.step_popup_hover(-1),
+                vk::ENTER | vk::SPACE => {
+                    if let Some(idx) = self.popup_menu.as_ref().and_then(|pm| pm.hovered) {
+                        self.activate_hit(Hit::MenuItem(idx));
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -1202,11 +1542,13 @@ impl ActivityApp {
         if self.search_focused {
             if key == vk::DOWN {
                 self.search_focused = false;
+                self.mark_hit(Some(Hit::SearchField));
                 self.move_selection(1);
                 return;
             }
             if key == vk::TAB {
                 self.search_focused = false;
+                self.mark_hit(Some(Hit::SearchField));
                 self.step_focus(mods.shift);
                 return;
             }
@@ -1218,11 +1560,11 @@ impl ActivityApp {
                 FieldEvent::Edited => {
                     self.scroller.jump_to(0.0);
                     self.rebuild_rows();
-                    self.dirty = true;
+                    self.mark_full();
                     return;
                 }
                 FieldEvent::Moved | FieldEvent::Kept => {
-                    self.dirty = true;
+                    self.mark_hit(Some(Hit::SearchField));
                     return;
                 }
                 FieldEvent::Ignored => {}
@@ -1235,8 +1577,9 @@ impl ActivityApp {
                 VK_F => {
                     self.search_focused = true;
                     self.search.select_all();
-                    self.keyboard_focus = Some(Hit::SearchField);
-                    self.dirty = true;
+                    let prev = self.keyboard_focus.replace(Hit::SearchField);
+                    self.mark_hit(prev);
+                    self.mark_hit(Some(Hit::SearchField));
                     return;
                 }
                 VK_R => {
@@ -1249,7 +1592,7 @@ impl ActivityApp {
                     if let Some(pid) = self.selected_pid {
                         self.inspect_pid = Some(pid);
                         self.recompute_layout();
-                        self.dirty = true;
+                        self.mark_full();
                     }
                     return;
                 }
@@ -1327,27 +1670,30 @@ impl ActivityApp {
                         self.collapsed_pids.remove(&pid);
                     }
                     self.rebuild_rows();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             vk::DELETE => {
                 if let Some(pid) = self.selected_pid {
                     self.quit_dialog_pid = Some(pid);
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             vk::ENTER | vk::SPACE => {
                 if let Some(focus) = self.keyboard_focus {
                     if let Some(bk) = Self::button_key_for(Some(focus)) {
                         self.buttons.kick(bk);
+                        if let Some(r) = self.button_damage_rect(bk) {
+                            self.mark_rect(r);
+                        }
                     }
                     match focus {
                         Hit::Row(_) if key == vk::ENTER => {
                             if let Some(pid) = self.selected_pid {
                                 self.inspect_pid = Some(pid);
                                 self.recompute_layout();
-                                self.dirty = true;
+                                self.mark_full();
                             }
                         }
                         other => self.activate_hit(other),
@@ -1357,7 +1703,7 @@ impl ActivityApp {
                 {
                     self.inspect_pid = Some(pid);
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                 }
             }
             _ => {}
@@ -1379,12 +1725,13 @@ impl ActivityApp {
             (None, true) => controls.len() - 1,
         };
         let target = controls[next];
-        self.keyboard_focus = Some(target);
+        let prev = self.keyboard_focus.replace(target);
         self.search_focused = target == Hit::SearchField;
         if matches!(target, Hit::Row(_)) && self.selected_pid.is_none() {
             self.move_selection(1);
         }
-        self.dirty = true;
+        self.mark_hit(prev);
+        self.mark_hit(Some(target));
     }
 }
 
@@ -1415,18 +1762,16 @@ impl SettingsWindowHandler for ActivityApp {
         match event {
             SettingsWindowEvent::WorkerWake => {
                 self.drain_background(window);
-                self.paint(window);
             }
             SettingsWindowEvent::AnimationTick => {
-                if self.step_animations(Instant::now()) {
-                    self.paint(window);
-                } else {
-                    window.set_animating(false);
-                }
+                self.step_animations(Instant::now());
+                self.paint(window);
+                return;
             }
             SettingsWindowEvent::PaintRequested => {
-                self.dirty = true;
+                self.mark_full();
                 self.paint(window);
+                return;
             }
             SettingsWindowEvent::Resized {
                 width,
@@ -1445,8 +1790,9 @@ impl SettingsWindowHandler for ActivityApp {
                     self.height = height;
                     self.scale = dpi_scale;
                     self.recompute_layout();
-                    self.dirty = true;
+                    self.mark_full();
                     self.paint(window);
+                    return;
                 }
             }
             SettingsWindowEvent::MoveFinished => {
@@ -1462,12 +1808,12 @@ impl SettingsWindowHandler for ActivityApp {
                     self.pressed = None;
                     self.buttons.set_pressed(None);
                     self.tab_glide.set_held(false);
+                    self.close_popup_menu();
                     if self.chrome_state.on_pointer_leave() {
                         self.chrome_anim.sync_targets(&self.chrome_state);
                     }
                 }
-                self.dirty = true;
-                self.paint(window);
+                self.mark_full();
             }
             SettingsWindowEvent::SystemThemeChanged(os_dark) => {
                 self.os_dark = os_dark;
@@ -1477,8 +1823,7 @@ impl SettingsWindowHandler for ActivityApp {
                     window.set_dark_mode(dark);
                     window.set_glass(self.appearance.glass, dark);
                 }
-                self.dirty = true;
-                self.paint(window);
+                self.mark_full();
             }
             SettingsWindowEvent::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.column_drag {
@@ -1487,14 +1832,14 @@ impl SettingsWindowHandler for ActivityApp {
                         .set_column_width(drag.column, drag.start_width_dips + delta_dips);
                     self.prefs_dirty = true;
                     self.recompute_layout();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_full();
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
                 if self.chrome_state.on_pointer_move(&self.layout.lights, x, y) {
                     self.chrome_anim.sync_targets(&self.chrome_state);
-                    self.dirty = true;
+                    self.mark_rect(self.lights_damage_rect());
                 }
 
                 let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
@@ -1504,48 +1849,61 @@ impl SettingsWindowHandler for ActivityApp {
                         _ => None,
                     };
                     if pm.hovered != next_hover {
+                        let prev_hover = pm.hovered;
                         pm.hovered = next_hover;
-                        self.dirty = true;
+                        if let Some(ml) = self.layout.menu.as_ref() {
+                            if let Some(old_idx) = prev_hover
+                                && let Some(&r) = ml.row_rects.get(old_idx)
+                            {
+                                self.damage.mark(r);
+                            }
+                            if let Some(new_idx) = next_hover
+                                && let Some(&r) = ml.row_rects.get(new_idx)
+                            {
+                                self.damage.mark(r);
+                            }
+                        }
                     }
                 }
                 if hit != self.hovered {
+                    let prev_hit = self.hovered;
                     self.hovered = hit;
                     let enabled_btn = match hit {
                         Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none() => None,
                         other => Self::button_key_for(other),
                     };
                     self.buttons.set_hovered(enabled_btn);
-                    self.dirty = true;
+                    self.mark_hit(prev_hit);
+                    self.mark_hit(hit);
                 }
-                self.paint(window);
             }
             SettingsWindowEvent::MouseLeave => {
                 if self.chrome_state.on_pointer_leave() {
                     self.chrome_anim.sync_targets(&self.chrome_state);
-                    self.dirty = true;
+                    self.mark_rect(self.lights_damage_rect());
                 }
-                if self.hovered.is_some() {
-                    self.hovered = None;
+                if let Some(prev) = self.hovered.take() {
                     self.buttons.set_hovered(None);
-                    self.dirty = true;
+                    self.mark_hit(Some(prev));
                 }
                 if let Some(ref mut pm) = self.popup_menu
-                    && pm.hovered.take().is_some()
+                    && let Some(old_idx) = pm.hovered.take()
+                    && let Some(ml) = self.layout.menu.as_ref()
+                    && let Some(&r) = ml.row_rects.get(old_idx)
                 {
-                    self.dirty = true;
+                    self.mark_rect(r);
                 }
-                self.paint(window);
             }
             SettingsWindowEvent::CaptureLost => {
                 self.column_drag = None;
-                self.pressed = None;
+                let prev_pressed = self.pressed.take();
                 self.buttons.set_pressed(None);
                 self.tab_glide.set_held(false);
                 if self.chrome_state.on_pointer_leave() {
                     self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.mark_rect(self.lights_damage_rect());
                 }
-                self.dirty = true;
-                self.paint(window);
+                self.mark_hit(prev_pressed);
             }
             SettingsWindowEvent::MouseDown {
                 x,
@@ -1553,9 +1911,9 @@ impl SettingsWindowHandler for ActivityApp {
                 button,
                 mods,
             } => {
-                // Right click: context menu on table rows or column picker on table header.
-                if button == 2 {
-                    self.popup_menu = None;
+                // Right click (`button == 1` in `SettingsWindow`): row context menu or column picker.
+                if button == 1 {
+                    self.close_popup_menu();
                     if self.quit_dialog_pid.is_none() && self.inspect_pid.is_none() {
                         if self.layout.table_header.contains(x, y) {
                             self.open_columns_menu(x, y);
@@ -1566,7 +1924,7 @@ impl SettingsWindowHandler for ActivityApp {
                             self.open_row_context_menu(x, y);
                         }
                     }
-                    self.paint(window);
+                    window.set_animating(self.needs_frame());
                     return;
                 }
                 if button != 0 {
@@ -1579,8 +1937,8 @@ impl SettingsWindowHandler for ActivityApp {
                         self.chrome_anim.sync_targets(&self.chrome_state);
                     }
                     window.capture_pointer();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_rect(self.lights_damage_rect());
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
@@ -1588,10 +1946,8 @@ impl SettingsWindowHandler for ActivityApp {
 
                 // Clicking outside an open popup menu dismisses it cleanly.
                 if self.popup_menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_))) {
-                    self.popup_menu = None;
-                    self.recompute_layout();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.close_popup_menu();
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
@@ -1603,8 +1959,8 @@ impl SettingsWindowHandler for ActivityApp {
                         start_width_dips: self.prefs.column_width(col),
                     });
                     window.capture_pointer();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_rect(self.layout.table_header);
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
@@ -1616,7 +1972,7 @@ impl SettingsWindowHandler for ActivityApp {
                     }
                     Some(Hit::SearchField) => {
                         self.search_focused = true;
-                        self.keyboard_focus = Some(Hit::SearchField);
+                        let prev = self.keyboard_focus.replace(Hit::SearchField);
                         let style = FieldStyle {
                             face: mako_ui::text::FontFace::Regular,
                             size_px: (mako_ui::tokens::Typography::CAPTION * self.scale).round(),
@@ -1633,14 +1989,21 @@ impl SettingsWindowHandler for ActivityApp {
                         );
                         self.search.move_to(idx, mods.shift);
                         self.pressed = hit;
+                        self.mark_hit(prev);
+                        self.mark_hit(Some(Hit::SearchField));
                     }
                     Some(Hit::Tab(tab)) if tab.is_ready() => {
                         self.tab_glide.set_held(true);
                         self.pressed = hit;
                         window.capture_pointer();
+                        self.mark_rect(inflate(self.layout.tabs_track, 16.0 * self.scale));
                     }
                     other => {
+                        let had_search = self.search_focused;
                         self.search_focused = false;
+                        if had_search {
+                            self.mark_hit(Some(Hit::SearchField));
+                        }
                         self.pressed = other;
                         if let Some(bk) = Self::button_key_for(other) {
                             let enabled = !matches!(
@@ -1650,12 +2013,13 @@ impl SettingsWindowHandler for ActivityApp {
                             if enabled {
                                 self.buttons.set_pressed(Some(bk));
                                 window.capture_pointer();
+                                if let Some(r) = self.button_damage_rect(bk) {
+                                    self.mark_rect(r);
+                                }
                             }
                         }
                     }
                 }
-                self.dirty = true;
-                self.paint(window);
             }
             SettingsWindowEvent::MouseUp { x, y, button, .. } => {
                 if button != 0 {
@@ -1666,8 +2030,8 @@ impl SettingsWindowHandler for ActivityApp {
                     if self.prefs_dirty {
                         self.persist_preferences(window);
                     }
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_rect(self.layout.table_header);
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
@@ -1683,11 +2047,14 @@ impl SettingsWindowHandler for ActivityApp {
                             window.request_close();
                         }
                         Some(ChromeAction::Minimize) => window.minimize(),
-                        Some(ChromeAction::ToggleMaximize) => window.toggle_maximize(),
+                        Some(ChromeAction::ToggleMaximize) => {
+                            window.toggle_maximize();
+                            self.mark_full();
+                        }
                         None => {}
                     }
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_rect(self.lights_damage_rect());
+                    window.set_animating(self.needs_frame());
                     return;
                 }
 
@@ -1696,6 +2063,7 @@ impl SettingsWindowHandler for ActivityApp {
                 self.buttons.set_pressed(None);
                 self.tab_glide.set_held(false);
                 window.release_pointer();
+                self.mark_hit(pressed);
 
                 // Press-and-release on the same control activates; releasing elsewhere cancels.
                 if let (Some(p), Some(r)) = (pressed, released_on)
@@ -1707,8 +2075,6 @@ impl SettingsWindowHandler for ActivityApp {
                         self.persist_preferences(window);
                     }
                 }
-                self.dirty = true;
-                self.paint(window);
             }
             SettingsWindowEvent::DoubleClick { x, y, .. } => {
                 if self.popup_menu.is_some()
@@ -1722,8 +2088,7 @@ impl SettingsWindowHandler for ActivityApp {
                     if let Some(pid) = self.selected_pid {
                         self.inspect_pid = Some(pid);
                         self.recompute_layout();
-                        self.dirty = true;
-                        self.paint(window);
+                        self.mark_full();
                     }
                 }
             }
@@ -1739,8 +2104,8 @@ impl SettingsWindowHandler for ActivityApp {
                     let step = -delta_y * WHEEL_STEP * self.scale;
                     self.scroller.scroll_by(step);
                     self.recompute_layout();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.scene.forget_overlay_glass();
+                    self.mark_rect(self.layout.table_viewport);
                 }
             }
             SettingsWindowEvent::KeyDown { vk: key, mods } => {
@@ -1748,27 +2113,28 @@ impl SettingsWindowHandler for ActivityApp {
                 if self.prefs_dirty {
                     self.persist_preferences(window);
                 }
-                self.paint(window);
             }
             SettingsWindowEvent::Char(ch) => {
                 if self.search_focused
                     && self.quit_dialog_pid.is_none()
                     && self.inspect_pid.is_none()
+                    && self.popup_menu.is_none()
                     && self.search.char(ch) == FieldEvent::Edited
                 {
                     self.scroller.jump_to(0.0);
                     self.rebuild_rows();
-                    self.dirty = true;
-                    self.paint(window);
+                    self.mark_full();
                 }
             }
             SettingsWindowEvent::CloseRequested | SettingsWindowEvent::SmokeTimeout => {
                 self.closing = true;
                 self.persist_preferences(window);
                 window.request_close();
+                return;
             }
             SettingsWindowEvent::WallpaperChanged => {}
         }
+        window.set_animating(self.needs_frame());
     }
 }
 
@@ -2322,5 +2688,197 @@ mod tests {
         }
         dark_net.selected_pid = Some(4096);
         write_shot("dark-network", &mut dark_net);
+    }
+
+    #[test]
+    fn more_menu_damage_is_localized_and_settles_to_zero_idle() {
+        let mut app = test_app(1060, 660, 1.0, true);
+        app.selected_pid = Some(4096);
+        // Paint initial full frame and clear damage.
+        let initial_rects = app.damage.take_rects(app.width, app.height, &[]);
+        assert_eq!(initial_rects.len(), 1);
+        app.render_rect(initial_rects[0]);
+        assert!(!app.needs_frame(), "rest state must not request frames");
+
+        // Opening the More (...) menu damages only the menu area, not the entire window.
+        app.open_more_menu();
+        assert!(app.popup_menu.is_some());
+        assert!(!app.damage.full, "opening popup menu must not mark full window dirty");
+        let open_rects = app.damage.take_rects(app.width, app.height, &[]);
+        assert_eq!(open_rects.len(), 1);
+        assert!(
+            open_rects[0].width < app.width as i32 / 2,
+            "popup open rect should be localized: {:?}",
+            open_rects[0]
+        );
+        app.render_rect(open_rects[0]);
+        assert!(!app.needs_frame());
+
+        // Keyboard stepping inside the menu damages only the changed row rects.
+        let none = WinModifiers::default();
+        app.handle_key_down(vk::DOWN, none);
+        let first_idx = app.popup_menu.as_ref().unwrap().hovered.unwrap();
+        let hover_rects = app.damage.take_rects(app.width, app.height, &[]);
+        assert_eq!(hover_rects.len(), 1);
+        assert!(hover_rects[0].height <= 40, "row hover damage should be one row: {:?}", hover_rects[0]);
+        app.render_rect(hover_rects[0]);
+
+        app.handle_key_down(vk::DOWN, none);
+        let second_idx = app.popup_menu.as_ref().unwrap().hovered.unwrap();
+        assert_ne!(first_idx, second_idx);
+        let step_rects = app.damage.take_rects(app.width, app.height, &[]);
+        assert!(!step_rects.is_empty());
+        for r in step_rects {
+            assert!(r.height <= 90, "two-row hover damage must stay localized: {r:?}");
+            app.render_rect(r);
+        }
+
+        // Escape closes the menu with localized damage only.
+        app.handle_key_down(vk::ESCAPE, none);
+        assert!(app.popup_menu.is_none());
+        assert!(!app.damage.full);
+        let close_rects = app.damage.take_rects(app.width, app.height, &[]);
+        assert_eq!(close_rects.len(), 1);
+        app.render_rect(close_rects[0]);
+        assert!(!app.needs_frame(), "0% GPU at idle after closing menu");
+    }
+
+    #[test]
+    fn popup_menu_keyboard_navigation_skips_non_action_rows_and_activates() {
+        let mut app = test_app(1060, 660, 1.0, false);
+        app.selected_pid = Some(4096);
+        app.open_more_menu();
+
+        let none = WinModifiers::default();
+        // First enabled action in More menu is Refresh Now (index 0); second is Inspect (index 2, skipping separator 1).
+        app.handle_key_down(vk::DOWN, none);
+        assert_eq!(app.popup_menu.as_ref().unwrap().hovered, Some(0));
+        app.handle_key_down(vk::DOWN, none);
+        assert_eq!(app.popup_menu.as_ref().unwrap().hovered, Some(2));
+        // Pressing Enter activates InspectSelected and closes the popup menu.
+        app.handle_key_down(vk::ENTER, none);
+        assert!(app.popup_menu.is_none());
+        assert_eq!(app.inspect_pid, Some(4096));
+    }
+
+    #[test]
+    #[ignore = "diagnostic timing for More (...) menu click"]
+    fn activity_click_more_perf() {
+        for (w, h, scale) in [
+            (1060u32, 660u32, 1.0f32),
+            (1590, 990, 1.5),
+            (1920, 1080, 1.25),
+            (2120, 1320, 2.0),
+        ] {
+            let mut app = test_app(w, h, scale, true);
+            app.selected_pid = Some(4096);
+            // Warm up full frame
+            let t0 = Instant::now();
+            app.render_frame();
+            let _ = app.damage.take_rects(w, h, &[]);
+            let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // Localized popup open (first frame, computes & caches GlassKeep)
+            app.open_more_menu();
+            let t1 = Instant::now();
+            for r in app.damage.take_rects(w, h, &[]) {
+                app.render_rect(r);
+            }
+            let menu_open_dirty_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            // Localized menu row hover (hits GlassKeep cache)
+            app.handle_key_down(vk::DOWN, WinModifiers::default());
+            app.handle_key_down(vk::DOWN, WinModifiers::default());
+            let t2 = Instant::now();
+            for r in app.damage.take_rects(w, h, &[]) {
+                app.render_rect(r);
+            }
+            let menu_hover_dirty_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            eprintln!(
+                "{w}x{h} @{scale}x: full={warm_ms:.2}ms open_dirty={menu_open_dirty_ms:.2}ms hover_dirty={menu_hover_dirty_ms:.3}ms"
+            );
+        }
+
+        // Full hidden SettingsWindow click + button release animation timing
+        let mut window = SettingsWindow::create_app(
+            AppWindowSpec::ACTIVITY,
+            ScreenRect::new(0, 0, 1060, 660),
+            true,
+            true,
+        )
+        .expect("create hidden activity window");
+        let (w, h, scale) = window.client_size_and_dpi();
+        let mut app = test_app(w, h, scale, true);
+        app.selected_pid = Some(4096);
+        let t0 = Instant::now();
+        app.paint(&mut window);
+        eprintln!(
+            "hidden window first paint ({w}x{h} @{scale}x): {:.2}ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let mx = app.layout.more_btn.center_x();
+        let my = app.layout.more_btn.center_y();
+        let t1 = Instant::now();
+        app.on_event(
+            &mut window,
+            SettingsWindowEvent::MouseMove {
+                x: mx,
+                y: my,
+                mods: WinModifiers::default(),
+            },
+        );
+        app.paint(&mut window);
+        let move_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        app.on_event(
+            &mut window,
+            SettingsWindowEvent::MouseDown {
+                x: mx,
+                y: my,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        app.paint(&mut window);
+        let down_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let t3 = Instant::now();
+        app.on_event(
+            &mut window,
+            SettingsWindowEvent::MouseUp {
+                x: mx,
+                y: my,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        app.paint(&mut window);
+        let up_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "click MoreBtn: move={move_ms:.2}ms down={down_ms:.2}ms up={up_ms:.2}ms popup_open={}",
+            app.popup_menu.is_some()
+        );
+        assert!(app.popup_menu.is_some());
+
+        // Simulate animation ticks until settled
+        let t4 = Instant::now();
+        let mut ticks = 0;
+        let mut sim_now = Instant::now();
+        while app.needs_animation() {
+            sim_now += Duration::from_millis(8);
+            if app.step_animations(sim_now) {
+                app.paint(&mut window);
+                ticks += 1;
+            }
+            if ticks > 200 {
+                break;
+            }
+        }
+        eprintln!(
+            "button release animation: {ticks} frames in {:.2}ms ({:.2}ms/frame)",
+            t4.elapsed().as_secs_f64() * 1000.0,
+            (t4.elapsed().as_secs_f64() * 1000.0) / ticks.max(1) as f64
+        );
     }
 }

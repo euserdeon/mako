@@ -6,8 +6,8 @@ use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::cupertino as cup;
-use mako_ui::geom::RectF;
-use mako_ui::glass_surface::{glass_panel, glass_rim};
+use mako_ui::geom::{RectF, inflate, inset_rect};
+use mako_ui::glass_surface::{GlassKeep, glass_rim};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
@@ -19,7 +19,7 @@ use shell_core::activity::{
     format_cpu_percent, format_cpu_time, format_duration_hm, format_percent_two, format_rate,
 };
 use shell_core::i18n::fill;
-use shell_core::{ActivityStrings, Appearance, IconBitmap};
+use shell_core::{ActivityStrings, Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
 use crate::app_kit::glass_button::{
@@ -44,7 +44,7 @@ impl GlyphMaskCache {
     }
 }
 
-/// Read-only view of `ActivityApp` state passed into [`Scene::render`].
+/// Read-only view of `ActivityApp` state passed into [`Scene::render_rect`].
 pub(super) struct RenderView<'a> {
     pub appearance: Appearance,
     pub os_dark: bool,
@@ -72,11 +72,14 @@ pub(super) struct RenderView<'a> {
     pub sampled_once: bool,
 }
 
-/// Persistent rendering caches (fonts, traffic light SDFs, Cupertino icon masks).
+/// Persistent rendering caches (fonts, traffic light SDFs, Cupertino icon masks, overlay glass).
 pub(super) struct Scene {
     pub(super) text: TextEngine,
     lights_cache: TrafficLightRasterCache,
     glyphs: GlyphMaskCache,
+    menu_glass: GlassKeep,
+    inspect_glass: GlassKeep,
+    quit_glass: GlassKeep,
 }
 
 impl Scene {
@@ -85,31 +88,68 @@ impl Scene {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
             glyphs: GlyphMaskCache::default(),
+            menu_glass: GlassKeep::default(),
+            inspect_glass: GlassKeep::default(),
+            quit_glass: GlassKeep::default(),
         }
     }
 
-    pub(super) fn render(
+    /// Invalidates cached overlay glass panes when pixels behind them change.
+    pub(super) fn forget_overlay_glass(&mut self) {
+        self.menu_glass.forget();
+        self.inspect_glass.forget();
+        self.quit_glass.forget();
+    }
+
+    /// Invalidates only the popup menu's cached glass pane.
+    pub(super) fn forget_menu_glass(&mut self) {
+        self.menu_glass.forget();
+    }
+
+    pub(super) fn render_rect(
         &mut self,
         pixels: &mut [u32],
         width: usize,
         height: usize,
         layout: &Layout,
         view: &RenderView<'_>,
+        dirty: ScreenRect,
     ) {
+        let mut root = Canvas::new(pixels, width, height);
+        let clip = RenderClip {
+            x0: dirty.x,
+            y0: dirty.y,
+            x1: dirty.right(),
+            y1: dirty.bottom(),
+        };
+        let mut canvas = root.with_clip(clip);
+        if canvas.clip.is_empty() {
+            return;
+        }
+
         let dark = view.appearance.interface.dark(view.os_dark);
         let palette = Palette::from_appearance(&view.appearance, view.os_dark);
         let s = layout.scale;
 
-        let mut canvas = Canvas::new(pixels, width, height);
         canvas.fill_rect(RectF::new(0.0, 0.0, layout.width, layout.height), palette.background);
 
-        self.draw_toolbar(&mut canvas, layout, view, &palette, dark, s);
-        if let (Some(rect), Some(msg)) = (layout.status_banner, view.status_message) {
+        if canvas.is_visible(inflate(layout.toolbar, 8.0 * s)) {
+            self.draw_toolbar(&mut canvas, layout, view, &palette, dark, s);
+        }
+        if let (Some(rect), Some(msg)) = (layout.status_banner, view.status_message)
+            && canvas.is_visible(rect)
+        {
             self.draw_status_banner(&mut canvas, rect, msg, &palette, dark, s);
         }
-        self.draw_table_header(&mut canvas, layout, view, &palette, dark, s);
-        self.draw_table_rows(&mut canvas, layout, view, &palette, dark, s);
-        self.draw_footer(&mut canvas, layout, view, &palette, dark, s);
+        if canvas.is_visible(layout.table_header) {
+            self.draw_table_header(&mut canvas, layout, view, &palette, dark, s);
+        }
+        if canvas.is_visible(layout.table_viewport) {
+            self.draw_table_rows(&mut canvas, layout, view, &palette, dark, s);
+        }
+        if canvas.is_visible(layout.footer) {
+            self.draw_footer(&mut canvas, layout, view, &palette, dark, s);
+        }
 
         if let Some(ins_layout) = &layout.inspect_sheet
             && let Some(pid) = view.inspect_pid
@@ -121,7 +161,9 @@ impl Scene {
         {
             self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, dark, s);
         }
-        if let (Some(ml), Some(pm)) = (&layout.menu, view.popup_menu) {
+        if let (Some(ml), Some(pm)) = (&layout.menu, view.popup_menu)
+            && canvas.is_visible(inflate(ml.card, 28.0 * s))
+        {
             self.draw_popup_menu(&mut canvas, ml, pm, view, &palette, dark, s);
         }
     }
@@ -151,185 +193,208 @@ impl Scene {
             palette.separator,
         );
 
-        draw_traffic_lights(
-            canvas,
-            &layout.lights,
-            &view.lights,
-            palette,
-            &mut self.lights_cache,
+        let lights_rect = RectF::new(
+            layout.lights.group_rect.x,
+            layout.lights.group_rect.y,
+            layout.lights.group_rect.width,
+            layout.lights.group_rect.height,
         );
+        if canvas.is_visible(inflate(lights_rect, 8.0 * s)) {
+            draw_traffic_lights(
+                canvas,
+                &layout.lights,
+                &view.lights,
+                palette,
+                &mut self.lights_cache,
+            );
+        }
 
         // Title + active filter subtitle.
-        self.text.draw_text_in_rect(
-            canvas,
-            view.strings.app_title,
-            layout.title_rect,
-            FontFace::Semibold,
-            (Typography::BODY * s).round(),
-            palette.primary,
-        );
-        self.text.draw_text_in_rect(
-            canvas,
-            view.prefs.filter.label(view.strings),
-            layout.subtitle_rect,
-            FontFace::Regular,
-            (Typography::FOOTNOTE * s).round(),
-            palette.secondary,
-        );
+        if canvas.is_visible(layout.title_rect) {
+            self.text.draw_text_in_rect(
+                canvas,
+                view.strings.app_title,
+                layout.title_rect,
+                FontFace::Semibold,
+                (Typography::BODY * s).round(),
+                palette.primary,
+            );
+        }
+        if canvas.is_visible(layout.subtitle_rect) {
+            self.text.draw_text_in_rect(
+                canvas,
+                view.prefs.filter.label(view.strings),
+                layout.subtitle_rect,
+                FontFace::Regular,
+                (Typography::FOOTNOTE * s).round(),
+                palette.secondary,
+            );
+        }
 
         // Left action buttons: Quit (x), Inspect (i), More (... v).
         let has_sel = view.selected_pid.is_some();
         let glass = view.appearance.glass;
         let icon_side = (14.0 * s).round() as u32;
+        let btn_pad = 14.0 * s;
 
         // Quit button
-        let quit_drawn = draw_glass_button(
-            canvas,
-            layout.quit_btn,
-            layout.quit_btn.height * 0.5,
-            ButtonLook {
-                tone: ButtonTone::Plain,
-                motion: view.buttons.motion(ButtonKey::Quit),
-                dimmed: !has_sel,
-            },
-            glass,
-            palette,
-            dark,
-            s,
-        );
-        let quit_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
-        let mask = self.glyphs.get(cup::XMARK_OCTAGON, icon_side);
-        canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
-        if view.keyboard_focus == Some(Hit::QuitBtn) {
-            canvas.focus_ring(quit_drawn, quit_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+        if canvas.is_visible(inflate(layout.quit_btn, btn_pad)) {
+            let quit_drawn = draw_glass_button(
+                canvas,
+                layout.quit_btn,
+                layout.quit_btn.height * 0.5,
+                ButtonLook {
+                    tone: ButtonTone::Plain,
+                    motion: view.buttons.motion(ButtonKey::Quit),
+                    dimmed: !has_sel,
+                },
+                glass,
+                palette,
+                dark,
+                s,
+            );
+            let quit_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
+            let mask = self.glyphs.get(cup::XMARK_OCTAGON, icon_side);
+            canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
+            if view.keyboard_focus == Some(Hit::QuitBtn) {
+                canvas.focus_ring(quit_drawn, quit_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+            }
         }
 
         // Inspect button
-        let ins_drawn = draw_glass_button(
-            canvas,
-            layout.inspect_btn,
-            layout.inspect_btn.height * 0.5,
-            ButtonLook {
-                tone: ButtonTone::Plain,
-                motion: view.buttons.motion(ButtonKey::Inspect),
-                dimmed: !has_sel,
-            },
-            glass,
-            palette,
-            dark,
-            s,
-        );
-        let ins_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
-        let mask = self.glyphs.get(cup::INFO_CIRCLE, icon_side);
-        canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
-        if view.keyboard_focus == Some(Hit::InspectBtn) {
-            canvas.focus_ring(ins_drawn, ins_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+        if canvas.is_visible(inflate(layout.inspect_btn, btn_pad)) {
+            let ins_drawn = draw_glass_button(
+                canvas,
+                layout.inspect_btn,
+                layout.inspect_btn.height * 0.5,
+                ButtonLook {
+                    tone: ButtonTone::Plain,
+                    motion: view.buttons.motion(ButtonKey::Inspect),
+                    dimmed: !has_sel,
+                },
+                glass,
+                palette,
+                dark,
+                s,
+            );
+            let ins_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
+            let mask = self.glyphs.get(cup::INFO_CIRCLE, icon_side);
+            canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
+            if view.keyboard_focus == Some(Hit::InspectBtn) {
+                canvas.focus_ring(ins_drawn, ins_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+            }
         }
 
         // More (...) button with tiny downward chevron
-        let more_drawn = draw_glass_button(
-            canvas,
-            layout.more_btn,
-            layout.more_btn.height * 0.5,
-            ButtonLook {
-                tone: ButtonTone::Plain,
-                motion: view.buttons.motion(ButtonKey::More),
-                dimmed: false,
-            },
-            glass,
-            palette,
-            dark,
-            s,
-        );
-        let more_ink = button_ink(ButtonTone::Plain, palette, dark, false);
-        let dots_mask = self.glyphs.get(cup::ELLIPSIS_CIRCLE, icon_side);
-        canvas.blit_centered_mask(
-            dots_mask,
-            more_drawn.center_x() - 5.0 * s,
-            more_drawn.center_y(),
-            more_ink,
-        );
-        let chev_mask = self.glyphs.get(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
-        canvas.blit_centered_mask(
-            chev_mask,
-            more_drawn.center_x() + 9.0 * s,
-            more_drawn.center_y() + 0.5 * s,
-            with_alpha(more_ink, 0.78),
-        );
-        if view.keyboard_focus == Some(Hit::MoreBtn) {
-            canvas.focus_ring(more_drawn, more_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+        if canvas.is_visible(inflate(layout.more_btn, btn_pad)) {
+            let more_drawn = draw_glass_button(
+                canvas,
+                layout.more_btn,
+                layout.more_btn.height * 0.5,
+                ButtonLook {
+                    tone: ButtonTone::Plain,
+                    motion: view.buttons.motion(ButtonKey::More),
+                    dimmed: false,
+                },
+                glass,
+                palette,
+                dark,
+                s,
+            );
+            let more_ink = button_ink(ButtonTone::Plain, palette, dark, false);
+            let dots_mask = self.glyphs.get(cup::ELLIPSIS_CIRCLE, icon_side);
+            canvas.blit_centered_mask(
+                dots_mask,
+                more_drawn.center_x() - 5.0 * s,
+                more_drawn.center_y(),
+                more_ink,
+            );
+            let chev_mask = self.glyphs.get(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
+            canvas.blit_centered_mask(
+                chev_mask,
+                more_drawn.center_x() + 9.0 * s,
+                more_drawn.center_y() + 0.5 * s,
+                with_alpha(more_ink, 0.78),
+            );
+            if view.keyboard_focus == Some(Hit::MoreBtn) {
+                canvas.focus_ring(more_drawn, more_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
+            }
         }
 
         // Centered 5-tab Liquid Glass segmented control.
-        let mut segments = Vec::with_capacity(5);
-        for (tab, rect) in layout.tabs {
-            let hovered = view.hovered == Some(Hit::Tab(tab)) && tab.is_ready();
-            segments.push(GlassSegment {
-                rect,
-                label: tab.label(view.strings),
-                hover: if hovered { 1.0 } else { 0.0 },
-            });
-        }
-        draw_glass_segmented(
-            canvas,
-            &mut self.text,
-            layout.tabs_track,
-            &segments,
-            view.tab_pill,
-            glass,
-            palette,
-            dark,
-            s,
-        );
-        for (tab, rect) in layout.tabs {
-            if view.keyboard_focus == Some(Hit::Tab(tab)) {
-                canvas.focus_ring(rect, rect.height * 0.5, with_alpha(palette.blue, 0.75), s);
+        if canvas.is_visible(inflate(layout.tabs_track, 16.0 * s)) {
+            let mut segments = Vec::with_capacity(5);
+            for (tab, rect) in layout.tabs {
+                let hovered = view.hovered == Some(Hit::Tab(tab)) && tab.is_ready();
+                segments.push(GlassSegment {
+                    rect,
+                    label: tab.label(view.strings),
+                    hover: if hovered { 1.0 } else { 0.0 },
+                });
+            }
+            draw_glass_segmented(
+                canvas,
+                &mut self.text,
+                layout.tabs_track,
+                &segments,
+                view.tab_pill,
+                glass,
+                palette,
+                dark,
+                s,
+            );
+            for (tab, rect) in layout.tabs {
+                if view.keyboard_focus == Some(Hit::Tab(tab)) {
+                    canvas.focus_ring(rect, rect.height * 0.5, with_alpha(palette.blue, 0.75), s);
+                }
             }
         }
 
         // Right search pill.
-        let sr = layout.search_pill.height * 0.5;
-        canvas.fill_rounded_gradient(layout.search_pill, sr, palette.search_top, palette.search);
-        canvas.stroke_rounded_rect_specular(
-            layout.search_pill,
-            sr,
-            palette.search_rim,
-            palette.search_rim_low,
-        );
-        if view.search_focused || view.keyboard_focus == Some(Hit::SearchField) {
-            canvas.focus_ring(layout.search_pill, sr, with_alpha(palette.blue, 0.8), s);
-        }
-        let search_mask = self.glyphs.get(cup::SEARCH, (13.0 * s).round() as u32);
-        canvas.blit_centered_mask(
-            search_mask,
-            layout.search_pill.x + 14.0 * s,
-            layout.search_pill.center_y(),
-            palette.secondary,
-        );
-        let style = FieldStyle {
-            face: FontFace::Regular,
-            size_px: (Typography::CAPTION * s).round(),
-            text: palette.primary,
-            placeholder: palette.muted,
-            selection: with_alpha(palette.blue, 0.35),
-            caret: palette.blue,
-        };
-        view.search.draw(
-            &mut self.text,
-            canvas,
-            layout.search_text,
-            &style,
-            view.search_focused,
-            view.strings.search_placeholder,
-        );
-        if let Some(clear_rect) = layout.search_clear {
-            let clear_ink = if view.hovered == Some(Hit::SearchClear) {
-                palette.primary
-            } else {
-                palette.secondary
+        if canvas.is_visible(inflate(layout.search_pill, 6.0 * s)) {
+            let sr = layout.search_pill.height * 0.5;
+            canvas.fill_rounded_gradient(layout.search_pill, sr, palette.search_top, palette.search);
+            canvas.stroke_rounded_rect_specular(
+                layout.search_pill,
+                sr,
+                palette.search_rim,
+                palette.search_rim_low,
+            );
+            if view.search_focused || view.keyboard_focus == Some(Hit::SearchField) {
+                canvas.focus_ring(layout.search_pill, sr, with_alpha(palette.blue, 0.8), s);
+            }
+            let search_mask = self.glyphs.get(cup::SEARCH, (13.0 * s).round() as u32);
+            canvas.blit_centered_mask(
+                search_mask,
+                layout.search_pill.x + 14.0 * s,
+                layout.search_pill.center_y(),
+                palette.secondary,
+            );
+            let style = FieldStyle {
+                face: FontFace::Regular,
+                size_px: (Typography::CAPTION * s).round(),
+                text: palette.primary,
+                placeholder: palette.muted,
+                selection: with_alpha(palette.blue, 0.35),
+                caret: palette.blue,
             };
-            let clear_mask = self.glyphs.get(cup::XMARK_CIRCLE, (13.0 * s).round() as u32);
-            canvas.blit_centered_mask(clear_mask, clear_rect.center_x(), clear_rect.center_y(), clear_ink);
+            view.search.draw(
+                &mut self.text,
+                canvas,
+                layout.search_text,
+                &style,
+                view.search_focused,
+                view.strings.search_placeholder,
+            );
+            if let Some(clear_rect) = layout.search_clear {
+                let clear_ink = if view.hovered == Some(Hit::SearchClear) {
+                    palette.primary
+                } else {
+                    palette.secondary
+                };
+                let clear_mask = self.glyphs.get(cup::XMARK_CIRCLE, (13.0 * s).round() as u32);
+                canvas.blit_centered_mask(clear_mask, clear_rect.center_x(), clear_rect.center_y(), clear_ink);
+            }
         }
     }
 
@@ -501,6 +566,9 @@ impl Scene {
         let hierarchical = view.prefs.filter == shell_core::activity::ProcessFilter::Hierarchical;
 
         for row in &layout.visible_rows {
+            if !sub.is_visible(row.rect) {
+                continue;
+            }
             let Some(proc) = view.processes.get(row.process_idx) else {
                 continue;
             };
@@ -542,6 +610,9 @@ impl Scene {
             };
 
             for col in &layout.columns {
+                if !sub.is_visible(RectF::new(col.rect.x, row.rect.y, col.rect.width, row.rect.height)) {
+                    continue;
+                }
                 if col.id == ColumnId::ProcessName {
                     let base_indent = if hierarchical {
                         (10.0 + f32::from(row.depth.min(8)) * 14.0) * s
@@ -980,10 +1051,18 @@ impl Scene {
         canvas.fill_rect(RectF::new(0.0, 0.0, layout.width, layout.height), palette.scrim);
 
         let radius = CornerRadius::SHEET * s;
-        canvas.draw_rounded_shadow(qd.card, radius, 22.0 * s, 8.0 * s, palette.panel_shadow);
+        if !canvas.is_visible(inflate(qd.card, 28.0 * s)) {
+            return;
+        }
+        if !clip_inside_rect(canvas.clip, qd.card) {
+            canvas.draw_rounded_shadow(qd.card, radius, 22.0 * s, 8.0 * s, palette.panel_shadow);
+        }
         let sheet_tint = if dark { 0xE8_26262A } else { 0xEE_FFFFFF };
-        glass_panel(canvas, qd.card, radius, s, view.appearance.glass, sheet_tint);
-        glass_rim(canvas, qd.card, radius, palette.panel_rim, palette.panel_rim_low);
+        self.quit_glass
+            .panel(canvas, qd.card, radius, s, view.appearance.glass, sheet_tint);
+        if !clip_inside_rect(canvas.clip, inset_rect(qd.card, 3.0 * s)) {
+            glass_rim(canvas, qd.card, radius, palette.panel_rim, palette.panel_rim_low);
+        }
 
         let proc = view.processes.iter().find(|p| p.pid == pid);
         let name = proc.map_or("—", |p| p.name.as_str());
@@ -1115,10 +1194,18 @@ impl Scene {
         canvas.fill_rect(RectF::new(0.0, 0.0, layout.width, layout.height), palette.scrim);
 
         let radius = CornerRadius::SHEET * s;
-        canvas.draw_rounded_shadow(ins.card, radius, 24.0 * s, 10.0 * s, palette.panel_shadow);
+        if !canvas.is_visible(inflate(ins.card, 30.0 * s)) {
+            return;
+        }
+        if !clip_inside_rect(canvas.clip, ins.card) {
+            canvas.draw_rounded_shadow(ins.card, radius, 24.0 * s, 10.0 * s, palette.panel_shadow);
+        }
         let sheet_tint = if dark { 0xEC_242428 } else { 0xF2_FFFFFF };
-        glass_panel(canvas, ins.card, radius, s, view.appearance.glass, sheet_tint);
-        glass_rim(canvas, ins.card, radius, palette.panel_rim, palette.panel_rim_low);
+        self.inspect_glass
+            .panel(canvas, ins.card, radius, s, view.appearance.glass, sheet_tint);
+        if !clip_inside_rect(canvas.clip, inset_rect(ins.card, 3.0 * s)) {
+            glass_rim(canvas, ins.card, radius, palette.panel_rim, palette.panel_rim_low);
+        }
 
         let pad = (18.0 * s).round();
         let proc = view.processes.iter().find(|p| p.pid == pid);
@@ -1501,16 +1588,24 @@ impl Scene {
         s: f32,
     ) {
         let radius = (11.0 * s).round();
-        canvas.draw_rounded_shadow(ml.card, radius, 18.0 * s, 6.0 * s, palette.panel_shadow);
+        if !clip_inside_rect(canvas.clip, ml.card) {
+            canvas.draw_rounded_shadow(ml.card, radius, 18.0 * s, 6.0 * s, palette.panel_shadow);
+        }
         let menu_tint = if dark { 0xE6_28282C } else { 0xF0_FFFFFF };
-        glass_panel(canvas, ml.card, radius, s, view.appearance.glass, menu_tint);
-        glass_rim(canvas, ml.card, radius, palette.panel_rim, palette.panel_rim_low);
+        self.menu_glass
+            .panel(canvas, ml.card, radius, s, view.appearance.glass, menu_tint);
+        if !clip_inside_rect(canvas.clip, inset_rect(ml.card, 3.0 * s)) {
+            glass_rim(canvas, ml.card, radius, palette.panel_rim, palette.panel_rim_low);
+        }
 
         let check_side = (11.0 * s).round() as u32;
         let item_font = (Typography::CAPTION * s).round();
         let sec_font = (Typography::MICRO * s).round();
 
         for (i, (row, rect)) in pm.rows.iter().zip(&ml.row_rects).enumerate() {
+            if !canvas.is_visible(*rect) {
+                continue;
+            }
             match row {
                 MenuRow::Separator => {
                     canvas.fill_rect(
@@ -1578,6 +1673,13 @@ impl Scene {
 
 fn sub_blit(canvas: &mut Canvas<'_>, bmp: &IconBitmap, rect: RectF) {
     canvas.blit_bitmap(bmp, rect, 1.0);
+}
+
+fn clip_inside_rect(clip: RenderClip, rect: RectF) -> bool {
+    clip.x0 >= rect.x.ceil() as i32
+        && clip.y0 >= rect.y.ceil() as i32
+        && clip.x1 <= rect.right().floor() as i32
+        && clip.y1 <= rect.bottom().floor() as i32
 }
 
 /// Draws the macOS-style stacked live CPU Load area graph (System red at bottom, User blue stacked).
