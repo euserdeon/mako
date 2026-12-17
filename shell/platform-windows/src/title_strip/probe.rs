@@ -58,6 +58,16 @@ pub(super) struct Shown {
     pub height: i32,
     pub across: Option<i32>,
     pub tabs: bool,
+    /// It is how the last window like this one was: this one has not been seen yet.
+    pub guessed: bool,
+}
+
+impl Shown {
+    /// Whether what is over the bar `from` there on came since it was seen last. Of a bar that was
+    /// not seen yet nobody knows: what is there belongs to it.
+    fn is_news(&self, from: i32) -> bool {
+        !self.guessed && self.across.is_none_or(|known| (known - from).abs() > 2)
+    }
 }
 
 /// What one look at a window came to.
@@ -328,7 +338,7 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
     }
     if let Some(shown) = shown.filter(|_| !told.standard)
         && let Some(from) = across(&picture, shown.height, scale)
-        && shown.across.is_none_or(|known| (known - from).abs() > 2)
+        && shown.is_news(from)
     {
         let ink = left_ink(&picture, shown.height, scale);
         return Some(Look::Covered(from, ink));
@@ -461,6 +471,22 @@ mod tests {
         assert!(menu(31, 60));
         assert!(!menu(31, 300), "at the pointer, in the app");
         assert!(!menu(2000, 55), "of a window beside it");
+    }
+
+    #[test]
+    fn what_was_over_a_bar_before_it_was_seen_is_part_of_it() {
+        let shown = |across, guessed| Shown {
+            cut: 60,
+            middle: 16,
+            height: 32,
+            across,
+            tabs: false,
+            guessed,
+        };
+        assert!(shown(None, false).is_news(400), "a palette that opened");
+        assert!(shown(Some(300), false).is_news(400));
+        assert!(!shown(Some(399), false).is_news(400));
+        assert!(!shown(None, true).is_news(400), "the bar was only remembered");
     }
 
     #[test]

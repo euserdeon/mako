@@ -500,9 +500,15 @@ impl Strips {
 
     // ---- Which windows ------------------------------------------------------------------
 
+    /// The windows that are there already. What they show is what they look like, however little it
+    /// is: nobody opened them just now.
     fn look_around(&mut self) {
         for hwnd in top_level_windows() {
+            let before = self.strips.len();
             self.consider(hwnd);
+            for strip in &mut self.strips[before..] {
+                strip.draws_late = is_away(hwnd);
+            }
         }
     }
 
@@ -561,6 +567,7 @@ impl Strips {
         let strip = &mut self.strips[index];
         strip.looks = looks;
         strip.adopt(probe);
+        strip.guessed = true;
         strip.show_kept_look();
         strip.stack(true);
     }
@@ -644,6 +651,7 @@ impl Strips {
                     // It is only starting: what it shows now may not be all of it.
                     let strip = &mut self.strips[index];
                     strip.tries = 0;
+                    strip.draws_late = true;
                     strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
                 }
                 self.looked(window(raw), look);
@@ -715,9 +723,7 @@ impl Strips {
 
     fn read(&mut self, index: usize) {
         let strip = &mut self.strips[index];
-        // SAFETY: Plain reads.
-        let away =
-            unsafe { IsIconic(strip.target).as_bool() || !IsWindowVisible(strip.target).as_bool() };
+        let away = is_away(strip.target);
         if strip.reading || strip.aside != Aside::No || strip.menu.is_some() || away {
             return;
         }
@@ -729,6 +735,7 @@ impl Strips {
             height: shown.reading.height,
             across: shown.reading.across,
             tabs: shown.reading.tabs,
+            guessed: strip.guessed,
         });
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
@@ -812,46 +819,34 @@ impl Strips {
             return;
         }
         let strip = &mut self.strips[index];
-        let like = |other: &Option<Probe>| {
-            other
-                .as_ref()
-                .is_some_and(|other| other.reading.same_shape(&probe.reading))
-        };
-        // An app that has not drawn its bar yet, where it is known what will be there.
-        if !strip.settled()
-            && probe.reading.is_blank()
-            && strip.shown.as_ref().is_some_and(|shown| !shown.reading.is_blank())
-        {
-            strip.pending = None;
-            return;
-        }
-        // What Windows or the app itself says of the buttons needs no second look to be believed,
-        // and so the lights are there as soon as the window is.
-        let sure = strip.shown.is_none() && probe.told;
-        if like(&strip.shown) {
-            let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
-            let other_bar = was != probe.standard;
-            strip.refresh(probe);
-            strip.keep_look();
-            strip.keep_reflected();
-            if strip.settled() {
-                self.remember(index);
+        let late = strip.draws_late && !strip.settled();
+        let (shown, pending) = (strip.shown.as_ref(), strip.pending.as_ref());
+        match verdict(&probe, shown, pending, late, &mut strip.tries) {
+            Verdict::NotDrawn => strip.pending = None,
+            Verdict::Same => {
+                let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
+                let other_bar = was != probe.standard;
+                strip.refresh(probe);
+                strip.keep_look();
+                strip.keep_reflected();
+                if strip.settled() {
+                    self.remember(index);
+                }
+                if other_bar {
+                    self.later(hwnd, Task::Renew, 260);
+                }
             }
-            if other_bar {
+            Verdict::Show => {
+                strip.adopt(probe);
+                strip.stack(true);
+                self.unlight(hwnd);
                 self.later(hwnd, Task::Renew, 260);
             }
-        } else if sure || like(&strip.pending) {
-            strip.adopt(probe);
-            strip.stack(true);
-            self.unlight(hwnd);
-            self.later(hwnd, Task::Renew, 260);
-        } else {
-            strip.pending = Some(probe);
-            if tries < MOST_READS {
+            Verdict::LookAgain => {
+                strip.pending = Some(probe);
                 self.later(hwnd, Task::Read, 50);
-            } else {
-                strip.tries = 0;
             }
+            Verdict::GiveUp => strip.pending = Some(probe),
         }
     }
 
@@ -1005,6 +1000,7 @@ impl Strips {
         self.show_if_known(index);
         let strip = &mut self.strips[index];
         // Back on the screen, an app may take long to draw itself.
+        strip.draws_late = true;
         strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
         if strip.place() {
             self.came_back(index);
@@ -1177,6 +1173,59 @@ impl Strips {
     }
 }
 
+/// What is done with a bar that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The app has not drawn it yet: what is known of it stays.
+    NotDrawn,
+    /// It has the shape of what is shown: only its colours may be others.
+    Same,
+    Show,
+    /// It is believed once the next look says the same.
+    LookAgain,
+    /// No two looks agree: it waits for the next change.
+    GiveUp,
+}
+
+/// `late` is whether the app may still be drawing its window, `tries` how many looks came to nothing
+/// so far.
+fn verdict(
+    probe: &Probe,
+    shown: Option<&Probe>,
+    pending: Option<&Probe>,
+    late: bool,
+    tries: &mut u8,
+) -> Verdict {
+    let like = |other: &Probe| other.reading.same_shape(&probe.reading);
+    if late
+        && probe.reading.is_blank()
+        && shown.is_some_and(|shown| !shown.reading.is_blank())
+    {
+        // Waiting for the app is no failed try: there have to be some left for when it counts.
+        *tries = 0;
+        return Verdict::NotDrawn;
+    }
+    if shown.is_some_and(like) {
+        return Verdict::Same;
+    }
+    // What Windows or the app itself says of the buttons needs no second look to be believed, and
+    // so the lights are there as soon as the window is.
+    if (shown.is_none() && probe.told) || pending.is_some_and(like) {
+        return Verdict::Show;
+    }
+    if *tries < MOST_READS {
+        return Verdict::LookAgain;
+    }
+    *tries = 0;
+    Verdict::GiveUp
+}
+
+/// Whether nothing of the window is on the screen: there is nothing to look at.
+fn is_away(hwnd: HWND) -> bool {
+    // SAFETY: Plain reads.
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+}
+
 /// Whether the windows of `app` get the lights.
 fn wants(preferences: &WindowButtonsPreferences, app: AppExe) -> bool {
     // Mako's own apps draw them already.
@@ -1252,8 +1301,54 @@ mod tests {
         assert!(!wants(&preferences, app("code.exe")));
     }
 
+    fn bar(height: i32, blank: bool) -> Probe {
+        let ink = vec![0xFF20_2124; height as usize];
+        let sizes = (900, height, height / 2, 755);
+        Probe {
+            frame: shell_core::ScreenRect::new(0, 0, 900, 500),
+            reading: read::Reading::kept(sizes, read::Room::Free, false, blank, ink.clone(), ink.clone(), ink),
+            standard: false,
+            told: true,
+            grips: Vec::new(),
+            menu: false,
+        }
+    }
+
+    #[test]
+    fn a_window_that_was_there_before_mako_is_shown_as_it_is() {
+        let (kept, now) = (bar(40, false), bar(52, true));
+        let mut tries = 1;
+        assert_eq!(verdict(&now, Some(&kept), None, false, &mut tries), Verdict::LookAgain);
+        assert_eq!(verdict(&now, Some(&kept), Some(&now), false, &mut tries), Verdict::Show);
+        // With nothing but its colours new, at once.
+        assert_eq!(verdict(&now, Some(&bar(52, false)), None, false, &mut tries), Verdict::Same);
+    }
+
+    #[test]
+    fn waiting_for_an_app_to_draw_leaves_tries_for_when_it_has() {
+        let (kept, now) = (bar(40, false), bar(52, true));
+        let mut tries = 0;
+        // Windows that move, come forward and change their names as Mako starts are looked at often.
+        for _ in 0..MOST_READS * 2 {
+            tries += 1;
+            assert_eq!(verdict(&now, Some(&kept), None, true, &mut tries), Verdict::NotDrawn);
+        }
+        tries += 1;
+        assert_eq!(verdict(&now, Some(&kept), None, false, &mut tries), Verdict::LookAgain);
+        tries += 1;
+        assert_eq!(verdict(&now, Some(&kept), Some(&now), false, &mut tries), Verdict::Show);
+    }
+
+    #[test]
+    fn a_bar_that_never_looks_the_same_twice_is_given_up() {
+        let (kept, mut tries) = (bar(40, false), MOST_READS);
+        assert_eq!(verdict(&bar(52, false), Some(&kept), None, false, &mut tries), Verdict::GiveUp);
+        assert_eq!(tries, 0);
+    }
+
     /// Puts the lights on the windows of some apps for a while, without the Dock, to look at
     /// them: `MAKO_STRIP_APPS` is a list of programs with commas, `MAKO_STRIP_SECONDS` how long.
+    /// `MAKO_STRIP_BARS` is a file of bars to start with, as Mako keeps them.
     /// Every other app that is open is left out.
     #[test]
     #[ignore = "puts windows over those of other apps"]

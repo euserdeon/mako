@@ -88,11 +88,12 @@ pub(super) struct Reading {
 
 impl Reading {
     /// One kept from an earlier look: its width, height, middle and buttons, how it makes room,
-    /// and its colours.
+    /// whether it has tabs, whether nothing was drawn in it, and its colours.
     pub fn kept(
         (width, height, middle, buttons): (i32, i32, i32, i32),
         room: Room,
         tabs: bool,
+        blank: bool,
         left_ink: Vec<u32>,
         right_ink: Vec<u32>,
         tint: Vec<u32>,
@@ -106,7 +107,7 @@ impl Reading {
             left_ink,
             right_ink,
             tint,
-            plain: Vec::new(),
+            plain: if blank { vec![(2, buttons)] } else { Vec::new() },
             across: None,
             tabs,
         }

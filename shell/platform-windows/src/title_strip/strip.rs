@@ -100,6 +100,11 @@ pub(super) struct Strip {
     pub shift: i32,
     pub frame: ScreenRect,
     pub shown: Option<Probe>,
+    /// What is shown is how the last window like this one was: this one was not looked at yet.
+    pub guessed: bool,
+    /// The app may not have drawn its window yet: it was just opened, or came back. One that was
+    /// there before Mako has.
+    pub draws_late: bool,
     /// What the bar looked like the last time with the window behind others, and in front.
     pub looks: [Option<Reading>; 2],
     /// Where something of the app's that lies over the bar starts: the strip ends there.
@@ -177,6 +182,8 @@ impl Strip {
             shift: (ROOM * scale).round() as i32,
             frame,
             shown: None,
+            guessed: false,
+            draws_late: true,
             looks: [None, None],
             over: None,
             typing_in_bar: false,
@@ -321,6 +328,7 @@ impl Strip {
     pub fn adopt(&mut self, probe: Probe) {
         let old = self.shown.replace(probe);
         self.pending = None;
+        self.guessed = false;
         self.over = None;
         self.items = None;
         self.tries = 0;
@@ -333,6 +341,7 @@ impl Strip {
     /// Takes the colours and places of a reading with the same shape.
     pub fn refresh(&mut self, probe: Probe) {
         self.pending = None;
+        self.guessed = false;
         self.tries = 0;
         let same = self.shown.as_ref().is_some_and(|shown| {
             shown.reading.left_ink == probe.reading.left_ink

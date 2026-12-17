@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Fixed
 
+- **Marbles on apps that were open before Mako** are in the right place and colour as it starts. They could keep those the app's bar had the last time, until the app was clicked.
 - **Closing a window with a marble or from the Dock** no longer blinks: it was gone for a moment, with its marbles left behind, before its animation began.
 - **A window that closes behind others** goes quietly, where its animation used to come out over them.
 - **A click in the Dock always does what it is for:** should the window animations get stuck, the Dock goes on without them, and a window closing can no longer get them stuck.

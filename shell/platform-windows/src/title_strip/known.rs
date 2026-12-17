@@ -11,7 +11,8 @@ use shell_core::AppExe;
 
 use super::read::{Reading, Room};
 
-const HEADER: &str = "mako-bars 1";
+/// The first kind did not say of a bar that nothing was drawn in it.
+const HEADER: &str = "mako-bars 2";
 /// How many places of the bar the colour is kept of.
 const COLOURS: usize = 64;
 
@@ -65,6 +66,7 @@ impl Known {
             u8::from(self.standard).to_string(),
             u8::from(self.menu).to_string(),
             u8::from(r.tabs).to_string(),
+            u8::from(r.is_blank()).to_string(),
         ];
         fields.extend([r.width, r.height, r.middle, r.buttons, room].map(|n| n.to_string()));
         fields.push(colours_of(r));
@@ -74,7 +76,7 @@ impl Known {
 
     fn parse(line: &str) -> Option<Self> {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [app, class, scale, style, standard, menu, tabs, w, h, middle, buttons, room, now, behind, front] =
+        let [app, class, scale, style, standard, menu, tabs, blank, w, h, middle, buttons, room, now, behind, front] =
             fields.try_into().ok()?;
         let (width, height): (i32, i32) = (w.parse().ok()?, h.parse().ok()?);
         let (middle, buttons): (i32, i32) = (middle.parse().ok()?, buttons.parse().ok()?);
@@ -93,7 +95,7 @@ impl Known {
         }
         let colours = |text: &str| {
             let (left_ink, right_ink, tint) = parse_colours(text, width, height)?;
-            Some(Reading::kept((width, height, middle, buttons), room, tabs == "1", left_ink, right_ink, tint))
+            Some(Reading::kept((width, height, middle, buttons), room, tabs == "1", blank == "1", left_ink, right_ink, tint))
         };
         let scale: f32 = scale.parse().ok()?;
         Some(Self {
@@ -138,9 +140,9 @@ fn parse_colours(text: &str, width: i32, height: i32) -> Option<(Vec<u32>, Vec<u
 }
 
 fn file() -> Option<PathBuf> {
-    // Those of the person who runs the tests are theirs.
+    // Those of the person who runs the tests are theirs: `title_strip_live` may be given others.
     if cfg!(test) {
-        return None;
+        return std::env::var_os("MAKO_STRIP_BARS").map(PathBuf::from);
     }
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MakoShell").join("bars.txt"))
 }
@@ -191,6 +193,7 @@ mod tests {
             (1920, 31, 16, 1778),
             Room::Piece(1030),
             false,
+            false,
             vec![0xFF14_1414; 31],
             vec![0xFF15_1515; 31],
             tint,
@@ -215,6 +218,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_with_nothing_in_it_is_still_one_when_it_comes_back() {
+        let mut blank = known();
+        let ink = vec![0xFF14_1414; 31];
+        blank.reading =
+            Reading::kept((1920, 31, 16, 1778), Room::Free, false, true, ink.clone(), ink.clone(), ink);
+        let back = from_text(&to_text(&[blank, known()]), 9);
+        assert_eq!(back.iter().map(|known| known.reading.is_blank()).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
     fn a_line_that_is_wrong_is_left_out_and_the_others_stay() {
         let good = to_text(&[known()]);
         let line = good.lines().nth(1).unwrap();
@@ -224,7 +237,7 @@ mod tests {
             line.replacen("ff141414 ", "", 1),
         );
         assert_eq!(from_text(&text, 9), [known()]);
-        assert!(from_text(&good.replace("mako-bars 1", "mako-bars 9"), 9).is_empty());
+        assert!(from_text(&good.replace(HEADER, "mako-bars 1"), 9).is_empty());
     }
 
     #[test]
