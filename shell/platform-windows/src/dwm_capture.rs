@@ -1266,7 +1266,7 @@ pub(crate) fn dwm_capture_loop(
         let ro = RoGuard::new().map_err(|e| format!("RoInitialize: {e}"))?;
         let dq = DispatcherGuard::new().map_err(|e| format!("DispatcherQueue: {e}"))?;
         let api = DwmPrivateApi::load()?;
-        let gpu = Gpu::alone(Some(adapter))
+        let gpu = Gpu::shared(Some(adapter))
             .ok_or_else(|| "D3D11CreateDevice failed".to_string())?;
         let device = gpu.device().clone();
         let comparison =

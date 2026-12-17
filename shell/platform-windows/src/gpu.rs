@@ -1,8 +1,8 @@
 //! The graphics device, one for all of a process that is shown by the same adapter.
 //!
 //! A device costs some 16 threads of the driver's, 550 handles and 16 MB, three times that once it
-//! draws, however little that is. So the Docks, the panels, the island and `Alt+Tab` share one, each
-//! on its own thread.
+//! draws, however little that is. So the Docks, the panels, the island, `Alt+Tab` and what captures
+//! the desktop for their glass share one, each on its own thread.
 //!
 //! Drawing is many calls in a row that mean something only together, so one thread does all of its
 //! own before another begins: there is no way to the context but through a [`Turn`]. One is held for
