@@ -1294,6 +1294,10 @@ impl MenuShader {
 }
 
 #[cfg(test)]
+#[path = "menu_glass_bench.rs"]
+mod bench;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::menu_styler::MenuPalette;
@@ -2028,6 +2032,62 @@ pub(crate) mod tests {
                     theme.mode.is_dark() == (pane < 128) && above < pane + 110,
                     "{told}"
                 );
+            }
+        }
+    }
+
+    /// The fine dark line around a menu is macOS 27's: the same on all four sides, half a DIP wide,
+    /// and much fainter on light glass than on dark.
+    #[test]
+    fn a_menus_dark_line_is_as_even_and_as_strong_as_the_macs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        for (theme, strong) in [(DockTheme::dark(), 0.80), (DockTheme::light(), 0.21)] {
+            for scale in [1.0f32, 2.0] {
+                let side = (240.0 * scale) as u32;
+                let middle = side / 2;
+                let half = 80.0 * scale;
+                let menu = MenuMaterial::new(
+                    GlassShape::rounded(
+                        Vec2::new(middle as f32, middle as f32),
+                        Vec2::new(half, half),
+                        12.0 * scale,
+                        4.0,
+                    ),
+                    [0.0; 4],
+                    [1.0, 1.0, 0.0, 1.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [8.0, 0.0],
+                    scale,
+                    &theme,
+                    &MenuPalette::for_dock_theme(&theme),
+                )
+                .with_text(GlassText::of_theme(&theme), &theme);
+                let pixels = (side * side) as usize;
+                let out = gpu
+                    .render((side, side), &vec![0xFF80_8080; pixels], &vec![0; pixels], menu)
+                    .unwrap();
+                let half = half as i32;
+                for (x, y) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    // How much of the light what lies `out_by` pixels outside lets through.
+                    let clear = |out_by: i32| {
+                        let reach = |way: i32| match way {
+                            -1 => middle as i32 - half - 1 - out_by,
+                            1 => middle as i32 + half + out_by,
+                            _ => middle as i32,
+                        };
+                        let at = reach(y) as u32 * side + reach(x) as u32;
+                        1.0 - f32::from(unpack(out[at as usize]).3) / 255.0
+                    };
+                    // The shadow alone would go on as it comes from further out.
+                    let line = 1.0 - clear(0) / (2.0 * clear(1) - clear(2));
+                    let asked = strong * 0.5 * scale;
+                    assert!(
+                        (line - asked).abs() < 0.05,
+                        "{:?} at {scale}, side {x},{y}: {line}, not {asked}",
+                        theme.mode
+                    );
+                }
             }
         }
     }

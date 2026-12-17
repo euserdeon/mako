@@ -236,6 +236,29 @@ float3 sample_blurred(float2 p) {
     return blurred.SampleLevel(bilinear, desktop_place(p) * frost.zw, 0.0).rgb;
 }
 
+// The same without the grid of its pixels, four times as large as the display's: between them it goes
+// by a curve (a cubic B-spline, in four reads) and not by straight lines, whose bends show.
+float3 sample_smooth(float2 p) {
+    float2 used = (sampling.z == 1.0 || sampling.z == 3.0 ? crop.wz : crop.zw) * 0.25;
+    float2 at = desktop_place(p) * 0.25 - 0.5;
+    float2 whole = floor(at);
+    float2 t = at - whole;
+    float2 t2 = t * t;
+    float2 t3 = t2 * t;
+    float2 w0 = (1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0;
+    float2 w1 = (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0;
+    float2 w3 = t3 / 6.0;
+    float2 near = w0 + w1;
+    float2 far = 1.0 - near;
+    float2 last = max(ceil(used) - 0.5, 0.5);
+    float2 lo = clamp(whole - 0.5 + w1 / near, 0.5, last) * 4.0 * frost.zw;
+    float2 hi = clamp(whole + 1.5 + w3 / far, 0.5, last) * 4.0 * frost.zw;
+    return (blurred.SampleLevel(bilinear, lo, 0.0).rgb * near.x
+            + blurred.SampleLevel(bilinear, float2(hi.x, lo.y), 0.0).rgb * far.x) * near.y
+        + (blurred.SampleLevel(bilinear, float2(lo.x, hi.y), 0.0).rgb * near.x
+            + blurred.SampleLevel(bilinear, hi, 0.0).rgb * far.x) * far.y;
+}
+
 float3 to_linear(float3 rgb) {
     return lerp(rgb / 12.92, pow(abs((rgb + 0.055) / 1.055), 2.4), step(0.04045, rgb));
 }
@@ -270,11 +293,14 @@ float bevel_smear(float edge, float travel, float bevel) {
     return min(sqrt(max(squeezed * squeezed - 1.0, 0.0)), 7.0);
 }
 
+// Whether that is all there is to see there, and so worth reading evenly (`sample_smooth`).
+static bool evenly = false;
+
 // What is behind at `center`, blurred far and wide, `along` pixels (a deviation) further that way,
 // and its colours `split` apart.
 float3 smeared(float2 center, float2 along, float2 split) {
     if (dot(along, along) + dot(split, split) < 0.25) {
-        return sample_blurred(center);
+        return evenly ? sample_smooth(center) : sample_blurred(center);
     }
     static const float at[8] = { 0.16, 0.49, 0.89, 1.53, -0.16, -0.49, -0.89, -1.53 };
     float3 sum = 0.0;
@@ -332,6 +358,14 @@ float3 piece_light(float3 color, float2 normal, float depth, float much, float s
 float contact(float2 normal, float d, float around) {
     float side = max(saturate((abs(normal.x) - 0.26) / 0.74), around);
     return 0.60 * side * saturate(1.0 - abs(d - 0.25) / 0.60);
+}
+
+// The fine dark line all around a menu, as measured on macOS 27's: half a DIP wide, as strong at the
+// sides as above and below, and much fainter on light glass. `d` pixels out from it, `shadow` what it
+// lies on.
+float hairline(float d, bool dark, float shadow) {
+    float there = saturate(min(d + 0.5, 0.5 * geometry.x) - max(d - 0.5, 0.0));
+    return (dark ? 0.80 : 0.21) * there * (1.0 - shadow);
 }
 
 // What is behind at `center`, blurred by `spread` pixels (a deviation), and `along` further that way,
@@ -1052,9 +1086,14 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         : 1.0;
     // Thicker glass lies further above what is under it.
     float deep = tiles_info.x > 0.5 ? 0.26 : 0.40;
-    float shadow_alpha = ((dark ? 0.34 : deep) * wide_sh * wide_sh * wide_sh
-        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh
-        + contact(normal, d_dip, 0.75 * frost_mix)) * (1.0 - coverage) * lip_shadow_mask * material.x;
+    float cast = (dark ? 0.34 : deep) * wide_sh * wide_sh * wide_sh
+        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh;
+    // The Dock's line while it pours out of it, and a menu's once it is out; Control Center's pieces
+    // keep theirs.
+    float line_there = tiles_info.x > 0.5
+        ? contact(normal, d_dip, 0.75 * frost_mix)
+        : lerp(contact(normal, d_dip, 0.0), hairline(d, dark, cast), frost_mix);
+    float shadow_alpha = (cast + line_there) * (1.0 - coverage) * lip_shadow_mask * material.x;
     float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
@@ -1092,29 +1131,35 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float u = depth / prism_width;
                 split = (offset * dock_optics.y - normal * max(dock_optics.y - 0.18, 0.0) * 20.0 * dpi) * (1.0 - u * u);
             }
-            bool prism = dot(split, split) > 0.01;
             float3 through = 0.0;
-            float taken = 0.0;
-            [loop] for (int i = 0; i < 32; ++i) {
-                float2 way;
-                sincos(2.39996 * i, way.y, way.x);
-                float far = sqrt((i + 0.5) / 32.0) * 1.5;
-                float weight = exp(-1.75 * far * far);
-                float2 tap = center + (along * way.x + across * way.y) * far;
-                float3 seen = sample_desktop(tap);
-                if (prism) {
-                    seen.r = sample_desktop(tap + split).r;
-                    seen.b = sample_desktop(tap - split).b;
+            // Where the wide blur covers it whole, nothing of this one would be seen.
+            [branch] if (material.z < 1.0) {
+                bool prism = dot(split, split) > 0.01;
+                float taken = 0.0;
+                [loop] for (int i = 0; i < 32; ++i) {
+                    float2 way;
+                    sincos(2.39996 * i, way.y, way.x);
+                    float far = sqrt((i + 0.5) / 32.0) * 1.5;
+                    float weight = exp(-1.75 * far * far);
+                    float2 tap = center + (along * way.x + across * way.y) * far;
+                    float3 seen = sample_desktop(tap);
+                    if (prism) {
+                        seen.r = sample_desktop(tap + split).r;
+                        seen.b = sample_desktop(tap - split).b;
+                    }
+                    through += seen * weight;
+                    taken += weight;
                 }
-                through += seen * weight;
-                taken += weight;
+                through /= taken;
             }
-            through /= taken;
             float3 weights = float3(0.2126, 0.7152, 0.0722);
             if (material.z > 0.0) {
+                evenly = material.z >= 1.0;
                 through = lerp(through, smeared(center, bent * (smear * page_fx.w), split), material.z);
             }
-            through = saturate(lerp(dot(through, weights), through, 1.25 * dock_optics.w));
+            // Blurring greys what is many-coloured: some of its colour back, as the launcher has it.
+            float colourful = 1.25 * dock_optics.w * (1.0 + 0.25 * material.z);
+            through = saturate(lerp(dot(through, weights), through, colourful));
             float level = dock_pill.w;
             if (material.y > 0.5) {
                 // The dynamic styles: the tint follows what is behind, as the Dock's does.
@@ -1147,6 +1192,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
 
         // While it pours out of the Dock its edge is the Dock's, and a menu's once it is out.
         color = edge_light(color, normal, depth, dock_light.x * (1.0 + 0.3 * lift), 0.30 * frost_mix);
+        // Finer than the display's steps, so its wide soft gradients show no bands.
+        float grain = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))) - 0.5;
+        color = saturate(color + grain * material.z / 255.0);
         glass.rgb = color * (coverage * opacity);
         glass.a += coverage * opacity;
         float accent = highlight * selection.a * coverage;
