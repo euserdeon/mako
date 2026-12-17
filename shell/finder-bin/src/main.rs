@@ -62,8 +62,20 @@ mod windows_finder {
 
     use crate::perf;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LaunchTarget {
+        /// Open Finder at a regular directory (or default Home when `None`).
+        OpenDir(PathBuf),
+        /// Open the item's parent directory and highlight the item (`/select,` or `--select`).
+        Reveal(PathBuf),
+        /// Virtual Windows shell URI / CLSID (e.g. `shell:::{...}`, `::{CLSID}`, `search-ms:`)
+        /// that must be forwarded transparently to `explorer.exe`.
+        FallbackExplorer(Vec<String>),
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
     struct CliArgs {
-        initial_path: Option<PathBuf>,
+        target: Option<LaunchTarget>,
         /// Optional Liquid Glass context-menu theme passed by the Dock (`--dark`/`--light`).
         glass_theme_override: Option<bool>,
         smoke_test_ms: Option<u32>,
@@ -71,16 +83,62 @@ mod windows_finder {
         perf_trace_file: Option<PathBuf>,
     }
 
+    fn is_virtual_shell_target(raw: &str) -> bool {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.starts_with("::") {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("shell:")
+            || lower.starts_with("search-ms:")
+            || lower.starts_with("ms-settings:")
+    }
+
+    fn clean_cli_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim().trim_matches('"');
+        PathBuf::from(trimmed)
+    }
+
+    fn strip_explorer_select_prefix(arg: &str) -> Option<&str> {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "/select" || lower == "/select," {
+            Some("")
+        } else if lower.starts_with("/select,") {
+            Some(&arg["/select,".len()..])
+        } else {
+            None
+        }
+    }
+
+    fn strip_explorer_switch_prefix(arg: &str) -> Option<&str> {
+        let lower = arg.to_ascii_lowercase();
+        for prefix in ["/root,", "/e,", "/n,"] {
+            if lower.starts_with(prefix) {
+                return Some(&arg[prefix.len()..]);
+            }
+        }
+        if matches!(lower.as_str(), "/e" | "/n" | "/separate") {
+            return Some("");
+        }
+        None
+    }
+
     impl CliArgs {
         fn parse() -> Self {
-            let mut out = Self {
-                initial_path: None,
-                glass_theme_override: None,
-                smoke_test_ms: None,
-                perf_trace: false,
-                perf_trace_file: None,
-            };
-            let mut it = std::env::args().skip(1);
+            Self::parse_from(std::env::args().skip(1))
+        }
+
+        fn parse_from<I, S>(args: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            let raw_args: Vec<String> = args.into_iter().map(Into::into).collect();
+            let mut out = Self::default();
+            let mut fallback_args: Vec<String> = Vec::new();
+            let mut saw_virtual_target = false;
+            let mut it = raw_args.iter().peekable();
+
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--dark" => out.glass_theme_override = Some(true),
@@ -97,17 +155,74 @@ mod windows_finder {
                             out.smoke_test_ms = Some(ms.clamp(50, 30_000));
                         }
                     }
-                    other if !other.starts_with('-') && out.initial_path.is_none() => {
-                        let p = PathBuf::from(other);
-                        if p.exists() {
-                            out.initial_path = Some(p);
+                    "--select" => {
+                        if let Some(next) = it.next() {
+                            fallback_args.push(format!("/select,{next}"));
+                            if is_virtual_shell_target(next) {
+                                saw_virtual_target = true;
+                            } else if out.target.is_none() {
+                                let p = clean_cli_path(next);
+                                if !p.as_os_str().is_empty() {
+                                    out.target = Some(LaunchTarget::Reveal(p));
+                                }
+                            }
                         }
                     }
-                    _ => {}
+                    other => {
+                        fallback_args.push(other.to_string());
+                        if let Some(rest) = strip_explorer_select_prefix(other) {
+                            let target_raw = if rest.trim().is_empty() {
+                                if let Some(next) = it.next() {
+                                    fallback_args.push(next.to_string());
+                                    next.as_str()
+                                } else {
+                                    ""
+                                }
+                            } else {
+                                rest
+                            };
+                            if is_virtual_shell_target(target_raw) {
+                                saw_virtual_target = true;
+                            } else if out.target.is_none() {
+                                let p = clean_cli_path(target_raw);
+                                if !p.as_os_str().is_empty() {
+                                    out.target = Some(LaunchTarget::Reveal(p));
+                                }
+                            }
+                        } else if let Some(rest) = strip_explorer_switch_prefix(other) {
+                            let rest = rest.trim();
+                            if !rest.is_empty() {
+                                if is_virtual_shell_target(rest) {
+                                    saw_virtual_target = true;
+                                } else if out.target.is_none() {
+                                    out.target = Some(LaunchTarget::OpenDir(clean_cli_path(rest)));
+                                }
+                            }
+                        } else if is_virtual_shell_target(other) {
+                            saw_virtual_target = true;
+                        } else if !other.starts_with('-') && out.target.is_none() {
+                            let p = clean_cli_path(other);
+                            if !p.as_os_str().is_empty() {
+                                out.target = Some(LaunchTarget::OpenDir(p));
+                            }
+                        }
+                    }
                 }
+            }
+
+            if saw_virtual_target {
+                out.target = Some(LaunchTarget::FallbackExplorer(fallback_args));
             }
             out
         }
+    }
+
+    fn launch_windows_explorer_fallback(args: &[String]) {
+        let explorer = std::env::var_os("WINDIR")
+            .map(|dir| PathBuf::from(dir).join("explorer.exe"))
+            .filter(|exe| exe.is_file())
+            .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+        let _ = std::process::Command::new(explorer).args(args).spawn();
     }
 
     fn appdata_dir() -> PathBuf {
@@ -2896,6 +3011,10 @@ mod windows_finder {
     pub fn run() -> anyhow::Result<()> {
         enable_per_monitor_v2();
         let cli = CliArgs::parse();
+        if let Some(LaunchTarget::FallbackExplorer(ref args)) = cli.target {
+            launch_windows_explorer_fallback(args);
+            return Ok(());
+        }
         perf::init(cli.perf_trace, cli.perf_trace_file.clone());
 
         let base_dir = appdata_dir();
@@ -2924,13 +3043,36 @@ mod windows_finder {
         let home_dir = fs
             .known_folder_path(KnownFolderKind::Home)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let start_dir = cli.initial_path.unwrap_or_else(|| home_dir.clone());
+        let (start_dir, initial_reveal) = match cli.target {
+            Some(LaunchTarget::Reveal(path)) => {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home_dir.clone());
+                (parent, Some(path))
+            }
+            Some(LaunchTarget::OpenDir(path)) if path.is_file() => {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home_dir.clone());
+                (parent, Some(path))
+            }
+            Some(LaunchTarget::OpenDir(path)) if path.exists() => (path, None),
+            _ => (home_dir.clone(), None),
+        };
 
         let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
             Ok(guard) => guard,
             Err(PortError::AlreadyRunning) => {
                 let pipe = default_pipe_name();
-                let _ = send_dock_message(&pipe, &DockMessage::OpenAt { path: start_dir });
+                let nav_msg = match initial_reveal {
+                    Some(path) => DockMessage::RevealPath { path },
+                    None => DockMessage::OpenAt { path: start_dir },
+                };
+                let _ = send_dock_message(&pipe, &nav_msg);
                 if let Some(dark) = cli.glass_theme_override {
                     let mode = if dark {
                         IpcThemeMode::Dark
@@ -3057,7 +3199,7 @@ mod windows_finder {
             requested_icons: HashSet::with_capacity(64),
             last_icon_viewport: None,
             pending_select_and_rename: None,
-            pending_reveal_path: None,
+            pending_reveal_path: initial_reveal,
             pending_menu_targets: Vec::new(),
             frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
             width: cw as usize,
@@ -3077,5 +3219,84 @@ mod windows_finder {
         app.flush_layout_perf();
         perf::flush();
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod cli_tests {
+        use super::*;
+
+        #[test]
+        fn parses_folder_and_select_arguments() {
+            let dir = CliArgs::parse_from(["--dark", r"C:\Users\Daniel\Downloads"]);
+            assert_eq!(dir.glass_theme_override, Some(true));
+            assert_eq!(
+                dir.target,
+                Some(LaunchTarget::OpenDir(PathBuf::from(
+                    r"C:\Users\Daniel\Downloads"
+                )))
+            );
+
+            let inline_select =
+                CliArgs::parse_from([r"/select,C:\Users\Daniel\Downloads\report.pdf"]);
+            assert_eq!(
+                inline_select.target,
+                Some(LaunchTarget::Reveal(PathBuf::from(
+                    r"C:\Users\Daniel\Downloads\report.pdf"
+                )))
+            );
+
+            let split_select =
+                CliArgs::parse_from(["/select,", r"C:\Users\Daniel\My Docs\notes.txt"]);
+            assert_eq!(
+                split_select.target,
+                Some(LaunchTarget::Reveal(PathBuf::from(
+                    r"C:\Users\Daniel\My Docs\notes.txt"
+                )))
+            );
+
+            let long_select = CliArgs::parse_from(["--select", r"C:\temp\archive.zip"]);
+            assert_eq!(
+                long_select.target,
+                Some(LaunchTarget::Reveal(PathBuf::from(r"C:\temp\archive.zip")))
+            );
+
+            let explorer_switch = CliArgs::parse_from(["/e,", r"D:\Projects"]);
+            assert_eq!(
+                explorer_switch.target,
+                Some(LaunchTarget::OpenDir(PathBuf::from(r"D:\Projects")))
+            );
+        }
+
+        #[test]
+        fn virtual_shell_uris_and_clsids_fall_back_to_explorer() {
+            let control_panel =
+                CliArgs::parse_from(["shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}"]);
+            assert_eq!(
+                control_panel.target,
+                Some(LaunchTarget::FallbackExplorer(vec![
+                    "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}".to_string()
+                ]))
+            );
+
+            let bare_clsid =
+                CliArgs::parse_from(["::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"]);
+            assert!(matches!(
+                bare_clsid.target,
+                Some(LaunchTarget::FallbackExplorer(_))
+            ));
+
+            let search_uri = CliArgs::parse_from(["search-ms:query=invoice"]);
+            assert!(matches!(
+                search_uri.target,
+                Some(LaunchTarget::FallbackExplorer(_))
+            ));
+
+            // UNC network paths are regular filesystem paths, NOT virtual shell URIs.
+            let unc = CliArgs::parse_from([r"\\nas\media"]);
+            assert_eq!(
+                unc.target,
+                Some(LaunchTarget::OpenDir(PathBuf::from(r"\\nas\media")))
+            );
+        }
     }
 }
