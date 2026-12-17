@@ -160,6 +160,12 @@ impl AppWindowSpec {
         min_size: (880, 560),
         min_in_dips: true,
     };
+    pub(crate) const ACTIVITY: Self = Self {
+        class: "MakoActivityWindow",
+        title: "Activity Monitor",
+        min_size: (860, 520),
+        min_in_dips: true,
+    };
 
     /// The smallest window size in pixels at `dpi`.
     fn min_track_size(self, dpi: u32) -> (i32, i32) {

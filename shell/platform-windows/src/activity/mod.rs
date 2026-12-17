@@ -1,0 +1,2139 @@
+//! Mako Activity Monitor: its own process (`mako-activity.exe`) in the Golden Gate window and
+//! compositor host shared with Settings and Calendar.
+//!
+//! Layout, rendering, and native Win32 telemetry sampling live in dedicated submodules:
+//! - `layout.rs`: pixel-snapped DIP geometry, virtualized table slicing, and hit-testing.
+//! - `scene.rs`: CPU `Canvas` rendering with Liquid Glass widgets and live telemetry graphs.
+//! - `sampler.rs`: `NtQuerySystemInformation` / `GetSystemTimes` / `K32GetPerformanceInfo`
+//!   background worker, icon extraction, and Quit / Force Quit actions.
+
+mod layout;
+mod sampler;
+mod scene;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use mako_chrome::{ChromeAction, ChromeAnimation, WindowCapabilities, WindowChromeState};
+use mako_ui::motion::SmoothScroller;
+use mako_ui::widgets::chrome::Lights;
+use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
+use shell_core::activity::{
+    ActivityPreferences, ActivitySnapshot, ActivityTab, ColumnId, DisplayRow, HistorySample,
+    ProcessEntry, ProcessFilter, RefreshInterval, SystemSummary, TelemetryHistory,
+    build_visible_rows,
+};
+use shell_core::i18n::{activity_strings_in, fill};
+use shell_core::{
+    ActivityStrings, Appearance, DockConfig, IconBitmap, Language, MonitorMetrics, ScreenRect,
+    set_active_language,
+};
+use shell_ipc::ActivityMessage;
+use shell_ports::{FontSourcePort, PortError, SystemFonts};
+
+use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::glass_button::ButtonPhysics;
+use crate::app_kit::glass_segmented::PillGlide;
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
+use crate::app_window::{WinModifiers, WindowButtonKind, vk, windows_apps_use_dark_theme};
+use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
+use crate::finder_fonts::Win32FontSource;
+use crate::finder_ipc::ActivityIpcServer;
+use crate::settings::dock_config_path;
+use crate::settings_window::{
+    AppWindowSpec, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
+};
+use crate::system_ui_language;
+
+use self::layout::{
+    ButtonKey, Hit, Layout, LayoutInput, MenuAction, MenuRow, PopupMenu, ROW_H,
+};
+use self::sampler::{
+    ActivitySampler, QuitOutcome, SamplerUpdate, force_quit_process, quit_process_graceful,
+    reveal_process_in_explorer,
+};
+use self::scene::{RenderView, Scene};
+
+const DEFAULT_SIZE: (f32, f32) = (1060.0, 660.0);
+const PRESENT_ATTEMPTS: u8 = 3;
+const WHEEL_STEP: f32 = 72.0;
+const STATUS_DURATION: Duration = Duration::from_secs(4);
+const VK_C: u16 = b'C' as u16;
+const VK_F: u16 = b'F' as u16;
+const VK_I: u16 = b'I' as u16;
+const VK_R: u16 = b'R' as u16;
+const VK_1: u16 = b'1' as u16;
+const VK_2: u16 = b'2' as u16;
+
+/// `%APPDATA%\MakoShell\activity.json`: persisted tab, filter, columns, refresh cadence, and bounds.
+pub fn default_activity_prefs_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("MakoShell").join("activity.json")
+}
+
+fn load_preferences(path: &Path) -> ActivityPreferences {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| ActivityPreferences::from_json(&s))
+        .unwrap_or_default()
+}
+
+fn save_preferences(path: &Path, prefs: &ActivityPreferences) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Some(json) = prefs.to_json_pretty() {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn load_appearance() -> Appearance {
+    DockConfig::load_or_create(&dock_config_path())
+        .map(|cfg| cfg.appearance())
+        .unwrap_or_default()
+}
+
+fn resolve_language(appearance: Appearance) -> Language {
+    let resolved = appearance.menu_bar.language.resolve(system_ui_language());
+    set_active_language(resolved);
+    resolved
+}
+
+fn opening_rect(
+    stored: Option<(i32, i32, i32, i32)>,
+    work_areas: &[ScreenRect],
+    primary: MonitorMetrics,
+) -> ScreenRect {
+    if let Some((x, y, width, height)) = stored {
+        let reachable = work_areas.iter().any(|area| {
+            let across = (x + width).min(area.x + area.width) - x.max(area.x);
+            let down = (y + 48).min(area.y + area.height) - y.max(area.y);
+            across >= 160 && down >= 24
+        });
+        if reachable && width >= 640 && height >= 420 {
+            return ScreenRect::new(x, y, width, height);
+        }
+    }
+    let area = primary.work_area;
+    let width = ((DEFAULT_SIZE.0 * primary.dpi_scale).round() as i32).min(area.width - 24);
+    let height = ((DEFAULT_SIZE.1 * primary.dpi_scale).round() as i32).min(area.height - 24);
+    ScreenRect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColumnDrag {
+    column: ColumnId,
+    start_x: f32,
+    start_width_dips: f32,
+}
+
+#[derive(Clone, Debug)]
+struct StatusBanner {
+    text: String,
+    expires_at: Instant,
+}
+
+/// Runs the native Mako Activity Monitor window until closed.
+pub fn run_activity_app() -> Result<(), PortError> {
+    let prefs_path = default_activity_prefs_path();
+    let prefs = load_preferences(&prefs_path);
+    let appearance = load_appearance();
+    let lang = resolve_language(appearance);
+    let os_dark = windows_apps_use_dark_theme();
+    let dark = appearance.interface.dark(os_dark);
+
+    let monitors = all_monitors_metrics();
+    let work_areas: Vec<ScreenRect> = monitors.iter().map(|m| m.metrics.work_area).collect();
+    let primary = pointer_monitor_metrics();
+    let rect = opening_rect(prefs.window_rect, &work_areas, primary);
+
+    let fonts = Win32FontSource.load_ui_fonts();
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let (sample_tx, sample_rx) = mpsc::channel();
+
+    let mut window = SettingsWindow::create_app(AppWindowSpec::ACTIVITY, rect, dark, true)?;
+    let (w, h, scale) = window.client_size_and_dpi();
+
+    let mut app = ActivityApp::new(
+        prefs_path,
+        prefs,
+        appearance,
+        lang,
+        os_dark,
+        fonts,
+        w,
+        h,
+        scale,
+        ipc_rx,
+        sample_rx,
+    );
+
+    loop {
+        let server = ActivityIpcServer::start(ipc_tx.clone(), window.wake_handle());
+        let sampler = ActivitySampler::start(
+            app.prefs.refresh,
+            sample_tx.clone(),
+            window.wake_handle(),
+        );
+        app.sampler = Some(sampler);
+
+        let opening = !window.is_visible();
+        if !opening {
+            window.focus_and_restore();
+        }
+        app.focused = opening || window.is_active();
+        app.paint(&mut window);
+        window.run_event_loop(&mut app);
+
+        app.sampler = None;
+        drop(server);
+
+        if app.closing || !window.has_glass_backdrop() || app.present_failures < PRESENT_ATTEMPTS {
+            app.persist_preferences(&window);
+            return Ok(());
+        }
+        let rect = window.window_rect();
+        drop(window);
+        window = SettingsWindow::create_app(AppWindowSpec::ACTIVITY, rect, app.host_dark, false)?;
+        app.present_failures = 0;
+        app.dirty = true;
+    }
+}
+
+struct ActivityApp {
+    prefs_path: PathBuf,
+    prefs: ActivityPreferences,
+    prefs_dirty: bool,
+    appearance: Appearance,
+    lang: Language,
+    os_dark: bool,
+    host_dark: bool,
+    focused: bool,
+    minimized: bool,
+    closing: bool,
+    present_failures: u8,
+
+    width: u32,
+    height: u32,
+    scale: f32,
+    frame: Vec<u32>,
+    dirty: bool,
+    scene: Scene,
+    layout: Layout,
+
+    ipc_rx: Receiver<ActivityMessage>,
+    sample_rx: Receiver<SamplerUpdate>,
+    sampler: Option<ActivitySampler>,
+
+    processes: Vec<ProcessEntry>,
+    summary: SystemSummary,
+    history: TelemetryHistory,
+    icons: HashMap<String, IconBitmap>,
+    visible_rows: Vec<DisplayRow>,
+    collapsed_pids: HashSet<u32>,
+    sampled_once: bool,
+
+    selected_pid: Option<u32>,
+    hovered: Option<Hit>,
+    pressed: Option<Hit>,
+    keyboard_focus: Option<Hit>,
+    search: TextField,
+    search_focused: bool,
+    column_drag: Option<ColumnDrag>,
+
+    quit_dialog_pid: Option<u32>,
+    inspect_pid: Option<u32>,
+    popup_menu: Option<PopupMenu>,
+    status: Option<StatusBanner>,
+
+    chrome_state: WindowChromeState,
+    chrome_anim: ChromeAnimation,
+    tab_glide: PillGlide<ActivityTab>,
+    buttons: ButtonPhysics<ButtonKey>,
+    scroller: SmoothScroller,
+    last_anim_tick: Option<Instant>,
+}
+
+impl ActivityApp {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        prefs_path: PathBuf,
+        mut prefs: ActivityPreferences,
+        appearance: Appearance,
+        lang: Language,
+        os_dark: bool,
+        fonts: SystemFonts,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ipc_rx: Receiver<ActivityMessage>,
+        sample_rx: Receiver<SamplerUpdate>,
+    ) -> Self {
+        prefs.sanitize();
+        let dark = appearance.interface.dark(os_dark);
+        let layout = Layout::compute(LayoutInput {
+            width,
+            height,
+            scale,
+            prefs: &prefs,
+            rows: &[],
+            scroll: 0.0,
+            search_non_empty: false,
+            has_status_banner: false,
+            quit_dialog_protected: None,
+            inspect_children: None,
+            popup_menu: None,
+        });
+        let mut tab_glide = PillGlide::default();
+        tab_glide.aim(prefs.tab, layout.tab_rect(prefs.tab));
+
+        Self {
+            prefs_path,
+            prefs,
+            prefs_dirty: false,
+            appearance,
+            lang,
+            os_dark,
+            host_dark: dark,
+            focused: true,
+            minimized: false,
+            closing: false,
+            present_failures: 0,
+            width,
+            height,
+            scale,
+            frame: vec![0; (width.max(1) as usize) * (height.max(1) as usize)],
+            dirty: true,
+            scene: Scene::new(&fonts),
+            layout,
+            ipc_rx,
+            sample_rx,
+            sampler: None,
+            processes: Vec::new(),
+            summary: SystemSummary::default(),
+            history: TelemetryHistory::default(),
+            icons: HashMap::new(),
+            visible_rows: Vec::new(),
+            collapsed_pids: HashSet::new(),
+            sampled_once: false,
+            selected_pid: None,
+            hovered: None,
+            pressed: None,
+            keyboard_focus: None,
+            search: TextField::new("", 80),
+            search_focused: false,
+            column_drag: None,
+            quit_dialog_pid: None,
+            inspect_pid: None,
+            popup_menu: None,
+            status: None,
+            chrome_state: WindowChromeState::new(WindowCapabilities::STANDARD),
+            chrome_anim: ChromeAnimation::default(),
+            tab_glide,
+            buttons: ButtonPhysics::default(),
+            scroller: SmoothScroller::default(),
+            last_anim_tick: None,
+        }
+    }
+
+    fn strings(&self) -> &'static ActivityStrings {
+        activity_strings_in(self.lang)
+    }
+
+    fn persist_preferences(&mut self, window: &SettingsWindow) {
+        if !window.is_minimized() && !window.is_maximized() {
+            let r = window.window_rect();
+            if r.width >= 640 && r.height >= 420 {
+                self.prefs.window_rect = Some((r.x, r.y, r.width, r.height));
+            }
+        }
+        save_preferences(&self.prefs_path, &self.prefs);
+        self.prefs_dirty = false;
+    }
+
+    fn rebuild_rows(&mut self) {
+        let sort = self.prefs.sort_for(self.prefs.tab);
+        self.visible_rows = build_visible_rows(
+            &self.processes,
+            self.prefs.filter,
+            self.search.text(),
+            sort,
+            &self.collapsed_pids,
+        );
+        if let Some(pid) = self.selected_pid
+            && !self
+                .visible_rows
+                .iter()
+                .any(|r| self.processes.get(r.index).is_some_and(|p| p.pid == pid))
+        {
+            self.selected_pid = None;
+        }
+        self.recompute_layout();
+    }
+
+    fn inspect_children(&self) -> Option<Vec<u32>> {
+        let pid = self.inspect_pid?;
+        let mut children: Vec<u32> = self
+            .processes
+            .iter()
+            .filter(|p| p.parent_pid == pid && p.pid != pid)
+            .map(|p| p.pid)
+            .collect();
+        children.sort_unstable();
+        Some(children)
+    }
+
+    fn recompute_layout(&mut self) {
+        let quit_protected = self.quit_dialog_pid.map(|pid| {
+            self.processes
+                .iter()
+                .find(|p| p.pid == pid)
+                .is_some_and(ProcessEntry::is_kernel_pseudo)
+        });
+        let children = self.inspect_children();
+        self.layout = Layout::compute(LayoutInput {
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            prefs: &self.prefs,
+            rows: &self.visible_rows,
+            scroll: self.scroller.offset(),
+            search_non_empty: !self.search.is_empty(),
+            has_status_banner: self.status.is_some(),
+            quit_dialog_protected: quit_protected,
+            inspect_children: children.as_deref(),
+            popup_menu: self.popup_menu.as_ref(),
+        });
+        let content_h = self.visible_rows.len() as f32 * (ROW_H * self.scale).round();
+        self.scroller
+            .set_bounds(content_h, self.layout.table_viewport.height);
+        self.tab_glide
+            .aim(self.prefs.tab, self.layout.tab_rect(self.prefs.tab));
+    }
+
+    fn set_status(&mut self, text: String) {
+        self.status = Some(StatusBanner {
+            text,
+            expires_at: Instant::now() + STATUS_DURATION,
+        });
+        self.recompute_layout();
+        self.dirty = true;
+    }
+
+    fn selected_process(&self) -> Option<&ProcessEntry> {
+        let pid = self.selected_pid?;
+        self.processes.iter().find(|p| p.pid == pid)
+    }
+
+    fn select_tab(&mut self, tab: ActivityTab) {
+        if !tab.is_ready() {
+            self.set_status(self.strings().not_available_yet.to_string());
+            return;
+        }
+        if self.prefs.tab == tab {
+            return;
+        }
+        self.prefs.tab = tab;
+        self.prefs_dirty = true;
+        self.popup_menu = None;
+        self.hovered = None;
+        self.pressed = None;
+        self.scroller.jump_to(0.0);
+        self.rebuild_rows();
+        self.tab_glide.aim(tab, self.layout.tab_rect(tab));
+        self.dirty = true;
+    }
+
+    fn apply_snapshot(&mut self, snapshot: ActivitySnapshot, new_icons: Vec<(String, IconBitmap)>) {
+        self.sampled_once = true;
+        self.summary = snapshot.summary;
+        self.processes = snapshot.processes;
+        self.history.push(HistorySample {
+            cpu_system_pct: self.summary.cpu_system_pct,
+            cpu_user_pct: self.summary.cpu_user_pct,
+            memory_pressure_pct: self.summary.memory_pressure_pct,
+        });
+        for (k, bmp) in new_icons {
+            self.icons.insert(k, bmp);
+        }
+        if let Some(ref banner) = self.status
+            && Instant::now() >= banner.expires_at
+        {
+            self.status = None;
+        }
+        self.rebuild_rows();
+        self.dirty = true;
+    }
+
+    fn drain_background(&mut self, window: &mut SettingsWindow) {
+        let mut latest_snap = None;
+        let mut collected_icons = Vec::new();
+        while let Ok(update) = self.sample_rx.try_recv() {
+            latest_snap = Some(update.snapshot);
+            collected_icons.extend(update.new_icons);
+        }
+        if let Some(snap) = latest_snap {
+            self.apply_snapshot(snap, collected_icons);
+        }
+
+        let mut messages = Vec::new();
+        while let Ok(msg) = self.ipc_rx.try_recv() {
+            messages.push(msg);
+        }
+        for msg in messages {
+            self.apply_ipc_message(msg, Some(window));
+        }
+    }
+
+    fn apply_ipc_message(
+        &mut self,
+        msg: ActivityMessage,
+        mut window: Option<&mut SettingsWindow>,
+    ) -> bool {
+        match msg {
+            ActivityMessage::Focus => {
+                if let Some(w) = window.as_deref_mut() {
+                    w.focus_and_restore();
+                }
+                true
+            }
+            ActivityMessage::ShowTab { tab } => {
+                self.select_tab(tab);
+                if let Some(w) = window.as_deref_mut() {
+                    w.focus_and_restore();
+                }
+                true
+            }
+            ActivityMessage::AppearanceChanged { appearance } => {
+                self.appearance = appearance;
+                self.lang = resolve_language(appearance);
+                let dark = appearance.interface.dark(self.os_dark);
+                if dark != self.host_dark {
+                    self.host_dark = dark;
+                    if let Some(w) = window.as_deref_mut() {
+                        w.set_dark_mode(dark);
+                    }
+                }
+                if let Some(w) = window {
+                    w.set_glass(appearance.glass, dark);
+                }
+                self.dirty = true;
+                false
+            }
+        }
+    }
+
+    fn needs_animation(&self) -> bool {
+        self.chrome_anim.is_animating()
+            || self.tab_glide.is_moving()
+            || self.buttons.is_moving()
+            || self.scroller.is_animating()
+    }
+
+    fn step_animations(&mut self, now: Instant) -> bool {
+        let dt = self
+            .last_anim_tick
+            .map_or(1.0 / 120.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+        self.last_anim_tick = Some(now);
+
+        let mut moved = false;
+        if self.chrome_anim.is_animating() {
+            self.chrome_anim.step(dt);
+            moved = true;
+        }
+        if self.tab_glide.step(now) {
+            moved = true;
+        }
+        if self.buttons.step(now) {
+            moved = true;
+        }
+        if self.scroller.step(dt) {
+            self.recompute_layout();
+            moved = true;
+        }
+        if !self.needs_animation() {
+            self.last_anim_tick = None;
+        }
+        if moved {
+            self.dirty = true;
+        }
+        moved
+    }
+
+    fn render_frame(&mut self) {
+        let len = (self.width.max(1) as usize) * (self.height.max(1) as usize);
+        if self.frame.len() != len {
+            self.frame.resize(len, 0);
+        }
+        let strings = self.strings();
+        let lights = Lights {
+            state: self.chrome_state,
+            anim: self.chrome_anim.snapshot(),
+        };
+        let view = RenderView {
+            appearance: self.appearance,
+            os_dark: self.os_dark,
+            focused: self.focused,
+            lights,
+            strings,
+            prefs: &self.prefs,
+            processes: &self.processes,
+            summary: &self.summary,
+            history: &self.history,
+            icons: &self.icons,
+            selected_pid: self.selected_pid,
+            hovered: self.hovered,
+            keyboard_focus: self.keyboard_focus,
+            search: &self.search,
+            search_focused: self.search_focused,
+            scroll: self.scroller.offset(),
+            scrollbar_alpha: self.scroller.scrollbar_alpha,
+            status_message: self.status.as_ref().map(|s| s.text.as_str()),
+            tab_pill: self.tab_glide.motion(),
+            buttons: &self.buttons,
+            quit_dialog_pid: self.quit_dialog_pid,
+            inspect_pid: self.inspect_pid,
+            popup_menu: self.popup_menu.as_ref(),
+            sampled_once: self.sampled_once,
+        };
+        self.scene.render(
+            &mut self.frame,
+            self.width as usize,
+            self.height as usize,
+            &self.layout,
+            &view,
+        );
+    }
+
+    fn paint(&mut self, window: &mut SettingsWindow) {
+        if !self.dirty {
+            window.set_animating(self.needs_animation());
+            return;
+        }
+        self.render_frame();
+        let full = ScreenRect::new(0, 0, self.width as i32, self.height as i32);
+        match window.present_rects(self.width, self.height, &self.frame, &[full]) {
+            Ok(()) => {
+                self.present_failures = 0;
+                self.dirty = false;
+            }
+            Err(_) => {
+                self.present_failures = self.present_failures.saturating_add(1);
+                if self.present_failures >= PRESENT_ATTEMPTS {
+                    window.request_close();
+                }
+            }
+        }
+        window.set_animating(self.needs_animation());
+    }
+
+    fn button_key_for(hit: Option<Hit>) -> Option<ButtonKey> {
+        match hit? {
+            Hit::QuitBtn => Some(ButtonKey::Quit),
+            Hit::InspectBtn => Some(ButtonKey::Inspect),
+            Hit::MoreBtn => Some(ButtonKey::More),
+            Hit::QuitDialogCancel => Some(ButtonKey::QuitDialogCancel),
+            Hit::QuitDialogQuit => Some(ButtonKey::QuitDialogQuit),
+            Hit::QuitDialogForce => Some(ButtonKey::QuitDialogForce),
+            Hit::InspectClose => Some(ButtonKey::InspectClose),
+            Hit::InspectCopyPath => Some(ButtonKey::InspectCopyPath),
+            Hit::InspectReveal => Some(ButtonKey::InspectReveal),
+            Hit::InspectQuit => Some(ButtonKey::InspectQuit),
+            _ => None,
+        }
+    }
+
+    fn open_more_menu(&mut self) {
+        let s = self.strings();
+        let has_sel = self.selected_pid.is_some();
+        let sel_proc = self.selected_process();
+        let has_path = sel_proc.and_then(|p| p.exe_path.as_ref()).is_some();
+        let can_quit = sel_proc.is_some_and(|p| !p.is_kernel_pseudo());
+
+        let mut rows = vec![
+            MenuRow::Action {
+                label: s.menu_refresh_now,
+                action: MenuAction::RefreshNow,
+                checked: false,
+                enabled: true,
+                destructive: false,
+            },
+            MenuRow::Separator,
+            MenuRow::Action {
+                label: s.menu_inspect,
+                action: MenuAction::InspectSelected,
+                checked: false,
+                enabled: has_sel,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_quit_process,
+                action: MenuAction::QuitSelected,
+                checked: false,
+                enabled: can_quit,
+                destructive: true,
+            },
+            MenuRow::Action {
+                label: s.menu_copy_pid,
+                action: MenuAction::CopyPid,
+                checked: false,
+                enabled: has_sel,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_copy_path,
+                action: MenuAction::CopyPath,
+                checked: false,
+                enabled: has_path,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_open_location,
+                action: MenuAction::RevealSelected,
+                checked: false,
+                enabled: has_path,
+                destructive: false,
+            },
+            MenuRow::Separator,
+            MenuRow::Section(s.menu_view_section),
+        ];
+
+        for filter in ProcessFilter::ALL {
+            rows.push(MenuRow::Action {
+                label: filter.label(s),
+                action: MenuAction::SetFilter(filter),
+                checked: self.prefs.filter == filter,
+                enabled: true,
+                destructive: false,
+            });
+        }
+        if self.prefs.filter == ProcessFilter::Hierarchical {
+            rows.push(MenuRow::Action {
+                label: s.menu_expand_all,
+                action: MenuAction::ExpandAll,
+                checked: false,
+                enabled: !self.collapsed_pids.is_empty(),
+                destructive: false,
+            });
+            rows.push(MenuRow::Action {
+                label: s.menu_collapse_all,
+                action: MenuAction::CollapseAll,
+                checked: false,
+                enabled: true,
+                destructive: false,
+            });
+        }
+
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Section(s.menu_refresh_section));
+        for refresh in RefreshInterval::ALL {
+            rows.push(MenuRow::Action {
+                label: refresh.label(s),
+                action: MenuAction::SetRefresh(refresh),
+                checked: self.prefs.refresh == refresh,
+                enabled: true,
+                destructive: false,
+            });
+        }
+
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Action {
+            label: s.menu_reset_columns,
+            action: MenuAction::ResetColumnWidths,
+            checked: false,
+            enabled: !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
+            destructive: false,
+        });
+
+        self.popup_menu = Some(PopupMenu {
+            anchor: (self.layout.more_btn.x, self.layout.more_btn.bottom() + 4.0 * self.scale),
+            rows,
+            hovered: None,
+        });
+        self.recompute_layout();
+        self.dirty = true;
+    }
+
+    fn open_row_context_menu(&mut self, x: f32, y: f32) {
+        let s = self.strings();
+        let Some(proc) = self.selected_process() else {
+            return;
+        };
+        let has_path = proc.exe_path.is_some();
+        let can_quit = !proc.is_kernel_pseudo();
+        let rows = vec![
+            MenuRow::Action {
+                label: s.menu_inspect,
+                action: MenuAction::InspectSelected,
+                checked: false,
+                enabled: true,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_quit_process,
+                action: MenuAction::QuitSelected,
+                checked: false,
+                enabled: can_quit,
+                destructive: true,
+            },
+            MenuRow::Separator,
+            MenuRow::Action {
+                label: s.menu_copy_pid,
+                action: MenuAction::CopyPid,
+                checked: false,
+                enabled: true,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_copy_path,
+                action: MenuAction::CopyPath,
+                checked: false,
+                enabled: has_path,
+                destructive: false,
+            },
+            MenuRow::Action {
+                label: s.menu_open_location,
+                action: MenuAction::RevealSelected,
+                checked: false,
+                enabled: has_path,
+                destructive: false,
+            },
+        ];
+        self.popup_menu = Some(PopupMenu {
+            anchor: (x, y),
+            rows,
+            hovered: None,
+        });
+        self.recompute_layout();
+        self.dirty = true;
+    }
+
+    fn open_columns_menu(&mut self, x: f32, y: f32) {
+        let s = self.strings();
+        let mut rows = vec![MenuRow::Section(s.menu_columns_section)];
+        for &col in self.prefs.tab.available_columns() {
+            rows.push(MenuRow::Action {
+                label: col.label(s),
+                action: MenuAction::ToggleColumn(col),
+                checked: self.prefs.is_column_visible(col),
+                enabled: col.can_hide(),
+                destructive: false,
+            });
+        }
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Action {
+            label: s.menu_reset_columns,
+            action: MenuAction::ResetColumnWidths,
+            checked: false,
+            enabled: !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
+            destructive: false,
+        });
+        self.popup_menu = Some(PopupMenu {
+            anchor: (x, y),
+            rows,
+            hovered: None,
+        });
+        self.recompute_layout();
+        self.dirty = true;
+    }
+
+    fn execute_menu_action(&mut self, action: MenuAction) {
+        self.popup_menu = None;
+        match action {
+            MenuAction::InspectSelected => {
+                if let Some(pid) = self.selected_pid {
+                    self.inspect_pid = Some(pid);
+                }
+            }
+            MenuAction::QuitSelected => {
+                if let Some(pid) = self.selected_pid {
+                    self.quit_dialog_pid = Some(pid);
+                }
+            }
+            MenuAction::RevealSelected => {
+                if let Some(path) = self
+                    .selected_process()
+                    .and_then(|p| p.exe_path.as_deref())
+                    .map(str::to_owned)
+                {
+                    reveal_process_in_explorer(&path);
+                }
+            }
+            MenuAction::CopyPid => {
+                if let Some(pid) = self.selected_pid {
+                    let mut cb = SystemClipboard;
+                    cb.set_text(&pid.to_string());
+                    self.set_status(self.strings().status_copied.to_string());
+                }
+            }
+            MenuAction::CopyPath => {
+                if let Some(path) = self
+                    .selected_process()
+                    .and_then(|p| p.exe_path.as_deref())
+                    .map(str::to_owned)
+                {
+                    let mut cb = SystemClipboard;
+                    cb.set_text(&path);
+                    self.set_status(self.strings().status_copied.to_string());
+                }
+            }
+            MenuAction::RefreshNow => {
+                if let Some(ref sampler) = self.sampler {
+                    sampler.refresh_now();
+                }
+            }
+            MenuAction::SetFilter(filter) => {
+                if self.prefs.filter != filter {
+                    self.prefs.filter = filter;
+                    self.prefs_dirty = true;
+                    self.scroller.jump_to(0.0);
+                    self.rebuild_rows();
+                }
+            }
+            MenuAction::SetRefresh(refresh) => {
+                if self.prefs.refresh != refresh {
+                    self.prefs.refresh = refresh;
+                    self.prefs_dirty = true;
+                    if let Some(ref sampler) = self.sampler {
+                        sampler.set_interval(refresh);
+                    }
+                }
+            }
+            MenuAction::ToggleColumn(col) => {
+                if self.prefs.toggle_column(col) {
+                    self.prefs_dirty = true;
+                }
+            }
+            MenuAction::ResetColumnWidths => {
+                self.prefs.column_widths.clear();
+                self.prefs.hidden_columns.clear();
+                self.prefs_dirty = true;
+            }
+            MenuAction::ExpandAll => {
+                self.collapsed_pids.clear();
+                self.rebuild_rows();
+            }
+            MenuAction::CollapseAll => {
+                let parents: HashSet<u32> = self.processes.iter().map(|p| p.parent_pid).collect();
+                self.collapsed_pids = parents;
+                self.rebuild_rows();
+            }
+        }
+        self.recompute_layout();
+        self.dirty = true;
+    }
+
+    fn toggle_disclosure(&mut self, visible_idx: usize) {
+        let Some(row) = self.visible_rows.get(visible_idx) else {
+            return;
+        };
+        if !row.has_children {
+            return;
+        }
+        if let Some(proc) = self.processes.get(row.index) {
+            let pid = proc.pid;
+            if !self.collapsed_pids.remove(&pid) {
+                self.collapsed_pids.insert(pid);
+            }
+            self.rebuild_rows();
+            self.dirty = true;
+        }
+    }
+
+    fn perform_quit(&mut self, force: bool) {
+        let Some(pid) = self.quit_dialog_pid.take() else {
+            return;
+        };
+        let name = self
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("PID {pid}"));
+        let outcome = if force {
+            force_quit_process(pid)
+        } else {
+            match quit_process_graceful(pid) {
+                QuitOutcome::NoWindow => force_quit_process(pid),
+                other => other,
+            }
+        };
+        let s = self.strings();
+        let msg = match outcome {
+            QuitOutcome::QuitSent => fill(s.status_quit_sent, &[&name]),
+            QuitOutcome::ForceClosed => fill(s.status_force_quit_done, &[&name, &pid]),
+            QuitOutcome::Protected => fill(s.quit_dialog_protected, &[&name]),
+            QuitOutcome::AccessDenied => fill(s.status_access_denied, &[&name]),
+            QuitOutcome::NotFound => fill(s.status_not_found, &[&name]),
+            QuitOutcome::NoWindow | QuitOutcome::Failed => fill(s.status_access_denied, &[&name]),
+        };
+        if matches!(outcome, QuitOutcome::ForceClosed | QuitOutcome::QuitSent)
+            && let Some(ref sampler) = self.sampler
+        {
+            sampler.refresh_now();
+        }
+        self.set_status(msg);
+    }
+
+    fn scroll_selected_into_view(&mut self) {
+        let Some(pid) = self.selected_pid else {
+            return;
+        };
+        let Some(idx) = self
+            .visible_rows
+            .iter()
+            .position(|r| self.processes.get(r.index).is_some_and(|p| p.pid == pid))
+        else {
+            return;
+        };
+        let row_h = (ROW_H * self.scale).round();
+        let top = idx as f32 * row_h;
+        let bottom = top + row_h;
+        self.scroller
+            .ensure_visible(top, bottom, self.layout.table_viewport.height);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.visible_rows.is_empty() {
+            return;
+        }
+        let cur = self.selected_pid.and_then(|pid| {
+            self.visible_rows
+                .iter()
+                .position(|r| self.processes.get(r.index).is_some_and(|p| p.pid == pid))
+        });
+        let last = self.visible_rows.len() - 1;
+        let next = match cur {
+            Some(i) => (i as isize + delta).clamp(0, last as isize) as usize,
+            None if delta >= 0 => 0,
+            None => last,
+        };
+        if let Some(proc) = self.processes.get(self.visible_rows[next].index) {
+            self.selected_pid = Some(proc.pid);
+            self.scroll_selected_into_view();
+            self.dirty = true;
+        }
+    }
+
+    fn activate_hit(&mut self, hit: Hit) {
+        match hit {
+            Hit::QuitBtn => {
+                if let Some(pid) = self.selected_pid {
+                    self.quit_dialog_pid = Some(pid);
+                    self.recompute_layout();
+                    self.dirty = true;
+                }
+            }
+            Hit::InspectBtn => {
+                if let Some(pid) = self.selected_pid {
+                    self.inspect_pid = Some(pid);
+                    self.recompute_layout();
+                    self.dirty = true;
+                }
+            }
+            Hit::MoreBtn => {
+                if self.popup_menu.is_some() {
+                    self.popup_menu = None;
+                    self.recompute_layout();
+                    self.dirty = true;
+                } else {
+                    self.open_more_menu();
+                }
+            }
+            Hit::Tab(tab) => self.select_tab(tab),
+            Hit::SearchField => {
+                self.search_focused = true;
+                self.keyboard_focus = Some(Hit::SearchField);
+                self.dirty = true;
+            }
+            Hit::SearchClear => {
+                self.search.set_text("");
+                self.rebuild_rows();
+                self.dirty = true;
+            }
+            Hit::ColumnHeader(col) => {
+                let next = self.prefs.sort_for(self.prefs.tab).clicked(col);
+                *self.prefs.sort_mut(self.prefs.tab) = next;
+                self.prefs_dirty = true;
+                self.rebuild_rows();
+                self.dirty = true;
+            }
+            Hit::ColumnResize(_) => {}
+            Hit::Disclosure(vidx) => self.toggle_disclosure(vidx),
+            Hit::Row(vidx) => {
+                if let Some(row) = self.visible_rows.get(vidx)
+                    && let Some(proc) = self.processes.get(row.index)
+                {
+                    self.selected_pid = Some(proc.pid);
+                    self.search_focused = false;
+                    self.keyboard_focus = Some(Hit::Row(vidx));
+                    self.dirty = true;
+                }
+            }
+            Hit::QuitDialogCancel => {
+                self.quit_dialog_pid = None;
+                self.recompute_layout();
+                self.dirty = true;
+            }
+            Hit::QuitDialogQuit => self.perform_quit(false),
+            Hit::QuitDialogForce => self.perform_quit(true),
+            Hit::InspectClose => {
+                self.inspect_pid = None;
+                self.recompute_layout();
+                self.dirty = true;
+            }
+            Hit::InspectCopyPath => {
+                if let Some(pid) = self.inspect_pid
+                    && let Some(path) = self
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.exe_path.as_deref())
+                        .map(str::to_owned)
+                {
+                    let mut cb = SystemClipboard;
+                    cb.set_text(&path);
+                    self.set_status(self.strings().status_copied.to_string());
+                }
+            }
+            Hit::InspectReveal => {
+                if let Some(pid) = self.inspect_pid
+                    && let Some(path) = self
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.exe_path.as_deref())
+                        .map(str::to_owned)
+                {
+                    reveal_process_in_explorer(&path);
+                }
+            }
+            Hit::InspectQuit => {
+                if let Some(pid) = self.inspect_pid
+                    && self
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .is_some_and(|p| !p.is_kernel_pseudo())
+                {
+                    self.quit_dialog_pid = Some(pid);
+                    self.recompute_layout();
+                    self.dirty = true;
+                }
+            }
+            Hit::InspectChild(cpid) => {
+                self.inspect_pid = Some(cpid);
+                self.selected_pid = Some(cpid);
+                self.recompute_layout();
+                self.dirty = true;
+            }
+            Hit::MenuItem(idx) => {
+                let action = self.popup_menu.as_ref().and_then(|pm| match pm.rows.get(idx) {
+                    Some(MenuRow::Action {
+                        action,
+                        enabled: true,
+                        ..
+                    }) => Some(*action),
+                    _ => None,
+                });
+                if let Some(action) = action {
+                    self.execute_menu_action(action);
+                }
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, key: u16, mods: WinModifiers) {
+        // Escape closes overlays top-down, then clears search.
+        if key == vk::ESCAPE {
+            if self.popup_menu.is_some() {
+                self.popup_menu = None;
+                self.recompute_layout();
+                self.dirty = true;
+            } else if self.quit_dialog_pid.is_some() {
+                self.quit_dialog_pid = None;
+                self.recompute_layout();
+                self.dirty = true;
+            } else if self.inspect_pid.is_some() {
+                self.inspect_pid = None;
+                self.recompute_layout();
+                self.dirty = true;
+            } else if self.search_focused || !self.search.is_empty() {
+                self.search_focused = false;
+                self.search.set_text("");
+                self.rebuild_rows();
+                self.dirty = true;
+            }
+            return;
+        }
+
+        // Modal Quit dialog keyboard shortcuts.
+        if self.quit_dialog_pid.is_some() {
+            if key == vk::ENTER {
+                self.perform_quit(false);
+            }
+            return;
+        }
+
+        // Search text field consumes typing/navigation when focused.
+        if self.search_focused {
+            if key == vk::DOWN {
+                self.search_focused = false;
+                self.move_selection(1);
+                return;
+            }
+            if key == vk::TAB {
+                self.search_focused = false;
+                self.step_focus(mods.shift);
+                return;
+            }
+            let mut cb = SystemClipboard;
+            match self
+                .search
+                .key(to_ui_key(key), to_ui_modifiers(mods), &mut cb)
+            {
+                FieldEvent::Edited => {
+                    self.scroller.jump_to(0.0);
+                    self.rebuild_rows();
+                    self.dirty = true;
+                    return;
+                }
+                FieldEvent::Moved | FieldEvent::Kept => {
+                    self.dirty = true;
+                    return;
+                }
+                FieldEvent::Ignored => {}
+            }
+        }
+
+        // Global shortcuts.
+        if mods.ctrl && !mods.alt {
+            match key {
+                VK_F => {
+                    self.search_focused = true;
+                    self.search.select_all();
+                    self.keyboard_focus = Some(Hit::SearchField);
+                    self.dirty = true;
+                    return;
+                }
+                VK_R => {
+                    if let Some(ref sampler) = self.sampler {
+                        sampler.refresh_now();
+                    }
+                    return;
+                }
+                VK_I => {
+                    if let Some(pid) = self.selected_pid {
+                        self.inspect_pid = Some(pid);
+                        self.recompute_layout();
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                VK_C => {
+                    if let Some(pid) = self.selected_pid {
+                        let mut cb = SystemClipboard;
+                        cb.set_text(&pid.to_string());
+                        self.set_status(self.strings().status_copied.to_string());
+                    }
+                    return;
+                }
+                VK_1 => {
+                    self.select_tab(ActivityTab::Cpu);
+                    return;
+                }
+                VK_2 => {
+                    self.select_tab(ActivityTab::Memory);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key == vk::F5 {
+            if let Some(ref sampler) = self.sampler {
+                sampler.refresh_now();
+            }
+            return;
+        }
+
+        if mods.alt && matches!(key, vk::LEFT | vk::RIGHT) {
+            let delta = if key == vk::RIGHT { 1 } else { -1 };
+            self.select_tab(self.prefs.tab.step_ready(delta));
+            return;
+        }
+
+        match key {
+            vk::TAB => self.step_focus(mods.shift),
+            vk::UP => self.move_selection(-1),
+            vk::DOWN => self.move_selection(1),
+            vk::PAGE_UP => {
+                let page = (self.layout.table_viewport.height / (ROW_H * self.scale)).floor() as isize;
+                self.move_selection(-page.max(1));
+            }
+            vk::PAGE_DOWN => {
+                let page = (self.layout.table_viewport.height / (ROW_H * self.scale)).floor() as isize;
+                self.move_selection(page.max(1));
+            }
+            vk::HOME => self.move_selection(isize::MIN / 2),
+            vk::END => self.move_selection(isize::MAX / 2),
+            vk::LEFT | vk::RIGHT => {
+                if matches!(self.keyboard_focus, Some(Hit::Tab(_))) {
+                    let delta = if key == vk::RIGHT { 1 } else { -1 };
+                    let next = self.prefs.tab.step_ready(delta);
+                    self.select_tab(next);
+                    self.keyboard_focus = Some(Hit::Tab(next));
+                } else if self.prefs.filter == ProcessFilter::Hierarchical
+                    && let Some(pid) = self.selected_pid
+                {
+                    if key == vk::LEFT {
+                        self.collapsed_pids.insert(pid);
+                    } else {
+                        self.collapsed_pids.remove(&pid);
+                    }
+                    self.rebuild_rows();
+                    self.dirty = true;
+                }
+            }
+            vk::DELETE => {
+                if let Some(pid) = self.selected_pid {
+                    self.quit_dialog_pid = Some(pid);
+                    self.recompute_layout();
+                    self.dirty = true;
+                }
+            }
+            vk::ENTER | vk::SPACE => {
+                if let Some(focus) = self.keyboard_focus {
+                    if let Some(bk) = Self::button_key_for(Some(focus)) {
+                        self.buttons.kick(bk);
+                    }
+                    match focus {
+                        Hit::Row(_) if key == vk::ENTER => {
+                            if let Some(pid) = self.selected_pid {
+                                self.inspect_pid = Some(pid);
+                                self.recompute_layout();
+                                self.dirty = true;
+                            }
+                        }
+                        other => self.activate_hit(other),
+                    }
+                } else if key == vk::ENTER
+                    && let Some(pid) = self.selected_pid
+                {
+                    self.inspect_pid = Some(pid);
+                    self.recompute_layout();
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_focus(&mut self, reverse: bool) {
+        let controls = self.layout.focus_ring_controls(self.selected_pid.is_some());
+        if controls.is_empty() {
+            return;
+        }
+        let cur = self
+            .keyboard_focus
+            .and_then(|f| controls.iter().position(|&c| c == f));
+        let next = match (cur, reverse) {
+            (Some(i), false) => (i + 1) % controls.len(),
+            (Some(i), true) => (i + controls.len() - 1) % controls.len(),
+            (None, false) => 0,
+            (None, true) => controls.len() - 1,
+        };
+        let target = controls[next];
+        self.keyboard_focus = Some(target);
+        self.search_focused = target == Hit::SearchField;
+        if matches!(target, Hit::Row(_)) && self.selected_pid.is_none() {
+            self.move_selection(1);
+        }
+        self.dirty = true;
+    }
+}
+
+impl SettingsWindowHandler for ActivityApp {
+    fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool {
+        self.layout.is_toolbar_drag_area(local_x, local_y)
+    }
+
+    fn window_button_at(&self, x: f32, y: f32) -> Option<WindowButtonKind> {
+        self.layout.lights.hit_button(x, y).map(|btn| match btn {
+            mako_chrome::TrafficLightKind::Close => WindowButtonKind::Close,
+            mako_chrome::TrafficLightKind::Minimize => WindowButtonKind::Minimize,
+            mako_chrome::TrafficLightKind::Maximize => WindowButtonKind::Maximize,
+        })
+    }
+
+    fn cursor_shape(&self) -> WinCursor {
+        if self.column_drag.is_some() || matches!(self.hovered, Some(Hit::ColumnResize(_))) {
+            return WinCursor::ResizeEw;
+        }
+        if matches!(self.hovered, Some(Hit::SearchField)) {
+            return WinCursor::Text;
+        }
+        WinCursor::Arrow
+    }
+
+    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+        match event {
+            SettingsWindowEvent::WorkerWake => {
+                self.drain_background(window);
+                self.paint(window);
+            }
+            SettingsWindowEvent::AnimationTick => {
+                if self.step_animations(Instant::now()) {
+                    self.paint(window);
+                } else {
+                    window.set_animating(false);
+                }
+            }
+            SettingsWindowEvent::PaintRequested => {
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::Resized {
+                width,
+                height,
+                dpi_scale,
+            } => {
+                let min_now = window.is_minimized();
+                if min_now != self.minimized {
+                    self.minimized = min_now;
+                    if let Some(ref sampler) = self.sampler {
+                        sampler.set_paused(min_now);
+                    }
+                }
+                if width > 0 && height > 0 {
+                    self.width = width;
+                    self.height = height;
+                    self.scale = dpi_scale;
+                    self.recompute_layout();
+                    self.dirty = true;
+                    self.paint(window);
+                }
+            }
+            SettingsWindowEvent::MoveFinished => {
+                self.persist_preferences(window);
+            }
+            SettingsWindowEvent::FocusChanged(focused) => {
+                self.focused = focused;
+                if self.chrome_state.on_focus_changed(focused) {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
+                if !focused {
+                    self.column_drag = None;
+                    self.pressed = None;
+                    self.buttons.set_pressed(None);
+                    self.tab_glide.set_held(false);
+                    if self.chrome_state.on_pointer_leave() {
+                        self.chrome_anim.sync_targets(&self.chrome_state);
+                    }
+                }
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::SystemThemeChanged(os_dark) => {
+                self.os_dark = os_dark;
+                let dark = self.appearance.interface.dark(os_dark);
+                if dark != self.host_dark {
+                    self.host_dark = dark;
+                    window.set_dark_mode(dark);
+                    window.set_glass(self.appearance.glass, dark);
+                }
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::MouseMove { x, y, .. } => {
+                if let Some(drag) = self.column_drag {
+                    let delta_dips = (x - drag.start_x) / self.scale.max(0.5);
+                    self.prefs
+                        .set_column_width(drag.column, drag.start_width_dips + delta_dips);
+                    self.prefs_dirty = true;
+                    self.recompute_layout();
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                if self.chrome_state.on_pointer_move(&self.layout.lights, x, y) {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.dirty = true;
+                }
+
+                let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+                if let Some(ref mut pm) = self.popup_menu {
+                    let next_hover = match hit {
+                        Some(Hit::MenuItem(i)) => Some(i),
+                        _ => None,
+                    };
+                    if pm.hovered != next_hover {
+                        pm.hovered = next_hover;
+                        self.dirty = true;
+                    }
+                }
+                if hit != self.hovered {
+                    self.hovered = hit;
+                    let enabled_btn = match hit {
+                        Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none() => None,
+                        other => Self::button_key_for(other),
+                    };
+                    self.buttons.set_hovered(enabled_btn);
+                    self.dirty = true;
+                }
+                self.paint(window);
+            }
+            SettingsWindowEvent::MouseLeave => {
+                if self.chrome_state.on_pointer_leave() {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.dirty = true;
+                }
+                if self.hovered.is_some() {
+                    self.hovered = None;
+                    self.buttons.set_hovered(None);
+                    self.dirty = true;
+                }
+                if let Some(ref mut pm) = self.popup_menu
+                    && pm.hovered.take().is_some()
+                {
+                    self.dirty = true;
+                }
+                self.paint(window);
+            }
+            SettingsWindowEvent::CaptureLost => {
+                self.column_drag = None;
+                self.pressed = None;
+                self.buttons.set_pressed(None);
+                self.tab_glide.set_held(false);
+                if self.chrome_state.on_pointer_leave() {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::MouseDown {
+                x,
+                y,
+                button,
+                mods,
+            } => {
+                // Right click: context menu on table rows or column picker on table header.
+                if button == 2 {
+                    self.popup_menu = None;
+                    if self.quit_dialog_pid.is_none() && self.inspect_pid.is_none() {
+                        if self.layout.table_header.contains(x, y) {
+                            self.open_columns_menu(x, y);
+                        } else if let Some(Hit::Row(vidx) | Hit::Disclosure(vidx)) =
+                            self.layout.hit_test(x, y, None)
+                        {
+                            self.activate_hit(Hit::Row(vidx));
+                            self.open_row_context_menu(x, y);
+                        }
+                    }
+                    self.paint(window);
+                    return;
+                }
+                if button != 0 {
+                    return;
+                }
+
+                // Traffic lights press.
+                if self.layout.lights.hit_button(x, y).is_some() {
+                    if self.chrome_state.on_pointer_down(&self.layout.lights, x, y) {
+                        self.chrome_anim.sync_targets(&self.chrome_state);
+                    }
+                    window.capture_pointer();
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+
+                // Clicking outside an open popup menu dismisses it cleanly.
+                if self.popup_menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_))) {
+                    self.popup_menu = None;
+                    self.recompute_layout();
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                // Start column resize drag with pointer capture.
+                if let Some(Hit::ColumnResize(col)) = hit {
+                    self.column_drag = Some(ColumnDrag {
+                        column: col,
+                        start_x: x,
+                        start_width_dips: self.prefs.column_width(col),
+                    });
+                    window.capture_pointer();
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                // Immediate row selection & search field focus on mouse down (macOS feel).
+                match hit {
+                    Some(Hit::Row(vidx)) => {
+                        self.activate_hit(Hit::Row(vidx));
+                        self.pressed = hit;
+                    }
+                    Some(Hit::SearchField) => {
+                        self.search_focused = true;
+                        self.keyboard_focus = Some(Hit::SearchField);
+                        let style = FieldStyle {
+                            face: mako_ui::text::FontFace::Regular,
+                            size_px: (mako_ui::tokens::Typography::CAPTION * self.scale).round(),
+                            text: 0,
+                            placeholder: 0,
+                            selection: 0,
+                            caret: 0,
+                        };
+                        let idx = self.search.index_at(
+                            &mut self.scene.text,
+                            self.layout.search_text,
+                            x,
+                            &style,
+                        );
+                        self.search.move_to(idx, mods.shift);
+                        self.pressed = hit;
+                    }
+                    Some(Hit::Tab(tab)) if tab.is_ready() => {
+                        self.tab_glide.set_held(true);
+                        self.pressed = hit;
+                        window.capture_pointer();
+                    }
+                    other => {
+                        self.search_focused = false;
+                        self.pressed = other;
+                        if let Some(bk) = Self::button_key_for(other) {
+                            let enabled = !matches!(
+                                other,
+                                Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none()
+                            );
+                            if enabled {
+                                self.buttons.set_pressed(Some(bk));
+                                window.capture_pointer();
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::MouseUp { x, y, button, .. } => {
+                if button != 0 {
+                    return;
+                }
+                if self.column_drag.take().is_some() {
+                    window.release_pointer();
+                    if self.prefs_dirty {
+                        self.persist_preferences(window);
+                    }
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                if self.chrome_state.is_capturing() {
+                    let update = self.chrome_state.on_pointer_up(&self.layout.lights, x, y);
+                    if update.dirty {
+                        self.chrome_anim.sync_targets(&self.chrome_state);
+                    }
+                    window.release_pointer();
+                    match update.action {
+                        Some(ChromeAction::Close) => {
+                            self.closing = true;
+                            window.request_close();
+                        }
+                        Some(ChromeAction::Minimize) => window.minimize(),
+                        Some(ChromeAction::ToggleMaximize) => window.toggle_maximize(),
+                        None => {}
+                    }
+                    self.dirty = true;
+                    self.paint(window);
+                    return;
+                }
+
+                let released_on = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+                let pressed = self.pressed.take();
+                self.buttons.set_pressed(None);
+                self.tab_glide.set_held(false);
+                window.release_pointer();
+
+                // Press-and-release on the same control activates; releasing elsewhere cancels.
+                if let (Some(p), Some(r)) = (pressed, released_on)
+                    && p == r
+                    && !matches!(p, Hit::Row(_) | Hit::SearchField)
+                {
+                    self.activate_hit(r);
+                    if self.prefs_dirty {
+                        self.persist_preferences(window);
+                    }
+                }
+                self.dirty = true;
+                self.paint(window);
+            }
+            SettingsWindowEvent::DoubleClick { x, y, .. } => {
+                if self.popup_menu.is_some()
+                    || self.quit_dialog_pid.is_some()
+                    || self.inspect_pid.is_some()
+                {
+                    return;
+                }
+                if let Some(Hit::Row(vidx)) = self.layout.hit_test(x, y, None) {
+                    self.activate_hit(Hit::Row(vidx));
+                    if let Some(pid) = self.selected_pid {
+                        self.inspect_pid = Some(pid);
+                        self.recompute_layout();
+                        self.dirty = true;
+                        self.paint(window);
+                    }
+                }
+            }
+            SettingsWindowEvent::Wheel { x, y, delta_y, .. } => {
+                if self.column_drag.is_some()
+                    || self.popup_menu.is_some()
+                    || self.quit_dialog_pid.is_some()
+                    || self.inspect_pid.is_some()
+                {
+                    return;
+                }
+                if self.layout.table_viewport.contains(x, y) && self.layout.max_scroll > 0.0 {
+                    let step = -delta_y * WHEEL_STEP * self.scale;
+                    self.scroller.scroll_by(step);
+                    self.recompute_layout();
+                    self.dirty = true;
+                    self.paint(window);
+                }
+            }
+            SettingsWindowEvent::KeyDown { vk: key, mods } => {
+                self.handle_key_down(key, mods);
+                if self.prefs_dirty {
+                    self.persist_preferences(window);
+                }
+                self.paint(window);
+            }
+            SettingsWindowEvent::Char(ch) => {
+                if self.search_focused
+                    && self.quit_dialog_pid.is_none()
+                    && self.inspect_pid.is_none()
+                    && self.search.char(ch) == FieldEvent::Edited
+                {
+                    self.scroller.jump_to(0.0);
+                    self.rebuild_rows();
+                    self.dirty = true;
+                    self.paint(window);
+                }
+            }
+            SettingsWindowEvent::CloseRequested | SettingsWindowEvent::SmokeTimeout => {
+                self.closing = true;
+                self.persist_preferences(window);
+                window.request_close();
+            }
+            SettingsWindowEvent::WallpaperChanged => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_core::InterfaceTheme;
+    use shell_core::activity::ProcessKind;
+
+    fn mock_snapshot() -> ActivitySnapshot {
+        let mut procs = vec![
+            ProcessEntry {
+                pid: 4,
+                parent_pid: 0,
+                create_time: 1,
+                name: "System".into(),
+                exe_path: None,
+                user: "SYSTEM".into(),
+                kind: ProcessKind::System,
+                has_window: false,
+                is_current_user: false,
+                cpu_percent: 4.8,
+                cpu_time_secs: 14.0 * 3600.0 + 27.0 * 60.0 + 20.04,
+                threads: 312,
+                handles: 4820,
+                wake_ups_per_sec: 1458,
+                memory_private_bytes: 18 * 1024 * 1024,
+                memory_commit_bytes: 24 * 1024 * 1024,
+                memory_shared_bytes: 6 * 1024 * 1024,
+                memory_peak_bytes: 30 * 1024 * 1024,
+                read_bytes: 180 * 1024 * 1024,
+                write_bytes: 95 * 1024 * 1024,
+                base_priority: 8,
+                session_id: 0,
+            },
+            ProcessEntry {
+                pid: 1024,
+                parent_pid: 4,
+                create_time: 100,
+                name: "mako-shell.exe".into(),
+                exe_path: Some(r"C:\Program Files\Mako\mako-shell.exe".into()),
+                user: "Daniel".into(),
+                kind: ProcessKind::X64,
+                has_window: true,
+                is_current_user: true,
+                cpu_percent: 12.4,
+                cpu_time_secs: 35.0 * 60.0 + 12.40,
+                threads: 28,
+                handles: 642,
+                wake_ups_per_sec: 325,
+                memory_private_bytes: 142 * 1024 * 1024,
+                memory_commit_bytes: 196 * 1024 * 1024,
+                memory_shared_bytes: 48 * 1024 * 1024,
+                memory_peak_bytes: 180 * 1024 * 1024,
+                read_bytes: 42 * 1024 * 1024,
+                write_bytes: 12 * 1024 * 1024,
+                base_priority: 8,
+                session_id: 1,
+            },
+            ProcessEntry {
+                pid: 2048,
+                parent_pid: 1024,
+                create_time: 200,
+                name: "mako-finder.exe".into(),
+                exe_path: Some(r"C:\Program Files\Mako\mako-finder.exe".into()),
+                user: "Daniel".into(),
+                kind: ProcessKind::X64,
+                has_window: true,
+                is_current_user: true,
+                cpu_percent: 3.2,
+                cpu_time_secs: 4.0 * 60.0 + 18.10,
+                threads: 14,
+                handles: 280,
+                wake_ups_per_sec: 92,
+                memory_private_bytes: 84 * 1024 * 1024,
+                memory_commit_bytes: 112 * 1024 * 1024,
+                memory_shared_bytes: 22 * 1024 * 1024,
+                memory_peak_bytes: 96 * 1024 * 1024,
+                read_bytes: 14 * 1024 * 1024,
+                write_bytes: 4 * 1024 * 1024,
+                base_priority: 8,
+                session_id: 1,
+            },
+            ProcessEntry {
+                pid: 3072,
+                parent_pid: 1024,
+                create_time: 300,
+                name: "mako-activity.exe".into(),
+                exe_path: Some(r"C:\Program Files\Mako\mako-activity.exe".into()),
+                user: "Daniel".into(),
+                kind: ProcessKind::X64,
+                has_window: true,
+                is_current_user: true,
+                cpu_percent: 1.9,
+                cpu_time_secs: 2.26,
+                threads: 10,
+                handles: 194,
+                wake_ups_per_sec: 14,
+                memory_private_bytes: 58 * 1024 * 1024,
+                memory_commit_bytes: 72 * 1024 * 1024,
+                memory_shared_bytes: 18 * 1024 * 1024,
+                memory_peak_bytes: 64 * 1024 * 1024,
+                read_bytes: 6 * 1024 * 1024,
+                write_bytes: 1024 * 1024,
+                base_priority: 8,
+                session_id: 1,
+            },
+            ProcessEntry {
+                pid: 4096,
+                parent_pid: 4,
+                create_time: 400,
+                name: "Code.exe".into(),
+                exe_path: Some(r"C:\Apps\VSCode\Code.exe".into()),
+                user: "Daniel".into(),
+                kind: ProcessKind::X64,
+                has_window: true,
+                is_current_user: true,
+                cpu_percent: 18.7,
+                cpu_time_secs: 6.0 * 3600.0 + 18.0 * 60.0 + 4.16,
+                threads: 46,
+                handles: 1210,
+                wake_ups_per_sec: 410,
+                memory_private_bytes: 1_280 * 1024 * 1024,
+                memory_commit_bytes: 1_640 * 1024 * 1024,
+                memory_shared_bytes: 210 * 1024 * 1024,
+                memory_peak_bytes: 1_520 * 1024 * 1024,
+                read_bytes: 420 * 1024 * 1024,
+                write_bytes: 190 * 1024 * 1024,
+                base_priority: 8,
+                session_id: 1,
+            },
+        ];
+        // Add extra background processes so the table fills the viewport realistically.
+        for i in 0..18 {
+            procs.push(ProcessEntry {
+                pid: 5000 + i,
+                parent_pid: 4,
+                create_time: 500 + u64::from(i),
+                name: format!("svchost-worker-{i:02}.exe"),
+                exe_path: None,
+                user: if i % 3 == 0 {
+                    "LOCAL SERVICE".into()
+                } else {
+                    "Daniel".into()
+                },
+                kind: ProcessKind::X64,
+                has_window: false,
+                is_current_user: i % 3 != 0,
+                cpu_percent: (1.5 - i as f32 * 0.06).max(0.0),
+                cpu_time_secs: 120.0 + f64::from(i) * 37.2,
+                threads: 6 + (i % 7),
+                handles: 90 + i * 17,
+                wake_ups_per_sec: u64::from(12 + i * 5),
+                memory_private_bytes: (24 + u64::from(i) * 9) * 1024 * 1024,
+                memory_commit_bytes: (32 + u64::from(i) * 11) * 1024 * 1024,
+                memory_shared_bytes: 8 * 1024 * 1024,
+                memory_peak_bytes: (40 + u64::from(i) * 10) * 1024 * 1024,
+                read_bytes: 1024 * 1024,
+                write_bytes: 512 * 1024,
+                base_priority: 8,
+                session_id: 1,
+            });
+        }
+        ActivitySnapshot {
+            processes: procs,
+            summary: SystemSummary {
+                cpu_system_pct: 14.25,
+                cpu_user_pct: 24.60,
+                cpu_idle_pct: 61.15,
+                total_threads: 5_509,
+                total_processes: 312,
+                total_handles: 142_880,
+                logical_cpus: 16,
+                physical_memory_bytes: 32 * 1024 * 1024 * 1024,
+                memory_used_bytes: 17_400 * 1024 * 1024,
+                memory_cached_bytes: 6_200 * 1024 * 1024,
+                swap_used_bytes: 1_240 * 1024 * 1024,
+                app_memory_bytes: 13_600 * 1024 * 1024,
+                wired_memory_bytes: 3_800 * 1024 * 1024,
+                commit_total_bytes: 21_500 * 1024 * 1024,
+                commit_limit_bytes: 38 * 1024 * 1024 * 1024,
+                memory_pressure_pct: 55.0,
+            },
+        }
+    }
+
+    fn test_app(width: u32, height: u32, scale: f32, dark: bool) -> ActivityApp {
+        let (_ipc_tx, ipc_rx) = mpsc::channel();
+        let (_s_tx, sample_rx) = mpsc::channel();
+        let appearance = Appearance {
+            interface: if dark {
+                InterfaceTheme::Dark
+            } else {
+                InterfaceTheme::Light
+            },
+            ..Appearance::default()
+        };
+        let fonts = Win32FontSource.load_ui_fonts();
+        let mut app = ActivityApp::new(
+            std::env::temp_dir().join("mako-activity-test.json"),
+            ActivityPreferences::default(),
+            appearance,
+            Language::EnUs,
+            dark,
+            fonts,
+            width,
+            height,
+            scale,
+            ipc_rx,
+            sample_rx,
+        );
+        let snap = mock_snapshot();
+        // Seed a realistic 48-point telemetry wave for graph verification.
+        for i in 0..48 {
+            let t = i as f32 * 0.28;
+            app.history.push(HistorySample {
+                cpu_system_pct: (11.0 + (t * 0.7).sin() * 5.0 + (t * 1.9).cos() * 2.0).clamp(4.0, 28.0),
+                cpu_user_pct: (22.0 + (t * 0.5).cos() * 11.0 + (t * 1.3).sin() * 6.0).clamp(8.0, 48.0),
+                memory_pressure_pct: (50.0 + (t * 0.4).sin() * 9.0).clamp(25.0, 75.0),
+            });
+        }
+        app.apply_snapshot(snap, Vec::new());
+        app
+    }
+
+    #[test]
+    fn tab_switch_animates_and_settles_to_zero_idle() {
+        let mut app = test_app(1060, 660, 1.0, false);
+        assert!(!app.needs_animation(), "rest state requests zero frames");
+
+        app.select_tab(ActivityTab::Memory);
+        assert!(app.needs_animation(), "tab pill glides on springs");
+
+        let mut now = Instant::now();
+        let mut frames = 0;
+        while app.needs_animation() {
+            now += Duration::from_millis(8);
+            app.step_animations(now);
+            frames += 1;
+            assert!(frames < 300, "springs must settle quickly");
+        }
+        assert!(!app.needs_animation(), "0% GPU at idle after settling");
+        assert!(!app.step_animations(now + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn unavailable_tabs_never_activate_and_report_status() {
+        let mut app = test_app(1060, 660, 1.0, false);
+        app.select_tab(ActivityTab::Network);
+        assert_eq!(app.prefs.tab, ActivityTab::Cpu);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.text.as_str()),
+            Some(app.strings().not_available_yet)
+        );
+    }
+
+    #[test]
+    fn keyboard_navigation_search_inspect_and_quit_flow_work() {
+        let mut app = test_app(1060, 660, 1.0, true);
+        let none = WinModifiers::default();
+        let ctrl = WinModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        // Arrow down selects first row (highest CPU = Code.exe PID 4096).
+        app.handle_key_down(vk::DOWN, none);
+        assert_eq!(app.selected_pid, Some(4096));
+
+        // Ctrl+I opens Inspector sheet; Escape closes it.
+        app.handle_key_down(VK_I, ctrl);
+        assert_eq!(app.inspect_pid, Some(4096));
+        app.handle_key_down(vk::ESCAPE, none);
+        assert_eq!(app.inspect_pid, None);
+
+        // Delete opens Quit confirmation; Escape dismisses it.
+        app.handle_key_down(vk::DELETE, none);
+        assert_eq!(app.quit_dialog_pid, Some(4096));
+        app.handle_key_down(vk::ESCAPE, none);
+        assert_eq!(app.quit_dialog_pid, None);
+
+        // Ctrl+F focuses search and typing narrows the list to mako-finder.
+        app.handle_key_down(VK_F, ctrl);
+        assert!(app.search_focused);
+        for ch in "finder".chars() {
+            app.search.char(ch);
+        }
+        app.rebuild_rows();
+        assert_eq!(app.visible_rows.len(), 1);
+        assert_eq!(app.processes[app.visible_rows[0].index].pid, 2048);
+    }
+
+    #[test]
+    fn hierarchical_expand_collapse_and_column_toggle_work() {
+        let mut app = test_app(1060, 660, 1.0, false);
+        app.execute_menu_action(MenuAction::SetFilter(ProcessFilter::Hierarchical));
+        let expanded_count = app.visible_rows.len();
+
+        // Collapse PID 1024 (mako-shell, which has 2 children: finder & activity).
+        let shell_row = app
+            .visible_rows
+            .iter()
+            .position(|r| app.processes[r.index].pid == 1024)
+            .unwrap();
+        app.toggle_disclosure(shell_row);
+        assert_eq!(app.visible_rows.len(), expanded_count - 2);
+
+        app.execute_menu_action(MenuAction::ExpandAll);
+        assert_eq!(app.visible_rows.len(), expanded_count);
+
+        // Hiding Handles removes it from visible columns; ProcessName cannot be hidden.
+        let before_cols = app.layout.columns.len();
+        app.execute_menu_action(MenuAction::ToggleColumn(ColumnId::Handles));
+        assert_eq!(app.layout.columns.len(), before_cols - 1);
+        app.execute_menu_action(MenuAction::ToggleColumn(ColumnId::ProcessName));
+        assert_eq!(app.layout.columns.len(), before_cols - 1);
+    }
+
+    /// Renders offscreen PNG snapshots for visual verification across Light, Dark, 2x DPI,
+    /// Memory tab, Hierarchical + Inspect sheet, and Quit dialog.
+    ///
+    /// Run with:
+    /// `$env:MAKO_ACTIVITY_SNAPSHOT_DIR = "$env:TEMP\mako-activity-snap"; cargo test -p platform-windows activity_snapshot -- --ignored`
+    #[test]
+    #[ignore]
+    fn activity_snapshot() {
+        let dir = std::env::var_os("MAKO_ACTIVITY_SNAPSHOT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("mako-activity-snap"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_shot = |name: &str, app: &mut ActivityApp| {
+            app.render_frame();
+            let (w, h) = (app.width, app.height);
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for &px in &app.frame {
+                rgb.push(((px >> 16) & 0xFF) as u8);
+                rgb.push(((px >> 8) & 0xFF) as u8);
+                rgb.push((px & 0xFF) as u8);
+            }
+            std::fs::write(
+                dir.join(format!("activity-{name}.png")),
+                crate::test_png::encode_png(w, h, &rgb),
+            )
+            .unwrap();
+        };
+
+        // 1. Light CPU (selected row + hover)
+        let mut light_cpu = test_app(1060, 660, 1.0, false);
+        light_cpu.selected_pid = Some(1024);
+        light_cpu.hovered = Some(Hit::Row(0));
+        write_shot("light-cpu", &mut light_cpu);
+
+        // 2. Dark CPU
+        let mut dark_cpu = test_app(1060, 660, 1.0, true);
+        dark_cpu.selected_pid = Some(4096);
+        write_shot("dark-cpu", &mut dark_cpu);
+
+        // 3. Dark Memory tab
+        let mut dark_mem = test_app(1060, 660, 1.0, true);
+        dark_mem.select_tab(ActivityTab::Memory);
+        let mut now = Instant::now();
+        while dark_mem.needs_animation() {
+            now += Duration::from_millis(8);
+            dark_mem.step_animations(now);
+        }
+        dark_mem.selected_pid = Some(4096);
+        write_shot("dark-memory", &mut dark_mem);
+
+        // 4. Light Hierarchical + Process Inspector `(i)` sheet
+        let mut light_inspect = test_app(1060, 660, 1.0, false);
+        light_inspect.execute_menu_action(MenuAction::SetFilter(ProcessFilter::Hierarchical));
+        light_inspect.selected_pid = Some(1024);
+        light_inspect.inspect_pid = Some(1024);
+        light_inspect.recompute_layout();
+        write_shot("light-inspect", &mut light_inspect);
+
+        // 5. Dark Quit / Force Quit confirmation dialog
+        let mut dark_quit = test_app(1060, 660, 1.0, true);
+        dark_quit.selected_pid = Some(4096);
+        dark_quit.quit_dialog_pid = Some(4096);
+        dark_quit.recompute_layout();
+        write_shot("dark-quit-dialog", &mut dark_quit);
+
+        // 6. Light 2x DPI (HiDPI crispness check)
+        let mut light_2x = test_app(2120, 1320, 2.0, false);
+        light_2x.selected_pid = Some(1024);
+        light_2x.open_more_menu();
+        write_shot("light-2x-menu", &mut light_2x);
+    }
+}
