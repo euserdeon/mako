@@ -727,6 +727,26 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     desktop_servers: "Connected servers",
     desktop_reveal: "Show the desktop on wallpaper click",
     desktop_reveal_hint: "The windows move out of the way; click again for them",
+    // Default Apps pane.
+    defaults: "Default Apps",
+    defaults_file_manager: "File Manager",
+    defaults_finder_win_e: "Replace Win+E with Finder",
+    defaults_finder_win_e_hint: "Open Mako Finder instead of File Explorer when pressing Win+E",
+    defaults_finder_mako_folders: "Open Mako folders in Finder",
+    defaults_finder_mako_folders_hint: "Desktop, Stacks and Spotlight open folders in Finder instead of Explorer",
+    defaults_finder_system: "Default Windows folder handler",
+    defaults_finder_system_hint: "Other apps open folders in Finder (per-user, falls back to Explorer)",
+    defaults_activity_section: "Activity Monitor",
+    defaults_activity_shortcut: "Replace Ctrl+Shift+Esc",
+    defaults_activity_shortcut_hint: "Open Mako Activity Monitor instead of Windows Task Manager",
+    defaults_activity_system: "Replace Windows Task Manager",
+    defaults_activity_system_hint: "Redirect taskmgr.exe system-wide (requires administrator approval)",
+    defaults_shell_section: "Windows Shell Replacements",
+    defaults_reset_section: "Recovery",
+    defaults_restore_windows: "Restore Windows defaults",
+    defaults_restore_windows_hint: "Turn off Explorer and Task Manager overrides without quitting Mako",
+    defaults_restore_button: "Restore",
+    defaults_binary_missing: "App executable was not found next to Mako",
 };
 
 /// Finder.

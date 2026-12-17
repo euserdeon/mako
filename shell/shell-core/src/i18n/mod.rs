@@ -453,6 +453,26 @@ catalog! {
         desktop_servers,
         desktop_reveal,
         desktop_reveal_hint,
+        // Default Apps pane.
+        defaults,
+        defaults_file_manager,
+        defaults_finder_win_e,
+        defaults_finder_win_e_hint,
+        defaults_finder_mako_folders,
+        defaults_finder_mako_folders_hint,
+        defaults_finder_system,
+        defaults_finder_system_hint,
+        defaults_activity_section,
+        defaults_activity_shortcut,
+        defaults_activity_shortcut_hint,
+        defaults_activity_system,
+        defaults_activity_system_hint,
+        defaults_shell_section,
+        defaults_reset_section,
+        defaults_restore_windows,
+        defaults_restore_windows_hint,
+        defaults_restore_button,
+        defaults_binary_missing,
     }
 }
 
