@@ -407,13 +407,14 @@ pub(crate) fn extract_tray_icon_bitmap(
 
 /// The icons of Mako's own that are in it: Finder's and the launcher's.
 fn own_icon(app_id: &str, desired_size: u32) -> Option<IconBitmap> {
-    if app_id.eq_ignore_ascii_case("mako-finder") {
-        Some(generate_mako_finder_icon(desired_size.max(96)))
+    let icon = if app_id.eq_ignore_ascii_case("mako-finder") {
+        crate::menu_bar_icons::finder_icon()
     } else if app_id.eq_ignore_ascii_case("mako-launcher") {
-        Some(crate::menu_bar_icons::launcher_icon())
+        crate::menu_bar_icons::launcher_icon()
     } else {
-        None
-    }
+        return None;
+    };
+    Some(downscale_area_premul(icon, desired_size.max(96)))
 }
 
 fn extract_best_icon_standalone(
@@ -868,86 +869,6 @@ pub(crate) fn hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
     }
 
     Some(IconBitmap::new(w as u32, h as u32, pixels))
-}
-
-/// Crisp high-DPI macOS-inspired Finder squircle icon for the Mako Dock.
-fn generate_mako_finder_icon(size: u32) -> IconBitmap {
-    let size = size.clamp(48, 256);
-    let s = size as f32;
-    let half = s * 0.44;
-    let rad = s * 0.20;
-    let half_vec = tidal_glass::math::Vec2::new(half, half);
-    let center = s * 0.5;
-    let mut pixels = vec![0u32; (size * size) as usize];
-
-    let seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let pax = px - ax;
-        let pay = py - ay;
-        let bax = bx - ax;
-        let bay = by - ay;
-        let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
-        let dx = pax - bax * h;
-        let dy = pay - bay * h;
-        (dx * dx + dy * dy).sqrt()
-    };
-
-    for y in 0..size {
-        let fy = y as f32 + 0.5;
-        let vt = (fy / s).clamp(0.0, 1.0);
-        let l = [
-            0.28 + (0.10 - 0.28) * vt,
-            0.68 + (0.44 - 0.68) * vt,
-            1.0 + (0.94 - 1.0) * vt,
-        ];
-        let r_side = [
-            0.96 + (0.82 - 0.96) * vt,
-            0.98 + (0.89 - 0.98) * vt,
-            1.0 + (0.98 - 1.0) * vt,
-        ];
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let d = tidal_glass::math::sdf_continuous_rect(
-                tidal_glass::math::Vec2::new(fx - center, fy - center),
-                half_vec,
-                rad,
-            );
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov <= 1e-3 {
-                continue;
-            }
-            let nx = (fx - center) / half;
-            let ny = (fy - center) / half;
-            let split_x =
-                -0.02 - 0.14 * (1.0 - ny * ny).max(0.0) + if ny > 0.18 { 0.10 } else { 0.0 };
-            let t_side = ((nx - split_x) * (s * 0.25) + 0.5).clamp(0.0, 1.0);
-            let mut rgb = [
-                l[0] + (r_side[0] - l[0]) * t_side,
-                l[1] + (r_side[1] - l[1]) * t_side,
-                l[2] + (r_side[2] - l[2]) * t_side,
-            ];
-            let eye_l = seg(nx, ny, -0.36, -0.26, -0.36, -0.08) - 0.055;
-            let eye_r = seg(nx, ny, 0.36, -0.26, 0.36, -0.08) - 0.055;
-            let smile_r = (nx * nx + (ny - 0.02).powi(2)).sqrt();
-            let smile = if ny > 0.20 && nx.abs() < 0.46 {
-                (smile_r - 0.46).abs() - 0.048
-            } else {
-                1.0
-            };
-            let d_feat = eye_l.min(eye_r).min(smile) * half;
-            let f_cov = (0.5 - d_feat).clamp(0.0, 1.0) * 0.85;
-            if f_cov > 1e-3 {
-                rgb[0] = rgb[0] * (1.0 - f_cov) + 0.08 * f_cov;
-                rgb[1] = rgb[1] * (1.0 - f_cov) + 0.22 * f_cov;
-                rgb[2] = rgb[2] * (1.0 - f_cov) + 0.48 * f_cov;
-            }
-            let a = (cov * 255.0 + 0.5) as u32;
-            let rc = (rgb[0] * cov * 255.0 + 0.5) as u32;
-            let gc = (rgb[1] * cov * 255.0 + 0.5) as u32;
-            let bc = (rgb[2] * cov * 255.0 + 0.5) as u32;
-            pixels[(y * size + x) as usize] = (a << 24) | (rc << 16) | (gc << 8) | bc;
-        }
-    }
-    IconBitmap::new(size, size, pixels)
 }
 
 /// Crisp high-DPI macOS-inspired frosted metallic/glass wastebasket icon (empty or full).

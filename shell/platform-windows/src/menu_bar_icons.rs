@@ -113,12 +113,23 @@ pub fn mako_logo(dark: bool) -> IconBitmap {
     )
 }
 
-/// The launcher's icon in the Dock: Mako's eyes over the apps. `assets/brand/mako-launcher.svg` on
-/// the tile the other icons have.
+/// How many pixels Finder's and the launcher's icons are across: as many as the Dock ever shows.
+const APP_PX: usize = 256;
+
+/// Premultiplied BGRA of an icon in `assets/brand`, its tile as large as those of the others.
+fn app_icon(bytes: &[u8; APP_PX * APP_PX * 4]) -> IconBitmap {
+    let pixels = bytes.as_chunks::<4>().0.iter().map(|px| u32::from_le_bytes(*px));
+    IconBitmap::new(APP_PX as u32, APP_PX as u32, pixels.collect())
+}
+
+/// Finder's icon: Mako's eyes in a magnifier (`assets/brand/mako-finder.svg`).
+pub(crate) fn finder_icon() -> IconBitmap {
+    app_icon(include_bytes!("brand/finder.bgra"))
+}
+
+/// The launcher's icon: Mako's eyes over the apps (`assets/brand/mako-launcher.svg`).
 pub(crate) fn launcher_icon() -> IconBitmap {
-    const ICON: &[u8; BRAND_PX * BRAND_PX * 4] = include_bytes!("brand/launcher.bgra");
-    let pixels = ICON.as_chunks::<4>().0.iter().map(|px| u32::from_le_bytes(*px));
-    IconBitmap::new(BRAND_PX as u32, BRAND_PX as u32, pixels.collect())
+    app_icon(include_bytes!("brand/launcher.bgra"))
 }
 
 /// Mako's eyes are this much lower than they are wide.
