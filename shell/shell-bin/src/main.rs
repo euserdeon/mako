@@ -52,7 +52,8 @@ mod windows_app {
         all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
-        is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
+        is_autostart_enabled, open_folder_in_explorer, open_shell_target, pointer_monitor,
+        primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
@@ -2003,6 +2004,14 @@ mod windows_app {
                 .present_all(&self.theme, self.battery, &self.network);
         }
 
+        fn open_folder_preferred(&self, path: PathBuf) {
+            if self.appearance.defaults.finder_for_mako_folders {
+                self.open_finder_at(path);
+            } else {
+                open_folder_in_explorer(&path);
+            }
+        }
+
         fn open_finder_at(&self, path: PathBuf) {
             let ipc_mode = if self.theme.mode.is_dark() {
                 IpcThemeMode::Dark
@@ -2062,7 +2071,7 @@ mod windows_app {
                 TopBarEffect::OpenSettings => spawn_open_settings(),
                 TopBarEffect::OpenSettingsPage(page) => spawn_open_settings_page(page),
                 TopBarEffect::OpenFinderAt(path) => {
-                    self.open_finder_at(path);
+                    self.open_folder_preferred(path);
                 }
                 TopBarEffect::LaunchTarget(target) => {
                     if target.eq_ignore_ascii_case("mako-finder.exe") {
@@ -3839,7 +3848,7 @@ mod windows_app {
                     }
                     match outcome {
                         PanelOutcome::OpenFinderFolder(path) => {
-                            self.open_finder_at(PathBuf::from(path));
+                            self.open_folder_preferred(PathBuf::from(path));
                         }
                         PanelOutcome::LaunchApp(path) => {
                             open_shell_target(&path);
@@ -4401,7 +4410,7 @@ mod windows_app {
                                 && let Some(path) =
                                     self.model.stack_by_id(&id).map(|s| PathBuf::from(&s.path))
                             {
-                                self.open_finder_at(path);
+                                self.open_folder_preferred(path);
                             }
                         }
                         ContextMenuAction::StackRemove => {

@@ -94,8 +94,13 @@ pub(super) fn open(path: &Path) {
     run_verb(path, PCWSTR::null());
 }
 
-/// Opens a folder in Mako's Finder, and in Explorer if there is none.
-pub(super) fn open_folder(path: &Path) {
+/// Opens a folder in Mako's Finder when `use_finder` is enabled, otherwise directly in Windows
+/// File Explorer (and falls back to Explorer if `mako-finder.exe` cannot be launched).
+pub(super) fn open_folder(path: &Path, use_finder: bool) {
+    if !use_finder {
+        crate::default_apps::open_folder_in_explorer(path);
+        return;
+    }
     let message = shell_ipc::DockMessage::OpenAt {
         path: path.to_path_buf(),
     };
@@ -109,7 +114,7 @@ pub(super) fn open_folder(path: &Path) {
     let started =
         finder.is_some_and(|finder| std::process::Command::new(finder).arg(path).spawn().is_ok());
     if !started {
-        run_verb(path, w!("open"));
+        crate::default_apps::open_folder_in_explorer(path);
     }
 }
 
