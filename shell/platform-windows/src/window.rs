@@ -955,7 +955,7 @@ impl LayeredDockWindow {
             WS_POPUP,
         )?;
 
-        let dcomp_ctx = DCompContext::for_dock(initial_rect);
+        let dcomp_ctx = DCompContext::for_dock(initial_rect).map(Rc::new);
         let mut gpu_glass = None;
         let mut gpu_glass_error = None;
         let mut dcomp_surface = None;

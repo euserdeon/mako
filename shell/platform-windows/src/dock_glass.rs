@@ -40,6 +40,7 @@ use crate::dock_capture::{
     SharedCrop, intersection,
 };
 use crate::glass_blur::{Backdrop, GlassBlur};
+use crate::gpu::Gpu;
 use crate::glass_menu::gpu::GlassTile;
 use crate::launcher::docks::{Pouring, pouring_on};
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
@@ -945,7 +946,7 @@ pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     target: Option<ID3D11RenderTargetView>,
     surface: DCompWindowSurface,
     program: Program,
@@ -1030,7 +1031,7 @@ impl GpuDockGlass {
         let mut glass = Self {
             capture,
             device: device.clone(),
-            context: ctx.immediate_context().clone(),
+            gpu: ctx.gpu().clone(),
             target: None,
             surface,
             program,
@@ -1074,8 +1075,8 @@ impl GpuDockGlass {
     ) -> Result<()> {
         let size = (canvas.width.max(1) as u32, canvas.height.max(1) as u32);
         if self.canvas_size != size {
-            // SAFETY: Unbind and release the old RTV before ResizeBuffers.
-            unsafe { self.context.OMSetRenderTargets(None, None) };
+            // A turn begins with the old RTV unbound, which is released before ResizeBuffers.
+            drop(self.gpu.turn());
             self.target = None;
             if !self.surface.resize_if_needed(size.0, size.1) {
                 return Err(E_FAIL.into());
@@ -1120,8 +1121,9 @@ impl GpuDockGlass {
         self.constants.hover = self.hover.uniform(self.constants.pill);
         self.constants
             .wear(theme, radius, scale, adaptive, position);
-        self.foreground
-            .update_scene(&self.device, &self.context, overlay);
+        let gpu = self.gpu.clone();
+        let turn = gpu.turn();
+        self.foreground.update_scene(&self.device, &turn, overlay);
         self.present_latest(false)
     }
 
@@ -1220,9 +1222,16 @@ impl GpuDockGlass {
 
     fn present_latest(&mut self, only_new_capture: bool) -> Result<()> {
         let capture = self.capture.take();
+        // All of the frame is one turn, its present too.
+        let gpu = self.gpu.clone();
+        let mut turn = None;
+        let mut draw = |frame: Option<&CaptureFrame>| {
+            let turn = turn.insert(gpu.turn());
+            self.draw(turn, frame)
+        };
         let drawn = match &capture {
-            Some(capture) => capture.with_frame(only_new_capture, |frame| self.draw(frame)),
-            None if !only_new_capture => Some(self.draw(None)),
+            Some(capture) => capture.with_frame(only_new_capture, draw),
+            None if !only_new_capture => Some(draw(None)),
             None => None,
         };
         self.capture = capture;
@@ -1238,7 +1247,7 @@ impl GpuDockGlass {
         Ok(())
     }
 
-    fn draw(&mut self, frame: Option<&CaptureFrame>) -> Result<bool> {
+    fn draw(&mut self, context: &ID3D11DeviceContext, frame: Option<&CaptureFrame>) -> Result<bool> {
         let (much, deviation) = self.blurred();
         let frame = frame.filter(|frame| {
             !intersection(self.canvas, frame.region).is_empty() && frame.cursor != frame.region
@@ -1309,17 +1318,14 @@ impl GpuDockGlass {
             };
             let [across, down] = blur.scale();
             constants.frost = [much, deviation, across, down];
-            Some(blur.of(&self.context, &backdrop, deviation))
+            Some(blur.of(context, &backdrop, deviation))
         });
-        // SAFETY: The Dock owns this immediate context and all bound resources.
+        // SAFETY: The context is this thread's for the frame, and the Dock owns all bound resources.
         unsafe {
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
         }
         let mut measured = None;
         self.adapting = false;
@@ -1327,7 +1333,7 @@ impl GpuDockGlass {
             && let (Some(desktop), Some(Ok(meter))) = (desktop, self.luminance.as_mut())
         {
             let now = Instant::now();
-            if meter.update(&self.context, &self.program, desktop, constants, now) {
+            if meter.update(context, &self.program, desktop, constants, now) {
                 self.uploaded = None;
             }
             constants.appearance[2] = meter.progress(now);
@@ -1339,7 +1345,7 @@ impl GpuDockGlass {
         // SAFETY: The capture lock still covers all reads from the borrowed crop.
         unsafe {
             if self.uploaded != Some(constants) {
-                self.context.UpdateSubresource(
+                context.UpdateSubresource(
                     &self.program.constants,
                     0,
                     None,
@@ -1349,17 +1355,16 @@ impl GpuDockGlass {
                 );
                 self.uploaded = Some(constants);
             }
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: width as f32,
                 Height: height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
-            self.context.PSSetShader(&self.program.pixel, None);
-            self.context.PSSetShaderResources(
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetShaderResources(
                 0,
                 Some(&[
                     desktop.map(|(_, crop)| crop.view.clone()),
@@ -1368,11 +1373,10 @@ impl GpuDockGlass {
                     blurred,
                 ]),
             );
-            self.context.Draw(3, 0);
-            self.context
-                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
-        self.foreground.draw(&self.context, (width, height));
+        self.foreground.draw(context, (width, height));
         Ok(true)
     }
 }
@@ -1865,7 +1869,7 @@ mod tests {
 
     #[test]
     fn gpu_foreground_renders_mipmapped_icons_shadows_dots_and_separator_offscreen() {
-        let Some(ctx) = DCompContext::new() else {
+        let Some(ctx) = crate::dcomp::DCompAlone::new() else {
             return;
         };
         let device = ctx.device();

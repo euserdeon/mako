@@ -80,6 +80,7 @@ use crate::menu_bar_icons::{
 };
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_menu::gpu::{GlassPane, PaneDesktop, PaneLook};
+use crate::gpu::Gpu;
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{LocalClockNow, MonitorWindowContext, resolve_active_apps};
@@ -242,7 +243,7 @@ struct BarCrop {
 struct GpuMenuBarPresenter {
     capture: Option<DockCapture>,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     /// `None` only while the surface is given another size.
     target: Option<ID3D11RenderTargetView>,
     surface: DCompWindowSurface,
@@ -359,7 +360,7 @@ impl GpuMenuBarPresenter {
         Ok(Self {
             capture: None,
             device: device.clone(),
-            context: ctx.immediate_context().clone(),
+            gpu: ctx.gpu().clone(),
             target,
             surface,
             program,
@@ -390,11 +391,9 @@ impl GpuMenuBarPresenter {
         let size = (rect.width.max(1) as u32, rect.height.max(1) as u32);
         // The surface's buffers are only let go of once nothing points to them.
         self.target = None;
-        // SAFETY: This thread's own context.
-        unsafe {
-            self.context.OMSetRenderTargets(None, None);
-            self.context.Flush();
-        }
+        // A turn begins with nothing bound.
+        // SAFETY: This thread's turn.
+        unsafe { self.gpu.turn().Flush() };
         if !self.surface.resize_if_needed(size.0, size.1) {
             return Err(E_FAIL.into());
         }
@@ -477,7 +476,7 @@ impl GpuMenuBarPresenter {
         };
         unsafe {
             let src = source.view.GetResource()?;
-            self.context.CopySubresourceRegion(
+            self.gpu.turn().CopySubresourceRegion(
                 &backdrop.texture.texture,
                 0,
                 0,
@@ -496,12 +495,16 @@ impl GpuMenuBarPresenter {
 
     /// Non-blocking double-buffered async luminance sampler (throttled to 4 Hz, ZERO GPU stall).
     fn poll_luminance(&mut self) -> Option<BackdropLuma> {
+        if !self.luma_unfinished() {
+            return self.last_luma;
+        }
+        let turn = self.gpu.turn();
         let read_idx = 1 - self.luma_write_idx;
         if self.luma_pending[read_idx] {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // `DO_NOT_WAIT` guarantees we NEVER block the UI thread waiting on the GPU!
             let rc = unsafe {
-                self.context.Map(
+                turn.Map(
                     &self.luma_staging[read_idx],
                     0,
                     D3D11_MAP_READ,
@@ -518,7 +521,7 @@ impl GpuMenuBarPresenter {
                         samples[i * 2] = px[0];
                         samples[i * 2 + 1] = px[1];
                     }
-                    self.context.Unmap(&self.luma_staging[read_idx], 0);
+                    turn.Unmap(&self.luma_staging[read_idx], 0);
                 }
                 self.luma_pending[read_idx] = false;
                 samples.sort_by(|a, b| a.total_cmp(b));
@@ -555,7 +558,7 @@ impl GpuMenuBarPresenter {
                 ..Default::default()
             };
             unsafe {
-                self.context.UpdateSubresource(
+                turn.UpdateSubresource(
                     &self.luma_program.constants,
                     0,
                     None,
@@ -563,31 +566,25 @@ impl GpuMenuBarPresenter {
                     0,
                     0,
                 );
-                self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                turn.RSSetViewports(Some(&[D3D11_VIEWPORT {
                     Width: 16.0,
                     Height: 1.0,
                     MaxDepth: 1.0,
                     ..Default::default()
                 }]));
-                self.context
-                    .OMSetRenderTargets(Some(&[Some(self.luma_rtv.clone())]), None);
-                self.context
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                self.context.VSSetShader(&self.luma_program.vertex, None);
-                self.context.PSSetShader(&self.luma_program.pixel, None);
-                self.context
-                    .PSSetConstantBuffers(0, Some(&[Some(self.luma_program.constants.clone())]));
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(self.luma_program.sampler.clone())]));
-                self.context
-                    .PSSetShaderResources(0, Some(&[Some(crop.texture.view.clone())]));
-                self.context.Draw(3, 0);
-                self.context.PSSetShaderResources(0, Some(&[None]));
-                self.context.OMSetRenderTargets(None, None);
-                self.context
-                    .CopyResource(&self.luma_staging[self.luma_write_idx], &self.luma_rt);
+                turn.OMSetRenderTargets(Some(&[Some(self.luma_rtv.clone())]), None);
+                turn.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                turn.VSSetShader(&self.luma_program.vertex, None);
+                turn.PSSetShader(&self.luma_program.pixel, None);
+                turn.PSSetConstantBuffers(0, Some(&[Some(self.luma_program.constants.clone())]));
+                turn.PSSetSamplers(0, Some(&[Some(self.luma_program.sampler.clone())]));
+                turn.PSSetShaderResources(0, Some(&[Some(crop.texture.view.clone())]));
+                turn.Draw(3, 0);
+                turn.PSSetShaderResources(0, Some(&[None]));
+                turn.OMSetRenderTargets(None, None);
+                turn.CopyResource(&self.luma_staging[self.luma_write_idx], &self.luma_rt);
                 // A clear bar presents nothing that would send it on.
-                self.context.Flush();
+                turn.Flush();
             }
             self.luma_pending[self.luma_write_idx] = true;
             self.luma_write_idx = 1 - self.luma_write_idx;
@@ -610,6 +607,7 @@ impl GpuMenuBarPresenter {
         dips: f32,
         scale: f32,
         shown: f32,
+        context: &ID3D11DeviceContext,
     ) -> Option<(ID3D11ShaderResourceView, [f32; 2])> {
         let crop = self.backdrop.as_ref().filter(|crop| !crop.region.is_empty())?;
         if shown <= 0.002 || DockTheme::frost_of(dips) <= 0.0 {
@@ -626,7 +624,7 @@ impl GpuMenuBarPresenter {
             used: if crop.rotation % 2 == 1 { (h, w) } else { (w, h) },
             turn: self.backdrops,
         };
-        Some((blur.of(&self.context, &backdrop, dips * scale), blur.scale()))
+        Some((blur.of(context, &backdrop, dips * scale), blur.scale()))
     }
 
     fn present(
@@ -636,9 +634,12 @@ impl GpuMenuBarPresenter {
         glass: Option<PaneLook<'_>>,
     ) -> Result<()> {
         let target = self.target.clone().ok_or(E_FAIL)?;
+        // All of the frame is one turn, its present too.
+        let gpu = self.gpu.clone();
+        let turn = gpu.turn();
         if let Some(pixels) = fg_pixels {
             unsafe {
-                self.context.UpdateSubresource(
+                turn.UpdateSubresource(
                     &self.overlay.texture,
                     0,
                     None,
@@ -669,7 +670,7 @@ impl GpuMenuBarPresenter {
         }
         let scale = constants.canvas[2];
         let dips = glass.as_ref().map_or(constants.material[0], PaneLook::blur_dips);
-        let wide = self.wide_blur(dips, scale, constants.canvas[3]);
+        let wide = self.wide_blur(dips, scale, constants.canvas[3], &turn);
         if let Some((_, [x, y])) = &wide {
             constants.material[3] = DockTheme::frost_of(dips);
             constants.plate_fx[2] = *x;
@@ -681,7 +682,7 @@ impl GpuMenuBarPresenter {
 
         unsafe {
             if self.uploaded != Some(constants) {
-                self.context.UpdateSubresource(
+                turn.UpdateSubresource(
                     &self.program.constants,
                     0,
                     None,
@@ -691,7 +692,7 @@ impl GpuMenuBarPresenter {
                 );
                 self.uploaded = Some(constants);
             }
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            turn.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.rect.width as f32,
                 Height: self.rect.height as f32,
                 MaxDepth: 1.0,
@@ -705,20 +706,16 @@ impl GpuMenuBarPresenter {
                     sampling: constants.sampling,
                     wide: wide.as_ref().map(|(view, scale)| (view, *scale)),
                 });
-                pane.draw(&self.context, &target, look, seen);
-                self.context.OMSetBlendState(&self.over, None, u32::MAX);
+                pane.draw(&turn, &target, look, seen);
+                turn.OMSetBlendState(&self.over, None, u32::MAX);
             }
-            self.context
-                .OMSetRenderTargets(Some(&[Some(target)]), None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
-            self.context.PSSetShader(&self.program.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
-            self.context.PSSetShaderResources(
+            turn.OMSetRenderTargets(Some(&[Some(target)]), None);
+            turn.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            turn.VSSetShader(&self.program.vertex, None);
+            turn.PSSetShader(&self.program.pixel, None);
+            turn.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            turn.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            turn.PSSetShaderResources(
                 0,
                 Some(&[
                     self.backdrop.as_ref().map(|c| c.texture.view.clone()),
@@ -726,12 +723,12 @@ impl GpuMenuBarPresenter {
                     wide.map(|(view, _)| view),
                 ]),
             );
-            self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None, None, None]));
+            turn.Draw(3, 0);
+            turn.PSSetShaderResources(0, Some(&[None, None, None]));
             if under {
-                self.context.OMSetBlendState(None, None, u32::MAX);
+                turn.OMSetBlendState(None, None, u32::MAX);
             }
-            self.context.OMSetRenderTargets(None, None);
+            turn.OMSetRenderTargets(None, None);
         }
         self.surface.present_gpu()
     }

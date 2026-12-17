@@ -63,6 +63,7 @@ impl Surface {
     ) -> windows::core::Result<()> {
         let (width, height) = self.size;
         debug_assert_eq!(pixels.len(), width * height);
+        let turn = gpu.gpu().turn();
         for part in parts {
             let part = part.intersect(ClipRect::from_size(width, height));
             if part.is_empty() {
@@ -90,7 +91,7 @@ impl Surface {
                     bottom: (offset.y + part.y1 - part.y0) as u32,
                     back: 1,
                 };
-                gpu.immediate_context().UpdateSubresource(
+                turn.UpdateSubresource(
                     &texture,
                     0,
                     Some(&to),

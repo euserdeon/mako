@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, ScreenRect};
@@ -28,6 +28,7 @@ use crate::dock_capture::{
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
+use crate::gpu::Gpu;
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
@@ -744,12 +745,29 @@ fn menu_shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
         .map_err(|error| Error::new(error.code(), error.message()))
 }
 
+/// Whether the driver has what it makes of the glass (`prewarm`), or will not get it ahead.
+static WARM: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Waits until the driver has what it makes of the glass. Were it to make it as a panel is first
+/// drawn, the Dock and all else that shares the device would stand still for that second or more.
+fn wait_until_warm() {
+    prewarm();
+    let (warm, told) = &WARM;
+    let warm = warm.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = told.wait_timeout_while(warm, Duration::from_secs(12), |warm| !*warm);
+}
+
 pub(super) fn prewarm() {
     static START: Once = Once::new();
     START.call_once(|| {
-        let _ = std::thread::Builder::new()
+        let set = || {
+            let (warm, told) = &WARM;
+            *warm.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            told.notify_all();
+        };
+        let started = std::thread::Builder::new()
             .name("mako-menu-shader".into())
-            .spawn(|| {
+            .spawn(move || {
                 // SAFETY: This thread's own priority: it gives way to whatever the user does.
                 let _ =
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
@@ -757,6 +775,7 @@ pub(super) fn prewarm() {
                 crate::glass_blur::prewarm();
                 let started = Instant::now();
                 let drawn = warm_driver();
+                set();
                 crate::probe_dwm_visual::capture_log(&format!(
                     "glass: ready for the first menu after {:.0} ms ({})",
                     started.elapsed().as_secs_f32() * 1000.0,
@@ -767,6 +786,9 @@ pub(super) fn prewarm() {
                     },
                 ));
             });
+        if started.is_err() {
+            set();
+        }
     });
 }
 
@@ -868,7 +890,7 @@ struct MenuCrop {
 pub(crate) struct MenuShader {
     capture: Option<DockCapture>,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     target: ID3D11RenderTargetView,
     surface: DCompWindowSurface,
     program: Program,
@@ -955,6 +977,7 @@ impl MenuShader {
     ) -> Result<Self> {
         let size = (rect.width as u32, rect.height as u32);
         let device = ctx.device();
+        wait_until_warm();
         let (vs, ps) = menu_shaders()?;
         let program = Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)?;
         let overlay = Texture::new(device, size)?;
@@ -972,7 +995,7 @@ impl MenuShader {
         Ok(Self {
             capture,
             device: device.clone(),
-            context: ctx.immediate_context().clone(),
+            gpu: ctx.gpu().clone(),
             target,
             surface,
             program,
@@ -1071,7 +1094,7 @@ impl MenuShader {
         };
         // SAFETY: `place` is within the texture and `pixels` holds that many rows of it.
         unsafe {
-            self.context.UpdateSubresource(
+            self.gpu.turn().UpdateSubresource(
                 &going.texture,
                 0,
                 Some(&place),
@@ -1098,6 +1121,7 @@ impl MenuShader {
         if pixels.len() < size.0 as usize * size.1 as usize {
             return;
         }
+        let turn = self.gpu.turn();
         for part in parts {
             let Some(place) = dirty_rect_to_d3d_box(*part, size) else {
                 continue;
@@ -1105,7 +1129,7 @@ impl MenuShader {
             let from = place.top as usize * size.0 as usize + place.left as usize;
             // SAFETY: `place` is clamped to the surface, and `pixels` holds all of it.
             unsafe {
-                self.context.UpdateSubresource(
+                turn.UpdateSubresource(
                     &self.overlay.texture,
                     0,
                     Some(&place),
@@ -1127,6 +1151,9 @@ impl MenuShader {
     ) -> Result<bool> {
         self.update_backdrop()?;
         self.material = material;
+        // All of the frame is one turn, its present too.
+        let gpu = self.gpu.clone();
+        let turn = gpu.turn();
         if let Some((pixels, dirty)) = pixels {
             let surface_w = self.rect.width.max(0) as u32;
             let surface_h = self.rect.height.max(0) as u32;
@@ -1139,7 +1166,7 @@ impl MenuShader {
                         // SAFETY: `dirty_rect_to_d3d_box` clamps `box_` within `surface_w x surface_h`,
                         // and `pixels` holds the full popup surface (`surface_w * surface_h`).
                         unsafe {
-                            self.context.UpdateSubresource(
+                            turn.UpdateSubresource(
                                 &self.overlay.texture,
                                 0,
                                 Some(&box_),
@@ -1153,7 +1180,7 @@ impl MenuShader {
                 None => {
                     // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
                     unsafe {
-                        self.context.UpdateSubresource(
+                        turn.UpdateSubresource(
                             &self.overlay.texture,
                             0,
                             None,
@@ -1165,7 +1192,7 @@ impl MenuShader {
                 }
             }
         }
-        self.draw();
+        self.draw(&turn);
         if vsync {
             self.surface.present_gpu_vsync()?;
         } else {
@@ -1211,7 +1238,7 @@ impl MenuShader {
             return (None, false);
         };
         if self.ink.is_none() {
-            self.ink = InkMeter::new(&self.device, &self.context).ok();
+            self.ink = InkMeter::new(&self.device).ok();
         }
         let Some(meter) = &mut self.ink else {
             return (None, false);
@@ -1229,7 +1256,7 @@ impl MenuShader {
             crop.rotation as f32,
             1.0,
         ];
-        meter.read(&crop.texture.view, area, place, sampling, self.backdrops)
+        meter.read(&self.gpu.turn(), &crop.texture.view, area, place, sampling, self.backdrops)
     }
 
     /// Has what is behind before the first frame is drawn, waiting up to `most` for it: for a
@@ -1249,7 +1276,9 @@ impl MenuShader {
             {
                 return Ok(false);
             }
-            self.draw();
+            let gpu = self.gpu.clone();
+            let turn = gpu.turn();
+            self.draw(&turn);
             self.surface.present_gpu()?;
             self.backdrop_presents += 1;
         }
@@ -1313,7 +1342,8 @@ impl MenuShader {
         // under its keyed lock; the animation samples the local copy without waiting.
         unsafe {
             let src = source.view.GetResource()?;
-            self.context.CopySubresourceRegion(
+            let turn = self.gpu.turn();
+            turn.CopySubresourceRegion(
                 &backdrop.texture.texture,
                 0,
                 0,
@@ -1323,7 +1353,7 @@ impl MenuShader {
                 0,
                 Some(&region),
             );
-            self.context.Flush();
+            turn.Flush();
         }
         backdrop.region = frame.region;
         backdrop.rotation = frame.rotation;
@@ -1332,7 +1362,7 @@ impl MenuShader {
         Ok(true)
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, context: &ID3D11DeviceContext) {
         let mut material = self.material;
         let cached = self
             .backdrop
@@ -1372,7 +1402,7 @@ impl MenuShader {
                     turn: self.backdrops,
                 };
                 [material.frost[2], material.frost[3]] = blur.scale();
-                Some(blur.of(&self.context, &backdrop, deviation))
+                Some(blur.of(context, &backdrop, deviation))
             });
         if blurred.is_none() {
             material.frost = [0.0; 4];
@@ -1382,10 +1412,10 @@ impl MenuShader {
             material.going[1] = 0.0;
         }
 
-        // SAFETY: The popup uses the immediate context and its private textures on the UI thread.
+        // SAFETY: The context is this thread's for the frame, and the textures are the popup's own.
         unsafe {
             if self.uploaded != Some(material) {
-                self.context.UpdateSubresource(
+                context.UpdateSubresource(
                     &self.program.constants,
                     0,
                     None,
@@ -1395,23 +1425,19 @@ impl MenuShader {
                 );
                 self.uploaded = Some(material);
             }
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.rect.width as f32,
                 Height: self.rect.height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
-            self.context.PSSetShader(&self.program.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
-            self.context.PSSetShaderResources(
+            context.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            context.PSSetShaderResources(
                 0,
                 Some(&[
                     cached.map(|crop| crop.texture.view.clone()),
@@ -1423,22 +1449,21 @@ impl MenuShader {
             let part = self.only_on.zip(self.keeps_to.as_ref());
             if let Some((on, keeps_to)) = part {
                 // What the buffer had is not known.
-                self.context.ClearRenderTargetView(&self.target, &[0.0; 4]);
-                self.context.RSSetScissorRects(Some(&[RECT {
+                context.ClearRenderTargetView(&self.target, &[0.0; 4]);
+                context.RSSetScissorRects(Some(&[RECT {
                     left: on.x,
                     top: on.y,
                     right: on.right(),
                     bottom: on.bottom(),
                 }]));
-                self.context.RSSetState(keeps_to);
+                context.RSSetState(keeps_to);
             }
-            self.context.Draw(3, 0);
+            context.Draw(3, 0);
             if part.is_some() {
-                // The context is shared with whatever else is drawn on this thread.
-                self.context.RSSetState(None);
+                // What else this thread draws in the same turn is to be whole.
+                context.RSSetState(None);
             }
-            self.context
-                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
     }
 }

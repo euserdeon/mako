@@ -1,17 +1,8 @@
-use std::cell::RefCell;
 use std::ffi::c_void;
-use std::rc::{Rc, Weak};
 
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
-};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
@@ -21,68 +12,60 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory2,
-    IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    IDXGISwapChain2,
 };
 use windows::core::Interface;
 
-/// Shared single-thread D3D11 + DirectComposition GPU context reused across the Dock and Context Menu
-/// so opening popups incurs zero device-creation latency (~0.4 ms swapchain bind).
+use crate::gpu::Gpu;
+
+/// What one thread shows its surfaces with: the graphics device all of them share (`Gpu`), and a
+/// composition of its own. Reused across the Dock and its menus, so opening popups incurs zero
+/// device-creation latency (~0.4 ms swapchain bind).
 pub struct DCompContext {
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     factory: IDXGIFactory2,
     dcomp: IDCompositionDevice,
-    _device: ID3D11Device,
+}
+
+/// The same with a device nobody else draws with, for whoever waits for what the GPU makes.
+pub(crate) struct DCompAlone(DCompContext);
+
+impl std::ops::Deref for DCompAlone {
+    type Target = DCompContext;
+
+    fn deref(&self) -> &DCompContext {
+        &self.0
+    }
+}
+
+impl DCompAlone {
+    pub(crate) fn new() -> Option<Self> {
+        DCompContext::with(Gpu::alone(None)?).map(Self)
+    }
+
+    pub(crate) fn immediate_context(&self) -> &ID3D11DeviceContext {
+        self.0.gpu.context_alone()
+    }
 }
 
 impl DCompContext {
     pub(crate) fn dxgi_device(&self) -> windows::core::Result<IDXGIDevice> {
-        self._device.cast()
+        self.device().cast()
     }
 
     pub fn new() -> Option<Self> {
-        Self::on_adapter(None)
+        Self::with(Gpu::shared(None)?)
     }
 
-    /// The one the Docks are drawn with, on the adapter `rect` is shown by. All of them are drawn
-    /// on one thread, and share it: a device of their own costs each 16 threads of the driver's,
-    /// 570 handles and 17 MB.
-    pub(crate) fn for_dock(rect: ScreenRect) -> Option<Rc<Self>> {
-        thread_local! {
-            static SHARED: RefCell<Vec<Weak<DCompContext>>> = const { RefCell::new(Vec::new()) };
-        }
-        let adapter = crate::dock_capture::adapter_for_rect(rect);
-        let wanted = adapter.as_ref().and_then(adapter_id);
-        SHARED.with_borrow_mut(|shared| {
-            shared.retain(|one| one.strong_count() > 0);
-            let there = shared
-                .iter()
-                .filter_map(Weak::upgrade)
-                .find(|one| wanted.is_some() && one.adapter_id() == wanted && one.works());
-            there.or_else(|| {
-                let made = adapter
-                    .and_then(|adapter| Self::on_adapter(Some(&adapter)))
-                    .or_else(Self::new)
-                    .map(Rc::new)?;
-                shared.push(Rc::downgrade(&made));
-                Some(made)
-            })
-        })
-    }
-
-    fn adapter_id(&self) -> Option<(u32, i32)> {
-        // SAFETY: Plain query of a live device.
-        adapter_id(&unsafe { self.dxgi_device().ok()?.GetAdapter() }.ok()?)
-    }
-
-    /// Whether the driver still has it: one that was reset or updated takes its devices along.
-    fn works(&self) -> bool {
-        // SAFETY: Plain query of a live device.
-        unsafe { self._device.GetDeviceRemovedReason() }.is_ok()
+    pub(crate) fn for_dock(rect: ScreenRect) -> Option<Self> {
+        crate::dock_capture::adapter_for_rect(rect)
+            .and_then(|adapter| Self::with(Gpu::shared(Some(&adapter))?))
+            .or_else(Self::new)
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
-        &self._device
+        self.gpu.device()
     }
 
     /// The composition device, for a surface of one's own.
@@ -90,63 +73,27 @@ impl DCompContext {
         &self.dcomp
     }
 
-    pub(crate) fn immediate_context(&self) -> &ID3D11DeviceContext {
-        &self.context
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.gpu
     }
 
+    /// A device of one's own, with its context.
+    #[cfg(test)]
     pub(crate) fn create_hardware(
         adapter: Option<&IDXGIAdapter>,
     ) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-        let levels = [
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-
-        // SAFETY: Creates a hardware BGRA-capable D3D11 device owned by this struct.
-        unsafe {
-            D3D11CreateDevice(
-                adapter,
-                if adapter.is_some() {
-                    D3D_DRIVER_TYPE_UNKNOWN
-                } else {
-                    D3D_DRIVER_TYPE_HARDWARE
-                },
-                windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .ok()?;
-        }
-        Some((device?, context?))
+        let gpu = Gpu::alone(adapter)?;
+        Some((gpu.device().clone(), gpu.context_alone().clone()))
     }
 
-    fn on_adapter(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
-        let (device, context) = Self::create_hardware(adapter)?;
-        let dxgi_device: IDXGIDevice = device.cast().ok()?;
-        if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {
-            // SAFETY: Keep frame queue depth at 1 for minimal input-to-photon latency.
-            let _ = unsafe { dxgi_dev1.SetMaximumFrameLatency(1) };
-        }
-        // SAFETY: Queries parent adapter & DXGI factory for `CreateSwapChainForComposition`.
-        let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    fn with(gpu: Gpu) -> Option<Self> {
+        let dxgi_device: IDXGIDevice = gpu.device().cast().ok()?;
+        let adapter: IDXGIAdapter = gpu.adapter().ok()?;
+        // SAFETY: Queries the DXGI factory for `CreateSwapChainForComposition`.
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.ok()?;
         // SAFETY: Creates DirectComposition device bound to our DXGI device.
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }.ok()?;
-
-        Some(Self {
-            context,
-            factory,
-            dcomp,
-            _device: device,
-        })
+        Some(Self { gpu, factory, dcomp })
     }
 
     /// Creates a native GPU Flip-Model transparent per-pixel-alpha DirectComposition surface
@@ -185,7 +132,7 @@ impl DCompContext {
         // SAFETY: Creates a premultiplied-alpha flip-model swapchain for DirectComposition.
         let swap_chain = unsafe {
             self.factory
-                .CreateSwapChainForComposition(&self._device, &desc, None)
+                .CreateSwapChainForComposition(self.device(), &desc, None)
         }
         .ok()?;
 
@@ -220,7 +167,7 @@ impl DCompContext {
         };
 
         Some(DCompWindowSurface {
-            context: self.context.clone(),
+            gpu: self.gpu.clone(),
             dcomp: self.dcomp.clone(),
             swap_chain,
             _target: target,
@@ -233,16 +180,9 @@ impl DCompContext {
     }
 }
 
-/// Which adapter it is, for as long as Windows runs.
-fn adapter_id(adapter: &IDXGIAdapter) -> Option<(u32, i32)> {
-    // SAFETY: Reads the description of a live adapter.
-    let about = unsafe { adapter.GetDesc() }.ok()?;
-    Some((about.AdapterLuid.LowPart, about.AdapterLuid.HighPart))
-}
-
 /// Per-window DirectComposition Flip-Model surface (`DXGI_FORMAT_B8G8R8A8_UNORM` premultiplied).
 pub struct DCompWindowSurface {
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     dcomp: IDCompositionDevice,
     swap_chain: IDXGISwapChain1,
     _target: IDCompositionTarget,
@@ -315,8 +255,9 @@ impl DCompWindowSurface {
         let Ok(back_buf) = (unsafe { self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) }) else {
             return false;
         };
+        let turn = self.gpu.turn();
         unsafe {
-            self.context.UpdateSubresource(
+            turn.UpdateSubresource(
                 &back_buf,
                 0,
                 None,
@@ -341,24 +282,5 @@ impl Drop for DCompWindowSurface {
                 let _ = CloseHandle(h);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_docks_of_one_adapter_share_a_device_for_as_long_as_one_is_there() {
-        let place = ScreenRect::new(0, 0, 64, 64);
-        let Some(first) = DCompContext::for_dock(place) else {
-            return;
-        };
-        let second = DCompContext::for_dock(place).expect("as the first");
-        assert!(Rc::ptr_eq(&first, &second));
-        let gone = Rc::downgrade(&first);
-        drop((first, second));
-        assert!(gone.upgrade().is_none(), "nothing else holds it");
-        assert!(DCompContext::for_dock(place).is_some(), "and the next one gets another");
     }
 }
