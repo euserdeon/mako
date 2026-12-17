@@ -1135,6 +1135,41 @@ impl Drop for LiftedWindow {
     }
 }
 
+/// How long the layer of the window in front (`Front`) takes to be in the frames.
+const FRONT_READY_AFTER: Duration = Duration::from_millis(34);
+
+/// The window in front, in a live layer of its own over the visual while that is built: what it
+/// covers goes on being seen meanwhile, as it hides the partial frames under it. Without it an app
+/// leaving full screen, which moves its window again and again, left the Dock with the video behind
+/// it for a quarter of a second.
+struct Front {
+    window: LiftedWindow,
+    since: Instant,
+}
+
+impl Front {
+    /// Whether the crop at `region` shows nothing but this window, live.
+    fn hides_the_rest(&self, region: ScreenRect, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= FRONT_READY_AFTER
+            && covers(self.window.place, region)
+    }
+}
+
+fn covers(window: ScreenRect, region: ScreenRect) -> bool {
+    !region.is_empty() && intersection(window, region) == region
+}
+
+/// The window that alone is behind one of the crops at `regions`, of the `windows` that show (front
+/// to back): the first of them over it, and over all of it.
+fn window_in_front(windows: &[(isize, ScreenRect)], regions: &[ScreenRect]) -> Option<isize> {
+    regions.iter().find_map(|region| {
+        let (raw, place) = windows
+            .iter()
+            .find(|(_, place)| !intersection(*place, *region).is_empty())?;
+        covers(*place, *region).then_some(*raw)
+    })
+}
+
 /// Not in the headers: asks for the thumbnail as a visual of the composition tree.
 const DWM_TNP_ENABLE3D: u32 = 0x0400_0000;
 
@@ -1400,6 +1435,7 @@ pub(crate) fn dwm_capture_loop(
     let mut built_with: Vec<isize> = Vec::new();
     let mut catch_up = false;
     let mut catch_ups: u32 = 0;
+    let mut front: Option<Front> = None;
     // The window-animation overlay's frames (`OverlayFeed`): the feed serial last drawn into the
     // crops, its texture opened here, the newest frame seen, the last frame kept over the crops
     // after the feed ended (`keeps_last_feed`) and where the crops last had the overlay.
@@ -1468,7 +1504,7 @@ pub(crate) fn dwm_capture_loop(
             (parked, wgc) = (None, None);
             (last_desktop, held_desktop) = (None, None);
             (held, settle_until) = (None, None);
-            lifted = None;
+            (lifted, front) = (None, None);
             lanes = std::array::from_fn(|_| CropLane::default());
             clocks = Default::default();
             quiet_since = None;
@@ -1527,6 +1563,21 @@ pub(crate) fn dwm_capture_loop(
         {
             told_followed = following.is_some();
             state.drag_followed = told_followed;
+        }
+        if following.is_some()
+            || front.as_ref().is_some_and(|front| {
+                let hwnd = HWND(front.window.raw as *mut c_void);
+                place_on_screen(hwnd).is_none() || window_query::is_cloaked(hwnd)
+            })
+        {
+            // Dragged, or gone: what is under it shows again.
+            front = None;
+        }
+        if let (Some(front), Some(session)) = (&mut front, &wgc)
+            && front.window.follow(session.bounds, Instant::now())
+        {
+            // SAFETY: Commits the layer's new place to DWM.
+            let _ = unsafe { dcomp_dev2.Commit() };
         }
         // While a window is followed the visual is not rebuilt, which would hold the glass still:
         // it is when the window goes back into it.
@@ -1620,6 +1671,42 @@ pub(crate) fn dwm_capture_loop(
                     cx: bounds.width,
                     cy: bounds.height,
                 };
+                // Over the visual before its frames turn partial. With a window to leave out from now
+                // on the crops wait instead: it may be in the frames there are.
+                if need_new_session || desired_excluded != active_excluded {
+                    front = None;
+                } else if following.is_none() && lifted.is_none() {
+                    let regions: Vec<ScreenRect> = requests
+                        .iter()
+                        .filter_map(|request| {
+                            Some(CaptureRegion::new((*request)?, output)?.screen)
+                        })
+                        .collect();
+                    // Nor the strip along the edge that calls a hidden Dock, which nobody sees.
+                    let windows = window_query::shown_with_places(|raw, place| {
+                        place.width.min(place.height) <= crate::dock_edge::EDGE_THICKNESS
+                            || desired_excluded.contains(&raw)
+                    });
+                    let wanted = window_in_front(&windows, &regions);
+                    if front.as_ref().map(|front| front.window.raw) != wanted {
+                        front = wanted
+                            .and_then(|raw| {
+                                LiftedWindow::lift(
+                                    host_hwnd.0,
+                                    raw,
+                                    dcomp_device_ptr(&compositor, &dcomp_dev2),
+                                    &capture_root,
+                                )
+                            })
+                            .map(|mut window| {
+                                window.follow(bounds, Instant::now());
+                                Front {
+                                    window,
+                                    since: Instant::now(),
+                                }
+                            });
+                    }
+                }
                 // Before the build, so that a window that moves during it is noticed after.
                 let building_with =
                     window_query::shown_front_to_back(|raw, _| desired_excluded.contains(&raw));
@@ -1744,6 +1831,7 @@ pub(crate) fn dwm_capture_loop(
         // `lanes[slot].update_composited` never reads from a pool buffer after `frame.Close()`.
         // While no crop is due the frame stays parked instead, untouched.
         let mut fresh_desktop: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
+        let mut held_anew = false;
         let looked = Instant::now();
         let waits: [Option<Duration>; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|slot| {
             let output = CaptureOutput {
@@ -1774,6 +1862,7 @@ pub(crate) fn dwm_capture_loop(
                 if let Some(cached_srv) = keep_frame(&device, &context, cache, &frame) {
                     if settling {
                         held = Some((session.bounds, cached_srv));
+                        held_anew = true;
                         glass_trace(format_args!("frame held inside refresh settle window"));
                     } else {
                         held = None;
@@ -1814,6 +1903,11 @@ pub(crate) fn dwm_capture_loop(
             }
         }
         let rebuild_due = following.is_none() && (refresh_epoch != active_refresh_epoch || catch_up);
+        if settle_until.is_none() && !rebuild_due && front.take().is_some() {
+            // The visual has it in the same place.
+            // SAFETY: Commits the layer's end to DWM.
+            let _ = unsafe { dcomp_dev2.Commit() };
+        }
         if settle_until.is_none() && lifted.as_ref().is_some_and(|window| window.hold.leaving) {
             // The visual has the window again, under the layer and in the same place.
             lifted = None;
@@ -1963,8 +2057,17 @@ pub(crate) fn dwm_capture_loop(
                     && touched
                         .iter()
                         .any(|rect| !intersection(*rect, region.screen).is_empty());
-                clocks[slot].behind |=
-                    wallpaper_changed || overlay_moved || lanes[slot].needs_seed(region);
+                // The frames held are whole where the window in front hides the rest.
+                let early = held.as_ref().filter(|_| {
+                    front
+                        .as_ref()
+                        .is_some_and(|front| front.hides_the_rest(region.screen, looked))
+                });
+                clocks[slot].behind |= wallpaper_changed
+                    || overlay_moved
+                    || (early.is_some() && held_anew)
+                    || lanes[slot].needs_seed(region);
+                let desktop = early.map_or(&cached.srv, |(_, srv)| srv);
                 if !(clocks[slot].behind && due[slot]) {
                     continue;
                 }
@@ -1982,7 +2085,7 @@ pub(crate) fn dwm_capture_loop(
                         wallpaper_compositor.composite(
                             &context,
                             rtv,
-                            &cached.srv,
+                            desktop,
                             &wallpaper_tex,
                             origin,
                             size,
@@ -2215,6 +2318,24 @@ mod tests {
         assert!(!has_windows_in_order(&built, &[3, 1, 2, 4]), "one came to the front");
         assert!(!has_windows_in_order(&built, &[1, 5, 2]), "a new one");
         assert!(!has_windows_in_order(&[], &[1]));
+    }
+
+    #[test]
+    fn the_window_in_front_is_the_one_that_hides_all_else_behind_a_crop() {
+        let display = ScreenRect::new(0, 0, 1920, 1080);
+        let maximized = ScreenRect::new(0, 28, 1920, 1052);
+        let (bar, dock) = (
+            ScreenRect::new(0, 0, 1920, 40),
+            ScreenRect::new(600, 940, 720, 140),
+        );
+        let beside = ScreenRect::new(700, 900, 300, 100);
+        let front = |windows: &[(isize, ScreenRect)]| window_in_front(windows, &[bar, dock]);
+        assert_eq!(front(&[(1, maximized), (2, display)]), Some(1), "the Dock's");
+        assert_eq!(front(&[(1, display)]), Some(1), "full screen");
+        assert_eq!(front(&[(3, beside), (1, maximized)]), None, "one in the way");
+        assert_eq!(front(&[(3, beside)]), None, "the desktop shows beside it");
+        assert_eq!(front(&[]), None);
+        assert!(!covers(display, ScreenRect::default()), "no crop");
     }
 
     #[test]
@@ -3199,6 +3320,125 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// An app leaves full screen: its window moves, again and again, and is drawn anew meanwhile.
+    /// The glass held still through each build of the visual, up to 126 ms behind the screen, with
+    /// the video there had been. The Dock, asleep until then, comes back in the middle of it.
+    #[test]
+    fn the_glass_keeps_up_with_an_app_leaving_full_screen() {
+        let _screen = the_screen();
+        use crate::window_moves::WindowMove;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWLP_USERDATA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        };
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let (ox, oy) = test_monitor_origin();
+        let roi = ScreenRect::new(ox + 620, oy + 120, 160, 100);
+        let adapter = adapter_for_rect(roi).unwrap();
+        let (device, context) = DCompContext::create_hardware(Some(&adapter)).unwrap();
+        let window = unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let cls = w!("MakoDwmCaptureFsWin");
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_paint_proc),
+                hInstance: hmod.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                cls, w!("MakoTestFs"), WS_POPUP,
+                roi.x - 100, roi.y - 60, 360, 220, None, None, Some(hmod.into()), None,
+            ).unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0x0000_00FF);
+            show_without_transition(hwnd);
+            let _ = UpdateWindow(hwnd);
+            OwnedHwnd(hwnd)
+        };
+        let paint = |color: u32| unsafe {
+            SetWindowLongPtrW(window.0, GWLP_USERDATA, color as isize);
+            let _ = InvalidateRect(Some(window.0), None, true);
+            let _ = UpdateWindow(window.0);
+        };
+        let place = |full: bool| unsafe {
+            let (dy, dh) = if full { (0, 0) } else { (28, 28) };
+            let _ = SetWindowPos(window.0, None, roi.x - 100, roi.y - 60 + dy, 360, 220 - dh,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        pump(60);
+        let glass = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).unwrap();
+        glass.request(roi, (160, 100));
+        let reader = (&device, &context);
+        let (red, blue) = ((255, 0, 0), (0, 0, 255));
+        assert_eq!(wait_for_center(&glass, reader, red, Duration::from_secs(3)), Some(red));
+        // When the window is drawn anew, and when it is told to move (ms): as each build starts, or
+        // in the middle of one.
+        let mut behind: Vec<u128> = Vec::new();
+        for (painted, moves) in [
+            (0u64, vec![0u64]),
+            (30, vec![0, 30]),
+            (110, vec![0, 50, 90]),
+            (130, vec![0, 50, 90]),
+            (330, vec![0, 30]),
+        ] {
+            place(true);
+            glass.source().hear(WindowMove::Moved(window.0));
+            glass.set_pace(CapturePace::Live);
+            paint(0x0000_00FF);
+            pump(600);
+            pump(500);
+            glass.set_pace(CapturePace::Asleep);
+            pump(1500);
+            let _ = glass.with_frame(true, |_| {});
+            let t0 = Instant::now();
+            let (mut drew, mut woke, mut moved) = (None, false, 0);
+            let mut seen: Vec<(u128, (u8, u8, u8))> = Vec::new();
+            while t0.elapsed() < Duration::from_millis(1100) {
+                let at = t0.elapsed().as_millis() as u64;
+                if moved < moves.len() && at >= moves[moved] {
+                    place(false);
+                    glass.source().hear(WindowMove::Moved(window.0));
+                    moved += 1;
+                }
+                if drew.is_none() && at >= painted {
+                    paint(0x00FF_0000);
+                    drew = Some(t0.elapsed().as_millis());
+                }
+                if !woke && at >= 20 {
+                    glass.set_pace(CapturePace::Live);
+                    woke = true;
+                }
+                glass.with_frame(true, |frame| {
+                    if let Some(f) = frame {
+                        let rgb = read_center_rgb(&device, &context, &f.crop, 160, 100);
+                        if seen.last().is_none_or(|(_, last)| *last != rgb) {
+                            seen.push((t0.elapsed().as_millis(), rgb));
+                        }
+                    }
+                });
+                pump(3);
+            }
+            eprintln!("drawn anew at {drew:?}, moved at {moves:?}: {seen:?}");
+            assert!(
+                seen.iter().all(|(_, rgb)| [red, blue].contains(rgb)),
+                "a frame without the window reached the glass: {seen:?}"
+            );
+            let there = seen.iter().find(|(_, rgb)| *rgb == blue);
+            behind.push(there.expect("the window as it is now").0 - drew.unwrap());
+        }
+        behind.sort_unstable();
+        if slower() == 1 {
+            assert!(
+                behind[behind.len() / 2] < 90,
+                "the glass is behind the screen by (ms): {behind:?}"
+            );
         }
     }
 
