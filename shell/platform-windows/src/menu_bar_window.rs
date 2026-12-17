@@ -55,11 +55,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    GetCursorPos, GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -961,6 +961,18 @@ unsafe extern "system" fn menubar_wnd_proc(
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             return LRESULT(0);
         }
+        WM_WINDOWPOSCHANGING => {
+            // Whoever brings it to the top, Windows itself included, the island stays before it.
+            // SAFETY: The message comes with the place it is to have, which may be changed.
+            let place = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            let to_top = [HWND_TOP, HWND_TOPMOST].contains(&place.hwndInsertAfter);
+            if to_top
+                && !place.flags.contains(SWP_NOZORDER)
+                && let Some(island) = crate::island::lowest_window()
+            {
+                place.hwndInsertAfter = island;
+            }
+        }
         WM_MOUSEMOVE => {
             if !tag.tracking_leave {
                 let mut tme = TRACKMOUSEEVENT {
@@ -1177,6 +1189,7 @@ impl MonitorMenuBar {
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        crate::island::raise();
 
         let pixels = (rect.width as usize) * (rect.height as usize);
         let comp_pixels = if cpu.is_some() { pixels } else { 0 };
@@ -1718,6 +1731,7 @@ impl MonitorMenuBar {
                     SWP_NOACTIVATE,
                 )
             };
+            crate::island::raise();
         }
 
         let gpu_mode = self.gpu.is_some();
@@ -2090,6 +2104,9 @@ impl TopMenuBarHost {
         for bar in &self.bars {
             // Every bar, not only up to the first that had fallen.
             raised |= crate::z_order::keep_on_top(bar.hwnd);
+        }
+        if raised {
+            crate::island::raise();
         }
         raised
     }

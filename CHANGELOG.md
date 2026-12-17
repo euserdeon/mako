@@ -7,17 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
+
 ### Added
 
+- **Dynamic Island (off by default):** *Settings → Dynamic Island* puts an island at the top of the display, which grows out of the edge with what is going on and goes again after it.
+  - What plays, with its cover, its controls and how far it is; volume, brightness and what the sound comes out of; the timer that runs, alarms and what comes next in the calendar; the last texts copied; a tray for files, texts, links and pictures, dropped on it and dragged out elsewhere; how busy the processor, the memory, the graphics card and the network are; and what other apps notify of, once the user allows that in Windows' privacy settings. Any of them can be turned off.
+  - With two things at once the more urgent has the island, and the other is in a drop beside it. What is paused gives the island up a few seconds later. The pointer over it makes it grow a little, a click opens it, one elsewhere closes it, and the wheel turns the volume. Its pages push one another out, each thing on them sliding to its place.
+  - Black or the Dock's Liquid Glass, out of the edge with its corners running into it or a pill on its own; its size, corners and bounce, the colour of its moving bars, what is there with nothing going on, and which display it is on are the user's to choose.
+  - It is away over an app in full screen, as the menu bar is, and may also be with a window under it, always or never. Files dropped on it arrive with Mako as an administrator too.
+  - The words of the song, painted as they are sung, under what plays and, if wanted, in the small island too. They come from lrclib.net, an open collection that gets the name and the artist of what plays: this is off until turned on, in Settings or on the island's music page, and it is the only thing Mako looks for on the internet.
+  - While it is on, the floating volume and music panels and the bar's own pills make room for it. In full screen it is gone, but for the volume and the brightness.
+  - What a password manager copies is not shown or kept, there or in Spotlight.
 - **The look of the menu bar:** *Settings → Menu Bar → Appearance* makes it transparent, frosted or the Dock's own Liquid Glass, attached to the top or floating. Its opacity, blur, color and theme are its own, and its background can always be there. As it comes, it lets more of what is behind through than it did.
 - **A menu bar that hides:** always, or with a window below it, besides in full screen. It comes back with the pointer at the top of the display, after as long as *Delay before it comes back* has it, and windows then have the whole display.
 - **Launcher in the Dock:** it has an icon of its own after Finder, Mako's eyes over the apps. A click opens it out of the Dock and another sends it back; it can be dragged elsewhere or taken out, and *Settings → Launcher → Show the launcher in the Dock* brings it back.
+- **New icons for Finder and the launcher:** Mako's eyes in a magnifier, and over the apps. They stay sharp at any size the Dock has.
 - **Icons of your own for apps:** `.icns` files (or `.png`) in `%APPDATA%\MakoShell\icons`, or in `icons` beside `mako-shell.exe`, are shown in the Dock, the launcher and `Alt+Tab` in place of the icons of the apps they are named after. `names.txt` beside them gives an app more names (`code = vscode`). *Settings → Desktop & Dock → Use Mako's icons for the apps it knows* turns them off.
 - **Marbles on the left (beta):** *Settings → Desktop & Dock* can give other apps' windows the marbles Finder has, the three round buttons that close, minimize and zoom, on the left. Off by default; any app can be left out, and turning it off puts everything back. Apps that run as administrator keep their own, unless Mako runs as one too. An app that has its buttons on the left already, by a theme or a style of yours, is left alone.
   - In apps with tabs, such as Explorer, the tabs open, close and switch as they do without it, and the bar changes colour together with the window as it comes to the front or goes behind.
   - The only tab of a window drags the window, with its marbles. One of several is the app's to move, and the marbles stay meanwhile.
   - The bar ends where the panels below it begin, also when those start a little way in, as in Antigravity.
   - The marbles and what covers the window's own buttons no longer reach over the content of a maximized window with a standard bar, such as Roblox's.
+  - All of the window's own buttons is covered, also where they go on below what is drawn of them, as in the Task Manager when it is not maximized, and in the colours the bar has from one end to the other. That goes on into the round corner and to the edge, but where the edge resizes the window.
+  - The buttons an app draws itself are known by how they lie, a dash, something and a cross as far from each other, at any size, strength or distance. Vsync, which draws one smaller when maximized, keeps its marbles then.
+  - What is behind the marbles and over the window's own buttons is the app's own bar, live, where that is of one colour: it goes dark and light again together with the app, as when a picture opens over it, at no cost for Mako.
+  - What an app has under its bar, as a list that scrolls there, is no longer lit, named or pressed through the bar.
   - The marbles of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
   - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
   - In an app with a menu in its title bar, such as VEGAS Pro, the menus open under their names as those are shown, and the pointer goes from one to the next. Such a menu goes by where the pointer really is, so it is put where the app has the name, and its arrow is drawn where it was. On a display that is scaled the bar goes back where the app has it instead, for as long as a menu is open.
@@ -48,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **Tone for everything:** less of it now clears the glass of the launcher, Control Center, menus, HUD and alerts too, not only the Dock's, and their text turns light or dark with what is behind. It no longer takes the blur away with it.
 - **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
 - **The Dock's glass no longer flashes the app before** for a moment after switching to one that is slow to come up.
+- **The Dock's glass keeps up with an app that leaves full screen:** the video no longer stays behind it for a moment after it is gone from the screen.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
 - **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
 - **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
@@ -106,11 +122,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Changed
 
+- **Desktop:** icons and names glide to their new place and size, also after *Clean Up*, another order, or a drop on the grid.
 - **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
 ### Fixed
 
+- **A window restored from the Dock no longer turns blank as its animation ends.** An app that was slow to draw itself could be seen with only its background for a moment.
+- **The Dock no longer blinks as a window animation starts.** It could be gone for one frame as a window was minimized, restored or brought forward.
+- **Desktop, icon size:** icons that snap to the grid stay in their column and row when their size, the spacing or the text changes, instead of trading places at every step of the slider. One that no longer fits takes the nearest free cell and goes back once there is room.
 - **Marbles on apps that were open before Mako** are in the right place and colour as it starts. They could keep those the app's bar had the last time, until the app was clicked.
 - **Closing a window with a marble or from the Dock** no longer blinks: it was gone for a moment, with its marbles left behind, before its animation began.
 - **A window that closes behind others** goes quietly, where its animation used to come out over them.

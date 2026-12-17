@@ -175,6 +175,12 @@ impl AudioWatcher {
         }
     }
 
+    /// What the sound comes out of, as Windows calls it.
+    pub(crate) fn output_name(&self) -> Option<String> {
+        let (_, _, devices) = crate::system_status::query_audio_state();
+        devices.into_iter().find(|device| device.is_default).map(|device| device.name)
+    }
+
     fn unbind_endpoint(&mut self) {
         if let (Some(ep), Some(cb)) = (self.endpoint.take(), self.volume_cb.take()) {
             // SAFETY: Balances `RegisterControlChangeNotify`.

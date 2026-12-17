@@ -312,6 +312,19 @@ const fn default_true() -> bool {
 }
 
 impl MenuBarConfig {
+    /// The bar beside the island, which says what the island shows already no second time.
+    #[must_use]
+    pub fn beside(self, island: &crate::island::IslandPreferences) -> Self {
+        use crate::island::IslandModule::{Music, Timers};
+        let timers = island.has(Timers);
+        Self {
+            show_now_playing: self.show_now_playing && !island.has(Music),
+            show_live_timer: self.show_live_timer && !timers,
+            show_next_event: if timers { MenuBarEventMode::Never } else { self.show_next_event },
+            ..self
+        }
+    }
+
     const fn default_reveal_delay() -> u32 {
         200
     }

@@ -10,6 +10,7 @@ use shell_core::{
 use shell_ui::RectF;
 
 use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
+use super::island_page::{self, IslandControl, IslandPopup, IslandSlider};
 use super::glyphs::SidebarGlyph;
 
 /// The panes Settings can show (shared with `shell-core` and `shell-ipc` for deep linking).
@@ -34,6 +35,8 @@ pub(super) enum SliderId {
     MenuBarBlur,
     /// One of Settings → Desktop.
     Desktop(DesktopSlider),
+    /// One of Settings → Island.
+    Island(IslandSlider),
 }
 
 /// The steps of `SliderId::DockRevealDelay`, in milliseconds (also one arrow key press).
@@ -61,6 +64,7 @@ impl SliderId {
             Self::MenuBarOpacity => t.menu_bar_opacity,
             Self::MenuBarBlur => t.blur,
             Self::Desktop(slider) => slider.label(t),
+            Self::Island(slider) => slider.label(t),
         }
     }
 
@@ -78,6 +82,7 @@ impl SliderId {
             }
             Self::MenuBarOpacity | Self::MenuBarBlur => bar_has_background(appearance),
             Self::Desktop(_) => appearance.desktop.enabled,
+            Self::Island(_) => appearance.island.enabled,
             _ => true,
         }
     }
@@ -108,6 +113,7 @@ impl SliderId {
             Self::MenuBarOpacity => appearance.menu_bar.look.opacity(),
             Self::MenuBarBlur => appearance.menu_bar.look.blur(),
             Self::Desktop(slider) => slider.fraction(&appearance.desktop),
+            Self::Island(slider) => slider.fraction(&appearance.island),
         }
         .clamp(0.0, 1.0)
     }
@@ -118,6 +124,7 @@ impl SliderId {
         match self {
             Self::Glass(parameter) => parameter.set_fraction(&mut appearance.glass, fraction),
             Self::Desktop(slider) => slider.set_fraction(&mut appearance.desktop, fraction),
+            Self::Island(slider) => slider.set_fraction(&mut appearance.island, fraction),
             // Whole points, as the macOS slider steps.
             Self::DockSize => {
                 dock.icon_size = (DockPreferences::MIN_ICON_SIZE
@@ -164,6 +171,7 @@ impl SliderId {
             Self::LauncherBlur | Self::MenuBarBlur => (t.low_blur, t.high_blur),
             Self::MenuBarOpacity => (t.menu_bar_low_opacity, t.menu_bar_high_opacity),
             Self::Desktop(slider) => slider.captions(t),
+            Self::Island(slider) => slider.captions(t),
         }
     }
 
@@ -192,6 +200,7 @@ impl SliderId {
                 format!("{:.0}%", self.fraction(appearance, os_dark) * 100.0)
             }
             Self::Desktop(slider) => slider.value_text(&appearance.desktop),
+            Self::Island(slider) => slider.value_text(&appearance.island),
         }
     }
 }
@@ -259,6 +268,8 @@ pub(super) enum Popup {
     LauncherCard(u8),
     /// One of Settings → Desktop.
     Desktop(DesktopPopup),
+    /// One of Settings → Island.
+    Island(IslandPopup),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -391,6 +402,8 @@ pub(super) enum Control {
     ResetLauncher,
     /// Settings → Desktop.
     Desktop(DesktopControl),
+    /// Settings → Island.
+    Island(IslandControl),
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -471,6 +484,7 @@ impl Control {
             Self::ToggleRecents => (dock.show_recents, false),
             Self::ToggleAppIcons => (dock.app_icons, false),
             Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
+            Self::Island(control) => return control.toggle_state(&appearance.island),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
         })
@@ -506,6 +520,7 @@ impl Control {
             Self::LauncherTab(at, tab) => appearance.launcher.tabs[usize::from(at)] == tab,
             Self::LauncherCard(at, card) => appearance.launcher.cards[usize::from(at)] == card,
             Self::Desktop(control) => control.is_chosen(&appearance.desktop),
+            Self::Island(control) => control.is_chosen(&appearance.island),
             _ => false,
         }
     }
@@ -551,6 +566,11 @@ pub(super) enum CardKind {
     DesktopStacks,
     DesktopView,
     DesktopDisks,
+    Island,
+    IslandLook,
+    IslandShows,
+    IslandLyrics,
+    IslandMore,
 }
 
 #[derive(Clone)]
@@ -641,6 +661,7 @@ impl PopupRow {
                 // Its cards only show in a column.
                 Popup::LauncherCard(_) => !appearance.launcher.show_column,
                 Popup::Desktop(list) => !list.matters(&appearance.desktop),
+                Popup::Island(_) => !appearance.island.enabled,
                 _ => false,
             }
     }
@@ -792,6 +813,7 @@ const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
             Page::Launcher => |t| t.launcher,
             Page::Desktop => |t| t.desktop,
             Page::MenuBar => |t| t.menu_bar,
+            Page::Island => |t| t.island,
             Page::Spotlight => |t| t.spotlight,
             Page::Wallpaper => |t| t.wallpaper,
             Page::WindowButtons => |t| t.window_buttons_apps,
@@ -823,6 +845,7 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
         opens(Page::Desktop, SidebarGlyph::Desktop, 0xFF_34AADC),
         absent(|t| t.displays, SidebarGlyph::Displays, 0xFF_0A84FF),
         opens(Page::MenuBar, SidebarGlyph::MenuBar, 0xFF_8E8E93),
+        opens(Page::Island, SidebarGlyph::Island, 0xFF_1C1C1E),
         opens(Page::Spotlight, SidebarGlyph::Spotlight, 0xFF_0A84FF),
         opens(Page::Wallpaper, SidebarGlyph::Wallpaper, 0xFF_30B0C7),
     ],
@@ -922,11 +945,12 @@ impl Layout {
 
         // Sidebar rows: grouped macOS Tahoe panes with only `Appearance` enabled.
         let row_h = 28.0 * scale;
-        let stride = ((h - 184.0) / 17.0).clamp(25.0, 34.0) * scale;
+        let rows: usize = SIDEBAR_GROUPS.iter().map(|group| group.len()).sum();
+        let stride = ((h - 184.0) / rows as f32).clamp(24.0, 34.0) * scale;
         let row_h = row_h.min(stride - scale);
         let group_gap = 10.0 * scale;
         let mut row_y = avatar.bottom() + 18.0 * scale;
-        let mut sidebar_rows = Vec::with_capacity(17);
+        let mut sidebar_rows = Vec::with_capacity(rows);
         for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
             if group_index > 0 {
                 row_y += group_gap;
@@ -1770,9 +1794,14 @@ impl Layout {
                 RectF::new(content_x, controls_top, card_w, y - controls_top),
             ));
             y
-        } else if page == Page::Desktop {
+        } else if page == Page::Desktop || page == Page::Island {
+            let parts = if page == Page::Desktop {
+                Vec::from(desktop_page::parts(t))
+            } else {
+                Vec::from(island_page::parts(t))
+            };
             let mut y = 68.0;
-            for (index, part) in desktop_page::parts(t).into_iter().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 if index > 0 {
                     y += 16.0;
                 }
@@ -1792,7 +1821,7 @@ impl Layout {
                                 TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
                             };
                             toggles.push(ToggleRow {
-                                control: Control::Desktop(control),
+                                control,
                                 label,
                                 subtitle,
                                 rect: RectF::new(inner_x, y, inner_w, height),
@@ -1814,6 +1843,24 @@ impl Layout {
                                 divider,
                             });
                             y += SLIDER_ROW_HEIGHT;
+                        }
+                        desktop_page::Row::Button(control, label, subtitle, says) => {
+                            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+                            let button = RectF::new(
+                                inner_x + inner_w - 92.0,
+                                y + (height - 26.0) * 0.5,
+                                92.0,
+                                26.0,
+                            );
+                            actions.push(ActionRow {
+                                label,
+                                subtitle,
+                                dynamic_sub: None,
+                                rect: RectF::new(inner_x, y, inner_w, height),
+                                buttons: vec![(control, says, button)],
+                                divider,
+                            });
+                            y += height;
                         }
                     }
                 }
@@ -2653,7 +2700,7 @@ mod tests {
             let &(control, shadow) = end.controls.last().unwrap();
             assert_eq!(end.hit(shadow.center_x(), shadow.center_y()), Some(control));
             assert!(end.hit(shadow.center_x(), end.viewport.y - 1.0).is_none());
-            assert_eq!(layout.sidebar_rows.len(), 17);
+            assert_eq!(layout.sidebar_rows.len(), 18);
             assert!(
                 layout
                     .sidebar_rows
@@ -3012,6 +3059,7 @@ mod tests {
             Page::DesktopDock,
             Page::Desktop,
             Page::MenuBar,
+            Page::Island,
         ] {
             let [first, rest @ ..] = Language::ALL.map(|lang| {
                 let t = shell_core::i18n::settings_strings(lang);

@@ -22,7 +22,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    GWL_STYLE, GetWindowLongW, WS_CAPTION, WS_THICKFRAME, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWLP_USERDATA,
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic,
@@ -397,7 +397,9 @@ pub fn full_screen_window(monitor: ScreenRect, previous: Option<isize>) -> Optio
         window_query::alive(hwnd)
             && !minimized
             && window_query::window_rect(hwnd)
-                .is_some_and(|rect| is_full_screen(rect, maximized, monitor))
+                // One that fills the display from being maximized still says it is, and has no
+                // frame left.
+                .is_some_and(|rect| is_full_screen(rect, maximized && is_framed(hwnd), monitor))
     };
     // SAFETY: Plain read.
     let front = unsafe { GetForegroundWindow() };
@@ -413,6 +415,13 @@ pub fn full_screen_window(monitor: ScreenRect, previous: Option<isize>) -> Optio
         }
     }
     previous.filter(|&raw| fills(window_query::hwnd(raw)))
+}
+
+/// Whether it has the frame of any window, shown or not.
+fn is_framed(hwnd: HWND) -> bool {
+    // SAFETY: Plain read.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0 && style & WS_THICKFRAME.0 != 0
 }
 
 /// Whether an app window lies over `area`, the Dock's place on screen: visible, not minimized,

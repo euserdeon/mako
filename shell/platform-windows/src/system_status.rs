@@ -38,7 +38,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
 };
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
@@ -1218,11 +1218,86 @@ fn media_session(
     if current.as_ref().is_some_and(session_playing) {
         return current;
     }
-    let playing = mgr
-        .GetSessions()
-        .ok()
-        .and_then(|list| list.into_iter().find(session_playing));
-    playing.or(current)
+    let sessions: Vec<_> =
+        mgr.GetSessions().ok().map(|list| list.into_iter().collect()).unwrap_or_default();
+    if let Some(playing) = sessions.iter().find(|session| session_playing(session)) {
+        return Some(playing.clone());
+    }
+    // With none playing, the one that did last: a voice message heard meanwhile makes its app
+    // Windows' current one, and the song that was paused is still what is gone on with.
+    let last = LAST_PLAYED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let last = sessions.into_iter().find(|session| last.is_some() && app_of(session) == last);
+    last.or(current)
+}
+
+/// The app of the session that was playing when last asked.
+static LAST_PLAYED: Mutex<Option<String>> = Mutex::new(None);
+
+fn app_of(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
+    session.SourceAppUserModelId().ok().map(|app| app.to_string_lossy())
+}
+
+/// Where what plays is, and how long it is, in seconds. Nothing for a live one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaTimeline {
+    pub at: f32,
+    pub length: f32,
+    pub read: Instant,
+    pub playing: bool,
+}
+
+impl MediaTimeline {
+    /// Where it is by `now`, counted from when it was read.
+    pub fn at(&self, now: Instant) -> f32 {
+        let since = if self.playing { now.duration_since(self.read).as_secs_f32() } else { 0.0 };
+        (self.at + since).clamp(0.0, self.length)
+    }
+}
+
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+pub(crate) fn query_media_timeline() -> Option<MediaTimeline> {
+    let session = media_session(&media_manager()?)?;
+    let line = session.GetTimelineProperties().ok()?;
+    let seconds = |ticks: i64| ticks as f64 / TICKS_PER_SECOND;
+    let start = seconds(line.StartTime().ok()?.duration);
+    let length = seconds(line.EndTime().ok()?.duration) - start;
+    if length < 1.0 {
+        return None;
+    }
+    let playing = session_playing(&session);
+    // The player says where it was when it last said so, not where it is.
+    let mut at = seconds(line.Position().ok()?.duration) - start;
+    if playing && let Ok(said) = line.LastUpdatedTime() {
+        // From 1601 on, as a `FILETIME`.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64() + 11_644_473_600.0);
+        let since = now - seconds(said.universal_time);
+        // One that never says has a time of long ago.
+        if (0.0..length).contains(&since) {
+            at += since;
+        }
+    }
+    Some(MediaTimeline {
+        at: at.clamp(0.0, length) as f32,
+        length: length as f32,
+        read: Instant::now(),
+        playing,
+    })
+}
+
+/// Goes on from `seconds` in, if the player lets others do that.
+pub(crate) fn seek_media(seconds: f32) {
+    if let Some(session) = media_manager().and_then(|manager| media_session(&manager))
+        && let Ok(line) = session.GetTimelineProperties()
+        && let Ok(start) = line.StartTime()
+        && let Ok(asked) = session.TryChangePlaybackPositionAsync(
+            start.duration + (f64::from(seconds) * TICKS_PER_SECOND) as i64,
+        )
+    {
+        let _ = asked.join();
+    }
 }
 
 pub fn query_media_playback() -> MediaPlaybackState {
@@ -1236,6 +1311,9 @@ fn query_media_with(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> M
         return MediaPlaybackState::default();
     };
     let playing = session_playing(&session);
+    if playing {
+        *LAST_PLAYED.lock().unwrap_or_else(PoisonError::into_inner) = app_of(&session);
+    }
     let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
@@ -1285,7 +1363,15 @@ fn media_cover(
 fn read_media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Option<Vec<u8>> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    read_picture(&props.Thumbnail().ok()?)
+}
+
+/// The bytes of a picture an app hands over: an encoded one.
+pub(crate) fn read_picture(
+    source: &impl windows::core::Interface,
+) -> Option<Vec<u8>> {
+    let source: IRandomAccessStreamReference = source.cast().ok()?;
+    let stream = source.OpenReadAsync().ok()?.join().ok()?;
     let size = u32::try_from(stream.Size().ok()?).ok()?;
     if size == 0 || size > 16 * 1024 * 1024 {
         return None;
@@ -1298,6 +1384,11 @@ fn read_media_cover(
 }
 
 fn decode_media_cover(encoded: &[u8]) -> Option<IconBitmap> {
+    decode_picture(encoded)
+}
+
+/// An encoded picture as a square, premultiplied bitmap.
+pub(crate) fn decode_picture(encoded: &[u8]) -> Option<IconBitmap> {
     // WIC needs COM on this thread; harmless when it is already initialised.
     // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -1615,6 +1706,28 @@ fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: Media
     }
 }
 
+/// Has what is shown play, or pause, whatever it does now. Of several in a row only the last
+/// counts: told to turn around each time, a player misses one and ends up the wrong way.
+pub(crate) fn set_media_playing(play: bool) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let mine = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new().name("mako-media-play".to_string()).spawn(move || {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        if ASKED.load(Ordering::Acquire) != mine {
+            return;
+        }
+        let Some(session) = media_manager().and_then(|mgr| media_session(&mgr)) else {
+            return;
+        };
+        let asked = if play { session.TryPlayAsync() } else { session.TryPauseAsync() };
+        let done = asked.ok().and_then(|asked| asked.join().ok()).unwrap_or(false);
+        if !done && session_playing(&session) != play {
+            send_key_combo(VK_MEDIA_PLAY_PAUSE.0, false, false, false, false);
+        }
+    });
+}
+
 pub fn send_media_command(cmd: MediaCommand) {
     let _ = std::thread::Builder::new()
         .name("mako-media-cmd".to_string())
@@ -1622,7 +1735,8 @@ pub fn send_media_command(cmd: MediaCommand) {
             let handled = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .ok()
                 .and_then(|op| op.join().ok())
-                .and_then(|mgr| mgr.GetCurrentSession().ok())
+                // The one that is shown, which need not be Windows' current one.
+                .and_then(|mgr| media_session(&mgr))
                 .and_then(|session| {
                     let op = match cmd {
                         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().ok()?,

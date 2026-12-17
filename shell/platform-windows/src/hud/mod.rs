@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::core::{GUID, PCWSTR, w};
 
 use crate::alerts::AlertLook;
+use crate::island::IslandHandle;
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
@@ -108,6 +109,7 @@ enum Command {
     Enabled(bool),
     MediaEnabled(bool),
     Event(SystemHudEvent),
+    Island(Option<IslandHandle>),
     Quit,
 }
 
@@ -167,6 +169,11 @@ impl SystemHudService {
     /// Enables or disables the Now Playing track-change HUD and its SMTC watcher live.
     pub fn set_media_enabled(&self, enabled: bool) {
         self.send(Command::MediaEnabled(enabled));
+    }
+
+    /// With an island, the volume and the brightness show there in place of here.
+    pub fn set_island(&self, island: Option<IslandHandle>) {
+        self.send(Command::Island(island));
     }
 
     /// Triggers the Liquid Glass Brightness HUD with `percent` (`0..=100`).
@@ -663,6 +670,7 @@ struct HudRuntime {
     /// volume/brightness flyout (HID knobs, Bluetooth headsets, brightness keys); `None` at idle.
     suppress_osd_until: Option<Instant>,
     last_osd_suppress: Option<Instant>,
+    island: Option<IslandHandle>,
     dirty: bool,
 }
 
@@ -713,6 +721,7 @@ impl HudRuntime {
             hold_timer_armed: false,
             suppress_osd_until: None,
             last_osd_suppress: None,
+            island: None,
             dirty: false,
         }
     }
@@ -801,14 +810,18 @@ impl HudRuntime {
         } else if !self.enabled {
             return;
         }
-        self.clear_hold_timer();
-        self.state.trigger(event);
         if !is_media {
             let now = Instant::now();
             self.suppress_osd_until = Some(now + Duration::from_millis(280));
             self.last_osd_suppress = Some(now);
             native_osd::suppress_native_osd(primary_monitor_metrics());
+            if let Some(island) = &self.island {
+                island.show(event);
+                return;
+            }
         }
+        self.clear_hold_timer();
+        self.state.trigger(event);
         self.dirty = true;
     }
 
@@ -856,28 +869,8 @@ impl HudRuntime {
         self.hud_window.as_mut()
     }
 
-    fn tick(&mut self, dt: f32) {
-        let stepped = if self.state.is_animating() {
-            self.state.step(dt)
-        } else {
-            false
-        };
-        if !stepped && !self.dirty {
-            self.arm_hold_timer_if_needed();
-            return;
-        }
-        self.dirty = false;
-
-        if self.state.phase() == HudPhase::Hidden {
-            self.clear_hold_timer();
-            self.suppress_osd_until = None;
-            self.last_osd_suppress = None;
-            if let Some(win) = &mut self.hud_window {
-                win.hide();
-            }
-            return;
-        }
-
+    /// Windows' own flyout may come a moment after the key.
+    fn suppress_late_osd(&mut self) {
         if let Some(until) = self.suppress_osd_until {
             let now = Instant::now();
             if now <= until {
@@ -892,6 +885,28 @@ impl HudRuntime {
                 self.suppress_osd_until = None;
                 self.last_osd_suppress = None;
             }
+        }
+    }
+
+    fn tick(&mut self, dt: f32) {
+        self.suppress_late_osd();
+        let stepped = if self.state.is_animating() {
+            self.state.step(dt)
+        } else {
+            false
+        };
+        if !stepped && !self.dirty {
+            self.arm_hold_timer_if_needed();
+            return;
+        }
+        self.dirty = false;
+
+        if self.state.phase() == HudPhase::Hidden {
+            self.clear_hold_timer();
+            if let Some(win) = &mut self.hud_window {
+                win.hide();
+            }
+            return;
         }
 
         let lang = self.resolved_lang();
@@ -936,7 +951,8 @@ fn run_hud_thread(
     let mut last = Instant::now();
 
     loop {
-        let animating = rt.state.is_animating() || rt.dirty;
+        let animating =
+            rt.state.is_animating() || rt.dirty || rt.suppress_osd_until.is_some();
         let frame = if animating {
             frames.as_ref().and_then(|timer| timer.arm(period))
         } else {
@@ -977,6 +993,7 @@ fn run_hud_thread(
                 Command::Enabled(on) => rt.set_enabled(on),
                 Command::MediaEnabled(on) => rt.set_media_enabled(on),
                 Command::Event(ev) => rt.trigger(ev),
+                Command::Island(island) => rt.island = island,
                 Command::Quit => {
                     rt.shut_down();
                     let _ = unsafe { DestroyWindow(service_hwnd) };
@@ -1006,6 +1023,11 @@ fn run_hud_thread(
             && let Some(audio) = &mut rt.audio
         {
             audio.rebind();
+            if let Some(island) = &rt.island
+                && let Some(name) = audio.output_name()
+            {
+                island.show_output(name);
+            }
         }
         if woken & WAKE_MEDIA_CHANGED != 0 {
             rt.handle_media_changed();

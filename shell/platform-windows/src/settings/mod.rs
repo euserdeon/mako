@@ -3,6 +3,7 @@
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
 mod desktop_page;
+mod island_page;
 mod glyphs;
 mod layout;
 mod profile_io;
@@ -40,8 +41,10 @@ use crate::settings_window::{
 use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
 use crate::wallpaper::{apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info};
 use crate::dpi::pointer_monitor_metrics;
+use crate::elevation::open_as_user;
 use crate::system_ui_language;
 
+use self::island_page::IslandControl;
 use self::layout::{
     Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
     switch,
@@ -1132,6 +1135,14 @@ impl SettingsApp {
                 }
                 return;
             }
+            Control::Island(IslandControl::AllowNotices) => {
+                if self.os_side_effects {
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-privacy".into())
+                        .spawn(|| open_as_user("ms-settings:privacy-notifications", ""));
+                }
+                return;
+            }
             Control::WallpaperPickLight => {
                 if self.os_side_effects {
                     let tx = self.wp_pick_tx.clone();
@@ -1279,6 +1290,7 @@ impl SettingsApp {
             }
             Control::Language(language) => appearance.menu_bar.language = language,
             Control::Desktop(control) => control.activate(&mut appearance.desktop),
+            Control::Island(control) => control.activate(&mut appearance.island),
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
@@ -2502,6 +2514,10 @@ mod tests {
                 false,
                 Page::Desktop,
             ),
+            ("island-light", shell_core::InterfaceTheme::Light, 1.0, 0.0, false, Page::Island),
+            ("island-dark", shell_core::InterfaceTheme::Dark, 1.0, 420.0, false, Page::Island),
+            ("island-dark-2x", shell_core::InterfaceTheme::Dark, 2.0, 9999.0, false, Page::Island),
+            ("island-off-light", shell_core::InterfaceTheme::Light, 1.0, 9999.0, false, Page::Island),
             (
                 "desktop-off-light",
                 shell_core::InterfaceTheme::Light,
@@ -2587,6 +2603,7 @@ mod tests {
             };
             appearance.menu_bar.language = lang.into();
             appearance.desktop.enabled = !name.starts_with("desktop-off");
+            appearance.island.enabled = !name.starts_with("island-off");
             appearance.window_buttons.on_the_left =
                 window_buttons && !name.starts_with("window-buttons-off");
             if let Some(app) = apps.get(2) {
@@ -3633,10 +3650,10 @@ mod tests {
         app.damage = Damage::FULL;
         run_and_check(&mut app, "initial");
 
-        // Focus search and type "clipboard".
+        // Focus search and type "clipboard history".
         app.focus_search();
         assert!(app.view.search.focused);
-        app.set_search_query("clipboard".into());
+        app.set_search_query("clipboard history".into());
         assert!(!app.view.search.results.is_empty());
         assert_eq!(app.view.search.results[0].page, Page::Spotlight);
         assert_eq!(

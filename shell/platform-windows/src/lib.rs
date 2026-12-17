@@ -67,6 +67,7 @@ pub mod glass_panels;
 pub mod hotkey;
 #[cfg(windows)]
 mod hud;
+mod island;
 #[cfg(windows)]
 pub mod icons;
 #[cfg(windows)]
@@ -137,6 +138,7 @@ mod window_query;
 #[cfg(windows)]
 mod window_shadows;
 #[cfg(windows)]
+mod web;
 mod z_order;
 
 #[cfg(windows)]
@@ -207,6 +209,7 @@ pub use hotkey::{
 };
 #[cfg(windows)]
 pub use hud::SystemHudService;
+pub use island::{CARRIES_FOR_ISLAND, IslandHandle, IslandService, carry_for_island};
 #[cfg(windows)]
 pub use icons::{
     STACK_FOLDER_ICON_KEY, STACK_PILE_ICON_KEY, TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY,

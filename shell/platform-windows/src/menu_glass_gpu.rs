@@ -516,6 +516,43 @@ impl MenuMaterial {
         self
     }
 
+    /// The island (`IslandGeometry`), in pixels: its body, the curves at the top edge and the drop
+    /// beside it. `black`: no glass at all but black, lit by nothing.
+    pub(crate) fn island(
+        body: GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        theme: &DockTheme,
+        shade: f32,
+        black: bool,
+    ) -> Self {
+        let palette = MenuPalette::for_dock_theme(theme);
+        // The drop is one liquid with it until it has come well out of its end.
+        let out = (drop[0] - body.center.x - body.half_size.x) / drop[2].max(1.0);
+        let neck = 12.0 * scale * (1.15 - out).clamp(0.0, 1.0);
+        let none = [0.0; 4];
+        let mut island = Self::new(
+            body,
+            [body.center.x, -1.0, shoulder, neck],
+            [1.0, 1.0, 0.0, 0.0],
+            [drop[0], drop[1], drop[2], 0.0],
+            none,
+            [0.0; 2],
+            scale,
+            theme,
+            &palette,
+        );
+        if black {
+            island.tint = [0.0, 0.0, 0.0, 1.0];
+            island.geometry[3] = 1.0;
+            island.dock_light = [0.0; 4];
+            island.material = [1.0, 0.0, 0.0, 1.0];
+        }
+        island.material[0] = shade;
+        island
+    }
+
     /// Glass of this tone (`0..=1`) that blurs `blur` times as far, drawn `shown` (`0..=1`) over
     /// something as light as `ambient`. After `with_dock_pill`.
     fn with_tone(mut self, tone: f32, blur: f32, shown: f32, ambient: f32) -> Self {
@@ -861,11 +898,33 @@ fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11
 }
 
 impl MenuShader {
+    /// One that nothing is seen through, and that therefore follows no desktop.
+    pub(crate) fn opaque(ctx: &DCompContext, hwnd: HWND, rect: ScreenRect) -> Result<Self> {
+        Self::with_capture(ctx, hwnd, rect, None)
+    }
+
     pub(crate) fn new(
         ctx: &DCompContext,
         hwnd: HWND,
         rect: ScreenRect,
         capture_source: Option<&CaptureSource>,
+    ) -> Result<Self> {
+        let capture = if let Some(source) = capture_source {
+            source.subscribe(hwnd).ok_or(E_FAIL)?
+        } else {
+            // SAFETY: A standalone menu uses the adapter that owns its presentation surface.
+            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
+            DockCapture::start(hwnd, adapter)
+                .map_err(|error| Error::new(E_FAIL, error.to_string()))?
+        };
+        Self::with_capture(ctx, hwnd, rect, Some(capture))
+    }
+
+    fn with_capture(
+        ctx: &DCompContext,
+        hwnd: HWND,
+        rect: ScreenRect,
+        capture: Option<DockCapture>,
     ) -> Result<Self> {
         let size = (rect.width as u32, rect.height as u32);
         let device = ctx.device();
@@ -879,18 +938,12 @@ impl MenuShader {
         // SAFETY: All resources use the same presentation device and premultiplied format.
         unsafe { device.CreateRenderTargetView(&surface.backbuffer()?, None, Some(&mut target))? };
         let target = target.ok_or(E_FAIL)?;
-        let capture = if let Some(source) = capture_source {
-            source.subscribe(hwnd).ok_or(E_FAIL)?
-        } else {
-            // SAFETY: A standalone menu uses the adapter that owns its presentation surface.
-            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
-            DockCapture::start(hwnd, adapter)
-                .map_err(|error| Error::new(E_FAIL, error.to_string()))?
-        };
         // Start while the capture-excluded popup is still hidden so the first morph can use it.
-        capture.request(rect, size);
+        if let Some(capture) = &capture {
+            capture.request(rect, size);
+        }
         Ok(Self {
-            capture: Some(capture),
+            capture,
             device: device.clone(),
             context: ctx.immediate_context().clone(),
             target,
@@ -981,6 +1034,31 @@ impl MenuShader {
         vsync: bool,
     ) -> Result<bool> {
         self.present_region(pixels.map(|p| (p, None)), material, vsync)
+    }
+
+    /// Gives the surface these parts of the foreground buffer, to be presented with the next.
+    pub(crate) fn upload_parts(&mut self, pixels: &[u32], parts: &[ScreenRect]) {
+        let size = (self.rect.width.max(0) as u32, self.rect.height.max(0) as u32);
+        if pixels.len() < size.0 as usize * size.1 as usize {
+            return;
+        }
+        for part in parts {
+            let Some(place) = dirty_rect_to_d3d_box(*part, size) else {
+                continue;
+            };
+            let from = place.top as usize * size.0 as usize + place.left as usize;
+            // SAFETY: `place` is clamped to the surface, and `pixels` holds all of it.
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.overlay.texture,
+                    0,
+                    Some(&place),
+                    pixels.as_ptr().add(from).cast(),
+                    size.0 * 4,
+                    0,
+                );
+            }
+        }
     }
 
     /// Presents the glass surface, optionally uploading either the entire foreground buffer

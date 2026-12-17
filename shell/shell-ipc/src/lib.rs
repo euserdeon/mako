@@ -92,11 +92,17 @@ pub enum FinderMessage {
     SetDesktop {
         desktop: DesktopPreferences,
     },
+    /// Whether the words of the song are shown, chosen on the island itself.
+    SetIslandLyrics {
+        on: bool,
+    },
 }
 
 /// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum SettingsMessage {
     /// Bring the existing Settings window forward (single instance).
     Focus,
@@ -149,6 +155,8 @@ pub enum CalendarMessage {
 /// Messages sent to the desktop (`\\.\pipe\mako-desktop-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum DesktopMessage {
     /// The shell's appearance changed (theme, accent, glass, language, the desktop's options).
     AppearanceChanged { appearance: Appearance },
@@ -454,6 +462,9 @@ mod tests {
                 ..DesktopPreferences::default()
             },
         };
+        let line = encode_line(&chosen).unwrap();
+        assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), chosen);
+        let chosen = FinderMessage::SetIslandLyrics { on: true };
         let line = encode_line(&chosen).unwrap();
         assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), chosen);
         assert_eq!(

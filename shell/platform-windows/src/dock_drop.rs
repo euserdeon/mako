@@ -35,7 +35,7 @@ fn hdrop_format() -> FORMATETC {
     }
 }
 
-fn data_has_files(data: &IDataObject) -> bool {
+pub(crate) fn data_has_files(data: &IDataObject) -> bool {
     let fmt = hdrop_format();
     // SAFETY: `QueryGetData` reads `fmt` synchronously without taking ownership.
     unsafe { data.QueryGetData(&fmt) }.is_ok()

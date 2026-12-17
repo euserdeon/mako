@@ -322,6 +322,80 @@ pub fn upcoming_events(
     out
 }
 
+/// A line of what is ahead: an event, an alarm or a timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgendaLine {
+    pub kind: AgendaKind,
+    pub title: String,
+    /// When: `15:00 – 15:30`, or nothing to add.
+    pub when: String,
+    /// How long until then, or the time it rings at.
+    pub lead: String,
+    /// The calendar's colour (`0xRRGGBB`).
+    pub color: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgendaKind {
+    Event,
+    Alarm,
+    Timer,
+}
+
+/// What is ahead within a day, the soonest first, timers that run before all.
+pub fn agenda(
+    data: &CalendarData,
+    runtime: &Runtime,
+    now: DateTime,
+    now_ms: u64,
+    lang: Language,
+    limit: usize,
+) -> Vec<AgendaLine> {
+    let hour = |time: TimeOfDay| format!("{:02}:{:02}", time.hour, time.minute);
+    let mut lines: Vec<AgendaLine> = active_timers(data, runtime, now_ms)
+        .into_iter()
+        .map(|timer| AgendaLine {
+            kind: AgendaKind::Timer,
+            title: timer.label.clone(),
+            when: String::new(),
+            lead: timer.formatted_remaining(),
+            color: None,
+        })
+        .collect();
+    let mut ahead: Vec<(DateTime, AgendaLine)> = upcoming_events(data, now, 1, limit)
+        .into_iter()
+        .filter(|event| !event.all_day && event.minutes_until_start < 24 * 60)
+        .map(|event| {
+            let line = AgendaLine {
+                kind: AgendaKind::Event,
+                title: event.title.clone(),
+                when: format!("{} – {}", hour(event.start.time), hour(event.end.time)),
+                lead: format_compact_event_lead(event.minutes_until_start, lang),
+                color: Some(event.color & 0x00FF_FFFF),
+            };
+            (event.start, line)
+        })
+        .collect();
+    let rings = data.alarms.iter().filter_map(|alarm| {
+        let ring = alarm.next_ring(runtime, now)?;
+        (now.minutes_until(ring) < 24 * 60).then(|| {
+            let line = AgendaLine {
+                kind: AgendaKind::Alarm,
+                title: alarm.label.clone(),
+                when: String::new(),
+                lead: hour(alarm.time),
+                color: None,
+            };
+            (ring, line)
+        })
+    });
+    ahead.extend(rings);
+    ahead.sort_by_key(|(at, _)| *at);
+    lines.extend(ahead.into_iter().map(|(_, line)| line));
+    lines.truncate(limit);
+    lines
+}
+
 /// Best timed (non-all-day) visible event to surface in the Menu Bar live pill.
 ///
 /// Priority:

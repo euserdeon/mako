@@ -1,6 +1,6 @@
 cbuffer MenuGlass : register(b0) {
     float4 body;       // center.xy, half-size.xy of the morphing menu body
-    float4 stem;       // dock_origin_x, dock_lip_y, k_dock (capillary meniscus radius), k_neck (body-pearl merge radius)
+    float4 stem;       // dock_origin_x, dock_lip_y, k_dock (capillary meniscus radius), k_neck (body-pearl merge radius); with a lip below 0, the body comes out of the top edge, round which it curves by k_dock
     float4 geometry;   // DPI scale, body radius, blur multiplier, dark theme
     float4 hover;      // center.xy, half-size.xy
     float4 lighting;   // key light.xy, hover radius, hover amount
@@ -117,7 +117,31 @@ float smin_with_normal(
 //    capillary meniscus pulls tangentially out of the Dock without any separate floating oval.
 float menu_distance(float2 p, out float2 normal) {
     // Continuous squircle corners, matched by the concentric hover selection inside.
-    float d = rounded_distance(p - body.xy, body.zw, geometry.y, true, normal);
+    // The island's corners are parts of a circle, as a notch's are.
+    float d = rounded_distance(p - body.xy, body.zw, geometry.y, stem.y >= 0.0, normal);
+    if (stem.y < 0.0 && stem.z > 0.15) {
+        // The island: where it meets the top edge it widens along a quarter of a circle on either
+        // side, which lies outside it.
+        float turn = stem.z;
+        float side = p.x >= body.x ? 1.0 : -1.0;
+        float2 from = float2(abs(p.x - body.x) - body.z - turn, p.y - turn);
+        if (from.x < 0.0 && from.x > -2.0 * turn && from.y < 0.0) {
+            float len = max(length(from), 0.0001);
+            float around = turn - len;
+            if (around < d) {
+                d = around;
+                normal = float2(-from.x * side, -from.y) / len;
+            }
+        } else if (from.x >= 0.0) {
+            // Past the curve what is nearest is its very end, at the edge.
+            float2 end = float2(from.x, p.y);
+            float len = max(length(end), 0.0001);
+            if (len < d) {
+                d = len;
+                normal = float2(end.x * side, end.y) / len;
+            }
+        }
+    }
     if (bead.z > 0.15) {
         float2 offset = p - bead.xy;
         float len = max(length(offset), 0.0001);
@@ -1094,6 +1118,17 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         ? contact(normal, d_dip, 0.75 * frost_mix)
         : lerp(contact(normal, d_dip, 0.0), hairline(d, dark, cast), frost_mix);
     float shadow_alpha = (cast + line_there) * (1.0 - coverage) * lip_shadow_mask * material.x;
+    if (stem.y < 0.0) {
+        // The island's: its own shape a little lower and rounder, the same all the way round, with
+        // no line along its sides and none where it meets the top edge.
+        float2 unused;
+        float low = rounded_distance(
+            p - body.xy - float2(0.0, 8.0 * dpi), body.zw, geometry.y + 10.0 * dpi, false, unused);
+        float soft = saturate(1.0 - max(0.0, low / dpi + 6.0) / 34.0);
+        soft = soft * soft * (3.0 - 2.0 * soft);
+        shadow_alpha = 0.34 * soft * soft * (1.0 - coverage) * material.x
+            * smoothstep(0.0, 44.0 * dpi, p.y);
+    }
     float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;

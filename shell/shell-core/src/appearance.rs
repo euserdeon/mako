@@ -15,6 +15,8 @@ pub enum SettingsPage {
     /// The desktop Mako draws in place of Explorer's.
     Desktop,
     MenuBar,
+    /// The island at the top of the display.
+    Island,
     Spotlight,
     Wallpaper,
     /// Which apps get Mako's marbles. Opens from Desktop & Dock.
@@ -23,13 +25,14 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Those in the sidebar.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::DesktopDock,
         Self::Launcher,
         Self::Desktop,
         Self::MenuBar,
+        Self::Island,
         Self::Spotlight,
         Self::Wallpaper,
     ];
@@ -42,6 +45,7 @@ impl SettingsPage {
             Self::Launcher => t.launcher,
             Self::Desktop => t.desktop,
             Self::MenuBar => t.menu_bar,
+            Self::Island => t.island,
             Self::Spotlight => t.spotlight,
             Self::Wallpaper => t.wallpaper,
             Self::WindowButtons => t.window_buttons_apps,
@@ -700,6 +704,9 @@ pub struct Appearance {
     /// Settings → Desktop.
     #[serde(default)]
     pub desktop: crate::desktop::DesktopPreferences,
+    /// Settings → Island.
+    #[serde(default)]
+    pub island: crate::island::IslandPreferences,
     /// Where the buttons of other apps' windows are.
     #[serde(default)]
     pub window_buttons: crate::window_buttons::WindowButtonsPreferences,
@@ -729,6 +736,7 @@ impl Appearance {
             app.glass = app.glass.sanitize();
             app.dock = app.dock.sanitize();
             app.launcher = app.launcher.sanitize();
+            app.island = app.island.sanitize();
             app.desktop = app.desktop.sanitize();
             return Ok(app);
         }

@@ -29,16 +29,16 @@ pub(crate) fn is_topmost(hwnd: HWND) -> bool {
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
-/// Whether each window above `hwnd` is always on top, from the nearest up, shown or not (a
-/// hidden one splits the band just the same).
-fn windows_above(hwnd: HWND) -> impl Iterator<Item = bool> {
+/// The windows above `hwnd`, from the nearest up, shown or not (a hidden one splits the band just
+/// the same).
+fn windows_above(hwnd: HWND) -> impl Iterator<Item = HWND> {
     let mut at = hwnd;
     std::iter::from_fn(move || {
         // SAFETY: Plain read of the z-order.
         at = unsafe { GetWindow(at, GW_HWNDPREV) }
             .ok()
             .filter(|above| !above.is_invalid())?;
-        Some(is_topmost(at))
+        Some(at)
     })
     .take(MAX_WALK)
 }
@@ -47,7 +47,7 @@ fn windows_above(hwnd: HWND) -> impl Iterator<Item = bool> {
 /// it, and tells whether it had to. It keeps its place, its size and whether it shows, and
 /// takes no activation. A few plain reads when all is well.
 pub(crate) fn keep_on_top(hwnd: HWND) -> bool {
-    if hwnd.is_invalid() || (is_topmost(hwnd) && !buried(windows_above(hwnd))) {
+    if hwnd.is_invalid() || (is_topmost(hwnd) && !buried(windows_above(hwnd).map(is_topmost))) {
         return false;
     }
     // SAFETY: Restacks one of this process's own windows; nothing else about it changes.
@@ -65,6 +65,12 @@ pub(crate) fn keep_on_top(hwnd: HWND) -> bool {
     true
 }
 
+/// Whether one of `others` is above `hwnd`, or an app is.
+pub(crate) fn is_covered(hwnd: HWND, others: &[HWND]) -> bool {
+    !is_topmost(hwnd)
+        || buried(windows_above(hwnd).map(|above| is_topmost(above) && !others.contains(&above)))
+}
+
 /// The last of `wanted` met going down from one of them, `first`, through what is `below` it.
 fn lowest<T: Copy + PartialEq>(first: T, below: impl IntoIterator<Item = T>, wanted: &[T]) -> T {
     below
@@ -76,15 +82,7 @@ fn lowest<T: Copy + PartialEq>(first: T, below: impl IntoIterator<Item = T>, wan
 
 /// Whether all of `fronts` are above `hwnd`.
 fn is_under(hwnd: HWND, fronts: &[HWND]) -> bool {
-    let mut at = hwnd;
-    let above = std::iter::from_fn(|| {
-        // SAFETY: Plain read of the z-order.
-        at = unsafe { GetWindow(at, GW_HWNDPREV) }
-            .ok()
-            .filter(|above| !above.is_invalid())?;
-        Some(at)
-    });
-    let met = above.take(MAX_WALK).filter(|window| fronts.contains(window));
+    let met = windows_above(hwnd).filter(|window| fronts.contains(window));
     met.take(fronts.len()).count() == fronts.len()
 }
 

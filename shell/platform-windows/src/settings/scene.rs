@@ -2215,7 +2215,7 @@ mod tests {
         let mut cut = Vec::new();
         let now = Instant::now();
         // Tall enough for a whole pane at once.
-        let (width, height) = (782u32, 1400u32);
+        let (width, height) = (782u32, 1600u32);
         let mut frame = vec![0u32; (width * height) as usize];
         for lang in Language::ALL {
             for page in [
@@ -2225,6 +2225,7 @@ mod tests {
                 Page::WindowButtons,
                 Page::Desktop,
                 Page::MenuBar,
+                Page::Island,
             ] {
                 let mut layout =
                     Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
@@ -2237,6 +2238,7 @@ mod tests {
                         match row.choices[choice.min(row.choices.len() - 1)].0 {
                             Control::Language(v) => appearance.menu_bar.language = v,
                             Control::Desktop(v) => v.activate(&mut appearance.desktop),
+                            Control::Island(v) => v.activate(&mut appearance.island),
                             Control::DockHide(v) => appearance.dock.hide_mode = v,
                             Control::DockDisplays(v) => appearance.dock.displays = v,
                             Control::DockApps(v) => appearance.dock.apps_scope = v,

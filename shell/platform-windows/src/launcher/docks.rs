@@ -159,7 +159,7 @@ pub(crate) fn keep_behind_dock(window: isize, display: ScreenRect) {
 }
 
 /// The menu bars on `display`.
-fn bars_on(display: ScreenRect) -> Vec<HWND> {
+pub(crate) fn bars_on(display: ScreenRect) -> Vec<HWND> {
     let mut bars = Vec::new();
     let mut last = None;
     // SAFETY: Plain reads; a window that goes meanwhile only ends the walk.

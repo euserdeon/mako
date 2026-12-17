@@ -4,10 +4,11 @@
 //! hint, section, and choice labels across EN-US and PT-BR), ranked with [`shell_core::fuzzy_score`].
 
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
-use shell_core::{GlassParameter, fuzzy_score};
+use shell_core::{GlassParameter, IslandModule, fuzzy_score};
 
 use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
+use super::island_page::{IslandControl, IslandPopup, IslandSlider};
 use super::layout::{Control, Page, Popup, SliderId};
 
 /// Maximum number of results displayed inside the sidebar search list.
@@ -32,6 +33,7 @@ fn page_icon(page: Page) -> (SidebarGlyph, u32) {
         Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
         Page::Desktop => (SidebarGlyph::Desktop, 0xFF_34AADC),
         Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
+        Page::Island => (SidebarGlyph::Island, 0xFF_1C1C1E),
         Page::Spotlight => (SidebarGlyph::Spotlight, 0xFF_0A84FF),
         Page::Wallpaper => (SidebarGlyph::Wallpaper, 0xFF_30B0C7),
     }
@@ -575,6 +577,139 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.wallpaper_dark_row,
         extras: &[|t| t.wallpaper, |t| t.dark],
     },
+    // Island
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Enabled)),
+        title: |t| t.island_show,
+        extras: &[|t| t.island, |t| t.island_show_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Idle))),
+        title: |t| t.island_idle,
+        extras: &[|t| t.island, |t| t.island_idle_hidden, |t| t.island_idle_small, |t| t.island_idle_clock, |t| t.island_idle_system],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Hide))),
+        title: |t| t.island_hide,
+        extras: &[|t| t.island, |t| t.in_full_screen, |t| t.menu_bar_with_window],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Opening))),
+        title: |t| t.island_opening,
+        extras: &[|t| t.island, |t| t.island_opening_click, |t| t.island_opening_hover],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Display))),
+        title: |t| t.island_display,
+        extras: &[|t| t.island, |t| t.island_display_main, |t| t.island_display_pointer],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Look))),
+        title: |t| t.island_material,
+        extras: &[|t| t.island, |t| t.island_black, |t| t.liquid_glass],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Popup(Popup::Island(IslandPopup::Shape))),
+        title: |t| t.island_shape,
+        extras: &[|t| t.island, |t| t.island_notch, |t| t.island_pill],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Slider(SliderId::Island(IslandSlider::Size))),
+        title: |t| t.size,
+        extras: &[|t| t.island],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Slider(SliderId::Island(IslandSlider::Corners))),
+        title: |t| t.island_corners,
+        extras: &[|t| t.island],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Slider(SliderId::Island(IslandSlider::Bounce))),
+        title: |t| t.island_bounce,
+        extras: &[|t| t.island],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::CoverColor)),
+        title: |t| t.island_cover_color,
+        extras: &[|t| t.island, |t| t.island_cover_color_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Music))),
+        title: |t| t.island_music,
+        extras: &[|t| t.island, |t| t.island_music_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Lyrics)),
+        title: |t| t.island_lyrics,
+        extras: &[|t| t.island, |t| t.island_music, |t| t.island_lyrics_about],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::LyricsSmall)),
+        title: |t| t.island_lyrics_small,
+        extras: &[|t| t.island, |t| t.island_lyrics, |t| t.island_lyrics_small_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Notices))),
+        title: |t| t.island_notices,
+        extras: &[|t| t.island, |t| t.island_notices_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Levels))),
+        title: |t| t.island_levels,
+        extras: &[|t| t.island, |t| t.island_levels_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Timers))),
+        title: |t| t.island_timers,
+        extras: &[|t| t.island, |t| t.island_timers_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Clipboard))),
+        title: |t| t.island_clipboard,
+        extras: &[|t| t.island, |t| t.island_clipboard_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::Files))),
+        title: |t| t.island_files,
+        extras: &[|t| t.island, |t| t.island_files_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::Shows(IslandModule::System))),
+        title: |t| t.island_system,
+        extras: &[|t| t.island, |t| t.island_system_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::OverFullScreen)),
+        title: |t| t.island_over_full_screen,
+        extras: &[|t| t.island, |t| t.island_over_full_screen_hint],
+    },
+    IndexedItem {
+        page: Page::Island,
+        control: Some(Control::Island(IslandControl::AllowNotices)),
+        title: |t| t.island_allow,
+        extras: &[|t| t.island, |t| t.island_allow_hint, |t| t.notifications],
+    },
 ];
 
 /// Returns up to [`MAX_SEARCH_RESULTS`] ranked Settings matches for `query`.
@@ -651,7 +786,12 @@ mod tests {
         assert_eq!(genie[0].page, Page::DesktopDock);
         assert_eq!(genie[0].control, Some(Control::Popup(Popup::Minimize)));
 
-        let clip = search_settings("clipboard", &en_us::SETTINGS);
+        // What is called just that comes first, and the other is there.
+        let clips = search_settings("clipboard", &en_us::SETTINGS);
+        assert_eq!(clips[0].page, Page::Island);
+        assert!(clips.iter().any(|found| found.page == Page::Spotlight));
+
+        let clip = search_settings("clipboard history", &en_us::SETTINGS);
         assert_eq!(clip[0].page, Page::Spotlight);
         assert_eq!(clip[0].control, Some(Control::SpotlightClipboardHistory));
 

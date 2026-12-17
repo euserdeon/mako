@@ -38,7 +38,7 @@ mod windows_app {
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, CatalogUpdates, ClipboardHistoryService,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CARRIES_FOR_ISLAND, CaptureSource, CatalogUpdates, ClipboardHistoryService, IslandService, carry_for_island,
         ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
@@ -65,7 +65,7 @@ mod windows_app {
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
-    use shell_core::{
+    use shell_core::{ IslandModule,
         Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
         DockUtilityKind,
@@ -533,6 +533,8 @@ mod windows_app {
         alerts: Option<AlertService>,
         /// Floating Liquid Glass System HUD (Volume, Mute, Brightness) with 0% idle CPU/GPU.
         hud: Option<SystemHudService>,
+        /// The island at the top of the display, while on in Settings.
+        island: Option<IslandService>,
         /// Floating Liquid Glass `Alt+Tab` Window Switcher with 0% idle CPU/GPU.
         switcher: Option<WindowSwitcherService>,
         /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
@@ -596,6 +598,31 @@ mod windows_app {
     }
 
     impl MainServices {
+        /// The island as Settings has it, and what it takes over: the volume and music panels, and
+        /// the clipboard's listener.
+        fn sync_island(&mut self, look: AlertLook, capture: Option<CaptureSource>) {
+            let (prefs, dock) = (look.appearance.island, look.appearance.dock);
+            if let Some(clipboard) = &self.clipboard {
+                let spotlight = look.appearance.menu_bar.spotlight_clipboard_history;
+                clipboard.set_enabled(spotlight || prefs.has(IslandModule::Clipboard));
+            }
+            match &self.island {
+                Some(island) if prefs.enabled => island.set_look(look),
+                None if prefs.enabled => {
+                    let copies = self.clipboard.as_ref().map(ClipboardHistoryService::feed);
+                    self.island = IslandService::start(look, capture, copies);
+                }
+                _ => self.island = None,
+            }
+            if let Some(hud) = &self.hud {
+                let island = self.island.as_ref().map(IslandService::handle);
+                let shows = |module| island.is_some() && prefs.has(module);
+                hud.set_enabled(dock.show_system_hud || shows(IslandModule::Levels));
+                hud.set_media_enabled(dock.show_media_hud && !shows(IslandModule::Music));
+                hud.set_island(island.filter(|_| prefs.has(IslandModule::Levels)));
+            }
+        }
+
         /// The Dock on the display at `screen`, if one other than the main one is there.
         fn other_dock_at(
             &self,
@@ -1929,7 +1956,8 @@ mod windows_app {
                 && let DockRole::Main(main) = &self.role
                 && let Some(clipboard) = &main.clipboard
             {
-                clipboard.set_enabled(next.spotlight_clipboard_history);
+                let island = self.appearance.island.has(IslandModule::Clipboard);
+                clipboard.set_enabled(next.spotlight_clipboard_history || island);
             }
             let want_media_watch = next.enabled && next.show_now_playing;
             let had_media_watch = previous.enabled && previous.show_now_playing;
@@ -2247,6 +2275,7 @@ mod windows_app {
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
+            main.island = None;
             main.clipboard = None;
             main.media_watch = None;
             main.trash_monitor = None;
@@ -2765,6 +2794,16 @@ mod windows_app {
             }
         }
 
+        fn sync_island(&mut self, window: &LayeredDockWindow) {
+            let look = AlertLook {
+                appearance: self.appearance,
+                theme: self.theme.clone(),
+            };
+            if let DockRole::Main(main) = &mut self.role {
+                main.sync_island(look, window.capture_source());
+            }
+        }
+
         fn write_config(&self) -> bool {
             let mode = self.appearance.glass_mode(self.os_dark);
             let mut cfg = self.model.to_config(
@@ -2847,18 +2886,9 @@ mod windows_app {
                         hud.set_look(look.clone());
                     }
                     if let Some(switcher) = &main.switcher {
-                        switcher.set_look(look);
+                        switcher.set_look(look.clone());
                     }
-                }
-                if previous_dock.show_system_hud != appearance.dock.show_system_hud
-                    && let Some(hud) = &main.hud
-                {
-                    hud.set_enabled(appearance.dock.show_system_hud);
-                }
-                if previous_dock.show_media_hud != appearance.dock.show_media_hud
-                    && let Some(hud) = &main.hud
-                {
-                    hud.set_media_enabled(appearance.dock.show_media_hud);
+                    main.sync_island(look, window.capture_source());
                 }
                 if previous_dock.show_window_switcher != appearance.dock.show_window_switcher
                     && let Some(switcher) = &main.switcher
@@ -2932,7 +2962,7 @@ mod windows_app {
             if previous_hide != self.appearance.dock.hide_mode {
                 self.apply_hide_mode(window);
             }
-            self.apply_menu_bar(appearance.menu_bar, window);
+            self.apply_menu_bar(appearance.menu_bar.beside(&appearance.island), window);
             let dock = self.appearance.dock;
             if previous_dock.displays != dock.displays {
                 self.reconcile_other_docks(window);
@@ -3046,6 +3076,11 @@ mod windows_app {
             self.covered = self.appearance.dock.hide_mode == DockHideMode::WhenCovered
                 && !self.rest_glass.is_empty()
                 && windows_cover(self.rest_glass);
+            if let DockRole::Main(main) = &self.role
+                && let Some(island) = &main.island
+            {
+                island.look_behind();
+            }
         }
 
         /// Feeds what the Dock knows to its hide rule and follows the answer: slides away or
@@ -4784,6 +4819,7 @@ mod windows_app {
                     let mut set_run_as_admin = None;
                     let mut set_dynamic_wallpaper = None;
                     let mut set_desktop = None;
+                    let mut set_lyrics = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4810,6 +4846,7 @@ mod windows_app {
                             }
                             FinderMessage::CalendarChanged => calendar = true,
                             FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
+                            FinderMessage::SetIslandLyrics { on } => set_lyrics = Some(on),
                             _ => {}
                         }
                     }
@@ -4817,6 +4854,9 @@ mod windows_app {
                     if calendar {
                         if let Some(alerts) = &main.alerts {
                             alerts.reload();
+                        }
+                        if let Some(island) = &main.island {
+                            island.calendar_changed();
                         }
                         self.top_bar.reload_calendar();
                         if !self.top_bar.is_empty() {
@@ -4869,6 +4909,12 @@ mod windows_app {
                         let enabled = appearance.desktop.enabled;
                         appearance.desktop = desktop.sanitize();
                         appearance.desktop.enabled = enabled;
+                        self.apply_appearance(appearance, window);
+                        spawn_notify_settings(appearance);
+                    }
+                    if let Some(on) = set_lyrics {
+                        let mut appearance = self.appearance;
+                        appearance.island.lyrics = on;
                         self.apply_appearance(appearance, window);
                         spawn_notify_settings(appearance);
                     }
@@ -5259,6 +5305,12 @@ mod windows_app {
     static START_ANEW: AtomicBool = AtomicBool::new(false);
 
     pub fn run() -> anyhow::Result<()> {
+        // Started by the Mako that runs, to take what is dragged to its island: not a shell.
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(CARRIES_FOR_ISLAND) {
+            carry_for_island(&args.next().unwrap_or_default());
+            return Ok(());
+        }
         run_shell()?;
         if START_ANEW.load(Ordering::Acquire) {
             start_as_user(&std::env::args().skip(1).collect::<Vec<_>>());
@@ -5332,7 +5384,7 @@ mod windows_app {
             .replace_taskbar_override
             .unwrap_or(config.replace_taskbar);
 
-        let menu_bar_cfg = config.menu_bar;
+        let menu_bar_cfg = config.menu_bar.beside(&config.island);
         let system_lang = system_ui_language();
         let system_24h = system_prefers_24h_clock();
 
@@ -5462,6 +5514,7 @@ mod windows_app {
                 appearance.dock.show_system_hud,
                 appearance.dock.show_media_hud,
             ),
+            island: None,
             switcher: WindowSwitcherService::start(
                 AlertLook {
                     appearance,
@@ -5549,6 +5602,7 @@ mod windows_app {
         );
         // `Show apps from: This Display` keeps the ones on this display.
         app.refresh_windows();
+        app.sync_island(&window);
         app.menu_bar_cfg = menu_bar_cfg;
         app.system_lang = system_lang;
         app.system_24h = system_24h;
