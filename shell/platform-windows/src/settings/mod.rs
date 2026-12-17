@@ -2693,6 +2693,46 @@ mod tests {
                 false,
                 Page::DesktopDock,
             ),
+            (
+                "defaults-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark-end",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
         ] {
             let window_buttons = name.starts_with("window-buttons-");
             let apps: Vec<AppExe> = ["notepad.exe", "code.exe", "firefox.exe", "explorer.exe"]
@@ -2714,6 +2754,10 @@ mod tests {
             };
             appearance.menu_bar.language = lang.into();
             appearance.desktop.enabled = !name.starts_with("desktop-off");
+            if page == Page::Defaults {
+                appearance.defaults.finder_win_e = true;
+                appearance.defaults.activity_ctrl_shift_esc = true;
+            }
             appearance.window_buttons.on_the_left =
                 window_buttons && !name.starts_with("window-buttons-off");
             if let Some(app) = apps.get(2) {
@@ -3703,5 +3747,87 @@ mod tests {
         let share = run_and_check(&mut app, "toggle replace taskbar");
         assert!(share < 0.25, "toggling replace taskbar drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    #[test]
+    fn defaults_pane_navigation_toggles_restore_and_settle_idle() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.view.focused = true;
+        app.navigate(Page::Defaults);
+        assert_eq!(app.page, Page::Defaults);
+        assert!(app.view.nav.can_back);
+        assert!(!app.view.nav.can_forward);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial defaults");
+
+        for expected in [
+            Control::Defaults(DefaultsControl::FinderWinE),
+            Control::Defaults(DefaultsControl::FinderMakoFolders),
+            Control::Defaults(DefaultsControl::FinderSystem),
+            Control::Defaults(DefaultsControl::ActivityShortcut),
+            Control::Defaults(DefaultsControl::ActivitySystem),
+            Control::GeneralReplaceTaskbar,
+            Control::ToggleLauncherKey,
+            Control::ToggleWindowSwitcher,
+            Control::Defaults(DefaultsControl::RestoreWindows),
+        ] {
+            assert!(
+                app.layout.controls.iter().any(|(c, _)| *c == expected),
+                "expected {expected:?} in Default Apps hit list and Tab order"
+            );
+        }
+
+        // Runtime toggles flip, animate with localized damage, and settle to 0% idle.
+        app.activate(Control::Defaults(DefaultsControl::FinderWinE));
+        assert!(app.view.appearance.defaults.finder_win_e);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle Win+E");
+        assert!(share < 0.25, "toggling Win+E drew {share} of the window");
+        assert!(!app.needs_frame(false), "Win+E settled to 0% idle");
+
+        app.activate(Control::Defaults(DefaultsControl::FinderMakoFolders));
+        assert!(!app.view.appearance.defaults.finder_for_mako_folders);
+        app.activate(Control::Defaults(DefaultsControl::ActivityShortcut));
+        assert!(app.view.appearance.defaults.activity_ctrl_shift_esc);
+        run_and_check(&mut app, "toggle folders and activity shortcut");
+        assert!(!app.needs_frame(false), "runtime toggles settled to 0% idle");
+
+        // OS-backed switches toggle when binaries are present.
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        assert!(app.view.general.finder_system_default);
+        app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
+        assert!(app.view.general.activity_system_default);
+        run_and_check(&mut app, "toggle OS default handlers");
+        assert!(!app.needs_frame(false), "OS toggles settled to 0% idle");
+
+        // Restore Windows defaults clears both runtime overrides and OS states.
+        app.activate(Control::Defaults(DefaultsControl::RestoreWindows));
+        assert_eq!(
+            app.view.appearance.defaults,
+            DefaultsPreferences::windows_defaults()
+        );
+        assert!(!app.view.general.finder_system_default);
+        assert!(!app.view.general.activity_system_default);
+        run_and_check(&mut app, "restore Windows defaults");
+        assert!(!app.needs_frame(false), "restore settled to 0% idle");
+
+        // Missing sibling binaries block enabling, while still allowing turning off an active one.
+        app.view.general.finder_available = false;
+        app.view.general.activity_available = false;
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
+        assert!(!app.view.general.finder_system_default);
+        assert!(!app.view.general.activity_system_default);
+
+        app.view.general.finder_system_default = true;
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        assert!(!app.view.general.finder_system_default);
+
+        // Back / Forward history returns cleanly between Appearance and Defaults.
+        app.go(NavButton::Back);
+        assert_eq!(app.page, Page::Appearance);
+        assert!(app.view.nav.can_forward);
+        app.go(NavButton::Forward);
+        assert_eq!(app.page, Page::Defaults);
     }
 }

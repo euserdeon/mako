@@ -677,6 +677,25 @@ mod tests {
         let musica = search_settings("música", &pt_br::SETTINGS);
         assert!(musica.iter().any(|e| e.control == Some(Control::ToggleMediaHud)));
 
+        let win_e = search_settings("win+e", &en_us::SETTINGS);
+        assert_eq!(win_e[0].page, Page::Defaults);
+        assert_eq!(
+            win_e[0].control,
+            Some(Control::Defaults(DefaultsControl::FinderWinE))
+        );
+
+        let taskmgr = search_settings("task manager", &en_us::SETTINGS);
+        assert!(taskmgr.iter().any(|e| {
+            e.page == Page::Defaults
+                && e.control == Some(Control::Defaults(DefaultsControl::ActivitySystem))
+        }));
+
+        let pt_defaults = search_settings("apps padrão", &pt_br::SETTINGS);
+        assert_eq!(pt_defaults[0].page, Page::Defaults);
+
+        let pt_taskmgr = search_settings("gerenciador de tarefas", &pt_br::SETTINGS);
+        assert!(pt_taskmgr.iter().any(|e| e.page == Page::Defaults));
+
         assert!(search_settings("zzzz_no_match_999", &en_us::SETTINGS).is_empty());
     }
 }
