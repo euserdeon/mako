@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::ColorRgb;
 use tidal_glass::tidal_glass::GlassShape;
-use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
+    D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11ShaderResourceView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Threading::{
@@ -555,6 +556,24 @@ impl MenuMaterial {
         island
     }
 
+    /// What of a surface of `size` pixels `island` draws on, its shadow too: the rest stays clear.
+    pub(crate) fn island_is_on(
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
+        let around = ISLAND_SHADOW * scale;
+        let side = body.half_size.x + shoulder.max(0.0);
+        let left = body.center.x - side.max(body.center.x - drop[0] + drop[2]) - around;
+        let right = (body.center.x + side).max(drop[0] + drop[2]) + around;
+        let bottom = (body.center.y + body.half_size.y).max(drop[1] + drop[2]) + around;
+        let (left, right) = (left.floor().max(0.0) as i32, (right.ceil() as i32).min(size.0));
+        let bottom = (bottom.ceil() as i32).min(size.1);
+        ScreenRect::new(left, 0, (right - left).max(0), bottom.max(0))
+    }
+
     /// Glass of this tone (`0..=1`) that blurs `blur` times as far, drawn `shown` (`0..=1`) over
     /// something as light as `ambient`. After `with_dock_pill`.
     fn with_tone(mut self, tone: f32, blur: f32, shown: f32, ambient: f32) -> Self {
@@ -874,7 +893,13 @@ pub(crate) struct MenuShader {
     blur: Option<GlassBlur>,
     /// Goes up with each backdrop that comes.
     backdrops: u32,
+    /// The only part of the surface there is anything on (`draw_only_on`), and what keeps to it.
+    only_on: Option<ScreenRect>,
+    keeps_to: Option<ID3D11RasterizerState>,
 }
+
+/// How far around the island its shadow goes, in DIPs.
+const ISLAND_SHADOW: f32 = 40.0;
 
 /// Clamps a local-pixel dirty rectangle into a non-empty `D3D11_BOX` within `surface`.
 fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11_BOX> {
@@ -967,11 +992,32 @@ impl MenuShader {
             shade: Easing::default(),
             blur: None,
             backdrops: 0,
+            only_on: None,
+            keeps_to: None,
         })
     }
 
     pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
         self.surface.waitable_handle()
+    }
+
+    /// From now on only `part` of the surface is drawn, the rest being clear: the island's is made
+    /// for it open, and it is small nearly all the time.
+    pub(crate) fn draw_only_on(&mut self, part: ScreenRect) {
+        if self.keeps_to.is_none() {
+            let within = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ScissorEnable: true.into(),
+                ..Default::default()
+            };
+            // SAFETY: A state of this device, described in full.
+            let _ = unsafe {
+                self.device.CreateRasterizerState(&within, Some(&mut self.keeps_to))
+            };
+        }
+        self.only_on = Some(part);
     }
 
     /// Whether its window is on the screen. One that is kept for the next time, hidden, needs none
@@ -1374,7 +1420,23 @@ impl MenuShader {
                     self.going.as_ref().map(|going| going.view.clone()),
                 ]),
             );
+            let part = self.only_on.zip(self.keeps_to.as_ref());
+            if let Some((on, keeps_to)) = part {
+                // What the buffer had is not known.
+                self.context.ClearRenderTargetView(&self.target, &[0.0; 4]);
+                self.context.RSSetScissorRects(Some(&[RECT {
+                    left: on.x,
+                    top: on.y,
+                    right: on.right(),
+                    bottom: on.bottom(),
+                }]));
+                self.context.RSSetState(keeps_to);
+            }
             self.context.Draw(3, 0);
+            if part.is_some() {
+                // The context is shared with whatever else is drawn on this thread.
+                self.context.RSSetState(None);
+            }
             self.context
                 .PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
@@ -1399,6 +1461,60 @@ pub(crate) mod tests {
         ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn nothing_of_the_island_is_drawn_off_the_part_it_is_drawn_on() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0f32, 1.5, 2.0] {
+            let size = ((640.0 * scale) as u32, (400.0 * scale) as u32);
+            let middle = size.0 as f32 * 0.5;
+            let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+            let nothing = vec![0u32; desktop.len()];
+            // Small, playing music, with a drop beside it, and open; each at the edge or below it.
+            for (wide, tall, shoulder, drop) in [
+                (96.0, 26.0, 6.0, [0.0; 3]),
+                (182.0, 33.0, 8.0, [0.0; 3]),
+                (182.0, 33.0, 8.0, [120.0, 17.0, 15.0]),
+                (500.0, 248.0, 14.0, [0.0; 3]),
+            ] {
+                for (top, theme, black) in [
+                    (0.0, DockTheme::dark(), true),
+                    (0.0, DockTheme::light(), false),
+                    (8.0, DockTheme::dark(), false),
+                ] {
+                    let past = if top > 0.0 { 0.0 } else { 80.0 };
+                    let half = Vec2::new(wide * 0.5 * scale, (tall + past) * 0.5 * scale);
+                    let center = Vec2::new(middle, (top + tall) * scale - half.y);
+                    let body = GlassShape::rounded(center, half, 16.0 * scale, 4.0);
+                    let drop: [f32; 3] = if drop[2] > 0.0 {
+                        [middle + drop[0] * scale, drop[1] * scale, drop[2] * scale]
+                    } else {
+                        [middle, 0.0, 0.0]
+                    };
+                    let shoulder = shoulder * scale;
+                    let material =
+                        MenuMaterial::island(body, shoulder, drop, scale, &theme, 1.0, black);
+                    let drawn = gpu.render(size, &desktop, &nothing, material).expect("drawn");
+                    let within = (size.0 as i32, size.1 as i32);
+                    let on = MenuMaterial::island_is_on(&body, shoulder, drop, scale, within);
+                    let past = drawn.iter().enumerate().filter(|(i, px)| {
+                        let (x, y) = (*i as i32 % within.0, *i as i32 / within.0);
+                        let inside = x >= on.x && x < on.right() && y >= on.y && y < on.bottom();
+                        **px != 0 && !inside
+                    });
+                    let what = format!("{wide}x{tall} at {top}, {scale}x, black {black}: {on:?}");
+                    assert_eq!(past.count(), 0, "{what}");
+                    assert!(drawn.iter().any(|px| *px != 0), "{what}");
+                    if wide < 200.0 {
+                        let part = on.width * on.height;
+                        assert!(part * 5 < within.0 * within.1, "{what}: most of it is left out");
+                    }
+                }
+            }
+        }
+    }
 
     pub(crate) struct HeadlessMenuGpu {
         device: ID3D11Device,
