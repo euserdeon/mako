@@ -6,6 +6,7 @@
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
 use shell_core::{GlassParameter, fuzzy_score};
 
+use super::defaults_page::DefaultsControl;
 use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 use super::layout::{Control, Page, Popup, SliderId};
@@ -27,6 +28,7 @@ pub(super) struct SearchEntry {
 fn page_icon(page: Page) -> (SidebarGlyph, u32) {
     match page {
         Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
+        Page::Defaults => (SidebarGlyph::Defaults, 0xFF_007AFF),
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
         Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
         Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
@@ -520,6 +522,70 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::WallpaperPickDark),
         title: |t| t.wallpaper_dark_row,
         extras: &[|t| t.wallpaper, |t| t.dark],
+    },
+    // Default Apps
+    IndexedItem {
+        page: Page::Defaults,
+        control: None,
+        title: |t| t.defaults,
+        extras: &[
+            |t| t.defaults_file_manager,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_shell_section,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderWinE)),
+        title: |t| t.defaults_finder_win_e,
+        extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_win_e_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderMakoFolders)),
+        title: |t| t.defaults_finder_mako_folders,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_file_manager,
+            |t| t.defaults_finder_mako_folders_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderSystem)),
+        title: |t| t.defaults_finder_system,
+        extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_system_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::ActivityShortcut)),
+        title: |t| t.defaults_activity_shortcut,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_activity_shortcut_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::ActivitySystem)),
+        title: |t| t.defaults_activity_system,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_activity_system_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::RestoreWindows)),
+        title: |t| t.defaults_restore_windows,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_reset_section,
+            |t| t.defaults_restore_windows_hint,
+            |t| t.defaults_restore_button,
+        ],
     },
 ];
 

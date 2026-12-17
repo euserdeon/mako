@@ -8,6 +8,7 @@ use shell_core::{
 };
 use shell_ui::RectF;
 
+use super::defaults_page::{self, DefaultsControl};
 use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 
@@ -335,6 +336,8 @@ pub(super) enum Control {
     ResetLauncher,
     /// Settings → Desktop.
     Desktop(DesktopControl),
+    /// Settings → Default Apps.
+    Defaults(DefaultsControl),
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -351,6 +354,14 @@ pub(super) struct GeneralState {
     pub recovery_ready: bool,
     pub wallpaper_fit: WallpaperFit,
     pub dynamic_wallpaper: bool,
+    /// Whether Mako Finder is registered in `HKCU\Software\Classes\Folder\shell\open\command`.
+    pub finder_system_default: bool,
+    /// Whether Mako Activity Monitor is registered as IFEO `Debugger` for `taskmgr.exe`.
+    pub activity_system_default: bool,
+    /// Whether `mako-finder.exe` exists next to this executable.
+    pub finder_available: bool,
+    /// Whether `mako-activity.exe` exists next to this executable.
+    pub activity_available: bool,
 }
 
 impl Control {
@@ -415,6 +426,9 @@ impl Control {
             Self::ToggleRecents => (dock.show_recents, false),
             Self::ToggleAppIcons => (dock.app_icons, false),
             Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
+            Self::Defaults(control) => {
+                return control.toggle_state(&appearance.defaults, general);
+            }
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
         })
@@ -489,6 +503,10 @@ pub(super) enum CardKind {
     DesktopStacks,
     DesktopView,
     DesktopDisks,
+    DefaultsFileManager,
+    DefaultsActivity,
+    DefaultsShell,
+    DefaultsRecovery,
 }
 
 #[derive(Clone)]
@@ -687,6 +705,7 @@ const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
     SidebarEntry {
         label: match page {
             Page::General => |t| t.general,
+            Page::Defaults => |t| t.defaults,
             Page::Appearance => |t| t.appearance,
             Page::DesktopDock => |t| t.desktop_dock,
             Page::Launcher => |t| t.launcher,
@@ -711,6 +730,7 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
     ],
     &[
         opens(Page::General, SidebarGlyph::General, 0xFF_8E8E93),
+        opens(Page::Defaults, SidebarGlyph::Defaults, 0xFF_007AFF),
         absent(
             |t| t.accessibility,
             SidebarGlyph::Accessibility,
@@ -819,13 +839,14 @@ impl Layout {
             15.0 * scale,
         ));
 
-        // Sidebar rows: grouped macOS Tahoe panes with only `Appearance` enabled.
+        // Sidebar rows: grouped macOS Tahoe panes.
+        let row_count: usize = SIDEBAR_GROUPS.iter().map(|group| group.len()).sum();
         let row_h = 28.0 * scale;
-        let stride = ((h - 184.0) / 17.0).clamp(25.0, 34.0) * scale;
+        let stride = ((h - 184.0) / row_count as f32).clamp(25.0, 34.0) * scale;
         let row_h = row_h.min(stride - scale);
         let group_gap = 10.0 * scale;
         let mut row_y = avatar.bottom() + 18.0 * scale;
-        let mut sidebar_rows = Vec::with_capacity(17);
+        let mut sidebar_rows = Vec::with_capacity(row_count);
         for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
             if group_index > 0 {
                 row_y += group_gap;
@@ -1874,6 +1895,66 @@ impl Layout {
             y += height;
             card(CardKind::LauncherReset, top, &mut y);
             y - 16.0
+        } else if page == Page::Defaults {
+            let mut y = 68.0;
+            let btn_h = 26.0;
+            let btn_w = 92.0;
+            for part in defaults_page::parts(t) {
+                sections.push((part.title, RectF::new(content_x, y, card_w, 18.0)));
+                y += 24.0;
+                let top = y;
+                for (index, row) in part.rows.into_iter().enumerate() {
+                    let divider = index > 0;
+                    match row {
+                        defaults_page::Row::Switch {
+                            control,
+                            label,
+                            subtitle,
+                        } => {
+                            let height = if subtitle.is_empty() {
+                                TOGGLE_ROW_HEIGHT
+                            } else {
+                                TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                            };
+                            toggles.push(ToggleRow {
+                                control,
+                                label,
+                                subtitle,
+                                rect: RectF::new(inner_x, y, inner_w, height),
+                                divider,
+                                enabled: true,
+                            });
+                            y += height;
+                        }
+                        defaults_page::Row::Action {
+                            control,
+                            label,
+                            subtitle,
+                            button,
+                        } => {
+                            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+                            let btn_y = y + (height - btn_h) * 0.5;
+                            actions.push(ActionRow {
+                                label,
+                                subtitle,
+                                dynamic_sub: None,
+                                rect: RectF::new(inner_x, y, inner_w, height),
+                                buttons: vec![(
+                                    control,
+                                    button,
+                                    RectF::new(inner_x + inner_w - btn_w, btn_y, btn_w, btn_h),
+                                )],
+                                divider,
+                            });
+                            y += height;
+                        }
+                    }
+                }
+                y += 6.0;
+                cards.push((part.card, RectF::new(content_x, top, card_w, y - top)));
+                y += 16.0;
+            }
+            y - 16.0
         } else {
             // Wallpaper pane: live desktop wallpaper preview, image picker, fit mode & Light/Dark pair.
             let mut y = 68.0;
@@ -2447,7 +2528,7 @@ mod tests {
             let &(control, shadow) = end.controls.last().unwrap();
             assert_eq!(end.hit(shadow.center_x(), shadow.center_y()), Some(control));
             assert!(end.hit(shadow.center_x(), end.viewport.y - 1.0).is_none());
-            assert_eq!(layout.sidebar_rows.len(), 17);
+            assert_eq!(layout.sidebar_rows.len(), 18);
             assert!(
                 layout
                     .sidebar_rows

@@ -8,6 +8,8 @@ use crate::theme::DockThemeMode;
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPage {
     General,
+    /// Which Windows apps, shortcuts and shell surfaces Mako replaces.
+    Defaults,
     #[default]
     Appearance,
     DesktopDock,
@@ -20,8 +22,9 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
+        Self::Defaults,
         Self::Appearance,
         Self::DesktopDock,
         Self::Launcher,
@@ -34,6 +37,7 @@ impl SettingsPage {
     pub const fn title(self, t: &SettingsStrings) -> &'static str {
         match self {
             Self::General => t.general,
+            Self::Defaults => t.defaults,
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
             Self::Launcher => t.launcher,
