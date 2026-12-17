@@ -77,13 +77,11 @@ fn query_global_if_totals() -> Option<(u64, u64, u64, u64)> {
             if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
                 continue;
             }
-            // Skip virtual/filter sub-interfaces that double-count hardware NICs.
+            // Only the adapters themselves (`HardwareInterface`, the first bit). Windows lists every
+            // filter bound to one as an interface with the same counters, and what a VPN or a
+            // virtual switch carries goes out through an adapter too: each would count again.
             if row.InterfaceAndOperStatusFlags._bitfield & 0x01 == 0 {
-                // HardwareInterface bit 0 == 0 means software/filter adapter; keep if none else
-                // only count non-filter adapters with actual physical link or VPN/WLAN.
-                if row.PhysicalAddressLength == 0 {
-                    continue;
-                }
+                continue;
             }
             bytes_in = bytes_in.saturating_add(row.InOctets);
             bytes_out = bytes_out.saturating_add(row.OutOctets);
@@ -320,8 +318,8 @@ struct EventTraceLogfileW {
     current_time: i64,
     buffers_read: u32,
     process_trace_mode: u32,
-    current_event: [u8; 104], // EVENT_TRACE (x64)
-    logfile_header: [u8; 272], // TRACE_LOGFILE_HEADER (x64)
+    current_event: [u64; 11], // EVENT_TRACE, 88 bytes (x64)
+    logfile_header: [u64; 35], // TRACE_LOGFILE_HEADER, 280 bytes (x64)
     buffer_callback: *const c_void,
     buffer_size: u32,
     filled: u32,
@@ -654,6 +652,20 @@ impl NetworkSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows reads these by offset: one field of the wrong size and no event ever arrives.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn trace_structures_lie_as_windows_reads_them() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<EventTraceLogfileW>(), 448);
+        assert_eq!(offset_of!(EventTraceLogfileW, buffer_callback), 400);
+        assert_eq!(offset_of!(EventTraceLogfileW, event_record_callback), 424);
+        assert_eq!(offset_of!(EventTraceLogfileW, context), 440);
+        assert_eq!(size_of::<EventTraceProperties>(), 120);
+        assert_eq!(size_of::<EventHeader>(), 80);
+        assert_eq!(size_of::<EventRecord>(), 112);
+    }
 
     #[test]
     fn classifies_kernel_network_event_ids() {

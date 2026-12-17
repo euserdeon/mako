@@ -11,6 +11,10 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Activity Monitor (`mako-activity.exe`):** what runs on the computer and what it uses, as macOS' own: CPU, memory, energy, disk and network, with search, details and *Force Quit*. Open it from the Mako menu, Spotlight or the launcher.
+  - A program is ended only if it is still the one asked about, as Windows gives a dead one's number to a new one, and one Windows cannot live without is never ended. *Quit* asks a window to close and never ends a program by force on its own.
+  - It reads nothing while minimized. What each program sends and receives needs Mako run as administrator.
+
 - **Dynamic Island (off by default):** *Settings → Dynamic Island* puts an island at the top of the display, which grows out of the edge with what is going on and goes again after it.
   - What plays, with its cover, its controls and how far it is; volume, brightness and what the sound comes out of; the timer that runs, alarms and what comes next in the calendar; the last texts copied; a tray for files, texts, links and pictures, dropped on it and dragged out elsewhere; how busy the processor, the memory, the graphics card and the network are; and what other apps notify of, once the user allows that in Windows' privacy settings. Any of them can be turned off.
   - With two things at once the more urgent has the island, and the other is in a drop beside it. What is paused gives the island up a few seconds later. The pointer over it makes it grow a little, a click opens it, one elsewhere closes it, and the wheel turns the volume. Its pages push one another out, each thing on them sliding to its place.

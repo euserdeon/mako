@@ -156,6 +156,8 @@ pub enum CalendarMessage {
 /// Messages sent to the Activity Monitor app (`\\.\pipe\mako-activity-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum ActivityMessage {
     /// Bring the existing Activity Monitor window forward (single instance).
     Focus,

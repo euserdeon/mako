@@ -106,7 +106,6 @@ impl ActivityTab {
                 ColumnId::EnergyImpact,
                 ColumnId::AvgEnergyImpact,
                 ColumnId::PowerMode,
-                ColumnId::PreventingSleep,
                 ColumnId::GpuPercent,
                 ColumnId::Pid,
                 ColumnId::User,
@@ -271,7 +270,6 @@ pub enum ColumnId {
     EnergyImpact,
     AvgEnergyImpact,
     PowerMode,
-    PreventingSleep,
     BytesWritten,
     BytesRead,
     WriteRate,
@@ -304,7 +302,6 @@ impl ColumnId {
             Self::EnergyImpact => s.col_energy_impact,
             Self::AvgEnergyImpact => s.col_avg_energy,
             Self::PowerMode => s.col_power_mode,
-            Self::PreventingSleep => s.col_preventing_sleep,
             Self::BytesWritten => s.col_bytes_written,
             Self::BytesRead => s.col_bytes_read,
             Self::WriteRate => s.col_write_rate,
@@ -321,7 +318,7 @@ impl ColumnId {
     pub const fn is_numeric(self) -> bool {
         !matches!(
             self,
-            Self::ProcessName | Self::Kind | Self::User | Self::PowerMode | Self::PreventingSleep
+            Self::ProcessName | Self::Kind | Self::User | Self::PowerMode
         )
     }
 
@@ -344,7 +341,6 @@ impl ColumnId {
             Self::Memory | Self::Commit | Self::Shared => 94.0,
             Self::EnergyImpact | Self::AvgEnergyImpact => 104.0,
             Self::PowerMode => 84.0,
-            Self::PreventingSleep => 114.0,
             Self::BytesWritten | Self::BytesRead => 106.0,
             Self::WriteRate | Self::ReadRate => 94.0,
             Self::IoOps => 88.0,
@@ -361,8 +357,7 @@ impl ColumnId {
             | Self::GpuTime
             | Self::WakeUps
             | Self::User
-            | Self::EnergyImpact
-            | Self::PreventingSleep => 68.0,
+            | Self::EnergyImpact => 68.0,
             _ => 54.0,
         }
     }
@@ -453,7 +448,6 @@ pub struct ProcessEntry {
     pub energy_impact: f32,
     pub avg_energy_impact: f32,
     pub eco_qos: bool,
-    pub preventing_sleep: bool,
     pub threads: u32,
     pub handles: u32,
     pub wake_ups_per_sec: u64,
@@ -860,7 +854,6 @@ fn compare_processes(a: &ProcessEntry, b: &ProcessEntry, sort: SortState) -> Ord
         ColumnId::EnergyImpact => a.energy_impact.total_cmp(&b.energy_impact),
         ColumnId::AvgEnergyImpact => a.avg_energy_impact.total_cmp(&b.avg_energy_impact),
         ColumnId::PowerMode => a.eco_qos.cmp(&b.eco_qos),
-        ColumnId::PreventingSleep => a.preventing_sleep.cmp(&b.preventing_sleep),
         ColumnId::BytesWritten => a.write_bytes.cmp(&b.write_bytes),
         ColumnId::BytesRead => a.read_bytes.cmp(&b.read_bytes),
         ColumnId::WriteRate => a.write_bytes_per_sec.cmp(&b.write_bytes_per_sec),
@@ -1186,13 +1179,6 @@ pub fn format_cell(proc: &ProcessEntry, col: ColumnId, strings: &ActivityStrings
                 strings.power_normal.to_string()
             }
         }
-        ColumnId::PreventingSleep => {
-            if proc.preventing_sleep {
-                strings.value_yes.to_string()
-            } else {
-                strings.value_no.to_string()
-            }
-        }
         ColumnId::BytesWritten => format_bytes(proc.write_bytes),
         ColumnId::BytesRead => format_bytes(proc.read_bytes),
         ColumnId::WriteRate => format_rate(proc.write_bytes_per_sec),
@@ -1232,7 +1218,6 @@ mod tests {
             energy_impact: cpu * 1.45,
             avg_energy_impact: cpu * 1.2,
             eco_qos: false,
-            preventing_sleep: false,
             threads: 8,
             handles: 120,
             wake_ups_per_sec: 42,

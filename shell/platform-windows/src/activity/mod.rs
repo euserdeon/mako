@@ -26,7 +26,7 @@ use mako_ui::widgets::chrome::Lights;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
 use shell_core::activity::{
     ActivityPreferences, ActivitySnapshot, ActivityTab, ColumnId, DisplayRow, HistorySample,
-    ProcessEntry, ProcessFilter, RefreshInterval, SystemSummary, TelemetryHistory,
+    ProcessEntry, ProcessFilter, ProcessKey, RefreshInterval, SystemSummary, TelemetryHistory,
     build_visible_rows,
 };
 use shell_core::i18n::{activity_strings_in, fill};
@@ -349,7 +349,8 @@ struct ActivityApp {
     search_focused: bool,
     column_drag: Option<ColumnDrag>,
 
-    quit_dialog_pid: Option<u32>,
+    /// The very process asked about: Windows gives a dead one's number to a new one.
+    quit_dialog: Option<ProcessKey>,
     inspect_pid: Option<u32>,
     popup_menu: Option<PopupMenu>,
     status: Option<StatusBanner>,
@@ -431,7 +432,7 @@ impl ActivityApp {
             search: TextField::new("", 80),
             search_focused: false,
             column_drag: None,
-            quit_dialog_pid: None,
+            quit_dialog: None,
             inspect_pid: None,
             popup_menu: None,
             status: None,
@@ -492,10 +493,10 @@ impl ActivityApp {
     }
 
     fn recompute_layout(&mut self) {
-        let quit_protected = self.quit_dialog_pid.map(|pid| {
+        let quit_protected = self.quit_dialog.map(|key| {
             self.processes
                 .iter()
-                .find(|p| p.pid == pid)
+                .find(|p| p.key() == key)
                 .is_some_and(ProcessEntry::is_kernel_pseudo)
         });
         let children = self.inspect_children();
@@ -822,7 +823,7 @@ impl ActivityApp {
             status_message: self.status.as_ref().map(|s| s.text.as_str()),
             tab_pill: self.tab_glide.motion(),
             buttons: &self.buttons,
-            quit_dialog_pid: self.quit_dialog_pid,
+            quit_dialog: self.quit_dialog,
             inspect_pid: self.inspect_pid,
             popup_menu: self.popup_menu.as_ref(),
             sampled_once: self.sampled_once,
@@ -1157,7 +1158,7 @@ impl ActivityApp {
             }
             MenuAction::QuitSelected => {
                 if let Some(pid) = self.selected_pid {
-                    self.quit_dialog_pid = Some(pid);
+                    self.ask_to_quit(pid);
                     full_repaint = true;
                 }
             }
@@ -1258,23 +1259,30 @@ impl ActivityApp {
         }
     }
 
-    fn perform_quit(&mut self, force: bool) {
-        let Some(pid) = self.quit_dialog_pid.take() else {
-            return;
-        };
-        let name = self
+    /// Opens the question for the process that has this number now.
+    fn ask_to_quit(&mut self, pid: u32) {
+        self.quit_dialog = self
             .processes
             .iter()
             .find(|p| p.pid == pid)
+            .map(ProcessEntry::key);
+    }
+
+    fn perform_quit(&mut self, force: bool) {
+        let Some(key) = self.quit_dialog.take() else {
+            return;
+        };
+        let pid = key.pid;
+        let name = self
+            .processes
+            .iter()
+            .find(|p| p.key() == key)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
         let outcome = if force {
-            force_quit_process(pid)
+            force_quit_process(key)
         } else {
-            match quit_process_graceful(pid) {
-                QuitOutcome::NoWindow => force_quit_process(pid),
-                other => other,
-            }
+            quit_process_graceful(key)
         };
         let s = self.strings();
         let msg = match outcome {
@@ -1283,7 +1291,8 @@ impl ActivityApp {
             QuitOutcome::Protected => fill(s.quit_dialog_protected, &[&name]),
             QuitOutcome::AccessDenied => fill(s.status_access_denied, &[&name]),
             QuitOutcome::NotFound => fill(s.status_not_found, &[&name]),
-            QuitOutcome::NoWindow | QuitOutcome::Failed => fill(s.status_access_denied, &[&name]),
+            QuitOutcome::NoWindow => fill(s.status_no_window, &[&name]),
+            QuitOutcome::Failed => fill(s.status_access_denied, &[&name]),
         };
         if matches!(outcome, QuitOutcome::ForceClosed | QuitOutcome::QuitSent)
             && let Some(ref sampler) = self.sampler
@@ -1352,7 +1361,7 @@ impl ActivityApp {
         match hit {
             Hit::QuitBtn => {
                 if let Some(pid) = self.selected_pid {
-                    self.quit_dialog_pid = Some(pid);
+                    self.ask_to_quit(pid);
                     self.recompute_layout();
                     self.mark_full();
                 }
@@ -1421,7 +1430,7 @@ impl ActivityApp {
                 }
             }
             Hit::QuitDialogCancel => {
-                self.quit_dialog_pid = None;
+                self.quit_dialog = None;
                 self.recompute_layout();
                 self.mark_full();
             }
@@ -1466,7 +1475,7 @@ impl ActivityApp {
                         .find(|p| p.pid == pid)
                         .is_some_and(|p| !p.is_kernel_pseudo())
                 {
-                    self.quit_dialog_pid = Some(pid);
+                    self.ask_to_quit(pid);
                     self.recompute_layout();
                     self.mark_full();
                 }
@@ -1498,8 +1507,8 @@ impl ActivityApp {
         if key == vk::ESCAPE {
             if self.popup_menu.is_some() {
                 self.close_popup_menu();
-            } else if self.quit_dialog_pid.is_some() {
-                self.quit_dialog_pid = None;
+            } else if self.quit_dialog.is_some() {
+                self.quit_dialog = None;
                 self.recompute_layout();
                 self.mark_full();
             } else if self.inspect_pid.is_some() {
@@ -1531,7 +1540,7 @@ impl ActivityApp {
         }
 
         // Modal Quit dialog keyboard shortcuts.
-        if self.quit_dialog_pid.is_some() {
+        if self.quit_dialog.is_some() {
             if key == vk::ENTER {
                 self.perform_quit(false);
             }
@@ -1675,7 +1684,7 @@ impl ActivityApp {
             }
             vk::DELETE => {
                 if let Some(pid) = self.selected_pid {
-                    self.quit_dialog_pid = Some(pid);
+                    self.ask_to_quit(pid);
                     self.recompute_layout();
                     self.mark_full();
                 }
@@ -1791,7 +1800,7 @@ impl ActivityApp {
             Some(Hit::Row(vidx)) => {
                 self.activate_hit(Hit::Row(vidx));
                 if double_click
-                    && self.quit_dialog_pid.is_none()
+                    && self.quit_dialog.is_none()
                     && self.inspect_pid.is_none()
                     && let Some(pid) = self.selected_pid
                 {
@@ -2059,7 +2068,7 @@ impl SettingsWindowHandler for ActivityApp {
                 // Right click (`button == 1` in `SettingsWindow`): row context menu or column picker.
                 if button == 1 {
                     self.close_popup_menu();
-                    if self.quit_dialog_pid.is_none() && self.inspect_pid.is_none() {
+                    if self.quit_dialog.is_none() && self.inspect_pid.is_none() {
                         if self.layout.table_header.contains(x, y) {
                             self.open_columns_menu(x, y);
                         } else if let Some(Hit::Row(vidx) | Hit::Disclosure(vidx)) =
@@ -2130,7 +2139,7 @@ impl SettingsWindowHandler for ActivityApp {
             SettingsWindowEvent::Wheel { x, y, delta_y, .. } => {
                 if self.column_drag.is_some()
                     || self.popup_menu.is_some()
-                    || self.quit_dialog_pid.is_some()
+                    || self.quit_dialog.is_some()
                     || self.inspect_pid.is_some()
                 {
                     return;
@@ -2151,7 +2160,7 @@ impl SettingsWindowHandler for ActivityApp {
             }
             SettingsWindowEvent::Char(ch) => {
                 if self.search_focused
-                    && self.quit_dialog_pid.is_none()
+                    && self.quit_dialog.is_none()
                     && self.inspect_pid.is_none()
                     && self.popup_menu.is_none()
                     && self.search.char(ch) == FieldEvent::Edited
@@ -2198,7 +2207,6 @@ mod tests {
                 energy_impact: 8.6,
                 avg_energy_impact: 7.4,
                 eco_qos: false,
-                preventing_sleep: false,
                 threads: 312,
                 handles: 4820,
                 wake_ups_per_sec: 1458,
@@ -2236,7 +2244,6 @@ mod tests {
                 energy_impact: 29.8,
                 avg_energy_impact: 24.1,
                 eco_qos: false,
-                preventing_sleep: true,
                 threads: 28,
                 handles: 642,
                 wake_ups_per_sec: 325,
@@ -2274,7 +2281,6 @@ mod tests {
                 energy_impact: 6.2,
                 avg_energy_impact: 5.1,
                 eco_qos: false,
-                preventing_sleep: false,
                 threads: 14,
                 handles: 280,
                 wake_ups_per_sec: 92,
@@ -2312,7 +2318,6 @@ mod tests {
                 energy_impact: 3.1,
                 avg_energy_impact: 2.8,
                 eco_qos: false,
-                preventing_sleep: false,
                 threads: 10,
                 handles: 194,
                 wake_ups_per_sec: 14,
@@ -2350,7 +2355,6 @@ mod tests {
                 energy_impact: 46.2,
                 avg_energy_impact: 38.5,
                 eco_qos: false,
-                preventing_sleep: true,
                 threads: 46,
                 handles: 1210,
                 wake_ups_per_sec: 410,
@@ -2395,7 +2399,6 @@ mod tests {
                 energy_impact: (2.2 - i as f32 * 0.08).max(0.1),
                 avg_energy_impact: (1.9 - i as f32 * 0.07).max(0.1),
                 eco_qos: i % 2 == 0,
-                preventing_sleep: false,
                 threads: 6 + (i % 7),
                 handles: 90 + i * 17,
                 wake_ups_per_sec: u64::from(12 + i * 5),
@@ -2578,9 +2581,9 @@ mod tests {
 
         // Delete opens Quit confirmation; Escape dismisses it.
         app.handle_key_down(vk::DELETE, none);
-        assert_eq!(app.quit_dialog_pid, Some(4096));
+        assert_eq!(app.quit_dialog.map(|key| key.pid), Some(4096));
         app.handle_key_down(vk::ESCAPE, none);
-        assert_eq!(app.quit_dialog_pid, None);
+        assert_eq!(app.quit_dialog, None);
 
         // Ctrl+F focuses search and typing narrows the list to mako-finder.
         app.handle_key_down(VK_F, ctrl);
@@ -2681,7 +2684,7 @@ mod tests {
         // 5. Dark Quit / Force Quit confirmation dialog
         let mut dark_quit = test_app(1060, 660, 1.0, true);
         dark_quit.selected_pid = Some(4096);
-        dark_quit.quit_dialog_pid = Some(4096);
+        dark_quit.ask_to_quit(4096);
         dark_quit.recompute_layout();
         write_shot("dark-quit-dialog", &mut dark_quit);
 

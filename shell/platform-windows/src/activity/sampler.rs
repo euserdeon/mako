@@ -38,8 +38,9 @@ use windows::Win32::System::SystemInformation::{
     MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetSystemTimes, IsWow64Process2, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcess, GetProcessTimes, GetSystemTimes, IsProcessCritical, IsWow64Process2, OpenProcess, OpenProcessToken,
+    PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
@@ -977,7 +978,6 @@ impl OsSampler {
                     meta.eco_qos,
                 )
             };
-            let preventing_sleep = has_window && (gpu_percent >= 5.0 || energy_impact >= 25.0);
             let net_stats = net_by_pid.get(&pid).copied().unwrap_or_default();
 
             let private_ws = spi.working_set_private_size.max(0) as u64;
@@ -1014,7 +1014,6 @@ impl OsSampler {
                 energy_impact,
                 avg_energy_impact,
                 eco_qos: meta.eco_qos,
-                preventing_sleep,
                 threads: spi.number_of_threads,
                 handles: spi.handle_count,
                 wake_ups_per_sec,
@@ -1185,11 +1184,58 @@ impl Drop for ActivitySampler {
     }
 }
 
-/// Gracefully asks all top-level windows belonging to `pid` to close via `WM_CLOSE`.
-pub(super) fn quit_process_graceful(pid: u32) -> QuitOutcome {
-    if pid == 0 || pid == 4 {
-        return QuitOutcome::Protected;
+/// Opens the process of `key`, and only that one: its number may have gone to another since the
+/// list was read. While the handle lives, Windows gives the number to nobody else.
+fn open_exactly(
+    key: ProcessKey,
+    access: PROCESS_ACCESS_RIGHTS,
+) -> Result<OwnedHandle, QuitOutcome> {
+    if key.pid == 0 || key.pid == 4 {
+        return Err(QuitOutcome::Protected);
     }
+    // SAFETY: plain call; the handle is closed by `OwnedHandle`.
+    let handle =
+        match unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, key.pid) } {
+            Ok(handle) => OwnedHandle(handle),
+            Err(_) => {
+                let err = unsafe { GetLastError() };
+                return Err(if err == ERROR_ACCESS_DENIED {
+                    QuitOutcome::AccessDenied
+                } else if err == ERROR_INVALID_PARAMETER {
+                    QuitOutcome::NotFound
+                } else {
+                    QuitOutcome::Failed
+                });
+            }
+        };
+    let (mut born, mut exit, mut kernel, mut user) = Default::default();
+    // SAFETY: the handle can be queried and all four are valid for writing.
+    if unsafe { GetProcessTimes(handle.0, &mut born, &mut exit, &mut kernel, &mut user) }.is_err() {
+        return Err(QuitOutcome::Failed);
+    }
+    let born: FILETIME = born;
+    let born = (u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime);
+    if born != key.create_time {
+        return Err(QuitOutcome::NotFound);
+    }
+    Ok(handle)
+}
+
+/// Whether Windows stops with a blue screen when this process ends.
+fn is_critical(handle: &OwnedHandle) -> bool {
+    let mut critical = BOOL(0);
+    // SAFETY: the handle can be queried and `critical` is valid for writing. Unknown is critical.
+    unsafe { IsProcessCritical(handle.0, &mut critical) }.is_err() || critical.as_bool()
+}
+
+/// Gracefully asks all top-level windows belonging to the process to close via `WM_CLOSE`.
+pub(super) fn quit_process_graceful(key: ProcessKey) -> QuitOutcome {
+    // Held until the messages are out, so that the number stays this process's.
+    let _process = match open_exactly(key, PROCESS_ACCESS_RIGHTS(0)) {
+        Ok(handle) => handle,
+        Err(outcome) => return outcome,
+    };
+    let pid = key.pid;
     struct Target {
         pid: u32,
         sent: usize,
@@ -1219,25 +1265,15 @@ pub(super) fn quit_process_graceful(pid: u32) -> QuitOutcome {
     }
 }
 
-/// Forcefully terminates `pid` using `TerminateProcess`.
-pub(super) fn force_quit_process(pid: u32) -> QuitOutcome {
-    if pid == 0 || pid == 4 {
+/// Forcefully ends the process using `TerminateProcess`, except one Windows cannot live without.
+pub(super) fn force_quit_process(key: ProcessKey) -> QuitOutcome {
+    let handle = match open_exactly(key, PROCESS_TERMINATE) {
+        Ok(handle) => handle,
+        Err(outcome) => return outcome,
+    };
+    if is_critical(&handle) {
         return QuitOutcome::Protected;
     }
-    // SAFETY: Opens process with terminate permission and closes it via `OwnedHandle`.
-    let handle = match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
-        Ok(h) => OwnedHandle(h),
-        Err(_) => {
-            let err = unsafe { GetLastError() };
-            return if err == ERROR_ACCESS_DENIED {
-                QuitOutcome::AccessDenied
-            } else if err == ERROR_INVALID_PARAMETER {
-                QuitOutcome::NotFound
-            } else {
-                QuitOutcome::Failed
-            };
-        }
-    };
     // SAFETY: `handle.0` is a valid process handle opened with `PROCESS_TERMINATE`.
     match unsafe { TerminateProcess(handle.0, 1) } {
         Ok(()) => QuitOutcome::ForceClosed,
@@ -1296,9 +1332,38 @@ mod tests {
 
     #[test]
     fn kernel_pseudo_processes_are_protected_from_quit() {
-        assert_eq!(quit_process_graceful(0), QuitOutcome::Protected);
-        assert_eq!(quit_process_graceful(4), QuitOutcome::Protected);
-        assert_eq!(force_quit_process(0), QuitOutcome::Protected);
-        assert_eq!(force_quit_process(4), QuitOutcome::Protected);
+        for pid in [0, 4] {
+            let key = ProcessKey { pid, create_time: 0 };
+            assert_eq!(quit_process_graceful(key), QuitOutcome::Protected);
+            assert_eq!(force_quit_process(key), QuitOutcome::Protected);
+        }
+    }
+
+    /// A child of this test, with no window, stands for the program to end.
+    #[test]
+    fn only_the_process_that_was_asked_about_is_ended() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("a child to end");
+        let pid = child.id();
+        let listed = OsSampler::new().sample().snapshot.processes;
+        let key = listed.iter().find(|p| p.pid == pid).map(ProcessEntry::key);
+        let outcome = key.map(|key| {
+            let reused = ProcessKey { create_time: key.create_time - 1, ..key };
+            let other = force_quit_process(reused);
+            let alive = child.try_wait().ok().flatten().is_none();
+            (other, alive, quit_process_graceful(key), force_quit_process(key))
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            outcome,
+            Some((QuitOutcome::NotFound, true, QuitOutcome::NoWindow, QuitOutcome::ForceClosed))
+        );
     }
 }

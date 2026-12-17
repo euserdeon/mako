@@ -14,7 +14,7 @@ use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use shell_core::activity::{
-    ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKind,
+    ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKey, ProcessKind,
     SortDirection, SystemSummary, TelemetryHistory, format_bytes, format_cell, format_count,
     format_cpu_percent, format_cpu_time, format_duration_hm, format_percent_two, format_rate,
 };
@@ -66,7 +66,7 @@ pub(super) struct RenderView<'a> {
     pub status_message: Option<&'a str>,
     pub tab_pill: Option<PillMotion>,
     pub buttons: &'a ButtonPhysics<ButtonKey>,
-    pub quit_dialog_pid: Option<u32>,
+    pub quit_dialog: Option<ProcessKey>,
     pub inspect_pid: Option<u32>,
     pub popup_menu: Option<&'a PopupMenu>,
     pub sampled_once: bool,
@@ -157,7 +157,7 @@ impl Scene {
             self.draw_inspect_sheet(&mut canvas, layout, ins_layout, pid, view, &palette, dark, s);
         }
         if let Some(qd_layout) = layout.quit_dialog
-            && let Some(pid) = view.quit_dialog_pid
+            && let Some(ProcessKey { pid, .. }) = view.quit_dialog
         {
             self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, dark, s);
         }
