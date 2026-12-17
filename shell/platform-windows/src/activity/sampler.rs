@@ -523,9 +523,10 @@ fn hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
     }
 
     // Check if the icon has any non-zero alpha; legacy 32bpp icons sometimes leave alpha = 0.
-    let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+    let (bgra_chunks, _) = pixels.as_chunks::<4>();
+    let has_alpha = bgra_chunks.iter().any(|px| px[3] != 0);
     let mut bgra_premul = Vec::with_capacity((w * h) as usize);
-    for px in pixels.chunks_exact(4) {
+    for px in bgra_chunks {
         let (b, g, r, raw_a) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]), u32::from(px[3]));
         let a = if has_alpha {
             raw_a
