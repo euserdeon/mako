@@ -51,6 +51,10 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::settings_window::SettingsWakeHandle;
 
+use super::energy::{EnergyTracker, query_process_eco_qos};
+use super::gpu::GpuSampler;
+use super::network::NetworkSampler;
+
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
@@ -296,6 +300,7 @@ struct CachedMeta {
     user: String,
     kind: ProcessKind,
     is_current_user: bool,
+    eco_qos: bool,
 }
 
 fn probe_process_meta(pid: u32, current_user_lower: &str) -> CachedMeta {
@@ -305,6 +310,7 @@ fn probe_process_meta(pid: u32, current_user_lower: &str) -> CachedMeta {
             user: "SYSTEM".to_string(),
             kind: ProcessKind::System,
             is_current_user: false,
+            eco_qos: false,
         };
     }
 
@@ -316,6 +322,7 @@ fn probe_process_meta(pid: u32, current_user_lower: &str) -> CachedMeta {
             user: "SYSTEM".to_string(),
             kind: ProcessKind::System,
             is_current_user: false,
+            eco_qos: false,
         };
     };
     let _guard = OwnedHandle(handle);
@@ -365,12 +372,14 @@ fn probe_process_meta(pid: u32, current_user_lower: &str) -> CachedMeta {
 
     let is_current_user =
         !current_user_lower.is_empty() && user.to_ascii_lowercase() == current_user_lower;
+    let eco_qos = query_process_eco_qos(handle);
 
     CachedMeta {
         exe_path,
         user,
         kind,
         is_current_user,
+        eco_qos,
     }
 }
 
@@ -543,11 +552,30 @@ fn hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
     Some(IconBitmap::new(w, h, bgra_premul))
 }
 
-/// Previous per-process timing counters used to compute CPU % and wake-ups/sec deltas.
+/// Previous per-process timing and I/O counters used to compute per-second deltas.
 #[derive(Clone, Copy)]
 struct PrevProcSample {
     cpu_100ns: u64,
     context_switches: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    read_ops: u64,
+    write_ops: u64,
+}
+
+#[derive(Default)]
+struct ProcPassTotals {
+    threads: u32,
+    handles: u32,
+    energy_impact_total: f32,
+    disk_reads_in: u64,
+    disk_writes_out: u64,
+    disk_data_read: u64,
+    disk_data_written: u64,
+    disk_read_per_sec: u64,
+    disk_write_per_sec: u64,
+    disk_reads_ops_per_sec: u64,
+    disk_writes_ops_per_sec: u64,
 }
 
 /// Stateful OS telemetry collector owned by the sampler worker thread.
@@ -562,6 +590,9 @@ struct OsSampler {
     prev_procs: HashMap<ProcessKey, PrevProcSample>,
     meta_cache: HashMap<ProcessKey, CachedMeta>,
     extracted_icons: HashSet<String>,
+    gpu: GpuSampler,
+    net: NetworkSampler,
+    energy: EnergyTracker,
 }
 
 impl OsSampler {
@@ -578,6 +609,9 @@ impl OsSampler {
             prev_procs: HashMap::with_capacity(512),
             meta_cache: HashMap::with_capacity(512),
             extracted_icons: HashSet::with_capacity(256),
+            gpu: GpuSampler::new(),
+            net: NetworkSampler::new(),
+            energy: EnergyTracker::new(),
         }
     }
 
@@ -592,9 +626,18 @@ impl OsSampler {
 
         let (cpu_system_pct, cpu_user_pct, cpu_idle_pct) = self.sample_system_cpu();
         let windowed_pids = collect_windowed_pids();
-        let (processes, total_threads, total_handles, new_icons) =
-            self.sample_processes(delta_wall_100ns, dt_secs, &windowed_pids);
-        let mem = self.sample_memory(processes.len() as u32, total_threads, total_handles);
+        let gpu_by_pid = self.gpu.sample_per_pid();
+        let (net_totals, net_by_pid) = self.net.sample(dt_secs);
+        let battery = self.energy.battery_status();
+
+        let (processes, totals, new_icons) = self.sample_processes(
+            delta_wall_100ns,
+            dt_secs,
+            &windowed_pids,
+            &gpu_by_pid,
+            &net_by_pid,
+        );
+        let mem = self.sample_memory(processes.len() as u32, totals.threads, totals.handles);
 
         let summary = SystemSummary {
             cpu_system_pct,
@@ -613,6 +656,29 @@ impl OsSampler {
             commit_total_bytes: mem.commit_total_bytes,
             commit_limit_bytes: mem.commit_limit_bytes,
             memory_pressure_pct: mem.memory_pressure_pct,
+            energy_impact_total: totals.energy_impact_total,
+            battery_present: battery.present,
+            battery_percent: battery.present.then_some(battery.percent),
+            battery_charging: battery.charging,
+            battery_plugged_in: battery.ac_online,
+            battery_remaining_secs: battery.remaining_secs,
+            disk_reads_in: totals.disk_reads_in,
+            disk_writes_out: totals.disk_writes_out,
+            disk_data_read: totals.disk_data_read,
+            disk_data_written: totals.disk_data_written,
+            disk_read_per_sec: totals.disk_read_per_sec,
+            disk_write_per_sec: totals.disk_write_per_sec,
+            disk_reads_ops_per_sec: totals.disk_reads_ops_per_sec,
+            disk_writes_ops_per_sec: totals.disk_writes_ops_per_sec,
+            net_packets_in: net_totals.packets_in,
+            net_packets_out: net_totals.packets_out,
+            net_data_rcvd: net_totals.data_rcvd,
+            net_data_sent: net_totals.data_sent,
+            net_rcvd_per_sec: net_totals.rcvd_per_sec,
+            net_sent_per_sec: net_totals.sent_per_sec,
+            net_packets_in_per_sec: net_totals.packets_in_per_sec,
+            net_packets_out_per_sec: net_totals.packets_out_per_sec,
+            net_etw_active: net_totals.etw_active,
         };
 
         SamplerUpdate {
@@ -741,9 +807,11 @@ impl OsSampler {
         delta_wall_100ns: u64,
         dt_secs: f64,
         windowed_pids: &HashSet<u32>,
-    ) -> (Vec<ProcessEntry>, u32, u32, Vec<(String, IconBitmap)>) {
+        gpu_by_pid: &HashMap<u32, f32>,
+        net_by_pid: &HashMap<u32, super::network::ProcessNetStats>,
+    ) -> (Vec<ProcessEntry>, ProcPassTotals, Vec<(String, IconBitmap)>) {
         let Some(nt_query) = self.nt_query else {
-            return (Vec::new(), 0, 0, Vec::new());
+            return (Vec::new(), ProcPassTotals::default(), Vec::new());
         };
 
         let mut returned = 0u32;
@@ -767,7 +835,7 @@ impl OsSampler {
                     .min(64 * 1024 * 1024);
                 self.query_buf.resize(next_len, 0);
             } else {
-                return (Vec::new(), 0, 0, Vec::new());
+                return (Vec::new(), ProcPassTotals::default(), Vec::new());
             }
         }
 
@@ -780,8 +848,7 @@ impl OsSampler {
         let mut next_prev = HashMap::with_capacity(256);
         let mut alive_keys = HashSet::with_capacity(256);
         let mut new_icons = Vec::new();
-        let mut total_threads = 0u32;
-        let mut total_handles = 0u32;
+        let mut totals = ProcPassTotals::default();
         let idle_name = activity_strings().system_idle_process;
 
         while offset.saturating_add(proc_size) <= buf_len {
@@ -830,33 +897,53 @@ impl OsSampler {
                 }
             }
 
-            let cpu_100ns = (spi.user_time.max(0) as u64).saturating_add(spi.kernel_time.max(0) as u64);
+            let cpu_100ns =
+                (spi.user_time.max(0) as u64).saturating_add(spi.kernel_time.max(0) as u64);
             let cpu_time_secs = cpu_100ns as f64 / 10_000_000.0;
+            let read_bytes = spi.read_transfer_count.max(0) as u64;
+            let write_bytes = spi.write_transfer_count.max(0) as u64;
+            let read_ops = spi.read_operation_count.max(0) as u64;
+            let write_ops = spi.write_operation_count.max(0) as u64;
 
-            let (cpu_percent, wake_ups_per_sec) = if let Some(prev) = self.prev_procs.get(&key) {
-                let d_cpu = cpu_100ns.saturating_sub(prev.cpu_100ns);
-                let d_ctx = ctx_switches.saturating_sub(prev.context_switches);
-                let cpu = if pid == 0 {
-                    // System Idle Process displays idle capacity rather than competing with real load.
-                    0.0
+            let (cpu_percent, wake_ups_per_sec, read_rate, write_rate, read_ops_s, write_ops_s) =
+                if let Some(prev) = self.prev_procs.get(&key) {
+                    let d_cpu = cpu_100ns.saturating_sub(prev.cpu_100ns);
+                    let d_ctx = ctx_switches.saturating_sub(prev.context_switches);
+                    let cpu = if pid == 0 {
+                        0.0
+                    } else {
+                        compute_cpu_percent(d_cpu, delta_wall_100ns, self.logical_cpus)
+                    };
+                    if dt_secs > 0.05 {
+                        let wakes = (d_ctx as f64 / dt_secs).round() as u64;
+                        let r_rate =
+                            (read_bytes.saturating_sub(prev.read_bytes) as f64 / dt_secs).round()
+                                as u64;
+                        let w_rate =
+                            (write_bytes.saturating_sub(prev.write_bytes) as f64 / dt_secs).round()
+                                as u64;
+                        let ro_s =
+                            (read_ops.saturating_sub(prev.read_ops) as f64 / dt_secs).round() as u64;
+                        let wo_s =
+                            (write_ops.saturating_sub(prev.write_ops) as f64 / dt_secs).round()
+                                as u64;
+                        (cpu, wakes, r_rate, w_rate, ro_s, wo_s)
+                    } else {
+                        (cpu, 0, 0, 0, 0, 0)
+                    }
                 } else {
-                    compute_cpu_percent(d_cpu, delta_wall_100ns, self.logical_cpus)
+                    (0.0, 0, 0, 0, 0, 0)
                 };
-                let wakes = if dt_secs > 0.05 {
-                    (d_ctx as f64 / dt_secs).round() as u64
-                } else {
-                    0
-                };
-                (cpu, wakes)
-            } else {
-                (0.0, 0)
-            };
 
             next_prev.insert(
                 key,
                 PrevProcSample {
                     cpu_100ns,
                     context_switches: ctx_switches,
+                    read_bytes,
+                    write_bytes,
+                    read_ops,
+                    write_ops,
                 },
             );
 
@@ -875,12 +962,40 @@ impl OsSampler {
                 }
             }
 
+            let gpu_percent = gpu_by_pid.get(&pid).copied().unwrap_or(0.0);
+            let gpu_time_secs = self.gpu.accumulate_time(key, gpu_percent, dt_secs);
+            let has_window = windowed_pids.contains(&pid);
+            let (energy_impact, avg_energy_impact) = if pid == 0 {
+                (0.0, 0.0)
+            } else {
+                self.energy.evaluate(
+                    key,
+                    cpu_percent,
+                    gpu_percent,
+                    read_rate.saturating_add(write_rate),
+                    wake_ups_per_sec,
+                    meta.eco_qos,
+                )
+            };
+            let preventing_sleep = has_window && (gpu_percent >= 5.0 || energy_impact >= 25.0);
+            let net_stats = net_by_pid.get(&pid).copied().unwrap_or_default();
+
             let private_ws = spi.working_set_private_size.max(0) as u64;
             let total_ws = spi.working_set_size as u64;
             let shared_ws = total_ws.saturating_sub(private_ws);
 
-            total_threads = total_threads.saturating_add(spi.number_of_threads);
-            total_handles = total_handles.saturating_add(spi.handle_count);
+            totals.threads = totals.threads.saturating_add(spi.number_of_threads);
+            totals.handles = totals.handles.saturating_add(spi.handle_count);
+            totals.energy_impact_total += energy_impact;
+            totals.disk_reads_in = totals.disk_reads_in.saturating_add(read_ops);
+            totals.disk_writes_out = totals.disk_writes_out.saturating_add(write_ops);
+            totals.disk_data_read = totals.disk_data_read.saturating_add(read_bytes);
+            totals.disk_data_written = totals.disk_data_written.saturating_add(write_bytes);
+            totals.disk_read_per_sec = totals.disk_read_per_sec.saturating_add(read_rate);
+            totals.disk_write_per_sec = totals.disk_write_per_sec.saturating_add(write_rate);
+            totals.disk_reads_ops_per_sec = totals.disk_reads_ops_per_sec.saturating_add(read_ops_s);
+            totals.disk_writes_ops_per_sec =
+                totals.disk_writes_ops_per_sec.saturating_add(write_ops_s);
 
             processes.push(ProcessEntry {
                 pid,
@@ -890,10 +1005,16 @@ impl OsSampler {
                 exe_path: meta.exe_path,
                 user: meta.user,
                 kind: meta.kind,
-                has_window: windowed_pids.contains(&pid),
+                has_window,
                 is_current_user: meta.is_current_user,
                 cpu_percent,
                 cpu_time_secs,
+                gpu_percent,
+                gpu_time_secs,
+                energy_impact,
+                avg_energy_impact,
+                eco_qos: meta.eco_qos,
+                preventing_sleep,
                 threads: spi.number_of_threads,
                 handles: spi.handle_count,
                 wake_ups_per_sec,
@@ -901,8 +1022,16 @@ impl OsSampler {
                 memory_commit_bytes: spi.pagefile_usage as u64,
                 memory_shared_bytes: shared_ws,
                 memory_peak_bytes: spi.peak_working_set_size as u64,
-                read_bytes: spi.read_transfer_count.max(0) as u64,
-                write_bytes: spi.write_transfer_count.max(0) as u64,
+                read_bytes,
+                write_bytes,
+                read_bytes_per_sec: read_rate,
+                write_bytes_per_sec: write_rate,
+                io_ops: read_ops.saturating_add(write_ops),
+                net_sent_bytes: net_stats.sent_bytes,
+                net_rcvd_bytes: net_stats.rcvd_bytes,
+                net_sent_per_sec: net_stats.sent_per_sec,
+                net_rcvd_per_sec: net_stats.rcvd_per_sec,
+                net_connections: net_stats.connections,
                 base_priority: spi.base_priority,
                 session_id: spi.session_id,
             });
@@ -915,7 +1044,9 @@ impl OsSampler {
 
         self.prev_procs = next_prev;
         self.meta_cache.retain(|k, _| alive_keys.contains(k));
-        (processes, total_threads, total_handles, new_icons)
+        self.gpu.retain_alive(&alive_keys);
+        self.energy.retain_alive(&alive_keys);
+        (processes, totals, new_icons)
     }
 }
 
