@@ -2825,6 +2825,8 @@ fn localized_pinned_title(pin: &PinnedApp, lang: Language) -> String {
     let lower_exec = pin.exec.to_ascii_lowercase();
     if lower_exec.ends_with("mako-calendar.exe") {
         calendar_strings(lang).calendar.to_string()
+    } else if lower_exec.ends_with("mako-activity.exe") {
+        shell_core::activity_strings_in(lang).app_title.to_string()
     } else if lower_exec.ends_with("mako-settings.exe") {
         ui_strings(lang).search_settings_category.to_string()
     } else {
@@ -2864,6 +2866,24 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
                 title,
                 subtitle: s.search_apps.to_string(),
                 target: pin.exec.clone(),
+            });
+        }
+    }
+
+    // Companion Mako Activity Monitor next to the running shell executable (if not already pinned).
+    if let Some(exe) = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("mako-activity.exe"))
+        .filter(|exe| exe.is_file())
+        && seen_targets.insert("mako-activity.exe".to_string())
+    {
+        let title = shell_core::activity_strings_in(lang).app_title.to_string();
+        if seen_titles.insert(normalized_app_title_key(&title)) {
+            items.push(SpotlightItem {
+                kind: SpotlightItemKind::App,
+                title,
+                subtitle: s.search_apps.to_string(),
+                target: exe.to_string_lossy().into_owned(),
             });
         }
     }

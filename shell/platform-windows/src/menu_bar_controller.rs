@@ -16,7 +16,10 @@ use shell_core::{
     should_show_in_dock, ui_strings,
 };
 use shell_core::i18n::settings_strings;
-use shell_ipc::{CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+use shell_ipc::{
+    ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name,
+    send_dock_message,
+};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -52,7 +55,7 @@ use crate::system_status::{
     restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
-use crate::tracker::{Front, app_to_return_to, spawn_open_calendar};
+use crate::tracker::{Front, app_to_return_to, spawn_open_activity, spawn_open_calendar};
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
 /// on a monitor's top menu bar during seamless horizontal menu scrubbing.
@@ -132,6 +135,7 @@ const CMD_MAKO_THEME_DARK: u32 = 103;
 const CMD_MAKO_THEME_DYN_LIGHT: u32 = 104;
 const CMD_MAKO_THEME_DYN_DARK: u32 = 105;
 const CMD_MAKO_FORCE_QUIT: u32 = 106;
+const CMD_MAKO_ACTIVITY_MONITOR: u32 = 112;
 const CMD_MAKO_SLEEP: u32 = 107;
 const CMD_MAKO_RESTART: u32 = 108;
 const CMD_MAKO_SHUTDOWN: u32 = 109;
@@ -1025,6 +1029,10 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
             TopBarEffect::ActivatedExternal
         }
         SpotlightAction::OpenSettingsPage(page) => TopBarEffect::OpenSettingsPage(page),
+        SpotlightAction::OpenActivityMonitor => {
+            spawn_open_activity(ActivityMessage::Focus);
+            TopBarEffect::ActivatedExternal
+        }
         SpotlightAction::SetTheme(interface) => TopBarEffect::SetInterfaceTheme(interface),
         SpotlightAction::ToggleDnd => {
             let next = !query_dnd_enabled();
@@ -1204,6 +1212,7 @@ fn build_left_menu_entries(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>)
                 ],
             },
             GlassMenuEntry::Separator,
+            item(CMD_MAKO_ACTIVITY_MONITOR, s.activity_monitor, GlassMenuIcon::Computer, None, false, false),
             item(CMD_MAKO_FORCE_QUIT, s.force_quit, GlassMenuIcon::ForceQuit, Some("Ctrl+Alt+Esc"), false, false),
             GlassMenuEntry::Separator,
             item(CMD_MAKO_SLEEP, s.sleep, GlassMenuIcon::Sleep, None, false, false),
@@ -1409,6 +1418,10 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         CMD_MAKO_THEME_DARK => TopBarEffect::SetTheme(DockThemeMode::Dark),
         CMD_MAKO_THEME_DYN_LIGHT => TopBarEffect::SetTheme(DockThemeMode::DynamicLight),
         CMD_MAKO_THEME_DYN_DARK => TopBarEffect::SetTheme(DockThemeMode::DynamicDark),
+        CMD_MAKO_ACTIVITY_MONITOR => {
+            spawn_open_activity(ActivityMessage::Focus);
+            TopBarEffect::ActivatedExternal
+        }
         CMD_MAKO_FORCE_QUIT => {
             let mut by_app: HashMap<String, ForceQuitAppEntry> = HashMap::new();
             for w in ctx.all_windows {

@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use shell_core::{Appearance, Language, SettingsPage, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
-    CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
-    default_calendar_pipe_name, default_pipe_name, default_settings_pipe_name,
-    send_calendar_message, send_dock_message, send_settings_message,
+    ActivityMessage, CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
+    default_activity_pipe_name, default_calendar_pipe_name, default_pipe_name,
+    default_settings_pipe_name, send_activity_message, send_calendar_message, send_dock_message,
+    send_settings_message,
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{
@@ -422,6 +423,54 @@ pub fn spawn_notify_finder_language(language: Language) {
                 }
             }
         });
+}
+
+/// Opens Mako Activity Monitor: forwards `message` to the running instance over its pipe
+/// (bringing it forward), or launches `mako-activity.exe` from the Dock's own folder.
+pub fn spawn_open_activity(message: ActivityMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-activity".into())
+        .spawn(move || {
+            let pipe = default_activity_pipe_name();
+            if send_activity_message(&pipe, &message).is_ok() {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-activity.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == ActivityMessage::Focus {
+                return;
+            }
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(50));
+                if send_activity_message(&pipe, &message).is_ok() {
+                    return;
+                }
+            }
+        });
+}
+
+/// The appearance Activity Monitor has not been told yet, and whether a worker is telling it.
+static ACTIVITY_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+/// Tells an open Activity Monitor window that the appearance changed.
+pub fn spawn_notify_activity(appearance: Appearance) {
+    tell_appearance(
+        &ACTIVITY_NOTE,
+        "mako-dock-activity",
+        appearance,
+        |appearance| {
+            let message = ActivityMessage::AppearanceChanged { appearance };
+            send_activity_message(&default_activity_pipe_name(), &message)
+        },
+    );
 }
 
 /// The appearance the Calendar has not been told yet, and whether a worker is telling it.
