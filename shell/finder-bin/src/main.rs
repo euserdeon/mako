@@ -41,8 +41,8 @@ mod windows_finder {
         Modifiers, MouseButton, UiInput, controller::CursorShape, visible_index_range,
     };
     use platform_windows::{
-        FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
-        FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
+        FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderShellWindow, FinderWakeHandle,
+        FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
         allow_foreground_handoff, chosen_dock_config,
         Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
@@ -1397,6 +1397,7 @@ mod windows_finder {
         next_load_gen: u64,
         watcher: Option<Win32DirWatcher>,
         watched_dir: Option<PathBuf>,
+        shell_window: Option<FinderShellWindow>,
         known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
         os_icons: IconLruCache,
         requested_icons: HashSet<String>,
@@ -1476,7 +1477,17 @@ mod windows_finder {
             self.next_load_gen
         }
 
+        fn sync_shell_window(&mut self) {
+            if let Some(shell_window) = self.shell_window.as_mut() {
+                let dir = self.controller.model.active_tab().location.as_dir_path();
+                shell_window.set_directory(dir);
+            }
+        }
+
         fn sync_watcher(&mut self) {
+            // Update Windows' `IShellWindows` entry immediately (even while loading) so
+            // `SHOpenFolderAndSelectItems` matches this window without waiting for disk IO.
+            self.sync_shell_window();
             let tab = self.controller.model.active_tab();
             // Never attach `ReadDirectoryChangesW` while loading, failed, or pointing at a network share.
             let desired = if tab.is_loading || tab.load_error.is_some() {
@@ -2373,6 +2384,11 @@ mod windows_finder {
                         if let Some(vis_idx) = renamed_vis_idx
                             && self.controller.model.active_tab().id == tab_id
                         {
+                            self.controller
+                                .model
+                                .active_tab_mut()
+                                .selection
+                                .select_only(vis_idx);
                             self.controller.ensure_entry_visible(vis_idx);
                         }
                         self.controller.mark_dirty(DirtyRegion::FULL);
@@ -2464,6 +2480,11 @@ mod windows_finder {
                         if let Some(vis_idx) = renamed_vis_idx
                             && self.controller.model.active_tab().id == tab_id
                         {
+                            self.controller
+                                .model
+                                .active_tab_mut()
+                                .selection
+                                .select_only(vis_idx);
                             self.controller.ensure_entry_visible(vis_idx);
                         }
                         self.controller.mark_dirty(DirtyRegion::FULL);
@@ -2603,6 +2624,7 @@ mod windows_finder {
                             self.pending_reveal_path = None;
                             self.controller
                                 .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
+                            self.sync_shell_window();
                         }
                         window.focus_and_restore();
                     }
@@ -2613,6 +2635,7 @@ mod windows_finder {
                                 FinderLocation::Directory(cur)
                                     if cur.as_os_str().eq_ignore_ascii_case(parent.as_os_str())
                             );
+                            let is_loading = self.controller.model.active_tab().is_loading;
                             let immediate_idx = if same_dir {
                                 let tab = self.controller.model.active_tab();
                                 tab.visible_indices.iter().position(|&ei| {
@@ -2637,20 +2660,26 @@ mod windows_finder {
                                 let parent_dir = parent.to_path_buf();
                                 self.pending_reveal_path = Some(path);
                                 if same_dir {
-                                    // Brand-new file in the currently open directory (e.g. fresh
-                                    // browser download): reload so the entry appears and selects.
-                                    self.controller.reload_active_tab(&mut ipc_effects);
+                                    // If a load is already in flight (e.g. cold-start or `OpenAt`
+                                    // followed milliseconds later by `IShellView::SelectItem`),
+                                    // let that load finish and apply `pending_reveal_path`.
+                                    // Otherwise reload so a brand-new download appears and selects.
+                                    if !is_loading {
+                                        self.controller.reload_active_tab(&mut ipc_effects);
+                                    }
                                 } else {
                                     self.controller.navigate_to(
                                         FinderLocation::Directory(parent_dir),
                                         &mut ipc_effects,
                                     );
+                                    self.sync_shell_window();
                                 }
                             }
                         } else if path.exists() {
                             self.pending_reveal_path = None;
                             self.controller
                                 .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
+                            self.sync_shell_window();
                         }
                         window.focus_and_restore();
                     }
@@ -2750,6 +2779,7 @@ mod windows_finder {
             if dirty.is_empty() || self.width == 0 || self.height == 0 {
                 return;
             }
+            self.sync_shell_window();
             let needed = self.width * self.height;
             if self.frame_buf.len() != needed {
                 self.frame_buf.resize(needed, 0);
@@ -3108,7 +3138,7 @@ mod windows_finder {
             .unwrap_or(fallback_home);
         let start_dir = target_dir.unwrap_or_else(|| home_dir.clone());
 
-        let initial_location = FinderLocation::Directory(start_dir);
+        let initial_location = FinderLocation::Directory(start_dir.clone());
 
         let monitor = primary_monitor_metrics();
         let default_w = 1140;
@@ -3158,6 +3188,9 @@ mod windows_finder {
         let wake = window.wake_handle();
         let (worker_tx, worker_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = mpsc::channel();
+        // Register with Windows' `IShellWindows` right after window creation so cold-start
+        // `SHOpenFolderAndSelectItems` callers immediately discover Finder and deliver `SelectItem`.
+        let shell_window = window.register_shell_window(Some(&start_dir), ipc_tx.clone());
         let _ipc_server = FinderIpcServer::start(ipc_tx, wake);
         let (fs_tx, fs_rx) = mpsc::channel();
         let (icon_tx, icon_rx) = mpsc::channel();
@@ -3215,6 +3248,7 @@ mod windows_finder {
             next_load_gen: 1,
             watcher: None,
             watched_dir: None,
+            shell_window,
             known_folders,
             os_icons: IconLruCache::new(384),
             requested_icons: HashSet::with_capacity(64),
