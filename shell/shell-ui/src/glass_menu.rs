@@ -3,6 +3,40 @@
 
 use shell_core::ScreenRect;
 
+/// Standard height of an interactive menu or pop-up row, in DIPs.
+pub const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
+
+/// How long a popup that does not grow as a droplet takes to fade in (seconds).
+pub const OPEN_FADE_DURATION: f32 = 0.220;
+
+/// How long a popup takes to fade out (seconds).
+pub const CLOSE_FADE_DURATION: f32 = 0.120;
+
+/// Keeps the selection pill arcs concentric with the outer menu corners at the first and last rows.
+/// Returns `(outer_radius, inset, pill_radius)` in physical pixels for `scale`.
+#[inline]
+pub fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
+    let inset = (6.0 * scale).round();
+    let pill_radius = (MENU_ITEM_HEIGHT_DIPS * scale).round() * 0.5;
+    (pill_radius + inset, inset, pill_radius)
+}
+
+/// A popup's opacity `elapsed` seconds into its fade-in: a smooth S-curve from 0 to 1 over
+/// [`OPEN_FADE_DURATION`].
+#[inline]
+pub fn open_fade_alpha(elapsed: f32) -> f32 {
+    let u = (elapsed / OPEN_FADE_DURATION).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// A popup's opacity `elapsed` seconds into its fade-out: quick at first, then easing out to 0
+/// over [`CLOSE_FADE_DURATION`].
+#[inline]
+pub fn close_fade_alpha(elapsed: f32) -> f32 {
+    let inv = 1.0 - (elapsed / CLOSE_FADE_DURATION).clamp(0.0, 1.0);
+    inv * inv * inv
+}
+
 /// Preferred placement of a floating glass menu relative to its screen anchor point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AnchorPlacement {
@@ -302,5 +336,19 @@ mod tests {
         } else {
             panic!("expected Submenu");
         }
+    }
+
+    #[test]
+    fn concentric_menu_radii_and_fade_curves_hold() {
+        assert_eq!(concentric_menu_radii(1.0), (20.0, 6.0, 14.0));
+        for scale in [1.0_f32, 1.1, 1.25, 1.5, 2.0, 2.5] {
+            let (outer_r, inset, inner_r) = concentric_menu_radii(scale);
+            assert_eq!(outer_r - inset, inner_r);
+            assert_eq!(inner_r * 2.0, (MENU_ITEM_HEIGHT_DIPS * scale).round());
+        }
+        assert_eq!(open_fade_alpha(0.0), 0.0);
+        assert_eq!(open_fade_alpha(OPEN_FADE_DURATION), 1.0);
+        assert_eq!(close_fade_alpha(0.0), 1.0);
+        assert_eq!(close_fade_alpha(CLOSE_FADE_DURATION), 0.0);
     }
 }

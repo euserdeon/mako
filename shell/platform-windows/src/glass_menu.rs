@@ -153,7 +153,9 @@ unsafe extern "system" fn popup_keeper_wnd_proc(
 }
 
 pub use shell_ui::glass_menu::{
-    AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin,
+    AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS,
+    OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin, concentric_menu_radii,
+    open_fade_alpha,
 };
 
 /// Host-agnostic GPU/backdrop inputs for cross-process Tidal Glass popup menus.
@@ -314,16 +316,6 @@ fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<Rend
         height: h,
         alpha: pixels.iter().map(|&px| (px >> 24) as u8).collect(),
     })
-}
-
-pub(crate) const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
-
-/// Keeps the selection arcs centered on the outer corners at the first and last rows.
-#[inline]
-pub(crate) fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
-    let inset = (6.0 * scale).round();
-    let pill_radius = (MENU_ITEM_HEIGHT_DIPS * scale).round() * 0.5;
-    (pill_radius + inset, inset, pill_radius)
 }
 
 #[inline]
@@ -3103,9 +3095,6 @@ const fn should_activate_on_lbutton_up(
     }
 }
 
-/// How long a popup that does not grow as a droplet takes to fade in.
-pub(crate) const OPEN_FADE_DURATION: f32 = 0.220;
-
 // Smooth C-infinity viscous Liquid Glass springs (`zeta ~= 0.88`, ZERO mid-flight target
 // jump!): height gently leads width so the droplet naturally unfolds from the Dock lip
 // into the concentric squircle in one fluid, unhurried Apple-grade motion (~255 ms).
@@ -3172,22 +3161,6 @@ impl DropletSprings {
     }
 }
 const CLOSE_MORPH_DURATION: f32 = 0.110;
-/// How long a popup takes to fade out.
-pub(crate) const CLOSE_FADE_DURATION: f32 = 0.120;
-
-/// A popup's opacity `elapsed` seconds into its fade-in: a smooth S-curve from 0 to 1 over
-/// `OPEN_FADE_DURATION`.
-pub(crate) fn open_fade_alpha(elapsed: f32) -> f32 {
-    let u = (elapsed / OPEN_FADE_DURATION).clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
-
-/// A popup's opacity `elapsed` seconds into its fade-out: quick at first, then easing out to 0
-/// over `CLOSE_FADE_DURATION`.
-pub(crate) fn close_fade_alpha(elapsed: f32) -> f32 {
-    let inv = 1.0 - (elapsed / CLOSE_FADE_DURATION).clamp(0.0, 1.0);
-    inv * inv * inv
-}
 
 /// Pure fade frame at exact final capsule geometry (used for Finder context menus and submenus).
 pub(super) fn compute_fade_morph_frame(
