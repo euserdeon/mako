@@ -445,7 +445,7 @@ pub fn draw_search_field(
         icon_px,
         icon_cx,
         rect.center_y(),
-        with_alpha(tokens.secondary, if look.dimmed { 0.45 } else { 0.9 }),
+        with_alpha(tokens.primary, if look.dimmed { 0.45 } else { 0.82 }),
     );
 
     let clear_rect = (!field.is_empty()).then(|| {
@@ -470,7 +470,16 @@ pub fn draw_search_field(
         face: FontFace::Regular,
         size_px: (Typography::CAPTION * s).round(),
         text: with_alpha(tokens.primary, if look.dimmed { 0.45 } else { 1.0 }),
-        placeholder: with_alpha(tokens.muted, if look.dimmed { 0.45 } else { 0.9 }),
+        placeholder: with_alpha(
+            tokens.primary,
+            if look.dimmed {
+                0.45
+            } else if look.focused {
+                0.52
+            } else {
+                0.82
+            },
+        ),
         selection: with_alpha(tokens.blue, 0.32),
         caret: tokens.blue,
     };

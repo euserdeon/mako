@@ -17,6 +17,7 @@ use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_
 use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
 use mako_ui::widgets::swatch::{draw_swatch, draw_thumbnail_ring};
 use mako_ui::widgets::switch::{SwitchLook, draw_switch};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
 use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
@@ -34,12 +35,13 @@ use super::user_profile::UserProfileView;
 /// Live state of the sidebar search capsule and filtered result list.
 #[derive(Default)]
 pub(super) struct SearchView {
-    pub query: String,
+    pub field: TextField,
     pub focused: bool,
     pub results: Vec<SearchEntry>,
     pub selected: usize,
     pub hovered: Option<usize>,
     pub hovered_clear: bool,
+    pub pressed_clear: bool,
 }
 
 /// Live desktop wallpaper thumbnail & display names shown in Settings → Wallpaper.
@@ -185,7 +187,7 @@ impl Pictures {
 }
 
 pub(super) struct Scene {
-    text: TextEngine,
+    pub(super) text: TextEngine,
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
@@ -304,7 +306,7 @@ impl Scene {
             &mut self.traffic_cache,
         );
         self.draw_search(canvas, layout, view, palette, s);
-        if !layout.compact && !view.search.query.is_empty() {
+        if !layout.compact && !view.search.field.is_empty() {
             self.draw_search_results(canvas, layout, view, palette, s);
             return;
         }
@@ -340,129 +342,42 @@ impl Scene {
         s: f32,
     ) {
         let search = layout.search;
-        // A Liquid Glass capsule: lifted off the sidebar material by a soft shadow, lit from
-        // above and edged with a specular rim, so it reads over any wallpaper.
-        // No drop shadow: under the sidebar's blur it read as a smudge below the field.
-        let radius = search.height * 0.5;
-        canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
-        if view.focused && view.search.focused {
-            let ring = inflate(search, (1.0 * s).round());
-            let ring_color = with_alpha(palette.blue, 0.85);
-            canvas.stroke_rounded_rect_specular(
-                ring,
-                ring.height * 0.5,
-                ring_color,
-                ring_color,
-            );
-            canvas.stroke_rounded_rect_specular(search, radius, ring_color, ring_color);
-        } else {
+        if layout.compact {
+            let radius = search.height * 0.5;
+            canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
             canvas.stroke_rounded_rect_specular(
                 search,
                 radius,
                 palette.search_rim,
                 palette.search_rim_low,
             );
-        }
-        let icon_size = (14.0 * s).round() as u32;
-        let icon_x = if layout.compact {
-            search.center_x()
-        } else {
-            search.x + (15.0 * s).round()
-        };
-        self.blit_toolbar(
-            canvas,
-            ToolbarIconKind::Search,
-            icon_size,
-            icon_x,
-            search.center_y(),
-            with_alpha(palette.primary, 0.87),
-        );
-        if layout.compact {
+            let icon_size = (14.0 * s).round() as u32;
+            self.blit_toolbar(
+                canvas,
+                ToolbarIconKind::Search,
+                icon_size,
+                search.center_x(),
+                search.center_y(),
+                with_alpha(palette.primary, 0.87),
+            );
             return;
         }
-
-        let has_query = !view.search.query.is_empty();
-        let text_left = search.x + (29.0 * s).round();
-        let right_pad = if has_query {
-            (28.0 * s).round()
-        } else {
-            (8.0 * s).round()
-        };
-        let text_rect = RectF::new(
-            text_left,
-            search.y,
-            (search.right() - text_left - right_pad).max(1.0),
-            search.height,
+        draw_search_field(
+            canvas,
+            &mut self.text,
+            &mut self.icons,
+            search,
+            &view.search.field,
+            self.strings.search,
+            SearchFieldLook {
+                focused: view.focused && view.search.focused,
+                clear_hovered: view.search.hovered_clear,
+                clear_pressed: view.search.pressed_clear,
+                dimmed: false,
+            },
+            palette,
+            s,
         );
-        let font_px = (13.5 * s).round();
-        if has_query {
-            self.text.draw_text_in_rect(
-                canvas,
-                &view.search.query,
-                text_rect,
-                FontFace::Regular,
-                font_px,
-                palette.primary,
-            );
-            if view.focused && view.search.focused {
-                let measured = self
-                    .text
-                    .measure_width(&view.search.query, FontFace::Regular, font_px)
-                    .min(text_rect.width - 2.0 * s);
-                let caret_x = (text_rect.x + measured + 1.0 * s).round();
-                let caret_h = (15.0 * s).round();
-                canvas.fill_rounded_rect(
-                    RectF::new(
-                        caret_x,
-                        (search.center_y() - caret_h * 0.5).round(),
-                        (1.5 * s).max(1.5),
-                        caret_h,
-                    ),
-                    0.75 * s,
-                    palette.blue,
-                );
-            }
-            // Crisp circular `×` clear button on the right edge of the capsule.
-            let clear = layout.search_clear_rect();
-            let bg_alpha = if view.search.hovered_clear { 0.34 } else { 0.20 };
-            canvas.fill_circle(
-                clear.center_x(),
-                clear.center_y(),
-                clear.width * 0.5,
-                with_alpha(palette.primary, bg_alpha),
-            );
-            self.text.draw_text_centered(
-                canvas,
-                "×",
-                RectF::new(clear.x, clear.y - 0.5 * s, clear.width, clear.height),
-                FontFace::Semibold,
-                (12.0 * s).round(),
-                palette.primary,
-            );
-        } else {
-            let ph_alpha = if view.search.focused { 0.52 } else { 0.88 };
-            self.text.draw_text_in_rect(
-                canvas,
-                self.strings.search,
-                text_rect,
-                FontFace::Regular,
-                font_px,
-                with_alpha(palette.primary, ph_alpha),
-            );
-            if view.focused && view.search.focused {
-                let caret_h = (15.0 * s).round();
-                canvas.fill_rounded_rect(
-                    RectF::new(
-                        text_rect.x.round(),
-                        (search.center_y() - caret_h * 0.5).round(),
-                        (1.5 * s).max(1.5),
-                        caret_h,
-                    ),
-                    0.75 * s,
-                    palette.blue,
-                );
-            }
-        }
     }
 
     fn draw_search_results(

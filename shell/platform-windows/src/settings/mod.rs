@@ -34,6 +34,9 @@ use shell_ports::{FontSourcePort, PortError};
 use shell_ui::RectF;
 
 use mako_ui::widgets::popup::Release;
+use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
+use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
@@ -64,7 +67,6 @@ use self::profile_io::{
 use self::scene::{Lights, Scene, View};
 use self::search::search_settings;
 
-const VK_BACK: u16 = 0x08;
 const VK_F: u16 = b'F' as u16;
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 
@@ -540,6 +542,10 @@ impl SettingsApp {
                     finder_available: true,
                     activity_available: true,
                 },
+                search: scene::SearchView {
+                    field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
+                    ..Default::default()
+                },
                 ..View::default()
             },
             frame: Vec::new(),
@@ -585,11 +591,8 @@ impl SettingsApp {
                 // What an open list says is in the old language: it goes, as it is.
                 self.close_list();
                 self.update_layout(self.layout.scroll);
-                if !self.view.search.query.is_empty() {
-                    let q = self.view.search.query.clone();
-                    self.view.search.results = search_settings(&q, self.layout.strings);
-                    self.view.search.selected = 0;
-                    self.view.search.hovered = None;
+                if !self.view.search.field.is_empty() {
+                    self.refresh_search_results();
                 }
             } else {
                 self.fit_popups();
@@ -637,28 +640,37 @@ impl SettingsApp {
         }
     }
 
-    fn set_search_query(&mut self, query: String) {
-        if self.view.search.query == query {
-            return;
-        }
-        self.view.search.results = search_settings(&query, self.layout.strings);
-        self.view.search.query = query;
+    fn refresh_search_results(&mut self) {
+        self.view.search.results =
+            search_settings(self.view.search.field.text(), self.layout.strings);
         self.view.search.selected = 0;
         self.view.search.hovered = None;
-        self.view.search.hovered_clear = false;
+        if self.view.search.field.is_empty() {
+            self.view.search.hovered_clear = false;
+            self.view.search.pressed_clear = false;
+        }
         self.mark_sidebar();
+    }
+
+    fn set_search_query(&mut self, query: String) {
+        if self.view.search.field.text() == query {
+            return;
+        }
+        self.view.search.field.set_text(&query);
+        self.refresh_search_results();
     }
 
     fn activate_search_result(&mut self, index: usize) {
         let Some(&entry) = self.view.search.results.get(index) else {
             return;
         };
-        self.view.search.query.clear();
+        self.view.search.field.set_text("");
         self.view.search.results.clear();
         self.view.search.focused = false;
         self.view.search.selected = 0;
         self.view.search.hovered = None;
         self.view.search.hovered_clear = false;
+        self.view.search.pressed_clear = false;
         self.navigate(entry.page);
         self.sidebar.snap(&self.layout);
         self.view.sidebar = self.sidebar.motion();
@@ -1801,7 +1813,7 @@ impl SettingsApp {
         let pressed = self.view.nav.pressed;
         self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
 
-        let has_query = !self.view.search.query.is_empty();
+        let has_query = !self.view.search.field.is_empty();
         let over_clear = !self.layout.compact
             && has_query
             && self.layout.search_clear_rect().contains(x, y);
@@ -1882,30 +1894,62 @@ impl AppWindowHandler for SettingsApp {
                 self.set_nav_pointer(None, None);
                 self.sidebar.set_hovered(None);
                 self.pointer_in_search = false;
-                if self.view.search.hovered.take().is_some() || self.view.search.hovered_clear {
+                if self.view.search.hovered.take().is_some()
+                    || self.view.search.hovered_clear
+                    || self.view.search.pressed_clear
+                {
                     self.view.search.hovered_clear = false;
+                    self.view.search.pressed_clear = false;
                     self.mark_sidebar();
                 }
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
+            AppWindowEvent::DoubleClick { x, y, .. }
+                if !self.layout.compact && self.layout.search.contains(x, y) =>
+            {
+                self.focus_search();
+                self.view.search.field.select_all();
+                self.mark_sidebar();
+            }
             AppWindowEvent::MouseDown {
-                x, y, button: 0, ..
+                x, y, button: 0, mods,
             } => {
                 // Sidebar search capsule and live search results take priority in the sidebar.
                 if !self.layout.compact && self.layout.search.contains(x, y) {
-                    if !self.view.search.query.is_empty()
+                    if !self.view.search.field.is_empty()
                         && self.layout.search_clear_rect().contains(x, y)
                     {
+                        self.view.search.pressed_clear = true;
                         self.set_search_query(String::new());
                         self.focus_search();
                     } else {
                         self.focus_search();
+                        let style = FieldStyle {
+                            face: mako_ui::text::FontFace::Regular,
+                            size_px: (mako_ui::tokens::Typography::CAPTION * self.layout.scale)
+                                .round(),
+                            text: 0,
+                            placeholder: 0,
+                            selection: 0,
+                            caret: 0,
+                        };
+                        let text_rect = self
+                            .layout
+                            .search_text_rect(!self.view.search.field.is_empty());
+                        let idx = self.view.search.field.index_at(
+                            &mut self.scene.text,
+                            text_rect,
+                            x,
+                            &style,
+                        );
+                        self.view.search.field.move_to(idx, mods.shift);
+                        self.mark_sidebar();
                     }
                     window.set_animating(self.needs_frame(window.is_minimized()));
                     return;
                 }
-                if !self.layout.compact && !self.view.search.query.is_empty() {
+                if !self.layout.compact && !self.view.search.field.is_empty() {
                     if let Some(idx) = self
                         .layout
                         .search_result_at(self.view.search.results.len(), x, y)
@@ -1979,6 +2023,10 @@ impl AppWindowHandler for SettingsApp {
             AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
+                if self.view.search.pressed_clear {
+                    self.view.search.pressed_clear = false;
+                    self.mark_sidebar();
+                }
                 let nav = self.view.nav.pressed.take();
                 self.set_nav_pointer(self.layout.nav_at(x, y), None);
                 let switch = self.switch.pressed.then(|| self.switch.release());
@@ -2021,6 +2069,10 @@ impl AppWindowHandler for SettingsApp {
                 }
             }
             AppWindowEvent::CaptureLost => {
+                if self.view.search.pressed_clear {
+                    self.view.search.pressed_clear = false;
+                    self.mark_sidebar();
+                }
                 self.drag = None;
                 self.pressed = None;
                 if let Some(prev) = self.view.pressed.take() {
@@ -2040,22 +2092,14 @@ impl AppWindowHandler for SettingsApp {
             AppWindowEvent::KeyDown { vk, mods } => {
                 if vk == VK_F && mods.ctrl {
                     self.focus_search();
+                    self.view.search.field.select_all();
                 } else if self.view.search.focused {
                     match vk {
                         vk::ESCAPE => {
-                            if !self.view.search.query.is_empty() {
+                            if !self.view.search.field.is_empty() {
                                 self.set_search_query(String::new());
                             } else {
                                 self.unfocus_search();
-                            }
-                        }
-                        VK_BACK => {
-                            if mods.ctrl {
-                                self.set_search_query(String::new());
-                            } else if !self.view.search.query.is_empty() {
-                                let mut next = self.view.search.query.clone();
-                                next.pop();
-                                self.set_search_query(next);
                             }
                         }
                         vk::UP => {
@@ -2082,7 +2126,18 @@ impl AppWindowHandler for SettingsApp {
                             self.unfocus_search();
                             self.select_next_control(mods.shift);
                         }
-                        _ => {}
+                        _ => {
+                            let mut cb = SystemClipboard;
+                            match self.view.search.field.key(
+                                to_ui_key(vk),
+                                to_ui_modifiers(mods),
+                                &mut cb,
+                            ) {
+                                FieldEvent::Edited => self.refresh_search_results(),
+                                FieldEvent::Moved | FieldEvent::Kept => self.mark_sidebar(),
+                                FieldEvent::Ignored => {}
+                            }
+                        }
                     }
                 } else {
                     match vk {
@@ -2126,12 +2181,8 @@ impl AppWindowHandler for SettingsApp {
                 }
             }
             AppWindowEvent::Char(ch) if self.view.search.focused => {
-                if !ch.is_control()
-                    && self.view.search.query.chars().count() < MAX_SEARCH_QUERY_CHARS
-                {
-                    let mut next = self.view.search.query.clone();
-                    next.push(ch);
-                    self.set_search_query(next);
+                if self.view.search.field.char(ch) == FieldEvent::Edited {
+                    self.refresh_search_results();
                 }
             }
             AppWindowEvent::SystemThemeChanged(dark) => {
@@ -2948,6 +2999,10 @@ mod tests {
                     can_back: dock_motion,
                     hovered: dock_motion.then_some(NavButton::Back),
                     ..scene::NavState::default()
+                },
+                search: scene::SearchView {
+                    field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
+                    ..Default::default()
                 },
                 ..View::default()
             };
@@ -3895,7 +3950,7 @@ mod tests {
         // clears search, and records Back history to Appearance.
         app.activate_search_result(0);
         assert_eq!(app.page, Page::Spotlight);
-        assert!(app.view.search.query.is_empty());
+        assert!(app.view.search.field.is_empty());
         assert!(!app.view.search.focused);
         assert_eq!(
             app.view.keyboard_focus,
