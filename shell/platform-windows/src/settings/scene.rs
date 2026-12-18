@@ -7,7 +7,7 @@ use mako_ui::color::{blend_straight, color_argb, straight_to_premul, with_alpha}
 use mako_ui::geom::{RectF, inflate, pill_overlap};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
-use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette};
 use mako_ui::widgets::button::{
     ButtonPhysics, ButtonTone, GlassButtonLook, draw_glass_label_button,
 };
@@ -415,7 +415,7 @@ impl Scene {
             return;
         }
 
-        let radius = (8.0 * s).round();
+        let radius = (CornerRadius::ROW_PILL * s).round();
         let icon_size = (21.0 * s).round();
         for (idx, entry) in view.search.results.iter().enumerate() {
             let Some(rect) = layout.search_result_rect(idx) else {
@@ -424,9 +424,9 @@ impl Scene {
             let selected = idx == view.search.selected;
             let hovered = view.search.hovered == Some(idx);
             if selected {
-                canvas.fill_rounded_rect(rect, radius, palette.blue);
+                canvas.fill_rounded_rect(rect, radius, palette.blue_row);
             } else if hovered {
-                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.10));
+                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.08));
             }
             let icon = RectF::new(
                 rect.x + (9.0 * s).round(),
@@ -1630,9 +1630,9 @@ impl Scene {
             );
         }
         let (badge_label, badge_rgb) = if view.general.recovery_ready {
-            (self.strings.general_recovery_ready, 0xFF_34C759)
+            (self.strings.general_recovery_ready, palette.success)
         } else {
-            (self.strings.general_recovery_missing, 0xFF_FF9F0A)
+            (self.strings.general_recovery_missing, palette.warning)
         };
         let badge_font = (11.5 * s).round();
         let label_w = self.text.measure_width(badge_label, FontFace::Semibold, badge_font);

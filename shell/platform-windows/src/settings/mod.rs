@@ -39,7 +39,7 @@ use shell_ui::RectF;
 use mako_ui::widgets::popup::Release;
 use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
 use crate::app_kit::clipboard::SystemClipboard;
-use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
+use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
@@ -314,6 +314,8 @@ pub fn run_settings_app() -> Result<(), PortError> {
         appearance,
         os_dark,
     );
+    app.system_reduce_motion = system_prefers_reduced_motion();
+    app.sync_motion_preference();
     app.view.general = initial_general;
     app.view.user_profile = user_profile::load_windows_user_profile();
     app.light_wallpaper = loaded_config.light_wallpaper;
@@ -487,6 +489,8 @@ struct SettingsApp {
     pointer_in_search: bool,
     /// `true` in the live app, `false` in unit tests so tests never touch Registry or file dialogs.
     os_side_effects: bool,
+    /// Windows OS "Reduce Motion" (`SPI_GETCLIENTAREAANIMATION == 0`), sampled at startup.
+    system_reduce_motion: bool,
     config_path: PathBuf,
     wake_handle: Option<AppWakeHandle>,
     import_tx: mpsc::Sender<Appearance>,
@@ -561,6 +565,7 @@ impl SettingsApp {
             preset_pill: PillGlide::default(),
             pointer_in_search: false,
             os_side_effects: false,
+            system_reduce_motion: false,
             config_path: PathBuf::new(),
             wake_handle: None,
             import_tx,
@@ -576,7 +581,22 @@ impl SettingsApp {
         app.sync_scroller_bounds();
         app.fit_popups();
         app.sync_preset_pill();
+        app.sync_motion_preference();
         app
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.view.appearance.reduce_motion || self.system_reduce_motion
+    }
+
+    fn sync_motion_preference(&mut self) {
+        let reduced = self.reduced_motion();
+        self.scroller.set_reduced_motion(reduced);
+        self.view.buttons.set_reduced_motion(reduced);
+        self.preset_pill.set_reduced_motion(reduced);
+        if let Some(list) = &mut self.view.list {
+            list.set_reduced_motion(reduced);
+        }
     }
 
     fn set_appearance(&mut self, appearance: Appearance) {
@@ -611,6 +631,7 @@ impl SettingsApp {
                 self.mark_list();
             }
             self.sync_preset_pill();
+            self.sync_motion_preference();
         }
     }
 
@@ -768,7 +789,10 @@ impl SettingsApp {
         });
         match active {
             Some((control, rect)) => self.preset_pill.aim(control, rect),
-            None => self.preset_pill = PillGlide::default(),
+            None => {
+                self.preset_pill = PillGlide::default();
+                self.preset_pill.set_reduced_motion(self.reduced_motion());
+            }
         }
         let motion = self.preset_pill.motion();
         if self.view.preset_pill != motion {
@@ -1004,6 +1028,7 @@ impl SettingsApp {
             self.view.general,
             now,
         );
+        list.set_reduced_motion(self.reduced_motion());
         match pointer {
             Some((x, y)) => {
                 list.press(x, y, true, now);
@@ -1562,6 +1587,7 @@ impl SettingsApp {
         self.switch = SwitchPhysics::default();
         self.view.buttons = ButtonPhysics::default();
         self.preset_pill = PillGlide::default();
+        self.sync_motion_preference();
         // Put in order anew.
         self.window_apps.clear();
         self.refresh_window_apps();
@@ -4233,5 +4259,103 @@ mod tests {
         assert!(app.view.nav.can_forward);
         app.go(NavButton::Forward);
         assert_eq!(app.page, Page::Defaults);
+    }
+
+    #[test]
+    fn sidebar_search_text_field_supports_caret_selection_and_editing() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.focus_search();
+        assert!(app.view.search.focused);
+        for ch in "dock".chars() {
+            assert_eq!(app.view.search.field.char(ch), FieldEvent::Edited);
+        }
+        app.refresh_search_results();
+        assert_eq!(app.view.search.field.text(), "dock");
+        assert!(!app.view.search.results.is_empty());
+
+        // Select all & replace via TextField (previously impossible with raw String push/pop).
+        app.view.search.field.select_all();
+        assert_eq!(app.view.search.field.selected_text(), "dock");
+        assert_eq!(app.view.search.field.char('g'), FieldEvent::Edited);
+        app.refresh_search_results();
+        assert_eq!(app.view.search.field.text(), "g");
+
+        // Clearing resets query and results cleanly.
+        app.set_search_query(String::new());
+        assert!(app.view.search.field.is_empty());
+        assert!(app.view.search.results.is_empty());
+    }
+
+    #[test]
+    fn glass_buttons_and_preset_pill_animate_and_settle_idle() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.damage = Damage::FULL;
+        draw_and_check(&mut app, "initial Appearance frame");
+        let reset_rect = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, r)| (c == Control::Reset).then_some(r))
+            .expect("Reset button on Appearance pane");
+        app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
+        assert!(app.view.buttons.is_moving());
+        run_and_check(&mut app, "hover glass Reset button");
+        assert!(!app.needs_frame(false), "Reset button settles to 0% idle");
+
+        // Switch preset and verify gliding pill animates and settles cleanly.
+        let frosted = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, _)| match c {
+                Control::Preset(p) if p.apply(app.view.appearance.glass) != app.view.appearance.glass => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .expect("another glass preset on Appearance pane");
+        app.activate(frosted);
+        assert!(app.preset_pill.is_moving());
+        run_and_check(&mut app, "glide glass preset pill");
+        assert!(!app.needs_frame(false), "preset pill settles to 0% idle");
+    }
+
+    #[test]
+    fn reduced_motion_snaps_scroller_presets_and_buttons_immediately() {
+        let mut app = offscreen_app(Page::Appearance);
+        let mut appearance = app.view.appearance;
+        appearance.reduce_motion = true;
+        app.set_appearance(appearance);
+        assert!(app.reduced_motion());
+
+        // Scrolling snaps immediately to the target offset.
+        app.scroll_by(40.0);
+        assert!((app.scroller.offset() - app.scroller.target()).abs() < 1e-3);
+
+        // Switching presets snaps the gliding pill immediately without requesting frames.
+        let other = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, _)| match c {
+                Control::Preset(p) if p.apply(app.view.appearance.glass) != app.view.appearance.glass => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .expect("another glass preset");
+        app.activate(other);
+        assert!(!app.preset_pill.is_moving());
+
+        // Hovering and kicking a glass button does not start spring loops under reduced motion.
+        let reset_rect = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, r)| (c == Control::Reset).then_some(r))
+            .expect("Reset button");
+        app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
+        app.view.buttons.kick(Control::Reset);
+        assert!(!app.view.buttons.is_moving());
     }
 }
