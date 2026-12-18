@@ -29,7 +29,8 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -39,10 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -56,7 +57,8 @@ use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame};
 use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
-use shell_ui::RectF;
+use mako_ui::sdf::GlyphCache;
+use shell_ui::{MENU_SECTION_HEIGHT_DIPS, RectF};
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
@@ -186,11 +188,58 @@ pub struct GlassBackdropContext<'a> {
     pub instant_open: bool,
 }
 
+#[derive(Clone)]
 struct RenderedLabel {
     width: usize,
     height: usize,
-    /// Grayscale antialiased alpha mask (`0..=255`) rasterized once via GDI `Segoe UI Variable Text`.
+    /// Grayscale antialiased alpha mask (`0..=255`) rasterized once via `ui_text`.
     alpha: Vec<u8>,
+}
+
+/// Horizontal column metrics for a popup menu following Apple HIG:
+/// leading checkmark (when any item is checked), leading icon (when any item has an icon),
+/// label text, trailing shortcut, and trailing submenu chevron (when any submenu is present).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuColumns {
+    check_cx_offset: Option<f32>,
+    icon_cx_offset: Option<f32>,
+    text_x_offset: f32,
+    left_col_w: i32,
+    right_col_w: i32,
+    shortcut_right_pad_dips: f32,
+    chevron_cx_from_right: f32,
+}
+
+fn compute_menu_columns(
+    inset: f32,
+    scale: f32,
+    any_checked: bool,
+    any_icon: bool,
+    any_submenu: bool,
+) -> MenuColumns {
+    let (check_cx_offset, icon_cx_offset, text_pad_dips) = match (any_checked, any_icon) {
+        (false, false) => (None, None, 12.0),
+        (true, false) => (Some(inset + 13.0 * scale), None, 26.0),
+        (false, true) => (None, Some(inset + 15.0 * scale), 29.0),
+        (true, true) => (
+            Some(inset + 12.0 * scale),
+            Some(inset + 28.0 * scale),
+            42.0,
+        ),
+    };
+    let text_x_offset = inset + text_pad_dips * scale;
+    let left_col_w = inset as i32 + (text_pad_dips * scale).round() as i32;
+    let shortcut_right_pad_dips = if any_submenu { 26.0 } else { 14.0 };
+    let right_col_w = inset as i32 + (shortcut_right_pad_dips * scale).round() as i32;
+    MenuColumns {
+        check_cx_offset,
+        icon_cx_offset,
+        text_x_offset,
+        left_col_w,
+        right_col_w,
+        shortcut_right_pad_dips,
+        chevron_cx_from_right: inset + 13.0 * scale,
+    }
 }
 
 struct MenuRowLayout {
@@ -289,6 +338,14 @@ impl OwnedFont {
         Some(Self(TextStyle::new(
             false,
             pixel_height.max(12) as f32,
+            1.0,
+        )))
+    }
+
+    fn create_section_font(pixel_height: i32) -> Option<Self> {
+        Some(Self(TextStyle::new(
+            true,
+            pixel_height.max(11) as f32,
             1.0,
         )))
     }
@@ -461,7 +518,7 @@ struct GlassMenuRuntime {
     /// The Dock's clear glass instead of the standard menu frost (`GlassBackdropContext`).
     dock_material: bool,
     is_child_submenu: bool,
-    any_right_glyph: bool,
+    columns: MenuColumns,
     corner_radius: f32,
     inset: f32,
     pill_radius: f32,
@@ -724,7 +781,11 @@ impl GlassMenuRuntime {
             return false;
         }
         self.rows.iter().any(|row| {
-            matches!(row.entry, GlassMenuEntry::Separator) && ly >= row.y && ly < row.y + row.height
+            matches!(
+                row.entry,
+                GlassMenuEntry::Separator | GlassMenuEntry::Section { .. }
+            ) && ly >= row.y
+                && ly < row.y + row.height
         })
     }
 
@@ -756,33 +817,31 @@ impl GlassMenuRuntime {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let selectable: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.entry.is_interactive().then_some(i))
-            .collect();
-        if selectable.is_empty() {
-            return;
+        let next = step_interactive_row(
+            self.rows.iter().map(|r| &r.entry),
+            self.hovered_row,
+            delta,
+        );
+        if let Some(idx) = next {
+            self.set_hovered_row(Some(idx));
         }
-        let next = match self
-            .hovered_row
-            .and_then(|cur| selectable.iter().position(|&i| i == cur))
+    }
+
+    fn select_edge(&mut self, first: bool) {
+        if let Some(idx) = edge_interactive_row(self.rows.iter().map(|r| &r.entry), first) {
+            self.set_hovered_row(Some(idx));
+        }
+    }
+
+    fn type_ahead(&mut self, ch: char) -> bool {
+        if let Some(idx) =
+            type_ahead_row(self.rows.iter().map(|r| &r.entry), self.hovered_row, ch)
         {
-            Some(pos) => {
-                let len = selectable.len() as isize;
-                let n = (pos as isize + delta).rem_euclid(len) as usize;
-                selectable[n]
-            }
-            None => {
-                if delta >= 0 {
-                    selectable[0]
-                } else {
-                    *selectable.last().unwrap()
-                }
-            }
-        };
-        self.set_hovered_row(Some(next));
+            self.set_hovered_row(Some(idx));
+            true
+        } else {
+            false
+        }
     }
 
     fn step_and_present(&mut self, frame_period: Option<Duration>, vsync: bool) -> bool {
@@ -1081,9 +1140,14 @@ impl GlassMenuRuntime {
         }
 
         let pill_w = (cur_w - self.inset * 2.0).max(8.0);
-        let icon_x_final = self.capsule_x + self.inset + 15.0 * self.scale;
-        let text_x_final = self.capsule_x + self.inset + 29.0 * self.scale;
-        let check_x_final = self.capsule_x + self.capsule_w - self.inset - 13.0 * self.scale;
+        let check_x_final = self
+            .columns
+            .check_cx_offset
+            .map(|off| self.capsule_x + off);
+        let icon_x_final = self.columns.icon_cx_offset.map(|off| self.capsule_x + off);
+        let text_x_final = self.capsule_x + self.columns.text_x_offset;
+        let chevron_x_final =
+            self.capsule_x + self.capsule_w - self.columns.chevron_cx_from_right;
 
         let clip_to_glass = (!has_shader && self.liquid_droplet && !self.morph_settled)
             .then_some(self.glass_mask.as_slice());
@@ -1200,7 +1264,22 @@ impl GlassMenuRuntime {
                 let live_text_x =
                     (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
                 match &row.entry {
-                    GlassMenuEntry::Section { .. } => {}
+                    GlassMenuEntry::Section { .. } => {
+                        if let Some(ref mask) = row.label_mask {
+                            let ty = live_y.max(0) as usize;
+                            blit_text_mask(
+                                dst,
+                                w,
+                                h,
+                                mask,
+                                live_text_x,
+                                ty,
+                                self.palette.text,
+                                0.55 * row_alpha,
+                                clip_to_glass,
+                            );
+                        }
+                    }
                     GlassMenuEntry::Separator => {
                         let sy = live_y + row.height / 2;
                         if sy >= 0 && (sy as usize) < h {
@@ -1220,27 +1299,60 @@ impl GlassMenuRuntime {
                     GlassMenuEntry::Item {
                         checked,
                         destructive,
+                        enabled,
                         ..
                     } => {
-                        let white_t = row_hover_blend(
-                            live_y_f,
-                            row.height as f32,
-                            hover_y,
-                            hover_half_h,
-                            hover_amount,
-                        );
-                        let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
-                        let icon_base = if *destructive {
-                            self.palette.destructive_icon
+                        let white_t = if *enabled {
+                            row_hover_blend(
+                                live_y_f,
+                                row.height as f32,
+                                hover_y,
+                                hover_half_h,
+                                hover_amount,
+                            )
+                        } else {
+                            0.0
+                        };
+                        let item_alpha = if *enabled {
+                            row_alpha
+                        } else {
+                            row_alpha * 0.40
+                        };
+                        let base_col = if *destructive {
+                            self.palette.destructive
                         } else {
                             self.palette.text
                         };
-                        let icon_col = icon_base.lerp(ColorRgb::WHITE, white_t);
+                        let fg_col = base_col.lerp(ColorRgb::WHITE, white_t);
 
-                        let live_icon_cx = cur_cx + (icon_x_final - cx) * x_spread;
-                        let live_check_cx = cur_cx + (check_x_final - cx) * x_spread;
+                        if *checked
+                            && let Some(check_final) = check_x_final
+                        {
+                            let live_check_cx = cur_cx + (check_final - cx) * x_spread;
+                            let ch_x = (live_check_cx - self.check_mask.width as f32 * 0.5)
+                                .round()
+                                .max(0.0) as usize;
+                            let ch_y = (live_y_f
+                                + (row.height as f32 - self.check_mask.height as f32) * 0.5)
+                                .round()
+                                .max(0.0) as usize;
+                            blit_text_mask(
+                                dst,
+                                w,
+                                h,
+                                &self.check_mask,
+                                ch_x,
+                                ch_y,
+                                fg_col,
+                                0.95 * item_alpha,
+                                clip_to_glass,
+                            );
+                        }
 
-                        if let Some(ref imask) = row.icon_mask {
+                        if let Some(ref imask) = row.icon_mask
+                            && let Some(icon_final) = icon_x_final
+                        {
+                            let live_icon_cx = cur_cx + (icon_final - cx) * x_spread;
                             let ix =
                                 (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
                             let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
@@ -1253,8 +1365,8 @@ impl GlassMenuRuntime {
                                 imask,
                                 ix,
                                 iy,
-                                icon_col,
-                                row_alpha,
+                                fg_col,
+                                item_alpha,
                                 clip_to_glass,
                             );
                         }
@@ -1269,13 +1381,13 @@ impl GlassMenuRuntime {
                                 live_text_x,
                                 ty,
                                 fg_col,
-                                row_alpha,
+                                item_alpha,
                                 clip_to_glass,
                             );
                         }
 
                         if let Some(ref sc_mask) = row.shortcut_mask {
-                            let sc_right_pad = if self.any_right_glyph { 26.0 } else { 12.0 };
+                            let sc_right_pad = self.columns.shortcut_right_pad_dips;
                             let sc_right_final = self.capsule_x + self.capsule_w
                                 - self.inset
                                 - sc_right_pad * self.scale;
@@ -1292,28 +1404,7 @@ impl GlassMenuRuntime {
                                 live_sc_x,
                                 ty,
                                 fg_col,
-                                (0.68 + 0.22 * white_t) * row_alpha,
-                                clip_to_glass,
-                            );
-                        }
-
-                        if *checked {
-                            let ch_x = (live_check_cx - self.check_mask.width as f32 * 0.5)
-                                .round()
-                                .max(0.0) as usize;
-                            let ch_y = (live_y_f
-                                + (row.height as f32 - self.check_mask.height as f32) * 0.5)
-                                .round()
-                                .max(0.0) as usize;
-                            blit_text_mask(
-                                dst,
-                                w,
-                                h,
-                                &self.check_mask,
-                                ch_x,
-                                ch_y,
-                                fg_col,
-                                0.95 * row_alpha,
+                                (0.68 + 0.22 * white_t) * item_alpha,
                                 clip_to_glass,
                             );
                         }
@@ -1327,10 +1418,12 @@ impl GlassMenuRuntime {
                             hover_amount,
                         );
                         let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
-                        let live_icon_cx = cur_cx + (icon_x_final - cx) * x_spread;
-                        let live_check_cx = cur_cx + (check_x_final - cx) * x_spread;
+                        let live_chevron_cx = cur_cx + (chevron_x_final - cx) * x_spread;
 
-                        if let Some(ref imask) = row.icon_mask {
+                        if let Some(ref imask) = row.icon_mask
+                            && let Some(icon_final) = icon_x_final
+                        {
+                            let live_icon_cx = cur_cx + (icon_final - cx) * x_spread;
                             let ix =
                                 (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
                             let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
@@ -1364,7 +1457,7 @@ impl GlassMenuRuntime {
                             );
                         }
 
-                        let chev_x = (live_check_cx - self.submenu_mask.width as f32 * 0.5)
+                        let chev_x = (live_chevron_cx - self.submenu_mask.width as f32 * 0.5)
                             .round()
                             .max(0.0) as usize;
                         let chev_y = (live_y_f
@@ -1613,18 +1706,23 @@ fn build_menu_runtime(
     let scale = dpi_scale.clamp(1.0, 2.5);
     let font_px = (14.0 * scale).round() as i32;
     let shortcut_font_px = (12.0 * scale).round() as i32;
+    let section_font_px = (11.0 * scale).round() as i32;
     let font = OwnedFont::create_ui_font(font_px)?;
     let shortcut_font = OwnedFont::create_ui_font(shortcut_font_px);
+    let section_font = OwnedFont::create_section_font(section_font_px);
 
     let (corner_radius, inset_f, pill_radius) = concentric_menu_radii(scale);
     let inset = inset_f as i32;
     let item_h = (MENU_ITEM_HEIGHT_DIPS * scale).round() as i32;
+    let section_h = (MENU_SECTION_HEIGHT_DIPS * scale).round() as i32;
     let sep_h = (10.0 * scale).round() as i32;
     let shadow_pad = (32.0 * scale).round() as i32;
 
     let mut max_label_w = 0i32;
     let mut max_shortcut_w = 0i32;
-    let mut any_right_glyph = false;
+    let mut any_checked = false;
+    let mut any_icon = false;
+    let mut any_submenu = false;
     let mut layouts = Vec::with_capacity(entries.len());
     let mut cur_y = shadow_pad + inset;
     let icon_r = 6.1 * scale;
@@ -1637,7 +1735,7 @@ fn build_menu_runtime(
                 checked,
                 ..
             } => {
-                any_right_glyph |= *checked;
+                any_checked |= *checked;
                 let mask = rasterize_label(&font, label, item_h);
                 if let Some(ref m) = mask {
                     max_label_w = max_label_w.max(m.width as i32);
@@ -1650,7 +1748,8 @@ fn build_menu_runtime(
                     max_shortcut_w = max_shortcut_w.max(sm.width as i32);
                 }
                 let icon_mask = if *icon != GlassMenuIcon::None {
-                    Some(rasterize_icon_mask(*icon, icon_r))
+                    any_icon = true;
+                    Some(cached_icon_mask(*icon, icon_r))
                 } else {
                     None
                 };
@@ -1665,13 +1764,14 @@ fn build_menu_runtime(
                 cur_y += item_h;
             }
             GlassMenuEntry::Submenu { label, icon, .. } => {
-                any_right_glyph = true;
+                any_submenu = true;
                 let mask = rasterize_label(&font, label, item_h);
                 if let Some(ref m) = mask {
                     max_label_w = max_label_w.max(m.width as i32);
                 }
                 let icon_mask = if *icon != GlassMenuIcon::None {
-                    Some(rasterize_icon_mask(*icon, icon_r))
+                    any_icon = true;
+                    Some(cached_icon_mask(*icon, icon_r))
                 } else {
                     None
                 };
@@ -1685,16 +1785,21 @@ fn build_menu_runtime(
                 });
                 cur_y += item_h;
             }
-            GlassMenuEntry::Section { .. } => {
+            GlassMenuEntry::Section { label } => {
+                let f = section_font.as_ref().unwrap_or(&font);
+                let mask = rasterize_label(f, label, section_h);
+                if let Some(ref m) = mask {
+                    max_label_w = max_label_w.max(m.width as i32);
+                }
                 layouts.push(MenuRowLayout {
                     entry: entry.clone(),
                     y: cur_y,
-                    height: sep_h,
-                    label_mask: None,
+                    height: section_h,
+                    label_mask: mask,
                     shortcut_mask: None,
                     icon_mask: None,
                 });
-                cur_y += sep_h;
+                cur_y += section_h;
             }
             GlassMenuEntry::Separator => {
                 layouts.push(MenuRowLayout {
@@ -1712,24 +1817,19 @@ fn build_menu_runtime(
     let check_mask = rasterize_checkmark_mask(4.5 * scale);
     let submenu_mask = rasterize_submenu_chevron_mask(4.5 * scale);
 
-    let left_col = inset + (29.0 * scale).round() as i32;
+    let columns = compute_menu_columns(inset_f, scale, any_checked, any_icon, any_submenu);
     let shortcut_gap = if max_shortcut_w > 0 {
         (18.0 * scale).round() as i32 + max_shortcut_w
     } else {
         0
     };
-    let right_col = inset
-        + if any_right_glyph {
-            (26.0 * scale).round() as i32
-        } else {
-            (16.0 * scale).round() as i32
-        };
     let min_capsule_w = if is_child_submenu {
         (144.0 * scale).round() as i32
     } else {
         (188.0 * scale).round() as i32
     };
-    let capsule_w = (left_col + max_label_w + shortcut_gap + right_col).max(min_capsule_w);
+    let capsule_w = (columns.left_col_w + max_label_w + shortcut_gap + columns.right_col_w)
+        .max(min_capsule_w);
     let capsule_h = (cur_y - shadow_pad) + inset;
     let win_w = capsule_w + shadow_pad * 2;
     let win_h = capsule_h + shadow_pad * 2;
@@ -1965,7 +2065,7 @@ fn build_menu_runtime(
         liquid_droplet,
         dock_material,
         is_child_submenu,
-        any_right_glyph,
+        columns,
         corner_radius,
         inset: inset_f,
         pill_radius,
@@ -3039,7 +3139,23 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         rt.submenu_kb_focus = false;
                     }
                 }
-            } else if vk == VK_RETURN.0 {
+            } else if vk == VK_HOME.0 || vk == VK_END.0 {
+                let first = vk == VK_HOME.0;
+                if rt.submenu_kb_focus
+                    && let Some(child) = rt.active_submenu.as_mut()
+                    && !child.closing
+                {
+                    child.select_edge(first);
+                } else {
+                    rt.select_edge(first);
+                    if child_open && rt.hovered_row != rt.submenu_owner_row {
+                        if let Some(child) = rt.active_submenu.as_mut() {
+                            child.begin_close_child();
+                        }
+                        rt.submenu_kb_focus = false;
+                    }
+                }
+            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                 if rt.submenu_kb_focus
                     && let Some(child) = rt.active_submenu.as_ref()
                     && !child.closing
@@ -3075,6 +3191,32 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         }
                         _ => {}
                     }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            if rt.closing {
+                return LRESULT(0);
+            }
+            if let Some(ch) = char::from_u32(wparam.0 as u32)
+                && !ch.is_control()
+                && !ch.is_whitespace()
+            {
+                let child_open = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
+                if rt.submenu_kb_focus
+                    && let Some(child) = rt.active_submenu.as_mut()
+                    && !child.closing
+                {
+                    child.type_ahead(ch);
+                } else if rt.type_ahead(ch)
+                    && child_open
+                    && rt.hovered_row != rt.submenu_owner_row
+                {
+                    if let Some(child) = rt.active_submenu.as_mut() {
+                        child.begin_close_child();
+                    }
+                    rt.submenu_kb_focus = false;
                 }
             }
             return LRESULT(0);
@@ -3503,6 +3645,107 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     let cx = ax + abx * t;
     let cy = ay + aby * t;
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+}
+
+/// Steps to the next or previous interactive entry, wrapping around the menu.
+fn step_interactive_row<'a>(
+    entries: impl IntoIterator<Item = &'a GlassMenuEntry>,
+    current: Option<usize>,
+    delta: isize,
+) -> Option<usize> {
+    let selectable: Vec<usize> = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.is_interactive().then_some(i))
+        .collect();
+    if selectable.is_empty() {
+        return None;
+    }
+    let next = match current.and_then(|cur| selectable.iter().position(|&i| i == cur)) {
+        Some(pos) => {
+            let len = selectable.len() as isize;
+            let n = (pos as isize + delta).rem_euclid(len) as usize;
+            selectable[n]
+        }
+        None => {
+            if delta >= 0 {
+                selectable[0]
+            } else {
+                *selectable.last().unwrap()
+            }
+        }
+    };
+    Some(next)
+}
+
+/// Returns the first (`first == true`) or last (`first == false`) interactive entry index.
+fn edge_interactive_row<'a>(
+    entries: impl IntoIterator<Item = &'a GlassMenuEntry>,
+    first: bool,
+) -> Option<usize> {
+    let mut iter = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.is_interactive().then_some(i));
+    if first { iter.next() } else { iter.last() }
+}
+
+/// Type-ahead navigation: finds the next interactive entry after `current` (wrapping) whose
+/// label starts with `typed` (case-insensitive).
+fn type_ahead_row<'a>(
+    entries: impl IntoIterator<Item = &'a GlassMenuEntry>,
+    current: Option<usize>,
+    typed: char,
+) -> Option<usize> {
+    if typed.is_control() || typed.is_whitespace() {
+        return None;
+    }
+    let needle = typed.to_lowercase().next()?;
+    let rows: Vec<&GlassMenuEntry> = entries.into_iter().collect();
+    let len = rows.len();
+    if len == 0 {
+        return None;
+    }
+    let start = current.map_or(0, |cur| (cur + 1) % len);
+    for step in 0..len {
+        let idx = (start + step) % len;
+        let entry = rows[idx];
+        if !entry.is_interactive() {
+            continue;
+        }
+        if let Some(first_ch) = entry.label().and_then(|s| s.chars().next())
+            && first_ch.to_lowercase().next() == Some(needle)
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Bounded cross-open thread-local cache of rasterized menu icon masks (`GlyphCache<GlassMenuIcon>`).
+fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
+    let side = ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize;
+    if icon == GlassMenuIcon::None {
+        return RenderedLabel {
+            width: side,
+            height: side,
+            alpha: vec![0; side * side],
+        };
+    }
+    thread_local! {
+        static ICON_CACHE: RefCell<GlyphCache<GlassMenuIcon>> = RefCell::new(GlyphCache::new(128));
+    }
+    ICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let alpha = cache
+            .get_or_insert_with(icon, side as u32, |ic, _| rasterize_icon_mask(ic, r).alpha)
+            .to_vec();
+        RenderedLabel {
+            width: side,
+            height: side,
+            alpha,
+        }
+    })
 }
 
 /// The alpha mask of a menu row's icon, once for each size; `r` is half as tall as it looks.
@@ -3961,5 +4204,92 @@ mod tests {
         assert_eq!(lx, parent_right_edge.x - 160 - 4);
         assert!(lx + 160 <= parent_right_edge.x);
         assert_eq!(ly, 414);
+    }
+
+    #[test]
+    fn menu_palette_destructive_matches_theme_tokens() {
+        let light = MenuPalette::for_theme(shell_core::DockThemeMode::Light);
+        let dark = MenuPalette::for_theme(shell_core::DockThemeMode::Dark);
+        assert_eq!(
+            light.destructive,
+            ColorRgb::from_xrgb(mako_ui::ThemeTokens::light().destructive & 0x00FF_FFFF)
+        );
+        assert_eq!(
+            dark.destructive,
+            ColorRgb::from_xrgb(mako_ui::ThemeTokens::dark().destructive & 0x00FF_FFFF)
+        );
+    }
+
+    #[test]
+    fn menu_columns_place_checkmarks_left_and_adapt_to_icons_and_submenus() {
+        let plain = compute_menu_columns(6.0, 1.0, false, false, false);
+        assert_eq!(plain.check_cx_offset, None);
+        assert_eq!(plain.icon_cx_offset, None);
+        assert_eq!(plain.text_x_offset, 18.0);
+        assert_eq!(plain.shortcut_right_pad_dips, 14.0);
+
+        let checks_only = compute_menu_columns(6.0, 1.0, true, false, false);
+        assert!(checks_only.check_cx_offset.is_some());
+        assert_eq!(checks_only.icon_cx_offset, None);
+        assert!(checks_only.check_cx_offset.unwrap() < checks_only.text_x_offset);
+
+        let icons_only = compute_menu_columns(6.0, 1.0, false, true, true);
+        assert_eq!(icons_only.check_cx_offset, None);
+        assert!(icons_only.icon_cx_offset.is_some());
+        assert!(icons_only.icon_cx_offset.unwrap() < icons_only.text_x_offset);
+        assert_eq!(icons_only.shortcut_right_pad_dips, 26.0);
+
+        let both = compute_menu_columns(6.0, 1.0, true, true, true);
+        assert!(both.check_cx_offset.unwrap() < both.icon_cx_offset.unwrap());
+        assert!(both.icon_cx_offset.unwrap() < both.text_x_offset);
+    }
+
+    #[test]
+    fn keyboard_navigation_skips_disabled_and_sections_and_supports_home_end_type_ahead() {
+        let item = |id: u32, label: &str, enabled: bool| GlassMenuEntry::Item {
+            id,
+            label: label.to_string(),
+            icon: GlassMenuIcon::None,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+            enabled,
+        };
+        let entries = vec![
+            GlassMenuEntry::section("View"),
+            item(1, "All Processes", true),
+            item(2, "Disabled Action", false),
+            GlassMenuEntry::Separator,
+            item(3, "Quit Process", true),
+            item(4, "Active Processes", true),
+        ];
+
+        // Home / End skip Section and Disabled rows.
+        assert_eq!(edge_interactive_row(&entries, true), Some(1));
+        assert_eq!(edge_interactive_row(&entries, false), Some(5));
+
+        // Down from row 1 skips disabled row 2 and separator row 3 -> lands on 4.
+        assert_eq!(step_interactive_row(&entries, Some(1), 1), Some(4));
+        // Up from row 4 skips separator and disabled -> lands on 1.
+        assert_eq!(step_interactive_row(&entries, Some(4), -1), Some(1));
+
+        // Type-ahead 'd' ignores disabled row 2.
+        assert_eq!(type_ahead_row(&entries, Some(1), 'd'), None);
+        // Type-ahead 'q' jumps to row 4 ("Quit Process").
+        assert_eq!(type_ahead_row(&entries, Some(1), 'q'), Some(4));
+        // Type-ahead 'a' cycles between row 1 ("All Processes") and row 5 ("Active Processes").
+        assert_eq!(type_ahead_row(&entries, Some(1), 'a'), Some(5));
+        assert_eq!(type_ahead_row(&entries, Some(5), 'a'), Some(1));
+    }
+
+    #[test]
+    fn cached_icon_mask_reuses_rasterized_entries_bit_for_bit() {
+        let direct = rasterize_icon_mask(GlassMenuIcon::Settings, 6.1);
+        let first = cached_icon_mask(GlassMenuIcon::Settings, 6.1);
+        let second = cached_icon_mask(GlassMenuIcon::Settings, 6.1);
+        assert_eq!(first.width, direct.width);
+        assert_eq!(first.height, direct.height);
+        assert_eq!(first.alpha, direct.alpha);
+        assert_eq!(second.alpha, direct.alpha);
     }
 }
