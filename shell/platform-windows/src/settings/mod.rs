@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKind};
 use mako_ui::Canvas;
 use mako_ui::geom::inflate;
+use mako_ui::motion::SmoothScroller;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{
@@ -98,17 +99,6 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// The Dock pipe briefly has no listening instance between two connections.
 const SEND_RETRIES: u32 = 25;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(4);
-
-/// Eases the pane's scroll from `scroll` toward `goal` over `dt` seconds: the same share of
-/// the gap per second at any refresh rate (0.32 of it per frame at 60 Hz). Snaps once close.
-fn scroll_step(scroll: f32, goal: f32, dt: f32) -> f32 {
-    let delta = goal - scroll;
-    if delta.abs() < 0.8 {
-        return goal;
-    }
-    let k = 1.0 - 0.68f32.powf(dt.clamp(0.0, 1.0 / 30.0) * 60.0);
-    scroll + delta * k
-}
 
 /// `%APPDATA%\MakoShell\dock.json`, the file the Dock reads and writes.
 pub fn default_dock_config_path() -> PathBuf {
@@ -382,8 +372,8 @@ impl Damage {
         }
     }
 
-    fn needs_frame(&self, scroll: f32, target: f32) -> bool {
-        *self != Self::CLEAN || scroll != target
+    fn is_dirty(&self) -> bool {
+        *self != Self::CLEAN
     }
 
     /// The rectangles to draw in a window of `size`, none over another. `whole` are places to
@@ -470,8 +460,9 @@ struct SettingsApp {
     frame: Vec<u32>,
     damage: Damage,
     present_failures: u8,
-    scroll_goal: f32,
-    /// When the scroll last stepped toward its goal, while it glides.
+    /// Critically-damped smooth scroll controller + auto-fading overlay scrollbar (in DIPs).
+    scroller: SmoothScroller,
+    /// When the scroll last stepped toward its goal, while it glides or its scrollbar fades.
     scroll_tick: Option<Instant>,
     drag: Option<Control>,
     pressed: Option<Control>,
@@ -551,7 +542,7 @@ impl SettingsApp {
             frame: Vec::new(),
             damage: Damage::FULL,
             present_failures: 0,
-            scroll_goal: 0.0,
+            scroller: SmoothScroller::new(),
             scroll_tick: None,
             drag: None,
             pressed: None,
@@ -577,6 +568,7 @@ impl SettingsApp {
             dark_wallpaper: None,
             wallpaper: WallpaperProbe::default(),
         };
+        app.sync_scroller_bounds();
         app.fit_popups();
         app
     }
@@ -694,7 +686,7 @@ impl SettingsApp {
             0.0
         };
         if shift != 0.0 {
-            self.scroll_goal = self.layout.scroll;
+            self.scroller.jump_to(self.layout.scroll);
             self.scroll_by(shift / self.layout.scale);
         }
     }
@@ -946,8 +938,8 @@ impl SettingsApp {
     fn open_list(&mut self, id: Popup, pointer: Option<(f32, f32)>) {
         // The page holds still under an open list.
         match pointer {
-            Some(_) => self.scroll_goal = self.layout.scroll,
-            None => self.update_layout(self.scroll_goal),
+            Some(_) => self.scroller.jump_to(self.layout.scroll),
+            None => self.update_layout(self.scroller.target()),
         }
         let Some(row) = self.layout.popup(id) else {
             return;
@@ -1492,13 +1484,13 @@ impl SettingsApp {
         if self.page == page {
             return;
         }
-        self.history.visit((self.page, self.scroll_goal));
+        self.history.visit((self.page, self.scroller.target()));
         self.show_page(page, 0.0);
     }
 
     /// The toolbar's Back / Forward: returns to a pane where it was left.
     fn go(&mut self, direction: NavButton) {
-        let current = (self.page, self.scroll_goal);
+        let current = (self.page, self.scroller.target());
         if let Some((page, scroll)) = self.history.step(direction, current) {
             self.show_page(page, scroll);
         }
@@ -1516,11 +1508,14 @@ impl SettingsApp {
         self.view.switch_motion = None;
         self.knob = KnobPhysics::default();
         self.switch = SwitchPhysics::default();
-        self.scroll_goal = scroll;
         // Put in order anew.
         self.window_apps.clear();
         self.refresh_window_apps();
         self.update_layout(scroll);
+        self.scroller.jump_to(self.layout.scroll);
+        self.scroller.scrollbar_alpha = 0.0;
+        self.view.scrollbar_alpha = 0.0;
+        self.scroll_tick = None;
         self.sync_nav();
         self.damage = Damage::FULL;
     }
@@ -1564,12 +1559,41 @@ impl SettingsApp {
         }
     }
 
+    fn mark_scrollbar(&mut self) {
+        let s = self.layout.scale;
+        self.damage.mark(RectF::new(
+            self.layout.pane.right() - 14.0 * s,
+            self.layout.viewport.y,
+            14.0 * s,
+            self.layout.viewport.height,
+        ));
+    }
+
+    fn sync_scroller_bounds(&mut self) {
+        let vp_dips = (self.layout.viewport.height / self.layout.scale.max(0.5)).max(1.0);
+        self.scroller
+            .set_bounds(vp_dips + self.layout.max_scroll, vp_dips);
+    }
+
     fn scroll_by(&mut self, amount: f32) {
-        if self.scroll_goal == self.layout.scroll {
+        if amount.abs() < 1e-4 {
+            return;
+        }
+        if !self.scroller.is_animating() {
             // A glide starting from rest times its first step afresh.
             self.scroll_tick = None;
         }
-        self.scroll_goal = (self.scroll_goal + amount).clamp(0.0, self.layout.max_scroll);
+        let before_alpha = self.view.scrollbar_alpha;
+        self.sync_scroller_bounds();
+        self.scroller.scroll_by(amount);
+        self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+        if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+            self.mark_scrollbar();
+        }
+        if self.scroller.reduced_motion() {
+            self.update_layout(self.scroller.offset());
+            self.mark_pane();
+        }
     }
 
     fn update_layout(&mut self, scroll: f32) {
@@ -1583,7 +1607,7 @@ impl SettingsApp {
             strings_for(&self.view.appearance),
             &self.window_apps,
         );
-        self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
+        self.sync_scroller_bounds();
         self.fit_popups();
     }
 
@@ -1674,6 +1698,28 @@ impl SettingsApp {
                 self.view.list = None;
             }
         }
+        if self.scroller.is_animating() {
+            let dt = self
+                .scroll_tick
+                .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32().min(0.05));
+            let before_off = self.scroller.offset();
+            let before_alpha = self.view.scrollbar_alpha;
+            self.scroller.step(dt);
+            self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+            if (self.scroller.offset() - before_off).abs() > 1e-4 {
+                self.update_layout(self.scroller.offset());
+                self.mark_pane();
+            } else if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+                self.mark_scrollbar();
+            }
+            self.scroll_tick = self.scroller.is_animating().then_some(now);
+        } else {
+            self.scroll_tick = None;
+            if (self.view.scrollbar_alpha - self.scroller.scrollbar_alpha).abs() > 1e-4 {
+                self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+                self.mark_scrollbar();
+            }
+        }
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
@@ -1683,15 +1729,13 @@ impl SettingsApp {
                 || self.switch.is_moving()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
+                || self.scroller.is_animating()
                 || self.view.list.as_ref().is_some_and(|list| list.is_moving())
                 || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
-        self.present_failures < PRESENT_ATTEMPTS
-            && self
-                .damage
-                .needs_frame(self.layout.scroll, self.scroll_goal)
+        self.present_failures < PRESENT_ATTEMPTS && self.damage.is_dirty()
     }
 
     fn select_next_control(&mut self, reverse: bool) {
@@ -1718,8 +1762,10 @@ impl SettingsApp {
         } else {
             0.0
         };
-        self.scroll_goal = self.layout.scroll;
-        self.scroll_by(shift / self.layout.scale);
+        if shift.abs() > 0.5 {
+            self.scroller.jump_to(self.layout.scroll);
+            self.scroll_by(shift / self.layout.scale);
+        }
     }
 
     fn close(&mut self, window: &MakoAppWindow) {
@@ -1773,18 +1819,6 @@ impl SettingsApp {
     /// Brings what moves to now and draws what changed into `frame`; the rectangles it drew.
     fn draw_frame(&mut self, backdrop: bool) -> Vec<ScreenRect> {
         self.step_motion();
-        if self.scroll_goal != self.layout.scroll {
-            let now = Instant::now();
-            let dt = self
-                .scroll_tick
-                .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32());
-            let next = scroll_step(self.layout.scroll, self.scroll_goal, dt);
-            self.update_layout(next);
-            self.scroll_tick = (self.scroll_goal != self.layout.scroll).then_some(now);
-            self.mark_pane();
-        } else {
-            self.scroll_tick = None;
-        }
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         let mut glass = vec![self.header()];
@@ -2010,7 +2044,7 @@ impl AppWindowHandler for SettingsApp {
                     if x >= rail.x - 7.0 * self.layout.scale
                         && x <= rail.right() + 7.0 * self.layout.scale
                     {
-                        self.scroll_goal = self.layout.scroll;
+                        self.scroller.jump_to(self.layout.scroll);
                         self.drag = Some(control);
                         window.capture_pointer();
                         self.drag_to(control, x);
@@ -2405,7 +2439,7 @@ mod tests {
             mods,
         };
         assert!(app.list_event(&wheel));
-        assert_eq!(app.scroll_goal, app.layout.scroll);
+        assert_eq!(app.scroller.target(), app.layout.scroll);
         let (_, switch) = *app
             .layout
             .controls
@@ -3182,30 +3216,18 @@ mod tests {
     #[test]
     fn scroll_glides_at_the_same_speed_at_any_refresh_rate() {
         let run = |hz: u32| {
-            let mut scroll = 0.0;
+            let mut scroller = SmoothScroller::new();
+            scroller.set_bounds(2000.0, 400.0);
+            scroller.scroll_by(1000.0);
             for _ in 0..hz {
-                scroll = scroll_step(scroll, 1000.0, 1.0 / hz as f32);
+                scroller.step(1.0 / hz as f32);
             }
-            scroll
+            scroller.offset()
         };
         let (at_60, at_120, at_240) = (run(60), run(120), run(240));
-        assert!((at_60 - at_120).abs() < 0.5, "{at_60} vs {at_120}");
-        assert!((at_60 - at_240).abs() < 0.5, "{at_60} vs {at_240}");
-        // Partway too: a sixth of a second covers the same ground at 60 and 120 Hz.
-        let mut slow = 0.0;
-        let mut fast = 0.0;
-        for step in 0..20 {
-            if step < 10 {
-                slow = scroll_step(slow, 1000.0, 1.0 / 60.0);
-            }
-            fast = scroll_step(fast, 1000.0, 1.0 / 120.0);
-        }
-        assert!((slow - fast).abs() < 0.5, "{slow} vs {fast}");
-        // 60 Hz keeps today's feel, and the last stretch snaps onto the goal.
-        assert!((scroll_step(0.0, 100.0, 1.0 / 60.0) - 32.0).abs() < 1e-3);
-        assert_eq!(scroll_step(99.5, 100.0, 1.0 / 60.0), 100.0);
-        // A long stall steps at most two 60 Hz frames' worth.
-        assert!(scroll_step(0.0, 100.0, 1.0) < 54.0);
+        assert!((at_60 - at_120).abs() < 2.0, "{at_60} vs {at_120}");
+        assert!((at_60 - at_240).abs() < 2.0, "{at_60} vs {at_240}");
+        assert!((at_60 - 1000.0).abs() < 2.0, "converged at 1s: {at_60}");
     }
 
     #[test]
@@ -3320,7 +3342,7 @@ mod tests {
                 app.update_layout(0.0);
                 app.sidebar.snap(&app.layout);
                 app.view.focused = true;
-                app.scroll_goal = scroll.min(app.layout.max_scroll);
+                app.scroller.scroll_by(scroll.min(app.layout.max_scroll));
                 app.damage = Damage::FULL;
                 run_and_check(&mut app, "first");
                 // The window blurs what is behind the sidebar only (`set_glass_width`).
@@ -3442,12 +3464,11 @@ mod tests {
     #[test]
     fn settled_settings_does_not_request_another_frame() {
         let mut damage = Damage::CLEAN;
-        assert!(!damage.needs_frame(17.0, 17.0));
-        assert!(damage.needs_frame(17.0, 30.0));
+        assert!(!damage.is_dirty());
         damage.mark(RectF::new(0.0, 0.0, 9.0, 9.0));
-        assert!(damage.needs_frame(30.0, 30.0));
+        assert!(damage.is_dirty());
         let _ = std::mem::take(&mut damage);
-        assert!(!damage.needs_frame(30.0, 30.0));
+        assert!(!damage.is_dirty());
     }
 
     #[test]
@@ -3634,8 +3655,8 @@ mod tests {
 
         let mut app = offscreen_app(Page::WindowButtons);
         app.window_apps = apps;
-        app.scroll_goal = f32::MAX;
         app.update_layout(f32::MAX);
+        app.scroller.jump_to(app.layout.scroll);
         app.sidebar.snap(&app.layout);
         app.view.focused = true;
         app.damage = Damage::FULL;
@@ -3683,16 +3704,16 @@ mod tests {
         run_and_check(&mut app, "the keyboard on the row");
         app.set_hovered(Some(open));
         run_and_check(&mut app, "and the pointer");
-        let left_at = app.scroll_goal;
+        let left_at = app.scroller.target();
 
         app.activate(open);
-        assert_eq!((app.page, app.scroll_goal), (Page::WindowButtons, 0.0));
+        assert_eq!((app.page, app.scroller.target()), (Page::WindowButtons, 0.0));
         let lit: Vec<_> = app.layout.sidebar_rows.iter().filter(|r| r.active).collect();
         assert_eq!(lit.iter().map(|r| r.page).collect::<Vec<_>>(), [Some(Page::DesktopDock)]);
         run_and_check(&mut app, "its page");
         assert!(!app.needs_frame(false), "settled to 0% idle");
         app.go(NavButton::Back);
-        assert_eq!((app.page, app.scroll_goal), (Page::DesktopDock, left_at));
+        assert_eq!((app.page, app.scroller.target()), (Page::DesktopDock, left_at));
         // The sidebar's own row goes back there as well.
         app.go(NavButton::Forward);
         assert_eq!(app.page, Page::WindowButtons);
@@ -3789,7 +3810,7 @@ mod tests {
     #[test]
     fn show_page_ipc_navigates_with_history_and_clears_transient_state() {
         let mut app = offscreen_app(Page::Appearance);
-        app.scroll_goal = 96.0;
+        app.scroller.jump_to(96.0);
         app.set_hovered(Some(Control::Reset));
         app.set_keyboard_focus(Some(Control::Reset));
         assert!(!app.view.nav.can_back);
@@ -3798,7 +3819,7 @@ mod tests {
             page: Page::MenuBar,
         }));
         assert_eq!(app.page, Page::MenuBar);
-        assert_eq!(app.scroll_goal, 0.0);
+        assert_eq!(app.scroller.target(), 0.0);
         assert!(app.view.hovered.is_none());
         assert!(app.view.keyboard_focus.is_none());
         assert!(app.view.nav.can_back);
@@ -3807,7 +3828,7 @@ mod tests {
         // Back returns to Appearance at its previous scroll offset; Forward returns to MenuBar.
         app.go(NavButton::Back);
         assert_eq!(app.page, Page::Appearance);
-        assert_eq!(app.scroll_goal, 96.0);
+        assert_eq!(app.scroller.target(), 96.0);
         assert!(app.view.nav.can_forward);
 
         app.go(NavButton::Forward);
@@ -3829,8 +3850,8 @@ mod tests {
         assert!(app.view.appearance.menu_bar.spotlight_quick_actions);
 
         // Scroll to the lower half of the Menu Bar pane so the live controls are in view.
-        app.scroll_goal = app.layout.max_scroll;
-        app.update_layout(app.scroll_goal);
+        app.update_layout(app.layout.max_scroll);
+        app.scroller.jump_to(app.layout.scroll);
         app.damage = Damage::FULL;
         run_and_check(&mut app, "scrolled");
 

@@ -11,6 +11,7 @@ use mako_ui::tokens::ThemeTokens as Palette;
 use mako_ui::widgets::button::{ButtonLook as PushButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
 pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::{Segment, draw_segmented_sized};
 pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
@@ -83,6 +84,8 @@ pub(super) struct View {
     pub user_profile: UserProfileView,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
+    /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
+    pub scrollbar_alpha: f32,
 }
 
 /// Spring-driven state of the switch being pressed, dragged or flipped.
@@ -807,19 +810,17 @@ impl Scene {
             self.draw_link_row(&mut content, row, view, palette, s);
         }
 
-        if layout.max_scroll > 0.0 {
-            let height = layout.viewport.height / s;
-            let thumb = (height * height / (height + layout.max_scroll)).max(20.0) * s;
-            let y = layout.viewport.y
-                + (layout.viewport.height - thumb - 12.0 * s).max(0.0)
-                    * (layout.scroll / layout.max_scroll);
-            let bar = RectF::new(
-                layout.pane.right() - (7.0 * s).round(),
-                y + 6.0 * s,
-                (3.0 * s).round(),
-                thumb,
+        if layout.max_scroll > 0.0 && view.scrollbar_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut content,
+                layout.viewport,
+                layout.scroll * s,
+                layout.max_scroll * s,
+                view.scrollbar_alpha,
+                false,
+                palette,
+                s,
             );
-            content.fill_rounded_rect(bar, (2.0 * s).round(), with_alpha(palette.secondary, 0.48));
         }
         self.draw_header(canvas, layout, view, palette, s);
         // Over everything: a list near the top reaches up past the header.
