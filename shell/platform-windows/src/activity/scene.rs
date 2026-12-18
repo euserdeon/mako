@@ -8,7 +8,7 @@ use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::cupertino as cup;
 use mako_ui::geom::{RectF, inflate, inset_rect};
 use mako_ui::glass_surface::{GlassKeep, glass_rim};
-use mako_ui::icons::ToolbarIconAtlas;
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
@@ -29,21 +29,6 @@ use mako_ui::widgets::button::{
 use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 
 use super::layout::{ButtonKey, Hit, Layout};
-
-/// Cached Cupertino alpha masks quantized by `(icon_char, pixel_side)`.
-#[derive(Default)]
-struct GlyphMaskCache {
-    masks: HashMap<(char, u32), Vec<u8>>,
-}
-
-impl GlyphMaskCache {
-    fn get(&mut self, icon: char, side: u32) -> &[u8] {
-        let side = side.clamp(8, 64);
-        self.masks
-            .entry((icon, side))
-            .or_insert_with(|| cup::mask(icon, side))
-    }
-}
 
 /// Read-only view of `ActivityApp` state passed into [`Scene::render_rect`].
 pub(super) struct RenderView<'a> {
@@ -77,7 +62,7 @@ pub(super) struct RenderView<'a> {
 pub(super) struct Scene {
     pub(super) text: TextEngine,
     lights_cache: TrafficLightRasterCache,
-    glyphs: GlyphMaskCache,
+    glyphs: SymbolAtlas,
     toolbar_icons: ToolbarIconAtlas,
     inspect_glass: GlassKeep,
     quit_glass: GlassKeep,
@@ -88,7 +73,7 @@ impl Scene {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
-            glyphs: GlyphMaskCache::default(),
+            glyphs: SymbolAtlas::default(),
             toolbar_icons: ToolbarIconAtlas::default(),
             inspect_glass: GlassKeep::default(),
             quit_glass: GlassKeep::default(),
@@ -154,7 +139,7 @@ impl Scene {
         if let Some(qd_layout) = layout.quit_dialog
             && let Some(ProcessKey { pid, .. }) = view.quit_dialog
         {
-            self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, dark, s);
+            self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, s);
         }
     }
 
@@ -244,7 +229,7 @@ impl Scene {
                 s,
             );
             let quit_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
-            let mask = self.glyphs.get(cup::XMARK_OCTAGON, icon_side);
+            let mask = self.glyphs.mask(cup::XMARK_OCTAGON, icon_side);
             canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
         }
 
@@ -265,7 +250,7 @@ impl Scene {
                 s,
             );
             let ins_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
-            let mask = self.glyphs.get(cup::INFO_CIRCLE, icon_side);
+            let mask = self.glyphs.mask(cup::INFO_CIRCLE, icon_side);
             canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
         }
 
@@ -286,14 +271,14 @@ impl Scene {
                 s,
             );
             let more_ink = button_ink(ButtonTone::Plain, palette, false);
-            let dots_mask = self.glyphs.get(cup::ELLIPSIS_CIRCLE, icon_side);
+            let dots_mask = self.glyphs.mask(cup::ELLIPSIS_CIRCLE, icon_side);
             canvas.blit_centered_mask(
                 dots_mask,
                 more_drawn.center_x() - 5.0 * s,
                 more_drawn.center_y(),
                 more_ink,
             );
-            let chev_mask = self.glyphs.get(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
+            let chev_mask = self.glyphs.mask(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
             canvas.blit_centered_mask(
                 chev_mask,
                 more_drawn.center_x() + 9.0 * s,
@@ -470,7 +455,7 @@ impl Scene {
                     SortDirection::Descending => cup::CHEVRON_DOWN,
                     SortDirection::Ascending => cup::CHEVRON_UP,
                 };
-                let mask = self.glyphs.get(icon, chev_side);
+                let mask = self.glyphs.mask(icon, chev_side);
                 canvas.blit_centered_mask(
                     mask,
                     col.rect.right() - 10.0 * s,
@@ -578,7 +563,7 @@ impl Scene {
                             } else {
                                 cup::CHEVRON_RIGHT
                             };
-                            let mask = self.glyphs.get(icon, chev_side);
+                            let mask = self.glyphs.mask(icon, chev_side);
                             sub.blit_centered_mask(mask, drect.center_x(), drect.center_y(), fg_secondary);
                         }
                         x += 18.0 * s;
@@ -605,7 +590,7 @@ impl Scene {
                         } else {
                             cup::DOC
                         };
-                        let mask = self.glyphs.get(fallback_char, icon_side);
+                        let mask = self.glyphs.mask(fallback_char, icon_side);
                         let tint = if selected && view.focused {
                             with_alpha(0xFF_FFFFFF, 0.85)
                         } else if dark {
@@ -708,10 +693,10 @@ impl Scene {
         );
 
         let sum = view.summary;
-        let red = if dark { 0xFF_FF453A } else { 0xFF_E53935 };
-        let blue = if dark { 0xFF_30A5FF } else { 0xFF_007AFF };
-        let green = if dark { 0xFF_30D158 } else { 0xFF_34C759 };
-        let amber = if dark { 0xFF_FF9F0A } else { 0xFF_FF9500 };
+        let red = palette.destructive;
+        let blue = palette.blue;
+        let green = palette.success;
+        let amber = palette.warning;
         let label_px = (Typography::FOOTNOTE * s).round();
         let title_rect = RectF::new(
             layout.footer_graph_area.x,
@@ -996,7 +981,6 @@ impl Scene {
         pid: u32,
         view: &RenderView<'_>,
         palette: &Palette,
-        dark: bool,
         s: f32,
     ) {
         canvas.fill_rect(RectF::new(0.0, 0.0, layout.width, layout.height), palette.scrim);
@@ -1008,9 +992,8 @@ impl Scene {
         if !clip_inside_rect(canvas.clip, qd.card) {
             canvas.draw_rounded_shadow(qd.card, radius, 22.0 * s, 8.0 * s, palette.panel_shadow);
         }
-        let sheet_tint = if dark { 0xE8_26262A } else { 0xEE_FFFFFF };
         self.quit_glass
-            .panel(canvas, qd.card, radius, s, view.appearance.glass, sheet_tint);
+            .panel(canvas, qd.card, radius, s, view.appearance.glass, palette.popup_tint);
         if !clip_inside_rect(canvas.clip, inset_rect(qd.card, 3.0 * s)) {
             glass_rim(canvas, qd.card, radius, palette.panel_rim, palette.panel_rim_low);
         }
@@ -1151,9 +1134,8 @@ impl Scene {
         if !clip_inside_rect(canvas.clip, ins.card) {
             canvas.draw_rounded_shadow(ins.card, radius, 24.0 * s, 10.0 * s, palette.panel_shadow);
         }
-        let sheet_tint = if dark { 0xEC_242428 } else { 0xF2_FFFFFF };
         self.inspect_glass
-            .panel(canvas, ins.card, radius, s, view.appearance.glass, sheet_tint);
+            .panel(canvas, ins.card, radius, s, view.appearance.glass, palette.popup_tint);
         if !clip_inside_rect(canvas.clip, inset_rect(ins.card, 3.0 * s)) {
             glass_rim(canvas, ins.card, radius, palette.panel_rim, palette.panel_rim_low);
         }
@@ -1204,7 +1186,7 @@ impl Scene {
         {
             sub_blit(canvas, bmp, icon_rect);
         } else {
-            let mask = self.glyphs.get(cup::GEAR_ALT, icon_sz as u32);
+            let mask = self.glyphs.mask(cup::GEAR_ALT, icon_sz as u32);
             canvas.blit_centered_mask(mask, icon_rect.center_x(), icon_rect.center_y(), palette.secondary);
         }
         self.text.draw_text_in_rect(
@@ -1663,13 +1645,11 @@ fn draw_memory_pressure_graph(
     }
 
     let accent = if current_pressure >= 82.0 {
-        if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
+        palette.destructive
     } else if current_pressure >= 62.0 {
-        if dark { 0xFF_FFD60A } else { 0xFF_FF9500 }
-    } else if dark {
-        0xFF_30D158
+        palette.warning
     } else {
-        0xFF_34C759
+        palette.success
     };
 
     let inner = RectF::new(

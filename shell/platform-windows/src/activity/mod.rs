@@ -45,7 +45,7 @@ use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
-use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
+use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
 use crate::app_window::{
     AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, ModalTask, WinCursor,
     WinModifiers, standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
@@ -278,6 +278,8 @@ pub fn run_activity_app() -> Result<(), PortError> {
         ipc_rx,
         sample_rx,
     );
+    app.system_reduce_motion = system_prefers_reduced_motion();
+    app.sync_motion_preference();
 
     loop {
         let server = ActivityIpcServer::start(ipc_tx.clone(), window.wake_handle());
@@ -376,6 +378,7 @@ struct ActivityApp {
     lang: Language,
     os_dark: bool,
     host_dark: bool,
+    system_reduce_motion: bool,
     focused: bool,
     minimized: bool,
     maximized: bool,
@@ -457,7 +460,7 @@ impl ActivityApp {
         let mut tab_glide = PillGlide::default();
         tab_glide.aim(prefs.tab, layout.tab_rect(prefs.tab));
 
-        Self {
+        let mut app = Self {
             prefs_path,
             prefs,
             prefs_dirty: false,
@@ -465,6 +468,7 @@ impl ActivityApp {
             lang,
             os_dark,
             host_dark: dark,
+            system_reduce_motion: false,
             focused: true,
             minimized: false,
             maximized: false,
@@ -505,7 +509,20 @@ impl ActivityApp {
             buttons: ButtonPhysics::default(),
             scroller: SmoothScroller::default(),
             last_anim_tick: None,
-        }
+        };
+        app.sync_motion_preference();
+        app
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.appearance.reduce_motion || self.system_reduce_motion
+    }
+
+    fn sync_motion_preference(&mut self) {
+        let reduced = self.reduced_motion();
+        self.scroller.set_reduced_motion(reduced);
+        self.tab_glide.set_reduced_motion(reduced);
+        self.buttons.set_reduced_motion(reduced);
     }
 
     fn strings(&self) -> &'static ActivityStrings {
@@ -774,6 +791,7 @@ impl ActivityApp {
             }
             ActivityMessage::AppearanceChanged { appearance } => {
                 self.appearance = appearance;
+                self.sync_motion_preference();
                 self.lang = resolve_language(appearance);
                 let dark = appearance.interface.dark(self.os_dark);
                 if dark != self.host_dark {
@@ -3002,6 +3020,51 @@ mod tests {
         assert_eq!(app.keyboard_focus, Some(Hit::QuitDialogCancel));
         app.handle_key_down(vk::ENTER, none);
         assert_eq!(app.quit_dialog, None);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_scroller_and_tab_switch_immediately() {
+        let mut app = test_app(1060, 660, 1.0, true);
+        let mut appearance = app.appearance;
+        appearance.reduce_motion = true;
+        app.apply_ipc_message(ActivityMessage::AppearanceChanged { appearance }, None);
+
+        // Switching tabs with reduced motion settles immediately without requesting animation frames.
+        app.select_tab(ActivityTab::Memory);
+        assert!(
+            !app.tab_glide.is_moving(),
+            "tab pill must snap immediately when reduce_motion is active"
+        );
+        app.buttons.set_hovered(Some(ButtonKey::More));
+        app.buttons.kick(ButtonKey::More);
+        assert!(
+            !app.buttons.is_moving(),
+            "button springs must stay settled under reduce_motion"
+        );
+        app.scroller.set_bounds(2000.0, 400.0);
+        app.scroller.scroll_by(144.0);
+        assert_eq!(
+            app.scroller.offset(),
+            144.0,
+            "scroller offset must snap immediately under reduce_motion"
+        );
+        assert_eq!(app.scroller.offset(), app.scroller.target());
+
+        // Overlay scrollbar fades out cleanly and returns to 0% GPU idle.
+        let mut sim_now = Instant::now();
+        for _ in 0..200 {
+            if !app.scroller.is_animating() {
+                break;
+            }
+            sim_now += Duration::from_millis(16);
+            app.step_animations(sim_now);
+        }
+        assert!(!app.scroller.is_animating());
+        let rects = app.damage.take_rects(app.width, app.height, &[]);
+        for r in rects {
+            app.render_rect(r);
+        }
+        assert!(!app.needs_frame(), "0% GPU at idle under reduce_motion");
     }
 
     #[test]
