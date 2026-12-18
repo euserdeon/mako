@@ -918,15 +918,12 @@ mod tests {
         let child = unsafe { ILFindLastID(file_pidl.as_const()) };
         let resolved =
             resolve_item_pidl(Some(dir_pidl.as_const()), child).expect("resolved child path");
-        assert!(
-            resolved
-                .as_os_str()
-                .eq_ignore_ascii_case(probe_file.as_os_str()),
-            "expected {}, got {}",
-            probe_file.display(),
-            resolved.display()
-        );
+        // Windows Shell expands 8.3 short names (e.g. `RUNNER~1` -> `runneradmin`), so compare
+        // canonical paths while the probe file still exists on disk.
+        let expected = std::fs::canonicalize(&probe_file).expect("canonical probe file");
+        let actual = std::fs::canonicalize(&resolved).expect("canonical resolved path");
         let _ = std::fs::remove_file(&probe_file);
+        assert_eq!(actual, expected);
     }
 
     /// Live end-to-end verification on Windows 11: registers a hidden message-only window in
@@ -1009,6 +1006,12 @@ mod tests {
         drop(host);
         // SAFETY: Destroys our hidden test HWND.
         let _ = unsafe { DestroyWindow(hwnd) };
+
+        let expected = std::fs::canonicalize(&probe_file).expect("canonical probe file");
+        let received_canonical = match &received {
+            Some(DockMessage::RevealPath { path }) => std::fs::canonicalize(path).ok(),
+            _ => None,
+        };
         let _ = std::fs::remove_file(&probe_file);
         let _ = std::fs::remove_dir(&temp_dir);
 
@@ -1019,12 +1022,8 @@ mod tests {
         );
         match received {
             Some(DockMessage::RevealPath { path }) => {
-                assert!(
-                    path.as_os_str().eq_ignore_ascii_case(probe_file.as_os_str()),
-                    "expected {}, got {}",
-                    probe_file.display(),
-                    path.display()
-                );
+                let actual = received_canonical.unwrap_or(path);
+                assert_eq!(actual, expected);
             }
             other => panic!("expected DockMessage::RevealPath, got {other:?}"),
         }
