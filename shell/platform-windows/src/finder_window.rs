@@ -58,11 +58,12 @@ pub enum FinderWindowEvent {
     ContextMenuDismissed,
 }
 
-impl From<AppWindowEvent> for FinderWindowEvent {
-    fn from(ev: AppWindowEvent) -> Self {
-        match ev {
+impl FinderWindowEvent {
+    fn from_app_event(ev: AppWindowEvent) -> Option<Self> {
+        Some(match ev {
             AppWindowEvent::MouseMove { x, y, mods } => Self::MouseMove { x, y, mods },
             AppWindowEvent::MouseLeave => Self::MouseLeave,
+            AppWindowEvent::CaptureLost | AppWindowEvent::Minimized => return None,
             AppWindowEvent::MouseDown { x, y, button, mods } => {
                 Self::MouseDown { x, y, button, mods }
             }
@@ -104,7 +105,7 @@ impl From<AppWindowEvent> for FinderWindowEvent {
             AppWindowEvent::SmokeTimeout => Self::SmokeTimeout,
             AppWindowEvent::PaintRequested => Self::PaintRequested,
             AppWindowEvent::CloseRequested => Self::CloseRequested,
-        }
+        })
     }
 }
 
@@ -323,6 +324,7 @@ impl FinderWindow {
             enable_glass_backdrop: true,
             golden_gate_frame: true,
             accept_drops: true,
+            auto_capture_on_lbutton: true,
             capabilities: WindowCapabilities::STANDARD,
         };
         let mut app = MakoAppWindow::create(&cfg)?;
@@ -382,7 +384,9 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
             app: window,
             ops: &self.ops,
         };
-        self.handler.on_event(&mut ctx, FinderWindowEvent::from(event));
+        if let Some(finder_ev) = FinderWindowEvent::from_app_event(event) {
+            self.handler.on_event(&mut ctx, finder_ev);
+        }
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {

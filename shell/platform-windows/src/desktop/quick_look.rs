@@ -621,6 +621,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         enable_glass_backdrop: false,
         golden_gate_frame: false,
         accept_drops: false,
+        auto_capture_on_lbutton: true,
         capabilities: WindowCapabilities {
             closable: true,
             minimizable: false,

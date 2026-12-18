@@ -9,15 +9,18 @@
 //!   `DIBSection` + `BitBlt` fallback
 //! - Coalesced hardware-VSync animation pacer (`DwmVsyncPacer`) and thread-safe wake handle
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mako_chrome::{ChromeHitTarget, ResizeEdge, TrafficLightKind, WindowCapabilities};
+use mako_chrome::{
+    ChromeHitTarget, ChromeLayout, ResizeEdge, TrafficLightKind, TrafficLightMetrics,
+    WindowCapabilities,
+};
 use shell_core::{GlassProfile, ScreenRect};
 use shell_ports::PortError;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -32,30 +35,31 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2,
+    VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
-    DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
-    IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
+    IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXICON,
+    SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -246,6 +250,7 @@ pub struct AppWindowConfig {
     pub class_name: String,
     pub title: String,
     pub initial_rect: ScreenRect,
+    /// Minimum track size in DIPs (scaled by window DPI in `WM_GETMINMAXINFO`).
     pub min_size: (i32, i32),
     pub dark_mode: bool,
     pub enable_glass_backdrop: bool,
@@ -253,6 +258,9 @@ pub struct AppWindowConfig {
     /// vibrant wallpaper backdrop instead of Windows 11's smaller DWM border.
     pub golden_gate_frame: bool,
     pub accept_drops: bool,
+    /// Automatically call `SetCapture` on `WM_LBUTTONDOWN`. Disable for apps that take pointer
+    /// capture explicitly only during drag gestures (sliders, popups, column resizes).
+    pub auto_capture_on_lbutton: bool,
     pub capabilities: WindowCapabilities,
 }
 
@@ -267,9 +275,126 @@ impl Default for AppWindowConfig {
             enable_glass_backdrop: true,
             golden_gate_frame: true,
             accept_drops: false,
+            auto_capture_on_lbutton: true,
             capabilities: WindowCapabilities::STANDARD,
         }
     }
+}
+
+impl AppWindowConfig {
+    /// Preset for Mako Settings (`MakoSettingsWindow`).
+    pub(crate) fn settings(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoSettingsWindow".to_string(),
+            title: "Mako Settings".to_string(),
+            initial_rect: rect,
+            min_size: (680, 420),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: false,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+
+    /// Preset for Mako Calendar (`MakoCalendarWindow`).
+    pub(crate) fn calendar(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoCalendarWindow".to_string(),
+            title: "Mako Calendar".to_string(),
+            initial_rect: rect,
+            min_size: (880, 560),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: false,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+
+    /// Preset for Activity Monitor (`MakoActivityWindow`).
+    pub(crate) fn activity(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoActivityWindow".to_string(),
+            title: "Activity Monitor".to_string(),
+            initial_rect: rect,
+            min_size: (860, 520),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: false,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+}
+
+/// Converts a minimum window size in DIPs into physical pixels at `dpi`.
+pub(crate) fn min_track_size_for_dpi(min_size_dips: (i32, i32), dpi: u32) -> (i32, i32) {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (
+        (min_size_dips.0 as f32 * scale).round() as i32,
+        (min_size_dips.1 as f32 * scale).round() as i32,
+    )
+}
+
+/// Standard hit-test helper combining 8-edge resize borders (when not maximized), traffic lights,
+/// and titlebar drag area for Mako native apps.
+pub(crate) fn standard_chrome_hit_test(
+    width: f32,
+    height: f32,
+    maximized: bool,
+    local_x: f32,
+    local_y: f32,
+    traffic_light: Option<TrafficLightKind>,
+    is_drag: bool,
+) -> ChromeHitTarget {
+    if let Some(light) = traffic_light {
+        return ChromeHitTarget::TrafficLight(light);
+    }
+    if !maximized
+        && let Some(edge) = ChromeLayout::hit_test_resize_edge_bounds(
+            width,
+            height,
+            TrafficLightMetrics::MACOS_STANDARD.resize_border,
+            local_x,
+            local_y,
+        )
+    {
+        return ChromeHitTarget::Resize(edge);
+    }
+    if is_drag {
+        ChromeHitTarget::DragArea
+    } else {
+        ChromeHitTarget::Client
+    }
+}
+
+thread_local! {
+    /// Minimum size in DIPs for the window currently being created (`WM_GETMINMAXINFO` can arrive
+    /// during `CreateWindowExW` before `GWLP_USERDATA` is attached).
+    static PENDING_MIN_SIZE: Cell<(i32, i32)> = const { Cell::new((480, 320)) };
+}
+
+/// The executable's own application icon (resource id 1) at a system icon size, if it has
+/// one; otherwise Windows falls back to the generic application icon.
+fn app_icon(module: HMODULE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: Reads a system metric and loads a shared icon from this module's resources.
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(
+            Some(module.into()),
+            PCWSTR(std::ptr::without_provenance(1)), // MAKEINTRESOURCE(1)
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
 }
 
 /// High-level events dispatched by `MakoAppWindow`.
@@ -281,6 +406,7 @@ pub enum AppWindowEvent {
         mods: WinModifiers,
     },
     MouseLeave,
+    CaptureLost,
     MouseDown {
         x: f32,
         y: f32,
@@ -316,6 +442,8 @@ pub enum AppWindowEvent {
         dpi_scale: f32,
         maximized: bool,
     },
+    /// The window was minimized (`WM_SIZE` with `IsIconic == true`).
+    Minimized,
     FocusChanged(bool),
     /// Windows switched between light and dark app mode.
     SystemThemeChanged(bool),
@@ -353,9 +481,13 @@ pub trait AppWindowHandler {
 pub struct AppWakeHandle(isize);
 
 impl AppWakeHandle {
+    pub(crate) fn hwnd(self) -> HWND {
+        HWND(self.0 as *mut c_void)
+    }
+
     pub fn wake(self) {
         if self.0 != 0 {
-            let hwnd = HWND(self.0 as *mut c_void);
+            let hwnd = self.hwnd();
             // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_WINDOW_WAKE` asynchronously.
             let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_WINDOW_WAKE, WPARAM(0), LPARAM(0)) };
         }
@@ -372,6 +504,7 @@ pub struct MakoAppWindow {
     hwnd: HWND,
     min_size: (i32, i32),
     golden_gate_frame: bool,
+    auto_capture_on_lbutton: bool,
     dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
     dcomp_ctx: Option<Arc<DCompContext>>,
@@ -388,6 +521,11 @@ impl MakoAppWindow {
         Self::create_with_visibility(config, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_hidden(config: &AppWindowConfig) -> Result<Self, PortError> {
+        Self::create_with_visibility(config, false)
+    }
+
     fn create_with_visibility(config: &AppWindowConfig, show: bool) -> Result<Self, PortError> {
         let ole = OleInitGuard::init();
 
@@ -400,11 +538,17 @@ impl MakoAppWindow {
         let wide_class = to_wide_null(&config.class_name);
         // SAFETY: Loads standard arrow cursor.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let (icon, icon_small) = (
+            app_icon(hmodule, SM_CXICON),
+            app_icon(hmodule, SM_CXSMICON),
+        );
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(app_wnd_proc),
             hInstance: hmodule.into(),
+            hIcon: icon,
+            hIconSm: icon_small,
             hCursor: cursor,
             lpszClassName: PCWSTR(wide_class.as_ptr()),
             ..Default::default()
@@ -426,6 +570,7 @@ impl MakoAppWindow {
         let wide_title = to_wide_null(&config.title);
         let min_w = config.min_size.0.max(240);
         let min_h = config.min_size.1.max(160);
+        PENDING_MIN_SIZE.set((min_w, min_h));
         let create_hwnd = |ex_style, win_style: WINDOW_STYLE| {
             // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
             unsafe {
@@ -493,6 +638,7 @@ impl MakoAppWindow {
             hwnd,
             min_size: (min_w, min_h),
             golden_gate_frame: config.golden_gate_frame,
+            auto_capture_on_lbutton: config.auto_capture_on_lbutton,
             dib: None,
             host_backdrop,
             dcomp_ctx,
@@ -556,6 +702,41 @@ impl MakoAppWindow {
     pub fn is_maximized(&self) -> bool {
         // SAFETY: Read-only Win32 query.
         unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        // SAFETY: Read-only Win32 visibility query.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        // SAFETY: Read-only Win32 query.
+        unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    pub fn is_active(&self) -> bool {
+        // SAFETY: Read-only Win32 foreground query.
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hide(&self) {
+        self.release_pointer();
+        // SAFETY: Hides this thread's own test window.
+        let _ = unsafe {
+            ShowWindow(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            )
+        };
+    }
+
+    /// Only the left `width` pixels of the window, its sidebar, let what is behind it through.
+    pub(crate) fn set_glass_width(&mut self, width: f32) {
+        if let Some(backdrop) = &mut self.host_backdrop {
+            // At worst glass goes on being blurred under what is opaque.
+            let _ = backdrop.set_glass_width(width);
+        }
     }
 
     pub fn client_size_and_dpi(&self) -> (u32, u32, f32) {
@@ -700,9 +881,22 @@ impl MakoAppWindow {
         }
     }
 
+    pub fn capture_pointer(&self) {
+        // SAFETY: The window belongs to the current UI thread.
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    pub fn release_pointer(&self) {
+        // SAFETY: Release only capture owned by this window on the current UI thread.
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
     pub fn release_capture(&self) {
-        // SAFETY: Releases any active Win32 mouse capture before launching modal popups or OLE drag.
-        let _ = unsafe { ReleaseCapture() };
+        self.release_pointer();
     }
 
     pub fn request_close(&self) {
@@ -954,8 +1148,10 @@ unsafe extern "system" fn app_wnd_proc(
     if raw == 0 {
         if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            mmi.ptMinTrackSize.x = 480;
-            mmi.ptMinTrackSize.y = 320;
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let (min_w, min_h) = min_track_size_for_dpi(PENDING_MIN_SIZE.get(), dpi);
+            mmi.ptMinTrackSize.x = min_w;
+            mmi.ptMinTrackSize.y = min_h;
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1000,9 +1196,9 @@ unsafe extern "system" fn app_wnd_proc(
         WM_GETMINMAXINFO if lparam.0 != 0 => {
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             let dpi = unsafe { GetDpiForWindow(hwnd) };
-            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-            mmi.ptMinTrackSize.x = (ctx.window.min_size.0 as f32 * scale).round() as i32;
-            mmi.ptMinTrackSize.y = (ctx.window.min_size.1 as f32 * scale).round() as i32;
+            let (min_w, min_h) = min_track_size_for_dpi(ctx.window.min_size, dpi);
+            mmi.ptMinTrackSize.x = min_w;
+            mmi.ptMinTrackSize.y = min_h;
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1038,6 +1234,8 @@ unsafe extern "system" fn app_wnd_proc(
         }
         WM_SIZE => {
             if unsafe { IsIconic(hwnd).as_bool() } {
+                ctx.handler
+                    .on_event(ctx.window, AppWindowEvent::Minimized);
                 return LRESULT(0);
             }
             let (w, h, dpi) = ctx.window.client_size_and_dpi();
@@ -1162,9 +1360,11 @@ unsafe extern "system" fn app_wnd_proc(
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let button = match msg {
                 WM_LBUTTONDOWN => {
-                    // SAFETY: Capture mouse while left button is held so drag gestures and
-                    // traffic light release-to-confirm clicks work reliably outside the window.
-                    unsafe { SetCapture(hwnd) };
+                    if ctx.window.auto_capture_on_lbutton {
+                        // SAFETY: Capture mouse while left button is held so drag gestures and
+                        // traffic light release-to-confirm clicks work reliably outside the window.
+                        ctx.window.capture_pointer();
+                    }
                     0
                 }
                 WM_RBUTTONDOWN => 1,
@@ -1184,12 +1384,13 @@ unsafe extern "system" fn app_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::CaptureLost);
             drop(context);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONUP => {
-            // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
-            let _ = unsafe { ReleaseCapture() };
+            ctx.window.release_pointer();
             let x = signed_lo_word(lparam.0) as f32;
             let y = signed_hi_word(lparam.0) as f32;
             ctx.handler.on_event(
@@ -1268,6 +1469,18 @@ unsafe extern "system" fn app_wnd_proc(
             );
             LRESULT(0)
         }
+        // Alt+Left / Alt+Right walk history, as in a browser. Every other system key
+        // (Alt+F4, Alt+Space, menu mnemonics) keeps its default handling.
+        WM_SYSKEYDOWN if matches!((wparam.0 & 0xFFFF) as u16, vk::LEFT | vk::RIGHT) => {
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::KeyDown {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 ctx.handler.on_event(ctx.window, AppWindowEvent::Char(ch));
@@ -1299,11 +1512,13 @@ unsafe extern "system" fn app_wnd_proc(
             LRESULT(0)
         }
         WM_APP_WINDOW_VSYNC => {
-            ctx.window.vsync_pacer.clear_pending();
             if ctx.window.anim_active {
                 ctx.handler
                     .on_event(ctx.window, AppWindowEvent::AnimationTick);
             }
+            // Clear pending AFTER painting so a slow frame can never let the VSync thread
+            // immediately re-queue another tick and starve WinRT DispatcherQueue commits.
+            ctx.window.vsync_pacer.clear_pending();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1356,6 +1571,7 @@ mod theme_tests {
             enable_glass_backdrop: true,
             golden_gate_frame: true,
             accept_drops: false,
+            auto_capture_on_lbutton: true,
             capabilities: WindowCapabilities::STANDARD,
         };
         let window = MakoAppWindow::create_with_visibility(&cfg, false)
@@ -1466,6 +1682,7 @@ mod theme_tests {
             enable_glass_backdrop: false,
             golden_gate_frame: false,
             accept_drops: false,
+            auto_capture_on_lbutton: true,
             capabilities: WindowCapabilities::STANDARD,
         };
         let mut window = MakoAppWindow::create_with_visibility(&cfg, false)
@@ -1495,5 +1712,140 @@ mod theme_tests {
             probe.close_requested,
             "WM_SYSCOMMAND(SC_CLOSE) must drop RefCell borrow before DefWindowProcW"
         );
+    }
+
+    #[test]
+    fn app_presets_scale_minimum_size_with_dpi() {
+        let settings = AppWindowConfig::settings(ScreenRect::new(0, 0, 782, 720), false, false);
+        let calendar = AppWindowConfig::calendar(ScreenRect::new(0, 0, 960, 680), false, false);
+        let activity = AppWindowConfig::activity(ScreenRect::new(0, 0, 960, 640), false, false);
+
+        assert_eq!(settings.class_name, "MakoSettingsWindow");
+        assert_eq!(calendar.class_name, "MakoCalendarWindow");
+        assert_eq!(activity.class_name, "MakoActivityWindow");
+        assert!(!settings.auto_capture_on_lbutton);
+        assert!(!calendar.auto_capture_on_lbutton);
+        assert!(!activity.auto_capture_on_lbutton);
+
+        assert_eq!(min_track_size_for_dpi(settings.min_size, 96), (680, 420));
+        assert_eq!(min_track_size_for_dpi(settings.min_size, 144), (1020, 630));
+        assert_eq!(min_track_size_for_dpi(calendar.min_size, 96), (880, 560));
+        assert_eq!(min_track_size_for_dpi(calendar.min_size, 144), (1320, 840));
+        assert_eq!(min_track_size_for_dpi(activity.min_size, 192), (1720, 1040));
+    }
+
+    #[test]
+    fn standard_chrome_hit_test_prioritizes_lights_then_resize_then_drag() {
+        assert_eq!(
+            standard_chrome_hit_test(
+                800.0,
+                600.0,
+                false,
+                20.0,
+                20.0,
+                Some(TrafficLightKind::Close),
+                true,
+            ),
+            ChromeHitTarget::TrafficLight(TrafficLightKind::Close)
+        );
+        assert_eq!(
+            standard_chrome_hit_test(800.0, 600.0, false, 1.0, 300.0, None, false),
+            ChromeHitTarget::Resize(ResizeEdge::Left)
+        );
+        // When maximized, resize borders are disabled.
+        assert_eq!(
+            standard_chrome_hit_test(800.0, 600.0, true, 1.0, 300.0, None, false),
+            ChromeHitTarget::Client
+        );
+        assert_eq!(
+            standard_chrome_hit_test(800.0, 600.0, false, 300.0, 20.0, None, true),
+            ChromeHitTarget::DragArea
+        );
+    }
+
+    #[test]
+    fn hiding_window_releases_native_mouse_capture() {
+        let cfg = AppWindowConfig::settings(ScreenRect::new(0, 0, 680, 420), false, false);
+        let window = MakoAppWindow::create_hidden(&cfg).expect("create hidden Settings host");
+        window.capture_pointer();
+        // SAFETY: Queries capture on the current thread.
+        assert_eq!(unsafe { GetCapture() }, window.hwnd);
+        window.hide();
+        assert!(
+            unsafe { GetCapture() }.is_invalid(),
+            "closing a window during a press must not leave the hidden HWND capturing the mouse"
+        );
+    }
+
+    #[test]
+    fn unified_host_presents_full_and_dirty_frames_while_hidden() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_NONE};
+
+        for use_backdrop in [true, false] {
+            let cfg =
+                AppWindowConfig::settings(ScreenRect::new(0, 0, 680, 420), false, use_backdrop);
+            let mut window =
+                MakoAppWindow::create_hidden(&cfg).expect("create hidden unified host");
+            let (width, height, _) = window.client_size_and_dpi();
+            let mut frame = vec![0xFF_E9EAED; width as usize * height as usize];
+            let client = ScreenRect::new(0, 0, width as i32, height as i32);
+            window.set_glass_width(220.0);
+            window
+                .present_rects(width, height, &frame, &[client])
+                .unwrap();
+            let patch = ScreenRect::new(24, 25, 12, 12);
+            for y in patch.y..patch.bottom() {
+                let start = y as usize * width as usize + patch.x as usize;
+                frame[start..start + patch.width as usize].fill(0xFF_FF5F57);
+            }
+            window
+                .present_rects(width, height, &frame, &[patch])
+                .unwrap();
+            let mut affinity = u32::MAX;
+            // SAFETY: The window still belongs to this test's thread and has never been shown.
+            unsafe {
+                GetWindowDisplayAffinity(window.hwnd, &mut affinity).unwrap();
+                assert!(!IsWindowVisible(window.hwnd).as_bool());
+            }
+            assert_eq!(affinity, WDA_NONE.0);
+        }
+    }
+
+    /// How long a frame of a maximized Settings takes to hand over, the window hidden:
+    /// `cargo test --release -p platform-windows settings_present_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures presenting time"]
+    fn settings_present_cost() {
+        for (w, h) in [(1920, 1052)] {
+            let cfg = AppWindowConfig::settings(ScreenRect::new(0, 0, w, h), false, true);
+            let mut window = MakoAppWindow::create_hidden(&cfg).unwrap();
+            let (width, height, _) = window.client_size_and_dpi();
+            let frame = vec![0xFF_E9EAED; width as usize * height as usize];
+            window.set_glass_width(250.0);
+            let (w, h) = (width as i32, height as i32);
+            for (name, rect) in [
+                ("whole", ScreenRect::new(0, 0, w, h)),
+                ("pane", ScreenRect::new(250, 0, w - 250, h)),
+                ("one row", ScreenRect::new(250, 300, w - 250, 54)),
+            ] {
+                let mut times: Vec<f32> = (0..240)
+                    .map(|_| {
+                        // SAFETY: Waits for the display, as the window's own pacer does.
+                        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+                        let start = std::time::Instant::now();
+                        window
+                            .present_rects(width, height, &frame, &[rect])
+                            .unwrap();
+                        start.elapsed().as_secs_f32() * 1000.0
+                    })
+                    .collect();
+                times.sort_by(f32::total_cmp);
+                let late = times.iter().filter(|&&ms| ms > 8.0).count();
+                eprintln!(
+                    "{w}x{h} {name}: {:.2} ms, worst {:.2} ms, {late} over 8 ms",
+                    times[120], times[239]
+                );
+            }
+        }
     }
 }
