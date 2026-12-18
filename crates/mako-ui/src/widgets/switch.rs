@@ -7,7 +7,7 @@ use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
 use crate::color::{blend_straight, with_alpha};
-use crate::geom::{RectF, inset_rect};
+use crate::geom::RectF;
 use crate::glass_surface::{LensSource, liquid_lens};
 use crate::motion::spring_step;
 use crate::tokens::ThemeTokens;
@@ -74,12 +74,8 @@ pub fn draw_switch(
         track_color
     };
     let radius = track.height * 0.5;
-    if focused {
-        canvas.fill_rounded_rect(
-            inset_rect(track, -3.0 * s),
-            radius + 3.0 * s,
-            with_alpha(tokens.blue, 0.45),
-        );
+    if !dimmed && focused {
+        canvas.focus_ring(track, radius, with_alpha(tokens.blue, 0.75), s);
     }
     canvas.fill_rounded_rect(track, radius, track_color);
 

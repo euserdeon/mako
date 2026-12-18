@@ -39,22 +39,32 @@ pub fn draw_swatch(
     let radius = (6.8 * s).round();
     draw_color_dot(canvas, cx, cy, radius, accent);
     if !selected && focused {
-        canvas.fill_circle(cx, cy, (9.0 * s).round(), with_alpha(tokens.blue, 0.45));
-        draw_color_dot(canvas, cx, cy, radius, accent);
+        canvas.focus_ring(
+            RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+            radius,
+            with_alpha(tokens.blue, 0.75),
+            s,
+        );
     }
 }
 
 /// Draws an analytic concentric selection/hover/focus ring with a small gap around a rounded
 /// thumbnail tile, matching macOS System Settings picture choices.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_thumbnail_ring(
     canvas: &mut Canvas<'_>,
     tile: RectF,
     radius: f32,
     selected: bool,
     hovered: bool,
+    focused: bool,
     tokens: &ThemeTokens,
     s: f32,
 ) {
+    if !selected && focused {
+        canvas.focus_ring(tile, radius, with_alpha(tokens.blue, 0.75), s);
+        return;
+    }
     let (color, inner, outer) = if selected {
         (tokens.blue, 1.5 * s, 4.5 * s)
     } else if hovered {
@@ -130,5 +140,33 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
         3 => (p, q, v),
         4 => (t, p, v),
         _ => (v, p, q),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_focus_ring_uses_accent_blue_distinct_from_hover() {
+        let tokens = ThemeTokens::light();
+        let tile = RectF::new(16.0, 16.0, 48.0, 32.0);
+        let render = |hovered: bool, focused: bool| {
+            let mut pixels = vec![tokens.card; 80 * 64];
+            let mut canvas = Canvas::new(&mut pixels, 80, 64);
+            draw_thumbnail_ring(&mut canvas, tile, 8.0, false, hovered, focused, &tokens, 1.0);
+            pixels
+        };
+        let hovered_px = render(true, false);
+        let focused_px = render(false, true);
+        assert_ne!(
+            hovered_px, focused_px,
+            "keyboard focus ring must be visually distinct from muted hover ring"
+        );
+        // Pixel right outside the top edge (y=14, x=40) should carry accent blue when focused.
+        let sample = focused_px[14 * 80 + 40];
+        let b = (sample & 0xFF) as i32;
+        let r = ((sample >> 16) & 0xFF) as i32;
+        assert!(b - r > 40, "expected accent blue focus pixel, got {sample:08X}");
     }
 }

@@ -35,7 +35,7 @@ pub use geom::{RectF, inflate, inset_rect, pill_overlap, snap_rect};
 pub use glass_surface::{
     Frost, GlassKeep, LensSource, box_blur, glass_capsule, glass_panel, glass_rim, liquid_lens,
 };
-pub use icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+pub use icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind, blit_symbol, blit_toolbar_icon};
 pub use motion::{
     DampedSpring, MotionPreference, SmoothScroller, SpringSpec, spring_step, spring_substep,
 };

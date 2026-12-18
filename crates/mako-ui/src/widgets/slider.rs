@@ -7,7 +7,7 @@ use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
 use crate::color::with_alpha;
-use crate::geom::{RectF, inset_rect};
+use crate::geom::RectF;
 use crate::glass_surface::{LensSource, liquid_lens};
 use crate::motion::spring_step;
 use crate::tokens::ThemeTokens;
@@ -236,12 +236,8 @@ pub fn draw_slider_track_and_knob(
     let radius = knob_h.min(knob_w) * 0.5;
     let liquid = look.morph.clamp(0.0, 1.0);
     let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
-    if look.focused {
-        canvas.fill_rounded_rect(
-            inset_rect(knob, -3.0 * s),
-            radius + 3.0 * s,
-            with_alpha(tokens.blue, 0.5),
-        );
+    if !look.dimmed && look.focused {
+        canvas.focus_ring(knob, radius, with_alpha(tokens.blue, 0.75), s);
     }
     canvas.draw_rounded_shadow(
         knob,

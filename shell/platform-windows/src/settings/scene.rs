@@ -986,7 +986,8 @@ impl Scene {
             choice.tile,
             radius,
             selected,
-            hovered || focused,
+            hovered,
+            focused,
             palette,
             s,
         );
@@ -1147,7 +1148,8 @@ impl Scene {
             tile,
             radius,
             selected,
-            hovered || focused,
+            hovered,
+            focused,
             palette,
             s,
         );
