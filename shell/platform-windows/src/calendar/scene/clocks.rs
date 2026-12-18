@@ -28,7 +28,7 @@ use super::super::timers::{
 };
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
 use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today_red, visible};
-use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
+use mako_ui::widgets::button::{ButtonMotion, ButtonTone};
 
 /// What a button's colour says.
 #[derive(Clone, Copy, PartialEq, Eq)]

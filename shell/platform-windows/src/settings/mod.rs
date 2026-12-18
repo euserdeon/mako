@@ -33,7 +33,7 @@ use shell_ipc::{
 use shell_ports::{FontSourcePort, PortError};
 use shell_ui::RectF;
 
-use crate::app_kit::popup::Release;
+use mako_ui::widgets::popup::Release;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;

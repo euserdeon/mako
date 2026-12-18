@@ -540,7 +540,7 @@ impl Control {
     }
 }
 
-use crate::app_kit::popup;
+use mako_ui::widgets::popup;
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
 pub(super) use mako_ui::widgets::switch;
 

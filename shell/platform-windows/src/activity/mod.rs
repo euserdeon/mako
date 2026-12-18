@@ -38,9 +38,9 @@ use shell_ui::RectF;
 use shell_ipc::ActivityMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 
+use mako_ui::widgets::button::ButtonPhysics;
+use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
-use crate::app_kit::glass_button::ButtonPhysics;
-use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{WinModifiers, WindowButtonKind, vk, windows_apps_use_dark_theme};
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};

@@ -22,10 +22,10 @@ use shell_core::i18n::fill;
 use shell_core::{ActivityStrings, Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
-use crate::app_kit::glass_button::{
-    ButtonLook, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
+use mako_ui::widgets::button::{
+    ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
-use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 
 use super::layout::{ButtonKey, Hit, Layout, MenuRow, PopupMenu};
 
@@ -243,22 +243,19 @@ impl Scene {
                 canvas,
                 layout.quit_btn,
                 layout.quit_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::Quit),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitBtn),
                     dimmed: !has_sel,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let quit_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
+            let quit_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
             let mask = self.glyphs.get(cup::XMARK_OCTAGON, icon_side);
             canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
-            if view.keyboard_focus == Some(Hit::QuitBtn) {
-                canvas.focus_ring(quit_drawn, quit_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // Inspect button
@@ -267,22 +264,19 @@ impl Scene {
                 canvas,
                 layout.inspect_btn,
                 layout.inspect_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::Inspect),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::InspectBtn),
                     dimmed: !has_sel,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let ins_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
+            let ins_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
             let mask = self.glyphs.get(cup::INFO_CIRCLE, icon_side);
             canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
-            if view.keyboard_focus == Some(Hit::InspectBtn) {
-                canvas.focus_ring(ins_drawn, ins_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // More (...) button with tiny downward chevron
@@ -291,17 +285,17 @@ impl Scene {
                 canvas,
                 layout.more_btn,
                 layout.more_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::More),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::MoreBtn),
                     dimmed: false,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let more_ink = button_ink(ButtonTone::Plain, palette, dark, false);
+            let more_ink = button_ink(ButtonTone::Plain, palette, false);
             let dots_mask = self.glyphs.get(cup::ELLIPSIS_CIRCLE, icon_side);
             canvas.blit_centered_mask(
                 dots_mask,
@@ -316,9 +310,6 @@ impl Scene {
                 more_drawn.center_y() + 0.5 * s,
                 with_alpha(more_ink, 0.78),
             );
-            if view.keyboard_focus == Some(Hit::MoreBtn) {
-                canvas.focus_ring(more_drawn, more_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // Centered 5-tab Liquid Glass segmented control.
@@ -330,6 +321,8 @@ impl Scene {
                     rect,
                     label: tab.label(view.strings),
                     hover: if hovered { 1.0 } else { 0.0 },
+                    focused: view.focused && view.keyboard_focus == Some(Hit::Tab(tab)),
+                    dimmed: false,
                 });
             }
             draw_glass_segmented(
@@ -340,14 +333,8 @@ impl Scene {
                 view.tab_pill,
                 glass,
                 palette,
-                dark,
                 s,
             );
-            for (tab, rect) in layout.tabs {
-                if view.keyboard_focus == Some(Hit::Tab(tab)) {
-                    canvas.focus_ring(rect, rect.height * 0.5, with_alpha(palette.blue, 0.75), s);
-                }
-            }
         }
 
         // Right search pill.
@@ -1110,14 +1097,14 @@ impl Scene {
             canvas,
             qd.cancel_btn,
             qd.cancel_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::QuitDialogCancel),
+                focused: false,
                 dimmed: false,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1126,7 +1113,7 @@ impl Scene {
             drawn,
             FontFace::Regular,
             btn_font,
-            button_ink(ButtonTone::Plain, palette, dark, false),
+            button_ink(ButtonTone::Plain, palette, false),
         );
 
         if let Some(quit_rect) = qd.quit_btn {
@@ -1134,14 +1121,14 @@ impl Scene {
                 canvas,
                 quit_rect,
                 quit_rect.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::QuitDialogQuit),
+                    focused: false,
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1150,7 +1137,7 @@ impl Scene {
                 drawn,
                 FontFace::Semibold,
                 btn_font,
-                button_ink(ButtonTone::Plain, palette, dark, false),
+                button_ink(ButtonTone::Plain, palette, false),
             );
         }
         if let Some(force_rect) = qd.force_btn {
@@ -1158,14 +1145,14 @@ impl Scene {
                 canvas,
                 force_rect,
                 force_rect.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Destructive,
                     motion: view.buttons.motion(ButtonKey::QuitDialogForce),
+                    focused: false,
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1174,7 +1161,7 @@ impl Scene {
                 drawn,
                 FontFace::Semibold,
                 btn_font,
-                button_ink(ButtonTone::Destructive, palette, dark, false),
+                button_ink(ButtonTone::Destructive, palette, false),
             );
         }
     }
@@ -1222,14 +1209,14 @@ impl Scene {
                 canvas,
                 ins.close_btn,
                 ins.close_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Prominent,
                     motion: view.buttons.motion(ButtonKey::InspectClose),
+                    focused: false,
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1238,7 +1225,7 @@ impl Scene {
                 close_drawn,
                 FontFace::Semibold,
                 (Typography::CAPTION * s).round(),
-                button_ink(ButtonTone::Prominent, palette, dark, false),
+                button_ink(ButtonTone::Prominent, palette, false),
             );
             return;
         };
@@ -1352,14 +1339,14 @@ impl Scene {
             canvas,
             ins.copy_path_btn,
             ins.copy_path_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectCopyPath),
+                focused: false,
                 dimmed: !has_path,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1368,20 +1355,20 @@ impl Scene {
             copy_drawn,
             FontFace::Regular,
             (Typography::MICRO * s).round(),
-            button_ink(ButtonTone::Plain, palette, dark, !has_path),
+            button_ink(ButtonTone::Plain, palette, !has_path),
         );
         let rev_drawn = draw_glass_button(
             canvas,
             ins.reveal_btn,
             ins.reveal_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectReveal),
+                focused: false,
                 dimmed: !has_path,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1390,7 +1377,7 @@ impl Scene {
             rev_drawn,
             FontFace::Regular,
             (Typography::MICRO * s).round(),
-            button_ink(ButtonTone::Plain, palette, dark, !has_path),
+            button_ink(ButtonTone::Plain, palette, !has_path),
         );
 
         // Two metric cards side by side: CPU & Threads | Memory & I/O.
@@ -1502,14 +1489,14 @@ impl Scene {
             canvas,
             ins.quit_btn,
             ins.quit_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Destructive,
                 motion: view.buttons.motion(ButtonKey::InspectQuit),
+                focused: false,
                 dimmed: quit_dimmed,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1518,21 +1505,21 @@ impl Scene {
             quit_drawn,
             FontFace::Semibold,
             (Typography::CAPTION * s).round(),
-            button_ink(ButtonTone::Destructive, palette, dark, quit_dimmed),
+            button_ink(ButtonTone::Destructive, palette, quit_dimmed),
         );
 
         let close_drawn = draw_glass_button(
             canvas,
             ins.close_btn,
             ins.close_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Prominent,
                 motion: view.buttons.motion(ButtonKey::InspectClose),
+                focused: false,
                 dimmed: false,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1541,7 +1528,7 @@ impl Scene {
             close_drawn,
             FontFace::Semibold,
             (Typography::CAPTION * s).round(),
-            button_ink(ButtonTone::Prominent, palette, dark, false),
+            button_ink(ButtonTone::Prominent, palette, false),
         );
     }
 

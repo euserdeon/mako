@@ -21,7 +21,7 @@ use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
 
-use crate::app_kit::popup::{self, ButtonLook, PopupList};
+use mako_ui::widgets::popup::{self, ButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
@@ -191,6 +191,7 @@ pub(super) struct Scene {
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
     pictures: Pictures,
+    popup_scratch: Vec<u32>,
     /// What Settings says, as the layout being drawn has it.
     strings: &'static SettingsStrings,
 }
@@ -204,6 +205,7 @@ impl Scene {
             glyphs: HashMap::new(),
             lake: lake_preview(),
             pictures: Pictures::default(),
+            popup_scratch: Vec::new(),
             strings: settings_strings(Language::default()),
         }
     }
@@ -256,7 +258,6 @@ impl Scene {
         damage: ScreenRect,
     ) {
         self.strings = layout.strings;
-        let dark = view.appearance.interface.dark(view.os_dark);
         let palette = Palette::from_appearance(&view.appearance, view.os_dark);
         self.pictures.look(palette.card, layout.scale);
         let damage = RectF::new(
@@ -271,7 +272,7 @@ impl Scene {
         }
         let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
         if !pane.clip.is_empty() {
-            self.draw_pane(&mut pane, layout, view, &palette, dark);
+            self.draw_pane(&mut pane, layout, view, &palette);
         }
     }
 
@@ -701,7 +702,6 @@ impl Scene {
         layout: &Layout,
         view: &View,
         palette: &Palette,
-        dark: bool,
     ) {
         let s = layout.scale;
         canvas.fill_rect(layout.pane, palette.background);
@@ -910,7 +910,14 @@ impl Scene {
         // Over everything: a list near the top reaches up past the header.
         if let Some(list) = &view.list {
             let glass = view.appearance.glass;
-            popup::draw_list(canvas, &mut self.text, list, glass, palette, dark);
+            popup::draw_list_with_scratch(
+                canvas,
+                &mut self.text,
+                list,
+                glass,
+                palette,
+                &mut self.popup_scratch,
+            );
         }
     }
 
@@ -1354,6 +1361,7 @@ impl Scene {
                 focused: view.focused && view.keyboard_focus == button,
                 dimmed,
                 covered: list.map_or(0.0, |list| list.shown()),
+                dot: None,
             },
             palette,
             s,

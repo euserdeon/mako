@@ -46,10 +46,10 @@ use mako_ui::motion::spring_step as spring;
 use mako_ui::widgets::chrome::NavButton;
 use mako_ui::widgets::switch;
 
+use mako_ui::widgets::button::ButtonPhysics;
+use mako_ui::widgets::glide::RectGlide;
+use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
-use crate::app_kit::glass_button::ButtonPhysics;
-use crate::app_kit::glass_segmented::PillGlide;
-use crate::app_kit::glide::RectGlide;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::pointer_monitor_metrics;
