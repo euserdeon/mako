@@ -47,6 +47,8 @@ pub struct ThemeTokens {
     pub panel_rim: u32,
     pub panel_rim_low: u32,
     pub glass_tint: u32,
+    /// Frosted glass backdrop tint for in-window pop-up pickers (`PopupList`).
+    pub popup_tint: u32,
 
     // Segmented controls & push buttons
     pub track_fill: u32,
@@ -115,6 +117,7 @@ impl ThemeTokens {
                 panel_rim: 0x30_FFFFFF,
                 panel_rim_low: 0x14_FFFFFF,
                 glass_tint: 0x1A_FFFFFF,
+                popup_tint: 0xB8_2C2C30,
                 track_fill: 0xFF_323236,
                 segment: 0xFF_636366,
                 segment_hover: 0x14_FFFFFF,
@@ -163,6 +166,7 @@ impl ThemeTokens {
                 panel_rim: 0xB0_FFFFFF,
                 panel_rim_low: 0x12_000000,
                 glass_tint: 0x66_FFFFFF,
+                popup_tint: 0xB4_FAFAFC,
                 track_fill: 0xFF_E4E4E7,
                 segment: 0xFF_FFFFFF,
                 segment_hover: 0x0D_000000,

@@ -2,8 +2,11 @@
 //! and clipboard trait (zero Win32 dependencies, zero idle cost).
 
 use crate::canvas::Canvas;
+use crate::color::with_alpha;
 use crate::geom::RectF;
+use crate::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use crate::text::{FontFace, TextEngine};
+use crate::tokens::{CornerRadius, ThemeTokens, Typography};
 use crate::widgets::state::{Key, Modifiers};
 
 /// Where copied text goes and pasted text comes from.
@@ -402,6 +405,162 @@ impl TextField {
     }
 }
 
+/// Visual state for drawing a standardized Golden Gate capsule search field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchFieldLook {
+    pub focused: bool,
+    pub clear_hovered: bool,
+    pub clear_pressed: bool,
+    pub dimmed: bool,
+}
+
+/// Draws a Golden Gate search capsule (gradient well, specular rim, focus ring, leading search
+/// glyph, editable [`TextField`], and trailing clear button when non-empty).
+/// Returns the clear button's hit rectangle when `!field.is_empty()`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_search_field(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    icons: &mut ToolbarIconAtlas,
+    rect: RectF,
+    field: &TextField,
+    placeholder: &str,
+    look: SearchFieldLook,
+    tokens: &ThemeTokens,
+    s: f32,
+) -> Option<RectF> {
+    let radius = rect.height * 0.5;
+    canvas.fill_rounded_gradient(rect, radius, tokens.search_top, tokens.search);
+    canvas.stroke_rounded_rect_specular(rect, radius, tokens.search_rim, tokens.search_rim_low);
+    if !look.dimmed && look.focused {
+        canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.75), s);
+    }
+
+    let icon_px = (12.0 * s).round().max(10.0) as u32;
+    let icon_cx = rect.x + (14.0 * s).round();
+    blit_toolbar_icon(
+        canvas,
+        icons,
+        ToolbarIconKind::Search,
+        icon_px,
+        icon_cx,
+        rect.center_y(),
+        with_alpha(tokens.secondary, if look.dimmed { 0.45 } else { 0.9 }),
+    );
+
+    let clear_rect = (!field.is_empty()).then(|| {
+        let side = (rect.height - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
+        RectF::new(
+            (rect.right() - side - 4.0 * s).round(),
+            (rect.center_y() - side * 0.5).round(),
+            side,
+            side,
+        )
+    });
+
+    let text_left = rect.x + (24.0 * s).round();
+    let text_right = clear_rect.map_or(rect.right() - 8.0 * s, |r| r.x - 2.0 * s);
+    let text_rect = RectF::new(
+        text_left,
+        rect.y,
+        (text_right - text_left).max(4.0),
+        rect.height,
+    );
+    let style = FieldStyle {
+        face: FontFace::Regular,
+        size_px: (Typography::CAPTION * s).round(),
+        text: with_alpha(tokens.primary, if look.dimmed { 0.45 } else { 1.0 }),
+        placeholder: with_alpha(tokens.muted, if look.dimmed { 0.45 } else { 0.9 }),
+        selection: with_alpha(tokens.blue, 0.32),
+        caret: tokens.blue,
+    };
+    field.draw(text, canvas, text_rect, &style, look.focused && !look.dimmed, placeholder);
+
+    if let Some(clear) = clear_rect {
+        let cr = clear.height * 0.5;
+        let bg_alpha = if look.clear_pressed {
+            0.24
+        } else if look.clear_hovered {
+            0.16
+        } else {
+            0.09
+        };
+        canvas.fill_rounded_rect(clear, cr, with_alpha(tokens.primary, bg_alpha));
+        blit_toolbar_icon(
+            canvas,
+            icons,
+            ToolbarIconKind::CloseSmall,
+            (9.0 * s).round().max(8.0) as u32,
+            clear.center_x(),
+            clear.center_y(),
+            with_alpha(tokens.primary, 0.78),
+        );
+    }
+    clear_rect
+}
+
+/// Visual state for drawing a standardized Golden Gate form text input well.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextInputLook {
+    pub focused: bool,
+    pub invalid: bool,
+    pub dimmed: bool,
+    /// Corner radius in DIPs (defaults to [`CornerRadius::ROW_PILL`] = `7.0`).
+    pub radius_dip: f32,
+}
+
+impl Default for TextInputLook {
+    fn default() -> Self {
+        Self {
+            focused: false,
+            invalid: false,
+            dimmed: false,
+            radius_dip: CornerRadius::ROW_PILL,
+        }
+    }
+}
+
+/// Draws a Golden Gate rounded form text input well with specular rim, focus/error ring, and
+/// editable [`TextField`].
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_input(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    rect: RectF,
+    field: &TextField,
+    placeholder: &str,
+    look: TextInputLook,
+    tokens: &ThemeTokens,
+    s: f32,
+) {
+    let radius = (look.radius_dip * s).round();
+    canvas.fill_rounded_rect(rect, radius, tokens.search);
+    canvas.stroke_rounded_rect_specular(rect, radius, tokens.search_rim_low, tokens.search_rim);
+    if !look.dimmed && (look.focused || look.invalid) {
+        let ring = if look.invalid {
+            with_alpha(tokens.destructive, 0.85)
+        } else {
+            with_alpha(tokens.blue, 0.75)
+        };
+        canvas.focus_ring(rect, radius, ring, s);
+    }
+    let inner = RectF::new(
+        rect.x + 6.0 * s,
+        rect.y,
+        (rect.width - 12.0 * s).max(4.0),
+        rect.height,
+    );
+    let style = FieldStyle {
+        face: FontFace::Regular,
+        size_px: (Typography::BODY * s).round(),
+        text: with_alpha(tokens.primary, if look.dimmed { 0.45 } else { 1.0 }),
+        placeholder: with_alpha(tokens.muted, if look.dimmed { 0.45 } else { 0.9 }),
+        selection: with_alpha(tokens.blue, 0.32),
+        caret: tokens.blue,
+    };
+    field.draw(text, canvas, inner, &style, look.focused && !look.dimmed, placeholder);
+}
+
 fn clean(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|&ch| ch != '\r')
@@ -501,5 +660,62 @@ mod tests {
         let mut bounded = TextField::new("abcdefgh", 5);
         assert_eq!(bounded.text(), "abcde");
         assert_eq!(bounded.char('x'), FieldEvent::Kept);
+    }
+
+    #[test]
+    fn search_field_and_text_input_render_cleanly_and_expose_clear_rect() {
+        let mut pixels = vec![0xFF_FBFBFBu32; 240 * 80];
+        let mut canvas = Canvas::new(&mut pixels, 240, 80);
+        let mut text = TextEngine::default();
+        let mut icons = ToolbarIconAtlas::new();
+        let tokens = ThemeTokens::light();
+
+        let empty = TextField::new("", 0);
+        assert!(
+            draw_search_field(
+                &mut canvas,
+                &mut text,
+                &mut icons,
+                RectF::new(10.0, 8.0, 200.0, 26.0),
+                &empty,
+                "Search",
+                SearchFieldLook::default(),
+                &tokens,
+                1.0,
+            )
+            .is_none()
+        );
+
+        let filled = TextField::new("Mako", 0);
+        let clear = draw_search_field(
+            &mut canvas,
+            &mut text,
+            &mut icons,
+            RectF::new(10.0, 8.0, 200.0, 26.0),
+            &filled,
+            "Search",
+            SearchFieldLook {
+                focused: true,
+                clear_hovered: true,
+                ..SearchFieldLook::default()
+            },
+            &tokens,
+            1.0,
+        );
+        assert!(clear.is_some());
+
+        draw_text_input(
+            &mut canvas,
+            &mut text,
+            RectF::new(10.0, 44.0, 200.0, 26.0),
+            &filled,
+            "Title",
+            TextInputLook {
+                focused: true,
+                ..TextInputLook::default()
+            },
+            &tokens,
+            1.0,
+        );
     }
 }
