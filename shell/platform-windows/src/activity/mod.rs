@@ -872,6 +872,7 @@ impl ActivityApp {
             icons: &self.icons,
             selected_pid: self.selected_pid,
             hovered: self.hovered,
+            pressed: self.pressed,
             keyboard_focus: self.keyboard_focus,
             search: &self.search,
             search_focused: self.search_focused,
@@ -1198,14 +1199,14 @@ impl ActivityApp {
         match action {
             MenuAction::InspectSelected => {
                 if let Some(pid) = self.selected_pid {
-                    self.inspect_pid = Some(pid);
-                    full_repaint = true;
+                    self.open_inspect(pid);
+                    return;
                 }
             }
             MenuAction::QuitSelected => {
                 if let Some(pid) = self.selected_pid {
                     self.ask_to_quit(pid);
-                    full_repaint = true;
+                    return;
                 }
             }
             MenuAction::RevealSelected => {
@@ -1305,19 +1306,92 @@ impl ActivityApp {
         }
     }
 
-    /// Opens the question for the process that has this number now.
+    /// Opens the Process Inspector `(i)` sheet and focuses its primary Close button.
+    fn open_inspect(&mut self, pid: u32) {
+        self.inspect_pid = Some(pid);
+        self.search_focused = false;
+        self.recompute_layout();
+        self.keyboard_focus = Some(Hit::InspectClose);
+        self.mark_full();
+    }
+
+    /// Closes the Process Inspector `(i)` sheet and clears any modal focus left inside it.
+    fn close_inspect(&mut self) {
+        self.inspect_pid = None;
+        if matches!(
+            self.keyboard_focus,
+            Some(
+                Hit::InspectClose
+                    | Hit::InspectCopyPath
+                    | Hit::InspectReveal
+                    | Hit::InspectQuit
+                    | Hit::InspectChild(_)
+            )
+        ) {
+            self.keyboard_focus = None;
+        }
+        self.recompute_layout();
+        self.mark_full();
+    }
+
+    /// Opens the question for the process that has this number now and focuses its default button.
     fn ask_to_quit(&mut self, pid: u32) {
-        self.quit_dialog = self
-            .processes
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(ProcessEntry::key);
+        let Some(proc) = self.processes.iter().find(|p| p.pid == pid) else {
+            return;
+        };
+        let protected = proc.is_kernel_pseudo();
+        self.quit_dialog = Some(proc.key());
+        self.search_focused = false;
+        self.recompute_layout();
+        self.keyboard_focus = Some(if protected {
+            Hit::QuitDialogCancel
+        } else {
+            Hit::QuitDialogQuit
+        });
+        self.mark_full();
+    }
+
+    /// Closes the Quit dialog and clears any focus trapped inside it (restoring Inspect focus if
+    /// opened from the Inspector sheet).
+    fn close_quit_dialog(&mut self) {
+        self.quit_dialog = None;
+        if matches!(
+            self.keyboard_focus,
+            Some(Hit::QuitDialogCancel | Hit::QuitDialogQuit | Hit::QuitDialogForce)
+        ) {
+            self.keyboard_focus = self.inspect_pid.map(|_| Hit::InspectClose);
+        }
+        self.recompute_layout();
+        self.mark_full();
+    }
+
+    /// Whether an interactive hit is currently enabled (not dimmed).
+    fn is_hit_enabled(&self, hit: Hit) -> bool {
+        match hit {
+            Hit::QuitBtn | Hit::InspectBtn => self.selected_pid.is_some(),
+            Hit::InspectCopyPath | Hit::InspectReveal => self
+                .inspect_pid
+                .and_then(|pid| self.processes.iter().find(|p| p.pid == pid))
+                .and_then(|p| p.exe_path.as_ref())
+                .is_some(),
+            Hit::InspectQuit => self
+                .inspect_pid
+                .and_then(|pid| self.processes.iter().find(|p| p.pid == pid))
+                .is_some_and(|p| !p.is_kernel_pseudo()),
+            _ => true,
+        }
     }
 
     fn perform_quit(&mut self, force: bool) {
         let Some(key) = self.quit_dialog.take() else {
             return;
         };
+        if matches!(
+            self.keyboard_focus,
+            Some(Hit::QuitDialogCancel | Hit::QuitDialogQuit | Hit::QuitDialogForce)
+        ) {
+            self.keyboard_focus = self.inspect_pid.map(|_| Hit::InspectClose);
+        }
         let pid = key.pid;
         let name = self
             .processes
@@ -1408,15 +1482,11 @@ impl ActivityApp {
             Hit::QuitBtn => {
                 if let Some(pid) = self.selected_pid {
                     self.ask_to_quit(pid);
-                    self.recompute_layout();
-                    self.mark_full();
                 }
             }
             Hit::InspectBtn => {
                 if let Some(pid) = self.selected_pid {
-                    self.inspect_pid = Some(pid);
-                    self.recompute_layout();
-                    self.mark_full();
+                    self.open_inspect(pid);
                 }
             }
             Hit::MoreBtn => self.open_more_menu(),
@@ -1469,18 +1539,10 @@ impl ActivityApp {
                     }
                 }
             }
-            Hit::QuitDialogCancel => {
-                self.quit_dialog = None;
-                self.recompute_layout();
-                self.mark_full();
-            }
+            Hit::QuitDialogCancel => self.close_quit_dialog(),
             Hit::QuitDialogQuit => self.perform_quit(false),
             Hit::QuitDialogForce => self.perform_quit(true),
-            Hit::InspectClose => {
-                self.inspect_pid = None;
-                self.recompute_layout();
-                self.mark_full();
-            }
+            Hit::InspectClose => self.close_inspect(),
             Hit::InspectCopyPath => {
                 if let Some(pid) = self.inspect_pid
                     && let Some(path) = self
@@ -1516,8 +1578,6 @@ impl ActivityApp {
                         .is_some_and(|p| !p.is_kernel_pseudo())
                 {
                     self.ask_to_quit(pid);
-                    self.recompute_layout();
-                    self.mark_full();
                 }
             }
             Hit::InspectChild(cpid) => {
@@ -1533,13 +1593,9 @@ impl ActivityApp {
         // Escape closes overlays top-down, then clears search.
         if key == vk::ESCAPE {
             if self.quit_dialog.is_some() {
-                self.quit_dialog = None;
-                self.recompute_layout();
-                self.mark_full();
+                self.close_quit_dialog();
             } else if self.inspect_pid.is_some() {
-                self.inspect_pid = None;
-                self.recompute_layout();
-                self.mark_full();
+                self.close_inspect();
             } else if self.search_focused || !self.search.is_empty() {
                 self.search_focused = false;
                 self.search.set_text("");
@@ -1549,10 +1605,66 @@ impl ActivityApp {
             return;
         }
 
-        // Modal Quit dialog keyboard shortcuts.
+        // Modal Quit dialog traps all keyboard navigation (Tab/Shift+Tab/Arrows/Enter/Space).
         if self.quit_dialog.is_some() {
-            if key == vk::ENTER {
-                self.perform_quit(false);
+            let controls = self.layout.quit_dialog_focus_controls();
+            match key {
+                vk::TAB | vk::LEFT | vk::RIGHT => {
+                    let reverse = (key == vk::TAB && mods.shift) || key == vk::LEFT;
+                    self.step_focus_in(&controls, reverse);
+                }
+                vk::ENTER | vk::SPACE => {
+                    let target = self
+                        .keyboard_focus
+                        .filter(|f| controls.contains(f))
+                        .or_else(|| {
+                            (key == vk::ENTER).then(|| {
+                                if controls.contains(&Hit::QuitDialogQuit) {
+                                    Hit::QuitDialogQuit
+                                } else {
+                                    Hit::QuitDialogCancel
+                                }
+                            })
+                        });
+                    if let Some(hit) = target {
+                        if let Some(bk) = Self::button_key_for(Some(hit)) {
+                            self.buttons.kick(bk);
+                            if let Some(r) = self.button_damage_rect(bk) {
+                                self.mark_rect(r);
+                            }
+                        }
+                        self.activate_hit(hit);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Modal Process Inspector `(i)` sheet traps keyboard focus inside its controls.
+        if let Some(pid) = self.inspect_pid {
+            let proc = self.processes.iter().find(|p| p.pid == pid);
+            let has_path = proc.and_then(|p| p.exe_path.as_ref()).is_some();
+            let can_quit = proc.is_some_and(|p| !p.is_kernel_pseudo());
+            let controls = self.layout.inspect_sheet_focus_controls(has_path, can_quit);
+            match key {
+                vk::TAB => self.step_focus_in(&controls, mods.shift),
+                vk::ENTER | vk::SPACE => {
+                    let target = self
+                        .keyboard_focus
+                        .filter(|f| controls.contains(f))
+                        .or_else(|| (key == vk::ENTER).then_some(Hit::InspectClose));
+                    if let Some(hit) = target {
+                        if let Some(bk) = Self::button_key_for(Some(hit)) {
+                            self.buttons.kick(bk);
+                            if let Some(r) = self.button_damage_rect(bk) {
+                                self.mark_rect(r);
+                            }
+                        }
+                        self.activate_hit(hit);
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -1609,9 +1721,7 @@ impl ActivityApp {
                 }
                 VK_I => {
                     if let Some(pid) = self.selected_pid {
-                        self.inspect_pid = Some(pid);
-                        self.recompute_layout();
-                        self.mark_full();
+                        self.open_inspect(pid);
                     }
                     return;
                 }
@@ -1695,8 +1805,6 @@ impl ActivityApp {
             vk::DELETE => {
                 if let Some(pid) = self.selected_pid {
                     self.ask_to_quit(pid);
-                    self.recompute_layout();
-                    self.mark_full();
                 }
             }
             vk::ENTER | vk::SPACE => {
@@ -1710,9 +1818,7 @@ impl ActivityApp {
                     match focus {
                         Hit::Row(_) if key == vk::ENTER => {
                             if let Some(pid) = self.selected_pid {
-                                self.inspect_pid = Some(pid);
-                                self.recompute_layout();
-                                self.mark_full();
+                                self.open_inspect(pid);
                             }
                         }
                         other => self.activate_hit(other),
@@ -1720,9 +1826,7 @@ impl ActivityApp {
                 } else if key == vk::ENTER
                     && let Some(pid) = self.selected_pid
                 {
-                    self.inspect_pid = Some(pid);
-                    self.recompute_layout();
-                    self.mark_full();
+                    self.open_inspect(pid);
                 }
             }
             _ => {}
@@ -1731,6 +1835,10 @@ impl ActivityApp {
 
     fn step_focus(&mut self, reverse: bool) {
         let controls = self.layout.focus_ring_controls(self.selected_pid.is_some());
+        self.step_focus_in(&controls, reverse);
+    }
+
+    fn step_focus_in(&mut self, controls: &[Hit], reverse: bool) {
         if controls.is_empty() {
             return;
         }
@@ -1776,6 +1884,22 @@ impl ActivityApp {
 
         let hit = self.layout.hit_test(x, y);
 
+        // Clicking the backdrop scrim outside a modal sheet/dialog dismisses it cleanly.
+        if hit.is_none() {
+            if let Some(qd) = self.layout.quit_dialog {
+                if !qd.card.contains(x, y) {
+                    self.close_quit_dialog();
+                }
+                return false;
+            }
+            if let Some(ref ins) = self.layout.inspect_sheet {
+                if !ins.card.contains(x, y) {
+                    self.close_inspect();
+                }
+                return false;
+            }
+        }
+
         // Start column resize drag with pointer capture.
         if let Some(Hit::ColumnResize(col)) = hit {
             self.column_drag = Some(ColumnDrag {
@@ -1796,9 +1920,7 @@ impl ActivityApp {
                     && self.inspect_pid.is_none()
                     && let Some(pid) = self.selected_pid
                 {
-                    self.inspect_pid = Some(pid);
-                    self.recompute_layout();
-                    self.mark_full();
+                    self.open_inspect(pid);
                     self.pressed = None;
                 } else {
                     self.pressed = hit;
@@ -1845,18 +1967,19 @@ impl ActivityApp {
                     self.mark_hit(Some(Hit::SearchField));
                 }
                 self.pressed = other;
-                if let Some(bk) = Self::button_key_for(other) {
-                    let enabled = !matches!(
-                        other,
-                        Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none()
-                    );
-                    if enabled {
-                        self.buttons.set_pressed(Some(bk));
-                        if let Some(r) = self.button_damage_rect(bk) {
-                            self.mark_rect(r);
-                        }
-                        return true;
+                if let Some(h) = other
+                    && let Some(bk) = Self::button_key_for(Some(h))
+                    && self.is_hit_enabled(h)
+                {
+                    self.buttons.set_pressed(Some(bk));
+                    if let Some(r) = self.button_damage_rect(bk) {
+                        self.mark_rect(r);
                     }
+                    return true;
+                }
+                if other == Some(Hit::SearchClear) {
+                    self.mark_hit(other);
+                    return true;
                 }
                 false
             }
@@ -1875,6 +1998,7 @@ impl ActivityApp {
         if let (Some(p), Some(r)) = (pressed, released_on)
             && p == r
             && !matches!(p, Hit::Row(_) | Hit::SearchField)
+            && self.is_hit_enabled(r)
         {
             self.activate_hit(r);
         }
@@ -2001,10 +2125,9 @@ impl AppWindowHandler for ActivityApp {
                 if hit != self.hovered {
                     let prev_hit = self.hovered;
                     self.hovered = hit;
-                    let enabled_btn = match hit {
-                        Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none() => None,
-                        other => Self::button_key_for(other),
-                    };
+                    let enabled_btn = hit
+                        .filter(|&h| self.is_hit_enabled(h))
+                        .and_then(|h| Self::button_key_for(Some(h)));
                     self.buttons.set_hovered(enabled_btn);
                     self.mark_hit(prev_hit);
                     self.mark_hit(hit);
@@ -2832,6 +2955,53 @@ mod tests {
         app.handle_left_press(row.rect.center_x(), row.rect.center_y(), none, true);
         app.handle_left_release(row.rect.center_x(), row.rect.center_y());
         assert!(app.inspect_pid.is_some());
+    }
+
+    #[test]
+    fn modal_dialogs_trap_keyboard_focus_and_dismiss_on_scrim_click() {
+        let mut app = test_app(1060, 660, 1.0, true);
+        let none = WinModifiers::default();
+        let shift = WinModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        app.selected_pid = Some(4096);
+
+        // 1. Inspect sheet traps Tab focus inside its own controls and never switches tabs behind it.
+        app.open_inspect(4096);
+        assert_eq!(app.keyboard_focus, Some(Hit::InspectClose));
+        app.handle_key_down(vk::TAB, none);
+        assert!(matches!(
+            app.keyboard_focus,
+            Some(
+                Hit::InspectCopyPath
+                    | Hit::InspectReveal
+                    | Hit::InspectQuit
+                    | Hit::InspectClose
+            )
+        ));
+        let tab_before = app.prefs.tab;
+        app.handle_key_down(VK_2, WinModifiers { ctrl: true, ..Default::default() });
+        assert_eq!(app.prefs.tab, tab_before, "Ctrl+2 must not leak behind modal Inspect sheet");
+
+        // Clicking outside the Inspect card on the scrim dismisses it cleanly.
+        assert!(!app.handle_left_press(8.0, 60.0, none, false));
+        assert_eq!(app.inspect_pid, None);
+
+        // 2. Quit dialog traps Tab/Shift+Tab/Arrows and activating Cancel via Space closes it safely.
+        app.ask_to_quit(4096);
+        assert_eq!(app.keyboard_focus, Some(Hit::QuitDialogQuit));
+        app.handle_key_down(vk::TAB, shift);
+        assert_eq!(app.keyboard_focus, Some(Hit::QuitDialogCancel));
+        app.handle_key_down(vk::SPACE, none);
+        assert_eq!(app.quit_dialog, None);
+
+        // 3. Protected process Quit dialog only focuses Cancel/Close and Enter closes instead of quitting.
+        app.selected_pid = Some(4);
+        app.ask_to_quit(4);
+        assert_eq!(app.keyboard_focus, Some(Hit::QuitDialogCancel));
+        app.handle_key_down(vk::ENTER, none);
+        assert_eq!(app.quit_dialog, None);
     }
 
     #[test]

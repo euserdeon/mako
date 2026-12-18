@@ -192,24 +192,22 @@ impl Layout {
         let pill_h = (28.0 * s).round();
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
         let search_pill = RectF::new(w - 14.0 * s - search_w, pill_y, search_w, pill_h);
-        let clear_w = if input.search_non_empty {
-            22.0 * s
-        } else {
-            0.0
-        };
         let search_clear = input.search_non_empty.then(|| {
+            let side = (pill_h - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
             RectF::new(
-                search_pill.right() - 24.0 * s,
-                search_pill.y + 3.0 * s,
-                20.0 * s,
-                search_pill.height - 6.0 * s,
+                (search_pill.right() - side - 4.0 * s).round(),
+                (search_pill.center_y() - side * 0.5).round(),
+                side,
+                side,
             )
         });
+        let text_left = search_pill.x + (24.0 * s).round();
+        let text_right = search_clear.map_or(search_pill.right() - 8.0 * s, |r| r.x - 2.0 * s);
         let search_text = RectF::new(
-            search_pill.x + 26.0 * s,
-            search_pill.y + 3.0 * s,
-            (search_pill.width - 32.0 * s - clear_w).max(20.0),
-            search_pill.height - 6.0 * s,
+            text_left,
+            search_pill.y,
+            (text_right - text_left).max(4.0),
+            search_pill.height,
         );
 
         // Centered 5-tab segmented control.
@@ -610,6 +608,39 @@ impl Layout {
         if !self.visible_rows.is_empty() {
             out.push(Hit::Row(0));
         }
+        out
+    }
+
+    /// Keyboard Tab focus order inside the modal Quit / Force Quit dialog.
+    pub(super) fn quit_dialog_focus_controls(&self) -> Vec<Hit> {
+        let Some(qd) = self.quit_dialog else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(3);
+        out.push(Hit::QuitDialogCancel);
+        if qd.quit_btn.is_some() {
+            out.push(Hit::QuitDialogQuit);
+        }
+        if qd.force_btn.is_some() {
+            out.push(Hit::QuitDialogForce);
+        }
+        out
+    }
+
+    /// Keyboard Tab focus order inside the modal Process Inspector `(i)` sheet.
+    pub(super) fn inspect_sheet_focus_controls(&self, has_path: bool, can_quit: bool) -> Vec<Hit> {
+        if self.inspect_sheet.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if has_path {
+            out.push(Hit::InspectCopyPath);
+            out.push(Hit::InspectReveal);
+        }
+        if can_quit {
+            out.push(Hit::InspectQuit);
+        }
+        out.push(Hit::InspectClose);
         out
     }
 }

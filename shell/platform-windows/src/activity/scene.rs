@@ -8,11 +8,12 @@ use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::cupertino as cup;
 use mako_ui::geom::{RectF, inflate, inset_rect};
 use mako_ui::glass_surface::{GlassKeep, glass_rim};
+use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::text_field::{FieldStyle, TextField};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
 use shell_core::activity::{
     ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKey, ProcessKind,
     SortDirection, SystemSummary, TelemetryHistory, format_bytes, format_cell, format_count,
@@ -58,6 +59,7 @@ pub(super) struct RenderView<'a> {
     pub icons: &'a HashMap<String, IconBitmap>,
     pub selected_pid: Option<u32>,
     pub hovered: Option<Hit>,
+    pub pressed: Option<Hit>,
     pub keyboard_focus: Option<Hit>,
     pub search: &'a TextField,
     pub search_focused: bool,
@@ -76,6 +78,7 @@ pub(super) struct Scene {
     pub(super) text: TextEngine,
     lights_cache: TrafficLightRasterCache,
     glyphs: GlyphMaskCache,
+    toolbar_icons: ToolbarIconAtlas,
     inspect_glass: GlassKeep,
     quit_glass: GlassKeep,
 }
@@ -86,6 +89,7 @@ impl Scene {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
             glyphs: GlyphMaskCache::default(),
+            toolbar_icons: ToolbarIconAtlas::default(),
             inspect_glass: GlassKeep::default(),
             quit_glass: GlassKeep::default(),
         }
@@ -323,51 +327,25 @@ impl Scene {
             );
         }
 
-        // Right search pill.
+        // Right search pill (unified `mako_ui::widgets::text_field::draw_search_field`).
         if canvas.is_visible(inflate(layout.search_pill, 6.0 * s)) {
-            let sr = layout.search_pill.height * 0.5;
-            canvas.fill_rounded_gradient(layout.search_pill, sr, palette.search_top, palette.search);
-            canvas.stroke_rounded_rect_specular(
-                layout.search_pill,
-                sr,
-                palette.search_rim,
-                palette.search_rim_low,
-            );
-            if view.search_focused || view.keyboard_focus == Some(Hit::SearchField) {
-                canvas.focus_ring(layout.search_pill, sr, with_alpha(palette.blue, 0.8), s);
-            }
-            let search_mask = self.glyphs.get(cup::SEARCH, (13.0 * s).round() as u32);
-            canvas.blit_centered_mask(
-                search_mask,
-                layout.search_pill.x + 14.0 * s,
-                layout.search_pill.center_y(),
-                palette.secondary,
-            );
-            let style = FieldStyle {
-                face: FontFace::Regular,
-                size_px: (Typography::CAPTION * s).round(),
-                text: palette.primary,
-                placeholder: palette.muted,
-                selection: with_alpha(palette.blue, 0.35),
-                caret: palette.blue,
-            };
-            view.search.draw(
-                &mut self.text,
+            draw_search_field(
                 canvas,
-                layout.search_text,
-                &style,
-                view.search_focused,
+                &mut self.text,
+                &mut self.toolbar_icons,
+                layout.search_pill,
+                view.search,
                 view.strings.search_placeholder,
+                SearchFieldLook {
+                    focused: view.focused
+                        && (view.search_focused || view.keyboard_focus == Some(Hit::SearchField)),
+                    clear_hovered: view.hovered == Some(Hit::SearchClear),
+                    clear_pressed: view.pressed == Some(Hit::SearchClear),
+                    dimmed: false,
+                },
+                palette,
+                s,
             );
-            if let Some(clear_rect) = layout.search_clear {
-                let clear_ink = if view.hovered == Some(Hit::SearchClear) {
-                    palette.primary
-                } else {
-                    palette.secondary
-                };
-                let clear_mask = self.glyphs.get(cup::XMARK_CIRCLE, (13.0 * s).round() as u32);
-                canvas.blit_centered_mask(clear_mask, clear_rect.center_x(), clear_rect.center_y(), clear_ink);
-            }
         }
     }
 
@@ -1086,7 +1064,7 @@ impl Scene {
             GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::QuitDialogCancel),
-                focused: false,
+                focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogCancel),
                 dimmed: false,
             },
             view.appearance.glass,
@@ -1110,7 +1088,7 @@ impl Scene {
                 GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::QuitDialogQuit),
-                    focused: false,
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogQuit),
                     dimmed: false,
                 },
                 view.appearance.glass,
@@ -1134,7 +1112,7 @@ impl Scene {
                 GlassButtonLook {
                     tone: ButtonTone::Destructive,
                     motion: view.buttons.motion(ButtonKey::QuitDialogForce),
-                    focused: false,
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogForce),
                     dimmed: false,
                 },
                 view.appearance.glass,
@@ -1198,7 +1176,7 @@ impl Scene {
                 GlassButtonLook {
                     tone: ButtonTone::Prominent,
                     motion: view.buttons.motion(ButtonKey::InspectClose),
-                    focused: false,
+                    focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                     dimmed: false,
                 },
                 view.appearance.glass,
@@ -1328,7 +1306,9 @@ impl Scene {
             GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectCopyPath),
-                focused: false,
+                focused: view.focused
+                    && has_path
+                    && view.keyboard_focus == Some(Hit::InspectCopyPath),
                 dimmed: !has_path,
             },
             view.appearance.glass,
@@ -1350,7 +1330,9 @@ impl Scene {
             GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectReveal),
-                focused: false,
+                focused: view.focused
+                    && has_path
+                    && view.keyboard_focus == Some(Hit::InspectReveal),
                 dimmed: !has_path,
             },
             view.appearance.glass,
@@ -1478,7 +1460,9 @@ impl Scene {
             GlassButtonLook {
                 tone: ButtonTone::Destructive,
                 motion: view.buttons.motion(ButtonKey::InspectQuit),
-                focused: false,
+                focused: view.focused
+                    && !quit_dimmed
+                    && view.keyboard_focus == Some(Hit::InspectQuit),
                 dimmed: quit_dimmed,
             },
             view.appearance.glass,
@@ -1501,7 +1485,7 @@ impl Scene {
             GlassButtonLook {
                 tone: ButtonTone::Prominent,
                 motion: view.buttons.motion(ButtonKey::InspectClose),
-                focused: false,
+                focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                 dimmed: false,
             },
             view.appearance.glass,
