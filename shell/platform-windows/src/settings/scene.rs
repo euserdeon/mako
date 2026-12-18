@@ -8,11 +8,13 @@ use mako_ui::geom::{RectF, inflate, pill_overlap};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::button::{ButtonLook as PushButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{
+    ButtonPhysics, ButtonTone, GlassButtonLook, draw_glass_label_button,
+};
 use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
 pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::segmented::{Segment, draw_segmented_sized};
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented_sized};
 pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
 use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
@@ -86,6 +88,10 @@ pub(super) struct View {
     pub backdrop_luma: Option<f32>,
     /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
     pub scrollbar_alpha: f32,
+    /// Liquid Glass button & preset hover/press spring physics.
+    pub buttons: ButtonPhysics<Control>,
+    /// Liquid Glass gliding pill snapshot for the Appearance glass presets segmented control.
+    pub preset_pill: Option<PillMotion>,
 }
 
 /// Spring-driven state of the switch being pressed, dragged or flipped.
@@ -1182,49 +1188,48 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        let pad = 12.0 * s;
+        let pad = 18.0 * s;
         if canvas.is_visible(inflate(layout.preset_track, pad)) {
-            let segments: Vec<Segment<'_>> = layout
+            let segments: Vec<GlassSegment<'_>> = layout
                 .presets
                 .iter()
                 .filter_map(|&(control, rect)| match control {
-                    Control::Preset(preset) => Some(Segment {
+                    Control::Preset(preset) => Some(GlassSegment {
                         rect,
                         label: preset.label(self.strings),
-                        selected: preset.apply(view.appearance.glass) == view.appearance.glass,
-                        hovered: view.hovered == Some(control),
+                        hover: view.buttons.motion(control).hover,
                         focused: view.focused && view.keyboard_focus == Some(control),
                         dimmed: false,
                     }),
                     _ => None,
                 })
                 .collect();
-            draw_segmented_sized(
+            draw_glass_segmented_sized(
                 canvas,
                 &mut self.text,
                 layout.preset_track,
                 &segments,
+                view.preset_pill,
                 11.0,
+                view.appearance.glass,
                 palette,
                 s,
             );
         }
         for &(control, rect) in &layout.presets {
             if control == Control::Reset && canvas.is_visible(inflate(rect, pad)) {
-                let hovered = view.hovered == Some(control);
-                let pressed = view.pressed == Some(control) && hovered;
                 let focused = view.focused && view.keyboard_focus == Some(control);
-                draw_button(
+                draw_glass_label_button(
                     canvas,
                     &mut self.text,
                     rect,
+                    rect.height * 0.5,
                     self.strings.reset,
-                    ButtonVariant::Secondary,
-                    PushButtonLook {
-                        hovered,
-                        pressed,
+                    GlassButtonLook {
+                        tone: ButtonTone::Plain,
+                        motion: view.buttons.motion(control),
                         focused,
-                        disabled: false,
+                        dimmed: false,
                     },
                     view.appearance.glass,
                     palette,
@@ -1537,20 +1542,18 @@ impl Scene {
             );
         }
         for &(control, label, rect) in &row.buttons {
-            let hovered = view.hovered == Some(control);
-            let pressed = view.pressed == Some(control) && hovered;
             let focused = view.focused && view.keyboard_focus == Some(control);
-            draw_button(
+            draw_glass_label_button(
                 canvas,
                 &mut self.text,
                 rect,
+                rect.height * 0.5,
                 label,
-                ButtonVariant::Secondary,
-                PushButtonLook {
-                    hovered,
-                    pressed,
+                GlassButtonLook {
+                    tone: ButtonTone::Plain,
+                    motion: view.buttons.motion(control),
                     focused,
-                    disabled: false,
+                    dimmed: false,
                 },
                 view.appearance.glass,
                 palette,

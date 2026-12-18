@@ -22,6 +22,8 @@ use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKi
 use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::motion::SmoothScroller;
+use mako_ui::widgets::button::ButtonPhysics;
+use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{
@@ -479,6 +481,8 @@ struct SettingsApp {
     switch: SwitchPhysics,
     /// The sidebar's gliding selection and hover pills.
     sidebar: SidebarPhysics,
+    /// Gliding Liquid Glass selection pill for the Appearance glass presets segmented control.
+    preset_pill: PillGlide<Control>,
     /// Pointer is hovering the sidebar search text region (shows `WinCursor::Text`).
     pointer_in_search: bool,
     /// `true` in the live app, `false` in unit tests so tests never touch Registry or file dialogs.
@@ -554,6 +558,7 @@ impl SettingsApp {
             knob: KnobPhysics::default(),
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
+            preset_pill: PillGlide::default(),
             pointer_in_search: false,
             os_side_effects: false,
             config_path: PathBuf::new(),
@@ -570,6 +575,7 @@ impl SettingsApp {
         };
         app.sync_scroller_bounds();
         app.fit_popups();
+        app.sync_preset_pill();
         app
     }
 
@@ -604,6 +610,7 @@ impl SettingsApp {
                 self.mark_changed_rows(&before);
                 self.mark_list();
             }
+            self.sync_preset_pill();
         }
     }
 
@@ -708,22 +715,67 @@ impl SettingsApp {
             .mark(RectF::new(group.x, group.y, group.width, group.height));
     }
 
-    /// A part of the pane, with room for the rings, shadows and lenses around it.
-    fn mark_in_pane(&mut self, rect: RectF) {
-        let around = inflate(rect, 12.0 * self.layout.scale);
+    fn mark_in_pane_padded(&mut self, rect: RectF, pad_dip: f32) {
+        let around = inflate(rect, pad_dip * self.layout.scale);
         let x = around.x.max(self.layout.pane.x);
         self.damage
             .mark(RectF::new(x, around.y, around.right() - x, around.height));
     }
 
+    /// A part of the pane, with room for the rings, shadows and lenses around it.
+    fn mark_in_pane(&mut self, rect: RectF) {
+        self.mark_in_pane_padded(rect, 12.0);
+    }
+
     fn mark_control(&mut self, control: Option<Control>) {
+        if matches!(control, Some(Control::Preset(_))) {
+            self.mark_in_pane_padded(self.layout.preset_track, 16.0);
+            return;
+        }
         let place = self
             .layout
             .controls
             .iter()
             .find(|(id, _)| Some(*id) == control);
-        if let Some(&(_, rect)) = place {
-            self.mark_in_pane(rect);
+        if let Some(&(id, rect)) = place {
+            let pad = if self.is_glass_button(id) { 18.0 } else { 12.0 };
+            self.mark_in_pane_padded(rect, pad);
+        }
+    }
+
+    fn is_glass_button(&self, control: Control) -> bool {
+        control == Control::Reset
+            || self
+                .layout
+                .actions
+                .iter()
+                .any(|row| row.buttons.iter().any(|&(c, _, _)| c == control))
+    }
+
+    fn is_button_or_preset(&self, control: Control) -> bool {
+        matches!(control, Control::Preset(_)) || self.is_glass_button(control)
+    }
+
+    fn sync_preset_pill(&mut self) {
+        let active = self.layout.presets.iter().find_map(|&(control, rect)| {
+            if let Control::Preset(preset) = control
+                && preset.apply(self.view.appearance.glass) == self.view.appearance.glass
+            {
+                Some((control, rect))
+            } else {
+                None
+            }
+        });
+        match active {
+            Some((control, rect)) => self.preset_pill.aim(control, rect),
+            None => self.preset_pill = PillGlide::default(),
+        }
+        let motion = self.preset_pill.motion();
+        if self.view.preset_pill != motion {
+            self.view.preset_pill = motion;
+            if self.layout.preset_track.width > 0.0 {
+                self.mark_in_pane(self.layout.preset_track);
+            }
         }
     }
 
@@ -1508,10 +1560,13 @@ impl SettingsApp {
         self.view.switch_motion = None;
         self.knob = KnobPhysics::default();
         self.switch = SwitchPhysics::default();
+        self.view.buttons = ButtonPhysics::default();
+        self.preset_pill = PillGlide::default();
         // Put in order anew.
         self.window_apps.clear();
         self.refresh_window_apps();
         self.update_layout(scroll);
+        self.sync_preset_pill();
         self.scroller.jump_to(self.layout.scroll);
         self.scroller.scrollbar_alpha = 0.0;
         self.view.scrollbar_alpha = 0.0;
@@ -1533,8 +1588,10 @@ impl SettingsApp {
 
     /// The pointer is over `control`, or over nothing.
     fn set_hovered(&mut self, control: Option<Control>) {
+        let hover_btn = control.filter(|&c| self.is_button_or_preset(c));
+        let btn_changed = self.view.buttons.set_hovered(hover_btn);
         let before = std::mem::replace(&mut self.view.hovered, control);
-        if before != control {
+        if before != control || btn_changed {
             self.mark_control(before);
             self.mark_control(control);
         }
@@ -1609,6 +1666,7 @@ impl SettingsApp {
         );
         self.sync_scroller_bounds();
         self.fit_popups();
+        self.sync_preset_pill();
     }
 
     fn fit_popups(&mut self) {
@@ -1698,6 +1756,20 @@ impl SettingsApp {
                 self.view.list = None;
             }
         }
+        if self.view.buttons.is_moving() {
+            let keys: Vec<Control> = self.view.buttons.moving().collect();
+            self.view.buttons.step(now);
+            for key in keys {
+                self.mark_control(Some(key));
+            }
+        }
+        if self.preset_pill.is_moving() {
+            self.preset_pill.step(now);
+            self.view.preset_pill = self.preset_pill.motion();
+            if self.layout.preset_track.width > 0.0 {
+                self.mark_in_pane(self.layout.preset_track);
+            }
+        }
         if self.scroller.is_animating() {
             let dt = self
                 .scroll_tick
@@ -1728,6 +1800,8 @@ impl SettingsApp {
             && (self.knob.is_moving()
                 || self.switch.is_moving()
                 || self.sidebar.is_moving(&self.layout)
+                || self.view.buttons.is_moving()
+                || self.preset_pill.is_moving()
                 || self.lights_anim.is_animating()
                 || self.scroller.is_animating()
                 || self.view.list.as_ref().is_some_and(|list| list.is_moving())
@@ -1822,6 +1896,19 @@ impl SettingsApp {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         let mut glass = vec![self.header()];
+        if self.layout.preset_track.width > 0.0 {
+            glass.push(inflate(self.layout.preset_track, 16.0 * self.layout.scale));
+        }
+        for &(control, rect) in &self.layout.presets {
+            if control == Control::Reset {
+                glass.push(inflate(rect, 18.0 * self.layout.scale));
+            }
+        }
+        for row in &self.layout.actions {
+            for &(_, _, rect) in &row.buttons {
+                glass.push(inflate(rect, 18.0 * self.layout.scale));
+            }
+        }
         glass.extend(self.view.list.as_ref().map(|list| {
             let (region, pane) = (list.region(), self.layout.pane);
             let x = region.x.max(pane.x);
@@ -2004,6 +2091,16 @@ impl AppWindowHandler for SettingsApp {
                 let nav = self.layout.nav_at(x, y);
                 self.set_nav_pointer(nav, nav.filter(|&button| self.view.nav.enabled(button)));
                 self.pressed = self.layout.hit(x, y);
+                let press_btn = self.pressed.filter(|&c| self.is_glass_button(c));
+                if self.view.buttons.set_pressed(press_btn) {
+                    self.mark_control(press_btn);
+                }
+                if self
+                    .preset_pill
+                    .set_held(matches!(self.pressed, Some(Control::Preset(_))))
+                {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if self.view.pressed != self.pressed {
                     let prev = std::mem::replace(&mut self.view.pressed, self.pressed);
                     self.mark_control(prev);
@@ -2098,6 +2195,12 @@ impl AppWindowHandler for SettingsApp {
                     }
                 }
                 self.pressed = None;
+                if self.view.buttons.set_pressed(None) {
+                    self.mark_control(self.view.pressed);
+                }
+                if self.preset_pill.set_held(false) {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if let Some(prev) = self.view.pressed.take() {
                     self.mark_control(Some(prev));
                 }
@@ -2109,6 +2212,12 @@ impl AppWindowHandler for SettingsApp {
                 }
                 self.drag = None;
                 self.pressed = None;
+                if self.view.buttons.set_pressed(None) {
+                    self.mark_control(self.view.pressed);
+                }
+                if self.preset_pill.set_held(false) {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if let Some(prev) = self.view.pressed.take() {
                     self.mark_control(Some(prev));
                 }
@@ -2192,6 +2301,10 @@ impl AppWindowHandler for SettingsApp {
                         }
                         vk::ENTER | vk::SPACE => {
                             if let Some(control) = self.view.keyboard_focus {
+                                if self.is_glass_button(control) {
+                                    self.view.buttons.kick(control);
+                                    self.mark_control(Some(control));
+                                }
                                 self.activate(control);
                             }
                         }
