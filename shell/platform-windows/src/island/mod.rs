@@ -60,7 +60,7 @@ use windows::core::{PCWSTR, w};
 use crate::alerts::AlertLook;
 use crate::clipboard::ClipboardFeed;
 use crate::dcomp::DCompContext;
-use crate::dock_capture::CaptureSource;
+use crate::dock_capture::{CaptureSource, LeftOut};
 use crate::dock_edge::{full_screen_window, windows_cover};
 use crate::elevation::{is_elevated, spawn_as_user};
 use crate::launcher::docks::bars_on;
@@ -466,6 +466,9 @@ impl Drop for OwnWindow {
 struct Drawn {
     // Lets go of the window before it goes.
     shader: MenuShader,
+    /// Black, it is no part of what the menu bar's glass is seen through, which would be drawn for
+    /// each bar of the music otherwise.
+    _unseen: Option<LeftOut>,
     glass: bool,
     rect: ScreenRect,
     overlay: Vec<u32>,
@@ -476,7 +479,13 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn new(ctx: &DCompContext, rect: ScreenRect, glass: Option<&CaptureSource>) -> Option<Self> {
+    /// `capture` is the Dock's, and `look` whether the island is seen through as it is.
+    fn new(
+        ctx: &DCompContext,
+        rect: ScreenRect,
+        capture: Option<&CaptureSource>,
+        look: IslandLook,
+    ) -> Option<Self> {
         // Only with both do clicks and the pointer go on to the apps below it.
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = OwnWindow(make_window(w!("Mako Island"), style, rect)?);
@@ -484,9 +493,11 @@ impl Drawn {
         let _ = unsafe { SetLayeredWindowAttributes(hwnd.0, COLORREF(0), 255, LWA_ALPHA) };
         // SAFETY: This thread's own window. Screen captures see it, as they do the Dock.
         let _ = unsafe { SetWindowDisplayAffinity(hwnd.0, WDA_NONE) };
-        let seen_through = glass
+        let seen_through = capture
             .filter(|source| {
-                source.uses_dwm_visual() && set_excluded_from_live_preview(hwnd.0, true)
+                look == IslandLook::Glass
+                    && source.uses_dwm_visual()
+                    && set_excluded_from_live_preview(hwnd.0, true)
             })
             .and_then(|source| MenuShader::new(ctx, hwnd.0, rect, Some(source)).ok());
         let glass = seen_through.is_some();
@@ -495,8 +506,10 @@ impl Drawn {
             Some(shader) => shader,
             None => MenuShader::opaque(ctx, hwnd.0, rect).ok()?,
         };
+        let unseen = capture.filter(|_| !glass).and_then(|source| source.leave_out(hwnd.0));
         Some(Self {
             shader,
+            _unseen: unseen,
             glass,
             rect,
             overlay: vec![0; (rect.width * rect.height) as usize],
@@ -1467,8 +1480,7 @@ impl Runtime {
                 ((WINDOW.0 * scale).round() as i32, (WINDOW.1 * scale).round() as i32);
             let left = screen.x + (screen.width - wide) / 2;
             let rect = ScreenRect::new(left, screen.y, wide, tall);
-            let glass = self.capture.as_ref().filter(|_| prefs.look == IslandLook::Glass);
-            self.drawn = Drawn::new(&self.ctx, rect, glass);
+            self.drawn = Drawn::new(&self.ctx, rect, self.capture.as_ref(), prefs.look);
             self.dirty = true;
         }
         self.facts.beat = self.beat();

@@ -73,16 +73,19 @@ float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
             // lines up with them.
             float spread = min(material.x, 4.0) * dpi;
             float3 blurred = 0.0;
-            float taken = 0.0;
-            [loop] for (int i = 0; i < 24; ++i) {
-                float2 way;
-                sincos(2.39996 * i, way.y, way.x);
-                float far = sqrt((i + 0.5) / 24.0) * 2.1;
-                float weight = exp(-0.5 * far * far);
-                blurred += sample_desktop(p + way * (far * spread)) * weight;
-                taken += weight;
+            // Where the wide blur covers it whole, nothing of this one would be seen.
+            [branch] if (material.w < 1.0) {
+                float taken = 0.0;
+                [unroll] for (int i = 0; i < 24; ++i) {
+                    float2 way;
+                    sincos(2.39996 * i, way.y, way.x);
+                    float far = sqrt((i + 0.5) / 24.0) * 2.1;
+                    float weight = exp(-0.5 * far * far);
+                    blurred += sample_desktop(p + way * (far * spread)) * weight;
+                    taken += weight;
+                }
+                blurred /= taken;
             }
-            blurred /= taken;
             if (material.w > 0.0) {
                 float3 far_blurred = wide.SampleLevel(bilinear, desktop_place(p) * plate_fx.zw, 0.0).rgb;
                 blurred = lerp(blurred, far_blurred, material.w);

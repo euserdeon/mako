@@ -219,6 +219,26 @@ impl Constants {
     }
 }
 
+/// How far from the Dock's pill anything of its glass is drawn, in DIPs: its shadow, and the swell
+/// under the pointer, whose own shadow goes with it.
+const GLASS_AROUND: f32 = 52.0;
+
+/// The part of a canvas of `size` pixels there is any of the glass on: x, y, width and height. The
+/// window is large, for magnified icons and what lies around them, and the glass a small part of it.
+fn glass_area(constants: &Constants, size: (u32, u32)) -> [f32; 4] {
+    let (width, height) = (size.0 as f32, size.1 as f32);
+    if constants.pour_fx[2] > 0.5 {
+        // The launcher's glass may be anywhere over it.
+        return [0.0, 0.0, width, height];
+    }
+    let [x, y, half_w, half_h] = constants.pill;
+    let around = GLASS_AROUND * constants.geometry[2] + 2.0;
+    let (left, top) = ((x - half_w - around).floor(), (y - half_h - around).floor());
+    let (right, bottom) = ((x + half_w + around).ceil(), (y + half_h + around).ceil());
+    let (left, top) = (left.clamp(0.0, width), top.clamp(0.0, height));
+    [left, top, right.clamp(left, width) - left, bottom.clamp(top, height) - top]
+}
+
 struct HoverMotion {
     point: Spring2D,
     amount: Spring1D,
@@ -1398,12 +1418,18 @@ impl GpuDockGlass {
                 );
                 self.uploaded = Some(constants);
             }
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+            // The shader is run only where there is glass; its pixels keep their places.
+            let [x, y, across, down] = glass_area(&constants, (width, height));
+            let within = |x, y, across, down| D3D11_VIEWPORT {
+                TopLeftX: x,
+                TopLeftY: y,
+                Width: across,
+                Height: down,
                 MaxDepth: 1.0,
                 ..Default::default()
-            }]));
+            };
+            context.ClearRenderTargetView(target, &[0.0; 4]);
+            context.RSSetViewports(Some(&[within(x, y, across, down)]));
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             context.OMSetBlendState(None, None, 0xFFFF_FFFF);
             context.PSSetShader(&self.program.pixel, None);
@@ -1418,6 +1444,7 @@ impl GpuDockGlass {
             );
             context.Draw(3, 0);
             context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.RSSetViewports(Some(&[within(0.0, 0.0, width as f32, height as f32)]));
         }
         self.foreground.draw(context, (width, height));
         Ok(true)
@@ -1672,6 +1699,87 @@ mod tests {
             assert!(part.y <= canvas.y + 94 && part.bottom() >= canvas.y + 296);
             assert!(part.height < crop.height);
         }
+    }
+
+    /// What the Dock's glass takes the GPU: in a window as large as it has, and in as much of it as
+    /// there is anything on.
+    #[test]
+    #[ignore = "prints what the glass costs the GPU"]
+    fn what_the_dock_costs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        gpu.timing.set(true);
+        let mut blurry = DockTheme::dark();
+        blurry.glass.blur_radius = Some(30.0);
+        for (name, theme) in [("slight blur", DockTheme::dark()), ("wide blur", blurry)] {
+            for (size, now) in [
+                ((1366u32, 396u32), [341.0, 304.0, 684.0, 66.0]),
+                ((740, 122), [28.0, 28.0, 684.0, 66.0]),
+            ] {
+                let dock = crate::launcher::docks::DockGlass {
+                    now,
+                    rest: now,
+                    corner_radius: 20.0,
+                    side: crate::launcher::docks::DockSide::Bottom,
+                };
+                let desktop: Vec<u32> = (0..size.0 * size.1)
+                    .map(|i| 0xFF00_0000 | (i.wrapping_mul(2_654_435_761) >> 8))
+                    .collect();
+                let none = Pouring::default();
+                dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, 1.1);
+                let (blur, draw) = gpu.took.get();
+                println!("COST Dock, {name:<22} {:>4}x{:<4} blur {blur:6.1} us, draw {draw:6.1} us", size.0, size.1);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_docks_glass_is_drawn_off_the_part_it_is_drawn_on() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let size = (1200u32, 420u32);
+        let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+        let none = vec![0; desktop.len()];
+        let sides = [
+            (DockPosition::Bottom, [600.0, 300.0, 300.0, 33.0]),
+            (DockPosition::Left, [300.0, 210.0, 33.0, 90.0]),
+            (DockPosition::Right, [900.0, 210.0, 33.0, 90.0]),
+        ];
+        for (position, pill) in sides {
+            for mut theme in [DockTheme::dark(), DockTheme::light()] {
+                theme.glass.shadow_strength = 2.0;
+                for scale in [0.75, 1.1, 1.6] {
+                    // With the pointer on it, where it swells the most.
+                    for hover in [[0.0; 4], [0.5, 0.0, 1.0, 1.0], [0.02, 0.98, 1.0, 1.0]] {
+                        let mut constants = Constants {
+                            pill,
+                            hover,
+                            crop: [0.0, 0.0, size.0 as f32, size.1 as f32],
+                            sampling: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0],
+                            ..Constants::default()
+                        };
+                        constants.wear(&theme, 20.0, scale, false, position);
+                        let [x, y, across, down] = glass_area(&constants, size);
+                        assert!(across * down < 0.75 * (size.0 * size.1) as f32);
+                        let drawn = gpu
+                            .render_with(&program, size, &desktop, &none, None, |_| constants)
+                            .expect("the Dock's glass");
+                        assert!(drawn.iter().any(|px| *px != 0));
+                        let off = drawn.iter().enumerate().filter(|(i, px)| {
+                            let at = ((*i as u32 % size.0) as f32, (*i as u32 / size.0) as f32);
+                            let inside = at.0 >= x && at.0 < x + across && at.1 >= y && at.1 < y + down;
+                            **px != 0 && !inside
+                        });
+                        assert_eq!(off.count(), 0, "{position:?} {scale} {hover:?}");
+                    }
+                }
+            }
+        }
+        // With the launcher pouring out of it, all of it is.
+        let mut constants = Constants { pill: [600.0, 300.0, 300.0, 33.0], ..Constants::default() };
+        constants.pour_fx = [10.0, 10.0, 30.0, 0.0];
+        assert_eq!(glass_area(&constants, size), [0.0, 0.0, 1200.0, 420.0]);
     }
 
     #[test]

@@ -387,10 +387,16 @@ float3 smeared(float2 center, float2 along, float2 split) {
     }
     static const float at[8] = { 0.16, 0.49, 0.89, 1.53, -0.16, -0.49, -0.89, -1.53 };
     float3 sum = 0.0;
-    [unroll] for (int i = 0; i < 8; ++i) {
-        float2 tap = center + along * at[i];
-        sum += float3(
-            sample_blurred(tap + split).r, sample_blurred(tap).g, sample_blurred(tap - split).b);
+    [branch] if (dot(split, split) > 0.0) {
+        [unroll] for (int i = 0; i < 8; ++i) {
+            float2 tap = center + along * at[i];
+            sum += float3(sample_blurred(tap + split).r, sample_blurred(tap).g,
+                sample_blurred(tap - split).b);
+        }
+    } else {
+        [unroll] for (int j = 0; j < 8; ++j) {
+            sum += sample_blurred(center + along * at[j]);
+        }
     }
     return sum / 8.0;
 }
@@ -454,22 +460,30 @@ float hairline(float d, bool dark, float shadow) {
 // What is behind at `center`, blurred by `spread` pixels (a deviation), and `along` further that way,
 // its colours `split` apart.
 float3 softened(float2 center, float spread, float2 along, float2 split) {
-    bool prism = dot(split, split) > 0.01;
+    // Unrolled, where each tap goes and what it weighs are worked out as this is compiled.
     float3 sum = 0.0;
     float taken = 0.0;
-    [loop] for (int i = 0; i < 16; ++i) {
-        float2 way;
-        sincos(2.39996 * i, way.y, way.x);
-        float far = sqrt((i + 0.5) / 16.0) * 2.1;
-        float weight = exp(-0.5 * far * far);
-        float2 tap = center + way * (far * spread) + along * (way.x * far);
-        float3 seen = sample_desktop(tap);
-        if (prism) {
-            seen.r = sample_desktop(tap + split).r;
-            seen.b = sample_desktop(tap - split).b;
+    [branch] if (dot(split, split) > 0.01) {
+        [unroll] for (int i = 0; i < 16; ++i) {
+            float2 way;
+            sincos(2.39996 * i, way.y, way.x);
+            float far = sqrt((i + 0.5) / 16.0) * 2.1;
+            float weight = exp(-0.5 * far * far);
+            float2 tap = center + way * (far * spread) + along * (way.x * far);
+            sum += weight * float3(sample_desktop(tap + split).r, sample_desktop(tap).g,
+                sample_desktop(tap - split).b);
+            taken += weight;
         }
-        sum += seen * weight;
-        taken += weight;
+    } else {
+        [unroll] for (int j = 0; j < 16; ++j) {
+            float2 way;
+            sincos(2.39996 * j, way.y, way.x);
+            float far = sqrt((j + 0.5) / 16.0) * 2.1;
+            float weight = exp(-0.5 * far * far);
+            sum += weight
+                * sample_desktop(center + way * (far * spread) + along * (way.x * far));
+            taken += weight;
+        }
     }
     return sum / taken;
 }
@@ -549,9 +563,15 @@ float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift
             float u = depth / prism_width;
             split = (offset * dock_optics.y - normal * max(dock_optics.y - 0.18, 0.0) * 20.0 * dpi) * (1.0 - u * u);
         }
-        float3 refracted = softened(center, spread, smear * spread, split);
+        float3 refracted = 0.0;
         // Right at the edge of a large pane the blur gives way a little, so that what it bends is seen.
         float soften = max(frosted, material.z) * (1.0 - 0.22 * edge_clear * exp(-depth / 5.0));
+        // Where the wide blur covers it whole, less than half a step of this one would be seen.
+        [branch] if (soften < 0.998) {
+            refracted = softened(center, spread, smear * spread, split);
+        } else {
+            soften = 1.0;
+        }
         if (soften > 0.0) {
             refracted = lerp(refracted, smeared(center, smear * page_fx.w, split), soften);
             // Blurring greys what is many-coloured: some of its colour back.
@@ -1289,21 +1309,28 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float3 through = 0.0;
             // Where the wide blur covers it whole, nothing of this one would be seen.
             [branch] if (material.z < 1.0) {
-                bool prism = dot(split, split) > 0.01;
                 float taken = 0.0;
-                [loop] for (int i = 0; i < 32; ++i) {
-                    float2 way;
-                    sincos(2.39996 * i, way.y, way.x);
-                    float far = sqrt((i + 0.5) / 32.0) * 1.5;
-                    float weight = exp(-1.75 * far * far);
-                    float2 tap = center + (along * way.x + across * way.y) * far;
-                    float3 seen = sample_desktop(tap);
-                    if (prism) {
-                        seen.r = sample_desktop(tap + split).r;
-                        seen.b = sample_desktop(tap - split).b;
+                [branch] if (dot(split, split) > 0.01) {
+                    [unroll] for (int i = 0; i < 32; ++i) {
+                        float2 way;
+                        sincos(2.39996 * i, way.y, way.x);
+                        float far = sqrt((i + 0.5) / 32.0) * 1.5;
+                        float weight = exp(-1.75 * far * far);
+                        float2 tap = center + (along * way.x + across * way.y) * far;
+                        through += weight * float3(sample_desktop(tap + split).r,
+                            sample_desktop(tap).g, sample_desktop(tap - split).b);
+                        taken += weight;
                     }
-                    through += seen * weight;
-                    taken += weight;
+                } else {
+                    [unroll] for (int j = 0; j < 32; ++j) {
+                        float2 way;
+                        sincos(2.39996 * j, way.y, way.x);
+                        float far = sqrt((j + 0.5) / 32.0) * 1.5;
+                        float weight = exp(-1.75 * far * far);
+                        through += weight
+                            * sample_desktop(center + (along * way.x + across * way.y) * far);
+                        taken += weight;
+                    }
                 }
                 through /= taken;
             }

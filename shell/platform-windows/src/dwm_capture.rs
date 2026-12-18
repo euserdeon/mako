@@ -244,27 +244,50 @@ impl Drop for WgcSession {
     }
 }
 
-/// Copies a WGC frame into `cache`, and gives its buffer back to the pool. Only the copy is a turn:
-/// Windows draws into the pool with the same device, and with one held while the frame is closed
-/// each would wait for the other.
+/// A frame of the desktop that is read where Windows put it, kept out of its pool until it is
+/// dropped: never within a turn, as Windows draws into the pool with the same device, and with one
+/// held while the frame is closed each would wait for the other.
+struct KeptFrame {
+    frame: Direct3D11CaptureFrame,
+    srv: ID3D11ShaderResourceView,
+}
+
+impl Drop for KeptFrame {
+    fn drop(&mut self) {
+        let _ = self.frame.Close();
+    }
+}
+
+/// Has `frame` in `kept`, in place of the one before it, which goes back to the pool. A copy of the
+/// whole display for each frame would cost a GPU that shares its memory with the processor more
+/// than all the glass does.
 fn keep_frame(
     device: &ID3D11Device,
-    gpu: &Gpu,
-    cache: &mut Option<CachedDesktop>,
-    frame: &Direct3D11CaptureFrame,
+    kept: &mut Option<KeptFrame>,
+    frame: Direct3D11CaptureFrame,
 ) -> Option<ID3D11ShaderResourceView> {
-    let copied = (|| {
+    let view = (|| {
         let access = frame.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?;
-        // SAFETY: The surface of a WGC frame is a D3D11 texture.
-        let tex = unsafe { access.GetInterface::<ID3D11Texture2D>() }.ok()?;
-        let (cached_tex, cached_srv) = ensure_vram_copy(device, cache, &tex)?;
-        // SAFETY: Pure GPU VRAM copy before `Close` returns the WGC buffer.
-        unsafe { gpu.turn().CopyResource(&cached_tex, &tex) };
-        Some(cached_srv)
+        let mut srv = None;
+        // SAFETY: The surface of a WGC frame is a D3D11 texture of this device, to be read by shaders.
+        unsafe {
+            let texture = access.GetInterface::<ID3D11Texture2D>().ok()?;
+            device.CreateShaderResourceView(&texture, None, Some(&mut srv)).ok()?;
+        }
+        srv
     })();
-    let _ = frame.Close();
-    copied
+    let Some(srv) = view else {
+        let _ = frame.Close();
+        return None;
+    };
+    *kept = Some(KeptFrame { frame, srv: srv.clone() });
+    Some(srv)
 }
+
+/// The frames of a capture's pool: the last complete one, and one for Windows to draw the next into,
+/// which is parked, or held while the visual is rebuilt. With all three out of it, as a slow crop may
+/// have them for a moment, the next frame waits; a fourth would stay there for good, 8 MB.
+const POOL_FRAMES: i32 = 3;
 
 unsafe extern "system" fn host_wnd_proc(
     hwnd: HWND,
@@ -314,59 +337,6 @@ fn create_host_window(api: &DwmPrivateApi) -> Result<OwnedHwnd, String> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(OwnedHwnd(hwnd))
     }
-}
-
-struct CachedDesktop {
-    width: u32,
-    height: u32,
-    texture: ID3D11Texture2D,
-    srv: ID3D11ShaderResourceView,
-}
-
-fn ensure_vram_copy(
-    device: &ID3D11Device,
-    cache: &mut Option<CachedDesktop>,
-    src: &ID3D11Texture2D,
-) -> Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: Reads texture descriptor of the WGC GPU surface.
-    unsafe { src.GetDesc(&mut desc) };
-    let needs_alloc = cache
-        .as_ref()
-        .is_none_or(|c| c.width != desc.Width || c.height != desc.Height);
-    if needs_alloc {
-        let mut tex = None;
-        let mut srv = None;
-        let dst_desc = D3D11_TEXTURE2D_DESC {
-            Width: desc.Width,
-            Height: desc.Height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: desc.Format,
-            SampleDesc: desc.SampleDesc,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        // SAFETY: Pure GPU VRAM texture (zero CPU access flags, zero readback) bound as SRV.
-        unsafe {
-            device
-                .CreateTexture2D(&dst_desc, None, Some(&mut tex))
-                .ok()?;
-            let tex = tex?;
-            device
-                .CreateShaderResourceView(&tex, None, Some(&mut srv))
-                .ok()?;
-            *cache = Some(CachedDesktop {
-                width: desc.Width,
-                height: desc.Height,
-                texture: tex,
-                srv: srv?,
-            });
-        }
-    }
-    cache.as_ref().map(|c| (c.texture.clone(), c.srv.clone()))
 }
 
 pub(crate) struct WallpaperGpuTexture {
@@ -930,9 +900,8 @@ impl Rest {
     }
 }
 
-/// How long what nobody uses any more is kept: the crops of a menu that closed, for the next one,
-/// and the texture that frames are held in while the visual is rebuilt. A launcher over a whole
-/// display leaves 19 MB behind.
+/// How long what nobody uses any more is kept: the crops of a menu that closed, for the next one. A
+/// launcher over a whole display leaves 19 MB behind.
 const SPARE_FOR: Duration = Duration::from_secs(5);
 
 /// How long a dragged window stays in its own layer after it was let go and has stopped: its frame
@@ -1433,7 +1402,7 @@ pub(crate) fn dwm_capture_loop(
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
     let mut wallpaper_ready_for: Option<ScreenRect> = None;
     let mut last_refresh_at: Option<Instant> = None;
-    let mut last_desktop: Option<CachedDesktop> = None;
+    let mut last_desktop: Option<KeptFrame> = None;
     let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
     // When each crop was last looked at, for which client, and whether the desktop changed since.
     let mut clocks: [LaneClock; MAX_CAPTURE_CLIENTS] = Default::default();
@@ -1466,12 +1435,12 @@ pub(crate) fn dwm_capture_loop(
     let mut host_since: Option<Instant> = Some(Instant::now());
     let mut msg = MSG::default();
     // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
-    // received inside it. Held frames are copied into their own texture, so `last_desktop`
-    // keeps the last complete frame: a crop requested meanwhile (a menu opening as the previous
+    // received inside it. Held frames are kept apart, so `last_desktop`
+    // stays the last complete frame: a crop requested meanwhile (a menu opening as the previous
     // one closes) is seeded from it at once instead of waiting for the window to close.
     let mut settle_until: Option<Instant> = None;
     let mut held: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
-    let mut held_desktop: Option<CachedDesktop> = None;
+    let mut held_desktop: Option<KeptFrame> = None;
     // The windows as the visual was built with them, front to back. Windows tells that an app is in
     // front some milliseconds before its window is (up to 144 were seen), so a visual built on that word
     // may have it behind still: it is then built again (`catch_up`), a few times in a row at most.
@@ -1548,8 +1517,8 @@ pub(crate) fn dwm_capture_loop(
 
         if rests_unused && wgc.is_some() && requests.iter().all(Option::is_none) {
             // Nobody looks: no capture, and none of its frames kept. The next crop starts it anew.
-            (parked, wgc) = (None, None);
             (last_desktop, held_desktop) = (None, None);
+            (parked, wgc) = (None, None);
             (held, settle_until) = (None, None);
             (lifted, front) = (None, None);
             lanes = std::array::from_fn(|_| CropLane::default());
@@ -1563,9 +1532,6 @@ pub(crate) fn dwm_capture_loop(
         }
         if spare_until.is_some_and(|until| Instant::now() >= until) {
             spare_until = None;
-            if settle_until.is_none() {
-                held_desktop = None;
-            }
             if feed.is_none() && lingering.is_none() {
                 opened_feeds.clear();
             }
@@ -1576,8 +1542,7 @@ pub(crate) fn dwm_capture_loop(
                 }
             }
         } else if spare_until.is_none()
-            && (held_desktop.is_some()
-                || (!opened_feeds.is_empty() && feed.is_none() && lingering.is_none())
+            && ((!opened_feeds.is_empty() && feed.is_none() && lingering.is_none())
                 || lanes.iter().zip(&requests).any(|(lane, used)| used.is_none() && !lane.is_empty()))
         {
             spare_until = Some(Instant::now() + SPARE_FOR);
@@ -1842,7 +1807,7 @@ pub(crate) fn dwm_capture_loop(
                         // may not be.
                         if settle_until.is_none_or(|until| now >= until)
                             && let Some(frame) = parked.take()
-                            && keep_frame(&device, &gpu, &mut last_desktop, &frame).is_some()
+                            && keep_frame(&device, &mut last_desktop, frame).is_some()
                         {
                             clocks.iter_mut().for_each(|clock| clock.behind = true);
                         }
@@ -1856,11 +1821,12 @@ pub(crate) fn dwm_capture_loop(
             }
 
             if need_new_session {
+                // The frames before the pool they are of.
                 parked = None;
-                wgc = None;
                 last_desktop = None;
                 held = None;
                 held_desktop = None;
+                wgc = None;
                 settle_until = None;
                 for lane in &mut lanes {
                     lane.clear_copied();
@@ -1872,8 +1838,7 @@ pub(crate) fn dwm_capture_loop(
                     && let Ok(pool) = Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        // One may be parked: two are left for what comes after it.
-                        3,
+                        POOL_FRAMES,
                         item_size,
                     )
                     && let Ok(session) = pool.CreateCaptureSession(&item)
@@ -1918,7 +1883,7 @@ pub(crate) fn dwm_capture_loop(
         }
 
         // Consume latest WGC frame (only when desktop content actually changed -> 0% GPU in idle).
-        // Always copy into our owned VRAM `cached` texture BEFORE closing the WGC frame so
+        // It is read where it is and closed only once the next takes its place (`KeptFrame`), so
         // `lanes[slot].update_composited` never reads from a pool buffer after `frame.Close()`.
         // While no crop is due the frame stays parked instead, untouched.
         let mut fresh_desktop: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
@@ -1950,7 +1915,7 @@ pub(crate) fn dwm_capture_loop(
                 } else {
                     &mut last_desktop
                 };
-                if let Some(cached_srv) = keep_frame(&device, &gpu, cache, &frame) {
+                if let Some(cached_srv) = keep_frame(&device, cache, frame) {
                     if settling {
                         held = Some((session.bounds, cached_srv));
                         held_anew = true;
@@ -1966,11 +1931,12 @@ pub(crate) fn dwm_capture_loop(
         let settled = settle_until.is_some_and(|until| Instant::now() >= until);
         if settled {
             settle_until = None;
+            let whole = held_desktop.take();
             if let Some(newest) = held.take() {
                 glass_trace(format_args!("settled frame published"));
                 fresh_desktop = Some(newest);
                 // The settled frame is now the last complete one.
-                std::mem::swap(&mut last_desktop, &mut held_desktop);
+                last_desktop = whole;
             }
         }
         // Looked at once the visual is whole and as the overlay goes, when the crops show it.
@@ -2450,20 +2416,26 @@ mod tests {
         };
         let dock = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).expect("a capture");
         dock.request(ScreenRect::new(x, y, 64, 64), (64, 64));
-        pump(1500);
+        let opened = || {
+            let launcher = dock.source().subscribe(HWND::default()).expect("a place");
+            let all = ScreenRect::new(x, y, 1280, 720);
+            launcher.request(all, (1280, 720));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while launcher.with_frame(true, |frame| frame.is_some()) != Some(true) {
+                assert!(Instant::now() < deadline, "its first picture came");
+                pump(20);
+            }
+            let open = used();
+            drop(launcher);
+            pump(SPARE_FOR.as_millis() as u64 * 2 + 500);
+            open
+        };
+        // The frames of the capture's own pool, which Windows makes as they are needed, are there
+        // once one menu has been: they stay as long as it does.
+        opened();
         let before = used();
-        let launcher = dock.source().subscribe(HWND::default()).expect("a place");
-        let all = ScreenRect::new(x, y, 1280, 720);
-        launcher.request(all, (1280, 720));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while launcher.with_frame(true, |frame| frame.is_some()) != Some(true) {
-            assert!(Instant::now() < deadline, "its first picture came");
-            pump(20);
-        }
-        let open = used();
+        let open = opened();
         assert!(open > before + 4 * 1024 * 1024, "{before} and {open}");
-        drop(launcher);
-        pump(SPARE_FOR.as_millis() as u64 * 2 + 500);
         let after = used();
         assert!(after < before + 1024 * 1024, "{before}, open {open}, then {after}");
     }
@@ -3777,6 +3749,7 @@ mod tests {
         let dock = window(w!("MakoBenchDock"), WS_EX_NOREDIRECTIONBITMAP, canvas);
         let ctx = DCompContext::new().unwrap();
         let mut glass = GpuDockGlass::new(&ctx, dock.0, dock.0, canvas).unwrap();
+        let source = glass.capture_source().unwrap();
         let theme = shell_core::DockTheme::dark();
         let overlay = GpuDockOverlay { icons: &[], separators: &[] };
         let mut draws_in = |at: (i32, i32), secs: u64| {
@@ -3812,10 +3785,75 @@ mod tests {
             }
             drawn / (secs as u32 - 2)
         };
-        let (beside, behind) = (draws_in(beside, secs), draws_in(behind, secs));
-        println!("draws a second: {beside} beside it, {behind} behind it");
+        let (beside, seen) = (draws_in(beside, secs), draws_in(behind, secs));
+        let _left_out = source.leave_out(moving.0).expect("left out");
+        let unseen = draws_in(behind, secs);
+        println!("draws a second: {beside} beside it, {seen} behind it, {unseen} left out");
         assert_eq!(beside, 0, "drawn for what is beside it");
-        assert!(behind >= 30, "{behind} a second for what is behind it");
+        assert!(seen >= 30, "{seen} a second for what is behind it");
+        assert_eq!(unseen, 0, "drawn for a window left out");
+    }
+
+    #[test]
+    #[ignore = "prints what the capture costs the GPU"]
+    fn what_a_frame_of_the_desktop_costs() {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BOX};
+        let gpu = crate::glass_menu::gpu::tests::HeadlessMenuGpu::new().expect("a device");
+        let (device, context) = (gpu.device(), gpu.context());
+        let (w, h) = (1920u32, 1080u32);
+        let texture = |w, h| {
+            let mut made = None;
+            // SAFETY: A texture of this device, described in full.
+            unsafe {
+                device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut made),
+                )
+            }
+            .expect("a texture");
+            made.expect("a texture")
+        };
+        let (from, to) = (texture(w, h), texture(w, h));
+        // SAFETY: Textures of one device and size; the parts lie within both.
+        let whole = gpu.time(|_| unsafe { context.CopyResource(&to, &from) });
+        println!("COST copy of {w}x{h:<24} {whole:6.1} us");
+        for (name, top, tall) in [("menu bar", 0u32, 28u32), ("Dock's strip", 960, 110)] {
+            let part = D3D11_BOX { left: 0, top, front: 0, right: w, bottom: top + tall, back: 1 };
+            let took = gpu.time(|_| unsafe {
+                context.CopySubresourceRegion(&to, 0, 0, top, 0, &from, 0, Some(&part));
+            });
+            println!("COST copy of the {name:<22} {took:6.1} us");
+        }
+        let compositor = WallpaperCompositor::new(device).expect("the compositor");
+        let wallpaper = create_immutable_bgra_srv(device, w, h, &vec![0xFF_204080; (w * h) as usize])
+            .expect("a wallpaper");
+        let (mut seen, mut target) = (None, None);
+        let crop = texture(w, 110);
+        // SAFETY: Views of the textures above.
+        unsafe {
+            device.CreateShaderResourceView(&from, None, Some(&mut seen)).expect("a view");
+            device.CreateRenderTargetView(&crop, None, Some(&mut target)).expect("a target");
+        }
+        let (seen, target) = (seen.expect("a view"), target.expect("a target"));
+        for tall in [28, 110] {
+            let took = gpu.time(|_| {
+                compositor
+                    .composite(context, &target, &seen, &wallpaper, (0, 0), (w, tall), None)
+                    .expect("drawn");
+            });
+            println!("COST crop of {w}x{tall:<24} {took:6.1} us");
+        }
     }
 
     /// What Finder's menus wait for: the capture starts once, rests with no crop asked for, and

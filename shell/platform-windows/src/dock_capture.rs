@@ -1101,7 +1101,18 @@ impl CaptureSource {
             generation,
         })
     }
+
+    /// Leaves `hwnd` out of the capture for as long as the answer is kept: a window of Mako's with
+    /// no glass of its own that lies over some. Seen through that glass, each of its frames would
+    /// have the glass drawn as well. `None`: this capture leaves no window out.
+    pub(crate) fn leave_out(&self, hwnd: HWND) -> Option<LeftOut> {
+        // Who looks through the capture is never in it, and this one asks for no crop.
+        self.uses_dwm_visual().then(|| self.subscribe(hwnd))?.map(LeftOut)
+    }
 }
+
+/// A window left out of the capture (`CaptureSource::leave_out`) until this is dropped.
+pub(crate) struct LeftOut(#[allow(dead_code)] DockCapture);
 
 /// The captures behind the shell's glass, one for each display that has any, the main Dock's
 /// first. The main Dock keeps the list; the window tracker has them all take in what opened or
@@ -2035,6 +2046,34 @@ mod tests {
         assert_eq!(state.dragged, None);
         state.take_at_rest(now + WINDOWS_COME_TO_REST);
         assert_ne!(state.refresh_epoch, epoch, "a snap at the end is taken in too");
+    }
+
+    #[test]
+    fn a_window_left_out_asks_for_nothing_and_is_back_once_let_go() {
+        let source = |backend| {
+            CaptureSource(Arc::new(CaptureWorker {
+                shared: Arc::new(Shared {
+                    state: Mutex::new(State::new(HWND::default())),
+                    wake: Condvar::new(),
+                    wake_event: None,
+                }),
+                backend,
+                worker: None,
+            }))
+        };
+        let seen = source(CaptureBackend::DwmVisual);
+        let window = HWND(0x77 as *mut c_void);
+        let out = |source: &CaptureSource| {
+            let state = source.0.shared.state.lock().unwrap();
+            assert!(state.requests().iter().all(Option::is_none), "it has no crop");
+            state.client_hwnds().contains(&Some(0x77))
+        };
+        assert!(!out(&seen));
+        let left_out = seen.leave_out(window).expect("left out");
+        assert!(out(&seen));
+        drop(left_out);
+        assert!(!out(&seen), "seen again");
+        assert!(source(CaptureBackend::DxgiDuplication).leave_out(window).is_none());
     }
 
     #[test]

@@ -1657,6 +1657,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the menu bar's glass and the island take the GPU, as large as they are on a display of
+    /// 1920 pixels.
+    #[test]
+    #[ignore = "prints what the glass costs the GPU"]
+    fn what_the_bar_and_the_island_cost() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        gpu.timing.set(true);
+        let theme = DockTheme::dark();
+        let picture = |size: (u32, u32)| -> Vec<u32> {
+            (0..size.0 * size.1).map(|i| 0xFF00_0000 | (i.wrapping_mul(2_654_435_761) >> 8)).collect()
+        };
+        let show = |name: &str, size: (u32, u32), material: MenuMaterial| {
+            let desktop = picture(size);
+            let _ = gpu.render(size, &desktop, &vec![0; desktop.len()], material).expect("drawn");
+            let (blur, draw) = gpu.took.get();
+            println!("COST {name:<28} {:>4}x{:<4} blur {blur:6.1} us, draw {draw:6.1} us", size.0, size.1);
+        };
+        let bar = |frost: f32| {
+            let size = (1920u32, 28u32);
+            let half = Vec2::new(1000.0, 60.0);
+            let body = GlassShape::rounded(Vec2::new(960.0, 28.0 - half.y), half, 0.0, 2.0);
+            let none = [0.0; 4];
+            let palette = MenuPalette::for_dock_theme(&theme);
+            let mut material =
+                MenuMaterial::new(body, none, none, none, none, [0.0; 2], 1.0, &theme, &palette)
+                    .with_dock_pill(&theme, 1.0)
+                    .with_tone(1.0, 4.0, 1.0, 0.0);
+            material.material[2] = frost;
+            material.page_fx[3] = 10.0;
+            (size, material)
+        };
+        for (name, frost) in [("menu bar, slight blur", 0.0), ("menu bar, wide blur", 1.0)] {
+            let (size, material) = bar(frost);
+            show(name, size, material);
+        }
+        let half = Vec2::new(82.0, 55.0);
+        let body = GlassShape::rounded(Vec2::new(288.0, 30.0 - half.y), half, 15.0, 4.0);
+        for (name, black) in [("island, glass", false), ("island, black", true)] {
+            let words = GlassText { light: true, shade: 1.0, busy: 1.0, moving: false };
+            let mut material =
+                MenuMaterial::island(body, 6.0, [288.0, 0.0, 0.0], 1.0, &theme, 1.0, black);
+            if !black {
+                material = material.with_text(words, &theme);
+            }
+            show(name, (576, 360), material);
+        }
+    }
+
     /// `desktop` with stripes over all of it but `part`.
     pub(crate) fn striped_but_for(desktop: &[u32], width: u32, part: ScreenRect) -> Vec<u32> {
         let place = |i: usize| (i as i32 % width as i32, i as i32 / width as i32);
@@ -1733,11 +1781,19 @@ pub(crate) mod tests {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         program: Program,
+        /// What the last picture took the GPU while `timing`, in microseconds: its blur, and the
+        /// rest.
+        pub(crate) took: std::cell::Cell<(f64, f64)>,
+        pub(crate) timing: std::cell::Cell<bool>,
     }
 
     impl HeadlessMenuGpu {
         pub(crate) fn device(&self) -> &ID3D11Device {
             &self.device
+        }
+
+        pub(crate) fn context(&self) -> &ID3D11DeviceContext {
+            &self.context
         }
 
         pub(crate) fn new() -> Result<Self> {
@@ -1780,7 +1836,57 @@ pub(crate) mod tests {
                 device,
                 context,
                 program,
+                took: Default::default(),
+                timing: Default::default(),
             })
+        }
+
+        /// What `draw` takes the GPU, in microseconds: the median of some runs of a hundred each.
+        pub(crate) fn time(&self, draw: impl Fn(u32)) -> f64 {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+                D3D11_QUERY_TIMESTAMP_DISJOINT, ID3D11Query,
+            };
+            const DRAWS: u32 = 100;
+            let query = |kind| {
+                let mut made: Option<ID3D11Query> = None;
+                // SAFETY: A query of this device, described in full.
+                unsafe {
+                    let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+                    self.device.CreateQuery(&desc, Some(&mut made)).expect("a query");
+                }
+                made.expect("a query")
+            };
+            let run = |round: u32| {
+                let whole = query(D3D11_QUERY_TIMESTAMP_DISJOINT);
+                let (from, to) = (query(D3D11_QUERY_TIMESTAMP), query(D3D11_QUERY_TIMESTAMP));
+                // SAFETY: The test's own context; each answer is as large as its query's.
+                unsafe {
+                    self.context.Begin(&whole);
+                    self.context.End(&from);
+                    (0..DRAWS).for_each(|at| draw(round * DRAWS + at));
+                    self.context.End(&to);
+                    self.context.End(&whole);
+                    let answer = |of: &ID3D11Query, into: *mut std::ffi::c_void, size: usize| {
+                        let get = self.context.vtable().GetData;
+                        while get(self.context.as_raw(), of.as_raw(), into, size as u32, 0).0 != 0 {
+                            std::thread::yield_now();
+                        }
+                    };
+                    let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                    let (mut a, mut b) = (0u64, 0u64);
+                    answer(&whole, (&raw mut clock).cast(), size_of_val(&clock));
+                    answer(&from, (&raw mut a).cast(), 8);
+                    answer(&to, (&raw mut b).cast(), 8);
+                    (b - a) as f64 / clock.Frequency as f64 * 1e6 / f64::from(DRAWS)
+                }
+            };
+            let mut runs: Vec<f64> = (0..12).map(run).collect();
+            // The first ones have the GPU come out of its rest.
+            runs.drain(..3);
+            runs.sort_by(f64::total_cmp);
+            runs[runs.len() / 2]
         }
 
         pub(crate) fn render(
@@ -1902,6 +2008,13 @@ pub(crate) mod tests {
                 };
                 blurred = Some(blur.of(&self.context, &backdrop, deviation));
                 blur_scale = Some(blur.scale());
+                if self.timing.get() {
+                    let blur = std::cell::RefCell::new(blur);
+                    let took = self.time(|turn| {
+                        blur.borrow_mut().of(&self.context, &Backdrop { turn: turn + 2, ..backdrop }, deviation);
+                    });
+                    self.took.set((took, 0.0));
+                }
             }
             let constants = constants(blur_scale);
 
@@ -1987,6 +2100,10 @@ pub(crate) mod tests {
                     ]),
                 );
                 self.context.Draw(3, 0);
+                if self.timing.get() {
+                    let took = self.time(|_| self.context.Draw(3, 0));
+                    self.took.set((if blur.is_some() { self.took.get().0 } else { 0.0 }, took));
+                }
                 self.context
                     .PSSetShaderResources(0, Some(&[None, None, None, None]));
                 self.context.OMSetRenderTargets(None, None);
