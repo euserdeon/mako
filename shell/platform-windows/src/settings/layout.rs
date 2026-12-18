@@ -536,7 +536,7 @@ impl Control {
     }
 }
 
-use crate::app_kit::popup;
+use mako_ui::widgets::popup;
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
 pub(super) use mako_ui::widgets::switch;
 
@@ -2480,15 +2480,36 @@ impl Layout {
             .and_then(|row| row.page)
     }
 
-    /// Circular `×` clear button inside the right edge of the sidebar search capsule.
+    /// Circular `×` clear button inside the right edge of the sidebar search capsule
+    /// (matches [`mako_ui::widgets::text_field::draw_search_field`]).
     pub fn search_clear_rect(&self) -> RectF {
         let s = self.scale;
-        let sz = (18.0 * s).round();
+        let side = (self.search.height - 6.0 * s)
+            .clamp(14.0 * s, 20.0 * s)
+            .round();
         RectF::new(
-            self.search.right() - sz - (7.0 * s).round(),
-            (self.search.center_y() - sz * 0.5).round(),
-            sz,
-            sz,
+            (self.search.right() - side - 4.0 * s).round(),
+            (self.search.center_y() - side * 0.5).round(),
+            side,
+            side,
+        )
+    }
+
+    /// Editable text rectangle inside the sidebar search capsule
+    /// (matches [`mako_ui::widgets::text_field::draw_search_field`]).
+    pub fn search_text_rect(&self, has_query: bool) -> RectF {
+        let s = self.scale;
+        let text_left = self.search.x + (24.0 * s).round();
+        let text_right = if has_query {
+            self.search_clear_rect().x - 2.0 * s
+        } else {
+            self.search.right() - 8.0 * s
+        };
+        RectF::new(
+            text_left,
+            self.search.y,
+            (text_right - text_left).max(4.0),
+            self.search.height,
         )
     }
 

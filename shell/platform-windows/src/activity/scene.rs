@@ -8,11 +8,12 @@ use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::cupertino as cup;
 use mako_ui::geom::{RectF, inflate, inset_rect};
 use mako_ui::glass_surface::{GlassKeep, glass_rim};
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::text_field::{FieldStyle, TextField};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
 use shell_core::activity::{
     ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKey, ProcessKind,
     SortDirection, SystemSummary, TelemetryHistory, format_bytes, format_cell, format_count,
@@ -22,27 +23,12 @@ use shell_core::i18n::fill;
 use shell_core::{ActivityStrings, Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
-use crate::app_kit::glass_button::{
-    ButtonLook, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
+use mako_ui::widgets::button::{
+    ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
-use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 
-use super::layout::{ButtonKey, Hit, Layout, MenuRow, PopupMenu};
-
-/// Cached Cupertino alpha masks quantized by `(icon_char, pixel_side)`.
-#[derive(Default)]
-struct GlyphMaskCache {
-    masks: HashMap<(char, u32), Vec<u8>>,
-}
-
-impl GlyphMaskCache {
-    fn get(&mut self, icon: char, side: u32) -> &[u8] {
-        let side = side.clamp(8, 64);
-        self.masks
-            .entry((icon, side))
-            .or_insert_with(|| cup::mask(icon, side))
-    }
-}
+use super::layout::{ButtonKey, Hit, Layout};
 
 /// Read-only view of `ActivityApp` state passed into [`Scene::render_rect`].
 pub(super) struct RenderView<'a> {
@@ -58,6 +44,7 @@ pub(super) struct RenderView<'a> {
     pub icons: &'a HashMap<String, IconBitmap>,
     pub selected_pid: Option<u32>,
     pub hovered: Option<Hit>,
+    pub pressed: Option<Hit>,
     pub keyboard_focus: Option<Hit>,
     pub search: &'a TextField,
     pub search_focused: bool,
@@ -68,7 +55,6 @@ pub(super) struct RenderView<'a> {
     pub buttons: &'a ButtonPhysics<ButtonKey>,
     pub quit_dialog: Option<ProcessKey>,
     pub inspect_pid: Option<u32>,
-    pub popup_menu: Option<&'a PopupMenu>,
     pub sampled_once: bool,
 }
 
@@ -76,8 +62,8 @@ pub(super) struct RenderView<'a> {
 pub(super) struct Scene {
     pub(super) text: TextEngine,
     lights_cache: TrafficLightRasterCache,
-    glyphs: GlyphMaskCache,
-    menu_glass: GlassKeep,
+    glyphs: SymbolAtlas,
+    toolbar_icons: ToolbarIconAtlas,
     inspect_glass: GlassKeep,
     quit_glass: GlassKeep,
 }
@@ -87,8 +73,8 @@ impl Scene {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
-            glyphs: GlyphMaskCache::default(),
-            menu_glass: GlassKeep::default(),
+            glyphs: SymbolAtlas::default(),
+            toolbar_icons: ToolbarIconAtlas::default(),
             inspect_glass: GlassKeep::default(),
             quit_glass: GlassKeep::default(),
         }
@@ -96,14 +82,8 @@ impl Scene {
 
     /// Invalidates cached overlay glass panes when pixels behind them change.
     pub(super) fn forget_overlay_glass(&mut self) {
-        self.menu_glass.forget();
         self.inspect_glass.forget();
         self.quit_glass.forget();
-    }
-
-    /// Invalidates only the popup menu's cached glass pane.
-    pub(super) fn forget_menu_glass(&mut self) {
-        self.menu_glass.forget();
     }
 
     pub(super) fn render_rect(
@@ -159,12 +139,7 @@ impl Scene {
         if let Some(qd_layout) = layout.quit_dialog
             && let Some(ProcessKey { pid, .. }) = view.quit_dialog
         {
-            self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, dark, s);
-        }
-        if let (Some(ml), Some(pm)) = (&layout.menu, view.popup_menu)
-            && canvas.is_visible(inflate(ml.card, 28.0 * s))
-        {
-            self.draw_popup_menu(&mut canvas, ml, pm, view, &palette, dark, s);
+            self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, s);
         }
     }
 
@@ -243,22 +218,19 @@ impl Scene {
                 canvas,
                 layout.quit_btn,
                 layout.quit_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::Quit),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitBtn),
                     dimmed: !has_sel,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let quit_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
-            let mask = self.glyphs.get(cup::XMARK_OCTAGON, icon_side);
+            let quit_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
+            let mask = self.glyphs.mask(cup::XMARK_OCTAGON, icon_side);
             canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
-            if view.keyboard_focus == Some(Hit::QuitBtn) {
-                canvas.focus_ring(quit_drawn, quit_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // Inspect button
@@ -267,22 +239,19 @@ impl Scene {
                 canvas,
                 layout.inspect_btn,
                 layout.inspect_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::Inspect),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::InspectBtn),
                     dimmed: !has_sel,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let ins_ink = button_ink(ButtonTone::Plain, palette, dark, !has_sel);
-            let mask = self.glyphs.get(cup::INFO_CIRCLE, icon_side);
+            let ins_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
+            let mask = self.glyphs.mask(cup::INFO_CIRCLE, icon_side);
             canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
-            if view.keyboard_focus == Some(Hit::InspectBtn) {
-                canvas.focus_ring(ins_drawn, ins_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // More (...) button with tiny downward chevron
@@ -291,34 +260,31 @@ impl Scene {
                 canvas,
                 layout.more_btn,
                 layout.more_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::More),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::MoreBtn),
                     dimmed: false,
                 },
                 glass,
                 palette,
-                dark,
                 s,
             );
-            let more_ink = button_ink(ButtonTone::Plain, palette, dark, false);
-            let dots_mask = self.glyphs.get(cup::ELLIPSIS_CIRCLE, icon_side);
+            let more_ink = button_ink(ButtonTone::Plain, palette, false);
+            let dots_mask = self.glyphs.mask(cup::ELLIPSIS_CIRCLE, icon_side);
             canvas.blit_centered_mask(
                 dots_mask,
                 more_drawn.center_x() - 5.0 * s,
                 more_drawn.center_y(),
                 more_ink,
             );
-            let chev_mask = self.glyphs.get(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
+            let chev_mask = self.glyphs.mask(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
             canvas.blit_centered_mask(
                 chev_mask,
                 more_drawn.center_x() + 9.0 * s,
                 more_drawn.center_y() + 0.5 * s,
                 with_alpha(more_ink, 0.78),
             );
-            if view.keyboard_focus == Some(Hit::MoreBtn) {
-                canvas.focus_ring(more_drawn, more_drawn.height * 0.5, with_alpha(palette.blue, 0.75), s);
-            }
         }
 
         // Centered 5-tab Liquid Glass segmented control.
@@ -330,6 +296,8 @@ impl Scene {
                     rect,
                     label: tab.label(view.strings),
                     hover: if hovered { 1.0 } else { 0.0 },
+                    focused: view.focused && view.keyboard_focus == Some(Hit::Tab(tab)),
+                    dimmed: false,
                 });
             }
             draw_glass_segmented(
@@ -340,61 +308,29 @@ impl Scene {
                 view.tab_pill,
                 glass,
                 palette,
-                dark,
                 s,
             );
-            for (tab, rect) in layout.tabs {
-                if view.keyboard_focus == Some(Hit::Tab(tab)) {
-                    canvas.focus_ring(rect, rect.height * 0.5, with_alpha(palette.blue, 0.75), s);
-                }
-            }
         }
 
-        // Right search pill.
+        // Right search pill (unified `mako_ui::widgets::text_field::draw_search_field`).
         if canvas.is_visible(inflate(layout.search_pill, 6.0 * s)) {
-            let sr = layout.search_pill.height * 0.5;
-            canvas.fill_rounded_gradient(layout.search_pill, sr, palette.search_top, palette.search);
-            canvas.stroke_rounded_rect_specular(
-                layout.search_pill,
-                sr,
-                palette.search_rim,
-                palette.search_rim_low,
-            );
-            if view.search_focused || view.keyboard_focus == Some(Hit::SearchField) {
-                canvas.focus_ring(layout.search_pill, sr, with_alpha(palette.blue, 0.8), s);
-            }
-            let search_mask = self.glyphs.get(cup::SEARCH, (13.0 * s).round() as u32);
-            canvas.blit_centered_mask(
-                search_mask,
-                layout.search_pill.x + 14.0 * s,
-                layout.search_pill.center_y(),
-                palette.secondary,
-            );
-            let style = FieldStyle {
-                face: FontFace::Regular,
-                size_px: (Typography::CAPTION * s).round(),
-                text: palette.primary,
-                placeholder: palette.muted,
-                selection: with_alpha(palette.blue, 0.35),
-                caret: palette.blue,
-            };
-            view.search.draw(
-                &mut self.text,
+            draw_search_field(
                 canvas,
-                layout.search_text,
-                &style,
-                view.search_focused,
+                &mut self.text,
+                &mut self.toolbar_icons,
+                layout.search_pill,
+                view.search,
                 view.strings.search_placeholder,
+                SearchFieldLook {
+                    focused: view.focused
+                        && (view.search_focused || view.keyboard_focus == Some(Hit::SearchField)),
+                    clear_hovered: view.hovered == Some(Hit::SearchClear),
+                    clear_pressed: view.pressed == Some(Hit::SearchClear),
+                    dimmed: false,
+                },
+                palette,
+                s,
             );
-            if let Some(clear_rect) = layout.search_clear {
-                let clear_ink = if view.hovered == Some(Hit::SearchClear) {
-                    palette.primary
-                } else {
-                    palette.secondary
-                };
-                let clear_mask = self.glyphs.get(cup::XMARK_CIRCLE, (13.0 * s).round() as u32);
-                canvas.blit_centered_mask(clear_mask, clear_rect.center_x(), clear_rect.center_y(), clear_ink);
-            }
         }
     }
 
@@ -519,7 +455,7 @@ impl Scene {
                     SortDirection::Descending => cup::CHEVRON_DOWN,
                     SortDirection::Ascending => cup::CHEVRON_UP,
                 };
-                let mask = self.glyphs.get(icon, chev_side);
+                let mask = self.glyphs.mask(icon, chev_side);
                 canvas.blit_centered_mask(
                     mask,
                     col.rect.right() - 10.0 * s,
@@ -627,7 +563,7 @@ impl Scene {
                             } else {
                                 cup::CHEVRON_RIGHT
                             };
-                            let mask = self.glyphs.get(icon, chev_side);
+                            let mask = self.glyphs.mask(icon, chev_side);
                             sub.blit_centered_mask(mask, drect.center_x(), drect.center_y(), fg_secondary);
                         }
                         x += 18.0 * s;
@@ -654,7 +590,7 @@ impl Scene {
                         } else {
                             cup::DOC
                         };
-                        let mask = self.glyphs.get(fallback_char, icon_side);
+                        let mask = self.glyphs.mask(fallback_char, icon_side);
                         let tint = if selected && view.focused {
                             with_alpha(0xFF_FFFFFF, 0.85)
                         } else if dark {
@@ -757,10 +693,10 @@ impl Scene {
         );
 
         let sum = view.summary;
-        let red = if dark { 0xFF_FF453A } else { 0xFF_E53935 };
-        let blue = if dark { 0xFF_30A5FF } else { 0xFF_007AFF };
-        let green = if dark { 0xFF_30D158 } else { 0xFF_34C759 };
-        let amber = if dark { 0xFF_FF9F0A } else { 0xFF_FF9500 };
+        let red = palette.destructive;
+        let blue = palette.blue;
+        let green = palette.success;
+        let amber = palette.warning;
         let label_px = (Typography::FOOTNOTE * s).round();
         let title_rect = RectF::new(
             layout.footer_graph_area.x,
@@ -1045,7 +981,6 @@ impl Scene {
         pid: u32,
         view: &RenderView<'_>,
         palette: &Palette,
-        dark: bool,
         s: f32,
     ) {
         canvas.fill_rect(RectF::new(0.0, 0.0, layout.width, layout.height), palette.scrim);
@@ -1057,9 +992,8 @@ impl Scene {
         if !clip_inside_rect(canvas.clip, qd.card) {
             canvas.draw_rounded_shadow(qd.card, radius, 22.0 * s, 8.0 * s, palette.panel_shadow);
         }
-        let sheet_tint = if dark { 0xE8_26262A } else { 0xEE_FFFFFF };
         self.quit_glass
-            .panel(canvas, qd.card, radius, s, view.appearance.glass, sheet_tint);
+            .panel(canvas, qd.card, radius, s, view.appearance.glass, palette.popup_tint);
         if !clip_inside_rect(canvas.clip, inset_rect(qd.card, 3.0 * s)) {
             glass_rim(canvas, qd.card, radius, palette.panel_rim, palette.panel_rim_low);
         }
@@ -1110,14 +1044,14 @@ impl Scene {
             canvas,
             qd.cancel_btn,
             qd.cancel_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::QuitDialogCancel),
+                focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogCancel),
                 dimmed: false,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1126,7 +1060,7 @@ impl Scene {
             drawn,
             FontFace::Regular,
             btn_font,
-            button_ink(ButtonTone::Plain, palette, dark, false),
+            button_ink(ButtonTone::Plain, palette, false),
         );
 
         if let Some(quit_rect) = qd.quit_btn {
@@ -1134,14 +1068,14 @@ impl Scene {
                 canvas,
                 quit_rect,
                 quit_rect.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::QuitDialogQuit),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogQuit),
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1150,7 +1084,7 @@ impl Scene {
                 drawn,
                 FontFace::Semibold,
                 btn_font,
-                button_ink(ButtonTone::Plain, palette, dark, false),
+                button_ink(ButtonTone::Plain, palette, false),
             );
         }
         if let Some(force_rect) = qd.force_btn {
@@ -1158,14 +1092,14 @@ impl Scene {
                 canvas,
                 force_rect,
                 force_rect.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Destructive,
                     motion: view.buttons.motion(ButtonKey::QuitDialogForce),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogForce),
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1174,7 +1108,7 @@ impl Scene {
                 drawn,
                 FontFace::Semibold,
                 btn_font,
-                button_ink(ButtonTone::Destructive, palette, dark, false),
+                button_ink(ButtonTone::Destructive, palette, false),
             );
         }
     }
@@ -1200,9 +1134,8 @@ impl Scene {
         if !clip_inside_rect(canvas.clip, ins.card) {
             canvas.draw_rounded_shadow(ins.card, radius, 24.0 * s, 10.0 * s, palette.panel_shadow);
         }
-        let sheet_tint = if dark { 0xEC_242428 } else { 0xF2_FFFFFF };
         self.inspect_glass
-            .panel(canvas, ins.card, radius, s, view.appearance.glass, sheet_tint);
+            .panel(canvas, ins.card, radius, s, view.appearance.glass, palette.popup_tint);
         if !clip_inside_rect(canvas.clip, inset_rect(ins.card, 3.0 * s)) {
             glass_rim(canvas, ins.card, radius, palette.panel_rim, palette.panel_rim_low);
         }
@@ -1222,14 +1155,14 @@ impl Scene {
                 canvas,
                 ins.close_btn,
                 ins.close_btn.height * 0.5,
-                ButtonLook {
+                GlassButtonLook {
                     tone: ButtonTone::Prominent,
                     motion: view.buttons.motion(ButtonKey::InspectClose),
+                    focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                     dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
-                dark,
                 s,
             );
             self.text.draw_text_centered(
@@ -1238,7 +1171,7 @@ impl Scene {
                 close_drawn,
                 FontFace::Semibold,
                 (Typography::CAPTION * s).round(),
-                button_ink(ButtonTone::Prominent, palette, dark, false),
+                button_ink(ButtonTone::Prominent, palette, false),
             );
             return;
         };
@@ -1253,7 +1186,7 @@ impl Scene {
         {
             sub_blit(canvas, bmp, icon_rect);
         } else {
-            let mask = self.glyphs.get(cup::GEAR_ALT, icon_sz as u32);
+            let mask = self.glyphs.mask(cup::GEAR_ALT, icon_sz as u32);
             canvas.blit_centered_mask(mask, icon_rect.center_x(), icon_rect.center_y(), palette.secondary);
         }
         self.text.draw_text_in_rect(
@@ -1352,14 +1285,16 @@ impl Scene {
             canvas,
             ins.copy_path_btn,
             ins.copy_path_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectCopyPath),
+                focused: view.focused
+                    && has_path
+                    && view.keyboard_focus == Some(Hit::InspectCopyPath),
                 dimmed: !has_path,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1368,20 +1303,22 @@ impl Scene {
             copy_drawn,
             FontFace::Regular,
             (Typography::MICRO * s).round(),
-            button_ink(ButtonTone::Plain, palette, dark, !has_path),
+            button_ink(ButtonTone::Plain, palette, !has_path),
         );
         let rev_drawn = draw_glass_button(
             canvas,
             ins.reveal_btn,
             ins.reveal_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Plain,
                 motion: view.buttons.motion(ButtonKey::InspectReveal),
+                focused: view.focused
+                    && has_path
+                    && view.keyboard_focus == Some(Hit::InspectReveal),
                 dimmed: !has_path,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1390,7 +1327,7 @@ impl Scene {
             rev_drawn,
             FontFace::Regular,
             (Typography::MICRO * s).round(),
-            button_ink(ButtonTone::Plain, palette, dark, !has_path),
+            button_ink(ButtonTone::Plain, palette, !has_path),
         );
 
         // Two metric cards side by side: CPU & Threads | Memory & I/O.
@@ -1502,14 +1439,16 @@ impl Scene {
             canvas,
             ins.quit_btn,
             ins.quit_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Destructive,
                 motion: view.buttons.motion(ButtonKey::InspectQuit),
+                focused: view.focused
+                    && !quit_dimmed
+                    && view.keyboard_focus == Some(Hit::InspectQuit),
                 dimmed: quit_dimmed,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1518,21 +1457,21 @@ impl Scene {
             quit_drawn,
             FontFace::Semibold,
             (Typography::CAPTION * s).round(),
-            button_ink(ButtonTone::Destructive, palette, dark, quit_dimmed),
+            button_ink(ButtonTone::Destructive, palette, quit_dimmed),
         );
 
         let close_drawn = draw_glass_button(
             canvas,
             ins.close_btn,
             ins.close_btn.height * 0.5,
-            ButtonLook {
+            GlassButtonLook {
                 tone: ButtonTone::Prominent,
                 motion: view.buttons.motion(ButtonKey::InspectClose),
+                focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                 dimmed: false,
             },
             view.appearance.glass,
             palette,
-            dark,
             s,
         );
         self.text.draw_text_centered(
@@ -1541,7 +1480,7 @@ impl Scene {
             close_drawn,
             FontFace::Semibold,
             (Typography::CAPTION * s).round(),
-            button_ink(ButtonTone::Prominent, palette, dark, false),
+            button_ink(ButtonTone::Prominent, palette, false),
         );
     }
 
@@ -1573,100 +1512,6 @@ impl Scene {
                 font_px,
                 palette.primary,
             );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_popup_menu(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        ml: &super::layout::MenuLayout,
-        pm: &PopupMenu,
-        view: &RenderView<'_>,
-        palette: &Palette,
-        dark: bool,
-        s: f32,
-    ) {
-        let radius = (11.0 * s).round();
-        if !clip_inside_rect(canvas.clip, ml.card) {
-            canvas.draw_rounded_shadow(ml.card, radius, 18.0 * s, 6.0 * s, palette.panel_shadow);
-        }
-        let menu_tint = if dark { 0xE6_28282C } else { 0xF0_FFFFFF };
-        self.menu_glass
-            .panel(canvas, ml.card, radius, s, view.appearance.glass, menu_tint);
-        if !clip_inside_rect(canvas.clip, inset_rect(ml.card, 3.0 * s)) {
-            glass_rim(canvas, ml.card, radius, palette.panel_rim, palette.panel_rim_low);
-        }
-
-        let check_side = (11.0 * s).round() as u32;
-        let item_font = (Typography::CAPTION * s).round();
-        let sec_font = (Typography::MICRO * s).round();
-
-        for (i, (row, rect)) in pm.rows.iter().zip(&ml.row_rects).enumerate() {
-            if !canvas.is_visible(*rect) {
-                continue;
-            }
-            match row {
-                MenuRow::Separator => {
-                    canvas.fill_rect(
-                        RectF::new(
-                            rect.x + 8.0 * s,
-                            rect.center_y().round(),
-                            (rect.width - 16.0 * s).max(1.0),
-                            s.round().max(1.0),
-                        ),
-                        palette.separator,
-                    );
-                }
-                MenuRow::Section(title) => {
-                    self.text.draw_text_in_rect(
-                        canvas,
-                        title,
-                        RectF::new(rect.x + 22.0 * s, rect.y, rect.width - 28.0 * s, rect.height),
-                        FontFace::Semibold,
-                        sec_font,
-                        palette.muted,
-                    );
-                }
-                MenuRow::Action {
-                    label,
-                    checked,
-                    enabled,
-                    destructive,
-                    ..
-                } => {
-                    let hovered = pm.hovered == Some(i) && *enabled;
-                    if hovered {
-                        let hi = if *destructive {
-                            if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
-                        } else {
-                            palette.blue
-                        };
-                        canvas.fill_rounded_rect(*rect, 6.0 * s, hi);
-                    }
-                    let ink = if hovered {
-                        0xFF_FFFFFF
-                    } else if !*enabled {
-                        with_alpha(palette.primary, 0.36)
-                    } else if *destructive {
-                        if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
-                    } else {
-                        palette.primary
-                    };
-                    if *checked {
-                        let mask = self.glyphs.get(cup::CHECKMARK, check_side);
-                        canvas.blit_centered_mask(mask, rect.x + 11.0 * s, rect.center_y(), ink);
-                    }
-                    self.text.draw_text_in_rect(
-                        canvas,
-                        label,
-                        RectF::new(rect.x + 22.0 * s, rect.y, rect.width - 28.0 * s, rect.height),
-                        FontFace::Regular,
-                        item_font,
-                        ink,
-                    );
-                }
-            }
         }
     }
 }
@@ -1800,13 +1645,11 @@ fn draw_memory_pressure_graph(
     }
 
     let accent = if current_pressure >= 82.0 {
-        if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
+        palette.destructive
     } else if current_pressure >= 62.0 {
-        if dark { 0xFF_FFD60A } else { 0xFF_FF9500 }
-    } else if dark {
-        0xFF_30D158
+        palette.warning
     } else {
-        0xFF_34C759
+        palette.success
     };
 
     let inner = RectF::new(

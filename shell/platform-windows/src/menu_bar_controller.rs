@@ -1164,6 +1164,7 @@ fn item(
         shortcut_text: shortcut.map(str::to_string),
         checked,
         destructive,
+        enabled: true,
     }
 }
 

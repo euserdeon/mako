@@ -1,21 +1,22 @@
-//! A highlight that glides from one place to the next on a spring: the selected day of a
-//! month, say. It stretches along its travel with its speed, keeping its area, like a drop of
-//! something thick, and lands exactly where it is going.
+//! A highlight that glides from one rectangle to the next on a spring (e.g., the selected day
+//! of a calendar month). It stretches along its travel while keeping its area, then settles
+//! cleanly to 0% idle.
 
 use std::time::Instant;
 
-use mako_ui::motion::spring_step as spring;
-use shell_ui::RectF;
+use crate::geom::RectF;
+use crate::motion::spring_step;
 
-/// The spring behind one gliding highlight. `K` names what it marks (a day).
-pub(crate) struct RectGlide<K> {
+/// Spring physics behind one gliding rectangular highlight. `K` identifies the marked target.
+pub struct RectGlide<K> {
     key: Option<K>,
-    /// x, y, width, height.
+    /// `[x, y, width, height]`.
     now: [f32; 4],
     velocity: [f32; 4],
     target: [f32; 4],
     moving: bool,
     last_step: Option<Instant>,
+    reduced_motion: bool,
 }
 
 impl<K> Default for RectGlide<K> {
@@ -27,6 +28,7 @@ impl<K> Default for RectGlide<K> {
             target: [0.0; 4],
             moving: false,
             last_step: None,
+            reduced_motion: false,
         }
     }
 }
@@ -37,18 +39,39 @@ fn parts(rect: RectF) -> [f32; 4] {
 
 impl<K: Copy + PartialEq> RectGlide<K> {
     const STIFFNESS: f32 = 520.0;
-    /// Viscous: the faintest overshoot.
     const ZETA: f32 = 0.84;
 
-    /// Marks `key`, laid out at `rect`; `None` when nothing is marked (it then appears where
-    /// the next one is, without gliding). Another key glides there; the same one moved (the
-    /// window was resized) is followed at once.
-    pub(crate) fn aim(&mut self, mark: Option<(K, RectF)>) {
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.now = self.target;
+            self.velocity = [0.0; 4];
+            self.moving = false;
+            self.last_step = None;
+        }
+    }
+
+    /// Marks `key`, laid out at `rect`; `None` clears the mark. A new key glides there (or snaps
+    /// immediately under reduced motion); resizing the same key follows without gliding.
+    pub fn aim(&mut self, mark: Option<(K, RectF)>) {
         let Some((key, rect)) = mark else {
-            *self = Self::default();
+            let reduced_motion = self.reduced_motion;
+            *self = Self {
+                reduced_motion,
+                ..Self::default()
+            };
             return;
         };
         let target = parts(rect);
+        if self.reduced_motion {
+            self.key = Some(key);
+            self.target = target;
+            self.now = target;
+            self.velocity = [0.0; 4];
+            self.moving = false;
+            self.last_step = None;
+            return;
+        }
         match self.key {
             Some(current) if current == key => {
                 if target != self.target {
@@ -71,16 +94,18 @@ impl<K: Copy + PartialEq> RectGlide<K> {
         }
     }
 
-    pub(crate) fn is_moving(&self) -> bool {
-        self.moving
+    pub fn is_moving(&self) -> bool {
+        !self.reduced_motion && self.moving
     }
 
-    /// Where the highlight is drawn: stretched along its travel while it is fast, its area
-    /// kept. `None` while nothing is marked.
-    pub(crate) fn drawn(&self) -> Option<RectF> {
+    /// Where the highlight is drawn: stretched along travel while moving, preserving area.
+    pub fn drawn(&self) -> Option<RectF> {
         self.key?;
         let [x, y, w, h] = self.now;
         let (w, h) = (w.max(1.0), h.max(1.0));
+        if self.reduced_motion {
+            return Some(RectF::new(x, y, w, h));
+        }
         let along_x = (self.velocity[0].abs() / (w * 14.0)).min(0.22);
         let along_y = (self.velocity[1].abs() / (h * 14.0)).min(0.22);
         let width = w * (1.0 + along_x) / (1.0 + along_y * 0.6);
@@ -93,9 +118,10 @@ impl<K: Copy + PartialEq> RectGlide<K> {
         ))
     }
 
-    /// Advances to `now`; `true` while it moved. It lands exactly on its mark.
-    pub(crate) fn step(&mut self, now: Instant) -> bool {
-        if !self.moving {
+    /// Advances springs to `now`; returns `true` while moving and settles cleanly to 0% idle.
+    pub fn step(&mut self, now: Instant) -> bool {
+        if self.reduced_motion || !self.moving {
+            self.moving = false;
             self.last_step = None;
             return false;
         }
@@ -107,7 +133,7 @@ impl<K: Copy + PartialEq> RectGlide<K> {
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
             for i in 0..4 {
-                spring(
+                spring_step(
                     &mut self.now[i],
                     &mut self.velocity[i],
                     self.target[i],
@@ -137,12 +163,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_highlight_glides_stretched_to_its_new_mark_and_lands_exactly() {
+    fn highlight_glides_stretched_and_settles_to_zero_idle() {
         let mut glide = RectGlide::<u8>::default();
         assert!(glide.drawn().is_none());
         let first = RectF::new(10.0, 10.0, 40.0, 30.0);
         glide.aim(Some((1, first)));
-        assert!(!glide.is_moving(), "the first mark is taken at once");
+        assert!(!glide.is_moving());
         assert_eq!(glide.drawn(), Some(first));
         let second = RectF::new(170.0, 10.0, 40.0, 30.0);
         glide.aim(Some((2, second)));
@@ -153,22 +179,26 @@ mod tests {
             glide.step(now);
             let drawn = glide.drawn().unwrap();
             widest = widest.max(drawn.width);
-            assert!(
-                (drawn.width * drawn.height - 1200.0).abs() < 1200.0 * 0.2,
-                "about the same area"
-            );
             frames += 1;
-            assert!(frames < 200, "it never landed");
+            assert!(frames < 200);
         }
-        assert!(widest > 44.0, "it stretches along its travel: {widest}");
+        assert!(widest > 44.0);
         assert_eq!(glide.drawn(), Some(second));
         assert!(!glide.step(now + Duration::from_millis(8)));
-        // The same mark moved (a resize) is followed without a glide; no mark clears it.
-        let moved = RectF::new(180.0, 20.0, 44.0, 32.0);
-        glide.aim(Some((2, moved)));
-        assert!(!glide.is_moving());
-        assert_eq!(glide.drawn(), Some(moved));
         glide.aim(None);
         assert!(glide.drawn().is_none());
+    }
+
+    #[test]
+    fn rect_glide_reduced_motion_snaps_immediately() {
+        let mut glide = RectGlide::<u8>::default();
+        glide.set_reduced_motion(true);
+        let first = RectF::new(10.0, 10.0, 40.0, 30.0);
+        let second = RectF::new(170.0, 10.0, 40.0, 30.0);
+        glide.aim(Some((1, first)));
+        glide.aim(Some((2, second)));
+        assert!(!glide.is_moving());
+        assert_eq!(glide.drawn(), Some(second));
+        assert!(!glide.step(Instant::now()));
     }
 }

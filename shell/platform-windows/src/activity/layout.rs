@@ -7,8 +7,7 @@
 //! - Resizable, sortable process table header with right-click column picker.
 //! - Virtualized process list viewport with optional hierarchical tree disclosure chevrons.
 //! - 3-column bottom telemetry panel with live area/pressure graph.
-//! - Liquid Glass overlays: Quit / Force Quit confirmation dialog, Inspect `(i)` sheet,
-//!   and in-window dropdown/context menus.
+//! - Liquid Glass overlays: Quit / Force Quit confirmation dialog and Inspect `(i)` sheet.
 
 use mako_chrome::{ChromeRect, TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::activity::{
@@ -47,8 +46,6 @@ pub(super) enum Hit {
     InspectReveal,
     InspectQuit,
     InspectChild(u32),
-    // Open dropdown / context menu item
-    MenuItem(usize),
 }
 
 /// Which Liquid Glass buttons get spring physics (`ButtonPhysics<ButtonKey>`).
@@ -81,28 +78,6 @@ pub(super) enum MenuAction {
     ResetColumnWidths,
     ExpandAll,
     CollapseAll,
-}
-
-/// One row inside an open in-window Liquid Glass menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum MenuRow {
-    Action {
-        label: &'static str,
-        action: MenuAction,
-        checked: bool,
-        enabled: bool,
-        destructive: bool,
-    },
-    Section(&'static str),
-    Separator,
-}
-
-/// Open in-window Liquid Glass menu (used for More `⋯`, row right-click, and header columns).
-#[derive(Clone, Debug)]
-pub(super) struct PopupMenu {
-    pub anchor: (f32, f32),
-    pub rows: Vec<MenuRow>,
-    pub hovered: Option<usize>,
 }
 
 /// Laid-out column header + resize handle.
@@ -145,13 +120,6 @@ pub(super) struct InspectLayout {
     pub child_rows: Vec<(u32, RectF)>,
 }
 
-/// Laid-out popup menu.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct MenuLayout {
-    pub card: RectF,
-    pub row_rects: Vec<RectF>,
-}
-
 /// Complete physical-pixel layout computed for one frame.
 #[derive(Clone, Debug)]
 pub(super) struct Layout {
@@ -184,7 +152,6 @@ pub(super) struct Layout {
     pub footer_right: RectF,
     pub quit_dialog: Option<QuitDialogLayout>,
     pub inspect_sheet: Option<InspectLayout>,
-    pub menu: Option<MenuLayout>,
 }
 
 pub(super) struct LayoutInput<'a> {
@@ -198,7 +165,6 @@ pub(super) struct LayoutInput<'a> {
     pub has_status_banner: bool,
     pub quit_dialog_protected: Option<bool>,
     pub inspect_children: Option<&'a [u32]>,
-    pub popup_menu: Option<&'a PopupMenu>,
 }
 
 impl Layout {
@@ -226,24 +192,22 @@ impl Layout {
         let pill_h = (28.0 * s).round();
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
         let search_pill = RectF::new(w - 14.0 * s - search_w, pill_y, search_w, pill_h);
-        let clear_w = if input.search_non_empty {
-            22.0 * s
-        } else {
-            0.0
-        };
         let search_clear = input.search_non_empty.then(|| {
+            let side = (pill_h - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
             RectF::new(
-                search_pill.right() - 24.0 * s,
-                search_pill.y + 3.0 * s,
-                20.0 * s,
-                search_pill.height - 6.0 * s,
+                (search_pill.right() - side - 4.0 * s).round(),
+                (search_pill.center_y() - side * 0.5).round(),
+                side,
+                side,
             )
         });
+        let text_left = search_pill.x + (24.0 * s).round();
+        let text_right = search_clear.map_or(search_pill.right() - 8.0 * s, |r| r.x - 2.0 * s);
         let search_text = RectF::new(
-            search_pill.x + 26.0 * s,
-            search_pill.y + 3.0 * s,
-            (search_pill.width - 32.0 * s - clear_w).max(20.0),
-            search_pill.height - 6.0 * s,
+            text_left,
+            search_pill.y,
+            (text_right - text_left).max(4.0),
+            search_pill.height,
         );
 
         // Centered 5-tab segmented control.
@@ -485,34 +449,6 @@ impl Layout {
             }
         });
 
-        // Open in-window Liquid Glass popup menu layout.
-        let menu = input.popup_menu.map(|m| {
-            let menu_w = (232.0 * s).round();
-            let pad_y = (6.0 * s).round();
-            let mut row_heights = Vec::with_capacity(m.rows.len());
-            let mut total_h = pad_y * 2.0;
-            for row in &m.rows {
-                let rh = match row {
-                    MenuRow::Action { .. } => (24.0 * s).round(),
-                    MenuRow::Section(_) => (20.0 * s).round(),
-                    MenuRow::Separator => (9.0 * s).round(),
-                };
-                row_heights.push(rh);
-                total_h += rh;
-            }
-            let margin = (8.0 * s).round();
-            let mx = m.anchor.0.clamp(margin, (w - menu_w - margin).max(margin));
-            let my = m.anchor.1.clamp(margin, (h - total_h - margin).max(margin));
-            let card = RectF::new(mx, my, menu_w, total_h);
-            let mut row_rects = Vec::with_capacity(m.rows.len());
-            let mut ry = card.y + pad_y;
-            for rh in row_heights {
-                row_rects.push(RectF::new(card.x + 5.0 * s, ry, card.width - 10.0 * s, rh));
-                ry += rh;
-            }
-            MenuLayout { card, row_rects }
-        });
-
         Self {
             width: w,
             height: h,
@@ -543,7 +479,6 @@ impl Layout {
             footer_right,
             quit_dialog,
             inspect_sheet,
-            menu,
         }
     }
 
@@ -555,7 +490,7 @@ impl Layout {
     }
 
     pub(super) fn is_toolbar_drag_area(&self, x: f32, y: f32) -> bool {
-        if self.menu.is_some() || self.quit_dialog.is_some() || self.inspect_sheet.is_some() {
+        if self.quit_dialog.is_some() || self.inspect_sheet.is_some() {
             return false;
         }
         if !self.toolbar.contains(x, y) {
@@ -575,23 +510,7 @@ impl Layout {
     }
 
     /// Hit-tests pointer `(x, y)` in physical pixels, honoring modal overlay Z-order.
-    pub(super) fn hit_test(&self, x: f32, y: f32, popup_menu: Option<&PopupMenu>) -> Option<Hit> {
-        if let (Some(ml), Some(pm)) = (&self.menu, popup_menu) {
-            if ml.card.contains(x, y) {
-                for (i, rect) in ml.row_rects.iter().enumerate() {
-                    if rect.contains(x, y)
-                        && matches!(
-                            pm.rows.get(i),
-                            Some(MenuRow::Action { enabled: true, .. })
-                        )
-                    {
-                        return Some(Hit::MenuItem(i));
-                    }
-                }
-            }
-            return None;
-        }
-
+    pub(super) fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         if let Some(qd) = self.quit_dialog {
             if qd.cancel_btn.contains(x, y) {
                 return Some(Hit::QuitDialogCancel);
@@ -689,6 +608,39 @@ impl Layout {
         if !self.visible_rows.is_empty() {
             out.push(Hit::Row(0));
         }
+        out
+    }
+
+    /// Keyboard Tab focus order inside the modal Quit / Force Quit dialog.
+    pub(super) fn quit_dialog_focus_controls(&self) -> Vec<Hit> {
+        let Some(qd) = self.quit_dialog else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(3);
+        out.push(Hit::QuitDialogCancel);
+        if qd.quit_btn.is_some() {
+            out.push(Hit::QuitDialogQuit);
+        }
+        if qd.force_btn.is_some() {
+            out.push(Hit::QuitDialogForce);
+        }
+        out
+    }
+
+    /// Keyboard Tab focus order inside the modal Process Inspector `(i)` sheet.
+    pub(super) fn inspect_sheet_focus_controls(&self, has_path: bool, can_quit: bool) -> Vec<Hit> {
+        if self.inspect_sheet.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if has_path {
+            out.push(Hit::InspectCopyPath);
+            out.push(Hit::InspectReveal);
+        }
+        if can_quit {
+            out.push(Hit::InspectQuit);
+        }
+        out.push(Hit::InspectClose);
         out
     }
 }

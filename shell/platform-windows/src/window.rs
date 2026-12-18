@@ -1885,6 +1885,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.sort_by == StackSortBy::Name,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_SORT_MODIFIED,
@@ -1893,6 +1894,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.sort_by == StackSortBy::DateModified,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_SORT_CREATED,
@@ -1901,6 +1903,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.sort_by == StackSortBy::DateCreated,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_SORT_KIND,
@@ -1909,6 +1912,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.sort_by == StackSortBy::Kind,
                         destructive: false,
+                        enabled: true,
                     },
                 ],
             });
@@ -1923,6 +1927,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.display_as == StackDisplayAs::Folder,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_DISPLAY_STACK,
@@ -1931,6 +1936,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.display_as == StackDisplayAs::Stack,
                         destructive: false,
+                        enabled: true,
                     },
                 ],
             });
@@ -1945,6 +1951,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.view_mode == StackViewMode::Auto,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_VIEW_FAN,
@@ -1953,6 +1960,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.view_mode == StackViewMode::Fan,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_VIEW_GRID,
@@ -1961,6 +1969,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.view_mode == StackViewMode::Grid,
                         destructive: false,
+                        enabled: true,
                     },
                     GlassMenuEntry::Item {
                         id: CMD_STACK_VIEW_LIST,
@@ -1969,6 +1978,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: stack.view_mode == StackViewMode::List,
                         destructive: false,
+                        enabled: true,
                     },
                 ],
             });
@@ -1980,6 +1990,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: false,
+                enabled: true,
             });
             entries.push(GlassMenuEntry::Item {
                 id: CMD_STACK_REMOVE,
@@ -1988,6 +1999,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: true,
+                enabled: true,
             });
             entries.push(GlassMenuEntry::Separator);
         } else if state.minimized_window.is_some() {
@@ -2017,6 +2029,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: false,
+                enabled: true,
             });
             if is_full {
                 entries.push(GlassMenuEntry::Item {
@@ -2026,6 +2039,7 @@ impl PendingContextMenu {
                     shortcut_text: None,
                     checked: false,
                     destructive: true,
+                    enabled: true,
                 });
             }
             entries.push(GlassMenuEntry::Separator);
@@ -2044,6 +2058,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: win.is_focused && !win.is_minimized,
                         destructive: false,
+                        enabled: true,
                     });
                 }
                 entries.push(GlassMenuEntry::Separator);
@@ -2056,6 +2071,7 @@ impl PendingContextMenu {
                     shortcut_text: None,
                     checked: false,
                     destructive: false,
+                    enabled: true,
                 });
             }
             if is_pinned {
@@ -2066,6 +2082,7 @@ impl PendingContextMenu {
                     shortcut_text: None,
                     checked: false,
                     destructive: false,
+                    enabled: true,
                 });
             } else {
                 entries.push(GlassMenuEntry::Item {
@@ -2075,6 +2092,7 @@ impl PendingContextMenu {
                     shortcut_text: None,
                     checked: false,
                     destructive: false,
+                    enabled: true,
                 });
                 if state.item_is_recent && !is_running {
                     entries.push(GlassMenuEntry::Item {
@@ -2084,6 +2102,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: false,
                         destructive: false,
+                        enabled: true,
                     });
                 }
             }
@@ -2096,6 +2115,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: false,
                         destructive: false,
+                        enabled: true,
                     });
                     entries.push(GlassMenuEntry::Item {
                         id: CMD_MINIMIZE_ALL_WINDOWS,
@@ -2104,6 +2124,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: false,
                         destructive: false,
+                        enabled: true,
                     });
                     entries.push(GlassMenuEntry::Item {
                         id: CMD_CLOSE_ALL_WINDOWS,
@@ -2112,6 +2133,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: false,
                         destructive: true,
+                        enabled: true,
                     });
                 } else {
                     if let Some(only) = listed_windows.first() {
@@ -2123,6 +2145,7 @@ impl PendingContextMenu {
                                 shortcut_text: None,
                                 checked: false,
                                 destructive: false,
+                                enabled: true,
                             });
                         } else {
                             entries.push(GlassMenuEntry::Item {
@@ -2132,6 +2155,7 @@ impl PendingContextMenu {
                                 shortcut_text: None,
                                 checked: false,
                                 destructive: false,
+                                enabled: true,
                             });
                         }
                     }
@@ -2142,6 +2166,7 @@ impl PendingContextMenu {
                         shortcut_text: None,
                         checked: false,
                         destructive: true,
+                        enabled: true,
                     });
                 }
             }
@@ -2154,6 +2179,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: false,
+                enabled: true,
             });
             entries.push(GlassMenuEntry::Separator);
         }
@@ -2165,6 +2191,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: false,
             destructive: false,
+            enabled: true,
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_REPLACE_TASKBAR,
@@ -2173,6 +2200,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: state.replace_taskbar,
             destructive: false,
+            enabled: true,
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_AUTOSTART,
@@ -2181,6 +2209,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: state.autostart_enabled,
             destructive: false,
+            enabled: true,
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_THEME,
@@ -2189,6 +2218,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: false,
             destructive: false,
+            enabled: true,
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_SETTINGS,
@@ -2197,6 +2227,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: false,
             destructive: false,
+            enabled: true,
         });
         entries.push(GlassMenuEntry::Separator);
         entries.push(GlassMenuEntry::Item {
@@ -2206,6 +2237,7 @@ impl PendingContextMenu {
             shortcut_text: None,
             checked: false,
             destructive: true,
+            enabled: true,
         });
 
         let cmd = show_glass_context_menu_with_capture(

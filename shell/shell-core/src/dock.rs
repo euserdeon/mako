@@ -150,6 +150,9 @@ pub struct DockConfig {
     /// Wallpaper file path applied in Dark appearance when `dynamic_wallpaper` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dark_wallpaper: Option<String>,
+    /// Accessibility preference: replaces spring/liquid morphs with immediate settles or crisp fades.
+    #[serde(default)]
+    pub reduce_motion: bool,
     /// Whether the first-run Liquid Glass Welcome dialog has been completed.
     /// Legacy configs without this field default to `true` so existing users are not interrupted.
     #[serde(default = "default_true")]
@@ -296,6 +299,7 @@ impl DockConfig {
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
+            reduce_motion: false,
             onboarding_completed: false,
         }
     }
@@ -393,6 +397,7 @@ impl DockConfig {
                 })
                 .sanitize(),
             animations: self.window_animations,
+            reduce_motion: self.reduce_motion,
             dock: DockPreferences {
                 icon_size: self.icon_size,
                 magnification: self.max_magnification,
@@ -429,6 +434,7 @@ impl DockConfig {
         self.liquid_glass = Some(appearance.glass);
         self.accent_color = appearance.accent;
         self.window_animations = appearance.animations;
+        self.reduce_motion = appearance.reduce_motion;
         let dock = appearance.dock.sanitize();
         self.icon_size = dock.icon_size;
         self.max_magnification = dock.magnification;
@@ -1560,6 +1566,7 @@ impl DockModel {
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
+            reduce_motion: false,
             onboarding_completed: false,
         }
     }

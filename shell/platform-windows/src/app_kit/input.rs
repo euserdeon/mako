@@ -1,8 +1,28 @@
 //! Translates Win32 virtual keys and modifiers into platform-agnostic `mako-ui` input types.
 
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+
 use mako_ui::widgets::state::{Key, Modifiers};
 
 use crate::app_window::{WinModifiers, vk};
+
+/// Whether the user has disabled client-area animations in Windows Accessibility settings
+/// (`Settings -> Accessibility -> Visual effects`).
+pub(crate) fn system_prefers_reduced_motion() -> bool {
+    let mut animates = windows::core::BOOL(1);
+    // SAFETY: Queries a single `BOOL` flag from Win32 `SystemParametersInfoW`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut animates).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && !animates.as_bool()
+}
 
 const KEY_A: u16 = b'A' as u16;
 const KEY_C: u16 = b'C' as u16;

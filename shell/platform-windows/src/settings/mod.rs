@@ -18,9 +18,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mako_chrome::{ChromeAction, ChromeAnimation};
+use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKind};
 use mako_ui::Canvas;
 use mako_ui::geom::inflate;
+use mako_ui::motion::SmoothScroller;
+use mako_ui::widgets::button::ButtonPhysics;
+use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{
@@ -33,14 +36,16 @@ use shell_ipc::{
 use shell_ports::{FontSourcePort, PortError};
 use shell_ui::RectF;
 
-use crate::app_kit::popup::Release;
+use mako_ui::widgets::popup::Release;
+use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
+use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
-use crate::app_window::vk;
-use crate::app_window::windows_apps_use_dark_theme;
-use crate::settings_window::{
-    SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
+use crate::app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor,
+    standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
 };
 use crate::default_apps::{
     activity_exe_path, finder_exe_path, is_activity_default_task_manager,
@@ -65,7 +70,6 @@ use self::profile_io::{
 use self::scene::{Lights, Scene, View};
 use self::search::search_settings;
 
-const VK_BACK: u16 = 0x08;
 const VK_F: u16 = b'F' as u16;
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 
@@ -97,17 +101,6 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// The Dock pipe briefly has no listening instance between two connections.
 const SEND_RETRIES: u32 = 25;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(4);
-
-/// Eases the pane's scroll from `scroll` toward `goal` over `dt` seconds: the same share of
-/// the gap per second at any refresh rate (0.32 of it per frame at 60 Hz). Snaps once close.
-fn scroll_step(scroll: f32, goal: f32, dt: f32) -> f32 {
-    let delta = goal - scroll;
-    if delta.abs() < 0.8 {
-        return goal;
-    }
-    let k = 1.0 - 0.68f32.powf(dt.clamp(0.0, 1.0 / 30.0) * 60.0);
-    scroll + delta * k
-}
 
 /// `%APPDATA%\MakoShell\dock.json`, the file the Dock reads and writes.
 pub fn default_dock_config_path() -> PathBuf {
@@ -307,7 +300,11 @@ pub fn run_settings_app() -> Result<(), PortError> {
         height,
     );
     let os_dark = windows_apps_use_dark_theme();
-    let mut window = SettingsWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
+    let mut window = MakoAppWindow::create(&AppWindowConfig::settings(
+        rect,
+        appearance.interface.dark(os_dark),
+        true,
+    ))?;
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
     let mut app = SettingsApp::new(
@@ -317,6 +314,8 @@ pub fn run_settings_app() -> Result<(), PortError> {
         appearance,
         os_dark,
     );
+    app.system_reduce_motion = system_prefers_reduced_motion();
+    app.sync_motion_preference();
     app.view.general = initial_general;
     app.view.user_profile = user_profile::load_windows_user_profile();
     app.light_wallpaper = loaded_config.light_wallpaper;
@@ -348,7 +347,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
         let rect = window.window_rect();
         drop(window);
-        window = SettingsWindow::create_settings(rect, app.host_dark, false)?;
+        window = MakoAppWindow::create(&AppWindowConfig::settings(rect, app.host_dark, false))?;
         app.present_failures = 0;
         app.damage = Damage::FULL;
     }
@@ -377,8 +376,8 @@ impl Damage {
         }
     }
 
-    fn needs_frame(&self, scroll: f32, target: f32) -> bool {
-        *self != Self::CLEAN || scroll != target
+    fn is_dirty(&self) -> bool {
+        *self != Self::CLEAN
     }
 
     /// The rectangles to draw in a window of `size`, none over another. `whole` are places to
@@ -465,8 +464,9 @@ struct SettingsApp {
     frame: Vec<u32>,
     damage: Damage,
     present_failures: u8,
-    scroll_goal: f32,
-    /// When the scroll last stepped toward its goal, while it glides.
+    /// Critically-damped smooth scroll controller + auto-fading overlay scrollbar (in DIPs).
+    scroller: SmoothScroller,
+    /// When the scroll last stepped toward its goal, while it glides or its scrollbar fades.
     scroll_tick: Option<Instant>,
     drag: Option<Control>,
     pressed: Option<Control>,
@@ -475,6 +475,7 @@ struct SettingsApp {
     /// When the traffic light springs last stepped, while they move.
     lights_tick: Option<Instant>,
     host_dark: bool,
+    maximized: bool,
     closing: bool,
     /// Spring physics of the liquid slider knob.
     knob: KnobPhysics,
@@ -482,12 +483,16 @@ struct SettingsApp {
     switch: SwitchPhysics,
     /// The sidebar's gliding selection and hover pills.
     sidebar: SidebarPhysics,
+    /// Gliding Liquid Glass selection pill for the Appearance glass presets segmented control.
+    preset_pill: PillGlide<Control>,
     /// Pointer is hovering the sidebar search text region (shows `WinCursor::Text`).
     pointer_in_search: bool,
     /// `true` in the live app, `false` in unit tests so tests never touch Registry or file dialogs.
     os_side_effects: bool,
+    /// Windows OS "Reduce Motion" (`SPI_GETCLIENTAREAANIMATION == 0`), sampled at startup.
+    system_reduce_motion: bool,
     config_path: PathBuf,
-    wake_handle: Option<SettingsWakeHandle>,
+    wake_handle: Option<AppWakeHandle>,
     import_tx: mpsc::Sender<Appearance>,
     import_rx: Receiver<Appearance>,
     wp_pick_tx: mpsc::Sender<WallpaperPickResult>,
@@ -536,24 +541,31 @@ impl SettingsApp {
                     finder_available: true,
                     activity_available: true,
                 },
+                search: scene::SearchView {
+                    field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
+                    ..Default::default()
+                },
                 ..View::default()
             },
             frame: Vec::new(),
             damage: Damage::FULL,
             present_failures: 0,
-            scroll_goal: 0.0,
+            scroller: SmoothScroller::new(),
             scroll_tick: None,
             drag: None,
             pressed: None,
             lights_anim: ChromeAnimation::from_state(&Lights::default().state),
             lights_tick: None,
             host_dark: appearance.interface.dark(os_dark),
+            maximized: false,
             closing: false,
             knob: KnobPhysics::default(),
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
+            preset_pill: PillGlide::default(),
             pointer_in_search: false,
             os_side_effects: false,
+            system_reduce_motion: false,
             config_path: PathBuf::new(),
             wake_handle: None,
             import_tx,
@@ -566,8 +578,25 @@ impl SettingsApp {
             dark_wallpaper: None,
             wallpaper: WallpaperProbe::default(),
         };
+        app.sync_scroller_bounds();
         app.fit_popups();
+        app.sync_preset_pill();
+        app.sync_motion_preference();
         app
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.view.appearance.reduce_motion || self.system_reduce_motion
+    }
+
+    fn sync_motion_preference(&mut self) {
+        let reduced = self.reduced_motion();
+        self.scroller.set_reduced_motion(reduced);
+        self.view.buttons.set_reduced_motion(reduced);
+        self.preset_pill.set_reduced_motion(reduced);
+        if let Some(list) = &mut self.view.list {
+            list.set_reduced_motion(reduced);
+        }
     }
 
     fn set_appearance(&mut self, appearance: Appearance) {
@@ -580,11 +609,8 @@ impl SettingsApp {
                 // What an open list says is in the old language: it goes, as it is.
                 self.close_list();
                 self.update_layout(self.layout.scroll);
-                if !self.view.search.query.is_empty() {
-                    let q = self.view.search.query.clone();
-                    self.view.search.results = search_settings(&q, self.layout.strings);
-                    self.view.search.selected = 0;
-                    self.view.search.hovered = None;
+                if !self.view.search.field.is_empty() {
+                    self.refresh_search_results();
                 }
             } else {
                 self.fit_popups();
@@ -604,6 +630,8 @@ impl SettingsApp {
                 self.mark_changed_rows(&before);
                 self.mark_list();
             }
+            self.sync_preset_pill();
+            self.sync_motion_preference();
         }
     }
 
@@ -632,28 +660,37 @@ impl SettingsApp {
         }
     }
 
-    fn set_search_query(&mut self, query: String) {
-        if self.view.search.query == query {
-            return;
-        }
-        self.view.search.results = search_settings(&query, self.layout.strings);
-        self.view.search.query = query;
+    fn refresh_search_results(&mut self) {
+        self.view.search.results =
+            search_settings(self.view.search.field.text(), self.layout.strings);
         self.view.search.selected = 0;
         self.view.search.hovered = None;
-        self.view.search.hovered_clear = false;
+        if self.view.search.field.is_empty() {
+            self.view.search.hovered_clear = false;
+            self.view.search.pressed_clear = false;
+        }
         self.mark_sidebar();
+    }
+
+    fn set_search_query(&mut self, query: String) {
+        if self.view.search.field.text() == query {
+            return;
+        }
+        self.view.search.field.set_text(&query);
+        self.refresh_search_results();
     }
 
     fn activate_search_result(&mut self, index: usize) {
         let Some(&entry) = self.view.search.results.get(index) else {
             return;
         };
-        self.view.search.query.clear();
+        self.view.search.field.set_text("");
         self.view.search.results.clear();
         self.view.search.focused = false;
         self.view.search.selected = 0;
         self.view.search.hovered = None;
         self.view.search.hovered_clear = false;
+        self.view.search.pressed_clear = false;
         self.navigate(entry.page);
         self.sidebar.snap(&self.layout);
         self.view.sidebar = self.sidebar.motion();
@@ -677,7 +714,7 @@ impl SettingsApp {
             0.0
         };
         if shift != 0.0 {
-            self.scroll_goal = self.layout.scroll;
+            self.scroller.jump_to(self.layout.scroll);
             self.scroll_by(shift / self.layout.scale);
         }
     }
@@ -699,22 +736,70 @@ impl SettingsApp {
             .mark(RectF::new(group.x, group.y, group.width, group.height));
     }
 
-    /// A part of the pane, with room for the rings, shadows and lenses around it.
-    fn mark_in_pane(&mut self, rect: RectF) {
-        let around = inflate(rect, 12.0 * self.layout.scale);
+    fn mark_in_pane_padded(&mut self, rect: RectF, pad_dip: f32) {
+        let around = inflate(rect, pad_dip * self.layout.scale);
         let x = around.x.max(self.layout.pane.x);
         self.damage
             .mark(RectF::new(x, around.y, around.right() - x, around.height));
     }
 
+    /// A part of the pane, with room for the rings, shadows and lenses around it.
+    fn mark_in_pane(&mut self, rect: RectF) {
+        self.mark_in_pane_padded(rect, 12.0);
+    }
+
     fn mark_control(&mut self, control: Option<Control>) {
+        if matches!(control, Some(Control::Preset(_))) {
+            self.mark_in_pane_padded(self.layout.preset_track, 16.0);
+            return;
+        }
         let place = self
             .layout
             .controls
             .iter()
             .find(|(id, _)| Some(*id) == control);
-        if let Some(&(_, rect)) = place {
-            self.mark_in_pane(rect);
+        if let Some(&(id, rect)) = place {
+            let pad = if self.is_glass_button(id) { 18.0 } else { 12.0 };
+            self.mark_in_pane_padded(rect, pad);
+        }
+    }
+
+    fn is_glass_button(&self, control: Control) -> bool {
+        control == Control::Reset
+            || self
+                .layout
+                .actions
+                .iter()
+                .any(|row| row.buttons.iter().any(|&(c, _, _)| c == control))
+    }
+
+    fn is_button_or_preset(&self, control: Control) -> bool {
+        matches!(control, Control::Preset(_)) || self.is_glass_button(control)
+    }
+
+    fn sync_preset_pill(&mut self) {
+        let active = self.layout.presets.iter().find_map(|&(control, rect)| {
+            if let Control::Preset(preset) = control
+                && preset.apply(self.view.appearance.glass) == self.view.appearance.glass
+            {
+                Some((control, rect))
+            } else {
+                None
+            }
+        });
+        match active {
+            Some((control, rect)) => self.preset_pill.aim(control, rect),
+            None => {
+                self.preset_pill = PillGlide::default();
+                self.preset_pill.set_reduced_motion(self.reduced_motion());
+            }
+        }
+        let motion = self.preset_pill.motion();
+        if self.view.preset_pill != motion {
+            self.view.preset_pill = motion;
+            if self.layout.preset_track.width > 0.0 {
+                self.mark_in_pane(self.layout.preset_track);
+            }
         }
     }
 
@@ -786,7 +871,7 @@ impl SettingsApp {
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
-    fn sample_wallpaper(&mut self, window: &SettingsWindow) {
+    fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
         let frame = window.window_rect();
         self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
@@ -858,7 +943,7 @@ impl SettingsApp {
         }
     }
 
-    fn handle_inbox(&mut self, window: &SettingsWindow) {
+    fn handle_inbox(&mut self, window: &MakoAppWindow) {
         self.sample_wallpaper(window);
         while let Ok(imported) = self.import_rx.try_recv() {
             self.preview.send(imported);
@@ -929,8 +1014,8 @@ impl SettingsApp {
     fn open_list(&mut self, id: Popup, pointer: Option<(f32, f32)>) {
         // The page holds still under an open list.
         match pointer {
-            Some(_) => self.scroll_goal = self.layout.scroll,
-            None => self.update_layout(self.scroll_goal),
+            Some(_) => self.scroller.jump_to(self.layout.scroll),
+            None => self.update_layout(self.scroller.target()),
         }
         let Some(row) = self.layout.popup(id) else {
             return;
@@ -943,6 +1028,7 @@ impl SettingsApp {
             self.view.general,
             now,
         );
+        list.set_reduced_motion(self.reduced_motion());
         match pointer {
             Some((x, y)) => {
                 list.press(x, y, true, now);
@@ -988,7 +1074,7 @@ impl SettingsApp {
 
     /// Input while a list is open goes to it alone, as in any menu: a press elsewhere closes it
     /// and does nothing more. Whether `event` was such input.
-    fn list_event(&mut self, event: &SettingsWindowEvent) -> bool {
+    fn list_event(&mut self, event: &AppWindowEvent) -> bool {
         let Some(list) = self.view.list.as_mut().filter(|list| list.is_open()) else {
             return false;
         };
@@ -996,20 +1082,20 @@ impl SettingsApp {
         let mut changed = false;
         let mut picked = Release::Keep;
         match *event {
-            SettingsWindowEvent::MouseMove { x, y, .. } => changed = list.point_at(x, y),
-            SettingsWindowEvent::MouseLeave => changed = list.highlight(None),
-            SettingsWindowEvent::MouseDown { x, y, .. }
-            | SettingsWindowEvent::DoubleClick { x, y, .. } => {
+            AppWindowEvent::MouseMove { x, y, .. } => changed = list.point_at(x, y),
+            AppWindowEvent::MouseLeave => changed = list.highlight(None),
+            AppWindowEvent::MouseDown { x, y, .. }
+            | AppWindowEvent::DoubleClick { x, y, .. } => {
                 changed = true;
                 if !list.press(x, y, false, now) {
                     picked = Release::Dismiss;
                 }
             }
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => picked = list.release(x, y, now),
-            SettingsWindowEvent::MouseUp { .. } | SettingsWindowEvent::Wheel { .. } => {}
-            SettingsWindowEvent::KeyDown { vk, .. } => match vk {
+            AppWindowEvent::MouseUp { .. } | AppWindowEvent::Wheel { .. } => {}
+            AppWindowEvent::KeyDown { vk, .. } => match vk {
                 vk::UP => changed = list.step_highlight(false),
                 vk::DOWN => changed = list.step_highlight(true),
                 vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
@@ -1023,7 +1109,7 @@ impl SettingsApp {
                 vk::ESCAPE | vk::TAB => picked = Release::Dismiss,
                 _ => {}
             },
-            SettingsWindowEvent::Char(typed) => changed = list.type_to(typed),
+            AppWindowEvent::Char(typed) => changed = list.type_to(typed),
             _ => return false,
         }
         if changed {
@@ -1478,13 +1564,13 @@ impl SettingsApp {
         if self.page == page {
             return;
         }
-        self.history.visit((self.page, self.scroll_goal));
+        self.history.visit((self.page, self.scroller.target()));
         self.show_page(page, 0.0);
     }
 
     /// The toolbar's Back / Forward: returns to a pane where it was left.
     fn go(&mut self, direction: NavButton) {
-        let current = (self.page, self.scroll_goal);
+        let current = (self.page, self.scroller.target());
         if let Some((page, scroll)) = self.history.step(direction, current) {
             self.show_page(page, scroll);
         }
@@ -1502,11 +1588,18 @@ impl SettingsApp {
         self.view.switch_motion = None;
         self.knob = KnobPhysics::default();
         self.switch = SwitchPhysics::default();
-        self.scroll_goal = scroll;
+        self.view.buttons = ButtonPhysics::default();
+        self.preset_pill = PillGlide::default();
+        self.sync_motion_preference();
         // Put in order anew.
         self.window_apps.clear();
         self.refresh_window_apps();
         self.update_layout(scroll);
+        self.sync_preset_pill();
+        self.scroller.jump_to(self.layout.scroll);
+        self.scroller.scrollbar_alpha = 0.0;
+        self.view.scrollbar_alpha = 0.0;
+        self.scroll_tick = None;
         self.sync_nav();
         self.damage = Damage::FULL;
     }
@@ -1524,8 +1617,10 @@ impl SettingsApp {
 
     /// The pointer is over `control`, or over nothing.
     fn set_hovered(&mut self, control: Option<Control>) {
+        let hover_btn = control.filter(|&c| self.is_button_or_preset(c));
+        let btn_changed = self.view.buttons.set_hovered(hover_btn);
         let before = std::mem::replace(&mut self.view.hovered, control);
-        if before != control {
+        if before != control || btn_changed {
             self.mark_control(before);
             self.mark_control(control);
         }
@@ -1550,12 +1645,41 @@ impl SettingsApp {
         }
     }
 
+    fn mark_scrollbar(&mut self) {
+        let s = self.layout.scale;
+        self.damage.mark(RectF::new(
+            self.layout.pane.right() - 14.0 * s,
+            self.layout.viewport.y,
+            14.0 * s,
+            self.layout.viewport.height,
+        ));
+    }
+
+    fn sync_scroller_bounds(&mut self) {
+        let vp_dips = (self.layout.viewport.height / self.layout.scale.max(0.5)).max(1.0);
+        self.scroller
+            .set_bounds(vp_dips + self.layout.max_scroll, vp_dips);
+    }
+
     fn scroll_by(&mut self, amount: f32) {
-        if self.scroll_goal == self.layout.scroll {
+        if amount.abs() < 1e-4 {
+            return;
+        }
+        if !self.scroller.is_animating() {
             // A glide starting from rest times its first step afresh.
             self.scroll_tick = None;
         }
-        self.scroll_goal = (self.scroll_goal + amount).clamp(0.0, self.layout.max_scroll);
+        let before_alpha = self.view.scrollbar_alpha;
+        self.sync_scroller_bounds();
+        self.scroller.scroll_by(amount);
+        self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+        if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+            self.mark_scrollbar();
+        }
+        if self.scroller.reduced_motion() {
+            self.update_layout(self.scroller.offset());
+            self.mark_pane();
+        }
     }
 
     fn update_layout(&mut self, scroll: f32) {
@@ -1569,8 +1693,9 @@ impl SettingsApp {
             strings_for(&self.view.appearance),
             &self.window_apps,
         );
-        self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
+        self.sync_scroller_bounds();
         self.fit_popups();
+        self.sync_preset_pill();
     }
 
     fn fit_popups(&mut self) {
@@ -1660,6 +1785,42 @@ impl SettingsApp {
                 self.view.list = None;
             }
         }
+        if self.view.buttons.is_moving() {
+            let keys: Vec<Control> = self.view.buttons.moving().collect();
+            self.view.buttons.step(now);
+            for key in keys {
+                self.mark_control(Some(key));
+            }
+        }
+        if self.preset_pill.is_moving() {
+            self.preset_pill.step(now);
+            self.view.preset_pill = self.preset_pill.motion();
+            if self.layout.preset_track.width > 0.0 {
+                self.mark_in_pane(self.layout.preset_track);
+            }
+        }
+        if self.scroller.is_animating() {
+            let dt = self
+                .scroll_tick
+                .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32().min(0.05));
+            let before_off = self.scroller.offset();
+            let before_alpha = self.view.scrollbar_alpha;
+            self.scroller.step(dt);
+            self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+            if (self.scroller.offset() - before_off).abs() > 1e-4 {
+                self.update_layout(self.scroller.offset());
+                self.mark_pane();
+            } else if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+                self.mark_scrollbar();
+            }
+            self.scroll_tick = self.scroller.is_animating().then_some(now);
+        } else {
+            self.scroll_tick = None;
+            if (self.view.scrollbar_alpha - self.scroller.scrollbar_alpha).abs() > 1e-4 {
+                self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+                self.mark_scrollbar();
+            }
+        }
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
@@ -1668,16 +1829,16 @@ impl SettingsApp {
             && (self.knob.is_moving()
                 || self.switch.is_moving()
                 || self.sidebar.is_moving(&self.layout)
+                || self.view.buttons.is_moving()
+                || self.preset_pill.is_moving()
                 || self.lights_anim.is_animating()
+                || self.scroller.is_animating()
                 || self.view.list.as_ref().is_some_and(|list| list.is_moving())
                 || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
-        self.present_failures < PRESENT_ATTEMPTS
-            && self
-                .damage
-                .needs_frame(self.layout.scroll, self.scroll_goal)
+        self.present_failures < PRESENT_ATTEMPTS && self.damage.is_dirty()
     }
 
     fn select_next_control(&mut self, reverse: bool) {
@@ -1704,18 +1865,20 @@ impl SettingsApp {
         } else {
             0.0
         };
-        self.scroll_goal = self.layout.scroll;
-        self.scroll_by(shift / self.layout.scale);
+        if shift.abs() > 0.5 {
+            self.scroller.jump_to(self.layout.scroll);
+            self.scroll_by(shift / self.layout.scale);
+        }
     }
 
-    fn close(&mut self, window: &SettingsWindow) {
+    fn close(&mut self, window: &MakoAppWindow) {
         self.closing = true;
         self.drag = None;
         self.pressed = None;
         window.request_close();
     }
 
-    fn paint(&mut self, window: &mut SettingsWindow) {
+    fn paint(&mut self, window: &mut MakoAppWindow) {
         let size = window.client_size_and_dpi();
         if self.size != size {
             self.size = size;
@@ -1759,21 +1922,22 @@ impl SettingsApp {
     /// Brings what moves to now and draws what changed into `frame`; the rectangles it drew.
     fn draw_frame(&mut self, backdrop: bool) -> Vec<ScreenRect> {
         self.step_motion();
-        if self.scroll_goal != self.layout.scroll {
-            let now = Instant::now();
-            let dt = self
-                .scroll_tick
-                .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32());
-            let next = scroll_step(self.layout.scroll, self.scroll_goal, dt);
-            self.update_layout(next);
-            self.scroll_tick = (self.scroll_goal != self.layout.scroll).then_some(now);
-            self.mark_pane();
-        } else {
-            self.scroll_tick = None;
-        }
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         let mut glass = vec![self.header()];
+        if self.layout.preset_track.width > 0.0 {
+            glass.push(inflate(self.layout.preset_track, 16.0 * self.layout.scale));
+        }
+        for &(control, rect) in &self.layout.presets {
+            if control == Control::Reset {
+                glass.push(inflate(rect, 18.0 * self.layout.scale));
+            }
+        }
+        for row in &self.layout.actions {
+            for &(_, _, rect) in &row.buttons {
+                glass.push(inflate(rect, 18.0 * self.layout.scale));
+            }
+        }
         glass.extend(self.view.list.as_ref().map(|list| {
             let (region, pane) = (list.region(), self.layout.pane);
             let x = region.x.max(pane.x);
@@ -1799,7 +1963,7 @@ impl SettingsApp {
         let pressed = self.view.nav.pressed;
         self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
 
-        let has_query = !self.view.search.query.is_empty();
+        let has_query = !self.view.search.field.is_empty();
         let over_clear = !self.layout.compact
             && has_query
             && self.layout.search_clear_rect().contains(x, y);
@@ -1833,9 +1997,6 @@ impl SettingsApp {
             self.mark_control(self.switch.control);
         }
     }
-}
-
-impl SettingsWindowHandler for SettingsApp {
     fn is_drag_area(&self, x: f32, y: f32) -> bool {
         // A press on the title bar with a list open only closes the list.
         !self.list_is_open()
@@ -1843,13 +2004,24 @@ impl SettingsWindowHandler for SettingsApp {
             && y < self.layout.viewport.y
             && !self.layout.nav_pill.contains(x, y)
     }
+}
 
-    fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
-        self.layout.window_button(x, y).map(|button| match button {
-            WindowButton::Close => crate::WindowButtonKind::Close,
-            WindowButton::Minimize => crate::WindowButtonKind::Minimize,
-            WindowButton::Maximize => crate::WindowButtonKind::Maximize,
-        })
+impl AppWindowHandler for SettingsApp {
+    fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
+        let light = self.layout.window_button(x, y).map(|button| match button {
+            WindowButton::Close => TrafficLightKind::Close,
+            WindowButton::Minimize => TrafficLightKind::Minimize,
+            WindowButton::Maximize => TrafficLightKind::Maximize,
+        });
+        standard_chrome_hit_test(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.maximized,
+            x,
+            y,
+            light,
+            self.is_drag_area(x, y),
+        )
     }
 
     fn cursor_shape(&self) -> WinCursor {
@@ -1860,42 +2032,74 @@ impl SettingsWindowHandler for SettingsApp {
         }
     }
 
-    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
         if self.list_event(&event) {
             window.set_animating(self.needs_frame(window.is_minimized()));
             return;
         }
         match event {
-            SettingsWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
-            SettingsWindowEvent::MouseLeave => {
+            AppWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
+            AppWindowEvent::MouseLeave => {
                 self.set_hovered(None);
                 self.set_nav_pointer(None, None);
                 self.sidebar.set_hovered(None);
                 self.pointer_in_search = false;
-                if self.view.search.hovered.take().is_some() || self.view.search.hovered_clear {
+                if self.view.search.hovered.take().is_some()
+                    || self.view.search.hovered_clear
+                    || self.view.search.pressed_clear
+                {
                     self.view.search.hovered_clear = false;
+                    self.view.search.pressed_clear = false;
                     self.mark_sidebar();
                 }
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
-            SettingsWindowEvent::MouseDown {
-                x, y, button: 0, ..
+            AppWindowEvent::DoubleClick { x, y, .. }
+                if !self.layout.compact && self.layout.search.contains(x, y) =>
+            {
+                self.focus_search();
+                self.view.search.field.select_all();
+                self.mark_sidebar();
+            }
+            AppWindowEvent::MouseDown {
+                x, y, button: 0, mods,
             } => {
                 // Sidebar search capsule and live search results take priority in the sidebar.
                 if !self.layout.compact && self.layout.search.contains(x, y) {
-                    if !self.view.search.query.is_empty()
+                    if !self.view.search.field.is_empty()
                         && self.layout.search_clear_rect().contains(x, y)
                     {
+                        self.view.search.pressed_clear = true;
                         self.set_search_query(String::new());
                         self.focus_search();
                     } else {
                         self.focus_search();
+                        let style = FieldStyle {
+                            face: mako_ui::text::FontFace::Regular,
+                            size_px: (mako_ui::tokens::Typography::CAPTION * self.layout.scale)
+                                .round(),
+                            text: 0,
+                            placeholder: 0,
+                            selection: 0,
+                            caret: 0,
+                        };
+                        let text_rect = self
+                            .layout
+                            .search_text_rect(!self.view.search.field.is_empty());
+                        let idx = self.view.search.field.index_at(
+                            &mut self.scene.text,
+                            text_rect,
+                            x,
+                            &style,
+                        );
+                        self.view.search.field.move_to(idx, mods.shift);
+                        self.mark_sidebar();
                     }
                     window.set_animating(self.needs_frame(window.is_minimized()));
                     return;
                 }
-                if !self.layout.compact && !self.view.search.query.is_empty() {
+                if !self.layout.compact && !self.view.search.field.is_empty() {
                     if let Some(idx) = self
                         .layout
                         .search_result_at(self.view.search.results.len(), x, y)
@@ -1916,6 +2120,16 @@ impl SettingsWindowHandler for SettingsApp {
                 let nav = self.layout.nav_at(x, y);
                 self.set_nav_pointer(nav, nav.filter(|&button| self.view.nav.enabled(button)));
                 self.pressed = self.layout.hit(x, y);
+                let press_btn = self.pressed.filter(|&c| self.is_glass_button(c));
+                if self.view.buttons.set_pressed(press_btn) {
+                    self.mark_control(press_btn);
+                }
+                if self
+                    .preset_pill
+                    .set_held(matches!(self.pressed, Some(Control::Preset(_))))
+                {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if self.view.pressed != self.pressed {
                     let prev = std::mem::replace(&mut self.view.pressed, self.pressed);
                     self.mark_control(prev);
@@ -1956,7 +2170,7 @@ impl SettingsWindowHandler for SettingsApp {
                     if x >= rail.x - 7.0 * self.layout.scale
                         && x <= rail.right() + 7.0 * self.layout.scale
                     {
-                        self.scroll_goal = self.layout.scroll;
+                        self.scroller.jump_to(self.layout.scroll);
                         self.drag = Some(control);
                         window.capture_pointer();
                         self.drag_to(control, x);
@@ -1964,11 +2178,15 @@ impl SettingsWindowHandler for SettingsApp {
                 }
             }
             // The mouse's side buttons walk history, as in a browser.
-            SettingsWindowEvent::MouseDown { button: 3, .. } => self.go(NavButton::Back),
-            SettingsWindowEvent::MouseDown { button: 4, .. } => self.go(NavButton::Forward),
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseDown { button: 3, .. } => self.go(NavButton::Back),
+            AppWindowEvent::MouseDown { button: 4, .. } => self.go(NavButton::Forward),
+            AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
+                if self.view.search.pressed_clear {
+                    self.view.search.pressed_clear = false;
+                    self.mark_sidebar();
+                }
                 let nav = self.view.nav.pressed.take();
                 self.set_nav_pointer(self.layout.nav_at(x, y), None);
                 let switch = self.switch.pressed.then(|| self.switch.release());
@@ -2006,13 +2224,29 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
                 self.pressed = None;
+                if self.view.buttons.set_pressed(None) {
+                    self.mark_control(self.view.pressed);
+                }
+                if self.preset_pill.set_held(false) {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if let Some(prev) = self.view.pressed.take() {
                     self.mark_control(Some(prev));
                 }
             }
-            SettingsWindowEvent::CaptureLost => {
+            AppWindowEvent::CaptureLost => {
+                if self.view.search.pressed_clear {
+                    self.view.search.pressed_clear = false;
+                    self.mark_sidebar();
+                }
                 self.drag = None;
                 self.pressed = None;
+                if self.view.buttons.set_pressed(None) {
+                    self.mark_control(self.view.pressed);
+                }
+                if self.preset_pill.set_held(false) {
+                    self.mark_in_pane(self.layout.preset_track);
+                }
                 if let Some(prev) = self.view.pressed.take() {
                     self.mark_control(Some(prev));
                 }
@@ -2022,30 +2256,22 @@ impl SettingsWindowHandler for SettingsApp {
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
-            SettingsWindowEvent::Wheel { x, y, delta_y, .. }
+            AppWindowEvent::Wheel { x, y, delta_y, .. }
                 if self.layout.viewport.contains(x, y) && self.drag.is_none() =>
             {
                 self.scroll_by(-delta_y * 54.0);
             }
-            SettingsWindowEvent::KeyDown { vk, mods } => {
+            AppWindowEvent::KeyDown { vk, mods } => {
                 if vk == VK_F && mods.ctrl {
                     self.focus_search();
+                    self.view.search.field.select_all();
                 } else if self.view.search.focused {
                     match vk {
                         vk::ESCAPE => {
-                            if !self.view.search.query.is_empty() {
+                            if !self.view.search.field.is_empty() {
                                 self.set_search_query(String::new());
                             } else {
                                 self.unfocus_search();
-                            }
-                        }
-                        VK_BACK => {
-                            if mods.ctrl {
-                                self.set_search_query(String::new());
-                            } else if !self.view.search.query.is_empty() {
-                                let mut next = self.view.search.query.clone();
-                                next.pop();
-                                self.set_search_query(next);
                             }
                         }
                         vk::UP => {
@@ -2072,7 +2298,18 @@ impl SettingsWindowHandler for SettingsApp {
                             self.unfocus_search();
                             self.select_next_control(mods.shift);
                         }
-                        _ => {}
+                        _ => {
+                            let mut cb = SystemClipboard;
+                            match self.view.search.field.key(
+                                to_ui_key(vk),
+                                to_ui_modifiers(mods),
+                                &mut cb,
+                            ) {
+                                FieldEvent::Edited => self.refresh_search_results(),
+                                FieldEvent::Moved | FieldEvent::Kept => self.mark_sidebar(),
+                                FieldEvent::Ignored => {}
+                            }
+                        }
                     }
                 } else {
                     match vk {
@@ -2093,6 +2330,10 @@ impl SettingsWindowHandler for SettingsApp {
                         }
                         vk::ENTER | vk::SPACE => {
                             if let Some(control) = self.view.keyboard_focus {
+                                if self.is_glass_button(control) {
+                                    self.view.buttons.kick(control);
+                                    self.mark_control(Some(control));
+                                }
                                 self.activate(control);
                             }
                         }
@@ -2115,24 +2356,20 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
             }
-            SettingsWindowEvent::Char(ch) if self.view.search.focused => {
-                if !ch.is_control()
-                    && self.view.search.query.chars().count() < MAX_SEARCH_QUERY_CHARS
-                {
-                    let mut next = self.view.search.query.clone();
-                    next.push(ch);
-                    self.set_search_query(next);
+            AppWindowEvent::Char(ch) if self.view.search.focused => {
+                if self.view.search.field.char(ch) == FieldEvent::Edited {
+                    self.refresh_search_results();
                 }
             }
-            SettingsWindowEvent::SystemThemeChanged(dark) => {
+            AppWindowEvent::SystemThemeChanged(dark) => {
                 self.view.os_dark = dark;
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => {
+            AppWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            AppWindowEvent::WallpaperChanged => {
                 self.wallpaper.load(window.window_rect(), window.wake_handle());
             }
-            SettingsWindowEvent::FocusChanged(focused) => {
+            AppWindowEvent::FocusChanged(focused) => {
                 if focused && self.os_side_effects {
                     let finder_on = is_finder_default_folder_handler();
                     let activity_on = is_activity_default_task_manager();
@@ -2167,18 +2404,19 @@ impl SettingsWindowHandler for SettingsApp {
                 self.set_focused(focused);
                 self.mark_control(self.view.keyboard_focus);
             }
-            SettingsWindowEvent::PaintRequested => {
+            AppWindowEvent::PaintRequested => {
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::Resized { .. } => {
+            AppWindowEvent::Resized { maximized, .. } => {
+                self.maximized = maximized;
                 if !window.has_glass_backdrop() {
                     self.present_failures = 0;
                 }
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::AnimationTick => self.paint(window),
-            SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
-            SettingsWindowEvent::CloseRequested => self.close(window),
+            AppWindowEvent::AnimationTick => self.paint(window),
+            AppWindowEvent::WorkerWake => self.handle_inbox(window),
+            AppWindowEvent::CloseRequested => self.close(window),
             _ => {}
         }
         window.set_animating(self.needs_frame(window.is_minimized()));
@@ -2257,8 +2495,8 @@ mod tests {
         app
     }
 
-    fn key(vk: u16) -> SettingsWindowEvent {
-        SettingsWindowEvent::KeyDown {
+    fn key(vk: u16) -> AppWindowEvent {
+        AppWindowEvent::KeyDown {
             vk,
             mods: Default::default(),
         }
@@ -2326,7 +2564,7 @@ mod tests {
         let button = app.layout.popup(Popup::DockHide).unwrap().button;
         let (x, y) = (button.center_x(), button.center_y());
         app.open_list(Popup::DockHide, Some((x, y)));
-        let click = SettingsWindowEvent::MouseUp {
+        let click = AppWindowEvent::MouseUp {
             x,
             y,
             button: 0,
@@ -2335,7 +2573,7 @@ mod tests {
         assert!(app.list_event(&click) && app.list_is_open());
 
         // The page neither scrolls nor lights up under it.
-        let wheel = SettingsWindowEvent::Wheel {
+        let wheel = AppWindowEvent::Wheel {
             x,
             y,
             delta_x: 0.0,
@@ -2343,7 +2581,7 @@ mod tests {
             mods,
         };
         assert!(app.list_event(&wheel));
-        assert_eq!(app.scroll_goal, app.layout.scroll);
+        assert_eq!(app.scroller.target(), app.layout.scroll);
         let (_, switch) = *app
             .layout
             .controls
@@ -2351,13 +2589,13 @@ mod tests {
             .find(|(control, _)| *control == Control::ToggleLaunchBounce)
             .unwrap();
         let (x, y) = (switch.x + 4.0, switch.center_y());
-        assert!(app.list_event(&SettingsWindowEvent::MouseMove { x, y, mods }));
+        assert!(app.list_event(&AppWindowEvent::MouseMove { x, y, mods }));
         assert_eq!(app.view.hovered, None);
         assert!(!app.is_drag_area(app.layout.title.center_x(), 4.0));
 
         // A press on a switch closes the list and leaves the switch alone.
         let before = app.view.appearance;
-        assert!(app.list_event(&SettingsWindowEvent::MouseDown {
+        assert!(app.list_event(&AppWindowEvent::MouseDown {
             x,
             y,
             button: 0,
@@ -2938,6 +3176,10 @@ mod tests {
                     hovered: dock_motion.then_some(NavButton::Back),
                     ..scene::NavState::default()
                 },
+                search: scene::SearchView {
+                    field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
+                    ..Default::default()
+                },
                 ..View::default()
             };
             let mut frame = vec![0u32; (w * h) as usize];
@@ -3116,30 +3358,18 @@ mod tests {
     #[test]
     fn scroll_glides_at_the_same_speed_at_any_refresh_rate() {
         let run = |hz: u32| {
-            let mut scroll = 0.0;
+            let mut scroller = SmoothScroller::new();
+            scroller.set_bounds(2000.0, 400.0);
+            scroller.scroll_by(1000.0);
             for _ in 0..hz {
-                scroll = scroll_step(scroll, 1000.0, 1.0 / hz as f32);
+                scroller.step(1.0 / hz as f32);
             }
-            scroll
+            scroller.offset()
         };
         let (at_60, at_120, at_240) = (run(60), run(120), run(240));
-        assert!((at_60 - at_120).abs() < 0.5, "{at_60} vs {at_120}");
-        assert!((at_60 - at_240).abs() < 0.5, "{at_60} vs {at_240}");
-        // Partway too: a sixth of a second covers the same ground at 60 and 120 Hz.
-        let mut slow = 0.0;
-        let mut fast = 0.0;
-        for step in 0..20 {
-            if step < 10 {
-                slow = scroll_step(slow, 1000.0, 1.0 / 60.0);
-            }
-            fast = scroll_step(fast, 1000.0, 1.0 / 120.0);
-        }
-        assert!((slow - fast).abs() < 0.5, "{slow} vs {fast}");
-        // 60 Hz keeps today's feel, and the last stretch snaps onto the goal.
-        assert!((scroll_step(0.0, 100.0, 1.0 / 60.0) - 32.0).abs() < 1e-3);
-        assert_eq!(scroll_step(99.5, 100.0, 1.0 / 60.0), 100.0);
-        // A long stall steps at most two 60 Hz frames' worth.
-        assert!(scroll_step(0.0, 100.0, 1.0) < 54.0);
+        assert!((at_60 - at_120).abs() < 2.0, "{at_60} vs {at_120}");
+        assert!((at_60 - at_240).abs() < 2.0, "{at_60} vs {at_240}");
+        assert!((at_60 - 1000.0).abs() < 2.0, "converged at 1s: {at_60}");
     }
 
     #[test]
@@ -3254,7 +3484,7 @@ mod tests {
                 app.update_layout(0.0);
                 app.sidebar.snap(&app.layout);
                 app.view.focused = true;
-                app.scroll_goal = scroll.min(app.layout.max_scroll);
+                app.scroller.scroll_by(scroll.min(app.layout.max_scroll));
                 app.damage = Damage::FULL;
                 run_and_check(&mut app, "first");
                 // The window blurs what is behind the sidebar only (`set_glass_width`).
@@ -3376,12 +3606,11 @@ mod tests {
     #[test]
     fn settled_settings_does_not_request_another_frame() {
         let mut damage = Damage::CLEAN;
-        assert!(!damage.needs_frame(17.0, 17.0));
-        assert!(damage.needs_frame(17.0, 30.0));
+        assert!(!damage.is_dirty());
         damage.mark(RectF::new(0.0, 0.0, 9.0, 9.0));
-        assert!(damage.needs_frame(30.0, 30.0));
+        assert!(damage.is_dirty());
         let _ = std::mem::take(&mut damage);
-        assert!(!damage.needs_frame(30.0, 30.0));
+        assert!(!damage.is_dirty());
     }
 
     #[test]
@@ -3568,8 +3797,8 @@ mod tests {
 
         let mut app = offscreen_app(Page::WindowButtons);
         app.window_apps = apps;
-        app.scroll_goal = f32::MAX;
         app.update_layout(f32::MAX);
+        app.scroller.jump_to(app.layout.scroll);
         app.sidebar.snap(&app.layout);
         app.view.focused = true;
         app.damage = Damage::FULL;
@@ -3617,16 +3846,16 @@ mod tests {
         run_and_check(&mut app, "the keyboard on the row");
         app.set_hovered(Some(open));
         run_and_check(&mut app, "and the pointer");
-        let left_at = app.scroll_goal;
+        let left_at = app.scroller.target();
 
         app.activate(open);
-        assert_eq!((app.page, app.scroll_goal), (Page::WindowButtons, 0.0));
+        assert_eq!((app.page, app.scroller.target()), (Page::WindowButtons, 0.0));
         let lit: Vec<_> = app.layout.sidebar_rows.iter().filter(|r| r.active).collect();
         assert_eq!(lit.iter().map(|r| r.page).collect::<Vec<_>>(), [Some(Page::DesktopDock)]);
         run_and_check(&mut app, "its page");
         assert!(!app.needs_frame(false), "settled to 0% idle");
         app.go(NavButton::Back);
-        assert_eq!((app.page, app.scroll_goal), (Page::DesktopDock, left_at));
+        assert_eq!((app.page, app.scroller.target()), (Page::DesktopDock, left_at));
         // The sidebar's own row goes back there as well.
         app.go(NavButton::Forward);
         assert_eq!(app.page, Page::WindowButtons);
@@ -3723,7 +3952,7 @@ mod tests {
     #[test]
     fn show_page_ipc_navigates_with_history_and_clears_transient_state() {
         let mut app = offscreen_app(Page::Appearance);
-        app.scroll_goal = 96.0;
+        app.scroller.jump_to(96.0);
         app.set_hovered(Some(Control::Reset));
         app.set_keyboard_focus(Some(Control::Reset));
         assert!(!app.view.nav.can_back);
@@ -3732,7 +3961,7 @@ mod tests {
             page: Page::MenuBar,
         }));
         assert_eq!(app.page, Page::MenuBar);
-        assert_eq!(app.scroll_goal, 0.0);
+        assert_eq!(app.scroller.target(), 0.0);
         assert!(app.view.hovered.is_none());
         assert!(app.view.keyboard_focus.is_none());
         assert!(app.view.nav.can_back);
@@ -3741,7 +3970,7 @@ mod tests {
         // Back returns to Appearance at its previous scroll offset; Forward returns to MenuBar.
         app.go(NavButton::Back);
         assert_eq!(app.page, Page::Appearance);
-        assert_eq!(app.scroll_goal, 96.0);
+        assert_eq!(app.scroller.target(), 96.0);
         assert!(app.view.nav.can_forward);
 
         app.go(NavButton::Forward);
@@ -3763,8 +3992,8 @@ mod tests {
         assert!(app.view.appearance.menu_bar.spotlight_quick_actions);
 
         // Scroll to the lower half of the Menu Bar pane so the live controls are in view.
-        app.scroll_goal = app.layout.max_scroll;
-        app.update_layout(app.scroll_goal);
+        app.update_layout(app.layout.max_scroll);
+        app.scroller.jump_to(app.layout.scroll);
         app.damage = Damage::FULL;
         run_and_check(&mut app, "scrolled");
 
@@ -3884,7 +4113,7 @@ mod tests {
         // clears search, and records Back history to Appearance.
         app.activate_search_result(0);
         assert_eq!(app.page, Page::Spotlight);
-        assert!(app.view.search.query.is_empty());
+        assert!(app.view.search.field.is_empty());
         assert!(!app.view.search.focused);
         assert_eq!(
             app.view.keyboard_focus,
@@ -4033,5 +4262,103 @@ mod tests {
         assert!(app.view.nav.can_forward);
         app.go(NavButton::Forward);
         assert_eq!(app.page, Page::Defaults);
+    }
+
+    #[test]
+    fn sidebar_search_text_field_supports_caret_selection_and_editing() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.focus_search();
+        assert!(app.view.search.focused);
+        for ch in "dock".chars() {
+            assert_eq!(app.view.search.field.char(ch), FieldEvent::Edited);
+        }
+        app.refresh_search_results();
+        assert_eq!(app.view.search.field.text(), "dock");
+        assert!(!app.view.search.results.is_empty());
+
+        // Select all & replace via TextField (previously impossible with raw String push/pop).
+        app.view.search.field.select_all();
+        assert_eq!(app.view.search.field.selected_text(), "dock");
+        assert_eq!(app.view.search.field.char('g'), FieldEvent::Edited);
+        app.refresh_search_results();
+        assert_eq!(app.view.search.field.text(), "g");
+
+        // Clearing resets query and results cleanly.
+        app.set_search_query(String::new());
+        assert!(app.view.search.field.is_empty());
+        assert!(app.view.search.results.is_empty());
+    }
+
+    #[test]
+    fn glass_buttons_and_preset_pill_animate_and_settle_idle() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.damage = Damage::FULL;
+        draw_and_check(&mut app, "initial Appearance frame");
+        let reset_rect = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, r)| (c == Control::Reset).then_some(r))
+            .expect("Reset button on Appearance pane");
+        app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
+        assert!(app.view.buttons.is_moving());
+        run_and_check(&mut app, "hover glass Reset button");
+        assert!(!app.needs_frame(false), "Reset button settles to 0% idle");
+
+        // Switch preset and verify gliding pill animates and settles cleanly.
+        let frosted = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, _)| match c {
+                Control::Preset(p) if p.apply(app.view.appearance.glass) != app.view.appearance.glass => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .expect("another glass preset on Appearance pane");
+        app.activate(frosted);
+        assert!(app.preset_pill.is_moving());
+        run_and_check(&mut app, "glide glass preset pill");
+        assert!(!app.needs_frame(false), "preset pill settles to 0% idle");
+    }
+
+    #[test]
+    fn reduced_motion_snaps_scroller_presets_and_buttons_immediately() {
+        let mut app = offscreen_app(Page::Appearance);
+        let mut appearance = app.view.appearance;
+        appearance.reduce_motion = true;
+        app.set_appearance(appearance);
+        assert!(app.reduced_motion());
+
+        // Scrolling snaps immediately to the target offset.
+        app.scroll_by(40.0);
+        assert!((app.scroller.offset() - app.scroller.target()).abs() < 1e-3);
+
+        // Switching presets snaps the gliding pill immediately without requesting frames.
+        let other = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, _)| match c {
+                Control::Preset(p) if p.apply(app.view.appearance.glass) != app.view.appearance.glass => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .expect("another glass preset");
+        app.activate(other);
+        assert!(!app.preset_pill.is_moving());
+
+        // Hovering and kicking a glass button does not start spring loops under reduced motion.
+        let reset_rect = app
+            .layout
+            .presets
+            .iter()
+            .find_map(|&(c, r)| (c == Control::Reset).then_some(r))
+            .expect("Reset button");
+        app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
+        app.view.buttons.kick(Control::Reset);
+        assert!(!app.view.buttons.is_moving());
     }
 }

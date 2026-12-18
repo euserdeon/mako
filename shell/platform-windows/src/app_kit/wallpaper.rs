@@ -7,7 +7,7 @@ use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::BackdropProvider;
 
 use crate::dpi::{monitor_metrics_at, primary_monitor_metrics};
-use crate::settings_window::SettingsWakeHandle;
+use crate::app_window::AppWakeHandle;
 use crate::wallpaper::Win32WallpaperBackdrop;
 
 /// The decoded wallpaper of the monitor a window is on, loaded off the UI thread, so the
@@ -27,7 +27,7 @@ struct Probe {
 
 impl WallpaperProbe {
     /// Loads the wallpaper behind `window`; `wake` tells when it is there.
-    pub(crate) fn load(&self, window: ScreenRect, wake: SettingsWakeHandle) {
+    pub(crate) fn load(&self, window: ScreenRect, wake: AppWakeHandle) {
         self.load_for_monitor(monitor_metrics_at(window), move || wake.wake());
     }
 
@@ -70,7 +70,7 @@ impl WallpaperProbe {
     }
 
     /// Loads it again if `window` went to another monitor, or its monitor changed.
-    pub(crate) fn follow(&self, window: ScreenRect, wake: SettingsWakeHandle) {
+    pub(crate) fn follow(&self, window: ScreenRect, wake: AppWakeHandle) {
         let monitor = Some(monitor_metrics_at(window).screen_rect);
         let moved = self.0.lock().is_ok_and(|probe| {
             // Not asked for at all yet: the window does that itself, once.

@@ -1,5 +1,28 @@
 //! Unified damped springs and smooth scrolling with deterministic 0%-idle settling.
 
+/// Motion accessibility preference for springs and liquid morph transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionPreference {
+    /// Full spring physics and Liquid Glass morphs.
+    #[default]
+    Full,
+    /// Replaces springs and liquid morphs with immediate settles to respect reduced-motion
+    /// preferences (OS `SPI_GETCLIENTAREAANIMATION` or `Appearance::reduce_motion`).
+    Reduced,
+}
+
+impl MotionPreference {
+    #[inline]
+    pub const fn from_reduced(reduced: bool) -> Self {
+        if reduced { Self::Reduced } else { Self::Full }
+    }
+
+    #[inline]
+    pub const fn is_reduced(self) -> bool {
+        matches!(self, Self::Reduced)
+    }
+}
+
 /// Parameters for a damped second-order spring (`zeta < 1.0` overshoots).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringSpec {
@@ -118,6 +141,18 @@ impl DampedSpring {
 
     /// Steps by `dt` seconds. Returns `true` if the value changed (caller should repaint).
     pub fn step(&mut self, dt: f32) -> bool {
+        self.step_with_motion(dt, MotionPreference::Full)
+    }
+
+    /// Steps by `dt` seconds honoring `motion`. Under [`MotionPreference::Reduced`], snaps
+    /// immediately to `target` with zero velocity and settles to 0% idle.
+    pub fn step_with_motion(&mut self, dt: f32, motion: MotionPreference) -> bool {
+        if motion.is_reduced() {
+            let changed = self.value != self.target || self.velocity != 0.0;
+            self.value = self.target;
+            self.velocity = 0.0;
+            return changed;
+        }
         if self.is_settled() {
             let changed = self.value != self.target || self.velocity != 0.0;
             self.value = self.target;
@@ -149,6 +184,7 @@ pub struct SmoothScroller {
     pub max_offset: f32,
     pub scrollbar_alpha: f32,
     fade_hold_secs: f32,
+    reduced_motion: bool,
 }
 
 impl Default for SmoothScroller {
@@ -164,7 +200,20 @@ impl SmoothScroller {
             max_offset: 0.0,
             scrollbar_alpha: 0.0,
             fade_hold_secs: 0.0,
+            reduced_motion: false,
         }
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.spring.snap(self.spring.target.clamp(0.0, self.max_offset));
+        }
+    }
+
+    #[inline]
+    pub const fn reduced_motion(&self) -> bool {
+        self.reduced_motion
     }
 
     #[inline]
@@ -193,7 +242,12 @@ impl SmoothScroller {
         if self.max_offset <= 0.5 {
             return;
         }
-        self.spring.target = (self.spring.target + delta).clamp(0.0, self.max_offset);
+        let next = (self.spring.target + delta).clamp(0.0, self.max_offset);
+        if self.reduced_motion {
+            self.spring.snap(next);
+        } else {
+            self.spring.target = next;
+        }
         self.scrollbar_alpha = 1.0;
         self.fade_hold_secs = 0.85;
     }
@@ -207,12 +261,19 @@ impl SmoothScroller {
             return;
         }
         let cur = self.spring.target;
-        if item_start < cur {
-            self.spring.target = item_start.clamp(0.0, self.max_offset);
-            self.scrollbar_alpha = 1.0;
-            self.fade_hold_secs = 0.65;
+        let next = if item_start < cur {
+            Some(item_start.clamp(0.0, self.max_offset))
         } else if item_end > cur + viewport_size {
-            self.spring.target = (item_end - viewport_size).clamp(0.0, self.max_offset);
+            Some((item_end - viewport_size).clamp(0.0, self.max_offset))
+        } else {
+            None
+        };
+        if let Some(target) = next {
+            if self.reduced_motion {
+                self.spring.snap(target);
+            } else {
+                self.spring.target = target;
+            }
             self.scrollbar_alpha = 1.0;
             self.fade_hold_secs = 0.65;
         }
@@ -284,5 +345,22 @@ mod tests {
         assert!(!scroller.is_animating());
         assert!((scroller.offset() - 180.0).abs() < 0.01);
         assert_eq!(scroller.scrollbar_alpha, 0.0);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_springs_and_scroll_immediately() {
+        let mut s = DampedSpring::new(0.0, SpringSpec::CONTROL_POP);
+        s.set_target(1.0);
+        assert!(s.step_with_motion(1.0 / 120.0, MotionPreference::Reduced));
+        assert_eq!(s.value, 1.0);
+        assert_eq!(s.velocity, 0.0);
+        assert!(s.is_settled());
+        assert!(!s.step_with_motion(1.0 / 120.0, MotionPreference::Reduced));
+
+        let mut scroller = SmoothScroller::new();
+        scroller.set_bounds(1000.0, 200.0);
+        scroller.set_reduced_motion(true);
+        scroller.scroll_by(120.0);
+        assert_eq!(scroller.offset(), 120.0);
     }
 }

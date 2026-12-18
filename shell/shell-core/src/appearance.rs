@@ -702,6 +702,9 @@ pub struct Appearance {
     pub accent: AccentColor,
     pub glass: GlassProfile,
     pub animations: WindowAnimationSettings,
+    /// Accessibility preference: replaces spring/liquid morphs with immediate settles or crisp fades.
+    #[serde(default)]
+    pub reduce_motion: bool,
     #[serde(default)]
     pub dock: DockPreferences,
     /// Settings → Menu Bar.
@@ -795,6 +798,7 @@ mod tests {
         custom.defaults.finder_win_e = true;
         custom.defaults.finder_for_mako_folders = false;
         custom.defaults.activity_ctrl_shift_esc = true;
+        custom.reduce_motion = true;
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();
@@ -805,6 +809,10 @@ mod tests {
         let full_json = serde_json::to_string_pretty(&dock_cfg).unwrap();
         let imported_from_dock = Appearance::from_profile_json(&full_json).unwrap();
         assert_eq!(imported_from_dock, custom);
+
+        // Legacy profile without `reduce_motion` must default to false.
+        let legacy = Appearance::from_profile_json(r#"{"interface":"dark","accent":"blue","glass":{},"animations":{}}"#).unwrap();
+        assert!(!legacy.reduce_motion);
 
         assert!(Appearance::from_profile_json("{not-json").is_err());
     }

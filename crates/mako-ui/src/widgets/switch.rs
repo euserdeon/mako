@@ -7,7 +7,7 @@ use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
 use crate::color::{blend_straight, with_alpha};
-use crate::geom::{RectF, inset_rect};
+use crate::geom::RectF;
 use crate::glass_surface::{LensSource, liquid_lens};
 use crate::motion::spring_step;
 use crate::tokens::ThemeTokens;
@@ -74,12 +74,8 @@ pub fn draw_switch(
         track_color
     };
     let radius = track.height * 0.5;
-    if focused {
-        canvas.fill_rounded_rect(
-            inset_rect(track, -3.0 * s),
-            radius + 3.0 * s,
-            with_alpha(tokens.blue, 0.45),
-        );
+    if !dimmed && focused {
+        canvas.focus_ring(track, radius, with_alpha(tokens.blue, 0.75), s);
     }
     canvas.fill_rounded_rect(track, radius, track_color);
 
@@ -131,24 +127,49 @@ pub struct SwitchPhysics<K> {
     pub grab: Option<(f32, f32)>,
     pub dragged: bool,
     pub last_step: Option<Instant>,
+    reduced_motion: bool,
 }
 
 impl<K: Copy + PartialEq> SwitchPhysics<K> {
     pub const SETTLE: f32 = 0.004;
     pub const DRAG_SLOP: f32 = 3.0;
 
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.control = None;
+            self.velocity = 0.0;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.last_step = None;
+        }
+    }
+
     pub fn begin(&mut self, control: K, on: bool) {
+        if self.reduced_motion {
+            return;
+        }
         if self.control != Some(control) {
+            let reduced_motion = self.reduced_motion;
             *self = Self {
                 control: Some(control),
                 position: if on { 1.0 } else { 0.0 },
+                reduced_motion,
                 ..Self::default()
             };
         }
     }
 
     pub fn press(&mut self, control: K, on: bool, grab_x: Option<f32>) {
-        self.begin(control, on);
+        if self.control != Some(control) {
+            let reduced_motion = self.reduced_motion;
+            *self = Self {
+                control: Some(control),
+                position: if on { 1.0 } else { 0.0 },
+                reduced_motion,
+                ..Self::default()
+            };
+        }
         self.pressed = true;
         self.dragged = false;
         self.grab = grab_x.map(|x| (x, self.position));
@@ -193,6 +214,9 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
     /// A switch stays live from press (or flip) until `step` finds it settled, except while
     /// it is held still: then only a drag or the release (both repaint) wakes it again.
     pub fn is_moving(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
         self.control.is_some() && !self.held_still()
     }
 
@@ -209,10 +233,32 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
     }
 
     pub fn step(&mut self, now: Instant, on: Option<bool>) -> bool {
+        let reduced_motion = self.reduced_motion;
         let (Some(_), Some(on)) = (self.control, on) else {
-            *self = Self::default();
+            *self = Self {
+                reduced_motion,
+                ..Self::default()
+            };
             return false;
         };
+        if reduced_motion {
+            let target = if on { 1.0 } else { 0.0 };
+            if !self.pressed {
+                *self = Self {
+                    reduced_motion,
+                    ..Self::default()
+                };
+                return true;
+            }
+            if !self.dragged {
+                self.position = target;
+            }
+            self.velocity = 0.0;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.last_step = None;
+            return false;
+        }
         let dt = self
             .last_step
             .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
@@ -238,7 +284,10 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
             );
         }
         if !self.pressed && self.settled(target) {
-            *self = Self::default();
+            *self = Self {
+                reduced_motion,
+                ..Self::default()
+            };
             return true;
         }
         if self.held_still() {
@@ -266,8 +315,12 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         self.control.map(|control| SwitchMotion {
             control,
             position: self.position,
-            morph: self.morph,
-            stretch: (self.velocity.abs() * 0.035).min(0.3),
+            morph: if self.reduced_motion { 0.0 } else { self.morph },
+            stretch: if self.reduced_motion {
+                0.0
+            } else {
+                (self.velocity.abs() * 0.035).min(0.3)
+            },
         })
     }
 }
@@ -284,6 +337,7 @@ impl<K> Default for SwitchPhysics<K> {
             grab: None,
             dragged: false,
             last_step: None,
+            reduced_motion: false,
         }
     }
 }
@@ -307,5 +361,22 @@ mod tests {
         }
         assert!(peaked_morph > 0.5, "switch should swell into a liquid lens");
         assert!(!phys.is_moving(), "switch must settle to 0% idle");
+    }
+
+    #[test]
+    fn switch_reduced_motion_never_morphs_and_stays_idle() {
+        let mut phys = SwitchPhysics::default();
+        phys.set_reduced_motion(true);
+        phys.begin(1u8, false);
+        assert!(!phys.is_moving());
+        assert!(phys.motion().is_none());
+        let now = Instant::now();
+        phys.press(1u8, false, Some(10.0));
+        assert!(!phys.is_moving());
+        assert_eq!(phys.motion().unwrap().morph, 0.0);
+        phys.release();
+        phys.step(now, Some(true));
+        assert!(!phys.is_moving());
+        assert!(phys.motion().is_none());
     }
 }

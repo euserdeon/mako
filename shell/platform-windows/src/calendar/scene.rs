@@ -29,10 +29,10 @@ use shell_core::calendar::{
 use shell_core::{Appearance, Language, ScreenRect, UiStrings};
 use shell_ports::SystemFonts;
 
-use crate::app_kit::glass_button::{
-    ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
+use mako_ui::widgets::button::{
+    ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
-use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
@@ -265,11 +265,6 @@ pub(super) fn animates(hit: Hit) -> bool {
         Hit::World(WorldHit::Row(_) | WorldHit::Remove(_)) => true,
         _ => false,
     }
-}
-
-/// The focus ring's corner around a button drawn at `drawn` (it may have swollen past `rect`).
-fn swollen_radius(rect: RectF, drawn: RectF, radius: f32) -> f32 {
-    (radius + (drawn.height - rect.height) * 0.5).min(drawn.width.min(drawn.height) * 0.5)
 }
 
 /// Today's marker, as on every calendar: red, whatever the accent colour.
@@ -929,30 +924,20 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) -> RectF {
-        let drawn = draw_glass_button(
+        draw_glass_button(
             canvas,
             rect,
             radius,
-            ButtonLook {
+            GlassButtonLook {
                 tone,
                 motion: view.motion(hit),
+                focused,
                 dimmed,
             },
             view.state.appearance.glass,
             palette,
-            view.state.dark(),
             s,
-        );
-        if focused {
-            focus_ring(
-                canvas,
-                drawn,
-                swollen_radius(rect, drawn, radius),
-                with_alpha(palette.blue, 0.75),
-                s,
-            );
-        }
-        drawn
+        )
     }
 
     fn draw_toolbar(
@@ -1008,6 +993,8 @@ impl Scene {
                 label: view.strings.views[index],
                 hover: (motion.hover + motion.press.max(0.0) * 0.6)
                     * f32::from(kind != view.state.view),
+                focused: view.focused(Hit::View(kind)),
+                dimmed: false,
             }
         });
         let pill = view.pill.or_else(|| {
@@ -1030,20 +1017,8 @@ impl Scene {
             pill,
             view.state.appearance.glass,
             palette,
-            view.state.dark(),
             s,
         );
-        for &(kind, rect) in &layout.view_segments {
-            if view.focused(Hit::View(kind)) {
-                focus_ring(
-                    canvas,
-                    rect,
-                    rect.height * 0.5,
-                    with_alpha(palette.blue, 0.75),
-                    s,
-                );
-            }
-        }
 
         let today = self.glass_button(
             canvas,
@@ -2812,7 +2787,7 @@ impl Scene {
                         drawn,
                         face,
                         (12.5 * s).round(),
-                        button_ink(tone, palette, dark, false),
+                        button_ink(tone, palette, false),
                     );
                 }
             }
@@ -3273,7 +3248,7 @@ impl Scene {
                         drawn,
                         face,
                         (12.5 * s).round(),
-                        button_ink(tone, palette, dark, false),
+                        button_ink(tone, palette, false),
                     );
                 }
             }

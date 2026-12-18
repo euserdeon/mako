@@ -25,8 +25,8 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::PCWSTR;
 
+use crate::app_window::AppWakeHandle;
 use crate::finder_window::FinderWakeHandle;
-use crate::settings_window::SettingsWakeHandle;
 use crate::tracker::to_wide_null;
 use crate::window::DockWakeHandle;
 
@@ -248,14 +248,14 @@ pub struct SettingsIpcServer {
 }
 
 impl SettingsIpcServer {
-    pub fn start(tx: Sender<SettingsMessage>, wake: SettingsWakeHandle) -> Option<Self> {
+    pub fn start(tx: Sender<SettingsMessage>, wake: AppWakeHandle) -> Option<Self> {
         Self::start_on_pipe(default_settings_pipe_name(), tx, wake)
     }
 
     pub fn start_on_pipe(
         pipe_name: String,
         tx: Sender<SettingsMessage>,
-        wake: SettingsWakeHandle,
+        wake: AppWakeHandle,
     ) -> Option<Self> {
         let server = PipeServer::start("mako-settings-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<SettingsMessage>(line) {
@@ -291,14 +291,14 @@ pub struct CalendarIpcServer {
 }
 
 impl CalendarIpcServer {
-    pub fn start(tx: Sender<CalendarMessage>, wake: SettingsWakeHandle) -> Option<Self> {
+    pub fn start(tx: Sender<CalendarMessage>, wake: AppWakeHandle) -> Option<Self> {
         Self::start_on_pipe(default_calendar_pipe_name(), tx, wake)
     }
 
     pub fn start_on_pipe(
         pipe_name: String,
         tx: Sender<CalendarMessage>,
-        wake: SettingsWakeHandle,
+        wake: AppWakeHandle,
     ) -> Option<Self> {
         let server = PipeServer::start("mako-calendar-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<CalendarMessage>(line) {
@@ -317,14 +317,14 @@ pub struct ActivityIpcServer {
 }
 
 impl ActivityIpcServer {
-    pub fn start(tx: Sender<ActivityMessage>, wake: SettingsWakeHandle) -> Option<Self> {
+    pub fn start(tx: Sender<ActivityMessage>, wake: AppWakeHandle) -> Option<Self> {
         Self::start_on_pipe(default_activity_pipe_name(), tx, wake)
     }
 
     pub fn start_on_pipe(
         pipe_name: String,
         tx: Sender<ActivityMessage>,
-        wake: SettingsWakeHandle,
+        wake: AppWakeHandle,
     ) -> Option<Self> {
         let server = PipeServer::start("mako-activity-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<ActivityMessage>(line) {

@@ -23,7 +23,7 @@ pub(crate) const SELECTION_OPACITY: f32 = 0.94;
 /// Theme colors for Mako's own popup, shared across its presentation paths.
 pub(crate) struct MenuPalette {
     pub(crate) text: ColorRgb,
-    pub(crate) destructive_icon: ColorRgb,
+    pub(crate) destructive: ColorRgb,
     pub(crate) tint: [f32; 4],
     pub(crate) tone_curve: BackdropToneCurve,
     pub(crate) fallback_opacity: f32,
@@ -35,8 +35,9 @@ impl MenuPalette {
         match mode {
             DockThemeMode::Light | DockThemeMode::DynamicLight => Self {
                 text: ColorRgb::from_xrgb(0x0A0C10),
-                // macOS menus draw every symbol in the label color, destructive ones included.
-                destructive_icon: ColorRgb::from_xrgb(0x0A0C10),
+                destructive: ColorRgb::from_xrgb(
+                    mako_ui::ThemeTokens::light().destructive & 0x00FF_FFFF,
+                ),
                 tint: [0.96, 0.985, 1.0, 0.08],
                 // Backdrop brightness squeezed into the top of the range, so the frosted card
                 // stays near-white paper over dark apps (macOS's light menu material).
@@ -50,7 +51,9 @@ impl MenuPalette {
             },
             DockThemeMode::Dark | DockThemeMode::DynamicDark => Self {
                 text: ColorRgb::WHITE,
-                destructive_icon: ColorRgb::from_xrgb(0xFF3B30),
+                destructive: ColorRgb::from_xrgb(
+                    mako_ui::ThemeTokens::dark().destructive & 0x00FF_FFFF,
+                ),
                 tint: [0.045, 0.048, 0.052, 0.07],
                 tone_curve: BackdropToneCurve {
                     amplitude: 0.44,
@@ -89,7 +92,7 @@ impl MenuPalette {
         let mix = |a: f32, b: f32| a + (b - a) * light;
         let between = |a: ColorRgb, b: ColorRgb| ColorRgb { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b) };
         self.text = between(from.text, to.text);
-        self.destructive_icon = between(from.destructive_icon, to.destructive_icon);
+        self.destructive = between(from.destructive, to.destructive);
     }
 
     pub(crate) fn for_dock_theme(theme: &DockTheme) -> Self {

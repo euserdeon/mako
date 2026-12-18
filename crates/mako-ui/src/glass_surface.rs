@@ -4,7 +4,7 @@
 use shell_core::{DockThemeMode, GlassProfile};
 
 use crate::canvas::{Canvas, ClipRect as RenderClip};
-use crate::color::{lerp_premul, mix_argb, straight_to_premul, with_alpha};
+use crate::color::{lerp_premul, straight_to_premul};
 use crate::geom::RectF;
 use crate::sdf::rounded_rect_sdf;
 
@@ -247,45 +247,11 @@ impl Frost {
 }
 
 /// The thin rim of light along the edge of glass drawn by [`glass_panel`], `top` along the top
-/// fading to `bottom` along the bottom. It follows the same continuous squircle outline (and exact
-/// circular arcs on capsules and circles) as the glass surface itself.
+/// fading to `bottom` along the bottom. Delegates to [`Canvas::stroke_rounded_rect_specular`] so
+/// every glass surface shares the exact same continuous squircle rim rasterizer.
+#[inline]
 pub fn glass_rim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
-    let bounds = RenderClip::from_rect_f(RectF::new(
-        rect.x - 1.5,
-        rect.y - 1.5,
-        rect.width + 3.0,
-        rect.height + 3.0,
-    ))
-    .intersect(canvas.clip);
-    if bounds.is_empty() || rect.width <= 2.0 || rect.height <= 2.0 {
-        return;
-    }
-    let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
-    let span = tidal_glass::math::continuous_corner_span(
-        tidal_glass::math::Vec2::new(rect.width * 0.5, rect.height * 0.5),
-        radius,
-    );
-    // Inside this, a pixel is further than the rim's width from the edge.
-    let (keep_x, keep_y) = (rect.width * 0.5 - span.max(3.0), rect.height * 0.5 - 3.0);
-    for y in bounds.y0..bounds.y1 {
-        let py = y as f32 + 0.5;
-        let color = mix_argb(top, bottom, (py - rect.y) / rect.height);
-        if color >> 24 == 0 {
-            continue;
-        }
-        let dy = (py - rect.center_y()).abs();
-        for x in bounds.x0..bounds.x1 {
-            let px = x as f32 + 0.5;
-            if (px - rect.center_x()).abs() < keep_x && dy < keep_y {
-                continue;
-            }
-            let (d, _, _) = rounded_rect_sdf(px, py, rect, radius);
-            let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
-            if ring > 0.0 {
-                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, ring)));
-            }
-        }
-    }
+    canvas.stroke_rounded_rect_specular(rect, radius, top, bottom);
 }
 
 /// A card's pane of glass, kept as it was drawn while the card stays where it is. Drawing the

@@ -9,7 +9,11 @@ pub use dock_layout::{
     DOCK_SHADOW_PAD_BOTTOM, DOCK_SHADOW_PAD_X, DRAG_THRESHOLD_PX, DockDragOutcome, DockRenderScene,
     DockUiState, HitResult, HoverBlobLayout, IconSlotLayout, RectF, TooltipLayout,
 };
-pub use glass_menu::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin};
+pub use glass_menu::{
+    AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS,
+    MENU_SECTION_HEIGHT_DIPS, OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin,
+    concentric_menu_radii, open_fade_alpha,
+};
 pub use menu_bar_layout::{
     BackdropLuma, BarVeil, MENU_BAR_EDGE_PAD_DIP, MENU_BAR_HEIGHT_DIP,
     MENU_BAR_MIN_CENTER_GAP_DIP, MenuBarLayout, MenuBarSlot, MenuBarUiState, menu_bar_plate,

@@ -7,7 +7,7 @@ use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
 use crate::color::with_alpha;
-use crate::geom::{RectF, inset_rect};
+use crate::geom::RectF;
 use crate::glass_surface::{LensSource, liquid_lens};
 use crate::motion::spring_step;
 use crate::tokens::ThemeTokens;
@@ -44,6 +44,7 @@ pub struct KnobPhysics<K> {
     pub pointer: Option<(Instant, f32)>,
     pub pointer_velocity: f32,
     pub last_step: Option<Instant>,
+    reduced_motion: bool,
 }
 
 impl<K> Default for KnobPhysics<K> {
@@ -57,12 +58,27 @@ impl<K> Default for KnobPhysics<K> {
             pointer: None,
             pointer_velocity: 0.0,
             last_step: None,
+            reduced_motion: false,
         }
     }
 }
 
 impl<K: Copy + PartialEq> KnobPhysics<K> {
     pub const SETTLE: f32 = 0.002;
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.id = None;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.stretch = 0.0;
+            self.stretch_velocity = 0.0;
+            self.pointer = None;
+            self.pointer_velocity = 0.0;
+            self.last_step = None;
+        }
+    }
 
     pub fn track_pointer(&mut self, now: Instant, x: f32) {
         if let Some((then, last_x)) = self.pointer {
@@ -80,6 +96,9 @@ impl<K: Copy + PartialEq> KnobPhysics<K> {
     }
 
     pub fn is_moving(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
         self.id.is_some()
             && (self.morph_velocity.abs() > 0.01
                 || self.stretch.abs() > Self::SETTLE
@@ -90,6 +109,17 @@ impl<K: Copy + PartialEq> KnobPhysics<K> {
 
     /// Integrates to `now`. Returns whether the knob changed shape.
     pub fn step(&mut self, now: Instant, dragging: Option<K>, scale: f32) -> bool {
+        if self.reduced_motion {
+            self.id = None;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.stretch = 0.0;
+            self.stretch_velocity = 0.0;
+            self.pointer = None;
+            self.pointer_velocity = 0.0;
+            self.last_step = None;
+            return false;
+        }
         let dt = self
             .last_step
             .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
@@ -206,12 +236,8 @@ pub fn draw_slider_track_and_knob(
     let radius = knob_h.min(knob_w) * 0.5;
     let liquid = look.morph.clamp(0.0, 1.0);
     let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
-    if look.focused {
-        canvas.fill_rounded_rect(
-            inset_rect(knob, -3.0 * s),
-            radius + 3.0 * s,
-            with_alpha(tokens.blue, 0.5),
-        );
+    if !look.dimmed && look.focused {
+        canvas.focus_ring(knob, radius, with_alpha(tokens.blue, 0.75), s);
     }
     canvas.draw_rounded_shadow(
         knob,
@@ -255,6 +281,17 @@ mod tests {
             let t = start + Duration::from_millis(i * 8);
             knob.step(t, None, 1.0);
         }
+        assert!(!knob.is_moving());
+        assert!(knob.motion().is_none());
+    }
+
+    #[test]
+    fn knob_reduced_motion_never_morphs_or_requests_frames() {
+        let mut knob = KnobPhysics::default();
+        knob.set_reduced_motion(true);
+        let now = Instant::now();
+        knob.track_pointer(now, 40.0);
+        assert!(!knob.step(now, Some(3u8), 1.0));
         assert!(!knob.is_moving());
         assert!(knob.motion().is_none());
     }

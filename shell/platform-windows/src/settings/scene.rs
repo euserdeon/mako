@@ -7,21 +7,25 @@ use mako_ui::color::{blend_straight, color_argb, straight_to_premul, with_alpha}
 use mako_ui::geom::{RectF, inflate, pill_overlap};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
-use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::button::{ButtonLook as PushButtonLook, ButtonVariant, draw_button};
+use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette};
+use mako_ui::widgets::button::{
+    ButtonPhysics, ButtonTone, GlassButtonLook, draw_glass_label_button,
+};
 use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
 pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
-use mako_ui::widgets::segmented::{Segment, draw_segmented_sized};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented_sized};
 pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
 use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
 use mako_ui::widgets::swatch::{draw_swatch, draw_thumbnail_ring};
 use mako_ui::widgets::switch::{SwitchLook, draw_switch};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
 use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
 
-use crate::app_kit::popup::{self, ButtonLook, PopupList};
+use mako_ui::widgets::popup::{self, ButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
@@ -34,12 +38,13 @@ use super::user_profile::UserProfileView;
 /// Live state of the sidebar search capsule and filtered result list.
 #[derive(Default)]
 pub(super) struct SearchView {
-    pub query: String,
+    pub field: TextField,
     pub focused: bool,
     pub results: Vec<SearchEntry>,
     pub selected: usize,
     pub hovered: Option<usize>,
     pub hovered_clear: bool,
+    pub pressed_clear: bool,
 }
 
 /// Live desktop wallpaper thumbnail & display names shown in Settings → Wallpaper.
@@ -81,6 +86,12 @@ pub(super) struct View {
     pub user_profile: UserProfileView,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
+    /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
+    pub scrollbar_alpha: f32,
+    /// Liquid Glass button & preset hover/press spring physics.
+    pub buttons: ButtonPhysics<Control>,
+    /// Liquid Glass gliding pill snapshot for the Appearance glass presets segmented control.
+    pub preset_pill: Option<PillMotion>,
 }
 
 /// Spring-driven state of the switch being pressed, dragged or flipped.
@@ -185,12 +196,13 @@ impl Pictures {
 }
 
 pub(super) struct Scene {
-    text: TextEngine,
+    pub(super) text: TextEngine,
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
     pictures: Pictures,
+    popup_scratch: Vec<u32>,
     /// What Settings says, as the layout being drawn has it.
     strings: &'static SettingsStrings,
 }
@@ -204,6 +216,7 @@ impl Scene {
             glyphs: HashMap::new(),
             lake: lake_preview(),
             pictures: Pictures::default(),
+            popup_scratch: Vec::new(),
             strings: settings_strings(Language::default()),
         }
     }
@@ -256,7 +269,6 @@ impl Scene {
         damage: ScreenRect,
     ) {
         self.strings = layout.strings;
-        let dark = view.appearance.interface.dark(view.os_dark);
         let palette = Palette::from_appearance(&view.appearance, view.os_dark);
         self.pictures.look(palette.card, layout.scale);
         let damage = RectF::new(
@@ -271,7 +283,7 @@ impl Scene {
         }
         let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
         if !pane.clip.is_empty() {
-            self.draw_pane(&mut pane, layout, view, &palette, dark);
+            self.draw_pane(&mut pane, layout, view, &palette);
         }
     }
 
@@ -303,7 +315,7 @@ impl Scene {
             &mut self.traffic_cache,
         );
         self.draw_search(canvas, layout, view, palette, s);
-        if !layout.compact && !view.search.query.is_empty() {
+        if !layout.compact && !view.search.field.is_empty() {
             self.draw_search_results(canvas, layout, view, palette, s);
             return;
         }
@@ -339,129 +351,42 @@ impl Scene {
         s: f32,
     ) {
         let search = layout.search;
-        // A Liquid Glass capsule: lifted off the sidebar material by a soft shadow, lit from
-        // above and edged with a specular rim, so it reads over any wallpaper.
-        // No drop shadow: under the sidebar's blur it read as a smudge below the field.
-        let radius = search.height * 0.5;
-        canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
-        if view.focused && view.search.focused {
-            let ring = inflate(search, (1.0 * s).round());
-            let ring_color = with_alpha(palette.blue, 0.85);
-            canvas.stroke_rounded_rect_specular(
-                ring,
-                ring.height * 0.5,
-                ring_color,
-                ring_color,
-            );
-            canvas.stroke_rounded_rect_specular(search, radius, ring_color, ring_color);
-        } else {
+        if layout.compact {
+            let radius = search.height * 0.5;
+            canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
             canvas.stroke_rounded_rect_specular(
                 search,
                 radius,
                 palette.search_rim,
                 palette.search_rim_low,
             );
-        }
-        let icon_size = (14.0 * s).round() as u32;
-        let icon_x = if layout.compact {
-            search.center_x()
-        } else {
-            search.x + (15.0 * s).round()
-        };
-        self.blit_toolbar(
-            canvas,
-            ToolbarIconKind::Search,
-            icon_size,
-            icon_x,
-            search.center_y(),
-            with_alpha(palette.primary, 0.87),
-        );
-        if layout.compact {
+            let icon_size = (14.0 * s).round() as u32;
+            self.blit_toolbar(
+                canvas,
+                ToolbarIconKind::Search,
+                icon_size,
+                search.center_x(),
+                search.center_y(),
+                with_alpha(palette.primary, 0.87),
+            );
             return;
         }
-
-        let has_query = !view.search.query.is_empty();
-        let text_left = search.x + (29.0 * s).round();
-        let right_pad = if has_query {
-            (28.0 * s).round()
-        } else {
-            (8.0 * s).round()
-        };
-        let text_rect = RectF::new(
-            text_left,
-            search.y,
-            (search.right() - text_left - right_pad).max(1.0),
-            search.height,
+        draw_search_field(
+            canvas,
+            &mut self.text,
+            &mut self.icons,
+            search,
+            &view.search.field,
+            self.strings.search,
+            SearchFieldLook {
+                focused: view.focused && view.search.focused,
+                clear_hovered: view.search.hovered_clear,
+                clear_pressed: view.search.pressed_clear,
+                dimmed: false,
+            },
+            palette,
+            s,
         );
-        let font_px = (13.5 * s).round();
-        if has_query {
-            self.text.draw_text_in_rect(
-                canvas,
-                &view.search.query,
-                text_rect,
-                FontFace::Regular,
-                font_px,
-                palette.primary,
-            );
-            if view.focused && view.search.focused {
-                let measured = self
-                    .text
-                    .measure_width(&view.search.query, FontFace::Regular, font_px)
-                    .min(text_rect.width - 2.0 * s);
-                let caret_x = (text_rect.x + measured + 1.0 * s).round();
-                let caret_h = (15.0 * s).round();
-                canvas.fill_rounded_rect(
-                    RectF::new(
-                        caret_x,
-                        (search.center_y() - caret_h * 0.5).round(),
-                        (1.5 * s).max(1.5),
-                        caret_h,
-                    ),
-                    0.75 * s,
-                    palette.blue,
-                );
-            }
-            // Crisp circular `×` clear button on the right edge of the capsule.
-            let clear = layout.search_clear_rect();
-            let bg_alpha = if view.search.hovered_clear { 0.34 } else { 0.20 };
-            canvas.fill_circle(
-                clear.center_x(),
-                clear.center_y(),
-                clear.width * 0.5,
-                with_alpha(palette.primary, bg_alpha),
-            );
-            self.text.draw_text_centered(
-                canvas,
-                "×",
-                RectF::new(clear.x, clear.y - 0.5 * s, clear.width, clear.height),
-                FontFace::Semibold,
-                (12.0 * s).round(),
-                palette.primary,
-            );
-        } else {
-            let ph_alpha = if view.search.focused { 0.52 } else { 0.88 };
-            self.text.draw_text_in_rect(
-                canvas,
-                self.strings.search,
-                text_rect,
-                FontFace::Regular,
-                font_px,
-                with_alpha(palette.primary, ph_alpha),
-            );
-            if view.focused && view.search.focused {
-                let caret_h = (15.0 * s).round();
-                canvas.fill_rounded_rect(
-                    RectF::new(
-                        text_rect.x.round(),
-                        (search.center_y() - caret_h * 0.5).round(),
-                        (1.5 * s).max(1.5),
-                        caret_h,
-                    ),
-                    0.75 * s,
-                    palette.blue,
-                );
-            }
-        }
     }
 
     fn draw_search_results(
@@ -490,7 +415,7 @@ impl Scene {
             return;
         }
 
-        let radius = (8.0 * s).round();
+        let radius = (CornerRadius::ROW_PILL * s).round();
         let icon_size = (21.0 * s).round();
         for (idx, entry) in view.search.results.iter().enumerate() {
             let Some(rect) = layout.search_result_rect(idx) else {
@@ -499,9 +424,9 @@ impl Scene {
             let selected = idx == view.search.selected;
             let hovered = view.search.hovered == Some(idx);
             if selected {
-                canvas.fill_rounded_rect(rect, radius, palette.blue);
+                canvas.fill_rounded_rect(rect, radius, palette.blue_row);
             } else if hovered {
-                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.10));
+                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.08));
             }
             let icon = RectF::new(
                 rect.x + (9.0 * s).round(),
@@ -701,7 +626,6 @@ impl Scene {
         layout: &Layout,
         view: &View,
         palette: &Palette,
-        dark: bool,
     ) {
         let s = layout.scale;
         canvas.fill_rect(layout.pane, palette.background);
@@ -892,25 +816,30 @@ impl Scene {
             self.draw_link_row(&mut content, row, view, palette, s);
         }
 
-        if layout.max_scroll > 0.0 {
-            let height = layout.viewport.height / s;
-            let thumb = (height * height / (height + layout.max_scroll)).max(20.0) * s;
-            let y = layout.viewport.y
-                + (layout.viewport.height - thumb - 12.0 * s).max(0.0)
-                    * (layout.scroll / layout.max_scroll);
-            let bar = RectF::new(
-                layout.pane.right() - (7.0 * s).round(),
-                y + 6.0 * s,
-                (3.0 * s).round(),
-                thumb,
+        if layout.max_scroll > 0.0 && view.scrollbar_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut content,
+                layout.viewport,
+                layout.scroll * s,
+                layout.max_scroll * s,
+                view.scrollbar_alpha,
+                false,
+                palette,
+                s,
             );
-            content.fill_rounded_rect(bar, (2.0 * s).round(), with_alpha(palette.secondary, 0.48));
         }
         self.draw_header(canvas, layout, view, palette, s);
         // Over everything: a list near the top reaches up past the header.
         if let Some(list) = &view.list {
             let glass = view.appearance.glass;
-            popup::draw_list(canvas, &mut self.text, list, glass, palette, dark);
+            popup::draw_list_with_scratch(
+                canvas,
+                &mut self.text,
+                list,
+                glass,
+                palette,
+                &mut self.popup_scratch,
+            );
         }
     }
 
@@ -986,7 +915,8 @@ impl Scene {
             choice.tile,
             radius,
             selected,
-            hovered || focused,
+            hovered,
+            focused,
             palette,
             s,
         );
@@ -1147,7 +1077,8 @@ impl Scene {
             tile,
             radius,
             selected,
-            hovered || focused,
+            hovered,
+            focused,
             palette,
             s,
         );
@@ -1257,49 +1188,48 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        let pad = 12.0 * s;
+        let pad = 18.0 * s;
         if canvas.is_visible(inflate(layout.preset_track, pad)) {
-            let segments: Vec<Segment<'_>> = layout
+            let segments: Vec<GlassSegment<'_>> = layout
                 .presets
                 .iter()
                 .filter_map(|&(control, rect)| match control {
-                    Control::Preset(preset) => Some(Segment {
+                    Control::Preset(preset) => Some(GlassSegment {
                         rect,
                         label: preset.label(self.strings),
-                        selected: preset.apply(view.appearance.glass) == view.appearance.glass,
-                        hovered: view.hovered == Some(control),
+                        hover: view.buttons.motion(control).hover,
                         focused: view.focused && view.keyboard_focus == Some(control),
                         dimmed: false,
                     }),
                     _ => None,
                 })
                 .collect();
-            draw_segmented_sized(
+            draw_glass_segmented_sized(
                 canvas,
                 &mut self.text,
                 layout.preset_track,
                 &segments,
+                view.preset_pill,
                 11.0,
+                view.appearance.glass,
                 palette,
                 s,
             );
         }
         for &(control, rect) in &layout.presets {
             if control == Control::Reset && canvas.is_visible(inflate(rect, pad)) {
-                let hovered = view.hovered == Some(control);
-                let pressed = view.pressed == Some(control) && hovered;
                 let focused = view.focused && view.keyboard_focus == Some(control);
-                draw_button(
+                draw_glass_label_button(
                     canvas,
                     &mut self.text,
                     rect,
+                    rect.height * 0.5,
                     self.strings.reset,
-                    ButtonVariant::Secondary,
-                    PushButtonLook {
-                        hovered,
-                        pressed,
+                    GlassButtonLook {
+                        tone: ButtonTone::Plain,
+                        motion: view.buttons.motion(control),
                         focused,
-                        disabled: false,
+                        dimmed: false,
                     },
                     view.appearance.glass,
                     palette,
@@ -1352,6 +1282,7 @@ impl Scene {
                 focused: view.focused && view.keyboard_focus == button,
                 dimmed,
                 covered: list.map_or(0.0, |list| list.shown()),
+                dot: None,
             },
             palette,
             s,
@@ -1611,20 +1542,18 @@ impl Scene {
             );
         }
         for &(control, label, rect) in &row.buttons {
-            let hovered = view.hovered == Some(control);
-            let pressed = view.pressed == Some(control) && hovered;
             let focused = view.focused && view.keyboard_focus == Some(control);
-            draw_button(
+            draw_glass_label_button(
                 canvas,
                 &mut self.text,
                 rect,
+                rect.height * 0.5,
                 label,
-                ButtonVariant::Secondary,
-                PushButtonLook {
-                    hovered,
-                    pressed,
+                GlassButtonLook {
+                    tone: ButtonTone::Plain,
+                    motion: view.buttons.motion(control),
                     focused,
-                    disabled: false,
+                    dimmed: false,
                 },
                 view.appearance.glass,
                 palette,
@@ -1701,9 +1630,9 @@ impl Scene {
             );
         }
         let (badge_label, badge_rgb) = if view.general.recovery_ready {
-            (self.strings.general_recovery_ready, 0xFF_34C759)
+            (self.strings.general_recovery_ready, palette.success)
         } else {
-            (self.strings.general_recovery_missing, 0xFF_FF9F0A)
+            (self.strings.general_recovery_missing, palette.warning)
         };
         let badge_font = (11.5 * s).round();
         let label_w = self.text.measure_width(badge_label, FontFace::Semibold, badge_font);
