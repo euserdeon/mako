@@ -2011,6 +2011,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: false,
+                enabled: true,
             });
             entries.push(GlassMenuEntry::Item {
                 id: CMD_CLOSE_MINIMIZED,
@@ -2019,6 +2020,7 @@ impl PendingContextMenu {
                 shortcut_text: None,
                 checked: false,
                 destructive: true,
+                enabled: true,
             });
             entries.push(GlassMenuEntry::Separator);
         } else if let Some(is_full) = state.trash_state {
