@@ -14,8 +14,10 @@ mod network;
 mod sampler;
 mod scene;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -33,10 +35,10 @@ use shell_core::activity::{
 };
 use shell_core::i18n::{activity_strings_in, fill};
 use shell_core::{
-    ActivityStrings, Appearance, DockConfig, IconBitmap, Language, MonitorMetrics, ScreenRect,
-    set_active_language,
+    ActivityStrings, Appearance, DockConfig, DockTheme, IconBitmap, Language, MonitorMetrics,
+    ScreenRect, set_active_language,
 };
-use shell_ui::RectF;
+use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF};
 use shell_ipc::ActivityMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 
@@ -45,18 +47,17 @@ use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{
-    AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor, WinModifiers,
-    standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
+    AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, ModalTask, WinCursor,
+    WinModifiers, standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
 };
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::ActivityIpcServer;
+use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::settings::dock_config_path;
 use crate::system_ui_language;
 
-use self::layout::{
-    ButtonKey, Hit, Layout, LayoutInput, MenuAction, MenuRow, PopupMenu, ROW_H,
-};
+use self::layout::{ButtonKey, Hit, Layout, LayoutInput, MenuAction, ROW_H};
 use self::sampler::{
     ActivitySampler, QuitOutcome, SamplerUpdate, force_quit_process, quit_process_graceful,
     reveal_process_in_explorer,
@@ -310,6 +311,63 @@ pub fn run_activity_app() -> Result<(), PortError> {
     }
 }
 
+/// Deferred native `glass_menu` request dequeued outside `DispatchMessageW` via
+/// [`AppWindowHandler::take_deferred_modal`].
+#[derive(Clone, Debug)]
+struct PendingActivityMenu {
+    client_anchor: (f32, f32),
+    placement: AnchorPlacement,
+    entries: Vec<GlassMenuEntry>,
+    actions: Vec<(u32, MenuAction)>,
+}
+
+impl PendingActivityMenu {
+    fn resolve(&self, cmd_id: u32) -> Option<MenuAction> {
+        self.actions
+            .iter()
+            .find_map(|&(id, action)| (id == cmd_id).then_some(action))
+    }
+}
+
+struct MenuBuilder {
+    next_id: u32,
+    actions: Vec<(u32, MenuAction)>,
+}
+
+impl MenuBuilder {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            actions: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn item(
+        &mut self,
+        label: &str,
+        action: MenuAction,
+        icon: GlassMenuIcon,
+        shortcut: Option<&str>,
+        checked: bool,
+        enabled: bool,
+        destructive: bool,
+    ) -> GlassMenuEntry {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.actions.push((id, action));
+        GlassMenuEntry::Item {
+            id,
+            label: label.to_string(),
+            icon,
+            shortcut_text: shortcut.map(str::to_string),
+            checked,
+            destructive,
+            enabled,
+        }
+    }
+}
+
 struct ActivityApp {
     prefs_path: PathBuf,
     prefs: ActivityPreferences,
@@ -355,7 +413,8 @@ struct ActivityApp {
     /// The very process asked about: Windows gives a dead one's number to a new one.
     quit_dialog: Option<ProcessKey>,
     inspect_pid: Option<u32>,
-    popup_menu: Option<PopupMenu>,
+    pending_menu: Option<PendingActivityMenu>,
+    completed_menu_action: Rc<Cell<Option<Option<MenuAction>>>>,
     status: Option<StatusBanner>,
 
     chrome_state: WindowChromeState,
@@ -394,7 +453,6 @@ impl ActivityApp {
             has_status_banner: false,
             quit_dialog_protected: None,
             inspect_children: None,
-            popup_menu: None,
         });
         let mut tab_glide = PillGlide::default();
         tab_glide.aim(prefs.tab, layout.tab_rect(prefs.tab));
@@ -438,7 +496,8 @@ impl ActivityApp {
             column_drag: None,
             quit_dialog: None,
             inspect_pid: None,
-            popup_menu: None,
+            pending_menu: None,
+            completed_menu_action: Rc::new(Cell::new(None)),
             status: None,
             chrome_state: WindowChromeState::new(WindowCapabilities::STANDARD),
             chrome_anim: ChromeAnimation::default(),
@@ -515,7 +574,6 @@ impl ActivityApp {
             has_status_banner: self.status.is_some(),
             quit_dialog_protected: quit_protected,
             inspect_children: children.as_deref(),
-            popup_menu: self.popup_menu.as_ref(),
         });
         let content_h = self.visible_rows.len() as f32 * (ROW_H * self.scale).round();
         self.scroller
@@ -591,11 +649,6 @@ impl ActivityApp {
                 .inspect_sheet
                 .as_ref()
                 .and_then(|ins| ins.child_rows.iter().find(|&&(p, _)| p == pid).map(|&(_, r)| r)),
-            Hit::MenuItem(idx) => self
-                .layout
-                .menu
-                .as_ref()
-                .and_then(|ml| ml.row_rects.get(idx).copied()),
         }
     }
 
@@ -645,7 +698,7 @@ impl ActivityApp {
         }
         self.prefs.tab = tab;
         self.prefs_dirty = true;
-        self.popup_menu = None;
+        self.pending_menu = None;
         self.hovered = None;
         self.pressed = None;
         self.scroller.jump_to(0.0);
@@ -829,7 +882,6 @@ impl ActivityApp {
             buttons: &self.buttons,
             quit_dialog: self.quit_dialog,
             inspect_pid: self.inspect_pid,
-            popup_menu: self.popup_menu.as_ref(),
             sampled_once: self.sampled_once,
         };
         self.scene.render_rect(
@@ -902,173 +954,145 @@ impl ActivityApp {
         let has_path = sel_proc.and_then(|p| p.exe_path.as_ref()).is_some();
         let can_quit = sel_proc.is_some_and(|p| !p.is_kernel_pseudo());
 
-        let mut rows = vec![
-            MenuRow::Action {
-                label: s.menu_refresh_now,
-                action: MenuAction::RefreshNow,
-                checked: false,
-                enabled: true,
-                destructive: false,
-            },
-            MenuRow::Separator,
-            MenuRow::Action {
-                label: s.menu_inspect,
-                action: MenuAction::InspectSelected,
-                checked: false,
-                enabled: has_sel,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_quit_process,
-                action: MenuAction::QuitSelected,
-                checked: false,
-                enabled: can_quit,
-                destructive: true,
-            },
-            MenuRow::Action {
-                label: s.menu_copy_pid,
-                action: MenuAction::CopyPid,
-                checked: false,
-                enabled: has_sel,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_copy_path,
-                action: MenuAction::CopyPath,
-                checked: false,
-                enabled: has_path,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_open_location,
-                action: MenuAction::RevealSelected,
-                checked: false,
-                enabled: has_path,
-                destructive: false,
-            },
-            MenuRow::Separator,
-            MenuRow::Section(s.menu_view_section),
-        ];
-
-        for filter in ProcessFilter::ALL {
-            rows.push(MenuRow::Action {
-                label: filter.label(s),
-                action: MenuAction::SetFilter(filter),
-                checked: self.prefs.filter == filter,
-                enabled: true,
-                destructive: false,
-            });
-        }
-        if self.prefs.filter == ProcessFilter::Hierarchical {
-            rows.push(MenuRow::Action {
-                label: s.menu_expand_all,
-                action: MenuAction::ExpandAll,
-                checked: false,
-                enabled: !self.collapsed_pids.is_empty(),
-                destructive: false,
-            });
-            rows.push(MenuRow::Action {
-                label: s.menu_collapse_all,
-                action: MenuAction::CollapseAll,
-                checked: false,
-                enabled: true,
-                destructive: false,
-            });
-        }
-
-        rows.push(MenuRow::Separator);
-        rows.push(MenuRow::Section(s.menu_refresh_section));
-        for refresh in RefreshInterval::ALL {
-            rows.push(MenuRow::Action {
-                label: refresh.label(s),
-                action: MenuAction::SetRefresh(refresh),
-                checked: self.prefs.refresh == refresh,
-                enabled: true,
-                destructive: false,
-            });
-        }
-
-        rows.push(MenuRow::Separator);
-        rows.push(MenuRow::Action {
-            label: s.menu_reset_columns,
-            action: MenuAction::ResetColumnWidths,
-            checked: false,
-            enabled: !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
-            destructive: false,
-        });
-
-        self.open_popup_menu(PopupMenu {
-            anchor: (self.layout.more_btn.x, self.layout.more_btn.bottom() + 4.0 * self.scale),
-            rows,
-            hovered: None,
-        });
-    }
-
-    fn open_popup_menu(&mut self, menu: PopupMenu) {
-        let pad = 28.0 * self.scale;
-        if let Some(old_ml) = self.layout.menu.as_ref() {
-            self.mark_rect(inflate(old_ml.card, pad));
-        }
-        self.scene.forget_menu_glass();
-        self.popup_menu = Some(menu);
-        self.recompute_layout();
-        if let Some(new_ml) = self.layout.menu.as_ref() {
-            self.mark_rect(inflate(new_ml.card, pad));
-        }
-    }
-
-    fn close_popup_menu(&mut self) {
-        let pad = 28.0 * self.scale;
-        if let Some(old_ml) = self.layout.menu.clone() {
-            self.popup_menu = None;
-            self.scene.forget_menu_glass();
-            self.recompute_layout();
-            self.mark_rect(inflate(old_ml.card, pad));
-        } else if self.popup_menu.take().is_some() {
-            self.scene.forget_menu_glass();
-            self.recompute_layout();
-            self.mark_full();
-        }
-    }
-
-    fn step_popup_hover(&mut self, delta: isize) {
-        let Some(ref mut pm) = self.popup_menu else {
-            return;
-        };
-        let enabled_indices: Vec<usize> = pm
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| match row {
-                MenuRow::Action { enabled: true, .. } => Some(i),
-                _ => None,
+        let mut b = MenuBuilder::new();
+        let mut view_items: Vec<GlassMenuEntry> = ProcessFilter::ALL
+            .into_iter()
+            .map(|filter| {
+                b.item(
+                    filter.label(s),
+                    MenuAction::SetFilter(filter),
+                    GlassMenuIcon::None,
+                    None,
+                    self.prefs.filter == filter,
+                    true,
+                    false,
+                )
             })
             .collect();
-        if enabled_indices.is_empty() {
-            return;
+        if self.prefs.filter == ProcessFilter::Hierarchical {
+            view_items.push(GlassMenuEntry::Separator);
+            view_items.push(b.item(
+                s.menu_expand_all,
+                MenuAction::ExpandAll,
+                GlassMenuIcon::None,
+                None,
+                false,
+                !self.collapsed_pids.is_empty(),
+                false,
+            ));
+            view_items.push(b.item(
+                s.menu_collapse_all,
+                MenuAction::CollapseAll,
+                GlassMenuIcon::None,
+                None,
+                false,
+                true,
+                false,
+            ));
         }
-        let prev = pm.hovered;
-        let next = match prev.and_then(|cur| enabled_indices.iter().position(|&i| i == cur)) {
-            Some(pos) => {
-                let len = enabled_indices.len() as isize;
-                enabled_indices[(pos as isize + delta).rem_euclid(len) as usize]
-            }
-            None if delta >= 0 => enabled_indices[0],
-            None => *enabled_indices.last().unwrap(),
-        };
-        if prev != Some(next) {
-            pm.hovered = Some(next);
-            if let Some(ml) = self.layout.menu.as_ref() {
-                if let Some(old_idx) = prev
-                    && let Some(&r) = ml.row_rects.get(old_idx)
-                {
-                    self.damage.mark(r);
-                }
-                if let Some(&r) = ml.row_rects.get(next) {
-                    self.damage.mark(r);
-                }
-            }
-        }
+        let refresh_items: Vec<GlassMenuEntry> = RefreshInterval::ALL
+            .into_iter()
+            .map(|refresh| {
+                b.item(
+                    refresh.label(s),
+                    MenuAction::SetRefresh(refresh),
+                    GlassMenuIcon::None,
+                    None,
+                    self.prefs.refresh == refresh,
+                    true,
+                    false,
+                )
+            })
+            .collect();
+
+        let entries = vec![
+            b.item(
+                s.menu_refresh_now,
+                MenuAction::RefreshNow,
+                GlassMenuIcon::Refresh,
+                Some("Ctrl+R"),
+                false,
+                true,
+                false,
+            ),
+            GlassMenuEntry::Separator,
+            b.item(
+                s.menu_inspect,
+                MenuAction::InspectSelected,
+                GlassMenuIcon::Info,
+                Some("Ctrl+I"),
+                false,
+                has_sel,
+                false,
+            ),
+            b.item(
+                s.menu_quit_process,
+                MenuAction::QuitSelected,
+                GlassMenuIcon::ForceQuit,
+                Some("Del"),
+                false,
+                can_quit,
+                true,
+            ),
+            b.item(
+                s.menu_copy_pid,
+                MenuAction::CopyPid,
+                GlassMenuIcon::Copy,
+                Some("Ctrl+C"),
+                false,
+                has_sel,
+                false,
+            ),
+            b.item(
+                s.menu_copy_path,
+                MenuAction::CopyPath,
+                GlassMenuIcon::Copy,
+                None,
+                false,
+                has_path,
+                false,
+            ),
+            b.item(
+                s.menu_open_location,
+                MenuAction::RevealSelected,
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                has_path,
+                false,
+            ),
+            GlassMenuEntry::Separator,
+            GlassMenuEntry::Submenu {
+                label: s.menu_view_section.to_string(),
+                icon: GlassMenuIcon::ViewList,
+                items: view_items,
+            },
+            GlassMenuEntry::Submenu {
+                label: s.menu_refresh_section.to_string(),
+                icon: GlassMenuIcon::Refresh,
+                items: refresh_items,
+            },
+            GlassMenuEntry::Separator,
+            b.item(
+                s.menu_reset_columns,
+                MenuAction::ResetColumnWidths,
+                GlassMenuIcon::Refresh,
+                None,
+                false,
+                !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
+                false,
+            ),
+        ];
+
+        self.pending_menu = Some(PendingActivityMenu {
+            client_anchor: (
+                self.layout.more_btn.x,
+                self.layout.more_btn.bottom() + 4.0 * self.scale,
+            ),
+            placement: AnchorPlacement::BelowLeft,
+            entries,
+            actions: b.actions,
+        });
     }
 
     fn open_row_context_menu(&mut self, x: f32, y: f32) {
@@ -1078,80 +1102,98 @@ impl ActivityApp {
         };
         let has_path = proc.exe_path.is_some();
         let can_quit = !proc.is_kernel_pseudo();
-        let rows = vec![
-            MenuRow::Action {
-                label: s.menu_inspect,
-                action: MenuAction::InspectSelected,
-                checked: false,
-                enabled: true,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_quit_process,
-                action: MenuAction::QuitSelected,
-                checked: false,
-                enabled: can_quit,
-                destructive: true,
-            },
-            MenuRow::Separator,
-            MenuRow::Action {
-                label: s.menu_copy_pid,
-                action: MenuAction::CopyPid,
-                checked: false,
-                enabled: true,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_copy_path,
-                action: MenuAction::CopyPath,
-                checked: false,
-                enabled: has_path,
-                destructive: false,
-            },
-            MenuRow::Action {
-                label: s.menu_open_location,
-                action: MenuAction::RevealSelected,
-                checked: false,
-                enabled: has_path,
-                destructive: false,
-            },
+        let mut b = MenuBuilder::new();
+        let entries = vec![
+            b.item(
+                s.menu_inspect,
+                MenuAction::InspectSelected,
+                GlassMenuIcon::Info,
+                Some("Ctrl+I"),
+                false,
+                true,
+                false,
+            ),
+            b.item(
+                s.menu_quit_process,
+                MenuAction::QuitSelected,
+                GlassMenuIcon::ForceQuit,
+                Some("Del"),
+                false,
+                can_quit,
+                true,
+            ),
+            GlassMenuEntry::Separator,
+            b.item(
+                s.menu_copy_pid,
+                MenuAction::CopyPid,
+                GlassMenuIcon::Copy,
+                Some("Ctrl+C"),
+                false,
+                true,
+                false,
+            ),
+            b.item(
+                s.menu_copy_path,
+                MenuAction::CopyPath,
+                GlassMenuIcon::Copy,
+                None,
+                false,
+                has_path,
+                false,
+            ),
+            b.item(
+                s.menu_open_location,
+                MenuAction::RevealSelected,
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                has_path,
+                false,
+            ),
         ];
-        self.open_popup_menu(PopupMenu {
-            anchor: (x, y),
-            rows,
-            hovered: None,
+        self.pending_menu = Some(PendingActivityMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries,
+            actions: b.actions,
         });
     }
 
     fn open_columns_menu(&mut self, x: f32, y: f32) {
         let s = self.strings();
-        let mut rows = vec![MenuRow::Section(s.menu_columns_section)];
+        let mut b = MenuBuilder::new();
+        let mut entries = vec![GlassMenuEntry::section(s.menu_columns_section)];
         for &col in self.prefs.tab.available_columns() {
-            rows.push(MenuRow::Action {
-                label: col.label(s),
-                action: MenuAction::ToggleColumn(col),
-                checked: self.prefs.is_column_visible(col),
-                enabled: col.can_hide(),
-                destructive: false,
-            });
+            entries.push(b.item(
+                col.label(s),
+                MenuAction::ToggleColumn(col),
+                GlassMenuIcon::None,
+                None,
+                self.prefs.is_column_visible(col),
+                col.can_hide(),
+                false,
+            ));
         }
-        rows.push(MenuRow::Separator);
-        rows.push(MenuRow::Action {
-            label: s.menu_reset_columns,
-            action: MenuAction::ResetColumnWidths,
-            checked: false,
-            enabled: !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
-            destructive: false,
-        });
-        self.open_popup_menu(PopupMenu {
-            anchor: (x, y),
-            rows,
-            hovered: None,
+        entries.push(GlassMenuEntry::Separator);
+        entries.push(b.item(
+            s.menu_reset_columns,
+            MenuAction::ResetColumnWidths,
+            GlassMenuIcon::None,
+            None,
+            false,
+            !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
+            false,
+        ));
+        self.pending_menu = Some(PendingActivityMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries,
+            actions: b.actions,
         });
     }
 
     fn execute_menu_action(&mut self, action: MenuAction) {
-        self.close_popup_menu();
+        self.pending_menu = None;
         let mut full_repaint = false;
         match action {
             MenuAction::InspectSelected => {
@@ -1377,13 +1419,7 @@ impl ActivityApp {
                     self.mark_full();
                 }
             }
-            Hit::MoreBtn => {
-                if self.popup_menu.is_some() {
-                    self.close_popup_menu();
-                } else {
-                    self.open_more_menu();
-                }
-            }
+            Hit::MoreBtn => self.open_more_menu(),
             Hit::Tab(tab) => self.select_tab(tab),
             Hit::SearchField => {
                 self.search_focused = true;
@@ -1490,28 +1526,13 @@ impl ActivityApp {
                 self.recompute_layout();
                 self.mark_full();
             }
-            Hit::MenuItem(idx) => {
-                let action = self.popup_menu.as_ref().and_then(|pm| match pm.rows.get(idx) {
-                    Some(MenuRow::Action {
-                        action,
-                        enabled: true,
-                        ..
-                    }) => Some(*action),
-                    _ => None,
-                });
-                if let Some(action) = action {
-                    self.execute_menu_action(action);
-                }
-            }
         }
     }
 
     fn handle_key_down(&mut self, key: u16, mods: WinModifiers) {
         // Escape closes overlays top-down, then clears search.
         if key == vk::ESCAPE {
-            if self.popup_menu.is_some() {
-                self.close_popup_menu();
-            } else if self.quit_dialog.is_some() {
+            if self.quit_dialog.is_some() {
                 self.quit_dialog = None;
                 self.recompute_layout();
                 self.mark_full();
@@ -1524,21 +1545,6 @@ impl ActivityApp {
                 self.search.set_text("");
                 self.rebuild_rows();
                 self.mark_full();
-            }
-            return;
-        }
-
-        // Open popup menu captures Up/Down/Enter/Space keyboard navigation.
-        if self.popup_menu.is_some() {
-            match key {
-                vk::DOWN => self.step_popup_hover(1),
-                vk::UP => self.step_popup_hover(-1),
-                vk::ENTER | vk::SPACE => {
-                    if let Some(idx) = self.popup_menu.as_ref().and_then(|pm| pm.hovered) {
-                        self.activate_hit(Hit::MenuItem(idx));
-                    }
-                }
-                _ => {}
             }
             return;
         }
@@ -1768,25 +1774,7 @@ impl ActivityApp {
             return true;
         }
 
-        let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
-
-        // Clicking outside an open popup menu dismisses it cleanly (including rapid re-clicks).
-        if self.popup_menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_))) {
-            self.close_popup_menu();
-            let after_hit = self.layout.hit_test(x, y, None);
-            if after_hit != self.hovered {
-                let prev = self.hovered;
-                self.hovered = after_hit;
-                let enabled_btn = match after_hit {
-                    Some(Hit::QuitBtn | Hit::InspectBtn) if self.selected_pid.is_none() => None,
-                    other => Self::button_key_for(other),
-                };
-                self.buttons.set_hovered(enabled_btn);
-                self.mark_hit(prev);
-                self.mark_hit(after_hit);
-            }
-            return false;
-        }
+        let hit = self.layout.hit_test(x, y);
 
         // Start column resize drag with pointer capture.
         if let Some(Hit::ColumnResize(col)) = hit {
@@ -1877,7 +1865,7 @@ impl ActivityApp {
 
     /// Completes a left-button release on non-drag/non-chrome controls.
     fn handle_left_release(&mut self, x: f32, y: f32) {
-        let released_on = self.layout.hit_test(x, y, self.popup_menu.as_ref());
+        let released_on = self.layout.hit_test(x, y);
         let pressed = self.pressed.take();
         self.buttons.set_pressed(None);
         self.tab_glide.set_held(false);
@@ -1976,7 +1964,6 @@ impl AppWindowHandler for ActivityApp {
                     self.pressed = None;
                     self.buttons.set_pressed(None);
                     self.tab_glide.set_held(false);
-                    self.close_popup_menu();
                     if self.chrome_state.on_pointer_leave() {
                         self.chrome_anim.sync_targets(&self.chrome_state);
                     }
@@ -2010,29 +1997,7 @@ impl AppWindowHandler for ActivityApp {
                     self.mark_rect(self.lights_damage_rect());
                 }
 
-                let hit = self.layout.hit_test(x, y, self.popup_menu.as_ref());
-                if let Some(ref mut pm) = self.popup_menu {
-                    let next_hover = match hit {
-                        Some(Hit::MenuItem(i)) => Some(i),
-                        _ => None,
-                    };
-                    if pm.hovered != next_hover {
-                        let prev_hover = pm.hovered;
-                        pm.hovered = next_hover;
-                        if let Some(ml) = self.layout.menu.as_ref() {
-                            if let Some(old_idx) = prev_hover
-                                && let Some(&r) = ml.row_rects.get(old_idx)
-                            {
-                                self.damage.mark(r);
-                            }
-                            if let Some(new_idx) = next_hover
-                                && let Some(&r) = ml.row_rects.get(new_idx)
-                            {
-                                self.damage.mark(r);
-                            }
-                        }
-                    }
-                }
+                let hit = self.layout.hit_test(x, y);
                 if hit != self.hovered {
                     let prev_hit = self.hovered;
                     self.hovered = hit;
@@ -2054,13 +2019,6 @@ impl AppWindowHandler for ActivityApp {
                     self.buttons.set_hovered(None);
                     self.mark_hit(Some(prev));
                 }
-                if let Some(ref mut pm) = self.popup_menu
-                    && let Some(old_idx) = pm.hovered.take()
-                    && let Some(ml) = self.layout.menu.as_ref()
-                    && let Some(&r) = ml.row_rects.get(old_idx)
-                {
-                    self.mark_rect(r);
-                }
             }
             AppWindowEvent::CaptureLost => {
                 self.column_drag = None;
@@ -2081,12 +2039,11 @@ impl AppWindowHandler for ActivityApp {
             } => {
                 // Right click (`button == 1` in `MakoAppWindow`): row context menu or column picker.
                 if button == 1 {
-                    self.close_popup_menu();
                     if self.quit_dialog.is_none() && self.inspect_pid.is_none() {
                         if self.layout.table_header.contains(x, y) {
                             self.open_columns_menu(x, y);
                         } else if let Some(Hit::Row(vidx) | Hit::Disclosure(vidx)) =
-                            self.layout.hit_test(x, y, None)
+                            self.layout.hit_test(x, y)
                         {
                             self.activate_hit(Hit::Row(vidx));
                             self.open_row_context_menu(x, y);
@@ -2152,7 +2109,6 @@ impl AppWindowHandler for ActivityApp {
             }
             AppWindowEvent::Wheel { x, y, delta_y, .. } => {
                 if self.column_drag.is_some()
-                    || self.popup_menu.is_some()
                     || self.quit_dialog.is_some()
                     || self.inspect_pid.is_some()
                 {
@@ -2176,7 +2132,6 @@ impl AppWindowHandler for ActivityApp {
                 if self.search_focused
                     && self.quit_dialog.is_none()
                     && self.inspect_pid.is_none()
-                    && self.popup_menu.is_none()
                     && self.search.char(ch) == FieldEvent::Edited
                 {
                     self.scroller.jump_to(0.0);
@@ -2193,6 +2148,48 @@ impl AppWindowHandler for ActivityApp {
             AppWindowEvent::WallpaperChanged | AppWindowEvent::ExternalDrop(_) => {}
         }
         window.set_animating(self.needs_frame());
+    }
+
+    fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        if let Some(outcome) = self.completed_menu_action.take() {
+            if let Some(action) = outcome {
+                self.execute_menu_action(action);
+                if self.prefs_dirty {
+                    self.persist_preferences(window);
+                }
+            }
+            self.paint(window);
+            window.set_animating(self.needs_frame());
+        }
+
+        let menu = self.pending_menu.take()?;
+        window.release_pointer();
+        let anchor = window.client_to_screen(menu.client_anchor.0, menu.client_anchor.1);
+        let monitor_rect = window.monitor_rect();
+        let theme = DockTheme::from_mode(self.appearance.glass_mode(self.os_dark))
+            .with_appearance(self.appearance, self.os_dark);
+        let scale = self.scale;
+        let dcomp_ctx = window.ensure_dcomp_ctx();
+        let completed = Rc::clone(&self.completed_menu_action);
+        Some(Box::new(move || {
+            let cmd = show_glass_menu(
+                anchor,
+                monitor_rect,
+                menu.placement,
+                &theme,
+                scale,
+                &menu.entries,
+                GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    dock_material: true,
+                    ..Default::default()
+                },
+            );
+            completed.set(Some(cmd.and_then(|id| menu.resolve(id))));
+            Some(Box::new(|win, handler| {
+                let _ = handler.take_deferred_modal(win);
+            }))
+        }))
     }
 }
 
@@ -2705,8 +2702,7 @@ mod tests {
         // 6. Light 2x DPI (HiDPI crispness check)
         let mut light_2x = test_app(2120, 1320, 2.0, false);
         light_2x.selected_pid = Some(1024);
-        light_2x.open_more_menu();
-        write_shot("light-2x-menu", &mut light_2x);
+        write_shot("light-2x-cpu", &mut light_2x);
 
         // 7. Light Energy tab (EcoQoS, Preventing Sleep, Battery, Energy Impact graph)
         let mut light_energy = test_app(1060, 660, 1.0, false);
@@ -2743,74 +2739,64 @@ mod tests {
     }
 
     #[test]
-    fn more_menu_damage_is_localized_and_settles_to_zero_idle() {
+    fn native_glass_menus_queue_for_more_row_and_columns_with_submenus_and_sections() {
         let mut app = test_app(1060, 660, 1.0, true);
         app.selected_pid = Some(4096);
-        // Paint initial full frame and clear damage.
+        // Paint initial full frame and verify idle rest state.
         let initial_rects = app.damage.take_rects(app.width, app.height, &[]);
         assert_eq!(initial_rects.len(), 1);
         app.render_rect(initial_rects[0]);
         assert!(!app.needs_frame(), "rest state must not request frames");
 
-        // Opening the More (...) menu damages only the menu area, not the entire window.
+        // 1. More (...) menu queues a native BelowLeft glass_menu with View & Update submenus.
         app.open_more_menu();
-        assert!(app.popup_menu.is_some());
-        assert!(!app.damage.full, "opening popup menu must not mark full window dirty");
-        let open_rects = app.damage.take_rects(app.width, app.height, &[]);
-        assert_eq!(open_rects.len(), 1);
+        let more = app.pending_menu.take().expect("More menu queued");
+        assert_eq!(more.placement, AnchorPlacement::BelowLeft);
         assert!(
-            open_rects[0].width < app.width as i32 / 2,
-            "popup open rect should be localized: {:?}",
-            open_rects[0]
+            more.entries
+                .iter()
+                .any(|e| matches!(e, GlassMenuEntry::Submenu { .. })),
+            "More menu must organize View & Refresh as native submenus"
         );
-        app.render_rect(open_rects[0]);
-        assert!(!app.needs_frame());
-
-        // Keyboard stepping inside the menu damages only the changed row rects.
-        let none = WinModifiers::default();
-        app.handle_key_down(vk::DOWN, none);
-        let first_idx = app.popup_menu.as_ref().unwrap().hovered.unwrap();
-        let hover_rects = app.damage.take_rects(app.width, app.height, &[]);
-        assert_eq!(hover_rects.len(), 1);
-        assert!(hover_rects[0].height <= 40, "row hover damage should be one row: {:?}", hover_rects[0]);
-        app.render_rect(hover_rects[0]);
-
-        app.handle_key_down(vk::DOWN, none);
-        let second_idx = app.popup_menu.as_ref().unwrap().hovered.unwrap();
-        assert_ne!(first_idx, second_idx);
-        let step_rects = app.damage.take_rects(app.width, app.height, &[]);
-        assert!(!step_rects.is_empty());
-        for r in step_rects {
-            assert!(r.height <= 90, "two-row hover damage must stay localized: {r:?}");
-            app.render_rect(r);
-        }
-
-        // Escape closes the menu with localized damage only.
-        app.handle_key_down(vk::ESCAPE, none);
-        assert!(app.popup_menu.is_none());
-        assert!(!app.damage.full);
-        let close_rects = app.damage.take_rects(app.width, app.height, &[]);
-        assert_eq!(close_rects.len(), 1);
-        app.render_rect(close_rects[0]);
-        assert!(!app.needs_frame(), "0% GPU at idle after closing menu");
-    }
-
-    #[test]
-    fn popup_menu_keyboard_navigation_skips_non_action_rows_and_activates() {
-        let mut app = test_app(1060, 660, 1.0, false);
-        app.selected_pid = Some(4096);
-        app.open_more_menu();
-
-        let none = WinModifiers::default();
-        // First enabled action in More menu is Refresh Now (index 0); second is Inspect (index 2, skipping separator 1).
-        app.handle_key_down(vk::DOWN, none);
-        assert_eq!(app.popup_menu.as_ref().unwrap().hovered, Some(0));
-        app.handle_key_down(vk::DOWN, none);
-        assert_eq!(app.popup_menu.as_ref().unwrap().hovered, Some(2));
-        // Pressing Enter activates InspectSelected and closes the popup menu.
-        app.handle_key_down(vk::ENTER, none);
-        assert!(app.popup_menu.is_none());
+        // Inspect action resolves cleanly and opens the Inspect sheet.
+        let inspect_id = more
+            .actions
+            .iter()
+            .find_map(|&(id, act)| (act == MenuAction::InspectSelected).then_some(id))
+            .expect("Inspect action present");
+        app.execute_menu_action(more.resolve(inspect_id).unwrap());
         assert_eq!(app.inspect_pid, Some(4096));
+        app.inspect_pid = None;
+
+        // 2. Row context menu queues a Cursor-anchored glass_menu with destructive Quit.
+        app.open_row_context_menu(120.0, 140.0);
+        let row_menu = app.pending_menu.take().expect("Row context menu queued");
+        assert_eq!(row_menu.placement, AnchorPlacement::Cursor);
+        assert!(row_menu.entries.iter().any(|e| matches!(
+            e,
+            GlassMenuEntry::Item {
+                destructive: true,
+                enabled: true,
+                ..
+            }
+        )));
+
+        // 3. Column header menu uses Section header + disabled ProcessName column.
+        app.open_columns_menu(240.0, 60.0);
+        let col_menu = app.pending_menu.take().expect("Columns menu queued");
+        assert_eq!(col_menu.placement, AnchorPlacement::Cursor);
+        assert!(matches!(
+            col_menu.entries.first(),
+            Some(GlassMenuEntry::Section { .. })
+        ));
+        assert!(col_menu.entries.iter().any(|e| matches!(
+            e,
+            GlassMenuEntry::Item {
+                checked: true,
+                enabled: false,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -2820,31 +2806,17 @@ mod tests {
         let mx = app.layout.more_btn.center_x();
         let my = app.layout.more_btn.center_y();
 
-        // Click 1 (WM_LBUTTONDOWN + WM_LBUTTONUP): opens menu.
+        // Click 1 (WM_LBUTTONDOWN + WM_LBUTTONUP): queues native menu.
         assert!(app.handle_left_press(mx, my, none, false));
         app.handle_left_release(mx, my);
-        assert!(app.popup_menu.is_some());
+        assert!(app.pending_menu.take().is_some());
 
-        // Click 2 within double-click window (WM_LBUTTONDBLCLK + WM_LBUTTONUP): closes menu cleanly.
-        assert!(!app.handle_left_press(mx, my, none, true));
-        app.handle_left_release(mx, my);
-        assert!(app.popup_menu.is_none());
-
-        // Click 3 within double-click window (WM_LBUTTONDBLCLK + WM_LBUTTONUP): re-opens immediately!
+        // Click 2 within double-click window (WM_LBUTTONDBLCLK + WM_LBUTTONUP): re-queues immediately.
         assert!(app.handle_left_press(mx, my, none, true));
         app.handle_left_release(mx, my);
-        assert!(app.popup_menu.is_some());
+        assert!(app.pending_menu.take().is_some());
 
-        // Close by clicking outside, then immediately re-open via WM_LBUTTONDBLCLK.
-        assert!(!app.handle_left_press(20.0, 200.0, none, false));
-        app.handle_left_release(20.0, 200.0);
-        assert!(app.popup_menu.is_none());
-        assert!(app.handle_left_press(mx, my, none, true));
-        app.handle_left_release(mx, my);
-        assert!(app.popup_menu.is_some());
-
-        // Dismiss menu, then rapid-click a column header twice to flip sort direction.
-        app.close_popup_menu();
+        // Rapid-click a column header twice to flip sort direction.
         let col = app.layout.columns[1];
         let initial_dir = app.prefs.sort_for(app.prefs.tab).direction;
         app.handle_left_press(col.rect.center_x(), col.rect.center_y(), none, false);
@@ -2865,42 +2837,6 @@ mod tests {
     #[test]
     #[ignore = "diagnostic timing for More (...) menu click"]
     fn activity_click_more_perf() {
-        for (w, h, scale) in [
-            (1060u32, 660u32, 1.0f32),
-            (1590, 990, 1.5),
-            (1920, 1080, 1.25),
-            (2120, 1320, 2.0),
-        ] {
-            let mut app = test_app(w, h, scale, true);
-            app.selected_pid = Some(4096);
-            // Warm up full frame
-            let t0 = Instant::now();
-            app.render_frame();
-            let _ = app.damage.take_rects(w, h, &[]);
-            let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-            // Localized popup open (first frame, computes & caches GlassKeep)
-            app.open_more_menu();
-            let t1 = Instant::now();
-            for r in app.damage.take_rects(w, h, &[]) {
-                app.render_rect(r);
-            }
-            let menu_open_dirty_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-            // Localized menu row hover (hits GlassKeep cache)
-            app.handle_key_down(vk::DOWN, WinModifiers::default());
-            app.handle_key_down(vk::DOWN, WinModifiers::default());
-            let t2 = Instant::now();
-            for r in app.damage.take_rects(w, h, &[]) {
-                app.render_rect(r);
-            }
-            let menu_hover_dirty_ms = t2.elapsed().as_secs_f64() * 1000.0;
-
-            eprintln!(
-                "{w}x{h} @{scale}x: full={warm_ms:.2}ms open_dirty={menu_open_dirty_ms:.2}ms hover_dirty={menu_hover_dirty_ms:.3}ms"
-            );
-        }
-
         // Full hidden MakoAppWindow click + button release animation timing
         let cfg = AppWindowConfig::activity(ScreenRect::new(0, 0, 1060, 660), true, true);
         let mut window =
@@ -2953,10 +2889,10 @@ mod tests {
         app.paint(&mut window);
         let up_ms = t3.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "click MoreBtn: move={move_ms:.2}ms down={down_ms:.2}ms up={up_ms:.2}ms popup_open={}",
-            app.popup_menu.is_some()
+            "click MoreBtn: move={move_ms:.2}ms down={down_ms:.2}ms up={up_ms:.2}ms menu_queued={}",
+            app.pending_menu.is_some()
         );
-        assert!(app.popup_menu.is_some());
+        assert!(app.pending_menu.is_some());
 
         // Simulate animation ticks until settled
         let t4 = Instant::now();

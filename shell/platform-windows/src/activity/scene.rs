@@ -27,7 +27,7 @@ use mako_ui::widgets::button::{
 };
 use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 
-use super::layout::{ButtonKey, Hit, Layout, MenuRow, PopupMenu};
+use super::layout::{ButtonKey, Hit, Layout};
 
 /// Cached Cupertino alpha masks quantized by `(icon_char, pixel_side)`.
 #[derive(Default)]
@@ -68,7 +68,6 @@ pub(super) struct RenderView<'a> {
     pub buttons: &'a ButtonPhysics<ButtonKey>,
     pub quit_dialog: Option<ProcessKey>,
     pub inspect_pid: Option<u32>,
-    pub popup_menu: Option<&'a PopupMenu>,
     pub sampled_once: bool,
 }
 
@@ -77,7 +76,6 @@ pub(super) struct Scene {
     pub(super) text: TextEngine,
     lights_cache: TrafficLightRasterCache,
     glyphs: GlyphMaskCache,
-    menu_glass: GlassKeep,
     inspect_glass: GlassKeep,
     quit_glass: GlassKeep,
 }
@@ -88,7 +86,6 @@ impl Scene {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
             glyphs: GlyphMaskCache::default(),
-            menu_glass: GlassKeep::default(),
             inspect_glass: GlassKeep::default(),
             quit_glass: GlassKeep::default(),
         }
@@ -96,14 +93,8 @@ impl Scene {
 
     /// Invalidates cached overlay glass panes when pixels behind them change.
     pub(super) fn forget_overlay_glass(&mut self) {
-        self.menu_glass.forget();
         self.inspect_glass.forget();
         self.quit_glass.forget();
-    }
-
-    /// Invalidates only the popup menu's cached glass pane.
-    pub(super) fn forget_menu_glass(&mut self) {
-        self.menu_glass.forget();
     }
 
     pub(super) fn render_rect(
@@ -160,11 +151,6 @@ impl Scene {
             && let Some(ProcessKey { pid, .. }) = view.quit_dialog
         {
             self.draw_quit_dialog(&mut canvas, layout, qd_layout, pid, view, &palette, dark, s);
-        }
-        if let (Some(ml), Some(pm)) = (&layout.menu, view.popup_menu)
-            && canvas.is_visible(inflate(ml.card, 28.0 * s))
-        {
-            self.draw_popup_menu(&mut canvas, ml, pm, view, &palette, dark, s);
         }
     }
 
@@ -1560,100 +1546,6 @@ impl Scene {
                 font_px,
                 palette.primary,
             );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_popup_menu(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        ml: &super::layout::MenuLayout,
-        pm: &PopupMenu,
-        view: &RenderView<'_>,
-        palette: &Palette,
-        dark: bool,
-        s: f32,
-    ) {
-        let radius = (11.0 * s).round();
-        if !clip_inside_rect(canvas.clip, ml.card) {
-            canvas.draw_rounded_shadow(ml.card, radius, 18.0 * s, 6.0 * s, palette.panel_shadow);
-        }
-        let menu_tint = if dark { 0xE6_28282C } else { 0xF0_FFFFFF };
-        self.menu_glass
-            .panel(canvas, ml.card, radius, s, view.appearance.glass, menu_tint);
-        if !clip_inside_rect(canvas.clip, inset_rect(ml.card, 3.0 * s)) {
-            glass_rim(canvas, ml.card, radius, palette.panel_rim, palette.panel_rim_low);
-        }
-
-        let check_side = (11.0 * s).round() as u32;
-        let item_font = (Typography::CAPTION * s).round();
-        let sec_font = (Typography::MICRO * s).round();
-
-        for (i, (row, rect)) in pm.rows.iter().zip(&ml.row_rects).enumerate() {
-            if !canvas.is_visible(*rect) {
-                continue;
-            }
-            match row {
-                MenuRow::Separator => {
-                    canvas.fill_rect(
-                        RectF::new(
-                            rect.x + 8.0 * s,
-                            rect.center_y().round(),
-                            (rect.width - 16.0 * s).max(1.0),
-                            s.round().max(1.0),
-                        ),
-                        palette.separator,
-                    );
-                }
-                MenuRow::Section(title) => {
-                    self.text.draw_text_in_rect(
-                        canvas,
-                        title,
-                        RectF::new(rect.x + 22.0 * s, rect.y, rect.width - 28.0 * s, rect.height),
-                        FontFace::Semibold,
-                        sec_font,
-                        palette.muted,
-                    );
-                }
-                MenuRow::Action {
-                    label,
-                    checked,
-                    enabled,
-                    destructive,
-                    ..
-                } => {
-                    let hovered = pm.hovered == Some(i) && *enabled;
-                    if hovered {
-                        let hi = if *destructive {
-                            if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
-                        } else {
-                            palette.blue
-                        };
-                        canvas.fill_rounded_rect(*rect, 6.0 * s, hi);
-                    }
-                    let ink = if hovered {
-                        0xFF_FFFFFF
-                    } else if !*enabled {
-                        with_alpha(palette.primary, 0.36)
-                    } else if *destructive {
-                        if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
-                    } else {
-                        palette.primary
-                    };
-                    if *checked {
-                        let mask = self.glyphs.get(cup::CHECKMARK, check_side);
-                        canvas.blit_centered_mask(mask, rect.x + 11.0 * s, rect.center_y(), ink);
-                    }
-                    self.text.draw_text_in_rect(
-                        canvas,
-                        label,
-                        RectF::new(rect.x + 22.0 * s, rect.y, rect.width - 28.0 * s, rect.height),
-                        FontFace::Regular,
-                        item_font,
-                        ink,
-                    );
-                }
-            }
         }
     }
 }
