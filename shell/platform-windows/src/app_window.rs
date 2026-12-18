@@ -326,6 +326,11 @@ impl AppWakeHandle {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_WINDOW_WAKE, WPARAM(0), LPARAM(0)) };
         }
     }
+
+    #[cfg(test)]
+    pub(crate) const fn noop_for_test() -> Self {
+        Self(0)
+    }
 }
 
 /// Standardized native borderless Win32 window host for Mako desktop applications.
@@ -517,6 +522,10 @@ impl MakoAppWindow {
 
     pub fn wake_handle(&self) -> AppWakeHandle {
         AppWakeHandle(self.hwnd.0 as isize)
+    }
+
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     pub fn is_maximized(&self) -> bool {

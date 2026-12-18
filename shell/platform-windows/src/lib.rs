@@ -53,6 +53,8 @@ pub mod finder_fs;
 #[cfg(windows)]
 pub mod finder_ipc;
 #[cfg(windows)]
+pub mod finder_shell_window;
+#[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
 mod foreign_window;
@@ -204,6 +206,8 @@ pub use finder_fs::{
 pub use finder_ipc::{
     ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer,
 };
+#[cfg(windows)]
+pub use finder_shell_window::FinderShellWindow;
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
