@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
-use crate::settings_window::SettingsWakeHandle;
+use crate::app_window::AppWakeHandle;
 
 use super::energy::{EnergyTracker, query_process_eco_qos};
 use super::gpu::GpuSampler;
@@ -1067,7 +1067,7 @@ impl ActivitySampler {
     pub(super) fn start(
         interval: RefreshInterval,
         tx: Sender<SamplerUpdate>,
-        wake: SettingsWakeHandle,
+        wake: AppWakeHandle,
     ) -> Self {
         let control = Arc::new((
             Mutex::new(SamplerControl {

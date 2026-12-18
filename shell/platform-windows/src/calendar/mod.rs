@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mako_chrome::{ChromeAction, ChromeAnimation};
+use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKind};
 use mako_ui::Canvas;
 use mako_ui::geom::{inflate, inset_rect};
 use mako_ui::sdf::rounded_rect_sdf;
@@ -51,15 +51,14 @@ use mako_ui::widgets::glide::RectGlide;
 use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::wallpaper::WallpaperProbe;
-use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
+use crate::app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor,
+    WinModifiers, standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
+};
 use crate::dpi::pointer_monitor_metrics;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::CalendarIpcServer;
 use crate::settings::{default_dock_config_path, dock_config_path};
-use crate::settings_window::{
-    AppWindowSpec, SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler,
-    WinCursor,
-};
 use crate::system_status::LocalClockNow;
 use crate::{all_monitors_metrics, system_prefers_24h_clock, system_ui_language};
 
@@ -224,7 +223,7 @@ struct DayWatch {
 }
 
 impl DayWatch {
-    fn start(wake: SettingsWakeHandle, shared: Watch) -> Self {
+    fn start(wake: AppWakeHandle, shared: Watch) -> Self {
         shared.0.lock().unwrap().stopped = false;
         let watch = shared.clone();
         let thread = thread::Builder::new()
@@ -348,12 +347,11 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .collect();
     let rect = opening_rect(data.settings.window, &work_areas, pointer_monitor_metrics());
     let os_dark = windows_apps_use_dark_theme();
-    let mut window = SettingsWindow::create_app(
-        AppWindowSpec::CALENDAR,
+    let mut window = MakoAppWindow::create(&AppWindowConfig::calendar(
         rect,
         appearance.interface.dark(os_dark),
         true,
-    )?;
+    ))?;
     let (tx, rx) = mpsc::channel();
     let mut app = CalendarApp::new(
         data,
@@ -399,7 +397,7 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
         let rect = window.window_rect();
         drop(window);
-        window = SettingsWindow::create_app(AppWindowSpec::CALENDAR, rect, app.host_dark, false)?;
+        window = MakoAppWindow::create(&AppWindowConfig::calendar(rect, app.host_dark, false))?;
         app.present_failures = 0;
         app.damage = Damage::Full;
     }
@@ -1238,6 +1236,7 @@ struct CalendarApp {
     lights_anim: ChromeAnimation,
     lights_tick: Option<Instant>,
     host_dark: bool,
+    maximized: bool,
     closing: bool,
     switch: SwitchPhysics,
     sidebar: SidebarPhysics,
@@ -1363,6 +1362,7 @@ impl CalendarApp {
             scene: Scene::new(fonts),
             lights_anim: ChromeAnimation::from_state(&state.lights.state),
             host_dark: state.dark(),
+            maximized: false,
             state,
             lang,
             strings: calendar_strings(lang),
@@ -4378,7 +4378,7 @@ impl CalendarApp {
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
-    fn sample_wallpaper(&mut self, window: &SettingsWindow) {
+    fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
         let frame = window.window_rect();
         self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
@@ -4394,7 +4394,7 @@ impl CalendarApp {
         }
     }
 
-    fn bring_forward(&mut self, window: &SettingsWindow) {
+    fn bring_forward(&mut self, window: &MakoAppWindow) {
         window.focus_and_restore();
         self.set_focused(window.is_active());
         self.present_failures = 0;
@@ -4531,7 +4531,7 @@ impl CalendarApp {
         }
     }
 
-    fn handle_inbox(&mut self, window: &SettingsWindow) {
+    fn handle_inbox(&mut self, window: &MakoAppWindow) {
         self.sample_wallpaper(window);
         self.refresh_today();
         // The clock thread's wake for a running timer: its next second, or its ring's step.
@@ -4556,7 +4556,7 @@ impl CalendarApp {
         }
     }
 
-    fn close(&mut self, window: &SettingsWindow) {
+    fn close(&mut self, window: &MakoAppWindow) {
         self.dismiss_editor();
         self.dismiss_alarm_editor();
         self.picker = None;
@@ -4793,7 +4793,7 @@ impl CalendarApp {
         );
     }
 
-    fn paint(&mut self, window: &mut SettingsWindow) {
+    fn paint(&mut self, window: &mut MakoAppWindow) {
         let size = window.client_size_and_dpi();
         if self.size != size {
             self.resize(size);
@@ -4829,7 +4829,7 @@ impl CalendarApp {
         }
     }
 
-    fn apply_ask(&mut self, window: &mut SettingsWindow, ask: PointerAsk) {
+    fn apply_ask(&mut self, window: &mut MakoAppWindow, ask: PointerAsk) {
         if ask.capture {
             window.capture_pointer();
         }
@@ -4848,23 +4848,29 @@ impl CalendarApp {
     }
 }
 
-impl SettingsWindowHandler for CalendarApp {
-    fn is_drag_area(&self, x: f32, y: f32) -> bool {
-        self.layout.is_drag_area(x, y)
-    }
-
-    fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
-        if self.on_card(x, y) {
-            return None;
-        }
-        let lights = &self.layout.lights;
-        [
-            (lights.close, crate::WindowButtonKind::Close),
-            (lights.minimize, crate::WindowButtonKind::Minimize),
-            (lights.maximize, crate::WindowButtonKind::Maximize),
-        ]
-        .into_iter()
-        .find_map(|(rect, button)| rect.contains(x, y).then_some(button))
+impl AppWindowHandler for CalendarApp {
+    fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
+        let light = if self.on_card(x, y) {
+            None
+        } else {
+            let lights = &self.layout.lights;
+            [
+                (lights.close, TrafficLightKind::Close),
+                (lights.minimize, TrafficLightKind::Minimize),
+                (lights.maximize, TrafficLightKind::Maximize),
+            ]
+            .into_iter()
+            .find_map(|(rect, button)| rect.contains(x, y).then_some(button))
+        };
+        standard_chrome_hit_test(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.maximized,
+            x,
+            y,
+            light,
+            self.layout.is_drag_area(x, y),
+        )
     }
 
     fn cursor_shape(&self) -> WinCursor {
@@ -4901,11 +4907,11 @@ impl SettingsWindowHandler for CalendarApp {
         }
     }
 
-    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
         match event {
-            SettingsWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods),
-            SettingsWindowEvent::MouseLeave => self.pointer_left(),
-            SettingsWindowEvent::MouseDown {
+            AppWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods),
+            AppWindowEvent::MouseLeave => self.pointer_left(),
+            AppWindowEvent::MouseDown {
                 x,
                 y,
                 button: 0,
@@ -4914,29 +4920,29 @@ impl SettingsWindowHandler for CalendarApp {
                 let ask = self.pressed(x, y, mods, false);
                 self.apply_ask(window, ask);
             }
-            SettingsWindowEvent::DoubleClick { x, y, mods } => {
+            AppWindowEvent::DoubleClick { x, y, mods } => {
                 let ask = self.pressed(x, y, mods, true);
                 self.apply_ask(window, ask);
             }
             // The mouse's side buttons turn the calendar's page, as in a browser.
-            SettingsWindowEvent::MouseDown { button: 3, .. }
+            AppWindowEvent::MouseDown { button: 3, .. }
                 if self.editor.is_none() && self.section == Section::Calendar =>
             {
                 self.turn(-1);
             }
-            SettingsWindowEvent::MouseDown { button: 4, .. }
+            AppWindowEvent::MouseDown { button: 4, .. }
                 if self.editor.is_none() && self.section == Section::Calendar =>
             {
                 self.turn(1);
             }
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
                 let ask = self.released(x, y);
                 self.apply_ask(window, ask);
             }
-            SettingsWindowEvent::CaptureLost => self.press_cancelled(),
-            SettingsWindowEvent::Wheel {
+            AppWindowEvent::CaptureLost => self.press_cancelled(),
+            AppWindowEvent::Wheel {
                 x,
                 y,
                 delta_x,
@@ -4951,18 +4957,18 @@ impl SettingsWindowHandler for CalendarApp {
                     self.wheel(x, y, delta_y, false);
                 }
             }
-            SettingsWindowEvent::KeyDown { vk, mods } => self.key(vk, mods),
-            SettingsWindowEvent::Char(ch) => self.typed(ch),
-            SettingsWindowEvent::SystemThemeChanged(dark) => {
+            AppWindowEvent::KeyDown { vk, mods } => self.key(vk, mods),
+            AppWindowEvent::Char(ch) => self.typed(ch),
+            AppWindowEvent::SystemThemeChanged(dark) => {
                 self.state.os_dark = dark;
                 self.damage = Damage::Full;
             }
-            SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => {
+            AppWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            AppWindowEvent::WallpaperChanged => {
                 self.wallpaper
                     .load(window.window_rect(), window.wake_handle());
             }
-            SettingsWindowEvent::FocusChanged(focused) => {
+            AppWindowEvent::FocusChanged(focused) => {
                 if focused {
                     self.refresh_today();
                 } else {
@@ -4975,19 +4981,20 @@ impl SettingsWindowHandler for CalendarApp {
                     self.damage = Damage::Full;
                 }
             }
-            SettingsWindowEvent::PaintRequested => {
+            AppWindowEvent::PaintRequested => {
                 self.refresh_today();
                 self.damage = Damage::Full;
             }
-            SettingsWindowEvent::Resized { .. } => {
+            AppWindowEvent::Resized { maximized, .. } => {
+                self.maximized = maximized;
                 if !window.has_glass_backdrop() {
                     self.present_failures = 0;
                 }
                 self.damage = Damage::Full;
             }
-            SettingsWindowEvent::AnimationTick => self.paint(window),
-            SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
-            SettingsWindowEvent::CloseRequested => self.close(window),
+            AppWindowEvent::AnimationTick => self.paint(window),
+            AppWindowEvent::WorkerWake => self.handle_inbox(window),
+            AppWindowEvent::CloseRequested => self.close(window),
             _ => {}
         }
         self.update_watch(window.is_minimized());
@@ -6373,7 +6380,7 @@ mod tests {
                 let close = app.layout.lights.close;
                 let (x, y) = (close.center_x(), close.center_y());
                 assert!(card.contains(x, y));
-                assert_eq!(app.window_button_at(x, y), None);
+                assert_eq!(app.chrome_hit_test(x, y), ChromeHitTarget::Client);
                 app.pressed(x, y, NO_MODS, false);
                 assert_eq!(app.released(x, y).chrome, None);
                 assert!(app.open_card().is_some() && app.section == section);

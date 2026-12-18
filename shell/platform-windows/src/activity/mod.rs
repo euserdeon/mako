@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use mako_chrome::{ChromeAction, ChromeAnimation, WindowCapabilities, WindowChromeState};
+use mako_chrome::{
+    ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
+};
 use mako_ui::geom::inflate;
 use mako_ui::motion::SmoothScroller;
 use mako_ui::widgets::chrome::Lights;
@@ -42,14 +44,14 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
-use crate::app_window::{WinModifiers, WindowButtonKind, vk, windows_apps_use_dark_theme};
+use crate::app_window::{
+    AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor, WinModifiers,
+    standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
+};
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::ActivityIpcServer;
 use crate::settings::dock_config_path;
-use crate::settings_window::{
-    AppWindowSpec, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
-};
 use crate::system_ui_language;
 
 use self::layout::{
@@ -259,7 +261,7 @@ pub fn run_activity_app() -> Result<(), PortError> {
     let (ipc_tx, ipc_rx) = mpsc::channel();
     let (sample_tx, sample_rx) = mpsc::channel();
 
-    let mut window = SettingsWindow::create_app(AppWindowSpec::ACTIVITY, rect, dark, true)?;
+    let mut window = MakoAppWindow::create(&AppWindowConfig::activity(rect, dark, true))?;
     let (w, h, scale) = window.client_size_and_dpi();
 
     let mut app = ActivityApp::new(
@@ -302,7 +304,7 @@ pub fn run_activity_app() -> Result<(), PortError> {
         }
         let rect = window.window_rect();
         drop(window);
-        window = SettingsWindow::create_app(AppWindowSpec::ACTIVITY, rect, app.host_dark, false)?;
+        window = MakoAppWindow::create(&AppWindowConfig::activity(rect, app.host_dark, false))?;
         app.present_failures = 0;
         app.mark_full();
     }
@@ -318,6 +320,7 @@ struct ActivityApp {
     host_dark: bool,
     focused: bool,
     minimized: bool,
+    maximized: bool,
     closing: bool,
     present_failures: u8,
 
@@ -406,6 +409,7 @@ impl ActivityApp {
             host_dark: dark,
             focused: true,
             minimized: false,
+            maximized: false,
             closing: false,
             present_failures: 0,
             width,
@@ -449,7 +453,7 @@ impl ActivityApp {
         activity_strings_in(self.lang)
     }
 
-    fn persist_preferences(&mut self, window: &SettingsWindow) {
+    fn persist_preferences(&mut self, window: &MakoAppWindow) {
         if !window.is_minimized() && !window.is_maximized() {
             let r = window.window_rect();
             if r.width >= 640 && r.height >= 420 {
@@ -676,7 +680,7 @@ impl ActivityApp {
         self.mark_full();
     }
 
-    fn drain_background(&mut self, window: &mut SettingsWindow) {
+    fn drain_background(&mut self, window: &mut MakoAppWindow) {
         let mut latest_snap = None;
         let mut collected_icons = Vec::new();
         while let Ok(update) = self.sample_rx.try_recv() {
@@ -699,7 +703,7 @@ impl ActivityApp {
     fn apply_ipc_message(
         &mut self,
         msg: ActivityMessage,
-        mut window: Option<&mut SettingsWindow>,
+        mut window: Option<&mut MakoAppWindow>,
     ) -> bool {
         match msg {
             ActivityMessage::Focus => {
@@ -838,7 +842,7 @@ impl ActivityApp {
         );
     }
 
-    fn paint(&mut self, window: &mut SettingsWindow) {
+    fn paint(&mut self, window: &mut MakoAppWindow) {
         if self.closing || window.is_minimized() {
             window.set_animating(false);
             return;
@@ -1889,17 +1893,17 @@ impl ActivityApp {
     }
 }
 
-impl SettingsWindowHandler for ActivityApp {
-    fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool {
-        self.layout.is_toolbar_drag_area(local_x, local_y)
-    }
-
-    fn window_button_at(&self, x: f32, y: f32) -> Option<WindowButtonKind> {
-        self.layout.lights.hit_button(x, y).map(|btn| match btn {
-            mako_chrome::TrafficLightKind::Close => WindowButtonKind::Close,
-            mako_chrome::TrafficLightKind::Minimize => WindowButtonKind::Minimize,
-            mako_chrome::TrafficLightKind::Maximize => WindowButtonKind::Maximize,
-        })
+impl AppWindowHandler for ActivityApp {
+    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
+        standard_chrome_hit_test(
+            self.width as f32,
+            self.height as f32,
+            self.maximized,
+            local_x,
+            local_y,
+            self.layout.lights.hit_button(local_x, local_y),
+            self.layout.is_toolbar_drag_area(local_x, local_y),
+        )
     }
 
     fn cursor_shape(&self) -> WinCursor {
@@ -1912,26 +1916,36 @@ impl SettingsWindowHandler for ActivityApp {
         WinCursor::Arrow
     }
 
-    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
         match event {
-            SettingsWindowEvent::WorkerWake => {
+            AppWindowEvent::WorkerWake => {
                 self.drain_background(window);
             }
-            SettingsWindowEvent::AnimationTick => {
+            AppWindowEvent::AnimationTick => {
                 self.step_animations(Instant::now());
                 self.paint(window);
                 return;
             }
-            SettingsWindowEvent::PaintRequested => {
+            AppWindowEvent::PaintRequested => {
                 self.mark_full();
                 self.paint(window);
                 return;
             }
-            SettingsWindowEvent::Resized {
+            AppWindowEvent::Minimized => {
+                if !self.minimized {
+                    self.minimized = true;
+                    if let Some(ref sampler) = self.sampler {
+                        sampler.set_paused(true);
+                    }
+                }
+            }
+            AppWindowEvent::Resized {
                 width,
                 height,
                 dpi_scale,
+                maximized,
             } => {
+                self.maximized = maximized;
                 let min_now = window.is_minimized();
                 if min_now != self.minimized {
                     self.minimized = min_now;
@@ -1949,10 +1963,10 @@ impl SettingsWindowHandler for ActivityApp {
                     return;
                 }
             }
-            SettingsWindowEvent::MoveFinished => {
+            AppWindowEvent::MoveFinished => {
                 self.persist_preferences(window);
             }
-            SettingsWindowEvent::FocusChanged(focused) => {
+            AppWindowEvent::FocusChanged(focused) => {
                 self.focused = focused;
                 if self.chrome_state.on_focus_changed(focused) {
                     self.chrome_anim.sync_targets(&self.chrome_state);
@@ -1969,7 +1983,7 @@ impl SettingsWindowHandler for ActivityApp {
                 }
                 self.mark_full();
             }
-            SettingsWindowEvent::SystemThemeChanged(os_dark) => {
+            AppWindowEvent::SystemThemeChanged(os_dark) => {
                 self.os_dark = os_dark;
                 let dark = self.appearance.interface.dark(os_dark);
                 if dark != self.host_dark {
@@ -1979,7 +1993,7 @@ impl SettingsWindowHandler for ActivityApp {
                 }
                 self.mark_full();
             }
-            SettingsWindowEvent::MouseMove { x, y, .. } => {
+            AppWindowEvent::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.column_drag {
                     let delta_dips = (x - drag.start_x) / self.scale.max(0.5);
                     self.prefs
@@ -2031,7 +2045,7 @@ impl SettingsWindowHandler for ActivityApp {
                     self.mark_hit(hit);
                 }
             }
-            SettingsWindowEvent::MouseLeave => {
+            AppWindowEvent::MouseLeave => {
                 if self.chrome_state.on_pointer_leave() {
                     self.chrome_anim.sync_targets(&self.chrome_state);
                     self.mark_rect(self.lights_damage_rect());
@@ -2048,7 +2062,7 @@ impl SettingsWindowHandler for ActivityApp {
                     self.mark_rect(r);
                 }
             }
-            SettingsWindowEvent::CaptureLost => {
+            AppWindowEvent::CaptureLost => {
                 self.column_drag = None;
                 let prev_pressed = self.pressed.take();
                 self.buttons.set_pressed(None);
@@ -2059,13 +2073,13 @@ impl SettingsWindowHandler for ActivityApp {
                 }
                 self.mark_hit(prev_pressed);
             }
-            SettingsWindowEvent::MouseDown {
+            AppWindowEvent::MouseDown {
                 x,
                 y,
                 button,
                 mods,
             } => {
-                // Right click (`button == 1` in `SettingsWindow`): row context menu or column picker.
+                // Right click (`button == 1` in `MakoAppWindow`): row context menu or column picker.
                 if button == 1 {
                     self.close_popup_menu();
                     if self.quit_dialog.is_none() && self.inspect_pid.is_none() {
@@ -2088,7 +2102,7 @@ impl SettingsWindowHandler for ActivityApp {
                     window.capture_pointer();
                 }
             }
-            SettingsWindowEvent::MouseUp { x, y, button, .. } => {
+            AppWindowEvent::MouseUp { x, y, button, .. } => {
                 if button != 0 {
                     return;
                 }
@@ -2131,12 +2145,12 @@ impl SettingsWindowHandler for ActivityApp {
                     self.persist_preferences(window);
                 }
             }
-            SettingsWindowEvent::DoubleClick { x, y, mods } => {
+            AppWindowEvent::DoubleClick { x, y, mods } => {
                 if self.handle_left_press(x, y, mods, true) {
                     window.capture_pointer();
                 }
             }
-            SettingsWindowEvent::Wheel { x, y, delta_y, .. } => {
+            AppWindowEvent::Wheel { x, y, delta_y, .. } => {
                 if self.column_drag.is_some()
                     || self.popup_menu.is_some()
                     || self.quit_dialog.is_some()
@@ -2152,13 +2166,13 @@ impl SettingsWindowHandler for ActivityApp {
                     self.mark_rect(self.layout.table_viewport);
                 }
             }
-            SettingsWindowEvent::KeyDown { vk: key, mods } => {
+            AppWindowEvent::KeyDown { vk: key, mods } => {
                 self.handle_key_down(key, mods);
                 if self.prefs_dirty {
                     self.persist_preferences(window);
                 }
             }
-            SettingsWindowEvent::Char(ch) => {
+            AppWindowEvent::Char(ch) => {
                 if self.search_focused
                     && self.quit_dialog.is_none()
                     && self.inspect_pid.is_none()
@@ -2170,13 +2184,13 @@ impl SettingsWindowHandler for ActivityApp {
                     self.mark_full();
                 }
             }
-            SettingsWindowEvent::CloseRequested | SettingsWindowEvent::SmokeTimeout => {
+            AppWindowEvent::CloseRequested | AppWindowEvent::SmokeTimeout => {
                 self.closing = true;
                 self.persist_preferences(window);
                 window.request_close();
                 return;
             }
-            SettingsWindowEvent::WallpaperChanged => {}
+            AppWindowEvent::WallpaperChanged | AppWindowEvent::ExternalDrop(_) => {}
         }
         window.set_animating(self.needs_frame());
     }
@@ -2887,14 +2901,10 @@ mod tests {
             );
         }
 
-        // Full hidden SettingsWindow click + button release animation timing
-        let mut window = SettingsWindow::create_app(
-            AppWindowSpec::ACTIVITY,
-            ScreenRect::new(0, 0, 1060, 660),
-            true,
-            true,
-        )
-        .expect("create hidden activity window");
+        // Full hidden MakoAppWindow click + button release animation timing
+        let cfg = AppWindowConfig::activity(ScreenRect::new(0, 0, 1060, 660), true, true);
+        let mut window =
+            MakoAppWindow::create_hidden(&cfg).expect("create hidden activity window");
         let (w, h, scale) = window.client_size_and_dpi();
         let mut app = test_app(w, h, scale, true);
         app.selected_pid = Some(4096);
@@ -2910,7 +2920,7 @@ mod tests {
         let t1 = Instant::now();
         app.on_event(
             &mut window,
-            SettingsWindowEvent::MouseMove {
+            AppWindowEvent::MouseMove {
                 x: mx,
                 y: my,
                 mods: WinModifiers::default(),
@@ -2921,7 +2931,7 @@ mod tests {
         let t2 = Instant::now();
         app.on_event(
             &mut window,
-            SettingsWindowEvent::MouseDown {
+            AppWindowEvent::MouseDown {
                 x: mx,
                 y: my,
                 button: 0,
@@ -2933,7 +2943,7 @@ mod tests {
         let t3 = Instant::now();
         app.on_event(
             &mut window,
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseUp {
                 x: mx,
                 y: my,
                 button: 0,

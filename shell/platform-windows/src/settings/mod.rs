@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mako_chrome::{ChromeAction, ChromeAnimation};
+use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKind};
 use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::widgets::sidebar::SidebarRows;
@@ -37,10 +37,9 @@ use mako_ui::widgets::popup::Release;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
-use crate::app_window::vk;
-use crate::app_window::windows_apps_use_dark_theme;
-use crate::settings_window::{
-    SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
+use crate::app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor,
+    standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
 };
 use crate::default_apps::{
     activity_exe_path, finder_exe_path, is_activity_default_task_manager,
@@ -307,7 +306,11 @@ pub fn run_settings_app() -> Result<(), PortError> {
         height,
     );
     let os_dark = windows_apps_use_dark_theme();
-    let mut window = SettingsWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
+    let mut window = MakoAppWindow::create(&AppWindowConfig::settings(
+        rect,
+        appearance.interface.dark(os_dark),
+        true,
+    ))?;
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
     let mut app = SettingsApp::new(
@@ -348,7 +351,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
         let rect = window.window_rect();
         drop(window);
-        window = SettingsWindow::create_settings(rect, app.host_dark, false)?;
+        window = MakoAppWindow::create(&AppWindowConfig::settings(rect, app.host_dark, false))?;
         app.present_failures = 0;
         app.damage = Damage::FULL;
     }
@@ -475,6 +478,7 @@ struct SettingsApp {
     /// When the traffic light springs last stepped, while they move.
     lights_tick: Option<Instant>,
     host_dark: bool,
+    maximized: bool,
     closing: bool,
     /// Spring physics of the liquid slider knob.
     knob: KnobPhysics,
@@ -487,7 +491,7 @@ struct SettingsApp {
     /// `true` in the live app, `false` in unit tests so tests never touch Registry or file dialogs.
     os_side_effects: bool,
     config_path: PathBuf,
-    wake_handle: Option<SettingsWakeHandle>,
+    wake_handle: Option<AppWakeHandle>,
     import_tx: mpsc::Sender<Appearance>,
     import_rx: Receiver<Appearance>,
     wp_pick_tx: mpsc::Sender<WallpaperPickResult>,
@@ -548,6 +552,7 @@ impl SettingsApp {
             lights_anim: ChromeAnimation::from_state(&Lights::default().state),
             lights_tick: None,
             host_dark: appearance.interface.dark(os_dark),
+            maximized: false,
             closing: false,
             knob: KnobPhysics::default(),
             switch: SwitchPhysics::default(),
@@ -786,7 +791,7 @@ impl SettingsApp {
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
-    fn sample_wallpaper(&mut self, window: &SettingsWindow) {
+    fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
         let frame = window.window_rect();
         self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
@@ -858,7 +863,7 @@ impl SettingsApp {
         }
     }
 
-    fn handle_inbox(&mut self, window: &SettingsWindow) {
+    fn handle_inbox(&mut self, window: &MakoAppWindow) {
         self.sample_wallpaper(window);
         while let Ok(imported) = self.import_rx.try_recv() {
             self.preview.send(imported);
@@ -988,7 +993,7 @@ impl SettingsApp {
 
     /// Input while a list is open goes to it alone, as in any menu: a press elsewhere closes it
     /// and does nothing more. Whether `event` was such input.
-    fn list_event(&mut self, event: &SettingsWindowEvent) -> bool {
+    fn list_event(&mut self, event: &AppWindowEvent) -> bool {
         let Some(list) = self.view.list.as_mut().filter(|list| list.is_open()) else {
             return false;
         };
@@ -996,20 +1001,20 @@ impl SettingsApp {
         let mut changed = false;
         let mut picked = Release::Keep;
         match *event {
-            SettingsWindowEvent::MouseMove { x, y, .. } => changed = list.point_at(x, y),
-            SettingsWindowEvent::MouseLeave => changed = list.highlight(None),
-            SettingsWindowEvent::MouseDown { x, y, .. }
-            | SettingsWindowEvent::DoubleClick { x, y, .. } => {
+            AppWindowEvent::MouseMove { x, y, .. } => changed = list.point_at(x, y),
+            AppWindowEvent::MouseLeave => changed = list.highlight(None),
+            AppWindowEvent::MouseDown { x, y, .. }
+            | AppWindowEvent::DoubleClick { x, y, .. } => {
                 changed = true;
                 if !list.press(x, y, false, now) {
                     picked = Release::Dismiss;
                 }
             }
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => picked = list.release(x, y, now),
-            SettingsWindowEvent::MouseUp { .. } | SettingsWindowEvent::Wheel { .. } => {}
-            SettingsWindowEvent::KeyDown { vk, .. } => match vk {
+            AppWindowEvent::MouseUp { .. } | AppWindowEvent::Wheel { .. } => {}
+            AppWindowEvent::KeyDown { vk, .. } => match vk {
                 vk::UP => changed = list.step_highlight(false),
                 vk::DOWN => changed = list.step_highlight(true),
                 vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
@@ -1023,7 +1028,7 @@ impl SettingsApp {
                 vk::ESCAPE | vk::TAB => picked = Release::Dismiss,
                 _ => {}
             },
-            SettingsWindowEvent::Char(typed) => changed = list.type_to(typed),
+            AppWindowEvent::Char(typed) => changed = list.type_to(typed),
             _ => return false,
         }
         if changed {
@@ -1705,14 +1710,14 @@ impl SettingsApp {
         self.scroll_by(shift / self.layout.scale);
     }
 
-    fn close(&mut self, window: &SettingsWindow) {
+    fn close(&mut self, window: &MakoAppWindow) {
         self.closing = true;
         self.drag = None;
         self.pressed = None;
         window.request_close();
     }
 
-    fn paint(&mut self, window: &mut SettingsWindow) {
+    fn paint(&mut self, window: &mut MakoAppWindow) {
         let size = window.client_size_and_dpi();
         if self.size != size {
             self.size = size;
@@ -1830,9 +1835,6 @@ impl SettingsApp {
             self.mark_control(self.switch.control);
         }
     }
-}
-
-impl SettingsWindowHandler for SettingsApp {
     fn is_drag_area(&self, x: f32, y: f32) -> bool {
         // A press on the title bar with a list open only closes the list.
         !self.list_is_open()
@@ -1840,13 +1842,24 @@ impl SettingsWindowHandler for SettingsApp {
             && y < self.layout.viewport.y
             && !self.layout.nav_pill.contains(x, y)
     }
+}
 
-    fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
-        self.layout.window_button(x, y).map(|button| match button {
-            WindowButton::Close => crate::WindowButtonKind::Close,
-            WindowButton::Minimize => crate::WindowButtonKind::Minimize,
-            WindowButton::Maximize => crate::WindowButtonKind::Maximize,
-        })
+impl AppWindowHandler for SettingsApp {
+    fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
+        let light = self.layout.window_button(x, y).map(|button| match button {
+            WindowButton::Close => TrafficLightKind::Close,
+            WindowButton::Minimize => TrafficLightKind::Minimize,
+            WindowButton::Maximize => TrafficLightKind::Maximize,
+        });
+        standard_chrome_hit_test(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.maximized,
+            x,
+            y,
+            light,
+            self.is_drag_area(x, y),
+        )
     }
 
     fn cursor_shape(&self) -> WinCursor {
@@ -1857,14 +1870,14 @@ impl SettingsWindowHandler for SettingsApp {
         }
     }
 
-    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
         if self.list_event(&event) {
             window.set_animating(self.needs_frame(window.is_minimized()));
             return;
         }
         match event {
-            SettingsWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
-            SettingsWindowEvent::MouseLeave => {
+            AppWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
+            AppWindowEvent::MouseLeave => {
                 self.set_hovered(None);
                 self.set_nav_pointer(None, None);
                 self.sidebar.set_hovered(None);
@@ -1876,7 +1889,7 @@ impl SettingsWindowHandler for SettingsApp {
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
-            SettingsWindowEvent::MouseDown {
+            AppWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
                 // Sidebar search capsule and live search results take priority in the sidebar.
@@ -1961,9 +1974,9 @@ impl SettingsWindowHandler for SettingsApp {
                 }
             }
             // The mouse's side buttons walk history, as in a browser.
-            SettingsWindowEvent::MouseDown { button: 3, .. } => self.go(NavButton::Back),
-            SettingsWindowEvent::MouseDown { button: 4, .. } => self.go(NavButton::Forward),
-            SettingsWindowEvent::MouseUp {
+            AppWindowEvent::MouseDown { button: 3, .. } => self.go(NavButton::Back),
+            AppWindowEvent::MouseDown { button: 4, .. } => self.go(NavButton::Forward),
+            AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
                 let nav = self.view.nav.pressed.take();
@@ -2007,7 +2020,7 @@ impl SettingsWindowHandler for SettingsApp {
                     self.mark_control(Some(prev));
                 }
             }
-            SettingsWindowEvent::CaptureLost => {
+            AppWindowEvent::CaptureLost => {
                 self.drag = None;
                 self.pressed = None;
                 if let Some(prev) = self.view.pressed.take() {
@@ -2019,12 +2032,12 @@ impl SettingsWindowHandler for SettingsApp {
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
-            SettingsWindowEvent::Wheel { x, y, delta_y, .. }
+            AppWindowEvent::Wheel { x, y, delta_y, .. }
                 if self.layout.viewport.contains(x, y) && self.drag.is_none() =>
             {
                 self.scroll_by(-delta_y * 54.0);
             }
-            SettingsWindowEvent::KeyDown { vk, mods } => {
+            AppWindowEvent::KeyDown { vk, mods } => {
                 if vk == VK_F && mods.ctrl {
                     self.focus_search();
                 } else if self.view.search.focused {
@@ -2112,7 +2125,7 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
             }
-            SettingsWindowEvent::Char(ch) if self.view.search.focused => {
+            AppWindowEvent::Char(ch) if self.view.search.focused => {
                 if !ch.is_control()
                     && self.view.search.query.chars().count() < MAX_SEARCH_QUERY_CHARS
                 {
@@ -2121,15 +2134,15 @@ impl SettingsWindowHandler for SettingsApp {
                     self.set_search_query(next);
                 }
             }
-            SettingsWindowEvent::SystemThemeChanged(dark) => {
+            AppWindowEvent::SystemThemeChanged(dark) => {
                 self.view.os_dark = dark;
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => {
+            AppWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            AppWindowEvent::WallpaperChanged => {
                 self.wallpaper.load(window.window_rect(), window.wake_handle());
             }
-            SettingsWindowEvent::FocusChanged(focused) => {
+            AppWindowEvent::FocusChanged(focused) => {
                 if focused && self.os_side_effects {
                     let finder_on = is_finder_default_folder_handler();
                     let activity_on = is_activity_default_task_manager();
@@ -2164,18 +2177,19 @@ impl SettingsWindowHandler for SettingsApp {
                 self.set_focused(focused);
                 self.mark_control(self.view.keyboard_focus);
             }
-            SettingsWindowEvent::PaintRequested => {
+            AppWindowEvent::PaintRequested => {
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::Resized { .. } => {
+            AppWindowEvent::Resized { maximized, .. } => {
+                self.maximized = maximized;
                 if !window.has_glass_backdrop() {
                     self.present_failures = 0;
                 }
                 self.damage = Damage::FULL;
             }
-            SettingsWindowEvent::AnimationTick => self.paint(window),
-            SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
-            SettingsWindowEvent::CloseRequested => self.close(window),
+            AppWindowEvent::AnimationTick => self.paint(window),
+            AppWindowEvent::WorkerWake => self.handle_inbox(window),
+            AppWindowEvent::CloseRequested => self.close(window),
             _ => {}
         }
         window.set_animating(self.needs_frame(window.is_minimized()));
@@ -2254,8 +2268,8 @@ mod tests {
         app
     }
 
-    fn key(vk: u16) -> SettingsWindowEvent {
-        SettingsWindowEvent::KeyDown {
+    fn key(vk: u16) -> AppWindowEvent {
+        AppWindowEvent::KeyDown {
             vk,
             mods: Default::default(),
         }
@@ -2323,7 +2337,7 @@ mod tests {
         let button = app.layout.popup(Popup::DockHide).unwrap().button;
         let (x, y) = (button.center_x(), button.center_y());
         app.open_list(Popup::DockHide, Some((x, y)));
-        let click = SettingsWindowEvent::MouseUp {
+        let click = AppWindowEvent::MouseUp {
             x,
             y,
             button: 0,
@@ -2332,7 +2346,7 @@ mod tests {
         assert!(app.list_event(&click) && app.list_is_open());
 
         // The page neither scrolls nor lights up under it.
-        let wheel = SettingsWindowEvent::Wheel {
+        let wheel = AppWindowEvent::Wheel {
             x,
             y,
             delta_x: 0.0,
@@ -2348,13 +2362,13 @@ mod tests {
             .find(|(control, _)| *control == Control::ToggleLaunchBounce)
             .unwrap();
         let (x, y) = (switch.x + 4.0, switch.center_y());
-        assert!(app.list_event(&SettingsWindowEvent::MouseMove { x, y, mods }));
+        assert!(app.list_event(&AppWindowEvent::MouseMove { x, y, mods }));
         assert_eq!(app.view.hovered, None);
         assert!(!app.is_drag_area(app.layout.title.center_x(), 4.0));
 
         // A press on a switch closes the list and leaves the switch alone.
         let before = app.view.appearance;
-        assert!(app.list_event(&SettingsWindowEvent::MouseDown {
+        assert!(app.list_event(&AppWindowEvent::MouseDown {
             x,
             y,
             button: 0,
