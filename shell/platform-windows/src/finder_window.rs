@@ -338,6 +338,22 @@ impl FinderWindow {
         })
     }
 
+    /// Registers this Finder window in Windows' `IShellWindows` table so
+    /// `SHOpenFolderAndSelectItems` ("Show in folder" from browsers/IDEs) finds Finder
+    /// immediately and delivers the target file path for selection.
+    pub fn register_shell_window(
+        &self,
+        initial_dir: Option<&std::path::Path>,
+        ipc_tx: std::sync::mpsc::Sender<shell_ipc::DockMessage>,
+    ) -> Option<crate::finder_shell_window::FinderShellWindow> {
+        crate::finder_shell_window::FinderShellWindow::register(
+            self.app.hwnd(),
+            initial_dir,
+            ipc_tx,
+            self.app.wake_handle(),
+        )
+    }
+
     pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
         let mut bridge = FinderLoopBridge {
             handler,

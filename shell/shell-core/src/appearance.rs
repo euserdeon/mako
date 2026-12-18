@@ -8,6 +8,8 @@ use crate::theme::DockThemeMode;
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPage {
     General,
+    /// Which Windows apps, shortcuts and shell surfaces Mako replaces.
+    Defaults,
     #[default]
     Appearance,
     DesktopDock,
@@ -25,8 +27,9 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Those in the sidebar.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
+        Self::Defaults,
         Self::Appearance,
         Self::DesktopDock,
         Self::Launcher,
@@ -40,6 +43,7 @@ impl SettingsPage {
     pub const fn title(self, t: &SettingsStrings) -> &'static str {
         match self {
             Self::General => t.general,
+            Self::Defaults => t.defaults,
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
             Self::Launcher => t.launcher,
@@ -710,6 +714,9 @@ pub struct Appearance {
     /// Where the buttons of other apps' windows are.
     #[serde(default)]
     pub window_buttons: crate::window_buttons::WindowButtonsPreferences,
+    /// Settings → Default Apps: runtime shortcut and folder overrides.
+    #[serde(default)]
+    pub defaults: crate::defaults::DefaultsPreferences,
 }
 
 impl Appearance {
@@ -780,6 +787,9 @@ mod tests {
         custom.window_buttons.on_the_left = true;
         let app = crate::AppExe::new("notepad.exe").unwrap();
         custom.window_buttons.left_out.set(app, true);
+        custom.defaults.finder_win_e = true;
+        custom.defaults.finder_for_mako_folders = false;
+        custom.defaults.activity_ctrl_shift_esc = true;
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

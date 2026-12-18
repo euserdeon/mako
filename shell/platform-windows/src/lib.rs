@@ -23,6 +23,8 @@ mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
+pub mod default_apps;
+#[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
 mod display_clock;
@@ -54,6 +56,8 @@ pub mod finder_fonts;
 pub mod finder_fs;
 #[cfg(windows)]
 pub mod finder_ipc;
+#[cfg(windows)]
+pub mod finder_shell_window;
 #[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
@@ -115,6 +119,8 @@ mod started_app;
 #[cfg(windows)]
 mod switcher;
 #[cfg(windows)]
+pub mod system_shortcuts;
+#[cfg(windows)]
 pub mod system_status;
 #[cfg(windows)]
 pub mod system_tray;
@@ -162,8 +168,8 @@ pub use app_kit::wallpaper::WallpaperProbe;
 #[cfg(windows)]
 pub use app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
-    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind, vk as app_vk,
-    windows_apps_use_dark_theme,
+    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind,
+    allow_foreground_handoff, vk as app_vk, windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
 pub use appbar::{AppBarEdge, AppBarNotice, Win32AppBarHost};
@@ -175,6 +181,12 @@ pub use calendar::{default_calendar_data_path, run_calendar_app};
 pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
 pub use dcomp::DCompContext;
+#[cfg(windows)]
+pub use default_apps::{
+    activity_exe_path, finder_exe_path, handle_default_apps_cli, is_activity_default_task_manager,
+    is_finder_default_folder_handler, open_folder_in_explorer, restore_all_windows_default_apps,
+    set_activity_default_task_manager, set_finder_default_folder_handler,
+};
 #[cfg(windows)]
 pub use desktop::{DesktopService, restore_explorer_icons, run_desktop_app};
 #[cfg(windows)]
@@ -204,6 +216,8 @@ pub use finder_fs::{
 pub use finder_ipc::{
     ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer,
 };
+#[cfg(windows)]
+pub use finder_shell_window::FinderShellWindow;
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
@@ -269,6 +283,10 @@ pub use stack_fs::{
 pub use started_app::started_app;
 #[cfg(windows)]
 pub use switcher::{SwitcherAction, WindowSwitcherService};
+#[cfg(windows)]
+pub use system_shortcuts::{
+    ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
+};
 #[cfg(windows)]
 pub use system_status::{
     CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,

@@ -62,7 +62,7 @@ use crate::glass_menu::{
 use crate::glass_panels::{PanelOutcome, show_stack_panel};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
-use crate::launcher::win_key::WM_APP_LAUNCHER_KEY;
+use crate::system_shortcuts::{WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
     TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, WM_APP_MENUBAR_SET_THEME,
@@ -197,8 +197,12 @@ pub enum DockWindowEvent {
     WindowAttention(WindowId),
     EmergencyExitHotkey,
     SpotlightHotkey,
-    /// A lone tap of the Windows key (`launcher::LauncherKey`).
+    /// A lone tap of the Windows key (`system_shortcuts::SystemShortcuts`).
     LauncherKey,
+    /// `Win+E` intercepted to open Mako Finder (`system_shortcuts::SystemShortcuts`).
+    FinderKey,
+    /// `Ctrl+Shift+Esc` intercepted to open Mako Activity Monitor (`system_shortcuts::SystemShortcuts`).
+    ActivityKey,
     /// Global `Ctrl+Alt+...` window tiling shortcut triggered via `WM_HOTKEY`.
     TilingHotkey(TileAction),
     ClockMinuteTick,
@@ -3032,6 +3036,20 @@ unsafe extern "system" fn dock_wnd_proc(
             if hwnd == ctx.window.hwnd {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LauncherKey);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_FINDER_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::FinderKey);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_ACTIVITY_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::ActivityKey);
             }
             return LRESULT(0);
         }
