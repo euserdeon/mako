@@ -399,6 +399,8 @@ struct QuickLook {
     pressed: Option<Button>,
     /// The largest picture worth reading.
     most: (u32, u32),
+    /// Whether directories open in Mako Finder or Windows File Explorer.
+    use_finder: bool,
 }
 
 impl QuickLook {
@@ -441,7 +443,7 @@ impl QuickLook {
     fn open(&self) {
         let path = &self.view.entry.path;
         if self.view.entry.is_dir {
-            shell_open::open_folder(path);
+            shell_open::open_folder(path, self.use_finder);
         } else {
             shell_open::open(path);
         }
@@ -585,7 +587,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
     let Some(first) = paths.first() else {
         return true;
     };
-    let appearance = std::fs::read_to_string(crate::settings::default_dock_config_path())
+    let appearance = std::fs::read_to_string(crate::settings::dock_config_path())
         .ok()
         .and_then(|text| DockConfig::from_json_str(&text).ok())
         .map_or_else(Appearance::default, |config| config.appearance());
@@ -645,6 +647,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         wake: window.wake_handle(),
         pressed: None,
         most,
+        use_finder: appearance.defaults.finder_for_mako_folders,
         paths,
         view,
     };

@@ -844,6 +844,26 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     desktop_servers: "Servidores conectados",
     desktop_reveal: "Mostrar a mesa ao clicar na imagem de fundo",
     desktop_reveal_hint: "As janelas saem da frente; outro clique as traz de volta",
+    // Default Apps pane.
+    defaults: "Apps Padrão",
+    defaults_file_manager: "Gerenciador de Arquivos",
+    defaults_finder_win_e: "Substituir Win+E pelo Finder",
+    defaults_finder_win_e_hint: "Abre o Mako Finder em vez do Explorador de Arquivos ao pressionar Win+E",
+    defaults_finder_mako_folders: "Abrir pastas do Mako no Finder",
+    defaults_finder_mako_folders_hint: "Mesa, Conjuntos e Spotlight abrem pastas no Finder em vez do Explorer",
+    defaults_finder_system: "Gerenciador de pastas padrão do Windows",
+    defaults_finder_system_hint: "Outros apps abrem pastas no Finder (por usuário, com fallback para o Explorer)",
+    defaults_activity_section: "Monitor de Atividade",
+    defaults_activity_shortcut: "Substituir Ctrl+Shift+Esc",
+    defaults_activity_shortcut_hint: "Abre o Monitor de Atividade do Mako em vez do Gerenciador de Tarefas",
+    defaults_activity_system: "Substituir Gerenciador de Tarefas do Windows",
+    defaults_activity_system_hint: "Redireciona o taskmgr.exe no sistema todo (pede permissão de administrador)",
+    defaults_shell_section: "Substituições do Shell do Windows",
+    defaults_reset_section: "Recuperação",
+    defaults_restore_windows: "Restaurar padrões do Windows",
+    defaults_restore_windows_hint: "Desliga as substituições do Explorador e do Gerenciador de Tarefas sem sair do Mako",
+    defaults_restore_button: "Restaurar",
+    defaults_binary_missing: "Executável do app não encontrado ao lado do Mako",
 };
 
 /// Finder.

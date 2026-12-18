@@ -723,10 +723,11 @@ impl App {
     fn open(&self, paths: Vec<PathBuf>) {
         // SAFETY: Hands on the right to come to the front, which this click gave.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        let use_finder = self.appearance.defaults.finder_for_mako_folders;
         self.files.ask_shell(move || {
             for path in &paths {
                 if path.is_dir() {
-                    shell_open::open_folder(path);
+                    shell_open::open_folder(path, use_finder);
                 } else {
                     shell_open::open(path);
                 }

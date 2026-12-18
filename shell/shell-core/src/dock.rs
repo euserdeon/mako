@@ -10,6 +10,7 @@ use crate::appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
     WindowAnimationSettings,
 };
+use crate::defaults::DefaultsPreferences;
 use crate::desktop::DesktopPreferences;
 use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
@@ -137,6 +138,9 @@ pub struct DockConfig {
     /// Where the buttons of other apps' windows are.
     #[serde(default)]
     pub window_buttons: WindowButtonsPreferences,
+    /// Settings → Default Apps: runtime shortcut and folder overrides.
+    #[serde(default)]
+    pub defaults: DefaultsPreferences,
     /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
     #[serde(default)]
     pub dynamic_wallpaper: bool,
@@ -288,6 +292,7 @@ impl DockConfig {
             launcher: LauncherPreferences::default(),
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
+            defaults: DefaultsPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -415,6 +420,7 @@ impl DockConfig {
             island: self.island.sanitize(),
             desktop: self.desktop.sanitize(),
             window_buttons: self.window_buttons,
+            defaults: self.defaults,
         }
     }
 
@@ -447,6 +453,7 @@ impl DockConfig {
         self.launcher = appearance.launcher.sanitize();
         self.island = appearance.island.sanitize();
         self.window_buttons = appearance.window_buttons;
+        self.defaults = appearance.defaults;
         self.desktop = appearance.desktop.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
@@ -1549,6 +1556,7 @@ impl DockModel {
             launcher: LauncherPreferences::default(),
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
+            defaults: DefaultsPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -2507,6 +2515,28 @@ mod tests {
         // Legacy dock.json without `onboarding_completed` assumes an existing user (true).
         let legacy: DockConfig = serde_json::from_str(r#"{"version":7}"#).expect("legacy");
         assert!(legacy.onboarding_completed);
+    }
+
+    #[test]
+    fn defaults_preferences_persist_and_survive_legacy_dock_json() {
+        let legacy: DockConfig = serde_json::from_str(r#"{"version":8}"#).expect("legacy");
+        assert_eq!(legacy.defaults, DefaultsPreferences::default());
+        assert_eq!(legacy.appearance().defaults, DefaultsPreferences::default());
+
+        let mut cfg = DockConfig::default();
+        let mut app = cfg.appearance();
+        app.defaults = DefaultsPreferences {
+            finder_win_e: true,
+            finder_for_mako_folders: false,
+            activity_ctrl_shift_esc: true,
+        };
+        cfg.set_appearance(app, DockThemeMode::Dark);
+        assert_eq!(cfg.defaults, app.defaults);
+
+        let raw = cfg.to_json_pretty().expect("serialize");
+        let parsed = DockConfig::from_json_str(&raw).expect("parse");
+        assert_eq!(parsed.defaults, app.defaults);
+        assert_eq!(parsed.appearance().defaults, app.defaults);
     }
 
     #[test]

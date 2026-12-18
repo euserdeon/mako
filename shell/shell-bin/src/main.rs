@@ -32,8 +32,8 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::launcher::{
-        DockGlass, DockSide, LauncherKey, close_launcher, dock_glass_on, forget_dock_glass,
-        launcher_open, launcher_open_on, publish_dock_glass,
+        DockGlass, DockSide, close_launcher, dock_glass_on, forget_dock_glass, launcher_open,
+        launcher_open_on, publish_dock_glass,
     };
     use platform_windows::logs::{self, Log};
     use platform_windows::{
@@ -45,22 +45,24 @@ mod windows_app {
         DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MediaWatcher, MonitorEntry, PanelOutcome,
-        SingleInstanceGuard, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
-        SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
+        SingleInstanceGuard, ShortcutConfig, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
+        SystemShortcuts, SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         WindowAnimator, WindowShadowGuard, TitleStripAction, TitleStripLook, TitleStripService, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
-        is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
+        is_autostart_enabled, open_folder_in_explorer, open_shell_target, pointer_monitor,
+        primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, started_app, spawn_notify_activity, spawn_notify_calendar,
         spawn_notify_finder, spawn_notify_finder_language,
-        spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
+        spawn_notify_settings, spawn_open_activity, spawn_open_or_launch_finder,
+        spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         system_prefers_24h_clock, system_ui_language,
         wait_answering_messages, windows_apps_use_dark_theme,
@@ -81,7 +83,8 @@ mod windows_app {
         select_pinned_tray_items, ui_strings,
     };
     use shell_ipc::{
-        DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
+        ActivityMessage, DockMessage, FinderMessage, IpcThemeMode, default_pipe_name,
+        send_dock_message,
     };
     use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
@@ -142,6 +145,14 @@ mod windows_app {
                 }
             }
             opts
+        }
+    }
+
+    fn shortcut_config(appearance: &Appearance) -> ShortcutConfig {
+        ShortcutConfig {
+            launcher_win_tap: appearance.dock.launcher_key,
+            finder_win_e: appearance.defaults.finder_win_e,
+            activity_ctrl_shift_esc: appearance.defaults.activity_ctrl_shift_esc,
         }
     }
 
@@ -523,8 +534,9 @@ mod windows_app {
         strip_tx: Sender<TitleStripAction>,
         /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
         tiling_hotkeys: Option<TilingHotkeysGuard>,
-        /// Opens the launcher with a tap of the Windows key, while it is on in Settings.
-        launcher_key: Option<LauncherKey>,
+        /// Unified low-level hook for lone `Win` (Launcher), `Win+E` (Finder), and
+        /// `Ctrl+Shift+Esc` (Activity Monitor).
+        system_shortcuts: Option<SystemShortcuts>,
         /// Pre-tile bounds history for `TileAction::Restore`.
         tile_history: TileHistory,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
@@ -2145,6 +2157,14 @@ mod windows_app {
             }
         }
 
+        fn open_folder_preferred(&self, path: PathBuf) {
+            if self.appearance.defaults.finder_for_mako_folders {
+                self.open_finder_at(path);
+            } else {
+                open_folder_in_explorer(&path);
+            }
+        }
+
         fn open_finder_at(&self, path: PathBuf) {
             let ipc_mode = if self.theme.mode.is_dark() {
                 IpcThemeMode::Dark
@@ -2204,7 +2224,7 @@ mod windows_app {
                 TopBarEffect::OpenSettings => spawn_open_settings(),
                 TopBarEffect::OpenSettingsPage(page) => spawn_open_settings_page(page),
                 TopBarEffect::OpenFinderAt(path) => {
-                    self.open_finder_at(path);
+                    self.open_folder_preferred(path);
                 }
                 TopBarEffect::LaunchTarget(target) => {
                     if target.eq_ignore_ascii_case("mako-finder.exe") {
@@ -2371,8 +2391,8 @@ mod windows_app {
             for other in &main.others {
                 other.tell(DockNote::Quit);
             }
-            // The Windows key is Start's again at once.
-            main.launcher_key = None;
+            // The Windows key and intercepted system shortcuts return to Windows at once.
+            main.system_shortcuts = None;
             // Every window has its own buttons back.
             main.title_strips = None;
             main.window_animator.shutdown();
@@ -3039,6 +3059,46 @@ mod windows_app {
             self.write_config();
         }
 
+        fn open_finder_from_shortcut(&self, window: &LayeredDockWindow) {
+            let initial_dir = std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\"));
+            let is_dark = self.theme.mode.is_dark();
+            let ipc_mode = if is_dark {
+                IpcThemeMode::Dark
+            } else {
+                IpcThemeMode::Light
+            };
+            let args = vec![if is_dark {
+                "--dark".to_string()
+            } else {
+                "--light".to_string()
+            }];
+            let resolved = if let Ok(cur) = std::env::current_exe()
+                && let Some(dir) = cur.parent()
+                && dir.join("mako-finder.exe").exists()
+            {
+                dir.join("mako-finder.exe").to_string_lossy().into_owned()
+            } else {
+                "mako-finder.exe".to_string()
+            };
+            let existing_window = self
+                .model
+                .items()
+                .iter()
+                .find(|it| Self::is_finder(it))
+                .and_then(|it| it.primary_window());
+            spawn_open_or_launch_finder(
+                initial_dir,
+                ipc_mode,
+                resolved,
+                args,
+                DockLaunchTrace::begin(),
+                existing_window,
+                window.focus_return(),
+            );
+        }
+
         fn apply_appearance(&mut self, appearance: Appearance, window: &mut LayeredDockWindow) {
             let appearance_changed = self.appearance != appearance;
             let previous_dark = self.appearance.interface.dark(self.os_dark);
@@ -3048,6 +3108,7 @@ mod windows_app {
             let previous_hide = self.appearance.dock.hide_mode;
             let previous_dock = self.appearance.dock;
             let previous_buttons = self.appearance.window_buttons;
+            let previous_shortcuts = shortcut_config(&self.appearance);
             if self.appearance != appearance {
                 let spoken = |of: &Appearance| of.menu_bar.language.resolve(self.system_lang);
                 let language = spoken(&appearance);
@@ -3101,12 +3162,9 @@ mod windows_app {
                 {
                     switcher.set_enabled(appearance.dock.show_window_switcher);
                 }
-                if previous_dock.launcher_key != appearance.dock.launcher_key {
-                    main.launcher_key = if appearance.dock.launcher_key {
-                        LauncherKey::start(window.hwnd())
-                    } else {
-                        None
-                    };
+                let next_shortcuts = shortcut_config(&appearance);
+                if previous_shortcuts != next_shortcuts && main.smoke_test_ms.is_none() {
+                    SystemShortcuts::sync(&mut main.system_shortcuts, window.hwnd(), next_shortcuts);
                 }
                 if previous_dock.show_window_tiling != appearance.dock.show_window_tiling {
                     main.tiling_hotkeys = if appearance.dock.show_window_tiling {
@@ -4065,7 +4123,7 @@ mod windows_app {
                     }
                     match outcome {
                         PanelOutcome::OpenFinderFolder(path) => {
-                            self.open_finder_at(PathBuf::from(path));
+                            self.open_folder_preferred(PathBuf::from(path));
                         }
                         PanelOutcome::LaunchApp(path) => {
                             open_shell_target(&path);
@@ -4636,7 +4694,7 @@ mod windows_app {
                                 && let Some(path) =
                                     self.model.stack_by_id(&id).map(|s| PathBuf::from(&s.path))
                             {
-                                self.open_finder_at(path);
+                                self.open_folder_preferred(path);
                             }
                         }
                         ContextMenuAction::StackRemove => {
@@ -5004,6 +5062,18 @@ mod windows_app {
                     } else {
                         self.open_launcher(None, window);
                     }
+                }
+                DockWindowEvent::FinderKey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
+                    self.open_finder_from_shortcut(window);
+                }
+                DockWindowEvent::ActivityKey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
+                    spawn_open_activity(ActivityMessage::Focus);
                 }
                 DockWindowEvent::SpotlightHotkey => {
                     if launcher_open() {
@@ -5781,8 +5851,10 @@ mod windows_app {
                 .dock
                 .show_window_tiling
                 .then(|| TilingHotkeysGuard::register(window.hwnd())),
-            launcher_key: (appearance.dock.launcher_key && cli.smoke_test_ms.is_none())
-                .then(|| LauncherKey::start(window.hwnd()))
+            system_shortcuts: cli
+                .smoke_test_ms
+                .is_none()
+                .then(|| SystemShortcuts::start(window.hwnd(), shortcut_config(&appearance)))
                 .flatten(),
             tile_history: TileHistory::default(),
             trash_monitor,

@@ -2,6 +2,7 @@
 //! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
+mod defaults_page;
 mod desktop_page;
 mod island_page;
 mod glyphs;
@@ -22,7 +23,10 @@ use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
-use shell_core::{AppExe, Appearance, AppsLeftOut, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
+use shell_core::{
+    AppExe, Appearance, AppsLeftOut, DefaultsPreferences, DockConfig, GlassProfile,
+    LauncherPreferences, ScreenRect,
+};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -38,12 +42,18 @@ use crate::app_window::windows_apps_use_dark_theme;
 use crate::settings_window::{
     SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
+use crate::default_apps::{
+    activity_exe_path, finder_exe_path, is_activity_default_task_manager,
+    is_finder_default_folder_handler, restore_all_windows_default_apps,
+    set_activity_default_task_manager, set_finder_default_folder_handler,
+};
 use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
 use crate::wallpaper::{apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info};
 use crate::dpi::pointer_monitor_metrics;
 use crate::elevation::open_as_user;
 use crate::system_ui_language;
 
+use self::defaults_page::DefaultsControl;
 use self::island_page::IslandControl;
 use self::layout::{
     Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
@@ -280,6 +290,10 @@ pub fn run_settings_app() -> Result<(), PortError> {
         recovery_ready: is_recovery_watchdog_present(),
         wallpaper_fit,
         dynamic_wallpaper: loaded_config.dynamic_wallpaper,
+        finder_system_default: is_finder_default_folder_handler(),
+        activity_system_default: is_activity_default_task_manager(),
+        finder_available: finder_exe_path().is_some(),
+        activity_available: activity_exe_path().is_some(),
     };
     let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
@@ -422,6 +436,12 @@ enum WallpaperPickResult {
     Dark(PathBuf),
 }
 
+/// Verified OS-level default-app states returned from background registry/UAC workers.
+struct DefaultsSyncResult {
+    finder_system_default: Option<bool>,
+    activity_system_default: Option<bool>,
+}
+
 fn wallpaper_display_name(path: Option<&Path>) -> String {
     path.and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
@@ -472,6 +492,8 @@ struct SettingsApp {
     import_rx: Receiver<Appearance>,
     wp_pick_tx: mpsc::Sender<WallpaperPickResult>,
     wp_pick_rx: Receiver<WallpaperPickResult>,
+    defaults_tx: mpsc::Sender<DefaultsSyncResult>,
+    defaults_rx: Receiver<DefaultsSyncResult>,
     light_wallpaper: Option<String>,
     dark_wallpaper: Option<String>,
     wallpaper: WallpaperProbe,
@@ -487,6 +509,7 @@ impl SettingsApp {
     ) -> Self {
         let (import_tx, import_rx) = mpsc::channel();
         let (wp_pick_tx, wp_pick_rx) = mpsc::channel();
+        let (defaults_tx, defaults_rx) = mpsc::channel();
         let mut app = Self {
             preview,
             inbox,
@@ -508,6 +531,10 @@ impl SettingsApp {
                     recovery_ready: true,
                     wallpaper_fit: shell_core::WallpaperFit::Fill,
                     dynamic_wallpaper: false,
+                    finder_system_default: false,
+                    activity_system_default: false,
+                    finder_available: true,
+                    activity_available: true,
                 },
                 ..View::default()
             },
@@ -533,6 +560,8 @@ impl SettingsApp {
             import_rx,
             wp_pick_tx,
             wp_pick_rx,
+            defaults_tx,
+            defaults_rx,
             light_wallpaper: None,
             dark_wallpaper: None,
             wallpaper: WallpaperProbe::default(),
@@ -862,6 +891,30 @@ impl SettingsApp {
                 }
             }
         }
+        while let Ok(sync) = self.defaults_rx.try_recv() {
+            let mut changed = false;
+            if let Some(finder_on) = sync.finder_system_default
+                && self.view.general.finder_system_default != finder_on
+            {
+                let ctrl = Control::Defaults(DefaultsControl::FinderSystem);
+                self.switch.begin(ctrl, self.view.general.finder_system_default);
+                self.view.general.finder_system_default = finder_on;
+                self.mark_control(Some(ctrl));
+                changed = true;
+            }
+            if let Some(activity_on) = sync.activity_system_default
+                && self.view.general.activity_system_default != activity_on
+            {
+                let ctrl = Control::Defaults(DefaultsControl::ActivitySystem);
+                self.switch.begin(ctrl, self.view.general.activity_system_default);
+                self.view.general.activity_system_default = activity_on;
+                self.mark_control(Some(ctrl));
+                changed = true;
+            }
+            if changed && self.page == Page::Defaults {
+                self.mark_pane();
+            }
+        }
         while let Ok(message) = self.inbox.try_recv() {
             if self.apply_ipc_message(message) {
                 window.focus_and_restore();
@@ -1177,6 +1230,97 @@ impl SettingsApp {
                 }
                 return;
             }
+            Control::Defaults(DefaultsControl::FinderSystem) => {
+                if !self.view.general.finder_available && !self.view.general.finder_system_default {
+                    self.switch.cancel();
+                    return;
+                }
+                let next = !self.view.general.finder_system_default;
+                self.view.general.finder_system_default = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let tx = self.defaults_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-finder-default".into())
+                        .spawn(move || {
+                            let _ = set_finder_default_folder_handler(next);
+                            let actual = is_finder_default_folder_handler();
+                            if tx
+                                .send(DefaultsSyncResult {
+                                    finder_system_default: Some(actual),
+                                    activity_system_default: None,
+                                })
+                                .is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            Control::Defaults(DefaultsControl::ActivitySystem) => {
+                if !self.view.general.activity_available
+                    && !self.view.general.activity_system_default
+                {
+                    self.switch.cancel();
+                    return;
+                }
+                let next = !self.view.general.activity_system_default;
+                self.view.general.activity_system_default = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let tx = self.defaults_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-taskmgr-default".into())
+                        .spawn(move || {
+                            let _ = set_activity_default_task_manager(next);
+                            let actual = is_activity_default_task_manager();
+                            if tx
+                                .send(DefaultsSyncResult {
+                                    finder_system_default: None,
+                                    activity_system_default: Some(actual),
+                                })
+                                .is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            Control::Defaults(DefaultsControl::RestoreWindows) => {
+                self.change(|appearance| {
+                    appearance.defaults = DefaultsPreferences::windows_defaults();
+                });
+                if self.os_side_effects {
+                    let tx = self.defaults_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-restore-defaults".into())
+                        .spawn(move || {
+                            let _ = restore_all_windows_default_apps();
+                            if tx
+                                .send(DefaultsSyncResult {
+                                    finder_system_default: Some(is_finder_default_folder_handler()),
+                                    activity_system_default: Some(is_activity_default_task_manager()),
+                                })
+                                .is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                } else {
+                    self.view.general.finder_system_default = false;
+                    self.view.general.activity_system_default = false;
+                    self.mark_pane();
+                }
+                return;
+            }
             _ => {}
         }
         self.change(|appearance| match control {
@@ -1293,6 +1437,9 @@ impl SettingsApp {
             }
             Control::Language(language) => appearance.menu_bar.language = language,
             Control::Desktop(control) => control.activate(&mut appearance.desktop),
+            Control::Defaults(control) => {
+                control.toggle_runtime(&mut appearance.defaults);
+            }
             Control::Island(control) => control.activate(&mut appearance.island),
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
@@ -1986,6 +2133,25 @@ impl SettingsWindowHandler for SettingsApp {
                 self.wallpaper.load(window.window_rect(), window.wake_handle());
             }
             SettingsWindowEvent::FocusChanged(focused) => {
+                if focused && self.os_side_effects {
+                    let finder_on = is_finder_default_folder_handler();
+                    let activity_on = is_activity_default_task_manager();
+                    let finder_avail = finder_exe_path().is_some();
+                    let activity_avail = activity_exe_path().is_some();
+                    if self.view.general.finder_system_default != finder_on
+                        || self.view.general.activity_system_default != activity_on
+                        || self.view.general.finder_available != finder_avail
+                        || self.view.general.activity_available != activity_avail
+                    {
+                        self.view.general.finder_system_default = finder_on;
+                        self.view.general.activity_system_default = activity_on;
+                        self.view.general.finder_available = finder_avail;
+                        self.view.general.activity_available = activity_avail;
+                        if self.page == Page::Defaults {
+                            self.mark_pane();
+                        }
+                    }
+                }
                 if !focused {
                     window.release_pointer();
                     self.drag = None;
@@ -2562,6 +2728,46 @@ mod tests {
                 Page::DesktopDock,
             ),
             (
+                "defaults-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark-end",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Defaults,
+            ),
+            (
                 "window-buttons-apps-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
@@ -2606,6 +2812,10 @@ mod tests {
             };
             appearance.menu_bar.language = lang.into();
             appearance.desktop.enabled = !name.starts_with("desktop-off");
+            if page == Page::Defaults {
+                appearance.defaults.finder_win_e = true;
+                appearance.defaults.activity_ctrl_shift_esc = true;
+            }
             appearance.island.enabled = !name.starts_with("island-off");
             appearance.window_buttons.on_the_left =
                 window_buttons && !name.starts_with("window-buttons-off");
@@ -2635,6 +2845,10 @@ mod tests {
                 recovery_ready: true,
                 wallpaper_fit: shell_core::WallpaperFit::Fill,
                 dynamic_wallpaper: true,
+                finder_system_default: false,
+                activity_system_default: false,
+                finder_available: true,
+                activity_available: true,
             };
             scene.fit_popups(&mut layout, &appearance, general);
             let list = name.contains("-list").then(|| {
@@ -3737,5 +3951,87 @@ mod tests {
         let share = run_and_check(&mut app, "toggle replace taskbar");
         assert!(share < 0.25, "toggling replace taskbar drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    #[test]
+    fn defaults_pane_navigation_toggles_restore_and_settle_idle() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.view.focused = true;
+        app.navigate(Page::Defaults);
+        assert_eq!(app.page, Page::Defaults);
+        assert!(app.view.nav.can_back);
+        assert!(!app.view.nav.can_forward);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial defaults");
+
+        for expected in [
+            Control::Defaults(DefaultsControl::FinderWinE),
+            Control::Defaults(DefaultsControl::FinderMakoFolders),
+            Control::Defaults(DefaultsControl::FinderSystem),
+            Control::Defaults(DefaultsControl::ActivityShortcut),
+            Control::Defaults(DefaultsControl::ActivitySystem),
+            Control::GeneralReplaceTaskbar,
+            Control::ToggleLauncherKey,
+            Control::ToggleWindowSwitcher,
+            Control::Defaults(DefaultsControl::RestoreWindows),
+        ] {
+            assert!(
+                app.layout.controls.iter().any(|(c, _)| *c == expected),
+                "expected {expected:?} in Default Apps hit list and Tab order"
+            );
+        }
+
+        // Runtime toggles flip, animate with localized damage, and settle to 0% idle.
+        app.activate(Control::Defaults(DefaultsControl::FinderWinE));
+        assert!(app.view.appearance.defaults.finder_win_e);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle Win+E");
+        assert!(share < 0.25, "toggling Win+E drew {share} of the window");
+        assert!(!app.needs_frame(false), "Win+E settled to 0% idle");
+
+        app.activate(Control::Defaults(DefaultsControl::FinderMakoFolders));
+        assert!(!app.view.appearance.defaults.finder_for_mako_folders);
+        app.activate(Control::Defaults(DefaultsControl::ActivityShortcut));
+        assert!(app.view.appearance.defaults.activity_ctrl_shift_esc);
+        run_and_check(&mut app, "toggle folders and activity shortcut");
+        assert!(!app.needs_frame(false), "runtime toggles settled to 0% idle");
+
+        // OS-backed switches toggle when binaries are present.
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        assert!(app.view.general.finder_system_default);
+        app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
+        assert!(app.view.general.activity_system_default);
+        run_and_check(&mut app, "toggle OS default handlers");
+        assert!(!app.needs_frame(false), "OS toggles settled to 0% idle");
+
+        // Restore Windows defaults clears both runtime overrides and OS states.
+        app.activate(Control::Defaults(DefaultsControl::RestoreWindows));
+        assert_eq!(
+            app.view.appearance.defaults,
+            DefaultsPreferences::windows_defaults()
+        );
+        assert!(!app.view.general.finder_system_default);
+        assert!(!app.view.general.activity_system_default);
+        run_and_check(&mut app, "restore Windows defaults");
+        assert!(!app.needs_frame(false), "restore settled to 0% idle");
+
+        // Missing sibling binaries block enabling, while still allowing turning off an active one.
+        app.view.general.finder_available = false;
+        app.view.general.activity_available = false;
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
+        assert!(!app.view.general.finder_system_default);
+        assert!(!app.view.general.activity_system_default);
+
+        app.view.general.finder_system_default = true;
+        app.activate(Control::Defaults(DefaultsControl::FinderSystem));
+        assert!(!app.view.general.finder_system_default);
+
+        // Back / Forward history returns cleanly between Appearance and Defaults.
+        app.go(NavButton::Back);
+        assert_eq!(app.page, Page::Appearance);
+        assert!(app.view.nav.can_forward);
+        app.go(NavButton::Forward);
+        assert_eq!(app.page, Page::Defaults);
     }
 }

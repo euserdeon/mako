@@ -588,6 +588,10 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             "settings preferences ajustes geral general language idioma",
         ),
         (
+            SettingsPage::Defaults,
+            "settings preferences ajustes default apps padrao explorer finder win+e task manager gerenciador tarefas activity monitor",
+        ),
+        (
             SettingsPage::Appearance,
             "settings preferences ajustes appearance aparencia theme tema glass vidro accent cor",
         ),
@@ -1326,6 +1330,12 @@ mod tests {
 
         let menubar = build_spotlight_results("menu bar", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
         assert!(menubar.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::MenuBar)));
+
+        let defaults_en = build_spotlight_results("default apps", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
+        assert!(defaults_en.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::Defaults)));
+
+        let defaults_pt = build_spotlight_results("apps padrao", &catalog, &cal, &runtime, now, now_ms, Language::PtBr, true, true, 7);
+        assert!(defaults_pt.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::Defaults)));
     }
 
     #[test]

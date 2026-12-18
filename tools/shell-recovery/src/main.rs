@@ -1,8 +1,12 @@
 //! Standalone emergency recovery utility & crash-safe watchdog for Mako Shell (ADR D7).
 //!
 //! Zero dependencies on any shell crate:
-//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area &
-//!   window animations, and relaunches `explorer.exe` if not running.
+//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area,
+//!   window animations & any Mako default-app overrides (Finder folder handler / Task Manager IFEO),
+//!   and relaunches `explorer.exe` if not running.
+//! - Default-apps recovery mode (`--restore-default-apps`): restores only Windows File Explorer
+//!   (`HKCU\Software\Classes\Folder\shell\open\command`) and Task Manager (`IFEO\taskmgr.exe`)
+//!   entries owned by Mako, using `%APPDATA%\MakoShell\defaults-restore.txt` when present.
 //! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-taskbar-state N] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
 //!   sleeps at 0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores
 //!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
@@ -30,12 +34,18 @@ fn main() {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+        RRF_RT_REG_DWORD, RegCloseKey, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
-    use windows::Win32::UI::Shell::{ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
+    use windows::Win32::UI::Shell::{
+        ABM_SETSTATE, APPBARDATA, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
         SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
@@ -50,6 +60,207 @@ fn main() {
                 // SAFETY: Owned Win32 handle returned by snapshot or `OpenProcess`.
                 let _ = unsafe { CloseHandle(self.0) };
             }
+        }
+    }
+
+    struct OwnedRegKey(HKEY);
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Owned Win32 registry key returned by `RegOpenKeyExW`.
+                let _ = unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    fn defaults_backup_path() -> std::path::PathBuf {
+        std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("MakoShell")
+            .join("defaults-restore.txt")
+    }
+
+    fn read_reg_sz(key: HKEY, name: PCWSTR) -> Option<String> {
+        let mut byte_len = 0u32;
+        let mut reg_type = REG_SZ;
+        // SAFETY: Queries size of a `REG_SZ` value on an open handle.
+        let status = unsafe {
+            RegQueryValueExW(key, name, None, Some(&raw mut reg_type), None, Some(&raw mut byte_len))
+        };
+        if status.is_err() || reg_type != REG_SZ {
+            return None;
+        }
+        if byte_len == 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut read_len = (buf.len() * 2) as u32;
+        // SAFETY: Buffer is sized for `read_len` UTF-16 bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                name,
+                None,
+                Some(&raw mut reg_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&raw mut read_len),
+            )
+        };
+        if status.is_err() || reg_type != REG_SZ {
+            return None;
+        }
+        let units = (read_len as usize) / 2;
+        let slice = &buf[..units.min(buf.len())];
+        let trimmed = slice
+            .iter()
+            .position(|&c| c == 0)
+            .map_or(slice, |nul| &slice[..nul]);
+        Some(String::from_utf16_lossy(trimmed))
+    }
+
+    fn write_reg_sz(key: HKEY, name: PCWSTR, value: &str) {
+        let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+        // SAFETY: Writes a `REG_SZ` string to an open writable handle.
+        let _ = unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(bytes)) };
+    }
+
+    fn restore_default_apps() {
+        const FOLDER_COMMAND: PCWSTR = w!(r"Software\Classes\Folder\shell\open\command");
+        const FOLDER_OPEN: PCWSTR = w!(r"Software\Classes\Folder\shell\open");
+        const FOLDER_SHELL: PCWSTR = w!(r"Software\Classes\Folder\shell");
+        const FOLDER_ROOT: PCWSTR = w!(r"Software\Classes\Folder");
+        const DELEGATE_EXECUTE: PCWSTR = w!("DelegateExecute");
+        const TASKMGR_IFEO: PCWSTR =
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe");
+        const DEBUGGER: PCWSTR = w!("Debugger");
+
+        let backup_path = defaults_backup_path();
+        let backup = std::fs::read_to_string(&backup_path)
+            .map(|raw| defaults_restore::Backup::decode(&raw))
+            .unwrap_or_default();
+
+        // 1. Restore HKCU folder handler only if it currently points to `mako-finder.exe`.
+        let mut raw_folder = HKEY::default();
+        // SAFETY: Read-only open of per-user folder command key.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                FOLDER_COMMAND,
+                None,
+                KEY_QUERY_VALUE,
+                &raw mut raw_folder,
+            )
+        }
+        .is_ok()
+        {
+            let key = OwnedRegKey(raw_folder);
+            let cmd = read_reg_sz(key.0, PCWSTR::null());
+            drop(key);
+            if cmd
+                .as_deref()
+                .is_some_and(|c| defaults_restore::command_targets_exe(c, "mako-finder.exe"))
+            {
+                if backup.folder_had_key == Some(true) {
+                    let mut w_raw = HKEY::default();
+                    // SAFETY: Opens existing per-user key to restore prior values.
+                    if unsafe {
+                        RegOpenKeyExW(
+                            HKEY_CURRENT_USER,
+                            FOLDER_COMMAND,
+                            None,
+                            KEY_SET_VALUE,
+                            &raw mut w_raw,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let wkey = OwnedRegKey(w_raw);
+                        match &backup.folder_command {
+                            Some(prev) => write_reg_sz(wkey.0, PCWSTR::null(), prev),
+                            None => {
+                                // SAFETY: Deletes default value written by Mako.
+                                let _ = unsafe { RegDeleteValueW(wkey.0, PCWSTR::null()) };
+                            }
+                        }
+                        match &backup.folder_delegate {
+                            Some(prev) => write_reg_sz(wkey.0, DELEGATE_EXECUTE, prev),
+                            None => {
+                                // SAFETY: Deletes `DelegateExecute` written by Mako.
+                                let _ = unsafe { RegDeleteValueW(wkey.0, DELEGATE_EXECUTE) };
+                            }
+                        }
+                    }
+                } else {
+                    for subkey in [FOLDER_COMMAND, FOLDER_OPEN, FOLDER_SHELL, FOLDER_ROOT] {
+                        // SAFETY: Prunes empty keys created by Mako; fails harmlessly if non-empty.
+                        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey) };
+                    }
+                }
+                // SAFETY: Notifies Windows Shell that folder associations changed.
+                unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+            }
+        }
+
+        // 2. Restore HKLM IFEO `taskmgr.exe` only if `Debugger` currently points to `mako-activity.exe`.
+        let mut ifeo_still_active = false;
+        let mut raw_ifeo = HKEY::default();
+        // SAFETY: Read-only open of IFEO `taskmgr.exe` key (allowed for standard users).
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                TASKMGR_IFEO,
+                None,
+                KEY_QUERY_VALUE,
+                &raw mut raw_ifeo,
+            )
+        }
+        .is_ok()
+        {
+            let key = OwnedRegKey(raw_ifeo);
+            let dbg = read_reg_sz(key.0, DEBUGGER);
+            drop(key);
+            if dbg
+                .as_deref()
+                .is_some_and(|c| defaults_restore::command_targets_exe(c, "mako-activity.exe"))
+            {
+                let mut w_raw = HKEY::default();
+                // SAFETY: Attempts writable open of `HKLM` IFEO key (succeeds when elevated).
+                if unsafe {
+                    RegOpenKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        TASKMGR_IFEO,
+                        None,
+                        KEY_SET_VALUE,
+                        &raw mut w_raw,
+                    )
+                }
+                .is_ok()
+                {
+                    let wkey = OwnedRegKey(w_raw);
+                    match &backup.taskmgr_debugger {
+                        Some(prev) => write_reg_sz(wkey.0, DEBUGGER, prev),
+                        None => {
+                            // SAFETY: Removes `Debugger` value written by Mako.
+                            let _ = unsafe { RegDeleteValueW(wkey.0, DEBUGGER) };
+                            drop(wkey);
+                            // SAFETY: Prunes empty `taskmgr.exe` IFEO key.
+                            let _ = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, TASKMGR_IFEO) };
+                        }
+                    }
+                } else {
+                    ifeo_still_active = true;
+                    eprintln!(
+                        "Mako recovery: Task Manager override is still set in HKLM; re-run `shell-recovery.exe --restore-default-apps` as Administrator to remove it."
+                    );
+                }
+            }
+        }
+
+        if !ifeo_still_active {
+            let _ = std::fs::remove_file(backup_path);
         }
     }
 
@@ -284,6 +495,7 @@ fn main() {
     let mut restore_icons = false;
     let mut restore_min_animate_val: Option<i32> = None;
     let mut taskbar_state: Option<u32> = None;
+    let mut restore_defaults_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -292,6 +504,7 @@ fn main() {
             }
             "--restore-shadows" => restore_shadows = true,
             "--restore-desktop-icons" => restore_icons = true,
+            "--restore-default-apps" => restore_defaults_only = true,
             "--restore-taskbar" => {
                 restore_taskbar_flag = true;
             }
@@ -345,6 +558,15 @@ fn main() {
         if restore_icons {
             restore_desktop_icons();
         }
+        if restore_defaults_only {
+            restore_default_apps();
+        }
+        return;
+    }
+
+    if restore_defaults_only {
+        restore_default_apps();
+        println!("Mako Shell recovery: Windows default-app overrides restored.");
         return;
     }
 
@@ -432,6 +654,7 @@ fn main() {
     restore_window_shadows();
     restore_min_animate(restore_min_animate_val.unwrap_or(1));
     restore_desktop_icons();
+    restore_default_apps();
 
     // 4. Relaunch `explorer.exe` if it is not currently running.
     let explorer_pids = find_pids_by_name("explorer.exe");
@@ -441,7 +664,90 @@ fn main() {
     }
 
     println!(
-        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar, work area & animations restored).",
+        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar, work area, animations & default apps restored).",
         remaining.len()
     );
+}
+
+#[cfg(windows)]
+mod defaults_restore {
+    use std::path::Path;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(super) struct Backup {
+        pub(super) folder_had_key: Option<bool>,
+        pub(super) folder_command: Option<String>,
+        pub(super) folder_delegate: Option<String>,
+        pub(super) taskmgr_debugger: Option<String>,
+    }
+
+    impl Backup {
+        pub(super) fn decode(raw: &str) -> Self {
+            let mut out = Self::default();
+            for line in raw.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                match key.trim() {
+                    "folder-had-key" => out.folder_had_key = Some(value.trim() == "1"),
+                    "folder-command" => out.folder_command = Some(value.to_string()),
+                    "folder-delegate" => out.folder_delegate = Some(value.to_string()),
+                    "taskmgr-debugger" => out.taskmgr_debugger = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+            out
+        }
+    }
+
+    pub(super) fn command_targets_exe(command: &str, expected_file_name: &str) -> bool {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        Path::new(exe_token)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected_file_name))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_defaults_restore_backup_and_matches_mako_executables() {
+            let parsed = Backup::decode(
+                "folder-had-key=1\nfolder-command=\"C:\\Apps\\Files.exe\" \"%1\"\nfolder-delegate=\ntaskmgr-debugger=\"C:\\Tools\\procexp64.exe\"\n",
+            );
+            assert_eq!(parsed.folder_had_key, Some(true));
+            assert_eq!(
+                parsed.folder_command.as_deref(),
+                Some(r#""C:\Apps\Files.exe" "%1""#)
+            );
+            assert_eq!(parsed.folder_delegate.as_deref(), Some(""));
+            assert_eq!(
+                parsed.taskmgr_debugger.as_deref(),
+                Some(r#""C:\Tools\procexp64.exe""#)
+            );
+
+            assert!(command_targets_exe(
+                r#""C:\Program Files\Mako\mako-finder.exe" "%1""#,
+                "mako-finder.exe"
+            ));
+            assert!(command_targets_exe(
+                r#""C:\Program Files\Mako\MAKO-ACTIVITY.EXE""#,
+                "mako-activity.exe"
+            ));
+            assert!(!command_targets_exe(
+                r#""C:\Sysinternals\procexp64.exe""#,
+                "mako-activity.exe"
+            ));
+        }
+    }
 }

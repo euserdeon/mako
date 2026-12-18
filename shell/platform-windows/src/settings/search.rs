@@ -6,6 +6,7 @@
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
 use shell_core::{GlassParameter, IslandModule, fuzzy_score};
 
+use super::defaults_page::DefaultsControl;
 use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 use super::island_page::{IslandControl, IslandPopup, IslandSlider};
@@ -28,6 +29,7 @@ pub(super) struct SearchEntry {
 fn page_icon(page: Page) -> (SidebarGlyph, u32) {
     match page {
         Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
+        Page::Defaults => (SidebarGlyph::Defaults, 0xFF_007AFF),
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
         Page::DesktopDock | Page::WindowButtons => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
         Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
@@ -583,6 +585,70 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.wallpaper_dark_row,
         extras: &[|t| t.wallpaper, |t| t.dark],
     },
+    // Default Apps
+    IndexedItem {
+        page: Page::Defaults,
+        control: None,
+        title: |t| t.defaults,
+        extras: &[
+            |t| t.defaults_file_manager,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_shell_section,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderWinE)),
+        title: |t| t.defaults_finder_win_e,
+        extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_win_e_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderMakoFolders)),
+        title: |t| t.defaults_finder_mako_folders,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_file_manager,
+            |t| t.defaults_finder_mako_folders_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderSystem)),
+        title: |t| t.defaults_finder_system,
+        extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_system_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::ActivityShortcut)),
+        title: |t| t.defaults_activity_shortcut,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_activity_shortcut_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::ActivitySystem)),
+        title: |t| t.defaults_activity_system,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_activity_section,
+            |t| t.defaults_activity_system_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::RestoreWindows)),
+        title: |t| t.defaults_restore_windows,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_reset_section,
+            |t| t.defaults_restore_windows_hint,
+            |t| t.defaults_restore_button,
+        ],
+    },
     // Island
     IndexedItem {
         page: Page::Island,
@@ -810,6 +876,25 @@ mod tests {
 
         let musica = search_settings("música", &pt_br::SETTINGS);
         assert!(musica.iter().any(|e| e.control == Some(Control::ToggleMediaHud)));
+
+        let win_e = search_settings("win+e", &en_us::SETTINGS);
+        assert_eq!(win_e[0].page, Page::Defaults);
+        assert_eq!(
+            win_e[0].control,
+            Some(Control::Defaults(DefaultsControl::FinderWinE))
+        );
+
+        let taskmgr = search_settings("task manager", &en_us::SETTINGS);
+        assert!(taskmgr.iter().any(|e| {
+            e.page == Page::Defaults
+                && e.control == Some(Control::Defaults(DefaultsControl::ActivitySystem))
+        }));
+
+        let pt_defaults = search_settings("apps padrão", &pt_br::SETTINGS);
+        assert_eq!(pt_defaults[0].page, Page::Defaults);
+
+        let pt_taskmgr = search_settings("gerenciador de tarefas", &pt_br::SETTINGS);
+        assert!(pt_taskmgr.iter().any(|e| e.page == Page::Defaults));
 
         assert!(search_settings("zzzz_no_match_999", &en_us::SETTINGS).is_empty());
     }
