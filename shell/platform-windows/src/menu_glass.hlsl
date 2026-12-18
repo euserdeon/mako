@@ -192,13 +192,48 @@ float tiles_distance(float2 p, out float2 normal, out float4 shape, out float li
     float merged = 1.0e6;
     float2 merged_n = normal;
     int count = (int)tiles_info.x;
+    // Apart, only the pieces near enough to be the nearest are worked out whole: a box's distance
+    // is never more than its rounded piece's, so the box nearest is worked out first, and a piece
+    // whose box is no nearer than that is left alone.
+    bool apart = blend <= 0.05;
+    if (apart) {
+        float nearest = 1.0e6;
+        int first = 0;
+        [loop] for (int k = 0; k < 12; k++) {
+            if (k >= count) {
+                break;
+            }
+            float2 off = abs(p - tiles[k].xy) - tiles[k].zw;
+            float box = length(max(off, 0.0)) + min(max(off.x, off.y), 0.0);
+            if (box < nearest) {
+                nearest = box;
+                first = k;
+            }
+        }
+        float2 n0;
+        // Round corners, not a squircle's: macOS 27's pieces have their rim on one circle all the
+        // way round a corner (measured on Display's, 22 pt).
+        best = rounded_distance(p - tiles[first].xy, tiles[first].zw, tile_fx[first].x, false, n0);
+        normal = n0;
+        shape = tiles[first];
+        lift = tile_fx[first].y;
+        tile_dye = tile_fx[first].z;
+    }
+    // Inside a piece no other is nearer: they do not overlap.
+    int others = apart && best < 0.0 ? 0 : count;
     [loop] for (int i = 0; i < 12; i++) {
-        if (i >= count) {
+        if (i >= others) {
             break;
         }
         float4 tile = tiles[i];
+        if (apart) {
+            float2 off = abs(p - tile.xy) - tile.zw;
+            if (length(max(off, 0.0)) + min(max(off.x, off.y), 0.0) >= best) {
+                continue;
+            }
+        }
         float2 n;
-        float d = rounded_distance(p - tile.xy, tile.zw, tile_fx[i].x, true, n);
+        float d = rounded_distance(p - tile.xy, tile.zw, tile_fx[i].x, false, n);
         if (d < best) {
             best = d;
             normal = n;
@@ -431,6 +466,35 @@ float3 edge_light(float3 color, float2 normal, float depth, float much, float ar
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
     float3 lit = saturate(luma * 1.15 + 0.28 + (color - luma) * 1.5);
     return lerp(color, lit, saturate((lip + spill) * much));
+}
+
+// How far (pixels) a piece of Control Center (`shape`: centre and half size) bends what is seen
+// through it, `depth` DIPs in from its edge, as measured on macOS 27's: a lens like a rod's, which
+// at its very rim shows what is behind its far side, upside down, and next to nothing a quarter of
+// its width in. Within a band 0.24 of its narrow side wide (at most 15 DIPs at the default bevel),
+// reaching 0.9 of that side at the rim (at most 57 DIPs at the default refraction).
+float piece_lens(float4 shape, float depth) {
+    float across = 2.0 * min(shape.z, shape.w);
+    float band = max(min(0.24 * across, 0.625 * dock_optics.z * geometry.x), 1.0);
+    float reach = min(0.9 * across, 1.875 * dock_pill.y);
+    float u = saturate(1.0 - depth * geometry.x / band);
+    return reach * u * u * u;
+}
+
+// The light on the rim of a piece of Control Center, as measured on macOS 27's: a line a DIP wide
+// along its top and its foot with a faint glow a few DIPs into the glass, going on round its corners
+// (0.3 as bright at 45 degrees, 0.1 at 60) and gone at its sides. It is light added to what is seen there, so
+// it keeps its colour: over blue it is a bright blue, never white paint.
+float3 piece_rim(float3 color, float2 normal, float depth, float much) {
+    // The foot's line is as bright as the top's (both about +95 over what is under, measured on
+    // the Sound module, which has plain wallpaper behind).
+    float lobe = pow(abs(normal.y), 3.5);
+    float core = saturate(1.0 - depth / 1.6);
+    float glow = 0.22 * exp(-depth / 3.0);
+    float lip = lobe * (core + glow);
+    float brightest = max(max(color.r, color.g), max(color.b, 0.05));
+    float3 light = lerp(float3(1.0, 1.0, 1.0), color / brightest, 0.35);
+    return saturate(color + light * (0.62 * lip * much));
 }
 
 // The light on the edge of a piece of glass lying on the launcher's: brightest along its top, a faint
@@ -764,6 +828,16 @@ float3 for_text(float3 color, bool dark, float light_text, float3 floor_of, bool
     float help = lerp(0.35, 0.72, smoothstep(0.15, 0.50, dock_light.w)) * (1.0 - dock_light.w);
     float3 helped = lerp(within_reach(color, false, floor_of), within_reach(color, true, floor_of), light_text);
     return lerp(color, helped, help);
+}
+
+// Clear glass under light text, as macOS 27's Control Center is, measured over backdrops beside it:
+// what is dark behind comes through as it is, and what is brighter is held under a soft ceiling, so
+// white text still reads over white (about 11 darker over 170 of 255, 40 over 195, and 160 at most).
+float3 under_light_text(float3 color) {
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    const float most = 0.63;
+    float kept = 0.5 * (luma + most - sqrt((luma - most) * (luma - most) + 0.004));
+    return saturate(kept + (color - luma) * lerp(1.0, 0.75, saturate((luma - most) * 3.0)));
 }
 
 // Glass brought a little nearer to its text, only where what is behind goes against that.
@@ -1237,15 +1311,22 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     // Wide, soft outer elevation shadow + subtle contact shadow. Softly suppress shadow right
     // along the Dock's top bevel while the capillary meniscus is fused into the Dock so there
     // is never a dark smudge separating the emerging glass from the Dock lip.
-    float wide_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 8.0) / 23.5);
-    float tight_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 2.0) / 10.5);
+    // Control Center's pieces: round them all alike, not leaning down. Outside them `normal` is the
+    // nearest piece's, and it turns at once where another becomes the nearest: a shade leaning on it
+    // would be cut there in a straight line.
+    float lean = tiles_info.x > 0.5 ? 0.0 : 1.0;
+    float wide_sh = saturate(1.0 - max(0.0, d_dip - lean * normal.y * 8.0) / 23.5);
+    float tight_sh = saturate(1.0 - max(0.0, d_dip - lean * normal.y * 2.0) / 10.5);
     float lip_shadow_mask = (dock_lip_y > 0.0 && meniscus_active > 0.001)
         ? lerp(1.0, smoothstep(dock_lip_y + 1.0 * dpi, dock_lip_y - 10.0 * dpi, p.y), meniscus_active)
         : 1.0;
     // Thicker glass lies further above what is under it.
-    float deep = tiles_info.x > 0.5 ? 0.26 : 0.40;
-    float cast = (dark ? 0.34 : deep) * wide_sh * wide_sh * wide_sh
-        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh;
+    // Control Center's pieces cast next to none, as macOS 27's: a faint shade close round them.
+    bool in_pieces = tiles_info.x > 0.5;
+    float cast = in_pieces
+        ? 0.05 * wide_sh * wide_sh * wide_sh + 0.03 * tight_sh * tight_sh
+        : (dark ? 0.34 : 0.40) * wide_sh * wide_sh * wide_sh
+            + (dark ? 0.14 : 0.12) * tight_sh * tight_sh;
     // Dark glass is light enough to stand out by itself, and a heavy shadow would be a black frame
     // around it: a menu's is faint, as measured on macOS 27's, and falls a little downward.
     if (dark && tiles_info.x <= 0.5) {
@@ -1253,9 +1334,11 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         cast = lerp(cast, (0.13 + 0.07 * normal.y) * faint * faint, frost_mix);
     }
     // The Dock's line while it pours out of it, and a menu's once it is out; Control Center's pieces
-    // keep theirs.
-    float line_there = tiles_info.x > 0.5
-        ? contact(normal, d_dip, 0.75 * frost_mix)
+    // keep theirs, at their sides only: above and below, where the light falls, and round their
+    // corners, macOS 27 has none.
+    float side_x = normal.x * normal.x;
+    float line_there = in_pieces
+        ? 0.45 * side_x * side_x * hairline(d, true, cast)
         : lerp(contact(normal, d_dip, 0.0), hairline(d, dark, cast), frost_mix);
     float shadow_alpha = (cast + line_there) * (1.0 - coverage) * lip_shadow_mask * material.x;
     if (stem.y < 0.0) {
@@ -1287,6 +1370,10 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float ray_scale = lerp(0.58, 1.0, lerp(size_scale, 1.0, y_cont));
             float2 bent = meniscus_active > 0.001 ? normal : lens_normal(p, shape, normal, depth);
             float2 offset = -bent * dock_bend(edge) * (dock_pill.y * ray_scale);
+            bool pieces = tiles_info.x > 0.5;
+            if (pieces) {
+                offset = -bent * piece_lens(shape, depth);
+            }
             float2 center = p + offset;
 
             // Gaussian-weighted frosted blur (a spiral of taps, so nothing behind lines up with
@@ -1296,13 +1383,15 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Control Center's modules are thicker glass than a menu: more frost behind their
             // labels, as macOS draws them.
             blur *= tiles_info.x > 0.5 ? 1.7 : 1.0;
-            float smear = bevel_smear(edge, dock_pill.y * ray_scale, dock_optics.z);
+            // A piece's lens is seen sharp, squeezed as it bends, as macOS 27's is: not smeared along.
+            float smear = pieces ? 0.0 : bevel_smear(edge, dock_pill.y * ray_scale, dock_optics.z);
             // Along the bend it reaches as much further as the bevel squeezes it, so it looks even.
             float2 along = bent * (blur * min(1.0 + smear, 3.0));
             float2 across = float2(-bent.y, bent.x) * blur;
-            // Subtle RGB chromatic dispersion confined to the outer curved squircle lip.
+            // Subtle RGB chromatic dispersion confined to the outer curved squircle lip. macOS 27's
+            // pieces have none: what their rims bend keeps its colours.
             float2 split = float2(0.0, 0.0);
-            if (depth < prism_width) {
+            if (depth < prism_width && !pieces) {
                 float u = depth / prism_width;
                 split = (offset * dock_optics.y - normal * max(dock_optics.y - 0.18, 0.0) * 20.0 * dpi) * (1.0 - u * u);
             }
@@ -1342,7 +1431,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Blurring greys what is many-coloured: some of its colour back, as the launcher has it.
             float colourful = 1.25 * dock_optics.w * (1.0 + 0.25 * material.z);
             through = saturate(lerp(dot(through, weights), through, colourful));
-            float level = dock_pill.w;
+            // A piece of Control Center is clear glass: four tenths of the theme's tone.
+            float level = dock_pill.w * (tiles_info.x > 0.5 ? 0.25 : 1.0);
             if (material.y > 0.5) {
                 // The dynamic styles: the tint follows what is behind, as the Dock's does.
                 float ambient = dot(through, weights);
@@ -1360,7 +1450,14 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // frame.
             float3 floor_of = tiles_info.x > 0.5 ? TILES_FLOOR : MENU_FLOOR;
             bool night = dark && tiles_info.x <= 0.5;
-            color = lerp(color, for_text(color, dark, material.w, floor_of, night), frost_mix);
+            if (tiles_info.x > 0.5 && dock_light.w < 0.5) {
+                // A piece of clear glass under its light text, as macOS 27's: as light as what is
+                // behind up to a ceiling, never past it, however bright that is.
+                color = lerp(color, under_light_text(color), frost_mix * material.w);
+            } else {
+                float helped = tiles_info.x > 0.5 ? 0.45 : 1.0;
+                color = lerp(color, for_text(color, dark, material.w, floor_of, night), frost_mix * helped);
+            }
         }
 
         if (tile_dye > 0.0) {
@@ -1373,8 +1470,13 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         // A lifted piece (hovered or pressed) catches more light, as glass raised toward the eye.
         color = lerp(color, float3(1.0, 1.0, 1.0), lift * (dark ? 0.10 : 0.22));
 
-        // While it pours out of the Dock its edge is the Dock's, and a menu's once it is out.
-        color = edge_light(color, normal, depth, dock_light.x * (1.0 + 0.3 * lift), 0.30 * frost_mix);
+        // While it pours out of the Dock its edge is the Dock's, and a menu's once it is out;
+        // Control Center's pieces have macOS 27's: a fine bright line above and below.
+        if (tiles_info.x > 0.5) {
+            color = piece_rim(color, normal, depth, dock_light.x * (1.0 + 0.3 * lift));
+        } else {
+            color = edge_light(color, normal, depth, dock_light.x * (1.0 + 0.3 * lift), 0.30 * frost_mix);
+        }
         // Finer than the display's steps, so its wide soft gradients show no bands.
         float grain = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))) - 0.5;
         color = saturate(color + grain * material.z / 255.0);

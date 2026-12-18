@@ -141,6 +141,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **Control Center, as macOS 27's:** a grid of four columns with its measures, clear pieces of glass that follow what is behind each of them and keep white text legible over a white page, a bright rim along their top and foot, thin sliders without a knob, the SF-style icons (Wi‑Fi, Bluetooth, Nearby Sharing, Cast, Focus, the headphones when a Bluetooth headset is connected), and lists of Wi‑Fi networks, Bluetooth devices and sound outputs. All of it from the keyboard too.
 - **Finder:** in columns, the details of the selected file fill the room left beside them and follow the window's size, with a bigger picture where it fits. The preview pane follows it too, and its buttons never climb over the tags in a short window.
 - **Desktop:** icons and names glide to their new place and size, also after *Clean Up*, another order, or a drop on the grid.
 - **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.

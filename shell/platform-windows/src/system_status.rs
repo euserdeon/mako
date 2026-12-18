@@ -5,6 +5,8 @@
 //! - Core Audio volume, mute, and active output device listing (`IMMDeviceEnumerator`, `IAudioEndpointVolume`)
 //! - Monitor DDC/CI brightness (`dxva2`)
 //! - Bluetooth radio & Focus / Do Not Disturb state
+//! - Paired Bluetooth devices, the default audio output, Nearby sharing, Cast and Task View
+//!   (`devices`)
 //! - Now Playing media controls (WinRT `GlobalSystemMediaTransportControlsSessionManager`)
 //! - Active app tracking, top-edge touching / fullscreen probe, window tiling & shortcuts
 //! - System info, power actions, clipboard copy, and Spotlight search index
@@ -114,6 +116,12 @@ use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
 use crate::probe_dwm_visual::capture_log;
 use crate::system_tray::ScopedComGuard;
 use crate::tracker::{ComStaGuard, to_wide_null};
+
+mod devices;
+pub use devices::{
+    open_cast_flyout, open_task_view, query_bluetooth_devices, query_nearby_sharing,
+    set_bluetooth_device_connected, set_default_audio_output, set_nearby_sharing,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
@@ -1777,6 +1785,12 @@ pub fn query_control_center_state(hmon_raw: isize, lang: Language) -> ControlCen
     let brightness = query_monitor_brightness(hmon_raw);
     let (volume, muted, audio_devices) = query_audio_state();
     let media = query_media_playback();
+    let bluetooth_devices = if bt_avail {
+        query_bluetooth_devices()
+    } else {
+        Vec::new()
+    };
+    let nearby_sharing = devices::nearby_sharing_with(bt_avail);
 
     ControlCenterState {
         wifi_enabled: net.wifi_enabled || matches!(net.kind, NetworkKind::Wifi { .. }),
@@ -1791,6 +1805,8 @@ pub fn query_control_center_state(hmon_raw: isize, lang: Language) -> ControlCen
         muted,
         audio_devices,
         media,
+        bluetooth_devices,
+        nearby_sharing,
     }
 }
 

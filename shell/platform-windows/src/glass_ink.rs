@@ -80,16 +80,31 @@ pub(crate) struct Reach {
     thick: bool,
     /// In the dark theme it has a grey light of its own (`menu_glass.hlsl`'s `night_glass`).
     night: bool,
+    /// Clear glass at the theme's own tone, as macOS 27's Control Center is: as light as what is
+    /// behind, with light text over whatever that is, in either theme (the glass dims what is too
+    /// bright for it); only a tone past the default fills it with the theme's light, and its text is
+    /// the theme's once it is more than half filled.
+    clear: bool,
 }
 
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false };
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true, clear: false };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false, clear: true };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false, clear: false };
 
 impl Reach {
+    /// Whether its text is light over anything at the tone of `theme`: clear glass, not yet half
+    /// filled with the theme's light.
+    pub(crate) fn always_light(self, theme: &DockTheme) -> bool {
+        self.clear && self.kept(theme) < 0.5
+    }
+
     /// How much of that light is left at the tone of `theme`, `0..=1`.
     pub(crate) fn kept(self, theme: &DockTheme) -> f32 {
+        if self.clear {
+            let own = theme.mode.default_tint_level();
+            return ((theme.tint_level - own) / (1.0 - own).max(1e-3)).clamp(0.0, 1.0);
+        }
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
@@ -137,6 +152,14 @@ impl GlassInk {
         }
     }
 
+    /// Before anything behind is known, for glass that takes on light as `reach` has it.
+    pub(crate) fn of_reach(theme: &DockTheme, reach: Reach) -> Self {
+        Self {
+            light_text: reach.always_light(theme) || theme.mode.is_dark(),
+            ambient: 0.0,
+        }
+    }
+
     /// The text for what is `behind` the glass of `theme`, which brings that within reach of the
     /// theme's own text as far as its tone has it (`for_text`, as `reach` has it): at the default
     /// light glass is light over the darkest wallpaper, and dark glass dark. With less, the glass
@@ -160,7 +183,7 @@ impl GlassInk {
             (true, true) => 0.54,
             (true, false) => 0.45,
         };
-        let light_text = middle_of(&mut seen) < most;
+        let light_text = reach.always_light(theme) || middle_of(&mut seen) < most;
         let colors = &behind.colors;
         let squares = colors.iter().map(|&[r, g, b]| luma([r * r, g * g, b * b]));
         let ambient = (squares.sum::<f32>() / colors.len() as f32).sqrt();
@@ -393,7 +416,7 @@ mod tests {
     #[test]
     fn text_is_the_themes_at_its_own_tone() {
         for theme in [DockTheme::light(), DockTheme::dark()] {
-            for reach in [MENU, TILES, SHEET] {
+            for reach in [MENU, SHEET] {
                 for shade in [0.0, 0.2, 0.5, 0.8, 1.0] {
                     for kept in [1.0, 3.0] {
                         let theme = toned(&theme, kept);
@@ -403,6 +426,28 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Control Center's pieces are clear at the theme's own tone, as macOS 27's are: their text is
+    /// light over anything, in either theme. Filled to the full tone, it is the theme's.
+    #[test]
+    fn text_on_control_centers_pieces_is_light_until_the_tone_fills_them() {
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            let own = GlassInk::of_theme(&theme);
+            for shade in [0.0, 0.06, 0.5, 1.0] {
+                assert!(own.following(&all(shade), &theme, TILES).light_text, "{shade}");
+            }
+            assert!(GlassInk::of_reach(&theme, TILES).light_text);
+            assert_eq!(GlassInk::of_reach(&theme, MENU).light_text, theme.mode.is_dark());
+            let full = theme.clone().with_tint_level(Some(1.0));
+            let ink = GlassInk::of_theme(&full);
+            for shade in [0.0, 0.5, 1.0] {
+                let ink = ink.following(&all(shade), &full, TILES);
+                assert_eq!(ink.light_text, full.mode.is_dark(), "{shade}");
+            }
+            assert_eq!(TILES.kept(&theme), 0.0);
+            assert_eq!(TILES.kept(&full), 1.0);
         }
     }
 
