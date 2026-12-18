@@ -156,8 +156,8 @@ pub use app_kit::wallpaper::WallpaperProbe;
 #[cfg(windows)]
 pub use app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
-    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind, vk as app_vk,
-    windows_apps_use_dark_theme,
+    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind,
+    allow_foreground_handoff, vk as app_vk, windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
 pub use appbar::{AppBarEdge, AppBarNotice, Win32AppBarHost};

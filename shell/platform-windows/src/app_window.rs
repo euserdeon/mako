@@ -39,7 +39,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ASFW_ANY, AllowSetForegroundWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
+    DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
@@ -127,6 +128,13 @@ pub(crate) fn window_button_query_message() -> u32 {
 
 pub(crate) fn apps_use_light_theme_dword_is_dark(dword: u32) -> bool {
     dword == 0
+}
+
+/// Grants foreground-window activation rights to an existing single-instance process before
+/// handing off an IPC activation/navigation command.
+pub fn allow_foreground_handoff() {
+    // SAFETY: Standard Win32 foreground handoff from a freshly launched process.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 /// Reads Windows' App Theme (`HKCU\...\Personalize\AppsUseLightTheme`) with strict `REG_DWORD`

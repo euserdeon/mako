@@ -44,7 +44,7 @@ mod windows_finder {
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
         FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
-        chosen_dock_config,
+        allow_foreground_handoff, chosen_dock_config,
         Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
         finder_vk, local_utc_offset_secs, primary_monitor_metrics, system_ui_language,
         windows_apps_use_dark_theme,
@@ -2636,10 +2636,16 @@ mod windows_finder {
                             } else if parent.exists() {
                                 let parent_dir = parent.to_path_buf();
                                 self.pending_reveal_path = Some(path);
-                                self.controller.navigate_to(
-                                    FinderLocation::Directory(parent_dir),
-                                    &mut ipc_effects,
-                                );
+                                if same_dir {
+                                    // Brand-new file in the currently open directory (e.g. fresh
+                                    // browser download): reload so the entry appears and selects.
+                                    self.controller.reload_active_tab(&mut ipc_effects);
+                                } else {
+                                    self.controller.navigate_to(
+                                        FinderLocation::Directory(parent_dir),
+                                        &mut ipc_effects,
+                                    );
+                                }
                             }
                         } else if path.exists() {
                             self.pending_reveal_path = None;
@@ -3009,12 +3015,69 @@ mod windows_finder {
     }
 
     pub fn run() -> anyhow::Result<()> {
-        enable_per_monitor_v2();
         let cli = CliArgs::parse();
         if let Some(LaunchTarget::FallbackExplorer(ref args)) = cli.target {
             launch_windows_explorer_fallback(args);
             return Ok(());
         }
+
+        let fallback_home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        let (target_dir, initial_reveal) = match cli.target {
+            Some(LaunchTarget::Reveal(path)) => {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| fallback_home.clone());
+                (Some(parent), Some(path))
+            }
+            Some(LaunchTarget::OpenDir(path)) if path.is_file() => {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| fallback_home.clone());
+                (Some(parent), Some(path))
+            }
+            Some(LaunchTarget::OpenDir(path)) if path.exists() => (Some(path), None),
+            _ => (None, None),
+        };
+
+        // Acquire the single-instance lock BEFORE reading configs or enumerating known folders so
+        // secondary invocations ("Show in folder", Win+E) hand off to the running Finder in <2ms.
+        let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
+            Ok(guard) => guard,
+            Err(PortError::AlreadyRunning) => {
+                allow_foreground_handoff();
+                let pipe = default_pipe_name();
+                let nav_msg = match initial_reveal {
+                    Some(path) => DockMessage::RevealPath { path },
+                    None => DockMessage::OpenAt {
+                        path: target_dir.unwrap_or(fallback_home),
+                    },
+                };
+                for _ in 0..20 {
+                    if send_dock_message(&pipe, &nav_msg).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                if let Some(dark) = cli.glass_theme_override {
+                    let mode = if dark {
+                        IpcThemeMode::Dark
+                    } else {
+                        IpcThemeMode::Light
+                    };
+                    let _ = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode });
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(anyhow::anyhow!(e)),
+        };
+
+        enable_per_monitor_v2();
         perf::init(cli.perf_trace, cli.perf_trace_file.clone());
 
         let base_dir = appdata_dir();
@@ -3042,50 +3105,8 @@ mod windows_finder {
         let known_folders = discover_known_folders(&fs);
         let home_dir = fs
             .known_folder_path(KnownFolderKind::Home)
-            .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let (start_dir, initial_reveal) = match cli.target {
-            Some(LaunchTarget::Reveal(path)) => {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| home_dir.clone());
-                (parent, Some(path))
-            }
-            Some(LaunchTarget::OpenDir(path)) if path.is_file() => {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| home_dir.clone());
-                (parent, Some(path))
-            }
-            Some(LaunchTarget::OpenDir(path)) if path.exists() => (path, None),
-            _ => (home_dir.clone(), None),
-        };
-
-        let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
-            Ok(guard) => guard,
-            Err(PortError::AlreadyRunning) => {
-                let pipe = default_pipe_name();
-                let nav_msg = match initial_reveal {
-                    Some(path) => DockMessage::RevealPath { path },
-                    None => DockMessage::OpenAt { path: start_dir },
-                };
-                let _ = send_dock_message(&pipe, &nav_msg);
-                if let Some(dark) = cli.glass_theme_override {
-                    let mode = if dark {
-                        IpcThemeMode::Dark
-                    } else {
-                        IpcThemeMode::Light
-                    };
-                    let _ = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode });
-                }
-                perf::flush();
-                return Ok(());
-            }
-            Err(e) => return Err(anyhow::anyhow!(e)),
-        };
+            .unwrap_or(fallback_home);
+        let start_dir = target_dir.unwrap_or_else(|| home_dir.clone());
 
         let initial_location = FinderLocation::Directory(start_dir);
 
