@@ -218,10 +218,10 @@ impl DockTheme {
     }
 
     /// How far what is seen through the Dock's glass is blurred, at least: a Gaussian's deviation in
-    /// DIPs, as macOS's at the theme's own blur.
+    /// DIPs, as macOS 27's at the theme's own blur (1.6 pt, measured as its glass blurs a line).
     pub fn soft_dips(&self) -> f32 {
         let nominal = if self.mode.is_dark() { 0.78 } else { 1.20 };
-        2.2 * self.gpu_blur_dips() / nominal
+        1.76 * self.gpu_blur_dips() / nominal
     }
 
     /// How dark the Dock's own shadow is. macOS's casts none, and neither does this one at the

@@ -295,28 +295,16 @@ float3 sample_blurred(float2 p) {
     return blurred.SampleLevel(bilinear, desktop_place(p) * frost.zw, 0.0).rgb;
 }
 
-// How far a ray is bent `edge` (0 inside, 1 at the lip) into the bevel: tan(thetaI - thetaT) from
-// Snell's law, without trig in the pixel shader.
-float bend_of(float edge) {
-    float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
-    float sin_t = sin_i / optics.x;
-    float cos_i = sqrt(1.0 - sin_i * sin_i);
-    float cos_t = sqrt(1.0 - sin_t * sin_t);
-    return (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
+// How far (pixels) the glass bends what is seen through it, `depth` DIPs in from its edge, as
+// measured on macOS 27's Dock: at its rim what is behind is looked for 13.5 DIPs further in, less and
+// less so to nothing 7.5 DIPs in, at the default bevel, refraction and index (1.52; `dock_lens` in
+// `menu_glass.hlsl`). Seen sharp, squeezed as it bends: it is not smeared along.
+float lens_of(float depth) {
+    float u = saturate(1.0 - depth / (1.25 * material.x));
+    return 0.84 * geometry.w * (optics.x - 1.0) / 0.52 * pow(u, 1.3);
 }
 
-// `bevel_smear` and `smeared` in `menu_glass.hlsl`: how much further along the bend what is behind
-// has to be blurred, so the edge looks as blurred as the rest, and what is seen then.
-float bevel_smear(float edge) {
-    if (edge <= 0.0) {
-        return 0.0;
-    }
-    const float h = 0.04;
-    float slope = (bend_of(edge) - bend_of(max(edge - h, 0.0))) / h;
-    float squeezed = 1.0 - slope * geometry.w / max(material.x * geometry.z, 1.0);
-    return min(sqrt(max(squeezed * squeezed - 1.0, 0.0)), 7.0);
-}
-
+// What is behind at `center`, blurred far and wide (`smeared` in `menu_glass.hlsl`).
 float3 smeared(float2 center, float2 along, float2 split) {
     if (dot(along, along) + dot(split, split) < 0.25) {
         return sample_blurred(center);
@@ -419,10 +407,10 @@ float3 edge_light(float3 color, float2 normal, float depth, float much, float ar
 }
 
 // The fine dark line along a pane, `d` DIPs out from it: on the Dock only at its sides, where no
-// light falls, and all along a menu (`around`).
+// light falls (half of what is behind is left there on macOS 27's), and all along a menu (`around`).
 float contact(float2 normal, float d, float around) {
     float side = max(saturate((abs(normal.x) - 0.26) / 0.74), around);
-    return 0.60 * side * saturate(1.0 - abs(d - 0.25) / 0.60);
+    return 0.49 * side * saturate(1.0 - abs(d - 0.25) / 0.60);
 }
 
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
@@ -440,10 +428,8 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        float bevel = material.x;
         // Wider as more of it is asked for: past the default it is more than a hairline.
         float prism_width = 5.88 * max(1.0, optics.y / 0.18);
-        float edge = saturate(1.0 - depth / bevel);
         bool light = appearance.x <= 0.5;
         bool adaptive = appearance.y > 0.5;
         float2 crop_pixel = position.xy - crop.xy;
@@ -469,9 +455,8 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 float compression = light ? lerp(0.36, 0.14, brightness) : lerp(0.22, 0.60, brightness);
                 contrast -= min(level, 0.55) * compression;
             }
-            float2 offset = -normal * bend_of(edge) * geometry.w;
+            float2 offset = -normal * lens_of(depth);
             float2 center = position.xy + offset;
-            float2 smear = normal * bevel_smear(edge);
             float2 split = float2(0.0, 0.0);
             if (depth < prism_width) {
                 float u = depth / prism_width;
@@ -481,10 +466,10 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
             float3 refracted = 0.0;
             // Where the wide blur covers it whole, nothing of this one would be seen.
             [branch] if (frost.x < 1.0) {
-                refracted = softened(center, blur_spread, smear * blur_spread, split);
+                refracted = softened(center, blur_spread, float2(0.0, 0.0), split);
             }
             if (frost.x > 0.0) {
-                refracted = lerp(refracted, smeared(center, smear * frost.y, split), frost.x);
+                refracted = lerp(refracted, smeared(center, float2(0.0, 0.0), split), frost.x);
             }
             float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
             refracted = saturate(lerp(luminance, refracted, 1.25 * material.y));
@@ -493,7 +478,10 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
             }
             base = glass_face(refracted, !light, level, tint);
         }
-        base = edge_light(base, normal, depth, lighting.z, 0.0);
+        // Deeper in no light of the rim is left.
+        [branch] if (depth < 16.0) {
+            base = edge_light(base, normal, depth, lighting.z, 0.0);
+        }
         glass.rgb = base * (coverage * opacity);
         glass.a += coverage * opacity;
     }
