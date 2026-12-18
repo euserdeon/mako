@@ -123,6 +123,7 @@ impl DesktopMenu {
             shortcut_text: shortcut.map(str::to_string),
             checked: false,
             destructive: false,
+            enabled: true,
         }
     }
 
@@ -393,6 +394,7 @@ mod tests {
             .map(|entry| match entry {
                 GlassMenuEntry::Item { label, .. } => label.clone(),
                 GlassMenuEntry::Submenu { label, .. } => format!("> {label}"),
+                GlassMenuEntry::Section { label } => format!("# {label}"),
                 GlassMenuEntry::Separator => "-".into(),
             })
             .collect()
@@ -518,7 +520,7 @@ mod tests {
                         assert!(!label.contains('{'), "{label}");
                     }
                     GlassMenuEntry::Submenu { items, .. } => check(menu, items),
-                    GlassMenuEntry::Separator => {}
+                    GlassMenuEntry::Section { .. } | GlassMenuEntry::Separator => {}
                 }
             }
         }

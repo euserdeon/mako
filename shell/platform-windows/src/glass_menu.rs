@@ -1200,6 +1200,7 @@ impl GlassMenuRuntime {
                 let live_text_x =
                     (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
                 match &row.entry {
+                    GlassMenuEntry::Section { .. } => {}
                     GlassMenuEntry::Separator => {
                         let sy = live_y + row.height / 2;
                         if sy >= 0 && (sy as usize) < h {
@@ -1683,6 +1684,17 @@ fn build_menu_runtime(
                     icon_mask,
                 });
                 cur_y += item_h;
+            }
+            GlassMenuEntry::Section { .. } => {
+                layouts.push(MenuRowLayout {
+                    entry: entry.clone(),
+                    y: cur_y,
+                    height: sep_h,
+                    label_mask: None,
+                    shortcut_mask: None,
+                    icon_mask: None,
+                });
+                cur_y += sep_h;
             }
             GlassMenuEntry::Separator => {
                 layouts.push(MenuRowLayout {
@@ -2866,7 +2878,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                             child.hovered_row,
                             chit,
                         )
-                        && let GlassMenuEntry::Item { id, .. } = &child.rows[chit].entry
+                        && let GlassMenuEntry::Item {
+                            id, enabled: true, ..
+                        } = &child.rows[chit].entry
                     {
                         rt.selected_id = Some(*id);
                         child.pressed_row = None;
@@ -2889,7 +2903,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     hit,
                 ) {
                     match &rt.rows[hit].entry {
-                        GlassMenuEntry::Item { id, .. } => {
+                        GlassMenuEntry::Item {
+                            id, enabled: true, ..
+                        } => {
                             rt.selected_id = Some(*id);
                             rt.begin_close();
                         }
@@ -3029,13 +3045,18 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     && !child.closing
                     && let Some(cidx) = child.hovered_row
                 {
-                    if let GlassMenuEntry::Item { id, .. } = &child.rows[cidx].entry {
+                    if let GlassMenuEntry::Item {
+                        id, enabled: true, ..
+                    } = &child.rows[cidx].entry
+                    {
                         rt.selected_id = Some(*id);
                         rt.begin_close();
                     }
                 } else if let Some(idx) = rt.hovered_row {
                     match &rt.rows[idx].entry {
-                        GlassMenuEntry::Item { id, .. } => {
+                        GlassMenuEntry::Item {
+                            id, enabled: true, ..
+                        } => {
                             rt.selected_id = Some(*id);
                             rt.begin_close();
                         }

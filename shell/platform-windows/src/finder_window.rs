@@ -490,6 +490,7 @@ impl PendingFinderMenu {
                     shortcut_text: None,
                     checked: (spec.active_tags_mask & (1 << i)) != 0,
                     destructive: false,
+                    enabled: true,
                 })
                 .collect()
         };
@@ -506,6 +507,7 @@ impl PendingFinderMenu {
             shortcut_text: shortcut.map(str::to_string),
             checked,
             destructive,
+            enabled: true,
         };
 
         let mut entries = Vec::with_capacity(16);

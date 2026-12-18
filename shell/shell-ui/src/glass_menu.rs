@@ -6,6 +6,9 @@ use shell_core::ScreenRect;
 /// Standard height of an interactive menu or pop-up row, in DIPs.
 pub const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
 
+/// Compact height of a non-interactive section header row, in DIPs.
+pub const MENU_SECTION_HEIGHT_DIPS: f32 = 20.0;
+
 /// How long a popup that does not grow as a droplet takes to fade in (seconds).
 pub const OPEN_FADE_DURATION: f32 = 0.220;
 
@@ -169,7 +172,7 @@ pub fn compute_menu_origin(
 }
 
 /// Minimal monochrome SF-Symbol-style vector icon for shared Liquid Glass menu rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GlassMenuIcon {
     #[default]
     None,
@@ -227,7 +230,8 @@ pub enum GlassMenuIcon {
     ViewColumns,
 }
 
-/// Single entry inside a shared Tidal Glass popup menu (supports shortcuts & nested submenus).
+/// Single entry inside a shared Tidal Glass popup menu (supports shortcuts, disabled items,
+/// section headers, and nested submenus).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlassMenuEntry {
     Item {
@@ -237,20 +241,48 @@ pub enum GlassMenuEntry {
         shortcut_text: Option<String>,
         checked: bool,
         destructive: bool,
+        enabled: bool,
     },
     Submenu {
         label: String,
         icon: GlassMenuIcon,
         items: Vec<GlassMenuEntry>,
     },
+    /// Non-interactive compact section header dividing groups of related items.
+    Section {
+        label: String,
+    },
     Separator,
 }
 
 impl GlassMenuEntry {
-    /// Returns `true` for interactive rows (`Item` or `Submenu`).
+    /// Creates a non-interactive section header row.
     #[inline]
-    pub const fn is_interactive(&self) -> bool {
-        !matches!(self, Self::Separator)
+    pub fn section(label: impl Into<String>) -> Self {
+        Self::Section {
+            label: label.into(),
+        }
+    }
+
+    /// Returns `true` for interactive rows (enabled `Item` or non-empty `Submenu`).
+    #[inline]
+    pub fn is_interactive(&self) -> bool {
+        match self {
+            Self::Item { enabled, .. } => *enabled,
+            Self::Submenu { items, .. } => !items.is_empty(),
+            Self::Section { .. } | Self::Separator => false,
+        }
+    }
+
+    /// Returns the display label of an item, submenu, or section header.
+    #[inline]
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Item { label, .. }
+            | Self::Submenu { label, .. }
+            | Self::Section { label } => Some(label.as_str()),
+            Self::Separator => None,
+        }
     }
 }
 
@@ -324,6 +356,7 @@ mod tests {
                     shortcut_text: Some("Ctrl+C".to_string()),
                     checked: false,
                     destructive: false,
+                    enabled: true,
                 },
                 GlassMenuEntry::Separator,
             ],
@@ -336,6 +369,33 @@ mod tests {
         } else {
             panic!("expected Submenu");
         }
+    }
+
+    #[test]
+    fn disabled_items_sections_and_empty_submenus_are_not_interactive() {
+        let disabled = GlassMenuEntry::Item {
+            id: 10,
+            label: "Quit".to_string(),
+            icon: GlassMenuIcon::Quit,
+            shortcut_text: None,
+            checked: false,
+            destructive: true,
+            enabled: false,
+        };
+        let section = GlassMenuEntry::section("View");
+        let empty_sub = GlassMenuEntry::Submenu {
+            label: "Empty".to_string(),
+            icon: GlassMenuIcon::None,
+            items: Vec::new(),
+        };
+
+        assert!(!disabled.is_interactive());
+        assert_eq!(disabled.label(), Some("Quit"));
+        assert!(!section.is_interactive());
+        assert_eq!(section.label(), Some("View"));
+        assert!(!empty_sub.is_interactive());
+        assert_eq!(empty_sub.label(), Some("Empty"));
+        assert_eq!(GlassMenuEntry::Separator.label(), None);
     }
 
     #[test]

@@ -11,8 +11,8 @@ pub use dock_layout::{
 };
 pub use glass_menu::{
     AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS,
-    OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin, concentric_menu_radii,
-    open_fade_alpha,
+    MENU_SECTION_HEIGHT_DIPS, OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin,
+    concentric_menu_radii, open_fade_alpha,
 };
 pub use menu_bar_layout::{
     BackdropLuma, BarVeil, MENU_BAR_EDGE_PAD_DIP, MENU_BAR_HEIGHT_DIP,
