@@ -2595,14 +2595,11 @@ mod windows_app {
             {
                 let (at, len) = along(&slot.rect);
                 (at + len + gap, size + gap)
-            } else if let Some(slot) =
-                slots().max_by(|a, b| along(&a.rect).0.total_cmp(&along(&b.rect).0))
-            {
+            } else {
+                let slot = slots().max_by(|a, b| along(&a.rect).0.total_cmp(&along(&b.rect).0))?;
                 let (at, len) = along(&slot.rect);
                 let sep = self.theme.separator_width;
                 (at + len + gap + sep, gap + sep + size)
-            } else {
-                return None;
             };
             let reference = slots().next()?.rect;
             let start = start - grows * 0.5;

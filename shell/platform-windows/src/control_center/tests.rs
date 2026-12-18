@@ -451,7 +451,9 @@ fn reference_backdrop((w, h): (u32, u32)) -> Option<Vec<u32>> {
     }
     Some(
         pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| 0xFF00_0000 | (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]))
             .collect(),
     )
