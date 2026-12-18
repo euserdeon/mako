@@ -25,7 +25,7 @@ use crate::app_kit::popup::{self, ButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ActionRow, ColorKind, ColorRow, Control, DynamicSubtitle, GeneralState, Layout, Page, Popup,
+    ActionRow, ColorKind, ColorRow, Control, DynamicSubtitle, GeneralState, Layout, LinkRow, Page, Popup,
     PopupRow, SidebarRow, SliderId, SliderRow, StatusRow, TileChoice, ToggleRow,
 };
 use super::search::SearchEntry;
@@ -756,7 +756,8 @@ impl Scene {
             {
                 continue;
             }
-            let standalone = [self.strings.appearance, self.strings.liquid_glass].contains(title);
+            let standalone = layout.page == Page::Appearance
+                && [self.strings.appearance, self.strings.liquid_glass].contains(title);
             self.text.draw_text_in_rect(
                 &mut content,
                 title,
@@ -880,6 +881,15 @@ impl Scene {
                 continue;
             }
             self.draw_status_row(&mut content, row, view, palette, s);
+        }
+        for row in &layout.links {
+            if RenderClip::from_rect_f(row.press)
+                .intersect(near)
+                .is_empty()
+            {
+                continue;
+            }
+            self.draw_link_row(&mut content, row, view, palette, s);
         }
 
         if layout.max_scroll > 0.0 {
@@ -1623,6 +1633,59 @@ impl Scene {
         }
     }
 
+    /// A label, what is set on the page it opens, and an arrow.
+    fn draw_link_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &LinkRow,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if row.divider {
+            canvas.fill_rect(
+                RectF::new(row.rect.x, row.rect.y, row.rect.width, (1.0 * s).round()),
+                palette.separator,
+            );
+        }
+        let control = Some(Control::Open(row.opens));
+        let radius = (8.0 * s).round();
+        if view.hovered == control {
+            let alpha = if view.pressed == control { 0.10 } else { 0.05 };
+            canvas.fill_rounded_rect(row.press, radius, with_alpha(palette.primary, alpha));
+        }
+        if view.focused && view.keyboard_focus == control {
+            canvas.focus_ring(row.press, radius, with_alpha(palette.blue, 0.75), s);
+        }
+        let shown = if row.dimmed(&view.appearance) { 0.45 } else { 1.0 };
+        let size = (13.0 * s).round();
+        let value = row.value(&view.appearance, self.strings);
+        let value_w = self.text.measure_width(&value, FontFace::Regular, size).ceil();
+        let quiet = with_alpha(palette.secondary, 0.82 * shown);
+        let arrow_x = row.rect.right() - (4.0 * s).round();
+        let value_x = arrow_x - (12.0 * s).round() - value_w;
+        let line = |x: f32, width: f32| RectF::new(x, row.rect.y, width.max(1.0), row.rect.height);
+        self.text.draw_text_in_rect(
+            canvas,
+            row.label,
+            line(row.rect.x, value_x - row.rect.x - 12.0 * s),
+            FontFace::Regular,
+            size,
+            with_alpha(palette.primary, shown),
+        );
+        self.text
+            .draw_text_in_rect(canvas, &value, line(value_x, value_w + 1.0), FontFace::Regular, size, quiet);
+        blit_toolbar_icon(
+            canvas,
+            &mut self.icons,
+            ToolbarIconKind::ChevronRight,
+            size as u32,
+            arrow_x,
+            row.rect.center_y(),
+            quiet,
+        );
+    }
+
     fn draw_status_row(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -2152,15 +2215,17 @@ mod tests {
         let mut cut = Vec::new();
         let now = Instant::now();
         // Tall enough for a whole pane at once.
-        let (width, height) = (782u32, 1400u32);
+        let (width, height) = (782u32, 1600u32);
         let mut frame = vec![0u32; (width * height) as usize];
         for lang in Language::ALL {
             for page in [
                 Page::General,
                 Page::Appearance,
                 Page::DesktopDock,
+                Page::WindowButtons,
                 Page::Desktop,
                 Page::MenuBar,
+                Page::Island,
             ] {
                 let mut layout =
                     Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
@@ -2173,10 +2238,11 @@ mod tests {
                         match row.choices[choice.min(row.choices.len() - 1)].0 {
                             Control::Language(v) => appearance.menu_bar.language = v,
                             Control::Desktop(v) => v.activate(&mut appearance.desktop),
+                            Control::Island(v) => v.activate(&mut appearance.island),
                             Control::DockHide(v) => appearance.dock.hide_mode = v,
                             Control::DockDisplays(v) => appearance.dock.displays = v,
                             Control::DockApps(v) => appearance.dock.apps_scope = v,
-                            Control::MenuBarHide(v) => appearance.menu_bar.auto_hide_fullscreen = v,
+                            Control::MenuBarHide(v) => appearance.menu_bar.set_hide_mode(v),
                             Control::MenuBarDisplays(v) => appearance.menu_bar.multi_monitor = v,
                             Control::MenuBarBattery(v) => appearance.menu_bar.show_battery = v,
                             Control::MenuBarClock(v) => appearance.menu_bar.clock_24h = v,

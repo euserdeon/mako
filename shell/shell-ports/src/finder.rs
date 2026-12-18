@@ -66,6 +66,29 @@ pub struct SystemFonts {
     pub regular: Vec<u8>,
     pub semibold: Vec<u8>,
     pub mono: Vec<u8>,
+    /// Makes what draws the characters those have no drawing of, once one is met.
+    pub fallback: Option<MakesFallback>,
+}
+
+pub type MakesFallback = fn() -> Option<Box<dyn GlyphFallback>>;
+
+/// One character as the system draws it. In pixels, from where the line is written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FallbackGlyph {
+    pub left: i32,
+    /// Above the line, or below it.
+    pub bottom: i32,
+    pub width: usize,
+    pub height: usize,
+    pub advance: f32,
+    /// How much of each pixel it covers, row by row from the top.
+    pub coverage: Vec<u8>,
+}
+
+/// Draws characters the interface's own fonts do not have, with whatever font the system has.
+pub trait GlyphFallback: Send {
+    fn has(&self, ch: char) -> bool;
+    fn glyph(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph>;
 }
 
 /// OS abstraction for high-performance directory listing, file operations, clipboard, and previews.

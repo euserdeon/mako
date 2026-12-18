@@ -22,6 +22,7 @@ finder-ui.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
 windows = { version = "0.101", features = [
+    "ApplicationModel",
     "Data_Pdf",
     "Devices_Radios",
     "Foundation_Collections",
@@ -34,6 +35,8 @@ windows = { version = "0.101", features = [
     "Storage_Streams",
     "System",
     "UI_Composition_Desktop",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "UI_ViewManagement",
     "Win32_Devices_Display",
     "Win32_Foundation",
@@ -54,6 +57,7 @@ windows = { version = "0.101", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",

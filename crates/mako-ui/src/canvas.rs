@@ -549,6 +549,32 @@ impl<'a> Canvas<'a> {
             }
             return;
         }
+        self.blit_scaled(bmp, dst_rect, opacity, false);
+    }
+
+    /// The same for a bitmap that is on its way: also at its own size it is put between two pixels
+    /// where `dst_rect` is, and not on the nearest one, and its edges cover pixels in part.
+    pub fn blit_bitmap_between(&mut self, bmp: &IconBitmap, dst_rect: RectF, opacity: f32) {
+        self.blit_scaled(bmp, dst_rect, opacity, true);
+    }
+
+    fn blit_scaled(&mut self, bmp: &IconBitmap, dst_rect: RectF, opacity: f32, soft_edges: bool) {
+        if !bmp.is_valid() || opacity <= 1e-3 || dst_rect.width <= 0.0 || dst_rect.height <= 0.0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(dst_rect).intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+        let (sw, sh) = (bmp.width as usize, bmp.height as usize);
+        // How much of the pixel that starts at `at` is between `from` and `to`.
+        let covered = |at: i32, from: f32, to: f32| {
+            if soft_edges {
+                ((at as f32 + 1.0).min(to) - (at as f32).max(from)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
 
         let scale_x = sw as f32 / dst_rect.width.max(1.0);
         let scale_y = sh as f32 / dst_rect.height.max(1.0);
@@ -561,7 +587,9 @@ impl<'a> Canvas<'a> {
                 let iy0 = (sy0.floor() as usize).min(sh - 1);
                 let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, sh);
                 let drow = (y as usize) * self.width;
+                let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
                 for x in bounds.x0..bounds.x1 {
+                    let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right());
                     let sx0 = ((x as f32 - dst_rect.x) * scale_x).clamp(0.0, sw as f32);
                     let sx1 = ((x as f32 + 1.0 - dst_rect.x) * scale_x).clamp(0.0, sw as f32);
                     let ix0 = (sx0.floor() as usize).min(sw - 1);
@@ -617,8 +645,10 @@ impl<'a> Canvas<'a> {
             let srow0 = &bmp.bgra_premul[iy0 * sw..(iy0 + 1) * sw];
             let srow1 = &bmp.bgra_premul[iy1 * sw..(iy1 + 1) * sw];
             let drow = (y as usize) * self.width;
+            let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
 
             for x in bounds.x0..bounds.x1 {
+                let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right());
                 let fx = x as f32 + 0.5;
                 let sx = ((fx - dst_rect.x) * scale_x - 0.5).clamp(0.0, max_sx);
                 let ix0 = sx as usize;

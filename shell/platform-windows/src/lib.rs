@@ -39,6 +39,10 @@ mod dock_glass;
 #[cfg(windows)]
 mod dock_launch_log;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
+pub mod logs;
+#[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
 mod dwm_capture;
@@ -63,6 +67,8 @@ mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;
 #[cfg(windows)]
+mod glyph_fallback;
+#[cfg(windows)]
 mod glass_ink;
 #[cfg(windows)]
 pub mod glass_menu;
@@ -72,6 +78,8 @@ pub mod glass_panels;
 pub mod hotkey;
 #[cfg(windows)]
 mod hud;
+#[cfg(windows)]
+mod island;
 #[cfg(windows)]
 pub mod icons;
 #[cfg(windows)]
@@ -143,6 +151,8 @@ mod window_moves;
 mod window_query;
 #[cfg(windows)]
 mod window_shadows;
+#[cfg(windows)]
+mod web;
 #[cfg(windows)]
 mod z_order;
 
@@ -226,6 +236,8 @@ pub use hotkey::{
 };
 #[cfg(windows)]
 pub use hud::SystemHudService;
+#[cfg(windows)]
+pub use island::{CARRIES_FOR_ISLAND, IslandHandle, IslandService, carry_for_island};
 #[cfg(windows)]
 pub use icons::{
     STACK_FOLDER_ICON_KEY, STACK_PILE_ICON_KEY, TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY,

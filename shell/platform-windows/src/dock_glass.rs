@@ -37,9 +37,10 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureBackend, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
-    SharedCrop, intersection,
+    SharedCrop, intersection, watched_around,
 };
 use crate::glass_blur::{Backdrop, GlassBlur};
+use crate::gpu::Gpu;
 use crate::glass_menu::gpu::GlassTile;
 use crate::launcher::docks::{Pouring, pouring_on};
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
@@ -97,6 +98,44 @@ fn dock_capture_rect(
             )
         }
     }
+}
+
+/// The part of `crop` (`dock_capture_rect`) that a glass at `pill` reads: what changes beside it
+/// is no reason to draw. The crop is there for all the Dock may come to cover with the pointer over
+/// it; the glass at rest covers much less. A glass that grows finds more of it watched a little
+/// before it is there.
+fn watched_rect(
+    crop: ScreenRect,
+    canvas: ScreenRect,
+    [x, y, w, h]: [f32; 4],
+    scale: f32,
+    blur: f32,
+    position: DockPosition,
+) -> ScreenRect {
+    let reach = glass_reach(scale, blur);
+    let along = |start: f32, length: f32, origin: i32| {
+        let from = origin + (start - reach).floor() as i32;
+        let to = origin + (start + length + reach).ceil() as i32;
+        (from, to - from)
+    };
+    let part = match position {
+        DockPosition::Bottom => {
+            let (left, width) = along(x, w, canvas.x);
+            ScreenRect::new(left, crop.y, width, crop.height)
+        }
+        DockPosition::Left | DockPosition::Right => {
+            let (top, height) = along(y, h, canvas.y);
+            ScreenRect::new(crop.x, top, crop.width, height)
+        }
+    };
+    intersection(watched_around(part), crop)
+}
+
+/// How far from a glass what is behind is still bent or blurred (a deviation of `blur`) into it.
+/// At the lip of its bevel the shaders blur up to seven times as far (`bevel_smear`), and read a tap
+/// and a half of that away.
+pub(crate) fn glass_reach(scale: f32, blur: f32) -> f32 {
+    (CAPTURE_PADDING_DIPS + 16.0) * scale + blur * 10.0 + 2.0
 }
 
 #[repr(C, align(16))]
@@ -178,6 +217,26 @@ impl Constants {
         self.pour_neck = shape(pouring.neck);
         self.pour_fx = [pouring.body.radius, pouring.neck.radius, pouring.blend, 0.0];
     }
+}
+
+/// How far from the Dock's pill anything of its glass is drawn, in DIPs: its shadow, and the swell
+/// under the pointer, whose own shadow goes with it.
+const GLASS_AROUND: f32 = 52.0;
+
+/// The part of a canvas of `size` pixels there is any of the glass on: x, y, width and height. The
+/// window is large, for magnified icons and what lies around them, and the glass a small part of it.
+fn glass_area(constants: &Constants, size: (u32, u32)) -> [f32; 4] {
+    let (width, height) = (size.0 as f32, size.1 as f32);
+    if constants.pour_fx[2] > 0.5 {
+        // The launcher's glass may be anywhere over it.
+        return [0.0, 0.0, width, height];
+    }
+    let [x, y, half_w, half_h] = constants.pill;
+    let around = GLASS_AROUND * constants.geometry[2] + 2.0;
+    let (left, top) = ((x - half_w - around).floor(), (y - half_h - around).floor());
+    let (right, bottom) = ((x + half_w + around).ceil(), (y + half_h + around).ceil());
+    let (left, top) = (left.clamp(0.0, width), top.clamp(0.0, height));
+    [left, top, right.clamp(left, width) - left, bottom.clamp(top, height) - top]
 }
 
 struct HoverMotion {
@@ -945,7 +1004,7 @@ pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     target: Option<ID3D11RenderTargetView>,
     surface: DCompWindowSurface,
     program: Program,
@@ -964,6 +1023,8 @@ pub(crate) struct GpuDockGlass {
     frost: (f32, f32),
     /// The launcher on this display, as it was drawn last: one glass, over one blur.
     pouring: Pouring,
+    /// The part of the crop its own glass reads (`watched_rect`); `None`: all of it.
+    watched: Option<ScreenRect>,
 }
 
 impl GpuDockGlass {
@@ -1030,7 +1091,7 @@ impl GpuDockGlass {
         let mut glass = Self {
             capture,
             device: device.clone(),
-            context: ctx.immediate_context().clone(),
+            gpu: ctx.gpu().clone(),
             target: None,
             surface,
             program,
@@ -1047,6 +1108,7 @@ impl GpuDockGlass {
             blur: None,
             frost: (0.0, 0.0),
             pouring: Pouring::default(),
+            watched: None,
         };
         glass.create_target()?;
         Ok(glass)
@@ -1074,8 +1136,8 @@ impl GpuDockGlass {
     ) -> Result<()> {
         let size = (canvas.width.max(1) as u32, canvas.height.max(1) as u32);
         if self.canvas_size != size {
-            // SAFETY: Unbind and release the old RTV before ResizeBuffers.
-            unsafe { self.context.OMSetRenderTargets(None, None) };
+            // A turn begins with the old RTV unbound, which is released before ResizeBuffers.
+            drop(self.gpu.turn());
             self.target = None;
             if !self.surface.resize_if_needed(size.0, size.1) {
                 return Err(E_FAIL.into());
@@ -1099,16 +1161,14 @@ impl GpuDockGlass {
             } else {
                 blur
             };
+            // A wide blur reads further past the glass than its few taps do.
+            let reach = max_blur.max(self.frost.1);
+            let crop = dock_capture_rect(canvas, [x, y, w, h], slid, scale, reach, position);
+            // Glass that goes by the light behind it measures all of the crop.
+            self.watched = (!adaptive)
+                .then(|| watched_rect(crop, canvas, [x, y, w, h], scale, reach, position));
             capture.request(
-                // A wide blur reads further past the glass than its few taps do.
-                dock_capture_rect(
-                    canvas,
-                    [x, y, w, h],
-                    slid,
-                    scale,
-                    max_blur.max(self.frost.1),
-                    position,
-                ),
+                crop,
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -1120,8 +1180,9 @@ impl GpuDockGlass {
         self.constants.hover = self.hover.uniform(self.constants.pill);
         self.constants
             .wear(theme, radius, scale, adaptive, position);
-        self.foreground
-            .update_scene(&self.device, &self.context, overlay);
+        let gpu = self.gpu.clone();
+        let turn = gpu.turn();
+        self.foreground.update_scene(&self.device, &turn, overlay);
         self.present_latest(false)
     }
 
@@ -1220,9 +1281,20 @@ impl GpuDockGlass {
 
     fn present_latest(&mut self, only_new_capture: bool) -> Result<()> {
         let capture = self.capture.take();
+        if let Some(capture) = &capture {
+            // The launcher's glass may be anywhere over it.
+            capture.watch(self.watched.filter(|_| self.pouring == Pouring::default()));
+        }
+        // All of the frame is one turn, its present too.
+        let gpu = self.gpu.clone();
+        let mut turn = None;
+        let mut draw = |frame: Option<&CaptureFrame>| {
+            let turn = turn.insert(gpu.turn());
+            self.draw(turn, frame)
+        };
         let drawn = match &capture {
-            Some(capture) => capture.with_frame(only_new_capture, |frame| self.draw(frame)),
-            None if !only_new_capture => Some(self.draw(None)),
+            Some(capture) => capture.with_frame(only_new_capture, draw),
+            None if !only_new_capture => Some(draw(None)),
             None => None,
         };
         self.capture = capture;
@@ -1238,7 +1310,7 @@ impl GpuDockGlass {
         Ok(())
     }
 
-    fn draw(&mut self, frame: Option<&CaptureFrame>) -> Result<bool> {
+    fn draw(&mut self, context: &ID3D11DeviceContext, frame: Option<&CaptureFrame>) -> Result<bool> {
         let (much, deviation) = self.blurred();
         let frame = frame.filter(|frame| {
             !intersection(self.canvas, frame.region).is_empty() && frame.cursor != frame.region
@@ -1309,17 +1381,14 @@ impl GpuDockGlass {
             };
             let [across, down] = blur.scale();
             constants.frost = [much, deviation, across, down];
-            Some(blur.of(&self.context, &backdrop, deviation))
+            Some(blur.of(context, &backdrop, deviation))
         });
-        // SAFETY: The Dock owns this immediate context and all bound resources.
+        // SAFETY: The context is this thread's for the frame, and the Dock owns all bound resources.
         unsafe {
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
         }
         let mut measured = None;
         self.adapting = false;
@@ -1327,7 +1396,7 @@ impl GpuDockGlass {
             && let (Some(desktop), Some(Ok(meter))) = (desktop, self.luminance.as_mut())
         {
             let now = Instant::now();
-            if meter.update(&self.context, &self.program, desktop, constants, now) {
+            if meter.update(context, &self.program, desktop, constants, now) {
                 self.uploaded = None;
             }
             constants.appearance[2] = meter.progress(now);
@@ -1339,7 +1408,7 @@ impl GpuDockGlass {
         // SAFETY: The capture lock still covers all reads from the borrowed crop.
         unsafe {
             if self.uploaded != Some(constants) {
-                self.context.UpdateSubresource(
+                context.UpdateSubresource(
                     &self.program.constants,
                     0,
                     None,
@@ -1349,17 +1418,22 @@ impl GpuDockGlass {
                 );
                 self.uploaded = Some(constants);
             }
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+            // The shader is run only where there is glass; its pixels keep their places.
+            let [x, y, across, down] = glass_area(&constants, (width, height));
+            let within = |x, y, across, down| D3D11_VIEWPORT {
+                TopLeftX: x,
+                TopLeftY: y,
+                Width: across,
+                Height: down,
                 MaxDepth: 1.0,
                 ..Default::default()
-            }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
-            self.context.PSSetShader(&self.program.pixel, None);
-            self.context.PSSetShaderResources(
+            };
+            context.ClearRenderTargetView(target, &[0.0; 4]);
+            context.RSSetViewports(Some(&[within(x, y, across, down)]));
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetShaderResources(
                 0,
                 Some(&[
                     desktop.map(|(_, crop)| crop.view.clone()),
@@ -1368,11 +1442,11 @@ impl GpuDockGlass {
                     blurred,
                 ]),
             );
-            self.context.Draw(3, 0);
-            self.context
-                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.RSSetViewports(Some(&[within(0.0, 0.0, width as f32, height as f32)]));
         }
-        self.foreground.draw(&self.context, (width, height));
+        self.foreground.draw(context, (width, height));
         Ok(true)
     }
 }
@@ -1583,6 +1657,169 @@ mod tests {
         );
         assert!(region.x < canvas.x && region.right() > canvas.right());
         assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
+    }
+
+    #[test]
+    fn a_dock_at_rest_watches_only_what_its_glass_reads() {
+        // A Dock on a second display, with something animated on the desktop beside it.
+        let canvas = ScreenRect::new(-1366, 390, 1366, 396);
+        let (scale, blur) = (1.1, 2.4);
+        let crop_for = |pill, slid, at| dock_capture_rect(canvas, pill, slid, scale, blur, at);
+        let watched = |pill, slid, at| {
+            watched_rect(crop_for(pill, slid, at), canvas, pill, scale, blur, at)
+        };
+        let rest = [283.0, 304.0, 800.0, 66.0];
+        let part = watched(rest, (0.0, 0.0), DockPosition::Bottom);
+        let beside = ScreenRect::new(-161, 557, 160, 160);
+        assert!(!intersection(crop_for(rest, (0.0, 0.0), DockPosition::Bottom), beside).is_empty());
+        assert!(intersection(part, beside).is_empty());
+        // All that the glass bends or blurs into itself is in it.
+        assert!(part.x <= canvas.x + 283 - 26 && part.right() >= canvas.x + 1083 + 26);
+        // Sliding off the display changes nothing, as the crop stays too.
+        let away = [283.0, 304.0 + 90.0, 800.0, 66.0];
+        assert_eq!(watched(away, (0.0, 90.0), DockPosition::Bottom), part);
+        // With the pointer over it, it watches more and more before it is there, in a few steps.
+        let mut steps = 0;
+        let mut before = part;
+        for grown in 0..120 {
+            let grown = grown as f32;
+            let pill = [283.0 - grown, 304.0, 800.0 + grown * 2.0, 66.0];
+            let now = watched(pill, (0.0, 0.0), DockPosition::Bottom);
+            assert!(now.x <= canvas.x + (pill[0] - 20.0) as i32);
+            assert_eq!(intersection(now, before), before, "never less as it grows");
+            steps += u32::from(now != before);
+            before = now;
+        }
+        assert!(steps <= 10, "{steps} looks");
+        // Along a side it is the height that counts.
+        for at in [DockPosition::Left, DockPosition::Right] {
+            let pill = [20.0, 120.0, 66.0, 150.0];
+            let (part, crop) = (watched(pill, (0.0, 0.0), at), crop_for(pill, (0.0, 0.0), at));
+            assert_eq!((part.x, part.width), (crop.x, crop.width));
+            assert!(part.y <= canvas.y + 94 && part.bottom() >= canvas.y + 296);
+            assert!(part.height < crop.height);
+        }
+    }
+
+    /// What the Dock's glass takes the GPU: in a window as large as it has, and in as much of it as
+    /// there is anything on.
+    #[test]
+    #[ignore = "prints what the glass costs the GPU"]
+    fn what_the_dock_costs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        gpu.timing.set(true);
+        let mut blurry = DockTheme::dark();
+        blurry.glass.blur_radius = Some(30.0);
+        for (name, theme) in [("slight blur", DockTheme::dark()), ("wide blur", blurry)] {
+            for (size, now) in [
+                ((1366u32, 396u32), [341.0, 304.0, 684.0, 66.0]),
+                ((740, 122), [28.0, 28.0, 684.0, 66.0]),
+            ] {
+                let dock = crate::launcher::docks::DockGlass {
+                    now,
+                    rest: now,
+                    corner_radius: 20.0,
+                    side: crate::launcher::docks::DockSide::Bottom,
+                };
+                let desktop: Vec<u32> = (0..size.0 * size.1)
+                    .map(|i| 0xFF00_0000 | (i.wrapping_mul(2_654_435_761) >> 8))
+                    .collect();
+                let none = Pouring::default();
+                dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, 1.1);
+                let (blur, draw) = gpu.took.get();
+                println!("COST Dock, {name:<22} {:>4}x{:<4} blur {blur:6.1} us, draw {draw:6.1} us", size.0, size.1);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_docks_glass_is_drawn_off_the_part_it_is_drawn_on() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let size = (1200u32, 420u32);
+        let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+        let none = vec![0; desktop.len()];
+        let sides = [
+            (DockPosition::Bottom, [600.0, 300.0, 300.0, 33.0]),
+            (DockPosition::Left, [300.0, 210.0, 33.0, 90.0]),
+            (DockPosition::Right, [900.0, 210.0, 33.0, 90.0]),
+        ];
+        for (position, pill) in sides {
+            for mut theme in [DockTheme::dark(), DockTheme::light()] {
+                theme.glass.shadow_strength = 2.0;
+                for scale in [0.75, 1.1, 1.6] {
+                    // With the pointer on it, where it swells the most.
+                    for hover in [[0.0; 4], [0.5, 0.0, 1.0, 1.0], [0.02, 0.98, 1.0, 1.0]] {
+                        let mut constants = Constants {
+                            pill,
+                            hover,
+                            crop: [0.0, 0.0, size.0 as f32, size.1 as f32],
+                            sampling: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0],
+                            ..Constants::default()
+                        };
+                        constants.wear(&theme, 20.0, scale, false, position);
+                        let [x, y, across, down] = glass_area(&constants, size);
+                        assert!(across * down < 0.75 * (size.0 * size.1) as f32);
+                        let drawn = gpu
+                            .render_with(&program, size, &desktop, &none, None, |_| constants)
+                            .expect("the Dock's glass");
+                        assert!(drawn.iter().any(|px| *px != 0));
+                        let off = drawn.iter().enumerate().filter(|(i, px)| {
+                            let at = ((*i as u32 % size.0) as f32, (*i as u32 / size.0) as f32);
+                            let inside = at.0 >= x && at.0 < x + across && at.1 >= y && at.1 < y + down;
+                            **px != 0 && !inside
+                        });
+                        assert_eq!(off.count(), 0, "{position:?} {scale} {hover:?}");
+                    }
+                }
+            }
+        }
+        // With the launcher pouring out of it, all of it is.
+        let mut constants = Constants { pill: [600.0, 300.0, 300.0, 33.0], ..Constants::default() };
+        constants.pour_fx = [10.0, 10.0, 30.0, 0.0];
+        assert_eq!(glass_area(&constants, size), [0.0, 0.0, 1200.0, 420.0]);
+    }
+
+    #[test]
+    fn what_changes_beside_what_the_dock_reads_shows_nowhere_on_it() {
+        use crate::glass_menu::gpu::tests::{furthest_apart, striped_but_for};
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let size = (900u32, 160u32);
+        let canvas = ScreenRect::new(0, 0, 900, 160);
+        let now = [300.0, 60.0, 300.0, 60.0];
+        let dock = crate::launcher::docks::DockGlass {
+            now,
+            rest: now,
+            corner_radius: 18.0,
+            side: crate::launcher::docks::DockSide::Bottom,
+        };
+        let desktop = vec![0xFF_80_40_C0u32; (size.0 * size.1) as usize];
+        let mut blurry = DockTheme::dark();
+        blurry.glass.blur_radius = Some(30.0);
+        for (theme, most) in [
+            (DockTheme::dark(), 600),
+            (DockTheme::light(), 600),
+            // A wide blur reads nearly all of it, but is given no less than that.
+            (blurry, 1200),
+        ] {
+            let reach = theme.soft_dips().max(theme.frost_dips());
+            let at = DockPosition::Bottom;
+            let crop = dock_capture_rect(canvas, now, (0.0, 0.0), 1.0, reach, at);
+            let part = watched_rect(crop, canvas, now, 1.0, reach, at);
+            assert!(part.width <= most, "{part:?} is most of it");
+            // What is above and below was always told, and is not looked into here.
+            let part = ScreenRect::new(part.x, 0, part.width, size.1 as i32);
+            let other = striped_but_for(&desktop, size.0, part);
+            let none = Pouring::default();
+            let [one, other] = [&desktop, &other]
+                .map(|behind| dock_in_picture(&gpu, size, behind, &theme, dock, &none, 1.0));
+            let apart = furthest_apart(&one, &other);
+            assert!(apart <= 2, "{apart} with {part:?}");
+        }
     }
 
     #[test]
@@ -1865,7 +2102,7 @@ mod tests {
 
     #[test]
     fn gpu_foreground_renders_mipmapped_icons_shadows_dots_and_separator_offscreen() {
-        let Some(ctx) = DCompContext::new() else {
+        let Some(ctx) = crate::dcomp::DCompAlone::new() else {
             return;
         };
         let device = ctx.device();

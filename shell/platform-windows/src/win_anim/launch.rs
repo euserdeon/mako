@@ -174,13 +174,14 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
         restore_signal: None,
         restore_confirmed_at: None,
         restore_confirmed_frames: 0,
-        restore_deadline: None,
+        restore_ended_at: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
         hold: Some(Hold {
             watch: HoldWatch::Launch,
             bounds: work,
             deadline: now + COVER_WAIT,
+            enabled: true,
         }),
     });
     // SAFETY: Read-only visibility query.
@@ -253,7 +254,7 @@ pub(super) fn animate(
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,

@@ -38,7 +38,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
 };
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
@@ -69,7 +69,7 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
@@ -107,12 +107,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
-use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
 use crate::probe_dwm_visual::capture_log;
-use crate::tracker::to_wide_null;
+use crate::system_tray::ScopedComGuard;
+use crate::tracker::{ComStaGuard, to_wide_null};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
@@ -403,20 +404,22 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
                             )
                         } == 0
                             && !data_ptr.is_null()
-                            && data_size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
                         {
-                            let conn = unsafe { &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES) };
-                            let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
-                                .min(conn.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
-                            let ssid = String::from_utf8_lossy(
-                                &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
-                            )
-                            .trim()
-                            .to_string();
-                            let signal_pct =
-                                conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                            status.kind = NetworkKind::Wifi { ssid, signal_pct };
-                            // SAFETY: Buffer allocated by `WlanQueryInterface`.
+                            if data_size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                                // SAFETY: The buffer holds all of the structure.
+                                let conn =
+                                    unsafe { &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES) };
+                                let about = &conn.wlanAssociationAttributes;
+                                let ssid_len = (about.dot11Ssid.uSSIDLength as usize)
+                                    .min(about.dot11Ssid.ucSSID.len());
+                                let ssid =
+                                    String::from_utf8_lossy(&about.dot11Ssid.ucSSID[..ssid_len])
+                                        .trim()
+                                        .to_string();
+                                let signal_pct = about.wlanSignalQuality.min(100) as u8;
+                                status.kind = NetworkKind::Wifi { ssid, signal_pct };
+                            }
+                            // SAFETY: Buffer allocated by `WlanQueryInterface`, whatever its size.
                             unsafe { WlanFreeMemory(data_ptr) };
                         }
                     }
@@ -677,13 +680,18 @@ pub fn set_dnd_enabled(dnd_on: bool) {
 // Core Audio Volume, Mute & Output Devices
 // ---------------------------------------------------------------------------
 
-fn ensure_com_init() {
-    // SAFETY: Idempotent per-thread COM initialization.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+/// A string COM made for its caller, who has to free it.
+fn take_com_string(made: PWSTR) -> String {
+    // SAFETY: A terminated string of ours, read before it is freed, and freed once.
+    unsafe {
+        let string = made.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(made.0.cast()));
+        string
+    }
 }
 
 pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     // SAFETY: Standard Core Audio `MMDeviceEnumerator` COM activation.
     let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
@@ -696,9 +704,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
     let mut default_id = String::new();
 
     if let Ok(default_dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
-        if let Ok(id_pwstr) = unsafe { default_dev.GetId() } {
-            default_id = unsafe { id_pwstr.to_string().unwrap_or_default() };
-        }
+        default_id = unsafe { default_dev.GetId() }.map(take_com_string).unwrap_or_default();
         if let Ok(ep_vol) = unsafe { default_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         {
             if let Ok(scalar) = unsafe { ep_vol.GetMasterVolumeLevelScalar() } {
@@ -716,8 +722,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
     {
         for i in 0..count.min(8) {
             if let Ok(dev) = unsafe { collection.Item(i) } {
-                let id = unsafe { dev.GetId().ok().and_then(|p| p.to_string().ok()) }
-                    .unwrap_or_default();
+                let id = unsafe { dev.GetId() }.map(take_com_string).unwrap_or_default();
                 let mut name = String::new();
                 if let Ok(store) = unsafe { dev.OpenPropertyStore(STGM_READ) }
                     && let Ok(mut pv) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }
@@ -741,7 +746,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
 }
 
 pub fn set_master_volume(percent: u8) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     let scalar = (f32::from(percent.min(100)) / 100.0).clamp(0.0, 1.0);
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -756,7 +761,7 @@ pub fn set_master_volume(percent: u8) {
 }
 
 pub fn set_master_mute(muted: bool) {
-    ensure_com_init();
+    let _com = ComStaGuard::init();
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
         && let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
@@ -1218,11 +1223,86 @@ fn media_session(
     if current.as_ref().is_some_and(session_playing) {
         return current;
     }
-    let playing = mgr
-        .GetSessions()
-        .ok()
-        .and_then(|list| list.into_iter().find(session_playing));
-    playing.or(current)
+    let sessions: Vec<_> =
+        mgr.GetSessions().ok().map(|list| list.into_iter().collect()).unwrap_or_default();
+    if let Some(playing) = sessions.iter().find(|session| session_playing(session)) {
+        return Some(playing.clone());
+    }
+    // With none playing, the one that did last: a voice message heard meanwhile makes its app
+    // Windows' current one, and the song that was paused is still what is gone on with.
+    let last = LAST_PLAYED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let last = sessions.into_iter().find(|session| last.is_some() && app_of(session) == last);
+    last.or(current)
+}
+
+/// The app of the session that was playing when last asked.
+static LAST_PLAYED: Mutex<Option<String>> = Mutex::new(None);
+
+fn app_of(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
+    session.SourceAppUserModelId().ok().map(|app| app.to_string_lossy())
+}
+
+/// Where what plays is, and how long it is, in seconds. Nothing for a live one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaTimeline {
+    pub at: f32,
+    pub length: f32,
+    pub read: Instant,
+    pub playing: bool,
+}
+
+impl MediaTimeline {
+    /// Where it is by `now`, counted from when it was read.
+    pub fn at(&self, now: Instant) -> f32 {
+        let since = if self.playing { now.duration_since(self.read).as_secs_f32() } else { 0.0 };
+        (self.at + since).clamp(0.0, self.length)
+    }
+}
+
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+pub(crate) fn query_media_timeline() -> Option<MediaTimeline> {
+    let session = media_session(&media_manager()?)?;
+    let line = session.GetTimelineProperties().ok()?;
+    let seconds = |ticks: i64| ticks as f64 / TICKS_PER_SECOND;
+    let start = seconds(line.StartTime().ok()?.duration);
+    let length = seconds(line.EndTime().ok()?.duration) - start;
+    if length < 1.0 {
+        return None;
+    }
+    let playing = session_playing(&session);
+    // The player says where it was when it last said so, not where it is.
+    let mut at = seconds(line.Position().ok()?.duration) - start;
+    if playing && let Ok(said) = line.LastUpdatedTime() {
+        // From 1601 on, as a `FILETIME`.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64() + 11_644_473_600.0);
+        let since = now - seconds(said.universal_time);
+        // One that never says has a time of long ago.
+        if (0.0..length).contains(&since) {
+            at += since;
+        }
+    }
+    Some(MediaTimeline {
+        at: at.clamp(0.0, length) as f32,
+        length: length as f32,
+        read: Instant::now(),
+        playing,
+    })
+}
+
+/// Goes on from `seconds` in, if the player lets others do that.
+pub(crate) fn seek_media(seconds: f32) {
+    if let Some(session) = media_manager().and_then(|manager| media_session(&manager))
+        && let Ok(line) = session.GetTimelineProperties()
+        && let Ok(start) = line.StartTime()
+        && let Ok(asked) = session.TryChangePlaybackPositionAsync(
+            start.duration + (f64::from(seconds) * TICKS_PER_SECOND) as i64,
+        )
+    {
+        let _ = asked.join();
+    }
 }
 
 pub fn query_media_playback() -> MediaPlaybackState {
@@ -1236,6 +1316,9 @@ fn query_media_with(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> M
         return MediaPlaybackState::default();
     };
     let playing = session_playing(&session);
+    if playing {
+        *LAST_PLAYED.lock().unwrap_or_else(PoisonError::into_inner) = app_of(&session);
+    }
     let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
@@ -1285,7 +1368,15 @@ fn media_cover(
 fn read_media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Option<Vec<u8>> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    read_picture(&props.Thumbnail().ok()?)
+}
+
+/// The bytes of a picture an app hands over: an encoded one.
+pub(crate) fn read_picture(
+    source: &impl windows::core::Interface,
+) -> Option<Vec<u8>> {
+    let source: IRandomAccessStreamReference = source.cast().ok()?;
+    let stream = source.OpenReadAsync().ok()?.join().ok()?;
     let size = u32::try_from(stream.Size().ok()?).ok()?;
     if size == 0 || size > 16 * 1024 * 1024 {
         return None;
@@ -1298,9 +1389,13 @@ fn read_media_cover(
 }
 
 fn decode_media_cover(encoded: &[u8]) -> Option<IconBitmap> {
-    // WIC needs COM on this thread; harmless when it is already initialised.
-    // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    decode_picture(encoded)
+}
+
+/// An encoded picture as a square, premultiplied bitmap.
+pub(crate) fn decode_picture(encoded: &[u8]) -> Option<IconBitmap> {
+    // WIC needs COM on this thread, which may have none, or the other kind.
+    let _com = ScopedComGuard::init();
     let fitted =
         crate::finder_fs::decode_wic_bytes_scaled(encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
             .ok()?;
@@ -1615,6 +1710,28 @@ fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: Media
     }
 }
 
+/// Has what is shown play, or pause, whatever it does now. Of several in a row only the last
+/// counts: told to turn around each time, a player misses one and ends up the wrong way.
+pub(crate) fn set_media_playing(play: bool) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let mine = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new().name("mako-media-play".to_string()).spawn(move || {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        if ASKED.load(Ordering::Acquire) != mine {
+            return;
+        }
+        let Some(session) = media_manager().and_then(|mgr| media_session(&mgr)) else {
+            return;
+        };
+        let asked = if play { session.TryPlayAsync() } else { session.TryPauseAsync() };
+        let done = asked.ok().and_then(|asked| asked.join().ok()).unwrap_or(false);
+        if !done && session_playing(&session) != play {
+            send_key_combo(VK_MEDIA_PLAY_PAUSE.0, false, false, false, false);
+        }
+    });
+}
+
 pub fn send_media_command(cmd: MediaCommand) {
     let _ = std::thread::Builder::new()
         .name("mako-media-cmd".to_string())
@@ -1622,7 +1739,8 @@ pub fn send_media_command(cmd: MediaCommand) {
             let handled = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .ok()
                 .and_then(|op| op.join().ok())
-                .and_then(|mgr| mgr.GetCurrentSession().ok())
+                // The one that is shown, which need not be Windows' current one.
+                .and_then(|mgr| media_session(&mgr))
                 .and_then(|session| {
                     let op = match cmd {
                         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().ok()?,
@@ -3276,11 +3394,9 @@ impl SystemStatusWorker {
             .name("mako-sys-status".to_string())
             .stack_size(512 * 1024)
             .spawn(move || {
-                // SAFETY: Initialize this worker thread in the Multi-Threaded Apartment so WinRT
-                // `IAsyncOperation::join()` NEVER deadlocks with the UI thread's STA message pump.
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                // This worker is in the Multi-Threaded Apartment so WinRT `IAsyncOperation::join()`
+                // NEVER deadlocks with the UI thread's STA message pump.
+                let _com = ScopedComGuard::init();
                 loop {
                     let (do_basic, do_net_scan, do_cc, do_spot) = {
                         let Ok(mut guard) = bg.jobs.lock() else {
@@ -3489,6 +3605,21 @@ mod context_probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_is_as_it_was_on_a_thread_that_asked_for_the_sound_or_a_picture() {
+        std::thread::spawn(|| {
+            let _ = query_audio_state();
+            let _ = decode_picture(&[]);
+            // SAFETY: Ended below, on this same thread.
+            let other_kind = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert_eq!(other_kind, windows::Win32::Foundation::S_OK, "nothing was left begun");
+            // SAFETY: As above.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .expect("the thread went well");
+    }
 
     #[test]
     fn each_bar_follows_the_window_in_front_on_its_own_display() {

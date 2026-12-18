@@ -159,7 +159,7 @@ fn texts(t: &SettingsStrings) -> &'static DesktopStrings {
     desktop_strings_in(language.unwrap_or_default())
 }
 
-/// A part of the page: its title and card, and the rows in it.
+/// A part of a page: its title and card, and the rows in it.
 pub(super) struct Part {
     pub title: &'static str,
     pub card: CardKind,
@@ -167,9 +167,11 @@ pub(super) struct Part {
 }
 
 pub(super) enum Row {
-    Switch(DesktopControl, &'static str, &'static str),
+    Switch(Control, &'static str, &'static str),
     List(Popup, &'static str, Vec<(Control, &'static str)>),
     Slider(SliderId),
+    /// What it does, its label and hint, and what is on the button.
+    Button(Control, &'static str, &'static str, &'static str),
 }
 
 pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
@@ -188,12 +190,12 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
             card: CardKind::Desktop,
             rows: vec![
                 Row::Switch(
-                    DesktopControl::Enabled,
+                    Control::Desktop(DesktopControl::Enabled),
                     t.desktop_draw,
                     t.desktop_draw_hint,
                 ),
                 Row::Switch(
-                    DesktopControl::ClickReveals,
+                    Control::Desktop(DesktopControl::ClickReveals),
                     t.desktop_reveal,
                     t.desktop_reveal_hint,
                 ),
@@ -203,7 +205,7 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
             title: t.desktop_stacks,
             card: CardKind::DesktopStacks,
             rows: vec![
-                Row::Switch(DesktopControl::UseStacks, d.use_stacks, ""),
+                Row::Switch(Control::Desktop(DesktopControl::UseStacks), d.use_stacks, ""),
                 list(
                     DesktopPopup::StackBy,
                     d.group_stacks_by,
@@ -236,12 +238,12 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
                     ],
                 ),
                 Row::Switch(
-                    DesktopControl::ItemInfo,
+                    Control::Desktop(DesktopControl::ItemInfo),
                     t.desktop_info,
                     t.desktop_info_hint,
                 ),
                 Row::Switch(
-                    DesktopControl::IconPreview,
+                    Control::Desktop(DesktopControl::IconPreview),
                     t.desktop_preview,
                     t.desktop_preview_hint,
                 ),
@@ -251,10 +253,10 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
             title: t.desktop_shown,
             card: CardKind::DesktopDisks,
             rows: vec![
-                Row::Switch(DesktopControl::HardDisks, t.desktop_hard_disks, ""),
-                Row::Switch(DesktopControl::ExternalDisks, t.desktop_external_disks, ""),
-                Row::Switch(DesktopControl::OpticalDisks, t.desktop_optical_disks, ""),
-                Row::Switch(DesktopControl::Servers, t.desktop_servers, ""),
+                Row::Switch(Control::Desktop(DesktopControl::HardDisks), t.desktop_hard_disks, ""),
+                Row::Switch(Control::Desktop(DesktopControl::ExternalDisks), t.desktop_external_disks, ""),
+                Row::Switch(Control::Desktop(DesktopControl::OpticalDisks), t.desktop_optical_disks, ""),
+                Row::Switch(Control::Desktop(DesktopControl::Servers), t.desktop_servers, ""),
             ],
         },
     ]
@@ -282,7 +284,7 @@ mod tests {
         for part in parts(settings_strings(Language::EnUs)) {
             for row in part.rows {
                 match row {
-                    Row::Switch(control, label, _) => {
+                    Row::Switch(Control::Desktop(control), label, _) => {
                         let (before, _) = control.toggle_state(&prefs).expect(label);
                         control.activate(&mut prefs);
                         assert_eq!(control.toggle_state(&prefs).unwrap().0, !before, "{label}");
@@ -304,7 +306,7 @@ mod tests {
                             assert!((slider.fraction(&prefs) - fraction).abs() < 0.04);
                         }
                     }
-                    Row::Slider(_) => panic!("another page's slider"),
+                    _ => panic!("another page's row"),
                 }
             }
         }

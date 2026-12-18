@@ -10,8 +10,10 @@ pub mod dock;
 pub mod dock_visibility;
 pub mod error;
 pub mod hud;
+pub mod island;
 pub mod i18n;
 pub mod launcher;
+pub mod lyrics;
 pub mod menu_bar;
 pub mod policy;
 pub mod spotlight;
@@ -57,6 +59,10 @@ pub use hud::{
     MediaTrackTracker, SystemHudEvent, SystemHudKind, SystemHudState, VOLUME_STEP_PERCENT,
     step_brightness_percent, step_volume_percent,
 };
+pub use island::{ISLAND_BESIDE_WORDS, ISLAND_LYRICS, ISLAND_TAB_PITCH, ISLAND_TRAVEL, 
+    Island, IslandDisplay, IslandGeometry, IslandIdle, IslandLists, IslandLook, IslandModule, IslandMusic, IslandNews,
+    IslandOpening, IslandPart, IslandPreferences, IslandShape, IslandSlide, IslandTab, IslandView,
+};
 pub use i18n::{
     ActivityStrings, Language, LanguagePreference, UiStrings, active_language, activity_strings,
     activity_strings_in, set_active_language, ui_strings,
@@ -64,10 +70,12 @@ pub use i18n::{
 pub use launcher::{
     AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,
 };
+pub use lyrics::{LyricLine, Lyrics, Song};
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
-    MenuBarConfig, MenuBarEventMode, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
+    MenuBarBackground, MenuBarConfig, MenuBarEventMode, MenuBarHideMode, MenuBarLook, MenuBarShape, MenuBarStyle,
+    MenuBarTone, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
     SpotlightHotkey, SpotlightItem, SpotlightItemKind, TopBarItemId, TopBarMenuKind,
     TopBarSystemItem,
     TrayDisplayMode, TrayIconEntry, WifiNetwork, evaluate_calculator_expr, fold_latin_lower,

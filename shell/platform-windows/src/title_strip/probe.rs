@@ -17,16 +17,18 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
-    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, IsZoomed, OBJID_CARET,
     SMTO_ABORTIFHUNG,
     SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::core::Interface;
 
-use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
+use super::bare;
+use super::paint::Pressed;
+use super::read::{Picture, Reading, Room, Told, across, glyphs_middle, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
-use crate::window_query::{alive, class_name, frame_rect, window_rect};
+use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
 
 /// How long one answer is waited for.
 const ANSWER_MS: u32 = 120;
@@ -48,6 +50,12 @@ pub(super) struct Probe {
     pub grips: Vec<(i32, i32)>,
     /// The app has a menu of its own in the bar, which only follows the real pointer.
     pub menu: bool,
+    /// Where its buttons go on to the edge of the window.
+    pub pressed: Pressed,
+    /// Its own buttons are gone: there is nothing to cover.
+    pub bare: bool,
+    /// They were to go, and did not.
+    pub stays_dressed: bool,
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
@@ -58,6 +66,18 @@ pub(super) struct Shown {
     pub height: i32,
     pub across: Option<i32>,
     pub tabs: bool,
+    /// It is how the last window like this one was: this one has not been seen yet.
+    pub guessed: bool,
+    /// The app itself told of it.
+    pub exact: bool,
+}
+
+impl Shown {
+    /// Whether what is over the bar `from` there on came since it was seen last. Of a bar that was
+    /// not seen yet nobody knows: what is there belongs to it.
+    fn is_news(&self, from: i32) -> bool {
+        !self.guessed && self.across.is_none_or(|known| (known - from).abs() > 2)
+    }
 }
 
 /// What one look at a window came to.
@@ -137,7 +157,7 @@ pub(super) fn drags(hit: u32) -> bool {
     hit == HTCAPTION || hit == HTTOP
 }
 
-fn is_button(hit: u32) -> bool {
+pub(super) fn is_button(hit: u32) -> bool {
     matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
@@ -210,9 +230,26 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
         });
     }
 
+    // Where they are gone, they are kept free for all that: the app has nothing there.
+    if let Some((own, bottom)) = bare::was(hwnd, scale) {
+        return Some(Told {
+            buttons: Some(((frame.width - own).max(0), bottom)),
+            exact: true,
+            standard: false,
+            many,
+        });
+    }
+
     // One that does not answer is not asked again for every point.
     hit(hwnd, frame.x + frame.width / 2, frame.y + px(10.0))?;
-    let at = |x: i32, y: i32| hit(hwnd, frame.x + x, frame.y + y).is_some_and(is_button);
+    // One that did not answer once, busy as it opens or closes, told nothing of where its buttons
+    // end: what is known of it is better than half of that.
+    let silent = std::cell::Cell::new(false);
+    let at = |x: i32, y: i32| {
+        let answer = hit(hwnd, frame.x + x, frame.y + y);
+        silent.set(silent.get() || answer.is_none());
+        answer.is_some_and(is_button)
+    };
     let from = (frame.width - px(230.0)).max(0);
     for row in [10.0, 18.0, 6.0, 26.0].map(px) {
         let Some(mut left) = (from..frame.width)
@@ -229,6 +266,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
         while bottom < px(120.0) && at(close, bottom) {
             bottom += 1;
         }
+        if silent.get() {
+            return None;
+        }
         if bottom > px(20.0) {
             return Some(Told {
                 buttons: Some((left, bottom)),
@@ -237,6 +277,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
                 many,
             });
         }
+    }
+    if silent.get() {
+        return None;
     }
     Some(Told {
         buttons: by_windows,
@@ -292,7 +335,9 @@ pub(super) fn wait_for(hwnd: HWND) -> Option<bool> {
         }
         // SAFETY: Reads why.
         let refused = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-        if refused || !alive(hwnd) || Instant::now() > until {
+        // One that Windows hid and put to sleep answers once it is back, which is told of.
+        let asleep = turn > 0 && is_cloaked(hwnd);
+        if refused || asleep || !alive(hwnd) || Instant::now() > until {
             return None;
         }
     }
@@ -311,24 +356,45 @@ fn has_menu(hwnd: HWND, frame: ScreenRect, row: i32, to: i32, scale: f32) -> boo
 }
 
 /// Looks at the bar of `hwnd`. What is `shown` of it now is kept if it still fits.
-pub(super) fn look(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Look {
-    look_at(hwnd, shift, scale, shown).unwrap_or(Look::Nothing)
+pub(super) fn look(
+    hwnd: HWND,
+    shift: i32,
+    scale: f32,
+    shown: Option<Shown>,
+    undress: bool,
+) -> Look {
+    look_at(hwnd, shift, scale, shown, undress).unwrap_or(Look::Nothing)
 }
 
-fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<Look> {
+fn look_at(
+    hwnd: HWND,
+    shift: i32,
+    scale: f32,
+    shown: Option<Shown>,
+    undress: bool,
+) -> Option<Look> {
     // SAFETY: Plain read.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         return None;
     }
     let (window, frame) = (window_rect(hwnd)?, frame_rect(hwnd)?);
-    let told = told(hwnd, window, frame, scale)?;
+    let mut told = told(hwnd, window, frame, scale)?;
+    // Its buttons may answer less far down in front than behind others. The strip stays as tall as
+    // the taller of the two: it is the bar there all the same, and does not jump.
+    if let (Some(shown), Some((_, bottom))) = (&shown, &mut told.buttons)
+        && told.exact
+        && shown.exact
+        && (1..=(16.0 * scale) as i32).contains(&(shown.height - *bottom))
+    {
+        *bottom = shown.height;
+    }
     let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
     if !told.standard && has_own_lights(&picture, scale) {
         return Some(Look::Own);
     }
     if let Some(shown) = shown.filter(|_| !told.standard)
         && let Some(from) = across(&picture, shown.height, scale)
-        && shown.across.is_none_or(|known| (known - from).abs() > 2)
+        && shown.is_news(from)
     {
         let ink = left_ink(&picture, shown.height, scale);
         return Some(Look::Covered(from, ink));
@@ -373,6 +439,17 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
                     .all(|&x| dragged(x) == Some(true))
         })
         .collect();
+    let (buttons, middle) = (reading.buttons, reading.middle);
+    let pressed = pressed(hwnd, frame, buttons, middle);
+    // Those Windows draws need not be covered: they can go.
+    let drawn = (undress && told.exact && !bare::is(hwnd)).then(|| bare::drawn_at(hwnd)).flatten();
+    let by_windows = drawn.is_some_and(|at| {
+        let near = |a: i32, b: i32, off: f32| (a - b).abs() <= (off * scale).round() as i32;
+        near(at.left, buttons, 6.0)
+            && glyphs_middle(&picture, scale)
+                .is_some_and(|glyphs| near((at.top + at.bottom) / 2, glyphs, 2.0))
+    });
+    let taken = by_windows && bare::undress(hwnd, (frame.width - buttons, reading.height), scale);
     Some(Look::Bar(Box::new(Probe {
         frame,
         reading,
@@ -380,7 +457,21 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         told: told.standard || told.exact,
         grips,
         menu,
+        pressed,
+        bare: bare::is(hwnd),
+        stays_dressed: by_windows && !taken,
     })))
+}
+
+/// Whether what is at the very edge of the window, by its buttons, is one of them. Maximized it is
+/// in every app, and says nothing of how the window is otherwise.
+fn pressed(hwnd: HWND, frame: ScreenRect, buttons: i32, middle: i32) -> Pressed {
+    // SAFETY: Plain read.
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        return Pressed::default();
+    }
+    let at = |x: i32, y: i32| hit(hwnd, frame.x + x, frame.y + y).is_some_and(is_button);
+    Pressed { top: at((buttons + frame.width) / 2, 0), right: at(frame.width - 1, middle) }
 }
 
 /// What the probe found in words, and the bar before and after in one picture.
@@ -393,7 +484,7 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
     let before = picture(hwnd, window, frame, 60).unwrap();
     let (w, h) = (before.width, before.height);
     let mut after = before.pixels.clone();
-    let look = look(hwnd, shift, scale, None);
+    let look = look(hwnd, shift, scale, None, false);
     let other = format!("{look:?}").chars().take(20).collect::<String>();
     let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
     let words = probe.as_ref().map_or_else(
@@ -461,6 +552,23 @@ mod tests {
         assert!(menu(31, 60));
         assert!(!menu(31, 300), "at the pointer, in the app");
         assert!(!menu(2000, 55), "of a window beside it");
+    }
+
+    #[test]
+    fn what_was_over_a_bar_before_it_was_seen_is_part_of_it() {
+        let shown = |across, guessed| Shown {
+            exact: false,
+            cut: 60,
+            middle: 16,
+            height: 32,
+            across,
+            tabs: false,
+            guessed,
+        };
+        assert!(shown(None, false).is_news(400), "a palette that opened");
+        assert!(shown(Some(300), false).is_news(400));
+        assert!(!shown(Some(399), false).is_news(400));
+        assert!(!shown(None, true).is_news(400), "the bar was only remembered");
     }
 
     #[test]

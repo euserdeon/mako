@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
@@ -313,6 +313,8 @@ pub(crate) struct WindowMeta {
     pub(crate) is_minimized: bool,
     pub(crate) is_maximized: bool,
     pub(crate) last_cloaked_at: Option<Instant>,
+    /// Another app's window was over a part of it when last looked ([`KnownWindowRegistry::look_at_order`]).
+    pub(crate) covered: bool,
 }
 
 /// Live metadata cache of eligible top-level windows (B7).
@@ -325,6 +327,26 @@ pub(crate) struct KnownWindowRegistry {
     last_capture_prewarm: Option<Instant>,
 }
 
+/// Whether a window at `over`, stacked above one at `rect`, hides a noticeable part of it.
+pub(super) fn covers(over: ScreenRect, rect: ScreenRect) -> bool {
+    let area = i64::from(rect.width) * i64::from(rect.height);
+    super::overlap_area(over, rect) >= (area / 50).max(48 * 48)
+}
+
+/// Every top-level window, front to back.
+fn top_level_windows() -> Vec<isize> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the `Vec<isize>` on the stack of the call below.
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+        out.push(hwnd.0 as isize);
+        BOOL(1)
+    }
+    let mut hwnds: Vec<isize> = Vec::with_capacity(256);
+    // SAFETY: Standard top-level window enumeration.
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut hwnds) as isize)) };
+    hwnds
+}
+
 impl KnownWindowRegistry {
     pub(crate) fn new(shell_pid: u32) -> Self {
         let mut reg = Self {
@@ -334,20 +356,39 @@ impl KnownWindowRegistry {
             last_capture_prewarm: None,
         };
         reg.seed_from_enum_windows();
+        reg.look_at_order();
         reg
     }
 
-    fn seed_from_enum_windows(&mut self) {
-        let mut hwnds: Vec<isize> = Vec::with_capacity(32);
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            // SAFETY: `lparam` points to our local `Vec<isize>` on the stack.
-            let out = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
-            out.push(hwnd.0 as isize);
-            BOOL(1)
+    /// Notes which windows have another app's over them. Where a window was cannot be asked
+    /// once it is gone, and one that closes behind others must not be drawn over them.
+    pub(crate) fn look_at_order(&mut self) {
+        let mut above: Vec<ScreenRect> = Vec::with_capacity(8);
+        for raw in top_level_windows() {
+            let Some(meta) = self.windows.get_mut(&raw) else {
+                continue;
+            };
+            let hwnd = HWND(raw as *mut c_void);
+            // SAFETY: Read-only window state queries.
+            let shown = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            // One on its way out keeps what was seen of it while it was there.
+            if !shown || is_window_cloaked(hwnd) {
+                continue;
+            }
+            let Some(rect) = extended_frame_bounds(hwnd) else {
+                continue;
+            };
+            meta.covered = above.iter().any(|over| covers(*over, rect));
+            // SAFETY: Read-only style query.
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if ex_style & WS_EX_TOPMOST.0 == 0 {
+                above.push(rect);
+            }
         }
-        // SAFETY: Standard top-level window enumeration.
-        let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut hwnds) as isize)) };
-        for raw in hwnds {
+    }
+
+    fn seed_from_enum_windows(&mut self) {
+        for raw in top_level_windows() {
             let hwnd = HWND(raw as *mut c_void);
             self.refresh_if_eligible(hwnd);
         }
@@ -410,6 +451,7 @@ impl KnownWindowRegistry {
             is_minimized,
             is_maximized,
             last_cloaked_at: None,
+            covered: false,
         });
         if !bounds.is_empty() && !is_minimized {
             entry.extended_bounds = bounds;
@@ -608,6 +650,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_is_covered_by_one_over_a_noticeable_part_of_it_alone() {
+        let window = ScreenRect::new(100, 100, 1000, 500);
+        assert!(covers(ScreenRect::new(0, 0, 1920, 1080), window), "a maximized one");
+        assert!(covers(ScreenRect::new(900, 100, 600, 500), window), "a fifth of it");
+        assert!(!covers(ScreenRect::new(1100, 100, 600, 500), window), "side by side");
+        assert!(!covers(ScreenRect::new(-1920, 0, 1920, 1080), window), "on the other display");
+        assert!(!covers(ScreenRect::new(1090, 100, 600, 500), window), "only its border");
+    }
+
+    #[test]
     fn destroy_uses_registry_without_calling_win32_on_dead_hwnd_and_deduplicates() {
         let mut reg = KnownWindowRegistry {
             shell_pid: std::process::id(),
@@ -624,6 +676,7 @@ mod tests {
                 is_minimized: false,
                 is_maximized: false,
                 last_cloaked_at: None,
+                covered: false,
             },
         );
         let first = reg.take_for_destroy(fake_dead_hwnd);

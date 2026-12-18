@@ -494,19 +494,18 @@ impl FinderController {
 
     pub fn recompute_layout(&mut self) {
         let t0 = self.perf_trace.then(Instant::now);
+        let prev_sidebar = self.sidebar_scroll.offset();
+        let prev_content = self.content_scroll.offset();
+        let prev_miller_x = self.miller_scroll_x.offset();
         self.layout = FinderLayout::compute(
             &self.model,
             self.viewport_width,
             self.viewport_height,
             self.dpi_scale,
-            self.sidebar_scroll.offset(),
-            self.content_scroll.offset(),
-            self.miller_scroll_x.offset(),
+            prev_sidebar,
+            prev_content,
+            prev_miller_x,
         );
-        if let Some(start) = t0 {
-            self.layout_samples_us
-                .push(start.elapsed().as_micros() as u64);
-        }
         self.layout.chrome.maximized = self.chrome.maximized;
         self.sidebar_scroll.set_bounds(
             self.layout.sidebar_content_height,
@@ -520,6 +519,25 @@ impl FinderController {
             self.layout.content_total_width,
             self.layout.content_viewport.width,
         );
+        if (self.sidebar_scroll.offset() - prev_sidebar).abs() > 0.5
+            || (self.content_scroll.offset() - prev_content).abs() > 0.5
+            || (self.miller_scroll_x.offset() - prev_miller_x).abs() > 0.5
+        {
+            self.layout = FinderLayout::compute(
+                &self.model,
+                self.viewport_width,
+                self.viewport_height,
+                self.dpi_scale,
+                self.sidebar_scroll.offset(),
+                self.content_scroll.offset(),
+                self.miller_scroll_x.offset(),
+            );
+            self.layout.chrome.maximized = self.chrome.maximized;
+        }
+        if let Some(start) = t0 {
+            self.layout_samples_us
+                .push(start.elapsed().as_micros() as u64);
+        }
     }
 
     /// Updates window maximized state so resize borders and the green traffic light glyph stay in sync.
@@ -1498,6 +1516,7 @@ impl FinderController {
                     return;
                 }
             }
+            return;
         }
 
         self.content_scroll.scroll_by(-delta_y * 68.0 * content_scale);
@@ -3753,6 +3772,100 @@ mod tests {
         assert_eq!(
             selected,
             vec![PathBuf::from(r"C:\Users\Deon\BigFolder\file_35.txt")]
+        );
+    }
+
+    #[test]
+    fn miller_inspector_resizes_on_window_resize_column_drag_and_scroll_clamp() {
+        let mut ctrl = sample_controller();
+        ctrl.model.config.view_mode = ViewMode::Columns;
+        ctrl.model.active_tab_mut().select_miller_entry(0, 1); // readme.md (file)
+        ctrl.handle_input(UiInput::Resized {
+            width: 900.0,
+            height: 520.0,
+            dpi_scale: 1.0,
+        });
+
+        let initial = ctrl.layout.miller_inspector.expect("inspector visible");
+        assert!((initial.rect.right() - ctrl.layout.content_viewport.right()).abs() <= 1.0);
+
+        // Resize window wider and taller -> inspector & preview grow immediately
+        ctrl.handle_input(UiInput::Resized {
+            width: 1500.0,
+            height: 860.0,
+            dpi_scale: 1.0,
+        });
+        let expanded = ctrl.layout.miller_inspector.expect("expanded inspector");
+        assert!(expanded.rect.width > initial.rect.width + 500.0);
+        assert!(expanded.preview_rect.width > initial.preview_rect.width);
+        assert!((expanded.rect.right() - ctrl.layout.content_viewport.right()).abs() <= 1.0);
+
+        // Drag Miller column divider wider -> inspector shrinks smoothly to stay flush
+        let div = ctrl.layout.miller_columns[0].divider_rect;
+        ctrl.handle_input(UiInput::PointerDown {
+            x: div.center_x(),
+            y: div.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        ctrl.handle_input(UiInput::PointerMove {
+            x: div.center_x() + 90.0,
+            y: div.center_y(),
+            mods: Modifiers::default(),
+        });
+        ctrl.handle_input(UiInput::PointerUp {
+            x: div.center_x() + 90.0,
+            y: div.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let after_drag = ctrl.layout.miller_inspector.expect("post-drag inspector");
+        assert!(after_drag.rect.width < expanded.rect.width - 70.0);
+        assert!((after_drag.rect.right() - ctrl.layout.content_viewport.right()).abs() <= 1.0);
+
+        // Clicking inside inspector returns InspectorBackground and preserves selection
+        let hit = hit_test(&ctrl.layout, after_drag.rect.center_x(), after_drag.rect.center_y());
+        assert_eq!(hit, FinderHitTarget::InspectorBackground);
+        ctrl.handle_input(UiInput::PointerDown {
+            x: after_drag.rect.center_x(),
+            y: after_drag.rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.layout.miller_inspector.is_some());
+
+        // Vertical wheel over inspector stays 0% GPU idle (does not wake unused content_scroll)
+        ctrl.handle_input(UiInput::Wheel {
+            x: after_drag.rect.center_x(),
+            y: after_drag.rect.center_y(),
+            delta_x: 0.0,
+            delta_y: -1.0,
+            mods: Modifiers::default(),
+        });
+        assert!(!ctrl.is_animating(), "wheel over miller inspector must stay idle");
+
+        // Shrink window so horizontal scroll activates, scroll right, then widen again ->
+        // scroll clamps to 0 and layout immediately aligns flush on the resize frame.
+        ctrl.handle_input(UiInput::Resized {
+            width: 560.0,
+            height: 500.0,
+            dpi_scale: 1.0,
+        });
+        assert!(ctrl.miller_scroll_x.max_offset > 0.0);
+        ctrl.miller_scroll_x.jump_to(ctrl.miller_scroll_x.max_offset);
+        ctrl.recompute_layout();
+        assert!(ctrl.miller_scroll_x.offset() > 0.0);
+
+        ctrl.handle_input(UiInput::Resized {
+            width: 1400.0,
+            height: 760.0,
+            dpi_scale: 1.0,
+        });
+        assert!(ctrl.miller_scroll_x.offset().abs() < 0.5);
+        let final_insp = ctrl.layout.miller_inspector.expect("final inspector");
+        assert!(
+            (final_insp.rect.right() - ctrl.layout.content_viewport.right()).abs() <= 1.0,
+            "inspector must snap flush to right edge immediately after scroll clamp on resize"
         );
     }
 }

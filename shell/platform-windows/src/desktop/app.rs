@@ -25,7 +25,7 @@ use shell_core::{
 };
 use shell_ipc::{DesktopMessage, FinderMessage};
 use shell_ports::{FilesystemPort, FontSourcePort, PortError};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
@@ -46,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::explorer_icons::ExplorerIconsHidden;
 use super::files::{Files, News, Teller};
+use super::frames::Frames;
 use super::keep_alive::ShellHold;
 use super::surface::Surface;
 use super::window::{self, DesktopWindow, WM_APP_JOBS, WM_APP_NEWS};
@@ -59,7 +60,7 @@ use crate::finder_fonts::Win32FontSource;
 use crate::app_window::windows_apps_use_dark_theme;
 use crate::finder_fs::{Win32DirWatcher, Win32Filesystem, local_utc_offset_secs};
 use crate::finder_ipc::DesktopIpcServer;
-use crate::finder_window::{MenuCapture, start_menu_capture};
+use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
 use crate::glass_menu::{AnchorPlacement, GlassBackdropContext, show_glass_menu};
 use crate::ole_drag::{OleInitGuard, start_ole_drag_dressed};
 use crate::single_instance::SingleInstanceGuard;
@@ -78,6 +79,8 @@ pub(super) enum Input {
     /// Whether a window of the desktop got the keyboard, and the window on the other side.
     Active(bool, isize),
     News,
+    /// The display refreshed, and something moves.
+    Frame,
     Timer(usize),
     DisplaysChanged,
     SettingsChanged,
@@ -385,9 +388,11 @@ struct App {
     places_path: PathBuf,
     windows: Vec<DesktopWindow>,
     surfaces: Vec<Option<Surface>>,
+    frames: Frames,
     gpu: Option<std::sync::Arc<DCompContext>>,
-    /// What the menus' glass sees what is behind through, as Finder's.
-    menu_capture: MenuCapture,
+    /// What the menus' glass sees what is behind through, as Finder's. It takes 50 MB, and there is
+    /// none until the first menu.
+    menu_capture: Option<MenuCapture>,
     hidden: Option<ExplorerIconsHidden>,
     captured: bool,
     /// The display of the last press.
@@ -454,6 +459,11 @@ impl App {
                 }
             }
             Input::News => return self.hear(),
+            Input::Frame => {
+                let dt = self.frames.next();
+                self.ui.tick(dt);
+                Vec::new()
+            }
             Input::Timer(which) => return self.timer(which),
             Input::DisplaysChanged => {
                 self.set_timer(TIMER_DISPLAYS, 120);
@@ -464,7 +474,7 @@ impl App {
                 self.set_timer(TIMER_DISPLAYS, 120);
                 self.read_theme();
                 // And another wallpaper, which the glass of the menus shows.
-                if let Some(Some(capture)) = self.menu_capture.get() {
+                if let Some(Some(capture)) = self.menu_capture.as_ref().and_then(|made| made.get()) {
                     capture.request_wallpaper_refresh();
                 }
                 Vec::new()
@@ -842,7 +852,7 @@ impl App {
             theme: DockTheme::from_mode(self.appearance.glass_mode(self.os_dark))
                 .with_appearance(self.appearance, self.os_dark),
             gpu: self.gpu.clone(),
-            capture: self.menu_capture.get().cloned().flatten(),
+            capture: self.start_menu_capture().and_then(|made| wait_for_menu_capture(&made)),
             programs,
             chosen: self.ui.chosen.clone(),
         })
@@ -1035,8 +1045,21 @@ impl App {
         self.set_timer(TIMER_DAY, ms_to_midnight(self.ui.today));
     }
 
+    /// Has frames follow for as long as something moves.
+    fn pace(&mut self) {
+        let mut place: Option<ScreenRect> = None;
+        for display in self.ui.moving_displays() {
+            if let Some(rect) = self.windows.get(display).map(|window| window.rect) {
+                // On two displays at once it goes by no single one's refresh.
+                place = Some(place.map_or(rect, |_| ScreenRect::new(0, 0, 0, 0)));
+            }
+        }
+        self.frames.follow(place);
+    }
+
     /// Draws what changed, and nothing when nothing did.
     fn draw(&mut self) {
+        self.pace();
         if (0..self.windows.len()).all(|display| !self.ui.take_dirty(display)) {
             return;
         }
@@ -1061,8 +1084,17 @@ impl App {
         self.surfaces.iter_mut().for_each(|surface| *surface = None);
         self.scene.forget_frames();
         self.gpu = DCompContext::new().map(std::sync::Arc::new);
-        self.menu_capture = self.gpu.as_deref().map(start_menu_capture).unwrap_or_default();
+        if self.menu_capture.take().is_some() {
+            self.start_menu_capture();
+        }
         self.ui.draw_all();
+    }
+
+    fn start_menu_capture(&mut self) -> Option<MenuCapture> {
+        if self.menu_capture.is_none() {
+            self.menu_capture = self.gpu.as_deref().map(start_menu_capture);
+        }
+        self.menu_capture.clone()
     }
 
     fn send_frames(&mut self) -> bool {
@@ -1161,6 +1193,7 @@ fn follow_parent(pid: u32) {
             unsafe {
                 if let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
                     WaitForSingleObject(parent, INFINITE);
+                    let _ = CloseHandle(parent);
                 }
                 let _ = PostMessageW(
                     Some(HWND(hub as *mut std::ffi::c_void)),
@@ -1269,6 +1302,8 @@ pub fn run_desktop_app() -> Result<(), PortError> {
     let os_dark = windows_apps_use_dark_theme();
     let fonts = Win32FontSource.load_ui_fonts();
     let gpu = DCompContext::new().map(std::sync::Arc::new);
+    // What the driver makes of the glass it keeps, and the first menu would wait for that.
+    crate::glass_menu::prewarm_shader();
     let app = App {
         ui: DesktopUi::new(
             TextEngine::from_system_fonts(&fonts),
@@ -1286,7 +1321,7 @@ pub fn run_desktop_app() -> Result<(), PortError> {
         places_path,
         windows: Vec::new(),
         surfaces: Vec::new(),
-        menu_capture: gpu.as_deref().map(start_menu_capture).unwrap_or_default(),
+        menu_capture: None,
         gpu,
         hidden: None,
         captured: false,
@@ -1298,6 +1333,7 @@ pub fn run_desktop_app() -> Result<(), PortError> {
         stack_checks: 0,
         icon_tries: 0,
         gpu_tries: 0,
+        frames: Frames::new(hub),
         options,
     };
     // Disks first: they take the first places.

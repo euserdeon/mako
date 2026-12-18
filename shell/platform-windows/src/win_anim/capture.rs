@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
@@ -52,7 +53,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
@@ -205,12 +206,29 @@ impl SnapshotCache {
     }
 }
 
+/// Something of a capture on its way from one thread to another.
+pub(crate) struct Elsewhere<T>(T);
+
+// SAFETY: Made only in `PendingWgcSession::start_apart`, of the WinRT device and of the session of a
+// window, which are free-threaded and belong to no apartment; that session has no `HostOnScreen`.
+// One thread at a time has it.
+unsafe impl<T> Send for Elsewhere<T> {}
+
+impl<T> Elsewhere<T> {
+    pub(crate) fn here(self) -> T {
+        self.0
+    }
+}
+
 /// Active one-shot WGC capture session running asynchronously until 1 frame arrives.
 ///
 /// SAFETY INVARIANT (B4): `FrameArrived` runs on the WinRT threadpool and ONLY sets
 /// `ready: AtomicBool` + signals `WakeEvent`. All D3D11/FramePool calls happen exclusively
-/// on the `mako-win-anim` STA thread.
+/// on the `mako-win-anim` STA thread, but for starting (`start_apart`) and closing (`close_apart`)
+/// the capture of a window.
 pub(crate) struct PendingWgcSession {
+    /// The window it is of, or 0 for something of Mako's own.
+    window: isize,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
@@ -229,7 +247,9 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        Self::start_for_item(winrt_device, &item, 1, wake)
+        let mut session = Self::start_for_item(winrt_device, &item, 1, wake)?;
+        session.window = hwnd.0 as isize;
+        Ok(session)
     }
 
     /// Of a window whose frame is taken with `take_settled_frame`: with room for one buffer only,
@@ -240,7 +260,31 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        Self::start_for_item(winrt_device, &item, 2, wake)
+        let mut session = Self::start_for_item(winrt_device, &item, 2, wake)?;
+        session.window = hwnd.0 as isize;
+        Ok(session)
+    }
+
+    /// The same made on a thread of its own, for a window animated meanwhile: it takes as long as
+    /// some frames do. `wake` is signalled once there is an answer.
+    pub(crate) fn start_apart(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> Receiver<Option<Elsewhere<Self>>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (raw, wake) = (hwnd.0 as isize, Arc::clone(wake));
+        let device = Elsewhere(winrt_device.clone());
+        let start = move || {
+            // No apartment of its own, as in `close_apart`.
+            let hwnd = HWND(raw as *mut c_void);
+            let session = Self::start_for_settling_window(&device.here(), hwnd, &wake);
+            let _ = answer.send(session.ok().map(Elsewhere));
+            wake.signal();
+        };
+        // With no thread to be had there is no answer either, which is told at once.
+        let _ = std::thread::Builder::new().name("mako-capture-start".into()).spawn(start);
+        answered
     }
 
     pub(crate) fn start_for_visual(
@@ -293,6 +337,7 @@ impl PendingWgcSession {
             started_at: Instant::now(),
             held: std::cell::RefCell::new(None),
             _host: None,
+            window: 0,
         })
     }
 
@@ -330,9 +375,34 @@ impl Drop for PendingWgcSession {
         if let Some(frame) = self.held.get_mut().take() {
             let _ = frame.Close();
         }
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if self.window == 0 {
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        } else {
+            close_apart(self.window, &self.session, &self.pool);
+        }
     }
+}
+
+/// How long after a window is gone its capture is closed.
+const GONE_WINDOW_SETTLE: Duration = Duration::from_millis(400);
+
+/// Closes a window's capture on a thread of its own. Windows may take seconds over it, and when
+/// the window was destroyed a moment before it may never come back from it: the animations, and
+/// every click in the Dock that goes through them, must not wait for that.
+fn close_apart(window: isize, session: &GraphicsCaptureSession, pool: &Direct3D11CaptureFramePool) {
+    let (session, pool) = (session.clone(), pool.clone());
+    let close = move || {
+        // No apartment of its own: these belong to none, and the process always has one to use.
+        // SAFETY: Read-only window state query.
+        if !unsafe { IsWindow(Some(HWND(window as *mut c_void))) }.as_bool() {
+            std::thread::sleep(GONE_WINDOW_SETTLE);
+        }
+        let _ = session.Close();
+        let _ = pool.Close();
+    };
+    // With no thread to be had they are let go of as they are, which ends them as well.
+    let _ = std::thread::Builder::new().name("mako-capture-close".into()).spawn(close);
 }
 
 /// What a live capture last saw of its window, and where the window was then (its rect and its
@@ -692,8 +762,7 @@ impl Drop for LiveWindowCapture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
         self.let_go();
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        close_apart(self.hwnd, &self.session, &self.pool);
     }
 }
 
@@ -923,6 +992,89 @@ impl CoverageProbe {
             Some(drawn as f32 / (w * h) as f32)
         }
     }
+}
+
+/// Width and height, at most, of the small version of a picture that [`picture_detail`] looks at.
+const DETAIL_SIZE: u32 = 64;
+/// How far two neighbouring points of it are apart, of 255, to count as something drawn.
+const DETAIL_STEP: u8 = 4;
+
+/// How much of a picture has something drawn on it, from 0 (one flat colour) to 1, judged by a
+/// version of it small enough to read back at once. `None` when it has no such version.
+fn picture_detail(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    picture: &GpuTexture,
+) -> Option<f32> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Read-only D3D11 texture descriptor query.
+    unsafe { picture._texture.GetDesc(&mut desc) };
+    let level = (0..desc.MipLevels)
+        .find(|level| (desc.Width.max(desc.Height) >> level) <= DETAIL_SIZE)?;
+    let (w, h) = ((desc.Width >> level).max(1), (desc.Height >> level).max(1));
+    let small = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+        ..desc
+    };
+    let mut staging = None;
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    // SAFETY: Copies one whole level into a texture of its size, and reads its rows in bounds.
+    unsafe {
+        device.CreateTexture2D(&small, None, Some(&mut staging)).ok()?;
+        let staging = staging?;
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &picture._texture, level, None);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+        for row in 0..h as usize {
+            let line = std::slice::from_raw_parts(
+                mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
+                w as usize * 4,
+            );
+            pixels.extend_from_slice(line.as_chunks::<4>().0);
+        }
+        context.Unmap(&staging, 0);
+    }
+    Some(detail_of(&pixels, w as usize))
+}
+
+/// The share of points that differ from the one to their right or below, leaving out the rim,
+/// where a window has its border and round corners with nothing drawn in it too.
+fn detail_of(pixels: &[[u8; 4]], width: usize) -> f32 {
+    let height = pixels.len().checked_div(width).unwrap_or(0);
+    if width < 4 || height < 4 {
+        return 0.0;
+    }
+    let apart = |a: usize, b: usize| {
+        pixels[a][..3].iter().zip(&pixels[b][..3]).any(|(a, b)| a.abs_diff(*b) >= DETAIL_STEP)
+    };
+    let inner = (1..height - 2).flat_map(|y| (1..width - 2).map(move |x| y * width + x));
+    let drawn = inner.filter(|&at| apart(at, at + 1) || apart(at, at + width)).count();
+    drawn as f32 / ((width - 3) * (height - 3)) as f32
+}
+
+/// Whether a frame with `fresh` detail is of a window that has not drawn what its `picture` from
+/// before has. One that is as plain as it was is not.
+fn is_blank_beside(fresh: f32, picture: f32) -> bool {
+    picture >= 0.04 && fresh < picture * 0.25
+}
+
+/// Whether `fresh`, a window as it is now, has next to nothing of what `before` has.
+pub(crate) fn shows_nothing_of(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    fresh: &GpuTexture,
+    before: &GpuTexture,
+) -> bool {
+    let detail = |picture| picture_detail(device, context, picture);
+    detail(fresh)
+        .zip(detail(before))
+        .is_some_and(|(fresh, before)| is_blank_beside(fresh, before))
 }
 
 pub(crate) fn copy_window_frame_to_gpu(
@@ -1858,6 +2010,54 @@ mod tests {
         // Legitimate maximized window with Win11 invisible resize border still crops cleanly.
         let max_box = compute_window_crop_box(1936, 1056, 1936, 1056, max_win, max_ext).unwrap();
         assert_eq!((max_box.left, max_box.top, max_box.right, max_box.bottom), (8, 8, 1928, 1048));
+    }
+
+    #[test]
+    fn a_window_with_only_its_background_is_told_from_one_that_is_drawn() {
+        let Some((device, context)) = crate::dcomp::DCompContext::create_hardware(None) else {
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let picture = |pixel: &dyn Fn(u32, u32) -> u32| {
+            let pixels: Vec<u32> = (0..w * h).map(|i| pixel(i % w, i / w)).collect();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 0,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                ..Default::default()
+            };
+            let (mut tex, mut srv) = (None, None);
+            // SAFETY: A texture of the test's own, filled from a buffer of its size.
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut tex)).expect("texture");
+                let tex: ID3D11Texture2D = tex.unwrap();
+                device.CreateShaderResourceView(&tex, None, Some(&mut srv)).expect("view");
+                let srv = srv.unwrap();
+                context.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), w * 4, 0);
+                context.GenerateMips(&srv);
+                GpuTexture { _texture: tex, srv, bytes: 0 }
+            }
+        };
+        let detail = |p: &GpuTexture| picture_detail(&device, &context, p).expect("detail");
+        let page = detail(&picture(&|x, y| if (x / 40 + y / 40) % 2 == 0 { 0xFF20_2020 } else { 0xFFC0_B0A0 }));
+        // A border and nothing else.
+        let rim = |x, y| x == 0 || y == 0 || x == w - 1 || y == h - 1;
+        let empty = detail(&picture(&|x, y| if rim(x, y) { 0xFFFF_FFFF } else { 0xFF40_4040 }));
+        // Its toolbar drawn, and the page not.
+        let toolbar = detail(&picture(&|x, y| if y < 60 && x / 40 % 2 == 0 { 0xFFC0_B0A0 } else { 0xFF20_2020 }));
+        assert_eq!(empty, 0.0);
+        assert!(page > 0.5, "{page}");
+        assert!(is_blank_beside(empty, page));
+        assert!(is_blank_beside(toolbar, page), "{toolbar} of {page}");
+        assert!(!is_blank_beside(page, page));
+        assert!(!is_blank_beside(page * 0.6, page), "it changed while it was away");
+        assert!(!is_blank_beside(empty, empty), "an empty document is as it was");
     }
 
     #[test]

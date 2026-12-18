@@ -5,6 +5,7 @@ mod app;
 mod drop_target;
 mod explorer_icons;
 mod files;
+mod frames;
 mod keep_alive;
 mod quick_look;
 mod service;

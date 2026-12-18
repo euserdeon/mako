@@ -208,28 +208,28 @@ impl Scene {
         &mut self,
         canvas: &mut Canvas<'_>,
         item: &DesktopItem,
-        rect: RectF,
+        // Where it goes, how large one of Mako's own is drawn for that, and whether it moves.
+        (rect, size, moving): (RectF, u32, bool),
         preview: bool,
         look: &Look,
         alpha: f32,
     ) {
         let entry = &item.entry;
-        let size = (rect.width.round() as u32).clamp(14, 256);
         if item.is_folder() {
             let folder = self
                 .atlas
                 .folder_icon(entry.folder_glyph, size, &look.theme);
-            canvas.blit_bitmap(folder, rect, alpha);
+            blit(canvas, folder, rect, alpha, moving);
             return;
         }
         if let Some((key, _)) = need_of(item, preview)
             && let Some(icon) = self.icons.get(&key)
         {
-            canvas.blit_bitmap(&icon.bitmap, rect, alpha);
+            blit(canvas, &icon.bitmap, rect, alpha, moving);
             return;
         }
         let own = self.atlas.file_icon(entry.kind, &entry.extension, size);
-        canvas.blit_bitmap(own, rect, alpha);
+        blit(canvas, own, rect, alpha, moving);
     }
 
     // Names.
@@ -367,6 +367,7 @@ impl Scene {
         (&node.key, &parts.lines.lines, look.accent, look.dark).hash(&mut hasher);
         (parts.icon.x.to_bits(), parts.icon.y.to_bits()).hash(&mut hasher);
         (parts.icon.width.to_bits(), ui.prefs.text_size.to_bits()).hash(&mut hasher);
+        (parts.label.x.to_bits(), parts.label.y.to_bits(), parts.moving).hash(&mut hasher);
         (
             ui.chosen.contains(&node.key),
             ui.active,
@@ -419,7 +420,8 @@ impl Scene {
             .renaming
             .as_ref()
             .is_some_and(|renaming| renaming.key == node.key);
-        let icon = snap_rect(scaled(parts.icon, scale));
+        let icon = scaled(parts.icon, scale);
+        let icon = if parts.moving { icon } else { snap_rect(icon) };
         if chosen {
             let around = inflate(icon, (ICON_PAD * scale).round());
             let radius = CHOSEN_RADIUS * scale;
@@ -434,11 +436,12 @@ impl Scene {
                 } else {
                     1.0
                 };
-                self.paint_icon(canvas, item, icon, ui.prefs.icon_preview, look, alpha);
+                let place = (icon, drawn_size(icon, parts.moving), parts.moving);
+                self.paint_icon(canvas, item, place, ui.prefs.icon_preview, look, alpha);
             }
             NodeKind::Stack { .. } => {
-                let pile = self.pile(ui, node, icon.width as u32, look);
-                canvas.blit_bitmap(pile, icon, 1.0);
+                let pile = self.pile(ui, node, drawn_size(icon, parts.moving), look);
+                blit(canvas, pile, icon, 1.0, parts.moving);
             }
         }
         if renaming {
@@ -479,11 +482,8 @@ impl Scene {
         let size_px = (ui.prefs.text_size * scale).max(8.0);
         for (text, rect) in parts.lines.lines.iter().zip(&boxes) {
             let stamp = self.stamp(&mut ui.labels, text, size_px, ink, !chosen, scale);
-            let at = (
-                (rect.x + PILL_PAD * scale).round(),
-                (rect.center_y() - size_px * 0.5).round(),
-            );
-            put(canvas, stamp, at);
+            let at = (rect.x + PILL_PAD * scale, rect.center_y() - size_px * 0.5);
+            put(canvas, stamp, at, parts.moving);
         }
         if let Some(info) = ui.info_of(node) {
             let size_px = ((ui.prefs.text_size - 1.0) * scale).max(8.0);
@@ -495,11 +495,8 @@ impl Scene {
                 parts.label.center_x() - wide * 0.5
             };
             let stamp = self.stamp(&mut ui.labels, &info, size_px, 0xFF_FFFFFF, true, scale);
-            let at = (
-                (x * scale).round(),
-                (under * scale - size_px * 0.5).round(),
-            );
-            put(canvas, stamp, at);
+            let at = (x * scale, under * scale - size_px * 0.5);
+            put(canvas, stamp, at, parts.moving);
         }
         if let NodeKind::Item(at) = &node.kind
             && let Some(first) = boxes.first()
@@ -563,7 +560,7 @@ impl Scene {
             self.paint_icon(
                 &mut canvas,
                 &ui.items[at],
-                RectF::new(0.0, 0.0, full, full),
+                (RectF::new(0.0, 0.0, full, full), size.max(14), false),
                 ui.prefs.icon_preview,
                 look,
                 1.0,
@@ -662,7 +659,7 @@ fn nodes_where(ui: &mut DesktopUi, wanted: impl Fn(&Node, &DesktopUi) -> bool) -
     nodes
         .into_iter()
         .map(|node| {
-            let parts = ui.parts(&node);
+            let parts = ui.parts_shown(&node);
             (node, parts)
         })
         .collect()
@@ -747,6 +744,7 @@ fn moved_parts(parts: &Parts, by: (f32, f32)) -> Parts {
         label: moved(parts.label),
         all: moved(parts.all),
         lines: parts.lines.clone(),
+        moving: parts.moving,
     }
 }
 
@@ -896,14 +894,33 @@ fn faded(premul: u32, by: f32) -> u32 {
     (of(24) << 24) | (of(16) << 16) | (of(8) << 8) | of(0)
 }
 
-fn put(canvas: &mut Canvas<'_>, stamp: &Stamp, at: (f32, f32)) {
+/// At rest a text starts on a whole pixel, and is sharp. While it moves it goes between them too:
+/// from one to the next it would tremble.
+fn put(canvas: &mut Canvas<'_>, stamp: &Stamp, at: (f32, f32), moving: bool) {
+    let at = if moving { at } else { (at.0.round(), at.1.round()) };
     let rect = RectF::new(
         at.0 - stamp.reach as f32,
         at.1 - stamp.reach as f32,
         stamp.bitmap.width as f32,
         stamp.bitmap.height as f32,
     );
-    canvas.blit_bitmap(&stamp.bitmap, rect, 1.0);
+    blit(canvas, &stamp.bitmap, rect, 1.0, moving);
+}
+
+fn blit(canvas: &mut Canvas<'_>, bitmap: &IconBitmap, rect: RectF, alpha: f32, moving: bool) {
+    if moving {
+        canvas.blit_bitmap_between(bitmap, rect, alpha);
+    } else {
+        canvas.blit_bitmap(bitmap, rect, alpha);
+    }
+}
+
+/// The size in pixels Mako's own icons are drawn at to be shown in `icon`. While that changes they
+/// are drawn a little larger and shrunk: anew for every frame, they would change shape on the way.
+fn drawn_size(icon: RectF, moving: bool) -> u32 {
+    let size = icon.width.round() as u32;
+    let size = if moving { size.next_multiple_of(16) } else { size };
+    size.clamp(14, 256)
 }
 
 /// A line of text, and under it the two shadows of the Finder's: a tight one that keeps the

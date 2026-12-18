@@ -16,7 +16,9 @@
 //! nothing moving the thread sleeps.
 
 mod along;
+mod bare;
 mod dress;
+mod home;
 mod items;
 mod known;
 mod paint;
@@ -25,6 +27,7 @@ mod probe;
 mod read;
 mod strip;
 mod surface;
+mod under;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -36,9 +39,13 @@ use std::time::{Duration, Instant};
 use mako_chrome::TrafficLightRasterCache;
 use shell_core::tiling::TileHistory;
 use shell_core::{AccentColor, AppExe, WindowButtonsPreferences, WindowId};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
+    GetCurrentThreadId, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
+    TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
@@ -58,7 +65,7 @@ use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
-use self::surface::{Seen, Surface, take_seen};
+use self::surface::{Seen, Sink, Surface};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::msg_wait::join_answering_messages;
 use crate::tracker::window_exe_path;
@@ -76,6 +83,12 @@ const MOST_READS: u8 = 14;
 const TABS_SETTLE_MS: u64 = 1200;
 /// How many apps' bars are remembered.
 const MOST_KNOWN: usize = 48;
+/// How soon a bar with something over it is looked at again, and at most how often in a row with
+/// nothing new: a palette goes after a while, but what covers the bar may also be there to stay, and
+/// each look has the app draw itself once more.
+const COVERED_LOOK: Duration = Duration::from_millis(220);
+const COVERED_LOOK_LATE: Duration = Duration::from_millis(1500);
+const MOST_COVERED_LOOKS: u32 = 30;
 /// The least between two questions about the text cursor of one app.
 const CARET_EVERY: Duration = Duration::from_millis(250);
 
@@ -269,6 +282,40 @@ unsafe extern "system" fn heard(
     });
 }
 
+/// Wakes a thread after half a millisecond, where the usual waits are as long as a frame.
+struct Pace(HANDLE);
+
+impl Pace {
+    fn new() -> Option<Self> {
+        let flags = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+        // SAFETY: A timer of our own, closed when dropped.
+        unsafe { CreateWaitableTimerExW(None, None, flags, TIMER_ALL_ACCESS.0) }.ok().map(Self)
+    }
+
+    fn next(&self) -> Option<HANDLE> {
+        // In tenths of microseconds, from now.
+        let soon = -5_000;
+        // SAFETY: Our own timer, and a time read during the call.
+        unsafe { SetWaitableTimer(self.0, &raw const soon, 0, None, None, false) }.ok()?;
+        Some(self.0)
+    }
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        // SAFETY: Our own timer.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// What was told of a window: it has another place, its text cursor has, or the user took hold of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Did {
+    Move,
+    Caret,
+    Grab,
+}
+
 struct Hooks(Vec<HWINEVENTHOOK>);
 
 impl Hooks {
@@ -317,6 +364,8 @@ enum Task {
     Order,
     OrderLate,
     Renew,
+    /// The app has caught up with the size its window was given.
+    Still,
     /// Takes the strip back once a gesture given to the app is over.
     TakeBack,
     Tip,
@@ -348,6 +397,13 @@ struct Strips {
     opened: Opened,
     glow: Option<Surface>,
     lit: Option<(HWND, Item)>,
+    /// Apps, and kinds of window of theirs, whose buttons did not go as Windows was to take them.
+    draw_their_own: Vec<(AppExe, String)>,
+    /// Where what happens to their windows is found, and the one that has the pointer captured.
+    sink: Sink,
+    captured: Option<HWND>,
+    /// The app that was last told where the pointer is, over the piece that moved.
+    given: Option<HWND>,
     tip: Option<Surface>,
     preview: Option<Surface>,
     displays: Vec<MonitorEntry>,
@@ -386,6 +442,10 @@ impl Strips {
             opened: Opened::default(),
             glow: None,
             lit: None,
+            draw_their_own: Vec::new(),
+            sink: Sink::new(),
+            captured: None,
+            given: None,
             tip: None,
             preview: None,
             displays: all_monitors_metrics(),
@@ -401,17 +461,16 @@ impl Strips {
     }
 
     fn run(mut self, words: &Receiver<Word>) {
-        // The window, and whether it is its text cursor that moved.
-        let moved: Arc<Mutex<Vec<(isize, bool)>>> = Arc::default();
+        let moved: Arc<Mutex<Vec<(isize, Did)>>> = Arc::default();
         let _moves = {
             let (moved, thread) = (Arc::clone(&moved), self.line.thread);
             WindowMoves::watch(move |what| {
                 let what = match what {
                     WindowMove::Moved(hwnd) | WindowMove::DragEnded(hwnd) => {
-                        (hwnd.0 as isize, false)
+                        (hwnd.0 as isize, Did::Move)
                     }
-                    WindowMove::Caret(hwnd) => (hwnd.0 as isize, true),
-                    WindowMove::DragStarted(_) => return,
+                    WindowMove::Caret(hwnd) => (hwnd.0 as isize, Did::Caret),
+                    WindowMove::DragStarted(hwnd) => (hwnd.0 as isize, Did::Grab),
                 };
                 let Ok(mut moved) = moved.lock() else {
                     return;
@@ -427,12 +486,24 @@ impl Strips {
             })
         };
         let _hooks = Hooks::listen();
+        // It has a frame at most to go after a window that moves, and does next to nothing else.
+        // SAFETY: This very thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        self.sink.use_here();
         self.look_around();
 
+        let pace = Pace::new();
         loop {
             let wait = self.wait();
-            // SAFETY: Waits for messages only.
-            unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            // A window that is dragged is looked for all the time: Windows tells of each step some
+            // milliseconds late, and a frame has few.
+            let chased = self.strips.iter().any(Strip::is_dragged);
+            let turn = pace.as_ref().filter(|_| chased).and_then(Pace::next);
+            // SAFETY: Waits for messages, and for a timer of ours.
+            unsafe {
+                let turn = turn.as_ref().map(std::slice::from_ref);
+                MsgWaitForMultipleObjectsEx(turn, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
             let mut msg = MSG::default();
             // SAFETY: The usual pump of this thread.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -454,14 +525,20 @@ impl Strips {
                 self.notice(event);
             }
             let went = moved.lock().map(|mut moved| std::mem::take(&mut *moved));
-            for (raw, caret) in went.unwrap_or_default() {
-                if caret {
-                    self.caret_moved(window(raw));
-                } else {
-                    self.follow(window(raw));
+            for (raw, did) in went.unwrap_or_default() {
+                match did {
+                    Did::Move => self.follow(window(raw)),
+                    Did::Caret => self.caret_moved(window(raw)),
+                    Did::Grab => self.grabbed(window(raw)),
                 }
             }
-            for seen in take_seen() {
+            for index in 0..self.strips.len() {
+                let strip = &self.strips[index];
+                if strip.is_dragged() && strip.is_elsewhere() {
+                    self.follow(strip.target);
+                }
+            }
+            for seen in self.sink.take() {
                 match seen {
                     Seen::Pointer(pointer) => self.pointer(pointer),
                     Seen::Look => self.look_changed(),
@@ -479,12 +556,15 @@ impl Strips {
         if self.strips.iter().any(moving) {
             return 0;
         }
+        // Less than a frame, for as long as a window is dragged and a moment after.
+        let most = if self.strips.iter().any(Strip::is_dragged) { 3 } else { u32::MAX };
         let now = Instant::now();
         self.due
             .iter()
             .map(|(at, ..)| at.saturating_duration_since(now).as_millis() as u32 + 1)
             .min()
             .unwrap_or(u32::MAX)
+            .min(most)
     }
 
     fn later(&mut self, hwnd: HWND, task: Task, after_ms: u64) {
@@ -500,9 +580,19 @@ impl Strips {
 
     // ---- Which windows ------------------------------------------------------------------
 
+    /// The windows that are there already. What they show is what they look like, however little it
+    /// is: nobody opened them just now.
     fn look_around(&mut self) {
         for hwnd in top_level_windows() {
+            let before = self.strips.len();
             self.consider(hwnd);
+            for strip in &mut self.strips[before..] {
+                strip.draws_late = is_away(hwnd);
+            }
+            // Mako was cut short before, and the marbles are not for this window any more.
+            if self.index(hwnd).is_none() {
+                bare::dress(hwnd);
+            }
         }
     }
 
@@ -513,7 +603,7 @@ impl Strips {
         if !app_of(hwnd).is_some_and(|app| wants(&self.preferences, app)) {
             return;
         }
-        if let Some(strip) = Strip::new(hwnd, window_pid(hwnd)) {
+        if let Some(strip) = Strip::new(hwnd, window_pid(hwnd), &self.sink) {
             self.strips.push(strip);
             let index = self.strips.len() - 1;
             self.show_as_known(index);
@@ -556,11 +646,15 @@ impl Strips {
             told: false,
             grips: Vec::new(),
             menu: known.menu,
+            pressed: paint::Pressed::default(),
+            bare: bare::is(strip.target),
+            stays_dressed: false,
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
         strip.looks = looks;
         strip.adopt(probe);
+        strip.guessed = true;
         strip.show_kept_look();
         strip.stack(true);
     }
@@ -585,6 +679,10 @@ impl Strips {
         let (Some(shown), Some(app)) = (&strip.shown, app_of(strip.target)) else {
             return;
         };
+        // It told before what it no longer does.
+        if strip.has_told && !shown.told {
+            return;
+        }
         let known = Known {
             app,
             class: class_name(strip.target),
@@ -644,12 +742,16 @@ impl Strips {
                     // It is only starting: what it shows now may not be all of it.
                     let strip = &mut self.strips[index];
                     strip.tries = 0;
+                    strip.draws_late = true;
                     strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
                 }
                 self.looked(window(raw), look);
             }
             Word::Looked(raw, None) => {
-                if let Some(index) = self.index(window(raw)) {
+                if !alive(window(raw)) {
+                    // Nothing told that it went.
+                    self.forget(window(raw));
+                } else if let Some(index) = self.index(window(raw)) {
                     self.strips[index].reading = false;
                 }
             }
@@ -715,11 +817,15 @@ impl Strips {
 
     fn read(&mut self, index: usize) {
         let strip = &mut self.strips[index];
-        // SAFETY: Plain reads.
-        let away =
-            unsafe { IsIconic(strip.target).as_bool() || !IsWindowVisible(strip.target).as_bool() };
+        let away = is_away(strip.target);
         if strip.reading || strip.aside != Aside::No || strip.menu.is_some() || away {
             return;
+        }
+        // Every look is a hundred questions and a picture, while the app has all it can do to keep
+        // up with the edge that is dragged. One that only starts is looked at once it is done.
+        if (strip.is_dragged() || strip.is_lifted()) && strip.shown.is_some() {
+            let hwnd = strip.target;
+            return self.later(hwnd, Task::Read, 60);
         }
         strip.reading = true;
         let (raw, shift, scale) = (strip.target.0 as isize, strip.shift, strip.scale);
@@ -729,13 +835,17 @@ impl Strips {
             height: shown.reading.height,
             across: shown.reading.across,
             tabs: shown.reading.tabs,
+            guessed: strip.guessed,
+            exact: !strip.guessed && shown.told && !shown.standard,
         });
+        let undress = !app_of(strip.target)
+            .is_some_and(|app| self.draw_their_own.contains(&(app, class_name(strip.target))));
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
             .name("mako-title-read".into())
             .spawn(move || {
                 let seen = wait_for(window(raw))
-                    .map(|busy| (look(window(raw), shift, scale, shown), busy));
+                    .map(|busy| (look(window(raw), shift, scale, shown, undress), busy));
                 line.say(Word::Looked(raw, seen));
             });
         if spawned.is_err() {
@@ -774,6 +884,9 @@ impl Strips {
         strip.stack(false);
         strip.tries = strip.tries.saturating_add(1);
         let tries = strip.tries;
+        if !matches!(look, Look::Covered(..)) {
+            strip.covered_looks = 0;
+        }
         let probe = match look {
             Look::Bar(probe) => Some(*probe),
             Look::Nothing => None,
@@ -787,9 +900,13 @@ impl Strips {
                 return;
             }
             Look::Covered(from, ink) => {
-                strip.make_way(from, ink);
-                // It may have been on its way there.
-                self.later(hwnd, Task::ReadLate, 220);
+                // It may have been on its way there, or goes again. Once it is left at that, the
+                // text cursor tells of it, the name of the window or the window itself.
+                let news = strip.make_way(from, ink);
+                strip.covered_looks = if news { 0 } else { strip.covered_looks.saturating_add(1) };
+                if let Some(wait) = look_under_cover(strip.covered_looks) {
+                    self.later(hwnd, Task::ReadLate, wait.as_millis() as u64);
+                }
                 return;
             }
         };
@@ -812,46 +929,39 @@ impl Strips {
             return;
         }
         let strip = &mut self.strips[index];
-        let like = |other: &Option<Probe>| {
-            other
-                .as_ref()
-                .is_some_and(|other| other.reading.same_shape(&probe.reading))
-        };
-        // An app that has not drawn its bar yet, where it is known what will be there.
-        if !strip.settled()
-            && probe.reading.is_blank()
-            && strip.shown.as_ref().is_some_and(|shown| !shown.reading.is_blank())
+        if probe.stays_dressed
+            && let Some(app) = app_of(strip.target)
         {
-            strip.pending = None;
-            return;
+            self.draw_their_own.push((app, class_name(strip.target)));
         }
-        // What Windows or the app itself says of the buttons needs no second look to be believed,
-        // and so the lights are there as soon as the window is.
-        let sure = strip.shown.is_none() && probe.told;
-        if like(&strip.shown) {
-            let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
-            let other_bar = was != probe.standard;
-            strip.refresh(probe);
-            strip.keep_look();
-            strip.keep_reflected();
-            if strip.settled() {
-                self.remember(index);
+        let late = strip.draws_late && !strip.settled();
+        let (shown, pending) = (strip.shown.as_ref(), strip.pending.as_ref());
+        match verdict(&probe, shown, pending, late, &mut strip.tries) {
+            Verdict::NotDrawn => strip.pending = None,
+            Verdict::Same => {
+                let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
+                let other_bar = was != probe.standard;
+                strip.refresh(probe);
+                strip.keep_look();
+                strip.keep_reflected();
+                if strip.settled() {
+                    self.remember(index);
+                }
+                if other_bar {
+                    self.later(hwnd, Task::Renew, 260);
+                }
             }
-            if other_bar {
+            Verdict::Show => {
+                strip.adopt(probe);
+                strip.stack(true);
+                self.unlight(hwnd);
                 self.later(hwnd, Task::Renew, 260);
             }
-        } else if sure || like(&strip.pending) {
-            strip.adopt(probe);
-            strip.stack(true);
-            self.unlight(hwnd);
-            self.later(hwnd, Task::Renew, 260);
-        } else {
-            strip.pending = Some(probe);
-            if tries < MOST_READS {
+            Verdict::LookAgain => {
+                strip.pending = Some(probe);
                 self.later(hwnd, Task::Read, 50);
-            } else {
-                strip.tries = 0;
             }
+            Verdict::GiveUp => strip.pending = Some(probe),
         }
     }
 
@@ -974,12 +1084,19 @@ impl Strips {
         for strip in &mut self.strips {
             let front = strip.in_front();
             if strip.chrome.on_focus_changed(front) {
+                if strip.back() {
+                    strip.place();
+                    strip.reflect(false);
+                }
                 strip.show_kept_look();
                 strip.retarget();
                 turned.push(strip.target);
             }
             strip.keep_reflected();
             strip.stack(false);
+            if strip.is_bare() && bare::came_back(strip.target) {
+                turned.push(strip.target);
+            }
         }
         // A bar has other colours in front and behind, and some fade from one to the other.
         for hwnd in turned {
@@ -1005,6 +1122,7 @@ impl Strips {
         self.show_if_known(index);
         let strip = &mut self.strips[index];
         // Back on the screen, an app may take long to draw itself.
+        strip.draws_late = true;
         strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
         if strip.place() {
             self.came_back(index);
@@ -1024,6 +1142,14 @@ impl Strips {
         self.later(hwnd, Task::ReadLate, 700);
     }
 
+    /// The user took hold of a window, which did not move yet.
+    fn grabbed(&mut self, hwnd: HWND) {
+        if let Some(index) = self.index(hwnd) {
+            self.strips[index].lift();
+            self.later(hwnd, Task::Still, 400);
+        }
+    }
+
     fn follow(&mut self, hwnd: HWND) {
         let Some(index) = self.index(hwnd) else {
             self.popup(hwnd);
@@ -1037,7 +1163,21 @@ impl Strips {
         let before = strip.frame;
         let back = strip.place();
         strip.keep_reflected();
-        if strip.rescale() {
+        if strip.is_dragged() && !back {
+            // Only its place counts until it rests. Then the rest of this comes, once.
+            strip.lift();
+            if strip.corners_changed() {
+                strip.repaint();
+                strip.place();
+            }
+            if strip.frame != before {
+                let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
+                self.later(hwnd, Task::Still, caught_up);
+                self.unlight(hwnd);
+            }
+            return;
+        }
+        if strip.rescale() || strip.is_bare() && bare::came_back(hwnd) {
             self.later(hwnd, Task::Read, 40);
             return;
         }
@@ -1054,6 +1194,8 @@ impl Strips {
             self.unlight(hwnd);
         }
         if (before.width, before.height) != (now.width, now.height) {
+            let caught_up = strip::CATCHES_UP.as_millis() as u64 + 20;
+            self.later(hwnd, Task::Still, caught_up);
             self.later(hwnd, Task::Read, 40);
             self.later(hwnd, Task::ReadLate, 900);
         } else if (before.x, before.y) != (now.x, now.y) {
@@ -1149,6 +1291,17 @@ impl Strips {
                 Task::Read | Task::ReadLate => self.read(index),
                 Task::OrderSoon | Task::Order | Task::OrderLate => {}
                 Task::Renew => self.strips[index].reflect(true),
+                Task::Still => {
+                    let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
+                    if held || !self.strips[index].came_to_rest() {
+                        self.later(hwnd, Task::Still, 120);
+                        continue;
+                    }
+                    self.follow(hwnd);
+                    // By then nothing of ours is inside of it.
+                    self.later(hwnd, Task::Read, 80);
+                    self.later(hwnd, Task::ReadLate, 600);
+                }
                 Task::TakeBack => self.take_back(hwnd),
                 Task::Tip => self.show_tip(),
                 Task::Caret => self.ask_caret(index),
@@ -1175,6 +1328,72 @@ impl Strips {
             let _ = unsafe { DwmFlush() };
         }
     }
+}
+
+/// What is done with a bar that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The app has not drawn it yet: what is known of it stays.
+    NotDrawn,
+    /// It has the shape of what is shown: only its colours may be others.
+    Same,
+    Show,
+    /// It is believed once the next look says the same.
+    LookAgain,
+    /// No two looks agree: it waits for the next change.
+    GiveUp,
+}
+
+/// `late` is whether the app may still be drawing its window, `tries` how many looks came to nothing
+/// so far.
+fn verdict(
+    probe: &Probe,
+    shown: Option<&Probe>,
+    pending: Option<&Probe>,
+    late: bool,
+    tries: &mut u8,
+) -> Verdict {
+    let like = |other: &Probe| other.reading.same_shape(&probe.reading);
+    if late
+        && probe.reading.is_blank()
+        && shown.is_some_and(|shown| !shown.reading.is_blank())
+    {
+        // Waiting for the app is no failed try: there have to be some left for when it counts.
+        *tries = 0;
+        return Verdict::NotDrawn;
+    }
+    if shown.is_some_and(like) {
+        return Verdict::Same;
+    }
+    // An app that told where its buttons are and no longer does is closing, or has no time: they
+    // are still there.
+    let less = shown.is_some_and(|shown| shown.told) && !probe.told;
+    // What Windows or the app itself says of the buttons needs no second look to be believed, and
+    // so the lights are there as soon as the window is.
+    // That goes for a window that has those of the last one so far, too.
+    if (shown.is_none_or(|shown| !shown.told) && probe.told)
+        || (pending.is_some_and(like) && !less)
+    {
+        return Verdict::Show;
+    }
+    if *tries < MOST_READS {
+        return Verdict::LookAgain;
+    }
+    *tries = 0;
+    Verdict::GiveUp
+}
+
+/// The wait before the next look at a bar with something over it, after `looks` in a row that found
+/// it as it was: ever longer, and none in the end.
+fn look_under_cover(looks: u32) -> Option<Duration> {
+    let longer = COVERED_LOOK * 2u32.pow(looks.min(8));
+    (looks < MOST_COVERED_LOOKS).then(|| longer.min(COVERED_LOOK_LATE))
+}
+
+/// Whether nothing of the window is on the screen: there is nothing to look at.
+fn is_away(hwnd: HWND) -> bool {
+    // SAFETY: Plain reads.
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
 }
 
 /// Whether the windows of `app` get the lights.
@@ -1252,8 +1471,68 @@ mod tests {
         assert!(!wants(&preferences, app("code.exe")));
     }
 
+    fn bar(height: i32, blank: bool) -> Probe {
+        let ink = vec![0xFF20_2124; height as usize];
+        let sizes = (900, height, height / 2, 755);
+        Probe {
+            frame: shell_core::ScreenRect::new(0, 0, 900, 500),
+            reading: read::Reading::kept(sizes, read::Room::Free, false, blank, ink.clone(), ink.clone(), ink),
+            standard: false,
+            told: true,
+            grips: Vec::new(),
+            menu: false,
+            pressed: paint::Pressed::default(),
+            bare: false,
+            stays_dressed: false,
+        }
+    }
+
+    #[test]
+    fn a_window_that_was_there_before_mako_is_shown_as_it_is() {
+        let (kept, now) = (bar(40, false), bar(52, true));
+        let mut tries = 1;
+        assert_eq!(verdict(&now, Some(&kept), None, false, &mut tries), Verdict::LookAgain);
+        assert_eq!(verdict(&now, Some(&kept), Some(&now), false, &mut tries), Verdict::Show);
+        // With nothing but its colours new, at once.
+        assert_eq!(verdict(&now, Some(&bar(52, false)), None, false, &mut tries), Verdict::Same);
+    }
+
+    #[test]
+    fn waiting_for_an_app_to_draw_leaves_tries_for_when_it_has() {
+        let (kept, now) = (bar(40, false), bar(52, true));
+        let mut tries = 0;
+        // Windows that move, come forward and change their names as Mako starts are looked at often.
+        for _ in 0..MOST_READS * 2 {
+            tries += 1;
+            assert_eq!(verdict(&now, Some(&kept), None, true, &mut tries), Verdict::NotDrawn);
+        }
+        tries += 1;
+        assert_eq!(verdict(&now, Some(&kept), None, false, &mut tries), Verdict::LookAgain);
+        tries += 1;
+        assert_eq!(verdict(&now, Some(&kept), Some(&now), false, &mut tries), Verdict::Show);
+    }
+
+    #[test]
+    fn a_bar_that_never_looks_the_same_twice_is_given_up() {
+        let (kept, mut tries) = (bar(40, false), MOST_READS);
+        assert_eq!(verdict(&bar(52, false), Some(&kept), None, false, &mut tries), Verdict::GiveUp);
+        assert_eq!(tries, 0);
+    }
+
+    #[test]
+    fn a_bar_that_stays_covered_is_looked_at_ever_less_and_then_no_more() {
+        let waits: Vec<Duration> = (0..1000).map_while(look_under_cover).collect();
+        assert_eq!(waits[0], COVERED_LOOK, "it may still be moving");
+        assert!(waits.is_sorted() && waits.last() == Some(&COVERED_LOOK_LATE));
+        assert_eq!(waits.len(), MOST_COVERED_LOOKS as usize);
+        assert!(look_under_cover(u32::MAX).is_none());
+        let all: Duration = waits.iter().sum();
+        assert!(all > Duration::from_secs(30), "longer than one looks for something: {all:?}");
+    }
+
     /// Puts the lights on the windows of some apps for a while, without the Dock, to look at
     /// them: `MAKO_STRIP_APPS` is a list of programs with commas, `MAKO_STRIP_SECONDS` how long.
+    /// `MAKO_STRIP_BARS` is a file of bars to start with, as Mako keeps them.
     /// Every other app that is open is left out.
     #[test]
     #[ignore = "puts windows over those of other apps"]

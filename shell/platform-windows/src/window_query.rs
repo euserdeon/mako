@@ -89,7 +89,17 @@ pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
 
 /// The windows that show, front to back, but for those `leave_out` names by handle and place, and
 /// for those a pixel large, which nobody sees (the hosts of the captures, that come and go).
-pub(crate) fn shown_front_to_back(mut leave_out: impl FnMut(isize, ScreenRect) -> bool) -> Vec<isize> {
+pub(crate) fn shown_front_to_back(leave_out: impl FnMut(isize, ScreenRect) -> bool) -> Vec<isize> {
+    shown_with_places(leave_out)
+        .into_iter()
+        .map(|(raw, _)| raw)
+        .collect()
+}
+
+/// The same, each with its place.
+pub(crate) fn shown_with_places(
+    mut leave_out: impl FnMut(isize, ScreenRect) -> bool,
+) -> Vec<(isize, ScreenRect)> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
         // SAFETY: `data` is the `Vec` owned by the caller for the whole enumeration.
         let found = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
@@ -104,12 +114,14 @@ pub(crate) fn shown_front_to_back(mut leave_out: impl FnMut(isize, ScreenRect) -
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
     found
         .into_iter()
-        .filter(|&hwnd| {
-            window_rect(hwnd).is_some_and(|place| {
-                place.width > 1 && place.height > 1 && !leave_out(hwnd.0 as isize, place)
-            }) && !is_cloaked(hwnd)
+        .filter_map(|hwnd| {
+            let (raw, place) = (hwnd.0 as isize, window_rect(hwnd)?);
+            let shows = place.width > 1
+                && place.height > 1
+                && !leave_out(raw, place)
+                && !is_cloaked(hwnd);
+            shows.then_some((raw, place))
         })
-        .map(|hwnd| hwnd.0 as isize)
         .collect()
 }
 

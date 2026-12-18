@@ -26,12 +26,13 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+    CF_UNICODETEXT,    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
     IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
+    SHCreateDataObject,
     BHID_DataObject, DROPFILES, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists,
     SHDoDragDrop, SHParseDisplayName,
 };
@@ -552,6 +553,28 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
         return Ok(DROPEFFECT_NONE.0);
     }
     start_ole_drag_dressed(paths, copy_mode, |_| {})
+}
+
+/// Drags `text` out, as an app does with what is marked in it.
+pub(crate) fn start_ole_text_drag(text: &str) -> WinResult<()> {
+    let wide: Vec<u8> =
+        text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    // SAFETY: The data keeps what it is given, which is freed here when it does not take it; the
+    // drag is on an OLE-initialized thread and returns once it is over.
+    unsafe {
+        let data: IDataObject = SHCreateDataObject(None, None, None)?;
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: build_bytes_hglobal(&wide)? },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        if let Err(error) = data.SetData(&hglobal_format(CF_UNICODETEXT.0), &medium, true) {
+            let _ = GlobalFree(Some(medium.u.hGlobal));
+            return Err(error);
+        }
+        let source: IDropSource = MakoDropSource.into();
+        SHDoDragDrop(None, &data, Some(&source), DROPEFFECT_COPY).map(|_| ())
+    }
 }
 
 /// `start_ole_file_drag`, with `dress` given the data before the drag starts, to put a picture

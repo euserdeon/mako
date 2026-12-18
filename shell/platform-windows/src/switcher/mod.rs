@@ -568,6 +568,13 @@ impl SwitcherWindow {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.shown = false;
+            self.set_seen(false);
+        }
+    }
+
+    fn set_seen(&self, seen: bool) {
+        if let SwitcherGlass::Shader(shader) = &self.glass {
+            shader.set_seen(seen);
         }
     }
 
@@ -587,6 +594,8 @@ impl SwitcherWindow {
             if let Some((icon, generation)) = icons.get_cached_with_gen(&entry.app_id)
                 && self.crisp_icons.get(&entry.app_id).map(|(made, _)| *made) != Some(generation)
             {
+                // Those of apps that are gone go with the next one that comes.
+                self.crisp_icons.retain(|app, _| state.entries().iter().any(|e| e.app_id == *app));
                 self.crisp_icons.insert(
                     entry.app_id.clone(),
                     (generation, downscale_area_premul(icon.clone(), side)),
@@ -981,6 +990,9 @@ impl SwitcherRuntime {
             // Drawn before it is shown: the window never appears with the frame it was hidden
             // with (the whole pill it last closed as) under the droplet it opens as.
             let opening = !win.shown;
+            if opening {
+                win.set_seen(true);
+            }
             win.present(&self.state, &self.icons, &look, vsync);
             win.show();
             self.opened = opening;

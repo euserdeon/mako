@@ -83,7 +83,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `max_magnification` | `f32` | `1.75` | Peak hover magnification multiplier. |
 | `edge_gap` | `f32` | `8.0` | How far from its edge of the screen the Dock floats, `0` to `72` points. |
 | `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
-| `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
+| `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, its `look` (`style`, `shape`, `background`, `tone`, `opacity`, `blur`, `tint`), when it hides (`auto_hide_fullscreen`, `hide`, `reveal_delay_ms`), language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
 | `desktop` | `object` | off | The macOS-style desktop (*Settings → Desktop*): `enabled`, `use_stacks`, `stack_by`, `sort_by`, `icon_size` (16 to 128), `grid_spacing` (0 to 1), `text_size` (10 to 16), `label_right`, `item_info`, `icon_preview`, `show_hard_disks`, `show_external_disks`, `show_optical_disks`, `show_servers`, `click_reveals`. |
 | `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
@@ -91,6 +91,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
 | `launcher_key` | `bool` | `true` | A tap of the Windows key opens Mako's launcher out of the Dock in place of Start (`Ctrl+Esc` still opens Start). |
 | `launcher` | `object` | see below | What the launcher shows (*Settings → Launcher*). |
+| `island` | `object` | see below | The island at the top of the display (*Settings → Dynamic Island*). |
 | `show_window_tiling` | `bool` | `true` | Global `Ctrl+Alt` window tiling hotkeys & glass snap preview. |
 | `dynamic_wallpaper` | `bool` | `false` | Automatically swap desktop wallpaper on Light/Dark changes (`light_wallpaper` / `dark_wallpaper`). |
 | `onboarding_completed` | `bool` | `false` (fresh) / `true` (legacy) | Whether the first-run Liquid Glass Welcome dialog has been completed. |
@@ -135,6 +136,27 @@ Example `dock.json`:
   "replace_taskbar": true
 }
 ```
+
+The `island` object:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `bool` | `false` | Whether it is there at all. |
+| `look` | `string` | `"black"` | `"black"` or `"glass"` (the Dock's Liquid Glass). |
+| `shape` | `string` | `"notch"` | `"notch"` (out of the top edge) or `"pill"` (on its own, below it). |
+| `idle` | `string` | `"hidden"` | With nothing going on: `"hidden"`, `"small"`, `"clock"` or `"system"`. |
+| `hide` | `string` | `"full_screen"` | When it is away: `"never"`, `"full_screen"`, `"with_window"` (with a window under it too) or `"always"`. It comes with news and, but for full screen, with the pointer at the edge. |
+| `display` | `string` | `"main"` | `"main"` or `"pointer"` (the display the pointer is on). |
+| `opening` | `string` | `"click"` | What opens it all the way: `"click"` or `"hover"`. |
+| `size` | `number` | `100` | In hundredths of its own size, `85` to `135`. |
+| `corners` | `number` | `100` | How round it is, `30` to `130`. |
+| `bounce` | `number` | `60` | How much it overshoots as it moves, `0` to `100`. |
+| `cover_color` | `bool` | `true` | Its moving bars take the colour of the cover of what plays. |
+| `over_full_screen` | `bool` | `true` | Volume and brightness show over an app in full screen too. |
+| `lyrics` | `bool` | `false` | The words of the song under what plays. Mako then asks [lrclib.net](https://lrclib.net) for them, which gets the name and the artist of what plays; nothing is asked while it is off. |
+| `lyrics_small` | `bool` | `false` | The line that is sung shows in the small island too. |
+| `lyrics_sooner` | `number` | `20` | How much sooner the words are sung, in tenths of a second, `0` (2 s later) to `40` (2 s sooner). |
+| `music`, `notices`, `levels`, `timers`, `clipboard`, `files`, `system` | `bool` | `true` | What it shows. |
 
 ### `%APPDATA%\MakoShell\finder.json`
 
@@ -185,4 +207,7 @@ Where each item of the desktop was put, by its path: the display, and how far it
 | --- | --- |
 | `%LOCALAPPDATA%\MakoShell\mako-shell.log` | Diagnostic lifecycle and capture backend logs from `mako-shell.exe`. |
 | `%LOCALAPPDATA%\MakoShell\sentinel.log` | UI heartbeat stall warnings (`>= 250 ms`) recorded by `SentinelGuard`. |
+| `%APPDATA%\MakoShell\capture.log` | What the desktop captures, the glass surfaces and the window animations do. |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Registry key toggled when enabling or disabling **Start with Windows** from the Dock context menu. |
+
+A log that reaches 1 MB is renamed to `<name>.log.old`, replacing the one before, and starts again.

@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXG
 use windows::core::{Error, Result, s};
 
 use crate::dock_glass::{Program, compile, compile_source, dock_tint};
+use crate::gpu::Gpu;
 
 const COLS: usize = 8;
 const ROWS: usize = 4;
@@ -77,12 +78,14 @@ pub(crate) struct Reach {
     /// Thick glass: a tone a little under the theme's own leaves it nearly as it is, and only the
     /// start of the slider clears it.
     thick: bool,
+    /// In the dark theme it has a grey light of its own (`menu_glass.hlsl`'s `night_glass`).
+    night: bool,
 }
 
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true };
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.
@@ -90,6 +93,13 @@ impl Reach {
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
+}
+
+/// How bright a dark menu is over something as bright as `luma` (`menu_glass.hlsl`'s `night_glass`).
+fn night_glass(luma: f32) -> f32 {
+    let lit = 0.19 + 0.58 * luma;
+    let off = lit - 0.46;
+    0.5 * (lit + 0.46 - (off * off + 0.003).sqrt())
 }
 
 /// How bright glass over something as bright as `luma` is once brought within reach of its text
@@ -133,9 +143,15 @@ impl GlassInk {
     /// is clear, and its text is light over the dark and dark over the light.
     pub(crate) fn following(self, behind: &Behind, theme: &DockTheme, reach: Reach) -> Self {
         let kept = reach.kept(theme);
+        let dark = theme.mode.is_dark();
         let mut seen = behind.colors.map(|color| {
             let own = luma(through_glass(color, theme));
-            own + (within_reach(own, theme.mode.is_dark(), reach.floor) - own) * kept
+            let reached = if dark && reach.night {
+                night_glass(own)
+            } else {
+                within_reach(own, dark, reach.floor)
+            };
+            own + (reached - own) * kept
         });
         // It takes more to change it than to keep it, so it never flickers between the two. (Glass
         // as light, or as dark, as the theme has it is never past these.)
@@ -181,13 +197,16 @@ fn shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
 }
 
 /// Gets the meter's shaders ahead, on a thread.
-pub(crate) fn prewarm() {
-    let _ = shaders();
+pub(crate) fn prewarm(gpu: Option<&Gpu>) {
+    if let (Some(gpu), Ok((vertex, pixel))) = (gpu, shaders())
+        && let Ok(program) = Program::from_shaders(gpu.device(), vertex, pixel, size_of::<Place>() as u32)
+    {
+        gpu.keep(program);
+    }
 }
 
 /// Reads the colours behind a surface on the GPU that draws it.
 pub(crate) struct InkMeter {
-    context: ID3D11DeviceContext,
     program: Program,
     cells: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
@@ -200,7 +219,7 @@ pub(crate) struct InkMeter {
 }
 
 impl InkMeter {
-    pub(crate) fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let (vertex, pixel) = shaders()?;
         let program =
             Program::from_shaders(device, vertex, pixel, std::mem::size_of::<Place>() as u32)?;
@@ -234,7 +253,6 @@ impl InkMeter {
             cells
         };
         Ok(Self {
-            context: context.clone(),
             program,
             cells,
             target: target.ok_or(E_FAIL)?,
@@ -249,6 +267,7 @@ impl InkMeter {
     /// backdrop newer than them (`backdrop` goes up with each).
     pub(crate) fn read(
         &mut self,
+        context: &ID3D11DeviceContext,
         desktop: &ID3D11ShaderResourceView,
         area: [f32; 4],
         crop: [f32; 4],
@@ -256,12 +275,12 @@ impl InkMeter {
         backdrop: u32,
     ) -> (Option<Behind>, bool) {
         if self.waiting {
-            self.fetch();
+            self.fetch(context);
         }
         let newer = self.seen.is_none_or(|(seen, _)| seen != backdrop);
         let due = self.seen.is_none_or(|(_, at)| at.elapsed() >= EVERY);
         if newer && due && !self.waiting {
-            self.ask(desktop, &Place {
+            self.ask(context, desktop, &Place {
                 area,
                 crop,
                 sampling,
@@ -273,11 +292,15 @@ impl InkMeter {
         (self.last, self.waiting || newer)
     }
 
-    fn ask(&mut self, desktop: &ID3D11ShaderResourceView, place: &Place) {
-        // SAFETY: The surface's immediate context on its own thread, with resources of its device;
-        // whoever draws next binds its own.
+    fn ask(
+        &mut self,
+        c: &ID3D11DeviceContext,
+        desktop: &ID3D11ShaderResourceView,
+        place: &Place,
+    ) {
+        // SAFETY: The context is this thread's to draw with, with resources of its device; whoever
+        // draws next binds its own.
         unsafe {
-            let c = &self.context;
             c.UpdateSubresource(
                 &self.program.constants,
                 0,
@@ -309,11 +332,11 @@ impl InkMeter {
     }
 
     /// Takes what was asked for if the GPU is done with it.
-    fn fetch(&mut self) {
+    fn fetch(&mut self, context: &ID3D11DeviceContext) {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: Never waits; a mapping taken is given back below.
         let ready = unsafe {
-            self.context.Map(
+            context.Map(
                 &self.staging,
                 0,
                 D3D11_MAP_READ,
@@ -340,7 +363,7 @@ impl InkMeter {
             read.detail += strays / (COLS * ROWS) as f32;
         }
         // SAFETY: Mapped above.
-        unsafe { self.context.Unmap(&self.staging, 0) };
+        unsafe { context.Unmap(&self.staging, 0) };
         self.waiting = false;
         self.last = Some(read);
     }

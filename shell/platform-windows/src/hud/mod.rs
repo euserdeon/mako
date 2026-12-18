@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::core::{GUID, PCWSTR, w};
 
 use crate::alerts::AlertLook;
+use crate::island::IslandHandle;
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
@@ -63,6 +64,10 @@ use self::key_hook::{HudKeyAction, VolumeKeyHook};
 use self::render::{HudLayout, above_dock, hud_morph_frame, paint_hud_overlay, paint_media_hud_overlay};
 
 const HOLD_TIMER_ID: usize = 1;
+/// Goes off once nothing was shown for `RESTS_AFTER_MS`: its window goes then, with its surface and
+/// its place in the capture.
+const REST_TIMER_ID: usize = 2;
+const RESTS_AFTER_MS: u32 = 60_000;
 const WM_HUD_COMMAND: u32 = WM_APP + 60;
 pub(crate) const WM_HUD_VOLUME_KEY: u32 = WM_APP + 61;
 pub(crate) const WM_HUD_AUDIO_CHANGED: u32 = WM_APP + 62;
@@ -108,6 +113,7 @@ enum Command {
     Enabled(bool),
     MediaEnabled(bool),
     Event(SystemHudEvent),
+    Island(Option<IslandHandle>),
     Quit,
 }
 
@@ -169,6 +175,11 @@ impl SystemHudService {
         self.send(Command::MediaEnabled(enabled));
     }
 
+    /// With an island, the volume and the brightness show there in place of here.
+    pub fn set_island(&self, island: Option<IslandHandle>) {
+        self.send(Command::Island(island));
+    }
+
     /// Triggers the Liquid Glass Brightness HUD with `percent` (`0..=100`).
     pub fn show_brightness(&self, percent: u8) {
         self.send(Command::Event(SystemHudEvent::Brightness {
@@ -204,6 +215,7 @@ const WAKE_DISPLAY: u32 = 2;
 const WAKE_REBIND_AUDIO: u32 = 4;
 const WAKE_LIVE_FRAME: u32 = 8;
 const WAKE_MEDIA_CHANGED: u32 = 16;
+const WAKE_REST: u32 = 32;
 
 thread_local! {
     static WAKE_FLAGS: Cell<u32> = const { Cell::new(0) };
@@ -246,6 +258,11 @@ unsafe extern "system" fn service_wnd_proc(
         WM_TIMER if wparam.0 == HOLD_TIMER_ID => {
             let _ = unsafe { KillTimer(Some(hwnd), HOLD_TIMER_ID) };
             set_wake(WAKE_HOLD_EXPIRED);
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == REST_TIMER_ID => {
+            let _ = unsafe { KillTimer(Some(hwnd), REST_TIMER_ID) };
+            set_wake(WAKE_REST);
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE => {
@@ -475,8 +492,15 @@ impl HudWindow {
         })
     }
 
+    fn set_seen(&self, seen: bool) {
+        if let HudGlass::Shader(shader) = &self.glass {
+            shader.set_seen(seen);
+        }
+    }
+
     fn show(&mut self) {
         if !self.shown {
+            self.set_seen(true);
             // SAFETY: Displays the HUD window topmost without activating or stealing focus.
             unsafe {
                 let _ = SetWindowPos(
@@ -501,6 +525,7 @@ impl HudWindow {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.shown = false;
+            self.set_seen(false);
         }
     }
 
@@ -650,6 +675,7 @@ struct HudRuntime {
     enabled: bool,
     media_enabled: bool,
     capture: Option<CaptureSource>,
+    /// While there is something to draw with it (`REST_TIMER_ID`).
     dcomp: Option<DCompContext>,
     audio: Option<AudioWatcher>,
     key_hook: Option<VolumeKeyHook>,
@@ -663,6 +689,7 @@ struct HudRuntime {
     /// volume/brightness flyout (HID knobs, Bluetooth headsets, brightness keys); `None` at idle.
     suppress_osd_until: Option<Instant>,
     last_osd_suppress: Option<Instant>,
+    island: Option<IslandHandle>,
     dirty: bool,
 }
 
@@ -674,7 +701,6 @@ impl HudRuntime {
         enabled: bool,
         media_enabled: bool,
     ) -> Self {
-        let dcomp = DCompContext::new();
         let audio = if enabled {
             AudioWatcher::install(service_hwnd)
         } else {
@@ -702,7 +728,7 @@ impl HudRuntime {
             enabled,
             media_enabled,
             capture,
-            dcomp,
+            dcomp: None,
             audio,
             key_hook,
             brightness_watch,
@@ -713,6 +739,7 @@ impl HudRuntime {
             hold_timer_armed: false,
             suppress_osd_until: None,
             last_osd_suppress: None,
+            island: None,
             dirty: false,
         }
     }
@@ -725,6 +752,23 @@ impl HudRuntime {
         if self.hold_timer_armed {
             let _ = unsafe { KillTimer(Some(self.service_hwnd), HOLD_TIMER_ID) };
             self.hold_timer_armed = false;
+        }
+    }
+
+    fn hide_window(&mut self) {
+        if let Some(win) = &mut self.hud_window {
+            win.hide();
+            // SAFETY: A timer of this thread's own window; set again, it starts again.
+            let _ = unsafe {
+                SetTimer(Some(self.service_hwnd), REST_TIMER_ID, RESTS_AFTER_MS, None)
+            };
+        }
+    }
+
+    /// Nothing was shown for a while.
+    fn rest(&mut self) {
+        if !self.state.is_visible() {
+            (self.hud_window, self.dcomp) = (None, None);
         }
     }
 
@@ -762,9 +806,7 @@ impl HudRuntime {
             if self.state.kind() != SystemHudKind::MediaTrack {
                 self.clear_hold_timer();
                 self.state.reset_hidden();
-                if let Some(win) = &mut self.hud_window {
-                    win.hide();
-                }
+                self.hide_window();
             }
         }
     }
@@ -785,9 +827,7 @@ impl HudRuntime {
             if self.state.kind() == SystemHudKind::MediaTrack {
                 self.clear_hold_timer();
                 self.state.reset_hidden();
-                if let Some(win) = &mut self.hud_window {
-                    win.hide();
-                }
+                self.hide_window();
             }
         }
     }
@@ -801,14 +841,18 @@ impl HudRuntime {
         } else if !self.enabled {
             return;
         }
-        self.clear_hold_timer();
-        self.state.trigger(event);
         if !is_media {
             let now = Instant::now();
             self.suppress_osd_until = Some(now + Duration::from_millis(280));
             self.last_osd_suppress = Some(now);
             native_osd::suppress_native_osd(primary_monitor_metrics());
+            if let Some(island) = &self.island {
+                island.show(event);
+                return;
+            }
         }
+        self.clear_hold_timer();
+        self.state.trigger(event);
         self.dirty = true;
     }
 
@@ -846,6 +890,9 @@ impl HudRuntime {
             .as_ref()
             .is_none_or(|w| w.layout != layout);
         if needs_new {
+            if self.dcomp.is_none() {
+                self.dcomp = DCompContext::new();
+            }
             self.hud_window = HudWindow::create(
                 layout,
                 self.dcomp.as_ref(),
@@ -856,28 +903,8 @@ impl HudRuntime {
         self.hud_window.as_mut()
     }
 
-    fn tick(&mut self, dt: f32) {
-        let stepped = if self.state.is_animating() {
-            self.state.step(dt)
-        } else {
-            false
-        };
-        if !stepped && !self.dirty {
-            self.arm_hold_timer_if_needed();
-            return;
-        }
-        self.dirty = false;
-
-        if self.state.phase() == HudPhase::Hidden {
-            self.clear_hold_timer();
-            self.suppress_osd_until = None;
-            self.last_osd_suppress = None;
-            if let Some(win) = &mut self.hud_window {
-                win.hide();
-            }
-            return;
-        }
-
+    /// Windows' own flyout may come a moment after the key.
+    fn suppress_late_osd(&mut self) {
         if let Some(until) = self.suppress_osd_until {
             let now = Instant::now();
             if now <= until {
@@ -892,6 +919,26 @@ impl HudRuntime {
                 self.suppress_osd_until = None;
                 self.last_osd_suppress = None;
             }
+        }
+    }
+
+    fn tick(&mut self, dt: f32) {
+        self.suppress_late_osd();
+        let stepped = if self.state.is_animating() {
+            self.state.step(dt)
+        } else {
+            false
+        };
+        if !stepped && !self.dirty {
+            self.arm_hold_timer_if_needed();
+            return;
+        }
+        self.dirty = false;
+
+        if self.state.phase() == HudPhase::Hidden {
+            self.clear_hold_timer();
+            self.hide_window();
+            return;
         }
 
         let lang = self.resolved_lang();
@@ -936,7 +983,8 @@ fn run_hud_thread(
     let mut last = Instant::now();
 
     loop {
-        let animating = rt.state.is_animating() || rt.dirty;
+        let animating =
+            rt.state.is_animating() || rt.dirty || rt.suppress_osd_until.is_some();
         let frame = if animating {
             frames.as_ref().and_then(|timer| timer.arm(period))
         } else {
@@ -977,6 +1025,7 @@ fn run_hud_thread(
                 Command::Enabled(on) => rt.set_enabled(on),
                 Command::MediaEnabled(on) => rt.set_media_enabled(on),
                 Command::Event(ev) => rt.trigger(ev),
+                Command::Island(island) => rt.island = island,
                 Command::Quit => {
                     rt.shut_down();
                     let _ = unsafe { DestroyWindow(service_hwnd) };
@@ -1006,6 +1055,11 @@ fn run_hud_thread(
             && let Some(audio) = &mut rt.audio
         {
             audio.rebind();
+            if let Some(island) = &rt.island
+                && let Some(name) = audio.output_name()
+            {
+                island.show_output(name);
+            }
         }
         if woken & WAKE_MEDIA_CHANGED != 0 {
             rt.handle_media_changed();
@@ -1014,6 +1068,9 @@ fn run_hud_thread(
             rt.hold_timer_armed = false;
             rt.state.begin_close();
             rt.dirty = true;
+        }
+        if woken & WAKE_REST != 0 {
+            rt.rest();
         }
         if woken & WAKE_DISPLAY != 0 {
             rt.hud_window = None;

@@ -1,9 +1,10 @@
 //! Cached TrueType grayscale text engine backed by `fontdue` with 5x7 bitmap fallback.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings, Metrics};
-use shell_ports::SystemFonts;
+use shell_ports::{GlyphFallback, MakesFallback, SystemFonts};
 
 use crate::bitmap_font::{
     draw_text_premul as fallback_draw_text, measure_text_width as fallback_measure,
@@ -42,6 +43,9 @@ pub struct TextEngine {
     semibold: Option<Font>,
     mono: Option<Font>,
     cache: HashMap<GlyphKey, CachedGlyph>,
+    /// Makes the next, and what draws the characters that none of the fonts has.
+    makes_fallback: Option<MakesFallback>,
+    fallback: OnceCell<Option<Box<dyn GlyphFallback>>>,
     /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light surfaces.
     gamma_lut: [u8; 256],
     /// The texts cut to fit, while a test watches them.
@@ -82,6 +86,8 @@ impl TextEngine {
             semibold,
             mono,
             cache: HashMap::with_capacity(512),
+            makes_fallback: fonts.fallback,
+            fallback: OnceCell::new(),
             gamma_lut,
             cut: None,
         }
@@ -118,6 +124,25 @@ impl TextEngine {
         }
     }
 
+    /// Whether there is a drawing of `ch`.
+    pub fn can_draw(&self, ch: char, face: FontFace) -> bool {
+        self.font_for(face).is_none_or(|font| font.lookup_glyph_index(ch) != 0)
+            || self.fallback().is_some_and(|fallback| fallback.has(ch))
+    }
+
+    fn fallback(&self) -> Option<&dyn GlyphFallback> {
+        self.fallback.get_or_init(|| self.makes_fallback.and_then(|make| make())).as_deref()
+    }
+
+    /// `text` without what its font has no drawing of (emoji, mostly), which would come out as
+    /// empty boxes. All of it when there would be nothing left.
+    pub fn without_missing(&self, text: &str, face: FontFace) -> String {
+        let there: String =
+            text.chars().filter(|ch| ch.is_whitespace() || self.can_draw(*ch, face)).collect();
+        let there = there.split_whitespace().collect::<Vec<_>>().join(" ");
+        if there.is_empty() { text.to_string() } else { there }
+    }
+
     fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_px: f32) -> Option<&CachedGlyph> {
         let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
         let key = GlyphKey {
@@ -131,7 +156,23 @@ impl TextEngine {
             }
             let font = self.font_for(face)?;
             let actual_px = (size_half_px as f32) * 0.5;
-            let (metrics, mut bitmap) = font.rasterize(ch, actual_px);
+            let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
+                .then(|| self.fallback()?.glyph(ch, face == FontFace::Semibold, actual_px))
+                .flatten();
+            let (metrics, mut bitmap) = match drawn {
+                Some(glyph) => {
+                    let metrics = Metrics {
+                        xmin: glyph.left,
+                        ymin: glyph.bottom,
+                        width: glyph.width,
+                        height: glyph.height,
+                        advance_width: glyph.advance,
+                        ..Metrics::default()
+                    };
+                    (metrics, glyph.coverage)
+                }
+                None => font.rasterize(ch, actual_px),
+            };
             for cov in &mut bitmap {
                 *cov = self.gamma_lut[*cov as usize];
             }
@@ -166,7 +207,7 @@ impl TextEngine {
         size_px: f32,
         argb: u32,
     ) {
-        if text.is_empty() || rect.width <= 4.0 || rect.height <= 4.0 {
+        if text.is_empty() || rect.width <= 4.0 || rect.height <= 4.0 || !canvas.is_visible(rect) {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
@@ -185,7 +226,7 @@ impl TextEngine {
         size_px: f32,
         argb: u32,
     ) {
-        if text.is_empty() || rect.width <= 4.0 {
+        if text.is_empty() || rect.width <= 4.0 || !canvas.is_visible(rect) {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
@@ -206,7 +247,7 @@ impl TextEngine {
         size_px: f32,
         argb: u32,
     ) {
-        if text.is_empty() || rect.width <= 4.0 {
+        if text.is_empty() || rect.width <= 4.0 || !canvas.is_visible(rect) {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));

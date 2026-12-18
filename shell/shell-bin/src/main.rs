@@ -20,8 +20,8 @@ mod windows_app {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -35,10 +35,11 @@ mod windows_app {
         DockGlass, DockSide, close_launcher, dock_glass_on, forget_dock_glass, launcher_open,
         launcher_open_on, publish_dock_glass,
     };
+    use platform_windows::logs::{self, Log};
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, CatalogUpdates, ClipboardHistoryService,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CARRIES_FOR_ISLAND, CaptureSource, CatalogUpdates, ClipboardHistoryService, IslandService, carry_for_island,
         ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
@@ -68,7 +69,7 @@ mod windows_app {
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
-    use shell_core::{
+    use shell_core::{ IslandModule,
         Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
         DockUtilityKind,
@@ -89,7 +90,7 @@ mod windows_app {
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{
         DOCK_SHADOW_PAD_BOTTOM, DockDragOutcome, DockRenderScene, DockUiState, HitResult,
-        MENU_BAR_HEIGHT_DIP,
+        menu_bar_strip_dip,
     };
 
     /// Quitting the shell never takes longer: what is still running then ends with the process.
@@ -162,43 +163,12 @@ mod windows_app {
         base.join("MakoShell").join("dock.json")
     }
 
-    fn sentinel_log_path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("MakoShell").join("sentinel.log")
-    }
 
     fn diag_log(msg: &str) {
         #[cfg(debug_assertions)]
         eprintln!("[mako-shell] {msg}");
 
-        static LOGGER: OnceLock<SyncSender<String>> = OnceLock::new();
-        let tx = LOGGER.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<String>(256);
-            let _ = std::thread::Builder::new()
-                .name("mako-diag-log".to_string())
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    let path = std::env::var_os("LOCALAPPDATA")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("MakoShell")
-                        .join("mako-shell.log");
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    while let Ok(line) = rx.recv() {
-                        let _ = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-                    }
-                });
-            tx
-        });
-        let _ = tx.try_send(format!("[{}] {msg}\n", now_epoch_ms()));
+        logs::write(Log::Shell, format!("[{}] {msg}\n", now_epoch_ms()));
     }
 
     fn now_epoch_ms() -> u64 {
@@ -225,7 +195,6 @@ mod windows_app {
                 .name("mako-sentinel".to_string())
                 .stack_size(256 * 1024)
                 .spawn(move || {
-                    let log_path = sentinel_log_path();
                     let mut warned_stall = false;
                     while !stop_bg.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(125));
@@ -236,21 +205,12 @@ mod windows_app {
                         let elapsed = now_epoch_ms().saturating_sub(last);
                         if elapsed >= 250 && !warned_stall {
                             warned_stall = true;
-                            if let Some(parent) = log_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
                             let line = format!(
                                 "[{}] sentinel: UI heartbeat stalled for {} ms\n",
                                 now_epoch_ms(),
                                 elapsed
                             );
-                            let _ = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&log_path)
-                                .and_then(|mut f| {
-                                    std::io::Write::write_all(&mut f, line.as_bytes())
-                                });
+                            logs::write(Log::Sentinel, line);
                         } else if elapsed < 200 {
                             warned_stall = false;
                         }
@@ -545,6 +505,8 @@ mod windows_app {
         alerts: Option<AlertService>,
         /// Floating Liquid Glass System HUD (Volume, Mute, Brightness) with 0% idle CPU/GPU.
         hud: Option<SystemHudService>,
+        /// The island at the top of the display, while on in Settings.
+        island: Option<IslandService>,
         /// Floating Liquid Glass `Alt+Tab` Window Switcher with 0% idle CPU/GPU.
         switcher: Option<WindowSwitcherService>,
         /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
@@ -609,6 +571,31 @@ mod windows_app {
     }
 
     impl MainServices {
+        /// The island as Settings has it, and what it takes over: the volume and music panels, and
+        /// the clipboard's listener.
+        fn sync_island(&mut self, look: AlertLook, capture: Option<CaptureSource>) {
+            let (prefs, dock) = (look.appearance.island, look.appearance.dock);
+            if let Some(clipboard) = &self.clipboard {
+                let spotlight = look.appearance.menu_bar.spotlight_clipboard_history;
+                clipboard.set_enabled(spotlight || prefs.has(IslandModule::Clipboard));
+            }
+            match &self.island {
+                Some(island) if prefs.enabled => island.set_look(look),
+                None if prefs.enabled => {
+                    let copies = self.clipboard.as_ref().map(ClipboardHistoryService::feed);
+                    self.island = IslandService::start(look, capture, copies);
+                }
+                _ => self.island = None,
+            }
+            if let Some(hud) = &self.hud {
+                let island = self.island.as_ref().map(IslandService::handle);
+                let shows = |module| island.is_some() && prefs.has(module);
+                hud.set_enabled(dock.show_system_hud || shows(IslandModule::Levels));
+                hud.set_media_enabled(dock.show_media_hud && !shows(IslandModule::Music));
+                hud.set_island(island.filter(|_| prefs.has(IslandModule::Levels)));
+            }
+        }
+
         /// The Dock on the display at `screen`, if one other than the main one is there.
         fn other_dock_at(
             &self,
@@ -1792,13 +1779,14 @@ mod windows_app {
             }
             let bar_monitors: Vec<MonitorEntry> =
                 self.top_bar.bars.iter().map(|b| b.monitor).collect();
+            let strip = menu_bar_strip_dip(self.menu_bar_cfg.look.shape);
             let contexts =
-                probe_monitors_window_context(&bar_monitors, MENU_BAR_HEIGHT_DIP, self.shell_pid);
+                probe_monitors_window_context(&bar_monitors, strip, self.shell_pid);
             let mut needs_anim = false;
             for (bar, ctx) in self.top_bar.bars.iter_mut().zip(contexts) {
                 bar.update_window_context(
                     ctx,
-                    self.menu_bar_cfg.auto_hide_fullscreen,
+                    &self.menu_bar_cfg,
                     self.pending_modal.is_some(),
                 );
                 bar.ui.set_focus_state(
@@ -1830,10 +1818,13 @@ mod windows_app {
         fn top_bar_settle_geometry(
             &self,
         ) -> (Vec<(isize, ScreenRect, ScreenRect)>, Vec<ScreenRect>) {
+            // Windows are not moved from under a bar that gets out of their way.
+            let kept = self.menu_bar_cfg.hide_mode().keeps_its_place();
             let bars = self
                 .top_bar
                 .bars
                 .iter()
+                .filter(|_| kept)
                 .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
                 .collect();
             let monitors = self
@@ -1938,7 +1929,8 @@ mod windows_app {
                 && let DockRole::Main(main) = &self.role
                 && let Some(clipboard) = &main.clipboard
             {
-                clipboard.set_enabled(next.spotlight_clipboard_history);
+                let island = self.appearance.island.has(IslandModule::Clipboard);
+                clipboard.set_enabled(next.spotlight_clipboard_history || island);
             }
             let want_media_watch = next.enabled && next.show_now_playing;
             let had_media_watch = previous.enabled && previous.show_now_playing;
@@ -1967,7 +1959,11 @@ mod windows_app {
                     None
                 };
             }
-            if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
+            let reshaped = previous.look.shape != next.look.shape;
+            let (hid, hides) = (previous.hide_mode(), next.hide_mode());
+            if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor)
+                || (reshaped && !self.top_bar.reshape(next.look.shape))
+            {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
                 self.sync_glass_captures(window, true);
@@ -1997,11 +1993,26 @@ mod windows_app {
             {
                 refresher.request_refresh(&self.pinned_tray_keys, true);
             }
-            if previous.auto_hide_fullscreen != next.auto_hide_fullscreen {
+            if hid != hides {
+                self.top_bar.keep_place(hides.keeps_its_place());
                 self.update_top_bar_window_context(window);
             }
             self.top_bar
                 .present_all(&self.theme, self.battery, &self.network);
+            if reshaped || hid.keeps_its_place() != hides.keeps_its_place() {
+                // Its strip is another, and what is kept out of it with it.
+                self.update_top_bar_window_context(window);
+                let (bars, monitors) = self.top_bar_settle_geometry();
+                let pid = self.shell_pid;
+                if self.window_settle.settle_open_windows(&self.windows, &bars, &monitors, pid) {
+                    self.wake_bar_animation(window);
+                }
+                self.refresh_geometry_and_buffers();
+                self.render_and_present(window);
+            }
+            if previous.look != next.look && self.top_bar.any_animating() {
+                self.wake_bar_animation(window);
+            }
         }
 
         fn open_folder_preferred(&self, path: PathBuf) {
@@ -2245,6 +2256,7 @@ mod windows_app {
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
+            main.island = None;
             main.clipboard = None;
             main.media_watch = None;
             main.trash_monitor = None;
@@ -2763,6 +2775,16 @@ mod windows_app {
             }
         }
 
+        fn sync_island(&mut self, window: &LayeredDockWindow) {
+            let look = AlertLook {
+                appearance: self.appearance,
+                theme: self.theme.clone(),
+            };
+            if let DockRole::Main(main) = &mut self.role {
+                main.sync_island(look, window.capture_source());
+            }
+        }
+
         fn write_config(&self) -> bool {
             let mode = self.appearance.glass_mode(self.os_dark);
             let mut cfg = self.model.to_config(
@@ -2887,18 +2909,9 @@ mod windows_app {
                         hud.set_look(look.clone());
                     }
                     if let Some(switcher) = &main.switcher {
-                        switcher.set_look(look);
+                        switcher.set_look(look.clone());
                     }
-                }
-                if previous_dock.show_system_hud != appearance.dock.show_system_hud
-                    && let Some(hud) = &main.hud
-                {
-                    hud.set_enabled(appearance.dock.show_system_hud);
-                }
-                if previous_dock.show_media_hud != appearance.dock.show_media_hud
-                    && let Some(hud) = &main.hud
-                {
-                    hud.set_media_enabled(appearance.dock.show_media_hud);
+                    main.sync_island(look, window.capture_source());
                 }
                 if previous_dock.show_window_switcher != appearance.dock.show_window_switcher
                     && let Some(switcher) = &main.switcher
@@ -2969,7 +2982,7 @@ mod windows_app {
             if previous_hide != self.appearance.dock.hide_mode {
                 self.apply_hide_mode(window);
             }
-            self.apply_menu_bar(appearance.menu_bar, window);
+            self.apply_menu_bar(appearance.menu_bar.beside(&appearance.island), window);
             let dock = self.appearance.dock;
             if previous_dock.displays != dock.displays {
                 self.reconcile_other_docks(window);
@@ -3083,6 +3096,11 @@ mod windows_app {
             self.covered = self.appearance.dock.hide_mode == DockHideMode::WhenCovered
                 && !self.rest_glass.is_empty()
                 && windows_cover(self.rest_glass);
+            if let DockRole::Main(main) = &self.role
+                && let Some(island) = &main.island
+            {
+                island.look_behind();
+            }
         }
 
         /// Feeds what the Dock knows to its hide rule and follows the answer: slides away or
@@ -3300,9 +3318,9 @@ mod windows_app {
                     {
                         self.top_bar.destroy_all();
                         window.request_quit();
-                    } else if self.top_bar.any_fullscreen_active()
-                        && self.top_bar.poll_fullscreen_peek(
-                            self.menu_bar_cfg.auto_hide_fullscreen,
+                    } else if self.top_bar.any_hiding(&self.menu_bar_cfg)
+                        && self.top_bar.poll_peek(
+                            &self.menu_bar_cfg,
                             self.pending_modal.is_some(),
                         )
                     {
@@ -3414,7 +3432,10 @@ mod windows_app {
                     ) {
                         self.render_and_present(window);
                     }
-                    self.dock_was_moving = dock_moving;
+                    if self.dock_was_moving != dock_moving {
+                        self.dock_was_moving = dock_moving;
+                        window.set_drawn_each_tick(dock_moving);
+                    }
                     let bar_moving =
                         self.top_bar
                             .step_and_present(dt, &self.theme, self.battery, &self.network);
@@ -3433,8 +3454,7 @@ mod windows_app {
                         }
                         if window.has_gpu_glass() {
                             self.install_gpu_hit_region(window, true);
-                            // Drain any unread live backdrop frame that arrived while animating so
-                            // `publish_crop` can never stall with `unread == true`.
+                            // A frame that came while animating is drawn now.
                             let _ = window.present_gpu_backdrop();
                         }
                         self.anim_telemetry.finish(window.has_gpu_glass());
@@ -4833,6 +4853,7 @@ mod windows_app {
                     let mut set_run_as_admin = None;
                     let mut set_dynamic_wallpaper = None;
                     let mut set_desktop = None;
+                    let mut set_lyrics = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4859,6 +4880,7 @@ mod windows_app {
                             }
                             FinderMessage::CalendarChanged => calendar = true,
                             FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
+                            FinderMessage::SetIslandLyrics { on } => set_lyrics = Some(on),
                             _ => {}
                         }
                     }
@@ -4866,6 +4888,9 @@ mod windows_app {
                     if calendar {
                         if let Some(alerts) = &main.alerts {
                             alerts.reload();
+                        }
+                        if let Some(island) = &main.island {
+                            island.calendar_changed();
                         }
                         self.top_bar.reload_calendar();
                         if !self.top_bar.is_empty() {
@@ -4918,6 +4943,12 @@ mod windows_app {
                         let enabled = appearance.desktop.enabled;
                         appearance.desktop = desktop.sanitize();
                         appearance.desktop.enabled = enabled;
+                        self.apply_appearance(appearance, window);
+                        spawn_notify_settings(appearance);
+                    }
+                    if let Some(on) = set_lyrics {
+                        let mut appearance = self.appearance;
+                        appearance.island.lyrics = on;
                         self.apply_appearance(appearance, window);
                         spawn_notify_settings(appearance);
                     }
@@ -5149,6 +5180,7 @@ mod windows_app {
                         catalog,
                         updates,
                         control_center: Box::new(worker.control_center()),
+                        animated: self.appearance.animations.enabled,
                         notify_hwnd_raw: window.hwnd().0 as isize,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),
@@ -5308,6 +5340,12 @@ mod windows_app {
     static START_ANEW: AtomicBool = AtomicBool::new(false);
 
     pub fn run() -> anyhow::Result<()> {
+        // Started by the Mako that runs, to take what is dragged to its island: not a shell.
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(CARRIES_FOR_ISLAND) {
+            carry_for_island(&args.next().unwrap_or_default());
+            return Ok(());
+        }
         run_shell()?;
         if START_ANEW.load(Ordering::Acquire) {
             start_as_user(&std::env::args().skip(1).collect::<Vec<_>>());
@@ -5381,7 +5419,7 @@ mod windows_app {
             .replace_taskbar_override
             .unwrap_or(config.replace_taskbar);
 
-        let menu_bar_cfg = config.menu_bar;
+        let menu_bar_cfg = config.menu_bar.beside(&config.island);
         let system_lang = system_ui_language();
         let system_24h = system_prefers_24h_clock();
 
@@ -5511,6 +5549,7 @@ mod windows_app {
                 appearance.dock.show_system_hud,
                 appearance.dock.show_media_hud,
             ),
+            island: None,
             switcher: WindowSwitcherService::start(
                 AlertLook {
                     appearance,
@@ -5600,6 +5639,7 @@ mod windows_app {
         );
         // `Show apps from: This Display` keeps the ones on this display.
         app.refresh_windows();
+        app.sync_island(&window);
         app.menu_bar_cfg = menu_bar_cfg;
         app.system_lang = system_lang;
         app.system_24h = system_24h;

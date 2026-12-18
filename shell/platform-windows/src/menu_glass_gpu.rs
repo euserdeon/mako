@@ -1,18 +1,19 @@
 use std::mem::size_of;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::ColorRgb;
 use tidal_glass::tidal_glass::GlassShape;
-use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11RenderTargetView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
+    D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11ShaderResourceView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Threading::{
@@ -21,10 +22,16 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
-use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
+use crate::dock_capture::{
+    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+    watched_around,
+};
+use crate::dock_glass::{
+    Program, RenderCrop, Texture, compile, compile_source, dock_tint, glass_reach,
+};
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
+use crate::gpu::Gpu;
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
@@ -70,6 +77,10 @@ pub(crate) struct MenuMaterial {
     turn_fx: [f32; 4],
     cards: [[f32; 4]; MAX_GLASS_CARDS],
     card_fx: [[f32; 4]; MAX_GLASS_CARDS],
+    split_room: [f32; 4],
+    split_fx: [f32; 4],
+    split: [[f32; 4]; MAX_SPLIT_PIECES],
+    split_dye: [[f32; 4]; MAX_SPLIT_PIECES],
 }
 
 /// The most cards of raised glass one surface has on it (`menu_glass.hlsl`'s `cards`).
@@ -89,6 +100,55 @@ pub(crate) enum CardPlace {
     Going,
     /// And was scrolled there.
     GoingScrolled,
+    /// It stays where it is, and gives way to what splits there (`GlassSplit::others`).
+    Yielding,
+}
+
+/// The most pieces of one `GlassSplit` (`menu_glass.hlsl`'s `split`).
+pub(crate) const MAX_SPLIT_PIECES: usize = 6;
+
+/// One round piece of a `GlassSplit`, in the surface's pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SplitPiece {
+    pub(crate) center: [f32; 2],
+    pub(crate) radius: f32,
+    /// What it is coloured with, and how much of that it has (`0`: clear glass as the others).
+    pub(crate) colour: [f32; 3],
+    pub(crate) dyed: f32,
+    /// How far it rises to the eye (`0..=1`).
+    pub(crate) lift: f32,
+}
+
+/// Raised glass that splits into drops and is one again: round pieces that run into each other
+/// where they come near, their colours with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GlassSplit {
+    pub(crate) pieces: [SplitPiece; MAX_SPLIT_PIECES],
+    pub(crate) count: usize,
+    /// How readily they flow into each other, in pixels: two do from about one and a half times that
+    /// apart.
+    pub(crate) blend: f32,
+    /// How much is there of the cards that give way to it (`CardPlace::Yielding`).
+    pub(crate) others: f32,
+}
+
+impl GlassSplit {
+    pub(crate) fn lay(&mut self, piece: SplitPiece) {
+        if self.count < MAX_SPLIT_PIECES {
+            self.pieces[self.count] = piece;
+            self.count += 1;
+        }
+    }
+
+    /// The box all of it is in, with its shadow: left, top, right, bottom.
+    fn room(&self, scale: f32) -> [f32; 4] {
+        let around = 2.0 * self.blend + 14.0 * scale;
+        let pieces = self.pieces[..self.count].iter();
+        pieces.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[l, t, r, b], piece| {
+            let ([x, y], far) = (piece.center, piece.radius + around);
+            [l.min(x - far), t.min(y - far), r.max(x + far), b.max(y + far)]
+        })
+    }
 }
 
 /// What lies on the glass of a `GlassFuse` surface and moves there on the GPU alone, in the
@@ -131,6 +191,8 @@ pub(crate) struct GlassFace {
     pub(crate) places: [CardPlace; MAX_GLASS_CARDS],
     /// How much of `dye` each has.
     pub(crate) dyed: [f32; MAX_GLASS_CARDS],
+    /// What splits into drops on it, over the cards.
+    pub(crate) split: GlassSplit,
 }
 
 impl GlassFace {
@@ -149,6 +211,10 @@ impl GlassFace {
         for card in &mut self.cards[..self.count] {
             card.center[0] += by[0];
             card.center[1] += by[1];
+        }
+        for piece in &mut self.split.pieces[..self.split.count] {
+            piece.center[0] += by[0];
+            piece.center[1] += by[1];
         }
         for place in [&mut self.drop.lead, &mut self.drop.tail, &mut self.glow] {
             place[0] += by[0];
@@ -508,12 +574,111 @@ impl MenuMaterial {
                 CardPlace::Scrolled => 2.0,
                 CardPlace::Going => 3.0,
                 CardPlace::GoingScrolled => 4.0,
+                CardPlace::Yielding => 5.0,
             };
             let radius = card.radius.min(half[0]).min(half[1]);
             // Below none it is let into the glass instead of lying on it.
             self.card_fx[i] = [radius, card.lift.clamp(-1.0, 1.0), turns, face.dyed[i].clamp(0.0, 1.0)];
         }
+        let split = &face.split;
+        self.split_fx = [split.count as f32, split.blend.max(0.0), split.others.clamp(0.0, 1.0), 0.0];
+        if split.count > 0 {
+            self.split_room = split.room(scale);
+        }
+        for (i, piece) in split.pieces.iter().take(split.count).enumerate() {
+            let [x, y] = piece.center;
+            let [r, g, b] = piece.colour;
+            self.split[i] = [x, y, piece.radius.max(0.5), piece.lift.clamp(0.0, 1.0)];
+            self.split_dye[i] = [r, g, b, piece.dyed.clamp(0.0, 1.0)];
+        }
         self
+    }
+
+    /// The island (`IslandGeometry`), in pixels: its body, the curves at the top edge and the drop
+    /// beside it. `black`: no glass at all but black, lit by nothing.
+    pub(crate) fn island(
+        body: GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        theme: &DockTheme,
+        shade: f32,
+        black: bool,
+    ) -> Self {
+        let palette = MenuPalette::for_dock_theme(theme);
+        // The drop is one liquid with it until it has come well out of its end.
+        let out = (drop[0] - body.center.x - body.half_size.x) / drop[2].max(1.0);
+        let neck = 12.0 * scale * (1.15 - out).clamp(0.0, 1.0);
+        let none = [0.0; 4];
+        let mut island = Self::new(
+            body,
+            [body.center.x, -1.0, shoulder, neck],
+            [1.0, 1.0, 0.0, 0.0],
+            [drop[0], drop[1], drop[2], 0.0],
+            none,
+            [0.0; 2],
+            scale,
+            theme,
+            &palette,
+        );
+        if black {
+            island.tint = [0.0, 0.0, 0.0, 1.0];
+            island.geometry[3] = 1.0;
+            island.dock_light = [0.0; 4];
+            island.material = [1.0, 0.0, 0.0, 1.0];
+        }
+        island.material[0] = shade;
+        island
+    }
+
+    /// What of a surface of `size` pixels `island` draws on, its shadow too: the rest stays clear.
+    pub(crate) fn island_is_on(
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
+        Self::island_within(body, shoulder, drop, ISLAND_SHADOW * scale, size)
+    }
+
+    /// What of what is behind the same surface this glass of the island's reads.
+    pub(crate) fn island_reads(
+        &self,
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        scale: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
+        let reach = glass_reach(scale, self.wants_blur().unwrap_or(0.0));
+        Self::island_within(body, shoulder, drop, reach, size)
+    }
+
+    /// The island and what lies up to `around` pixels from it.
+    fn island_within(
+        body: &GlassShape,
+        shoulder: f32,
+        drop: [f32; 3],
+        around: f32,
+        size: (i32, i32),
+    ) -> ScreenRect {
+        let side = body.half_size.x + shoulder.max(0.0);
+        let left = body.center.x - side.max(body.center.x - drop[0] + drop[2]) - around;
+        let right = (body.center.x + side).max(drop[0] + drop[2]) + around;
+        let bottom = (body.center.y + body.half_size.y).max(drop[1] + drop[2]) + around;
+        let (left, right) = (left.floor().max(0.0) as i32, (right.ceil() as i32).min(size.0));
+        let bottom = (bottom.ceil() as i32).min(size.1);
+        ScreenRect::new(left, 0, (right - left).max(0), bottom.max(0))
+    }
+
+    /// Glass of this tone (`0..=1`) that blurs `blur` times as far, drawn `shown` (`0..=1`) over
+    /// something as light as `ambient`. After `with_dock_pill`.
+    fn with_tone(mut self, tone: f32, blur: f32, shown: f32, ambient: f32) -> Self {
+        self.dock_pill[2] *= blur;
+        self.dock_pill[3] = tone;
+        self.morph_fx = [shown, 1.0, 0.0, 0.0];
+        self.with_ambient(ambient)
     }
 
     /// How far what is behind is to be blurred, when it is to be at all.
@@ -567,6 +732,98 @@ impl MenuMaterial {
     }
 }
 
+/// What a pane of the Dock's glass looks like ([`GlassPane`]).
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLook<'a> {
+    pub(crate) shape: GlassShape,
+    pub(crate) theme: &'a DockTheme,
+    pub(crate) scale: f32,
+    pub(crate) tone: f32,
+    /// How many times as far as the Dock's it blurs.
+    pub(crate) blur: f32,
+    pub(crate) shown: f32,
+    pub(crate) ambient: f32,
+}
+
+impl PaneLook<'_> {
+    /// How far it blurs: a deviation, in DIPs.
+    pub(crate) fn blur_dips(&self) -> f32 {
+        self.theme.soft_dips() * self.blur
+    }
+}
+
+/// What is behind a pane, and where that is in its window (`menu_glass.hlsl`'s `crop` and
+/// `sampling`).
+pub(crate) struct PaneDesktop<'a> {
+    pub(crate) view: &'a ID3D11ShaderResourceView,
+    pub(crate) crop: [f32; 4],
+    pub(crate) sampling: [f32; 4],
+    /// The same blurred as far as the pane blurs (`GlassBlur`), and its scale.
+    pub(crate) wide: Option<(&'a ID3D11ShaderResourceView, [f32; 2])>,
+}
+
+/// A pane of the Dock's glass drawn under something that draws the rest of its window itself
+/// (the menu bar), with the desktop it has.
+pub(crate) struct GlassPane {
+    program: Program,
+    uploaded: Option<MenuMaterial>,
+}
+
+impl GlassPane {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
+        let (vs, ps) = menu_shaders()?;
+        let program = Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)?;
+        Ok(Self { program, uploaded: None })
+    }
+
+    /// Draws it over all of `target`, whose viewport is set.
+    pub(crate) fn draw(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        target: &ID3D11RenderTargetView,
+        look: PaneLook<'_>,
+        desktop: Option<PaneDesktop<'_>>,
+    ) {
+        let palette = MenuPalette::for_dock_theme(look.theme);
+        let none = [0.0; 4];
+        let mut material = MenuMaterial::new(
+            look.shape, none, none, none, none, [0.0; 2], look.scale, look.theme, &palette,
+        )
+        .with_dock_pill(look.theme, look.scale)
+        .with_tone(look.tone, look.blur, look.shown, look.ambient);
+        material.material[2] = 0.0;
+        if let Some(desktop) = &desktop {
+            material.crop = desktop.crop;
+            material.sampling = desktop.sampling;
+            if let Some((_, [x, y])) = desktop.wide {
+                // Its own few taps are enough for a slight blur alone.
+                material.material[2] = DockTheme::frost_of(look.blur_dips());
+                material.page_fx[3] = look.blur_dips() * look.scale;
+                material.frost = [0.0, 0.0, x, y];
+            }
+        }
+        // SAFETY: The immediate context and these resources are used on the bar's thread alone.
+        unsafe {
+            if self.uploaded != Some(material) {
+                let constants = (&raw const material).cast();
+                context.UpdateSubresource(&self.program.constants, 0, None, constants, 0, 0);
+                self.uploaded = Some(material);
+            }
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            let seen = desktop.as_ref().map(|desktop| desktop.view.clone());
+            let wide = desktop.as_ref().and_then(|desktop| desktop.wide).map(|(view, _)| view.clone());
+            context.PSSetShaderResources(0, Some(&[seen, None, wide, None]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+        }
+    }
+}
+
 static SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob)>> = OnceLock::new();
 
 fn menu_shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
@@ -585,19 +842,46 @@ fn menu_shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
         .map_err(|error| Error::new(error.code(), error.message()))
 }
 
+/// Whether the driver has what it makes of the glass (`prewarm`), or will not get it ahead.
+static WARM: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Waits until the driver has what it makes of the glass. Were it to make it as a panel is first
+/// drawn, the Dock and all else that shares the device would stand still for that second or more.
+fn wait_until_warm() {
+    prewarm();
+    let (warm, told) = &WARM;
+    let warm = warm.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = told.wait_timeout_while(warm, Duration::from_secs(12), |warm| !*warm);
+}
+
 pub(super) fn prewarm() {
     static START: Once = Once::new();
     START.call_once(|| {
-        let _ = std::thread::Builder::new()
+        let set = || {
+            let (warm, told) = &WARM;
+            *warm.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            told.notify_all();
+        };
+        let started = std::thread::Builder::new()
             .name("mako-menu-shader".into())
-            .spawn(|| {
+            .spawn(move || {
                 // SAFETY: This thread's own priority: it gives way to whatever the user does.
                 let _ =
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                crate::glass_ink::prewarm();
-                crate::glass_blur::prewarm();
+                // The one the menus and the panels draw with is there already: what the driver makes
+                // for another comes too late for it.
+                let gpu = Gpu::shared(None);
+                if let (Some(gpu), Ok((vertex, pixel))) = (&gpu, menu_shaders())
+                    && let Ok(program) =
+                        Program::from_shaders(gpu.device(), vertex, pixel, size_of::<MenuMaterial>() as u32)
+                {
+                    gpu.keep(program);
+                }
+                crate::glass_ink::prewarm(gpu.as_ref());
+                crate::glass_blur::prewarm(gpu.as_ref());
                 let started = Instant::now();
                 let drawn = warm_driver();
+                set();
                 crate::probe_dwm_visual::capture_log(&format!(
                     "glass: ready for the first menu after {:.0} ms ({})",
                     started.elapsed().as_secs_f32() * 1000.0,
@@ -608,6 +892,9 @@ pub(super) fn prewarm() {
                     },
                 ));
             });
+        if started.is_err() {
+            set();
+        }
     });
 }
 
@@ -709,7 +996,7 @@ struct MenuCrop {
 pub(crate) struct MenuShader {
     capture: Option<DockCapture>,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    gpu: Gpu,
     target: ID3D11RenderTargetView,
     surface: DCompWindowSurface,
     program: Program,
@@ -734,7 +1021,13 @@ pub(crate) struct MenuShader {
     blur: Option<GlassBlur>,
     /// Goes up with each backdrop that comes.
     backdrops: u32,
+    /// The only part of the surface there is anything on (`draw_only_on`), and what keeps to it.
+    only_on: Option<ScreenRect>,
+    keeps_to: Option<ID3D11RasterizerState>,
 }
+
+/// How far around the island its shadow goes, in DIPs.
+const ISLAND_SHADOW: f32 = 40.0;
 
 /// Clamps a local-pixel dirty rectangle into a non-empty `D3D11_BOX` within `surface`.
 fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11_BOX> {
@@ -760,14 +1053,37 @@ fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11
 }
 
 impl MenuShader {
+    /// One that nothing is seen through, and that therefore follows no desktop.
+    pub(crate) fn opaque(ctx: &DCompContext, hwnd: HWND, rect: ScreenRect) -> Result<Self> {
+        Self::with_capture(ctx, hwnd, rect, None)
+    }
+
     pub(crate) fn new(
         ctx: &DCompContext,
         hwnd: HWND,
         rect: ScreenRect,
         capture_source: Option<&CaptureSource>,
     ) -> Result<Self> {
+        let capture = if let Some(source) = capture_source {
+            source.subscribe(hwnd).ok_or(E_FAIL)?
+        } else {
+            // SAFETY: A standalone menu uses the adapter that owns its presentation surface.
+            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
+            DockCapture::start(hwnd, adapter)
+                .map_err(|error| Error::new(E_FAIL, error.to_string()))?
+        };
+        Self::with_capture(ctx, hwnd, rect, Some(capture))
+    }
+
+    fn with_capture(
+        ctx: &DCompContext,
+        hwnd: HWND,
+        rect: ScreenRect,
+        capture: Option<DockCapture>,
+    ) -> Result<Self> {
         let size = (rect.width as u32, rect.height as u32);
         let device = ctx.device();
+        wait_until_warm();
         let (vs, ps) = menu_shaders()?;
         let program = Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)?;
         let overlay = Texture::new(device, size)?;
@@ -778,20 +1094,14 @@ impl MenuShader {
         // SAFETY: All resources use the same presentation device and premultiplied format.
         unsafe { device.CreateRenderTargetView(&surface.backbuffer()?, None, Some(&mut target))? };
         let target = target.ok_or(E_FAIL)?;
-        let capture = if let Some(source) = capture_source {
-            source.subscribe(hwnd).ok_or(E_FAIL)?
-        } else {
-            // SAFETY: A standalone menu uses the adapter that owns its presentation surface.
-            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
-            DockCapture::start(hwnd, adapter)
-                .map_err(|error| Error::new(E_FAIL, error.to_string()))?
-        };
         // Start while the capture-excluded popup is still hidden so the first morph can use it.
-        capture.request(rect, size);
+        if let Some(capture) = &capture {
+            capture.request(rect, size);
+        }
         Ok(Self {
-            capture: Some(capture),
+            capture,
             device: device.clone(),
-            context: ctx.immediate_context().clone(),
+            gpu: ctx.gpu().clone(),
             target,
             surface,
             program,
@@ -811,11 +1121,50 @@ impl MenuShader {
             shade: Easing::default(),
             blur: None,
             backdrops: 0,
+            only_on: None,
+            keeps_to: None,
         })
     }
 
     pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
         self.surface.waitable_handle()
+    }
+
+    /// From now on only `part` of the surface is drawn, the rest being clear: the island's is made
+    /// for it open, and it is small nearly all the time.
+    pub(crate) fn draw_only_on(&mut self, part: ScreenRect) {
+        if self.keeps_to.is_none() {
+            let within = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ScissorEnable: true.into(),
+                ..Default::default()
+            };
+            // SAFETY: A state of this device, described in full.
+            let _ = unsafe {
+                self.device.CreateRasterizerState(&within, Some(&mut self.keeps_to))
+            };
+        }
+        self.only_on = Some(part);
+    }
+
+    /// From now on only what changes behind `part` of the surface is drawn anew, as its glass reads
+    /// no more than that.
+    pub(crate) fn watch_only(&self, part: ScreenRect) {
+        if let Some(capture) = &self.capture {
+            let (x, y) = (self.rect.x + part.x, self.rect.y + part.y);
+            let part = ScreenRect::new(x, y, part.width, part.height);
+            capture.watch(Some(watched_around(part)));
+        }
+    }
+
+    /// Whether its window is on the screen. One that is kept for the next time, hidden, needs none
+    /// of what changes behind it: the capture follows the desktop for whoever does.
+    pub(crate) fn set_seen(&self, seen: bool) {
+        if let Some(capture) = &self.capture {
+            capture.set_pace(if seen { CapturePace::Live } else { CapturePace::Asleep });
+        }
     }
 
     pub(super) fn capture_source(&self) -> Option<CaptureSource> {
@@ -861,7 +1210,7 @@ impl MenuShader {
         };
         // SAFETY: `place` is within the texture and `pixels` holds that many rows of it.
         unsafe {
-            self.context.UpdateSubresource(
+            self.gpu.turn().UpdateSubresource(
                 &going.texture,
                 0,
                 Some(&place),
@@ -882,6 +1231,32 @@ impl MenuShader {
         self.present_region(pixels.map(|p| (p, None)), material, vsync)
     }
 
+    /// Gives the surface these parts of the foreground buffer, to be presented with the next.
+    pub(crate) fn upload_parts(&mut self, pixels: &[u32], parts: &[ScreenRect]) {
+        let size = (self.rect.width.max(0) as u32, self.rect.height.max(0) as u32);
+        if pixels.len() < size.0 as usize * size.1 as usize {
+            return;
+        }
+        let turn = self.gpu.turn();
+        for part in parts {
+            let Some(place) = dirty_rect_to_d3d_box(*part, size) else {
+                continue;
+            };
+            let from = place.top as usize * size.0 as usize + place.left as usize;
+            // SAFETY: `place` is clamped to the surface, and `pixels` holds all of it.
+            unsafe {
+                turn.UpdateSubresource(
+                    &self.overlay.texture,
+                    0,
+                    Some(&place),
+                    pixels.as_ptr().add(from).cast(),
+                    size.0 * 4,
+                    0,
+                );
+            }
+        }
+    }
+
     /// Presents the glass surface, optionally uploading either the entire foreground buffer
     /// (`dirty == None`) or only a clamped sub-rectangle (`dirty == Some(rect)`) via `D3D11_BOX`.
     pub(crate) fn present_region(
@@ -892,6 +1267,9 @@ impl MenuShader {
     ) -> Result<bool> {
         self.update_backdrop()?;
         self.material = material;
+        // All of the frame is one turn, its present too.
+        let gpu = self.gpu.clone();
+        let turn = gpu.turn();
         if let Some((pixels, dirty)) = pixels {
             let surface_w = self.rect.width.max(0) as u32;
             let surface_h = self.rect.height.max(0) as u32;
@@ -904,7 +1282,7 @@ impl MenuShader {
                         // SAFETY: `dirty_rect_to_d3d_box` clamps `box_` within `surface_w x surface_h`,
                         // and `pixels` holds the full popup surface (`surface_w * surface_h`).
                         unsafe {
-                            self.context.UpdateSubresource(
+                            turn.UpdateSubresource(
                                 &self.overlay.texture,
                                 0,
                                 Some(&box_),
@@ -918,7 +1296,7 @@ impl MenuShader {
                 None => {
                     // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
                     unsafe {
-                        self.context.UpdateSubresource(
+                        turn.UpdateSubresource(
                             &self.overlay.texture,
                             0,
                             None,
@@ -930,7 +1308,7 @@ impl MenuShader {
                 }
             }
         }
-        self.draw();
+        self.draw(&turn);
         if vsync {
             self.surface.present_gpu_vsync()?;
         } else {
@@ -976,7 +1354,7 @@ impl MenuShader {
             return (None, false);
         };
         if self.ink.is_none() {
-            self.ink = InkMeter::new(&self.device, &self.context).ok();
+            self.ink = InkMeter::new(&self.device).ok();
         }
         let Some(meter) = &mut self.ink else {
             return (None, false);
@@ -994,7 +1372,7 @@ impl MenuShader {
             crop.rotation as f32,
             1.0,
         ];
-        meter.read(&crop.texture.view, area, place, sampling, self.backdrops)
+        meter.read(&self.gpu.turn(), &crop.texture.view, area, place, sampling, self.backdrops)
     }
 
     /// Has what is behind before the first frame is drawn, waiting up to `most` for it: for a
@@ -1014,7 +1392,9 @@ impl MenuShader {
             {
                 return Ok(false);
             }
-            self.draw();
+            let gpu = self.gpu.clone();
+            let turn = gpu.turn();
+            self.draw(&turn);
             self.surface.present_gpu()?;
             self.backdrop_presents += 1;
         }
@@ -1078,7 +1458,8 @@ impl MenuShader {
         // under its keyed lock; the animation samples the local copy without waiting.
         unsafe {
             let src = source.view.GetResource()?;
-            self.context.CopySubresourceRegion(
+            let turn = self.gpu.turn();
+            turn.CopySubresourceRegion(
                 &backdrop.texture.texture,
                 0,
                 0,
@@ -1088,7 +1469,7 @@ impl MenuShader {
                 0,
                 Some(&region),
             );
-            self.context.Flush();
+            turn.Flush();
         }
         backdrop.region = frame.region;
         backdrop.rotation = frame.rotation;
@@ -1097,7 +1478,7 @@ impl MenuShader {
         Ok(true)
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, context: &ID3D11DeviceContext) {
         let mut material = self.material;
         let cached = self
             .backdrop
@@ -1137,7 +1518,7 @@ impl MenuShader {
                     turn: self.backdrops,
                 };
                 [material.frost[2], material.frost[3]] = blur.scale();
-                Some(blur.of(&self.context, &backdrop, deviation))
+                Some(blur.of(context, &backdrop, deviation))
             });
         if blurred.is_none() {
             material.frost = [0.0; 4];
@@ -1147,10 +1528,10 @@ impl MenuShader {
             material.going[1] = 0.0;
         }
 
-        // SAFETY: The popup uses the immediate context and its private textures on the UI thread.
+        // SAFETY: The context is this thread's for the frame, and the textures are the popup's own.
         unsafe {
             if self.uploaded != Some(material) {
-                self.context.UpdateSubresource(
+                context.UpdateSubresource(
                     &self.program.constants,
                     0,
                     None,
@@ -1160,23 +1541,19 @@ impl MenuShader {
                 );
                 self.uploaded = Some(material);
             }
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.rect.width as f32,
                 Height: self.rect.height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
-            self.context.PSSetShader(&self.program.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
-            self.context.PSSetShaderResources(
+            context.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.program.vertex, None);
+            context.PSSetShader(&self.program.pixel, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+            context.PSSetShaderResources(
                 0,
                 Some(&[
                     cached.map(|crop| crop.texture.view.clone()),
@@ -1185,12 +1562,31 @@ impl MenuShader {
                     self.going.as_ref().map(|going| going.view.clone()),
                 ]),
             );
-            self.context.Draw(3, 0);
-            self.context
-                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            let part = self.only_on.zip(self.keeps_to.as_ref());
+            if let Some((on, keeps_to)) = part {
+                // What the buffer had is not known.
+                context.ClearRenderTargetView(&self.target, &[0.0; 4]);
+                context.RSSetScissorRects(Some(&[RECT {
+                    left: on.x,
+                    top: on.y,
+                    right: on.right(),
+                    bottom: on.bottom(),
+                }]));
+                context.RSSetState(keeps_to);
+            }
+            context.Draw(3, 0);
+            if part.is_some() {
+                // What else this thread draws in the same turn is to be whole.
+                context.RSSetState(None);
+            }
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
     }
 }
+
+#[cfg(test)]
+#[path = "menu_glass_bench.rs"]
+mod bench;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1207,15 +1603,197 @@ pub(crate) mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
+    #[test]
+    fn nothing_of_the_island_is_drawn_off_the_part_it_is_drawn_on() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0f32, 1.5, 2.0] {
+            let size = ((640.0 * scale) as u32, (400.0 * scale) as u32);
+            let middle = size.0 as f32 * 0.5;
+            let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+            let nothing = vec![0u32; desktop.len()];
+            // Small, playing music, with a drop beside it, and open; each at the edge or below it.
+            for (wide, tall, shoulder, drop) in [
+                (96.0, 26.0, 6.0, [0.0; 3]),
+                (182.0, 33.0, 8.0, [0.0; 3]),
+                (182.0, 33.0, 8.0, [120.0, 17.0, 15.0]),
+                (500.0, 248.0, 14.0, [0.0; 3]),
+            ] {
+                for (top, theme, black) in [
+                    (0.0, DockTheme::dark(), true),
+                    (0.0, DockTheme::light(), false),
+                    (8.0, DockTheme::dark(), false),
+                ] {
+                    let past = if top > 0.0 { 0.0 } else { 80.0 };
+                    let half = Vec2::new(wide * 0.5 * scale, (tall + past) * 0.5 * scale);
+                    let center = Vec2::new(middle, (top + tall) * scale - half.y);
+                    let body = GlassShape::rounded(center, half, 16.0 * scale, 4.0);
+                    let drop: [f32; 3] = if drop[2] > 0.0 {
+                        [middle + drop[0] * scale, drop[1] * scale, drop[2] * scale]
+                    } else {
+                        [middle, 0.0, 0.0]
+                    };
+                    let shoulder = shoulder * scale;
+                    let material =
+                        MenuMaterial::island(body, shoulder, drop, scale, &theme, 1.0, black);
+                    let drawn = gpu.render(size, &desktop, &nothing, material).expect("drawn");
+                    let within = (size.0 as i32, size.1 as i32);
+                    let on = MenuMaterial::island_is_on(&body, shoulder, drop, scale, within);
+                    let past = drawn.iter().enumerate().filter(|(i, px)| {
+                        let (x, y) = (*i as i32 % within.0, *i as i32 / within.0);
+                        let inside = x >= on.x && x < on.right() && y >= on.y && y < on.bottom();
+                        **px != 0 && !inside
+                    });
+                    let what = format!("{wide}x{tall} at {top}, {scale}x, black {black}: {on:?}");
+                    assert_eq!(past.count(), 0, "{what}");
+                    assert!(drawn.iter().any(|px| *px != 0), "{what}");
+                    if wide < 200.0 {
+                        let part = on.width * on.height;
+                        assert!(part * 5 < within.0 * within.1, "{what}: most of it is left out");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the menu bar's glass and the island take the GPU, as large as they are on a display of
+    /// 1920 pixels.
+    #[test]
+    #[ignore = "prints what the glass costs the GPU"]
+    fn what_the_bar_and_the_island_cost() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        gpu.timing.set(true);
+        let theme = DockTheme::dark();
+        let picture = |size: (u32, u32)| -> Vec<u32> {
+            (0..size.0 * size.1).map(|i| 0xFF00_0000 | (i.wrapping_mul(2_654_435_761) >> 8)).collect()
+        };
+        let show = |name: &str, size: (u32, u32), material: MenuMaterial| {
+            let desktop = picture(size);
+            let _ = gpu.render(size, &desktop, &vec![0; desktop.len()], material).expect("drawn");
+            let (blur, draw) = gpu.took.get();
+            println!("COST {name:<28} {:>4}x{:<4} blur {blur:6.1} us, draw {draw:6.1} us", size.0, size.1);
+        };
+        let bar = |frost: f32| {
+            let size = (1920u32, 28u32);
+            let half = Vec2::new(1000.0, 60.0);
+            let body = GlassShape::rounded(Vec2::new(960.0, 28.0 - half.y), half, 0.0, 2.0);
+            let none = [0.0; 4];
+            let palette = MenuPalette::for_dock_theme(&theme);
+            let mut material =
+                MenuMaterial::new(body, none, none, none, none, [0.0; 2], 1.0, &theme, &palette)
+                    .with_dock_pill(&theme, 1.0)
+                    .with_tone(1.0, 4.0, 1.0, 0.0);
+            material.material[2] = frost;
+            material.page_fx[3] = 10.0;
+            (size, material)
+        };
+        for (name, frost) in [("menu bar, slight blur", 0.0), ("menu bar, wide blur", 1.0)] {
+            let (size, material) = bar(frost);
+            show(name, size, material);
+        }
+        let half = Vec2::new(82.0, 55.0);
+        let body = GlassShape::rounded(Vec2::new(288.0, 30.0 - half.y), half, 15.0, 4.0);
+        for (name, black) in [("island, glass", false), ("island, black", true)] {
+            let words = GlassText { light: true, shade: 1.0, busy: 1.0, moving: false };
+            let mut material =
+                MenuMaterial::island(body, 6.0, [288.0, 0.0, 0.0], 1.0, &theme, 1.0, black);
+            if !black {
+                material = material.with_text(words, &theme);
+            }
+            show(name, (576, 360), material);
+        }
+    }
+
+    /// `desktop` with stripes over all of it but `part`.
+    pub(crate) fn striped_but_for(desktop: &[u32], width: u32, part: ScreenRect) -> Vec<u32> {
+        let place = |i: usize| (i as i32 % width as i32, i as i32 / width as i32);
+        desktop
+            .iter()
+            .enumerate()
+            .map(|(i, px)| match place(i) {
+                (x, y) if part.contains(x, y) => *px,
+                (x, y) if (x / 8 + y / 8) % 2 == 0 => 0xFF_FFFFFF,
+                _ => 0xFF_000000,
+            })
+            .collect()
+    }
+
+    /// The most any channel of two pictures differs by.
+    pub(crate) fn furthest_apart(one: &[u32], other: &[u32]) -> u32 {
+        let channels = |px: u32| [px >> 24, (px >> 16) & 255, (px >> 8) & 255, px & 255];
+        one.iter()
+            .zip(other)
+            .flat_map(|(a, b)| channels(*a).into_iter().zip(channels(*b)))
+            .map(|(a, b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn what_changes_beside_what_the_island_reads_shows_nowhere_on_it() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0f32, 1.5] {
+            let size = ((640.0 * scale) as u32, (400.0 * scale) as u32);
+            let middle = size.0 as f32 * 0.5;
+            let desktop = vec![0xFF_C0_80_40u32; (size.0 * size.1) as usize];
+            let nothing = vec![0u32; desktop.len()];
+            for (wide, tall, radius, drop) in [
+                (164.0, 30.0, 15.0, [0.0; 3]),
+                (182.0, 33.0, 16.0, [120.0, 17.0, 15.0]),
+                (500.0, 248.0, 24.0, [0.0; 3]),
+            ] {
+                let mut blurry = DockTheme::dark();
+                blurry.glass.blur_radius = Some(30.0);
+                for theme in [DockTheme::dark(), DockTheme::light(), blurry] {
+                    let half = Vec2::new(wide * 0.5 * scale, (tall + 80.0) * 0.5 * scale);
+                    let center = Vec2::new(middle, tall * scale - half.y);
+                    let body = GlassShape::rounded(center, half, radius * scale, 4.0);
+                    let drop: [f32; 3] = if drop[2] > 0.0 {
+                        [middle + drop[0] * scale, drop[1] * scale, drop[2] * scale]
+                    } else {
+                        [middle, 0.0, 0.0]
+                    };
+                    let shoulder = 8.0 * scale;
+                    let words = GlassText { light: true, shade: 1.0, busy: 1.0, moving: false };
+                    let material =
+                        MenuMaterial::island(body, shoulder, drop, scale, &theme, 1.0, false)
+                            .with_text(words, &theme);
+                    let within = (size.0 as i32, size.1 as i32);
+                    let part = material.island_reads(&body, shoulder, drop, scale, within);
+                    let other = striped_but_for(&desktop, size.0, part);
+                    let [one, other] = [&desktop, &other]
+                        .map(|behind| gpu.render(size, behind, &nothing, material).expect("drawn"));
+                    let apart = furthest_apart(&one, &other);
+                    assert!(apart <= 2, "{wide}x{tall}, {scale}x: {apart} with {part:?}");
+                    if wide < 200.0 && material.wants_blur().is_none_or(|blur| blur <= 10.0) {
+                        let much = part.width * part.height;
+                        assert!(much * 2 < within.0 * within.1, "{part:?} is most of it");
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) struct HeadlessMenuGpu {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         program: Program,
+        /// What the last picture took the GPU while `timing`, in microseconds: its blur, and the
+        /// rest.
+        pub(crate) took: std::cell::Cell<(f64, f64)>,
+        pub(crate) timing: std::cell::Cell<bool>,
     }
 
     impl HeadlessMenuGpu {
         pub(crate) fn device(&self) -> &ID3D11Device {
             &self.device
+        }
+
+        pub(crate) fn context(&self) -> &ID3D11DeviceContext {
+            &self.context
         }
 
         pub(crate) fn new() -> Result<Self> {
@@ -1258,7 +1836,57 @@ pub(crate) mod tests {
                 device,
                 context,
                 program,
+                took: Default::default(),
+                timing: Default::default(),
             })
+        }
+
+        /// What `draw` takes the GPU, in microseconds: the median of some runs of a hundred each.
+        pub(crate) fn time(&self, draw: impl Fn(u32)) -> f64 {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+                D3D11_QUERY_TIMESTAMP_DISJOINT, ID3D11Query,
+            };
+            const DRAWS: u32 = 100;
+            let query = |kind| {
+                let mut made: Option<ID3D11Query> = None;
+                // SAFETY: A query of this device, described in full.
+                unsafe {
+                    let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+                    self.device.CreateQuery(&desc, Some(&mut made)).expect("a query");
+                }
+                made.expect("a query")
+            };
+            let run = |round: u32| {
+                let whole = query(D3D11_QUERY_TIMESTAMP_DISJOINT);
+                let (from, to) = (query(D3D11_QUERY_TIMESTAMP), query(D3D11_QUERY_TIMESTAMP));
+                // SAFETY: The test's own context; each answer is as large as its query's.
+                unsafe {
+                    self.context.Begin(&whole);
+                    self.context.End(&from);
+                    (0..DRAWS).for_each(|at| draw(round * DRAWS + at));
+                    self.context.End(&to);
+                    self.context.End(&whole);
+                    let answer = |of: &ID3D11Query, into: *mut std::ffi::c_void, size: usize| {
+                        let get = self.context.vtable().GetData;
+                        while get(self.context.as_raw(), of.as_raw(), into, size as u32, 0).0 != 0 {
+                            std::thread::yield_now();
+                        }
+                    };
+                    let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                    let (mut a, mut b) = (0u64, 0u64);
+                    answer(&whole, (&raw mut clock).cast(), size_of_val(&clock));
+                    answer(&from, (&raw mut a).cast(), 8);
+                    answer(&to, (&raw mut b).cast(), 8);
+                    (b - a) as f64 / clock.Frequency as f64 * 1e6 / f64::from(DRAWS)
+                }
+            };
+            let mut runs: Vec<f64> = (0..12).map(run).collect();
+            // The first ones have the GPU come out of its rest.
+            runs.drain(..3);
+            runs.sort_by(f64::total_cmp);
+            runs[runs.len() / 2]
         }
 
         pub(crate) fn render(
@@ -1380,6 +2008,13 @@ pub(crate) mod tests {
                 };
                 blurred = Some(blur.of(&self.context, &backdrop, deviation));
                 blur_scale = Some(blur.scale());
+                if self.timing.get() {
+                    let blur = std::cell::RefCell::new(blur);
+                    let took = self.time(|turn| {
+                        blur.borrow_mut().of(&self.context, &Backdrop { turn: turn + 2, ..backdrop }, deviation);
+                    });
+                    self.took.set((took, 0.0));
+                }
             }
             let constants = constants(blur_scale);
 
@@ -1465,6 +2100,10 @@ pub(crate) mod tests {
                     ]),
                 );
                 self.context.Draw(3, 0);
+                if self.timing.get() {
+                    let took = self.time(|_| self.context.Draw(3, 0));
+                    self.took.set((if blur.is_some() { self.took.get().0 } else { 0.0 }, took));
+                }
                 self.context
                     .PSSetShaderResources(0, Some(&[None, None, None, None]));
                 self.context.OMSetRenderTargets(None, None);
@@ -1671,9 +2310,9 @@ pub(crate) mod tests {
         assert_eq!(frames.last(), Some(&(1.0, false)), "it settles");
     }
 
-    /// Wherever its labels can be read without help, a dark menu is the Dock's glass to the pixel:
-    /// the same tint, colour and rim, at any glass setting. A light one is thicker: the same, a
-    /// little whiter, and never darker.
+    /// A menu is the Dock's glass at any glass setting, of the same tint and colour, with more light
+    /// of its own. Over what is dark a dark one is lighter by as much in every colour, as macOS 27's
+    /// is (`night_glass`); a light one is thicker, a little whiter, and never darker.
     #[test]
     fn a_menu_is_the_docks_own_glass_with_every_setting() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
@@ -1727,7 +2366,9 @@ pub(crate) mod tests {
                     let (a, b) = (unpack(menu_px[at]), unpack(dock_px[at]));
                     let parts = [(a.0, b.0), (a.1, b.1), (a.2, b.2)];
                     // A light menu is whiter than the Dock, which lets more through.
-                    let near = !dark || parts.iter().all(|&(menu, dock)| menu.abs_diff(dock) <= 12);
+                    let over = parts.map(|(menu, dock)| i32::from(menu) - i32::from(dock));
+                    let (least, most) = (over.iter().min().unwrap(), over.iter().max().unwrap());
+                    let near = !dark || (*least >= 10 && *most <= 45 && most - least <= 12);
                     let whiter = dark
                         || parts
                             .iter()
@@ -1929,6 +2570,101 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The fine dark line around a menu is macOS 27's: the same on all four sides, half a DIP wide,
+    /// and much fainter on light glass than on dark.
+    #[test]
+    fn a_menus_dark_line_is_as_even_and_as_strong_as_the_macs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        for (theme, strong) in [(DockTheme::dark(), 0.80), (DockTheme::light(), 0.21)] {
+            for scale in [1.0f32, 2.0] {
+                let side = (240.0 * scale) as u32;
+                let middle = side / 2;
+                let half = 80.0 * scale;
+                let menu = MenuMaterial::new(
+                    GlassShape::rounded(
+                        Vec2::new(middle as f32, middle as f32),
+                        Vec2::new(half, half),
+                        12.0 * scale,
+                        4.0,
+                    ),
+                    [0.0; 4],
+                    [1.0, 1.0, 0.0, 1.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [8.0, 0.0],
+                    scale,
+                    &theme,
+                    &MenuPalette::for_dock_theme(&theme),
+                )
+                .with_text(GlassText::of_theme(&theme), &theme);
+                let pixels = (side * side) as usize;
+                let out = gpu
+                    .render((side, side), &vec![0xFF80_8080; pixels], &vec![0; pixels], menu)
+                    .unwrap();
+                let half = half as i32;
+                for (x, y) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    // How much of the light what lies `out_by` pixels outside lets through.
+                    let clear = |out_by: i32| {
+                        let reach = |way: i32| match way {
+                            -1 => middle as i32 - half - 1 - out_by,
+                            1 => middle as i32 + half + out_by,
+                            _ => middle as i32,
+                        };
+                        let at = reach(y) as u32 * side + reach(x) as u32;
+                        1.0 - f32::from(unpack(out[at as usize]).3) / 255.0
+                    };
+                    // The shadow alone would go on as it comes from further out.
+                    let line = 1.0 - clear(0) / (2.0 * clear(1) - clear(2));
+                    let asked = strong * 0.5 * scale;
+                    assert!(
+                        (line - asked).abs() < 0.05,
+                        "{:?} at {scale}, side {x},{y}: {line}, not {asked}",
+                        theme.mode
+                    );
+                }
+            }
+        }
+    }
+
+    /// A dark menu over backdrops of a macOS 27 capture, seen beside the menu and through it: a
+    /// near-black window, a dark widget and a wallpaper. White text still reads over white.
+    #[test]
+    fn a_dark_menu_is_as_light_as_the_macs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let theme = DockTheme::dark();
+        let side = 240u32;
+        let menu = MenuMaterial::new(
+            GlassShape::rounded(Vec2::new(120.0, 120.0), Vec2::new(80.0, 80.0), 12.0, 4.0),
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [8.0, 0.0],
+            1.0,
+            &theme,
+            &MenuPalette::for_dock_theme(&theme),
+        )
+        .with_text(GlassText::of_theme(&theme), &theme);
+        let luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let seen = |backdrop: u32| {
+            let pixels = (side * side) as usize;
+            let out = gpu
+                .render((side, side), &vec![backdrop; pixels], &vec![0; pixels], menu)
+                .unwrap();
+            let (r, g, b, _) = unpack(out[(120 * side + 120) as usize]);
+            luma(f32::from(r), f32::from(g), f32::from(b))
+        };
+        for (backdrop, mac) in [
+            (0xFF32_302F, luma(76.0, 75.0, 75.0)),
+            (0xFF34_1801, luma(95.0, 64.0, 37.0)),
+            (0xFF72_5B42, luma(123.0, 98.0, 71.0)),
+        ] {
+            let ours = seen(backdrop);
+            assert!((ours - mac).abs() < 8.0, "{backdrop:#x}: {ours}, not {mac}");
+        }
+        assert!(seen(0xFFFF_FFFF) < 119.0);
     }
 
     #[test]

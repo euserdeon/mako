@@ -11,10 +11,12 @@ use shell_core::{
 };
 
 use super::files::{FileKind, FileLook, Inside};
-use super::plan::{BAR_H, CHIP_H, Grid, INSET};
+use super::plan::{CHIP_H, FOOT_H, Grid, INSET};
+use super::split::{self, NAME_H, Split};
 use super::{
     CORNER, Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
-    UiRect, draw_result_badge, draw_search_icon, mix_rgb, prebake_rounded_bitmap,
+    UiRect, draw_result_badge, draw_search_icon, mix_rgb, panel_glyphs, prebake_rounded_bitmap,
+    tab_icons,
 };
 use crate::ui_text::{self, Align, TextStyle};
 
@@ -63,10 +65,24 @@ pub(super) fn width(text: &str, (semibold, size): (bool, f32), scale: f32) -> f3
 }
 
 const ACCOUNT_FONT: (bool, f32) = (true, 13.0);
+/// The names under the icons along the bottom.
+const NAME_FONT: (bool, f32) = (true, 10.5);
+/// Those icons, and where they and their names are in a button, from its top.
+const FOOT_ICON: f32 = 22.0;
+const FOOT_ICON_Y: f32 = 21.0;
+const FOOT_NAME_Y: f32 = 34.0;
+/// How strong they are when not the chosen one.
+const REST: f32 = 0.76;
 
 /// How wide the account's button is with `name` on it, in DIPs: a long one is cut short.
 pub(super) fn account_width(name: &str) -> f32 {
-    (BAR_H + width(name, ACCOUNT_FONT, 1.0) + 24.0).ceil().min(210.0)
+    (FOOT_H + width(name, ACCOUNT_FONT, 1.0) + 24.0).ceil().min(210.0)
+}
+
+/// How wide `name` is under an icon along the bottom, in pixels.
+#[cfg(test)]
+pub(super) fn foot_width(name: &str, scale: f32) -> f32 {
+    width(name, NAME_FONT, scale)
 }
 
 /// `text` broken between words into lines no wider than `room`, at most `most`: the last one
@@ -295,21 +311,56 @@ fn when(opened_ms: u64, (now, now_ms): (DateTime, u64), lang: Language, use_24h:
     }
 }
 
-/// A tab's icon: filled while it is the chosen one, and else in lines, as fine as the rest.
-const fn tab_symbol(tab: LauncherTab, chosen: bool) -> char {
-    use mako_ui::cupertino as set;
-    match (tab, chosen) {
-        (LauncherTab::Home, true) => set::HOUSE_FILL,
-        (LauncherTab::Home, false) => set::HOUSE,
-        (LauncherTab::Apps, true) => set::SQUARE_GRID_2X2_FILL,
-        (LauncherTab::Apps, false) => set::SQUARE_GRID_2X2,
-        (LauncherTab::Files, true) => set::DOC_FILL,
-        (LauncherTab::Files, false) => set::DOC,
-        (LauncherTab::Actions, true) => set::BOLT_FILL,
-        (LauncherTab::Actions, false) => set::BOLT,
-        (LauncherTab::Clipboard, true) => set::DOC_ON_CLIPBOARD_FILL,
-        (LauncherTab::Clipboard, false) => set::DOC_ON_CLIPBOARD,
+/// `mask`, `side` pixels square, `zoom` times as large with its middle right at (`cx`, `cy`), between
+/// pixels too: what moves by less than one does not tremble.
+fn draw_moving(
+    c: &mut PanelCanvas<'_>,
+    (mask, side): (&[u8], u32),
+    (cx, cy): (f32, f32),
+    zoom: f32,
+    rgb: Rgb,
+    alpha: f32,
+) {
+    if zoom <= 0.05 || alpha <= 0.004 {
+        return;
     }
+    let n = side as i32;
+    let at = |x: i32, y: i32| {
+        let inside = (0..n).contains(&x) && (0..n).contains(&y);
+        if inside { f32::from(mask[(y * n + x) as usize]) } else { 0.0 }
+    };
+    let (mx, my) = (c.ox + cx, c.oy + cy);
+    let half = side as f32 * 0.5;
+    let reach = half * zoom + 1.0;
+    for py in (my - reach).floor() as i32..=(my + reach).ceil() as i32 {
+        for px in (mx - reach).floor() as i32..=(mx + reach).ceil() as i32 {
+            let u = (px as f32 + 0.5 - mx) / zoom + half - 0.5;
+            let v = (py as f32 + 0.5 - my) / zoom + half - 0.5;
+            let (x, y) = (u.floor(), v.floor());
+            let (fx, fy) = (u - x, v - y);
+            let (x, y) = (x as i32, y as i32);
+            let top = at(x, y) * (1.0 - fx) + at(x + 1, y) * fx;
+            let foot = at(x, y + 1) * (1.0 - fx) + at(x + 1, y + 1) * fx;
+            let cover = (top * (1.0 - fy) + foot * fy) / 255.0;
+            if cover > 0.004 {
+                c.plot(px, py, cover, rgb, alpha);
+            }
+        }
+    }
+}
+
+/// What each option is called under its drop, and its icon. That some of them ask first is seen soon
+/// enough, so the names go without their dots.
+fn power_option(action: PowerAction, lang: Language) -> (PanelGlyph, &'static str) {
+    let t = ui_strings(lang);
+    let (glyph, name) = match action {
+        PowerAction::Lock => (PanelGlyph::Lock, t.lock_screen),
+        PowerAction::Sleep => (PanelGlyph::Moon, t.sleep),
+        PowerAction::Restart => (PanelGlyph::Restart, t.restart),
+        PowerAction::ShutDown => (PanelGlyph::Power, t.shutdown),
+        PowerAction::SignOut => (PanelGlyph::Leave, t.sign_out),
+    };
+    (glyph, name.trim_end_matches('…'))
 }
 
 impl LauncherPanel {
@@ -676,7 +727,7 @@ impl LauncherPanel {
         write(c, title, text, (true, 15.0), TextAlign::Left, ink, 0.96);
     }
 
-    /// The account's page and the power page: a card for each choice.
+    /// The account's page: a card for each choice.
     fn draw_choices(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
         let t = ui_strings(self.lang);
@@ -684,11 +735,8 @@ impl LauncherPanel {
         for (i, &control) in self.choices().iter().enumerate() {
             let r = self.choice_rect(i);
             let (glyph, label) = match control {
-                Control::Choose(PowerAction::Lock) => (PanelGlyph::Lock, t.lock_screen),
-                Control::Choose(PowerAction::Sleep) => (PanelGlyph::Moon, t.sleep),
-                Control::Choose(PowerAction::Restart) => (PanelGlyph::Restart, t.restart),
-                Control::Choose(PowerAction::ShutDown) => (PanelGlyph::Power, t.shutdown),
                 Control::Choose(PowerAction::SignOut) => (PanelGlyph::Leave, t.sign_out),
+                Control::Choose(action) => power_option(action, self.lang),
                 _ => (PanelGlyph::Person, t.launcher_account_settings),
             };
             let ink = c.text_rgb();
@@ -756,12 +804,28 @@ impl LauncherPanel {
             Page::Tab(LauncherTab::Files) => self.draw_files(c),
             Page::Tab(LauncherTab::Actions) => self.draw_actions(c),
             Page::Tab(LauncherTab::Clipboard) => self.draw_clips(c),
-            Page::Account | Page::Power => self.draw_choices(c),
+            Page::Account => self.draw_choices(c),
             Page::Confirm(action) => self.draw_confirm(c, action),
         }
     }
 
     // ---- The bar -------------------------------------------------------------------------
+
+    /// Every name along the bottom, and the room it has, in pixels.
+    #[cfg(test)]
+    pub(super) fn foot_names(&self) -> Vec<(&'static str, f32)> {
+        let s = self.scale;
+        let tabs = self.plan.tabs.iter();
+        let mut all: Vec<_> =
+            tabs.map(|&(tab, r)| (tab.short_label(settings_strings(self.lang)), (r.w - 6.0) * s)).collect();
+        if let Some(whole) = self.plan.power.map(|power| self.px(power)) {
+            all.push((ui_strings(self.lang).launcher_power, whole.w - 8.0 * s));
+            for drop in self.split.drops(whole, s) {
+                all.push((power_option(drop.action, self.lang).1, Split::place(0, whole, s).w));
+            }
+        }
+        all
+    }
 
     /// How wide the first `chars` characters of the query are drawn.
     fn width_to(&self, chars: usize) -> f32 {
@@ -836,23 +900,103 @@ impl LauncherPanel {
             let (rgb, alpha) = match (chosen, c.dark) {
                 (true, false) => (accent, 1.0),
                 (true, true) => (mix_rgb(accent, WHITE, 0.50), 1.0),
-                (false, _) => (ink, 0.58),
+                (false, _) => (ink, REST),
             };
-            c.draw_symbol(tab_symbol(tab, chosen), r.cx(), r.cy(), 21.0 * s, rgb, alpha);
+            let side = (FOOT_ICON * s).round() as u32;
+            let icon = tab_icons::tab(tab, chosen, side);
+            c.draw_mask(&icon, side, r.cx(), r.y + FOOT_ICON_Y * s, rgb, alpha);
+            let name = tab.short_label(settings_strings(self.lang));
+            let under = UiRect::new(r.x, r.y + FOOT_NAME_Y * s, r.w, NAME_H * s);
+            write(c, name, under, NAME_FONT, TextAlign::Center, rgb, alpha);
         }
-        self.draw_account(c);
+        // The account gives its place to the drops.
+        let (whole, left) = (c.ink, self.split.room_left());
+        if left > 0.004 {
+            c.ink = whole * left;
+            self.draw_account(c);
+            c.ink = whole;
+        }
         if let Some(power) = self.plan.power {
-            let r = self.px(power);
-            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 21.0 * s, ink, 0.80);
+            self.draw_split(c, self.px(power));
         }
     }
 
-    /// The name of what has only a picture, while it is pointed at: where it goes, and it.
+    /// The power button's sign and name, and those of the drops it splits into; their glass is
+    /// `Split::glass`.
+    fn draw_split(&self, c: &mut PanelCanvas<'_>, whole: UiRect) {
+        let s = self.scale;
+        let ink = c.text_rgb();
+        let open = self.split.opened();
+        let (x, y, r) = self.split.button(whole, s);
+        let drops = self.split.drops(whole, s);
+        if self.draws_cards {
+            for drop in drops.iter().filter(|drop| drop.dyed > 0.0) {
+                let place = UiRect::new(drop.x - drop.r, drop.y - drop.r, 2.0 * drop.r, 2.0 * drop.r);
+                c.fill_rounded_rect(place, drop.r, split::rgb_of(drop.action), 0.92 * drop.dyed);
+            }
+            c.draw_card(UiRect::new(x - r, y - r, 2.0 * r, 2.0 * r), r, false);
+        }
+        let side = (FOOT_ICON * s).round() as u32;
+        // At rest both are drawn pixel by pixel, and between pixels only as they move.
+        let moving = self.split.is_parting();
+        for drop in &drops {
+            let (glyph, name) = power_option(drop.action, self.lang);
+            let icon = panel_glyphs::mask(glyph, side);
+            if moving {
+                let zoom = drop.r / (split::DROP_R * s);
+                draw_moving(c, (&icon, side), (drop.x, drop.y), zoom, WHITE, drop.icon);
+            } else if drop.icon > 0.0 {
+                c.draw_mask(&icon, side, drop.x, drop.y, WHITE, 1.0);
+            }
+            if drop.name > 0.0 {
+                let under = UiRect::new(drop.x - 40.0 * s, whole.y + Split::name_top() * s, 80.0 * s, NAME_H * s);
+                write(c, name, under, NAME_FONT, TextAlign::Center, ink, 0.86 * drop.name);
+            }
+        }
+        // Its sign comes to the middle as its name goes.
+        let sign = tab_icons::power(open, side);
+        let up = y - (whole.cy() - whole.y - FOOT_ICON_Y * s) * (1.0 - open);
+        if moving {
+            draw_moving(c, (&sign, side), (x, up), 1.0, ink, REST + 0.18 * open);
+        } else {
+            c.draw_mask(&sign, side, x, up, ink, REST + 0.18 * open);
+        }
+        let named = (1.0 - open * 4.0).max(0.0);
+        if named > 0.0 {
+            let under = UiRect::new(whole.x, whole.y + FOOT_NAME_Y * s, whole.w, NAME_H * s);
+            let name = ui_strings(self.lang).launcher_power;
+            write(c, name, under, NAME_FONT, TextAlign::Center, ink, REST * named);
+        }
+        self.draw_split_focus(c, whole);
+    }
+
+    /// A ring around the one the keyboard is on: their glass has no drop gliding over it.
+    fn draw_split_focus(&self, c: &mut PanelCanvas<'_>, whole: UiRect) {
+        let Some(control) = self.active.filter(|_| self.by_keys) else {
+            return;
+        };
+        let s = self.scale;
+        let (x, y, r) = match control {
+            Control::Power => self.split.button(whole, s),
+            Control::Choose(action) if self.split.is_open() => {
+                let drops = self.split.drops(whole, s);
+                let Some(drop) = drops.iter().find(|drop| drop.action == action) else {
+                    return;
+                };
+                (drop.x, drop.y, drop.r)
+            }
+            _ => return,
+        };
+        let accent = c.accent_rgb();
+        let rgb = if c.dark { mix_rgb(accent, WHITE, 0.50) } else { accent };
+        let r = r + 2.5 * s;
+        c.stroke_rounded_rect(UiRect::new(x - r, y - r, 2.0 * r, 2.0 * r), r, 2.0 * s, rgb, 0.95);
+    }
+
+    /// What the user's button is, while it is pointed at: where that goes, and it.
     pub(super) fn tip(&self) -> Option<(UiRect, &'static str)> {
         let (control, name) = match self.active? {
-            Control::Tab(tab) => (Control::Tab(tab), tab.label(settings_strings(self.lang))),
             Control::Account => (Control::Account, ui_strings(self.lang).launcher_account),
-            Control::Power => (Control::Power, ui_strings(self.lang).launcher_power),
             _ => return None,
         };
         let s = self.scale;

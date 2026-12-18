@@ -634,3 +634,146 @@ fn a_long_line_under_a_name_is_inside_what_is_drawn_again() {
     let wide = ui.labels.width("931,5 GB, 500,25 GB livres", size, 1.0);
     assert!(parts.all.width >= wide + 8.0);
 }
+
+/// Twenty-two files in cells of their own, as by hand: the order of their names says nothing.
+fn snapped() -> DesktopUi {
+    let mut ui = DesktopUi::new(
+        TextEngine::default(),
+        DesktopPreferences {
+            sort_by: DesktopSort::SnapToGrid,
+            icon_size: 48.0,
+            ..DesktopPreferences::default()
+        },
+        Places::default(),
+        TODAY,
+    );
+    ui.set_displays(displays());
+    ui.set_files((0..22).map(|n| item(&format!("{:02}.txt", n * 7 % 22), false, 1)).collect());
+    ui
+}
+
+fn resized(ui: &mut DesktopUi, icon_size: f32) -> Vec<Effect> {
+    ui.set_prefs(DesktopPreferences {
+        icon_size,
+        ..ui.prefs
+    })
+}
+
+/// The column, from the right, and the row of each item.
+fn cells(ui: &DesktopUi) -> BTreeMap<NodeKey, (i32, i32)> {
+    let metrics = ui.metrics();
+    ui.nodes
+        .iter()
+        .map(|node| {
+            let column = (1915.0 - node.at.0) / metrics.cell_w - 1.0;
+            let row = (node.at.1 - 29.0) / metrics.cell_h;
+            (node.key.clone(), (column.round() as i32, row.round() as i32))
+        })
+        .collect()
+}
+
+#[test]
+fn another_icon_size_leaves_each_item_in_its_cell() {
+    let mut ui = snapped();
+    // One far from the others.
+    let (display, to) = (0, (400.0, 500.0));
+    let from = icon(&mut ui, "03.txt");
+    ui.pointer_down(display, from, PLAIN, 1);
+    ui.pointer_move(display, to);
+    ui.dropped(display, to, true);
+    let before = cells(&ui);
+    for size in [52.0, 56.0, 60.0, 56.0, 44.0, 32.0] {
+        resized(&mut ui, size);
+        let rows = Grid::new(ui.metrics(), ui.displays[0].area).rows as i32;
+        let now = cells(&ui);
+        for (key, cell) in before.iter().filter(|(_, cell)| cell.1 < rows) {
+            assert_eq!(now[key], *cell, "{key:?} at {size}");
+        }
+        // The others have a cell of their own all the same.
+        assert_eq!(now.values().collect::<BTreeSet<_>>().len(), 22, "at {size}");
+    }
+    // Larger than the display has rows for: each has a cell of its own, and goes back later.
+    resized(&mut ui, 128.0);
+    let most: BTreeSet<_> = cells(&ui).into_values().collect();
+    assert_eq!(most.len(), 22);
+    resized(&mut ui, 48.0);
+    assert_eq!(cells(&ui), before);
+}
+
+#[test]
+fn what_is_dropped_on_a_cell_in_use_goes_next_to_it() {
+    let mut ui = snapped();
+    let before = cells(&ui);
+    let (from, to) = (icon(&mut ui, "01.txt"), icon(&mut ui, "05.txt"));
+    ui.pointer_down(0, from, PLAIN, 1);
+    ui.pointer_move(0, (to.0, to.1 + 40.0));
+    // Below the icon, so that it is put down and not opened with it.
+    ui.dropped(0, (to.0 - 45.0, to.1), true);
+    let now = cells(&ui);
+    assert_eq!(now[&key("05.txt")], before[&key("05.txt")]);
+    assert_ne!(now[&key("01.txt")], before[&key("05.txt")]);
+}
+
+#[test]
+fn an_item_freed_from_the_grid_stays_where_it_lies() {
+    let mut ui = snapped();
+    resized(&mut ui, 80.0);
+    let before: Vec<_> = ui.nodes.iter().map(|node| (node.key.clone(), node.at)).collect();
+    let saved = Places::from_json(&ui.places.to_json());
+    assert_eq!(saved, ui.places);
+    ui.set_prefs(DesktopPreferences {
+        sort_by: DesktopSort::None,
+        ..ui.prefs
+    });
+    for (node, (key, at)) in ui.nodes.iter().zip(&before) {
+        assert_eq!(node.key, *key);
+        assert!((node.at.0 - at.0).abs() < 0.01 && (node.at.1 - at.1).abs() < 0.01, "{key:?}");
+    }
+}
+
+#[test]
+fn a_new_size_is_glided_to_and_then_all_is_still() {
+    let mut ui = snapped();
+    assert!(!ui.is_moving(), "a desktop that appears lies where it is");
+    let place = |ui: &mut DesktopUi| {
+        let node = ui.node(&key("16.txt")).unwrap().clone();
+        (ui.parts_shown(&node), ui.parts(&node))
+    };
+    let (start, _) = place(&mut ui);
+    resized(&mut ui, 96.0);
+    ui.take_dirty(0);
+    let (shown, target) = place(&mut ui);
+    assert!(shown.moving);
+    assert!((shown.icon.x - start.icon.x).abs() < 0.6, "it sets out from where it lay");
+    assert!((target.icon.x - start.icon.x).abs() > 20.0);
+    let mut before = shown;
+    let mut frames = 0;
+    while ui.is_moving() {
+        ui.tick(1.0 / 120.0);
+        assert!(ui.take_dirty(0), "each frame is drawn");
+        let (now, _) = place(&mut ui);
+        assert!(now.icon.width >= before.icon.width - 0.01, "it only grows");
+        before = now;
+        frames += 1;
+        assert!(frames < 240, "it comes to rest");
+    }
+    assert!(frames > 20, "{frames}");
+    assert_eq!(before, place(&mut ui).1);
+    ui.tick(1.0 / 120.0);
+    assert!(!ui.take_dirty(0), "nothing is drawn at rest");
+}
+
+#[test]
+fn what_is_let_go_glides_from_there_to_its_cell() {
+    let mut ui = snapped();
+    let from = icon(&mut ui, "03.txt");
+    ui.pointer_down(0, from, PLAIN, 1);
+    ui.pointer_move(0, (430.0, 520.0));
+    ui.dropped(0, (430.0, 520.0), true);
+    let node = ui.node(&key("03.txt")).unwrap().clone();
+    let shown = ui.parts_shown(&node).icon;
+    assert!((shown.center_x() - 430.0).abs() < 1.0 && (shown.center_y() - 520.0).abs() < 1.0);
+    // Nothing else moves for it.
+    let other = ui.node(&key("04.txt")).unwrap().clone();
+    assert!(!ui.parts_shown(&other).moving);
+}

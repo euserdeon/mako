@@ -12,5 +12,6 @@ pub use dock_layout::{
 pub use glass_menu::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin};
 pub use menu_bar_layout::{
     BackdropLuma, BarVeil, MENU_BAR_EDGE_PAD_DIP, MENU_BAR_HEIGHT_DIP,
-    MENU_BAR_MIN_CENTER_GAP_DIP, MenuBarLayout, MenuBarSlot, MenuBarUiState,
+    MENU_BAR_MIN_CENTER_GAP_DIP, MenuBarLayout, MenuBarSlot, MenuBarUiState, menu_bar_plate,
+    menu_bar_strip_dip,
 };

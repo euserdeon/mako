@@ -1,8 +1,8 @@
 // Mako Top Menu Bar GPU shader (zero-CPU ink tinting, micro-shadow, pill, and contextual frost).
 // - Airy desktop mode (`frost_mix == 0`): completely transparent over the wallpaper,
 //   no hard bottom hairline, floating focus pill + crisp foreground text/icons.
-// - Contextual frosted mode (`frost_mix -> 1`): smooth transition to a delicate frosted
-//   glass veil with live desktop blur and subtle bottom hairline when a window touches below.
+// - With its background showing (`frost_mix -> 1`): the live desktop, blurred, with as much of the
+//   bar's colour over it as its opacity has it; or the Dock's glass, drawn before this.
 // - Adaptive ink polarity (`dark_ink: 0 -> 1`) and subtle white-ink micro-drop-shadow are
 //   computed entirely on the GPU so ink transitions never re-rasterize or re-upload textures!
 
@@ -12,12 +12,16 @@ cbuffer MenuBarConstants : register(b0) {
     float4 pill_fx;    // pill_alpha (0..1), dark_ink (0..1), content_opacity (0..1), dark_theme (0..1)
     float4 crop;       // crop origin relative to bar (x, y), crop size (w, h)
     float4 sampling;   // inv_tex_w, inv_tex_h, rotation, has_desktop (0 or 1)
-    float4 material;   // the glass settings: blur scale, tint amount, saturation, unused
-    float4 tint;       // the glass settings' tint colour (sRGB), unused
+    float4 material;   // blur (DIPs, a deviation), opacity (0..1), saturation, how much of the blur is `wide` (0..1)
+    float4 tint;       // the bar's colour (sRGB), unused
+    float4 plate;      // the bar in its strip: center.xy, half_size.xy (one attached reaches past the display)
+    float4 plate_fx;   // corner radius, whether glass is drawn under this (0 or 1), from the desktop's pixels to `wide`'s place
 };
 
 Texture2D<float4> desktop : register(t0);
 Texture2D<float4> foreground : register(t1);
+// The desktop blurred far (`glass_blur.rs`).
+Texture2D<float4> wide : register(t2);
 SamplerState bilinear : register(s0);
 
 float4 menubar_vertex(uint vertex : SV_VertexID) : SV_Position {
@@ -30,7 +34,7 @@ float sd_capsule(float2 p, float2 half_size, float radius) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-float3 sample_desktop(float2 p) {
+float2 desktop_place(float2 p) {
     float2 q = clamp(p - crop.xy, 0.5, crop.zw - 0.5);
     if (sampling.z == 1.0) {
         q = float2(q.y, crop.z - q.x);
@@ -39,7 +43,11 @@ float3 sample_desktop(float2 p) {
     } else if (sampling.z == 3.0) {
         q = float2(crop.w - q.y, q.x);
     }
-    return desktop.SampleLevel(bilinear, q * sampling.xy, 0.0).rgb;
+    return q;
+}
+
+float3 sample_desktop(float2 p) {
+    return desktop.SampleLevel(bilinear, desktop_place(p) * sampling.xy, 0.0).rgb;
 }
 
 float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
@@ -52,41 +60,49 @@ float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
 
     float4 bg = float4(0.0, 0.0, 0.0, 0.0);
 
-    // 1. Contextual translucent frosted surface (strictly invisible when `frost_mix == 0`).
-    if (frost_mix > 0.002) {
-        float3 surface_rgb = dark_theme ? float3(0.11, 0.125, 0.155) : float3(0.95, 0.965, 0.99);
-        // The user's glass settings, as the Dock and the menus follow them (all zero: defaults).
-        bool tuned = material.x > 0.0;
-        float blur_scale = tuned ? material.x : 1.0;
-        float saturation = tuned ? material.z : 1.0;
-        float veil_alpha = (dark_theme ? 0.62 : 0.56) * frost_mix;
+    // 1. What the bar is made of (strictly invisible when `frost_mix == 0`). Glass is drawn under
+    //    this, by the Dock's own shader.
+    if (frost_mix > 0.002 && plate_fx.y < 0.5) {
+        float d = sd_capsule(p - plate.xy, plate.zw, plate_fx.x);
+        float cover = saturate(0.5 - d);
+        float opacity = saturate(material.y);
+        float3 surface_rgb = tint.rgb;
+        float alpha = lerp(0.35, 1.0, opacity);
         if (sampling.w > 0.5) {
-            // Smooth 5-tap frosted Gaussian blur of the live desktop strip behind the bar.
-            float blur = 4.2 * dpi * blur_scale;
-            float2 d = float2(blur * 0.58, blur * 0.45);
-            float3 c0 = sample_desktop(p);
-            float3 c1 = sample_desktop(p + float2( d.x,  d.y))
-                      + sample_desktop(p + float2(-d.x,  d.y))
-                      + sample_desktop(p + float2( d.x, -d.y))
-                      + sample_desktop(p + float2(-d.x, -d.y));
-            float3 blurred = c0 * 0.32 + c1 * 0.17;
+            // The live desktop behind the bar, blurred: a spiral of taps, so that nothing behind
+            // lines up with them.
+            float spread = min(material.x, 4.0) * dpi;
+            float3 blurred = 0.0;
+            // Where the wide blur covers it whole, nothing of this one would be seen.
+            [branch] if (material.w < 1.0) {
+                float taken = 0.0;
+                [unroll] for (int i = 0; i < 24; ++i) {
+                    float2 way;
+                    sincos(2.39996 * i, way.y, way.x);
+                    float far = sqrt((i + 0.5) / 24.0) * 2.1;
+                    float weight = exp(-0.5 * far * far);
+                    blurred += sample_desktop(p + way * (far * spread)) * weight;
+                    taken += weight;
+                }
+                blurred /= taken;
+            }
+            if (material.w > 0.0) {
+                float3 far_blurred = wide.SampleLevel(bilinear, desktop_place(p) * plate_fx.zw, 0.0).rgb;
+                blurred = lerp(blurred, far_blurred, material.w);
+            }
             float lum = dot(blurred, float3(0.2126, 0.7152, 0.0722));
-            blurred = saturate(lerp(lum, blurred, 1.16 * saturation));
-            float tint_amt = tuned ? material.y : (dark_theme ? 0.36 : 0.46);
-            surface_rgb = lerp(blurred, tuned ? tint.rgb : surface_rgb, tint_amt);
-            veil_alpha = 0.86 * frost_mix;
+            blurred = saturate(lerp(lum, blurred, 1.16 * material.z));
+            surface_rgb = lerp(blurred, tint.rgb, opacity);
+            alpha = 1.0;
         }
 
-        // Ultra-subtle bottom edge separator only when frosted against a touching window.
-        float dist_bottom = canvas.y - p.y;
-        if (dist_bottom <= 1.25 * dpi) {
-            float line_cov = saturate(1.0 - dist_bottom / (1.15 * dpi));
-            float3 line_rgb = dark_theme ? float3(1.0, 1.0, 1.0) : float3(0.08, 0.10, 0.14);
-            float line_a = (dark_theme ? 0.10 : 0.09) * frost_mix * line_cov;
-            surface_rgb = lerp(surface_rgb, line_rgb, line_a);
-        }
+        // A fine line where it ends: along its foot, and all around a floating one.
+        float3 line_rgb = dark_theme ? float3(1.0, 1.0, 1.0) : float3(0.08, 0.10, 0.14);
+        float line_cov = saturate(1.0 - max(-d, 0.0) / (1.15 * dpi));
+        surface_rgb = lerp(surface_rgb, line_rgb, (dark_theme ? 0.10 : 0.09) * line_cov);
 
-        bg = float4(surface_rgb * veil_alpha, veil_alpha);
+        alpha *= frost_mix * cover;
+        bg = float4(surface_rgb * alpha, alpha);
     }
 
     // 2. Smooth gliding hover/active focus pill capsule.

@@ -20,7 +20,7 @@ use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -69,12 +69,45 @@ use crate::window::DwmVsyncPacer;
 
 const DWMWA_COLOR_NONE_VALUE: u32 = 0xFFFF_FFFE;
 
+/// Chooses the Windows 11 DWM corner preference for a Mako app window.
+///
+/// When Mako draws its own Golden Gate 26dp squircle clip and layered shadow (`custom_shadow`),
+/// requesting `DWMWCP_ROUND` keeps Windows 11's native 8dp `CWindowBorder` drop shadow alive
+/// even with `DWMNCRP_DISABLED`, punching a lighter 8dp corner cutout inside our 26dp shadow.
+/// `DWMWCP_DONOTROUND` suppresses DWM's native drop shadow completely while keeping
+/// `WS_OVERLAPPEDWINDOW` (Aero Snap, tiling, and window animations).
+const fn dwm_corner_preference(custom_shadow: bool) -> DWM_WINDOW_CORNER_PREFERENCE {
+    if custom_shadow {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    }
+}
+
+fn set_dwm_corner_preference(hwnd: HWND, corner_pref: DWM_WINDOW_CORNER_PREFERENCE) {
+    // SAFETY: Optional DWM attribute; safely ignored on older Windows 10 builds.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        )
+    };
+}
+
+/// Applies Windows 11's native rounded corners for windows using the system frame fallback.
+pub(crate) fn apply_system_rounded_corners(hwnd: HWND) {
+    set_dwm_corner_preference(hwnd, dwm_corner_preference(false));
+}
+
 /// Attaches Mako's Golden Gate 26dp layered shadow and disables Windows' smaller 8dp DWM
-/// non-client border/frame so the WinRT rounded clip shapes the window cleanly.
+/// non-client border, frame, and native drop shadow so the WinRT squircle clip shapes the
+/// window cleanly without a double-shadow cutout at the corners.
 pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_mode: bool) {
-    if std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
-        && crate::settings_shadow::attach(hwnd, corner_radius_dip, dark_mode)
-    {
+    let custom_shadow = std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
+        && crate::settings_shadow::attach(hwnd, corner_radius_dip, dark_mode);
+    if custom_shadow {
         let policy = windows::Win32::Graphics::Dwm::DWMNCRP_DISABLED;
         // SAFETY: Optional DWM attribute on this thread's window.
         let _ = unsafe {
@@ -87,6 +120,7 @@ pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_m
             )
         };
     }
+    set_dwm_corner_preference(hwnd, dwm_corner_preference(custom_shadow));
     let none = DWMWA_COLOR_NONE_VALUE;
     // SAFETY: Drops the 1px Win11 border that would trace the smaller system corner.
     let _ = unsafe {
@@ -449,19 +483,10 @@ impl MakoAppWindow {
             (create_hwnd(Default::default(), style)?, None)
         };
 
-        // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        // SAFETY: Optional DWM attributes; safely ignored on older Windows 10 builds.
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
-                std::mem::size_of_val(&corner_pref) as u32,
-            )
-        };
         if config.golden_gate_frame && host_backdrop.is_some() {
             apply_golden_gate_frame(hwnd, mako_ui::CornerRadius::WINDOW, config.dark_mode);
+        } else {
+            apply_system_rounded_corners(hwnd);
         }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC, 0, None);
         let mut win = Self {
@@ -1311,6 +1336,53 @@ unsafe extern "system" fn app_wnd_proc(
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn golden_gate_frame_suppresses_dwm_round_shadow_while_fallback_keeps_system_rounding() {
+        assert_eq!(dwm_corner_preference(true), DWMWCP_DONOTROUND);
+        assert_eq!(dwm_corner_preference(false), DWMWCP_ROUND);
+    }
+
+    #[test]
+    fn golden_gate_hidden_window_disables_dwm_non_client_rendering() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_ENABLED, DwmGetWindowAttribute};
+
+        let cfg = AppWindowConfig {
+            class_name: "MakoAppWindowTestGoldenGateFrame".to_string(),
+            title: "Test".to_string(),
+            initial_rect: ScreenRect::new(0, 0, 720, 480),
+            min_size: (480, 320),
+            dark_mode: true,
+            enable_glass_backdrop: true,
+            golden_gate_frame: true,
+            accept_drops: false,
+            capabilities: WindowCapabilities::STANDARD,
+        };
+        let window = MakoAppWindow::create_with_visibility(&cfg, false)
+            .expect("create hidden Golden Gate MakoAppWindow");
+        assert!(
+            !unsafe { IsWindowVisible(window.hwnd) }.as_bool(),
+            "unit test window must stay hidden"
+        );
+        if window.has_glass_backdrop() && std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none() {
+            let mut ncr_enabled = BOOL(1);
+            // SAFETY: Read-only DWM query on this test's own hidden HWND.
+            let ok = unsafe {
+                DwmGetWindowAttribute(
+                    window.hwnd,
+                    DWMWA_NCRENDERING_ENABLED,
+                    (&raw mut ncr_enabled).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                )
+            }
+            .is_ok();
+            assert!(ok, "DWMWA_NCRENDERING_ENABLED query should succeed");
+            assert!(
+                !ncr_enabled.as_bool(),
+                "Golden Gate window must disable DWM non-client rendering"
+            );
+        }
+    }
 
     #[test]
     fn apps_use_light_theme_dword_maps_zero_to_dark_and_nonzero_to_light() {

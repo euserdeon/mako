@@ -129,6 +129,9 @@ pub struct DockConfig {
     /// `Settings → Launcher`: what it shows, in which order, and its look.
     #[serde(default)]
     pub launcher: LauncherPreferences,
+    /// The island at the top of the display.
+    #[serde(default)]
+    pub island: crate::island::IslandPreferences,
     /// Where the buttons of other apps' windows are.
     #[serde(default)]
     pub window_buttons: WindowButtonsPreferences,
@@ -283,6 +286,7 @@ impl DockConfig {
             launcher_key: true,
             app_icons: true,
             launcher: LauncherPreferences::default(),
+            island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
             dynamic_wallpaper: false,
@@ -408,6 +412,7 @@ impl DockConfig {
             .sanitize(),
             menu_bar: self.menu_bar,
             launcher: self.launcher.sanitize(),
+            island: self.island.sanitize(),
             desktop: self.desktop.sanitize(),
             window_buttons: self.window_buttons,
             defaults: self.defaults,
@@ -440,6 +445,7 @@ impl DockConfig {
         show_launcher(&mut self.pinned, dock.launcher_icon);
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
+        self.island = appearance.island.sanitize();
         self.window_buttons = appearance.window_buttons;
         self.defaults = appearance.defaults;
         self.desktop = appearance.desktop.sanitize();
@@ -1417,6 +1423,7 @@ impl DockModel {
             launcher_key: true,
             app_icons: true,
             launcher: LauncherPreferences::default(),
+            island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
             dynamic_wallpaper: false,

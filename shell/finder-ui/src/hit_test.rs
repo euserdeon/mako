@@ -351,6 +351,11 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
                 return FinderHitTarget::MillerColumnBg(col.col_idx);
             }
         }
+        if let Some(insp) = layout.miller_inspector
+            && insp.rect.contains(x, y)
+        {
+            return FinderHitTarget::InspectorBackground;
+        }
         return FinderHitTarget::ContentEmpty;
     }
 

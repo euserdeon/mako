@@ -608,6 +608,10 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             "settings preferences ajustes menu bar barra menus clock relogio tray bandeja bateria",
         ),
         (
+            SettingsPage::Island,
+            "settings preferences ajustes dynamic island ilha dinamica notch entalhe notificacoes notifications",
+        ),
+        (
             SettingsPage::Spotlight,
             "settings preferences ajustes spotlight search busca hotkey atalho clipboard",
         ),

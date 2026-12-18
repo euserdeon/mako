@@ -23,9 +23,9 @@ impl Picture {
 
     fn column(&self, x: i32, height: i32) -> Vec<u32> {
         let x = x.clamp(0, self.width - 1);
-        // The first rows are the window's edge, not its bar.
+        // The first row is the window's edge, not its bar.
         (0..height)
-            .map(|y| self.at(x, y.max(2).min(height - 1)) | 0xFF00_0000)
+            .map(|y| self.at(x, y.max(1).min(height - 1)) | 0xFF00_0000)
             .collect()
     }
 }
@@ -36,6 +36,27 @@ fn difference(a: u32, b: u32) -> u32 {
         .map(|shift| ((a >> shift) & 255).abs_diff((b >> shift) & 255))
         .iter()
         .sum()
+}
+
+/// What Windows puts in place of the wallpaper behind a window that is not the one in front: dark,
+/// light, and light in a window with tabs.
+const PLAIN_BACKDROPS: [u32; 3] = [0x20_2020, 0xF3_F3F3, 0xE8_E8E8];
+
+/// Whether a bar lets through what Windows draws behind its window, told from how it was `behind`
+/// others and in `front`. Many an app asks for that and paints over it.
+pub(super) fn lets_through(behind: Option<&Reading>, front: Option<&Reading>) -> bool {
+    let (Some(behind), Some(front)) = (behind, front) else {
+        return false;
+    };
+    // Up to the buttons: those may be lit.
+    let bar = |look: &'_ Reading| {
+        let end = look.tint.len() * look.buttons.max(0) as usize / look.width.max(1) as usize;
+        look.tint[..end.min(look.tint.len())].to_vec()
+    };
+    let (behind, front) = (bar(behind), bar(front));
+    let only = |tint: &[u32], plain: u32| tint.iter().all(|ink| difference(*ink, plain) == 0);
+    !behind.is_empty()
+        && PLAIN_BACKDROPS.iter().any(|plain| only(&behind, *plain) && !only(&front, *plain))
 }
 
 /// What the window itself tells about its buttons, before its picture is looked at.
@@ -80,6 +101,12 @@ pub(super) struct Reading {
     pub tint: Vec<u32>,
     /// Stretches with nothing in them.
     plain: Vec<(i32, i32)>,
+    /// Where there is nothing but the bar, and how wide that is: at its left end, and by its
+    /// buttons. Shown live in place of what is painted there, where one colour goes for all of it.
+    pub live: [Option<(i32, i32)>; 2],
+    /// The bar is the same at both ends: the left one, which stays where it is at any width, goes
+    /// for both.
+    pub even: bool,
     /// Where something starts that goes on from the bar into what is below it.
     pub across: Option<i32>,
     /// It has tabs.
@@ -88,11 +115,12 @@ pub(super) struct Reading {
 
 impl Reading {
     /// One kept from an earlier look: its width, height, middle and buttons, how it makes room,
-    /// and its colours.
+    /// whether it has tabs, whether nothing was drawn in it, and its colours.
     pub fn kept(
         (width, height, middle, buttons): (i32, i32, i32, i32),
         room: Room,
         tabs: bool,
+        blank: bool,
         left_ink: Vec<u32>,
         right_ink: Vec<u32>,
         tint: Vec<u32>,
@@ -106,7 +134,9 @@ impl Reading {
             left_ink,
             right_ink,
             tint,
-            plain: Vec::new(),
+            plain: if blank { vec![(2, buttons)] } else { Vec::new() },
+            live: [None; 2],
+            even: false,
             across: None,
             tabs,
         }
@@ -140,26 +170,40 @@ impl Reading {
             && (self.cut() - other.cut()).abs() <= 1
     }
 
+    /// How much of the bar right before its buttons has nothing in it.
+    pub fn free_before_buttons(&self) -> i32 {
+        self.plain
+            .iter()
+            .find(|(from, to)| *from < self.buttons && *to >= self.buttons - 2)
+            .map_or(0, |(from, _)| (self.buttons - from - 6).max(0))
+    }
+
     pub fn plain(&self) -> &[(i32, i32)] {
         &self.plain
     }
 
-    /// Whether the bar has the same colour in both at every place, or one nobody could tell from it.
+    /// Whether the bar has the very same colour in both at every place.
     pub fn is_of_the_tint_of(&self, other: &Self) -> bool {
-        let both = self.tint.iter().zip(&other.tint).step_by(16);
-        self.tint.len() == other.tint.len() && both.fold(0, |most, (a, b)| most.max(difference(*a, *b))) <= 6
+        self.tint == other.tint
     }
 
     /// Takes the colours of another look at the same kind of bar, in a window of any width. `false`
     /// when they are of another bar.
     pub fn take_colours_of(&mut self, other: &Self) -> bool {
-        if self.height != other.height || other.tint.is_empty() {
+        // A bar may be told to be a little less tall behind others than in front: it is the same one.
+        let near = (self.height - other.height).abs() <= 16;
+        if !near || other.tint.is_empty() || other.left_ink.is_empty() || other.right_ink.is_empty()
+        {
             return false;
         }
+        let as_tall = |ink: &[u32]| {
+            let last = ink[ink.len() - 1];
+            (0..self.height as usize).map(|y| ink.get(y).copied().unwrap_or(last)).collect()
+        };
+        let (left_ink, right_ink) = (as_tall(&other.left_ink), as_tall(&other.right_ink));
         let (here, there) = (self.width.max(1) as usize, other.tint.len());
         self.tint = (0..here).map(|x| other.tint[x * there / here]).collect();
-        self.left_ink.clone_from(&other.left_ink);
-        self.right_ink.clone_from(&other.right_ink);
+        (self.left_ink, self.right_ink) = (left_ink, right_ink);
         true
     }
 
@@ -276,8 +320,105 @@ fn shapes(ink: &mut [bool], w: i32, h: i32) -> Vec<Mark> {
     found
 }
 
+/// The middle of the window's own buttons as drawn, where all three are.
+pub(super) fn glyphs_middle(picture: &Picture, scale: f32) -> Option<i32> {
+    drawn_buttons(picture, scale).filter(|(.., count)| *count == 3).map(|(_, middle, _)| middle)
+}
+
 /// The window's own buttons as drawn: where they start, their middle and how many were found.
 fn drawn_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
+    let usual = usual_buttons(picture, scale);
+    if usual.is_some_and(|(.., count)| count == 3) {
+        return usual;
+    }
+    arranged_buttons(picture, scale).or(usual)
+}
+
+/// The three buttons by how they lie, of any size, strength and distance: a dash, something and a
+/// cross, level and as far from each other, up to the right end. No two apps draw them the same,
+/// and this is what they all have.
+fn arranged_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let from = (picture.width - px(260.0)).max(0);
+    let (w, h) = (picture.width - from, px(62.0).min(picture.height));
+    let mut ink = Vec::with_capacity((w * h).max(0) as usize);
+    for y in 0..h {
+        // What most of the row has is the bar.
+        let mut row: Vec<u32> = (0..w).map(|x| picture.at(from + x, y) & 0xFF_FFFF).collect();
+        row.sort_unstable();
+        let bar = row
+            .chunk_by(|a, b| a == b)
+            .max_by_key(|same| same.len())
+            .map_or(0, |same| same[0]);
+        ink.extend((0..w).map(|x| y >= 2 && difference(picture.at(from + x, y), bar) > 36));
+    }
+    let drawn = ink.clone();
+    let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
+    let marks = joined(shapes(&mut ink, w, h));
+    let alike = |a: i32, b: i32| a * 5 >= b * 2 && a <= b * 2;
+    for close in marks.iter().filter(|mark| mark.width() >= 4 && crosses(mark, (w, h), at)) {
+        let size = close.width();
+        let (x, y) = (close.center_x(), close.center_y());
+        for dash in &marks {
+            let step = (x - dash.center_x()) / 2;
+            let slack = (step / 10).max(2);
+            let flat = dash.height() <= (dash.width() / 4).max(2);
+            // Each is in the middle of its button, and the last one is at the end of the bar.
+            let last = (w - x) * 5 >= step && (w - x) <= step + slack;
+            if step * 2 < size * 3
+                || !last
+                || !flat
+                || !alike(dash.width(), size)
+                || !(close.top - 2..=close.bottom + 2).contains(&dash.center_y())
+            {
+                continue;
+            }
+            let between = marks.iter().any(|mark| {
+                (mark.center_x() - (x - step)).abs() <= slack
+                    && (mark.center_y() - y).abs() <= (size / 2).max(2)
+                    && alike(mark.width(), size)
+                    && alike(mark.height(), size)
+            });
+            if between {
+                return Some(((from + dash.center_x() - step / 2).max(0), y, 3));
+            }
+        }
+    }
+    None
+}
+
+/// Shapes a pixel or so apart are of one drawing, as the two sheets of the button that restores.
+fn joined(mut marks: Vec<Mark>) -> Vec<Mark> {
+    let mut n = 0;
+    while n < marks.len() {
+        let one = marks[n];
+        let other = (n + 1..marks.len()).find(|&other| {
+            let other = marks[other];
+            other.left <= one.right + 1
+                && one.left <= other.right + 1
+                && other.top <= one.bottom + 1
+                && one.top <= other.bottom + 1
+        });
+        let Some(other) = other else {
+            n += 1;
+            continue;
+        };
+        let other = marks.swap_remove(other);
+        marks[n] = Mark {
+            left: one.left.min(other.left),
+            top: one.top.min(other.top),
+            right: one.right.max(other.right),
+            bottom: one.bottom.max(other.bottom),
+            pixels: one.pixels + other.pixels,
+        };
+        // Larger now, it may touch one that was looked at already.
+        n = 0;
+    }
+    marks
+}
+
+/// The same by what most apps have: glyphs of about 10 points, 46 from one to the next.
+fn usual_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
     let px = |dip: f32| (dip * scale).round() as i32;
     let marks = marks(picture, scale);
     let glyph = px(6.5)..=px(16.0);
@@ -336,11 +477,21 @@ pub(super) fn left_ink(picture: &Picture, height: i32, scale: f32) -> Option<Vec
     plain_end(picture, height, scale).map(|x| picture.column(x, height))
 }
 
-/// The colour of the bar in every column of `picture`: that of the free ones, and between two of
-/// them the steps from one to the other. With none free it is `end`, that of the left end, all over.
-fn tint(picture: &Picture, middle: i32, plain: &[(i32, i32)], end: u32) -> Vec<u32> {
-    let free = plain.iter().flat_map(|&(from, to)| [from + 1, (from + to) / 2, to - 2]);
-    let known: Vec<(i32, u32)> = free.map(|x| (x, picture.at(x, middle) | 0xFF00_0000)).collect();
+/// The colour of the bar in every column of `picture`: that of each free one as it is, and between
+/// two of them, where something is drawn, the steps from one to the other. `behind` are the free ones among the window's buttons.
+/// With none free it is `end`, that of the left end, all over.
+fn tint(
+    picture: &Picture,
+    middle: i32,
+    plain: &[(i32, i32)],
+    behind: &[i32],
+    end: u32,
+) -> Vec<u32> {
+    let free = plain.iter().flat_map(|&(from, to)| from + 1..to - 1);
+    let known: Vec<(i32, u32)> = free
+        .chain(behind.iter().copied())
+        .map(|x| (x, picture.at(x, middle) | 0xFF00_0000))
+        .collect();
     let mut after = 0;
     (0..picture.width)
         .map(|x| {
@@ -460,8 +611,13 @@ fn is_cross(picture: &Picture, x: i32, (top, bottom): (i32, i32), scale: f32) ->
     let Some(mark) = shapes.iter().min_by_key(|mark| mark.left) else {
         return false;
     };
+    (px(5.0)..=px(13.0)).contains(&mark.width())
+        && crosses(mark, (w, h), |x, y| drawn[(y * w + x) as usize])
+}
+
+/// Whether `mark` is a cross, in a picture `w` by `h` that is drawn on where `at` says.
+fn crosses(mark: &Mark, (w, h): (i32, i32), at: impl Fn(i32, i32) -> bool) -> bool {
     let (mw, mh) = (mark.width(), mark.height());
-    let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
     let near = |x: i32, y: i32| {
         (-1..=1)
             .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
@@ -470,8 +626,7 @@ fn is_cross(picture: &Picture, x: i32, (top, bottom): (i32, i32), scale: f32) ->
     let (left, right) = (mark.left, mark.right - 1);
     let (up, down) = (mark.top, mark.bottom - 1);
     let (mx, my) = (mark.center_x(), mark.center_y());
-    (px(5.0)..=px(13.0)).contains(&mw)
-        && (mw - mh).abs() <= px(1.0).max(1)
+    (mw - mh).abs() <= (mw / 10).max(1)
         && near(mx, my)
         && [(left, up), (right, up), (left, down), (right, down)]
             .iter()
@@ -532,8 +687,10 @@ pub(super) fn read(
     if let Some((left, center, _)) = drawn {
         middle = center;
         if told.exact || told.standard {
+            // Never less than what answers as a button: an app may draw its glyphs near the top of
+            // buttons that go on further down, and what is left out there is still pressed.
             if (center * 2 - height).abs() <= px(14.0) && !told.standard {
-                height = center * 2;
+                height = height.max(center * 2);
             }
         } else {
             buttons = left;
@@ -545,7 +702,7 @@ pub(super) fn read(
     buttons = buttons.clamp(shift, width - 1);
     if !told.standard {
         // The buttons of a maximized window may not be in the middle of its bar.
-        let least = (middle + px(9.0)).min(height);
+        let least = if told.exact { height } else { (middle + px(9.0)).min(height) };
         height = end_of_bar(picture, (least, height), tallest, px(14.0), buttons);
     }
 
@@ -568,7 +725,7 @@ pub(super) fn read(
         }
     }
 
-    let behind = behind_buttons(picture, buttons, middle, px(3.0));
+    let behind = behind_buttons(picture, (buttons, height), middle, px(3.0));
     let end = plain_end(picture, height, scale);
     // The bar may have a colour over each column of the app: any of them is the bar.
     let bars = [behind, (buttons - px(5.0)).max(0), end.unwrap_or(behind)]
@@ -643,15 +800,22 @@ pub(super) fn read(
     {
         middle = ink.clamp(px(7.0), height - px(7.0));
     }
+    let between = between_buttons(picture, (buttons, behind), (middle, height), px(3.0));
+    let tint = tint(picture, middle, &plain, &between, picture.at(left, middle));
+    let live = [(left, 0, shift + px(2.0)), (behind, buttons, width)]
+        .map(|(x, from, to)| same_around(picture, (x, middle), height, &tint[from as usize..to as usize]));
     Some(Reading {
         width,
         height,
         middle,
         buttons,
         room,
+        live,
+        even: (2..height)
+            .all(|y| difference(picture.at(left, y), picture.at(behind, y)) == 0),
         left_ink: picture.column(left, height),
         right_ink: picture.column(behind, height),
-        tint: tint(picture, middle, &plain, picture.at(left, middle)),
+        tint,
         plain,
         across: across(picture, height, scale),
         tabs,
@@ -731,11 +895,107 @@ fn panels_begin(picture: &Picture, from: i32, end: i32, buttons: i32) -> Option<
     })
 }
 
+/// The columns among the window's own buttons that have nothing but the bar, with `behind`, the one
+/// its colour is taken from.
+fn between_buttons(
+    picture: &Picture,
+    (buttons, behind): (i32, i32),
+    (middle, height): (i32, i32),
+    skip: i32,
+) -> Vec<i32> {
+    let mut found = follow_the_bar(picture, buttons, (middle, height), skip).unwrap_or_default();
+    found.extend((behind >= buttons).then_some(behind));
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The columns from its buttons on that go on as the bar is right before them. `None` when something
+/// is drawn there, so that nobody can tell.
+///
+/// A button has a ground of its own as the pointer is on it, and for a moment after, and in some apps
+/// all of them have one as their window is in front: it is the bar but for a shade, from one end of
+/// the button to the other. So the bar is followed from before them on, and what does not go on from
+/// there as it was is left out.
+fn follow_the_bar(
+    picture: &Picture,
+    buttons: i32,
+    (middle, height): (i32, i32),
+    skip: i32,
+) -> Option<Vec<i32>> {
+    let ink = |x: i32| picture.at(x, middle);
+    // What is drawn has softer edges, which are none of the bar.
+    let free = |x: i32| {
+        x > 1
+            && x < picture.width - 3
+            && picture.plain(x, 4, height - 3)
+            && difference(ink(x), ink(x - 1)) <= 6
+            && difference(ink(x + 1), ink(x)) <= 6
+    };
+    let step = |a: u32, b: u32| {
+        [0, 8, 16].map(|at| ((a >> at) & 255).abs_diff((b >> at) & 255)).into_iter().fold(0, u32::max)
+    };
+    let before = (buttons - 4 * skip..buttons - 1).rev().find(|&x| free(x))?;
+    let (mut last, mut at, mut lit) = (ink(before), before, false);
+    let mut found = Vec::new();
+    for x in (buttons - 1..picture.width - skip).filter(|&x| free(x)) {
+        // Over a glyph the bar may have gone on a little; from one column to the next it has not.
+        let most = if x - at > 2 && !lit { 2 } else { 1 };
+        lit = step(ink(x), last) > most;
+        if !lit {
+            (last, at) = (ink(x), x);
+            if x >= buttons {
+                found.push(x);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The columns around `x` that have nothing but the bar in them and are all the same, if the bar
+/// has that colour all over `tint`.
+fn same_around(
+    picture: &Picture,
+    (x, middle): (i32, i32),
+    height: i32,
+    tint: &[u32],
+) -> Option<(i32, i32)> {
+    const WIDE: i32 = 6;
+    let same = |other: i32| {
+        (2..picture.width - 2).contains(&other)
+            && (1..height).all(|y| difference(picture.at(other, y), picture.at(x, y)) == 0)
+    };
+    let ink = picture.at(x, middle);
+    if !picture.plain(x, 4, height - 3) || tint.iter().any(|at| difference(*at, ink) > 0) {
+        return None;
+    }
+    let from = (1..WIDE).take_while(|n| same(x - n)).last().map_or(x, |n| x - n);
+    let to = (1..WIDE).take_while(|n| same(x + n)).last().map_or(x, |n| x + n);
+    // What is right beside it is left out: Windows blends what it stretches with that.
+    (to - from >= 4).then_some((from + 1, to - from - 1))
+}
+
 /// A column with nothing but the bar behind the window's own buttons. One is taken from each
 /// button and the one in between is kept, so a lit close button does not count.
-fn behind_buttons(picture: &Picture, buttons: i32, middle: i32, skip: i32) -> i32 {
+///
+/// The buttons may have a ground of their own, less tall than the bar and lighter: that is theirs
+/// and goes with them. The bar is then as it is right before them.
+fn behind_buttons(
+    picture: &Picture,
+    (buttons, height): (i32, i32),
+    middle: i32,
+    skip: i32,
+) -> i32 {
+    if let Some(bar) = follow_the_bar(picture, buttons, (middle, height), skip) {
+        // With a ground under all of them there is none.
+        return bar.get(bar.len() / 2).copied().unwrap_or_else(|| {
+            let whole = |x: &i32| *x > 2 && picture.plain(*x, 4, height - 3);
+            (buttons - 4 * skip..buttons - 1).rev().find(whole).unwrap_or(buttons - 4)
+        });
+    }
     let each = ((picture.width - buttons) / 3).max(1);
     let bottom = (2 * middle - 2).min(picture.height);
+    let whole = |x: i32| picture.plain(x, 4, height - 3);
     let mut found: Vec<i32> = (0..3)
         .filter_map(|button| {
             let start = buttons + each * button;
@@ -743,6 +1003,13 @@ fn behind_buttons(picture: &Picture, buttons: i32, middle: i32, skip: i32) -> i3
                 .find(|&x| x < picture.width - 3 && picture.plain(x, 4, bottom))
         })
         .collect();
+    if found.iter().any(|&x| !whole(x)) {
+        let before = (1..=each).map(|n| buttons - n).find(|&x| x > 2 && whole(x));
+        found.retain(|&x| whole(x));
+        if let Some(before) = before.filter(|_| found.is_empty()) {
+            return before;
+        }
+    }
     let light = |x: &i32| {
         let ink = picture.at(*x, middle);
         ((ink >> 16) & 255) * 3 + (ink & 255)
@@ -792,22 +1059,26 @@ mod tests {
         }
 
         /// Minimize, zoom and close, the last one centered `step / 2` from the right end.
-        fn buttons(mut self, middle: i32, step: i32, size: i32) -> Self {
+        fn buttons(self, middle: i32, step: i32, size: i32) -> Self {
+            self.buttons_in(INK, middle, step, size)
+        }
+
+        fn buttons_in(mut self, ink: u32, middle: i32, step: i32, size: i32) -> Self {
             let half = size / 2;
             let close = self.0.width - step / 2;
             for n in -half..=half {
                 for x in [close + n, close - n] {
-                    self.fill(x, middle + n, x + 1, middle + n + 1, INK);
+                    self.fill(x, middle + n, x + 1, middle + n + 1, ink);
                 }
             }
             let (l, r) = (close - step - half, close - step + half);
             let (t, b) = (middle - half, middle + half);
-            self.fill(l, t, r, t + 1, INK);
-            self.fill(l, b, r + 1, b + 1, INK);
-            self.fill(l, t, l + 1, b, INK);
-            self.fill(r, t, r + 1, b, INK);
+            self.fill(l, t, r, t + 1, ink);
+            self.fill(l, b, r + 1, b + 1, ink);
+            self.fill(l, t, l + 1, b, ink);
+            self.fill(r, t, r + 1, b, ink);
             let dash = close - 2 * step;
-            self.fill(dash - half, middle, dash + half, middle + 1, INK);
+            self.fill(dash - half, middle, dash + half, middle + 1, ink);
             self
         }
 
@@ -969,6 +1240,213 @@ mod tests {
             "{:x?}",
             read.right_ink
         );
+    }
+
+    /// The Task Manager, not maximized: its glyphs are near the top of a tall bar, and its
+    /// buttons go on below them.
+    #[test]
+    fn all_that_answers_as_a_button_is_covered() {
+        let draw = Draw::bar(986, 48).words(60, 180, 26).buttons(15, 46, 10);
+        let told = Told { buttons: Some((846, 42)), exact: true, standard: false, many: true };
+        let read = look(&draw, told);
+        assert!(read.height >= 42, "{} leaves some of it to be pressed", read.height);
+        assert!(read.height <= 48, "{} goes over what is below", read.height);
+    }
+
+    /// The Task Manager, looked at as the red of its close button went.
+    #[test]
+    fn a_button_that_was_lit_gives_the_bar_none_of_its_colour() {
+        let told = Told { buttons: Some((862, 42)), exact: true, standard: false, many: true };
+        for (shade, name) in [(0x24_2020, "nearly gone"), (0x30_1E1E, "red"), (0x2D_2D2D, "grey")] {
+            for button in 0..3 {
+                let mut draw = Draw::bar(1000, 48);
+                draw.fill(0, 0, 1000, 48, 0x20_2020);
+                draw.fill(862 + 46 * button, 0, 862 + 46 * (button + 1), 42, shade);
+                let seen = look(&draw.words(60, 180, 26).buttons(15, 46, 10), told);
+                assert!(
+                    seen.tint.iter().all(|ink| *ink == 0xFF20_2020),
+                    "{name} on {button}: {:x?}",
+                    seen.tint.iter().find(|ink| **ink != 0xFF20_2020)
+                );
+                assert!(seen.right_ink.iter().all(|ink| *ink == 0xFF20_2020), "{name} {button}");
+            }
+        }
+    }
+
+    /// The Task Manager in front: its buttons answer as far down as their ground goes, so that there
+    /// is nothing of the bar below them to tell the two apart by.
+    #[test]
+    fn a_ground_as_tall_as_the_buttons_is_not_the_bar() {
+        let told = Told { buttons: Some((796, 31)), exact: true, standard: false, many: true };
+        for (ground, name) in [(0x26_2B34, "a shade"), (0x1E_232C, "a little"), (0x5A_5A5A, "a lot")] {
+            let mut draw = Draw::bar(936, 48);
+            draw.fill(0, 0, 936, 48, 0x1B_2029);
+            draw.fill(796, 0, 936, 31, ground);
+            let seen = look(&draw.words(88, 250, 24).buttons(15, 46, 10), told);
+            let off = |ink: &&u32| **ink != 0xFF1B_2029;
+            assert_eq!(seen.right_ink.iter().find(off), None, "{name}");
+            assert_eq!(seen.tint.iter().find(off), None, "{name}");
+        }
+    }
+
+    /// As the Task Manager, Notepad, Claude and Vsync were read.
+    #[test]
+    fn a_bar_that_lets_the_wallpaper_through_is_told_by_its_two_looks() {
+        let look = |tint: &[u32]| {
+            let sizes = (900, 42, 21, 762);
+            let tint = tint.iter().map(|ink| ink | 0xFF00_0000).collect();
+            Reading::kept(sizes, Room::Free, false, true, vec![], vec![], tint)
+        };
+        let told = |behind: &[u32], front: &[u32]| {
+            lets_through(Some(&look(behind)), Some(&look(front)))
+        };
+        assert!(told(&[0x202020; 4], &[0x1C2029, 0x1B212B, 0x1A212C, 0x1A212C]));
+        assert!(told(&[0xF3F3F3; 4], &[0xF6F2F0, 0xF7F1EF, 0xF7F2F0, 0xF8F1EE]));
+        assert!(!told(&[0x1F1F1F, 0x191919, 0x191919], &[0x1F1F1F, 0x191919, 0x191919]));
+        assert!(!told(&[0x121214; 4], &[0x121214; 4]));
+        assert!(!told(&[0x202020; 4], &[0x202020; 4]), "with no wallpaper there is nothing to see");
+        assert!(!lets_through(None, Some(&look(&[0x1C2029; 4]))), "not yet known");
+    }
+
+    /// A bar of one colour is shown live behind the lights and over the buttons, from where there
+    /// is nothing but the bar. One that changes along its length is painted.
+    #[test]
+    fn only_a_bar_of_one_colour_is_shown_live() {
+        let told = Told { buttons: Some((862, 42)), exact: true, standard: false, many: true };
+        let draw = Draw::bar(1000, 48).words(90, 200, 20).buttons(20, 46, 10);
+        let [left, right] = look(&draw, told).live;
+        assert!(left.is_some_and(|(x, wide)| x >= 2 && x + wide <= 72 && wide >= 2), "{left:?}");
+        let (x, wide) = right.unwrap();
+        assert!(x >= 862 && x + wide < 1000 && wide >= 2, "{right:?}");
+        let column = |x: i32| (2..48).map(|y| draw.0.at(x, y)).collect::<Vec<_>>();
+        assert!((x - 1..=x + wide).all(|at| column(at).iter().all(|ink| *ink == BAR)));
+
+        let mut draw = Draw::bar(1000, 48);
+        for x in 0..1000 {
+            let ink = 0x0020_2124 + (x / 8) as u32 * 0x01_0101;
+            draw.fill(x, 0, x + 1, 48, ink);
+        }
+        let seen = look(&draw.words(90, 200, 20).buttons(20, 46, 10), told);
+        assert_eq!(seen.live[1], None);
+        assert!(!seen.even, "its ends are not alike");
+    }
+
+    #[test]
+    fn what_is_free_before_the_buttons_is_known() {
+        let told = Told { buttons: Some((862, 42)), exact: true, standard: false, many: true };
+        let seen = look(&Draw::bar(1000, 48).words(90, 600, 20).buttons(20, 46, 10), told);
+        assert!(seen.even);
+        assert!((250..=262).contains(&seen.free_before_buttons()), "{}", seen.free_before_buttons());
+        let full = look(&Draw::bar(1000, 48).words(90, 861, 20).buttons(20, 46, 10), told);
+        assert_eq!(full.free_before_buttons(), 0);
+    }
+
+    /// Vsync says nothing of its buttons, and maximized draws the middle one 6 pixels wide.
+    #[test]
+    fn a_middle_button_drawn_smaller_is_one_of_the_three() {
+        let smaller = |dash: bool| {
+            let mut draw = Draw::bar(1920, 44).words(90, 300, 22);
+            let close = 1900;
+            for n in -4..4 {
+                for x in [close + n, close - 1 - n] {
+                    draw.fill(x, 22 + n, x + 1, 23 + n, INK);
+                }
+            }
+            let (l, t) = (close - 37, 19);
+            draw.fill(l, t, l + 6, t + 6, INK);
+            draw.fill(l + 1, t + 1, l + 5, t + 5, BAR);
+            if dash {
+                draw.fill(close - 72, 22, close - 64, 23, INK);
+            }
+            draw.0
+        };
+        let (left, middle, count) = drawn_buttons(&smaller(true), 1.0).unwrap();
+        assert_eq!((middle, count), (22, 3));
+        assert!((1810..=1822).contains(&left), "{left}");
+        // With nothing as far again, something so small is not taken for a button.
+        assert_eq!(drawn_buttons(&smaller(false), 1.0).unwrap().2, 1);
+    }
+
+    /// No app is asked to draw them at a size, strength or distance of our liking.
+    #[test]
+    fn the_buttons_are_known_by_how_they_lie() {
+        let mut missed = Vec::new();
+        for size in (6..=20).step_by(2) {
+            for step in ((size * 2).max(18)..=72).step_by(3) {
+                for (bar, ink) in [(0x20_2124, 0x50_5154), (0x20_2124, INK), (0xF3F3F3, 0xA0A0A0)] {
+                    let mut draw = Draw::bar(1400, 48);
+                    draw.fill(0, 0, 1400, 48, bar);
+                    let draw = draw.buttons_in(ink, 22, step, size);
+                    let found = drawn_buttons(&draw.0, 1.0);
+                    let start = 1400 - 3 * step;
+                    if !found.is_some_and(|(left, middle, count)| {
+                        count == 3 && (left - start).abs() <= 4 && (middle - 22).abs() <= 1
+                    }) {
+                        missed.push((size, step, ink, found));
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{} missed: {:x?}", missed.len(), &missed[..missed.len().min(6)]);
+    }
+
+    /// Icons of the app's own that only look a little like them.
+    #[test]
+    fn other_icons_are_not_taken_for_the_buttons() {
+        let three = |change: fn(&mut Draw)| {
+            let mut draw = Draw::bar(1400, 48).buttons_in(INK, 22, 30, 6);
+            change(&mut draw);
+            arranged_buttons(&draw.0, 1.0)
+        };
+        assert!(three(|_| {}).is_some());
+        assert_eq!(three(|draw| draw.fill(1320, 16, 1330, 30, INK)), None, "no dash");
+        assert_eq!(three(|draw| draw.fill(1345, 10, 1366, 40, BAR)), None, "nothing between");
+        assert_eq!(three(|draw| draw.fill(1380, 18, 1390, 28, INK)), None, "no cross");
+        // A cross that is far from the end, with the app's icons after it.
+        let mut far = Draw::bar(1400, 48);
+        let near = Draw::bar(1300, 48).buttons_in(INK, 22, 30, 6);
+        for y in 0..48 {
+            for x in 0..1300 {
+                far.fill(x, y, x + 1, y + 1, near.0.at(x, y));
+            }
+        }
+        assert_eq!(arranged_buttons(&far.0, 1.0), None);
+    }
+
+    /// The Task Manager again: a ground a little lighter than the bar is behind its buttons alone,
+    /// and ends above the end of the bar.
+    #[test]
+    fn the_ground_of_the_buttons_is_not_the_colour_of_the_bar() {
+        let mut draw = Draw::bar(986, 48).words(60, 180, 26);
+        draw.fill(848, 0, 986, 30, 0x2D2E31);
+        let told = Told { buttons: Some((846, 42)), exact: true, standard: false, many: true };
+        let seen = look(&draw.buttons(15, 46, 10), told);
+        assert!(seen.right_ink.iter().all(|ink| ink & 0xFF_FFFF == BAR), "{:x?}", seen.right_ink);
+        for x in [850, 900, 980] {
+            assert_eq!(seen.tint[x] & 0xFF_FFFF, BAR, "at {x}");
+        }
+    }
+
+    #[test]
+    fn the_colour_behind_the_buttons_goes_on_as_that_of_the_bar() {
+        // One that lets the desktop through: bluer to the right.
+        let shade = |x: i32| 0x202020 + (x / 12) as u32;
+        let mut draw = Draw::bar(1000, 32);
+        for x in 0..1000 {
+            draw.fill(x, 0, x + 1, 32, shade(x));
+        }
+        let told = Told { buttons: Some((862, 32)), exact: true, standard: false, many: true };
+        let seen = look(&draw.words(20, 60, 16).buttons(16, 46, 10), told);
+        for x in [864, 900, 931, 950, 996] {
+            let (is, was) = (seen.tint[x as usize], shade(x));
+            assert!(difference(is, was) <= 5, "at {x}: {is:x} for {was:x}");
+        }
+
+        // With the pointer on the close button, the rest still says how it goes on.
+        let mut lit = Draw::bar(1000, 32).words(20, 60, 16);
+        lit.fill(954, 0, 1000, 32, 0xC42B1C);
+        let seen = look(&lit.buttons(16, 46, 10), told);
+        assert!(difference(seen.tint[980], BAR) <= 2, "{:x}", seen.tint[980]);
     }
 
     #[test]

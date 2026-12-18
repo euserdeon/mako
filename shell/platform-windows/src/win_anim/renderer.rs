@@ -27,21 +27,23 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32_FLOAT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
     WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, s, w};
 
-use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dcomp::{DCompAlone, DCompWindowSurface};
 use crate::dock_capture::{CaptureSource, intersection};
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
+use super::gaps::{self, Part};
 use super::glass_feed::GlassFeed;
 use super::DockPlace;
 
@@ -92,6 +94,9 @@ const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
 const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
 /// Hard safety cap after `progress >= 1.0` so a hung app can never freeze the overlay.
 const RESTORE_HANDOFF_SAFETY_TIMEOUT: Duration = Duration::from_millis(360);
+/// The same for a window that shows nothing of what it had drawn. Its picture stands for it until
+/// it draws, which may take an app that was not used for long a while.
+pub(super) const UNDRAWN_WAIT: Duration = Duration::from_millis(1200);
 const GPU_EVENT_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
 /// After hiding the overlay, how long until DWM has surely composed a frame without it (a few
 /// vblanks even at 48 Hz). A screen copy taken sooner waits for the compositor first.
@@ -262,7 +267,7 @@ pub(crate) struct ActiveAnimation {
     pub(crate) restore_signal: Option<Arc<AtomicU8>>,
     pub(crate) restore_confirmed_at: Option<Instant>,
     pub(crate) restore_confirmed_frames: u8,
-    pub(crate) restore_deadline: Option<Instant>,
+    pub(crate) restore_ended_at: Option<Instant>,
     /// Provisional `ScaleClose` window (`40 ms`) for immediate 0 ms `EVENT_OBJECT_HIDE` handling.
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
@@ -298,6 +303,9 @@ pub(crate) struct Hold {
     pub(crate) bounds: ScreenRect,
     /// Dropped here if the window has done nothing (the click was not a minimize or close).
     pub(crate) deadline: Instant,
+    /// Whether the window took input when the hold began. One that stops taking it has a
+    /// question up ("save the changes?"), which the held picture must not cover.
+    pub(crate) enabled: bool,
 }
 
 /// What a held window did since the last frame.
@@ -315,6 +323,7 @@ pub(crate) fn hold_outcome(
     now: Instant,
     iconic: bool,
     gone: bool,
+    asks: bool,
     bounds: Option<ScreenRect>,
 ) -> HoldOutcome {
     if hold.watch == HoldWatch::Launch {
@@ -332,9 +341,9 @@ pub(crate) fn hold_outcome(
         return HoldOutcome::Closed;
     }
     // The window did the other thing (it closed while a minimize was awaited, or the
-    // reverse), moved or resized, or did nothing in time: let it go.
+    // reverse), moved or resized, asks something, or did nothing in time: let it go.
     let moved = bounds.is_some_and(|b| b != hold.bounds);
-    if iconic || gone || moved || now >= hold.deadline {
+    if iconic || gone || moved || asks || now >= hold.deadline {
         return HoldOutcome::Drop;
     }
     HoldOutcome::Wait
@@ -354,14 +363,17 @@ pub(crate) struct RenderFrameReport {
 }
 
 /// Whether the fresh frame of a restored window has finished fading in, or waiting for it has
-/// run out: `attached_at` is when it arrived.
+/// run out: `attached_at` is when it arrived. One that is `undrawn` has only its background to show
+/// so far, and is waited for until the safety deadline.
 fn restore_live_frame_settled(
     now: Instant,
     confirmed_at: Option<Instant>,
     attached_at: Option<Instant>,
+    undrawn: bool,
 ) -> bool {
     match (confirmed_at, attached_at) {
         (_, Some(at)) => now.saturating_duration_since(at) >= RESTORE_LIVE_CROSSFADE,
+        (Some(_), None) if undrawn => false,
         (Some(at), None) => now.saturating_duration_since(at) >= RESTORE_LIVE_WAIT,
         // Not shown yet: only the safety deadline can end it.
         (None, None) => true,
@@ -616,30 +628,6 @@ fn genie_log(line: &str) {
     } else {
         crate::probe_dwm_visual::capture_log(line);
     }
-}
-
-/// Presents since the last finished animation, for the diagnostics log.
-static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Longest time between two presents since the last finished animation, and when the last one
-/// went out (microseconds since `PRESENT_CLOCK`; 0 = none yet): a stutter shows up in the log.
-static WORST_PRESENT_GAP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PRESENT_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
-fn note_present() {
-    let now = PRESENT_CLOCK.get_or_init(Instant::now).elapsed().as_micros().max(1) as u64;
-    let last = LAST_PRESENT_US.swap(now, Ordering::Relaxed);
-    if last != 0 {
-        WORST_PRESENT_GAP_US.fetch_max(now.saturating_sub(last), Ordering::Relaxed);
-    }
-}
-
-/// "N presents, worst gap M ms" for the animation that just ended; starts the next count.
-fn take_present_stats() -> String {
-    let presents = PRESENTS.swap(0, Ordering::Relaxed);
-    let worst = WORST_PRESENT_GAP_US.swap(0, Ordering::Relaxed);
-    LAST_PRESENT_US.store(0, Ordering::Relaxed);
-    format!("{presents} presents, worst gap {:.1} ms", worst as f32 / 1000.0)
 }
 
 /// Where the Dock genie lands, the way the macOS Dock places it: a square tile as tall as the
@@ -1102,7 +1090,7 @@ const STILL_FOR: Duration = Duration::from_millis(160);
 
 /// Manages the dedicated click-through DirectComposition overlay window and active animations.
 pub(crate) struct OverlayRenderer {
-    dcomp: DCompContext,
+    dcomp: DCompAlone,
     pipeline: GpuAnimPipeline,
     gpu_event_query: Option<ID3D11Query>,
     overlay_hwnd: HWND,
@@ -1127,6 +1115,8 @@ pub(crate) struct OverlayRenderer {
     glass_feed: GlassFeed,
     /// Until when the glass is shown a still window instead (`show_still_to_glass`).
     still_until: Option<Instant>,
+    /// The window last seen back on screen with nothing drawn in it (`wait_until_drawn`).
+    undrawn: Option<isize>,
 }
 
 /// The screen copy held for an app opening from the Dock (`take_launch_cover`).
@@ -1142,7 +1132,7 @@ pub(crate) struct LaunchCover {
 
 impl OverlayRenderer {
     pub(crate) fn new() -> Option<Self> {
-        let dcomp = DCompContext::new()?;
+        let dcomp = DCompAlone::new()?;
         let pipeline = GpuAnimPipeline::new(dcomp.device()).ok()?;
         let overlay_hwnd = create_overlay_window()?;
         let mut query = None;
@@ -1169,6 +1159,7 @@ impl OverlayRenderer {
             glass_captures: Vec::new(),
             glass_feed: GlassFeed::new(),
             still_until: None,
+            undrawn: None,
         })
     }
 
@@ -1213,7 +1204,7 @@ impl OverlayRenderer {
         Some((hole, self.docks.get(at)?.capture.as_ref()))
     }
 
-    pub(crate) fn dcomp(&self) -> &DCompContext {
+    pub(crate) fn dcomp(&self) -> &DCompAlone {
         &self.dcomp
     }
 
@@ -1407,7 +1398,10 @@ impl OverlayRenderer {
             if anim.hwnd == hwnd
                 && matches!(
                     anim.kind,
-                    AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize | AnimKind::GenieRestore
+                    AnimKind::ScaleMaximize
+                        | AnimKind::ScaleUnmaximize
+                        | AnimKind::GenieRestore
+                        | AnimKind::ScaleActivate
                 )
                 && anim.secondary_tex.is_none()
             {
@@ -1417,6 +1411,32 @@ impl OverlayRenderer {
                 return;
             }
         }
+    }
+
+    /// Keeps the picture over `hwnd` until a drawn frame of it comes, within the safety deadline.
+    /// `false`: it was waited for already.
+    pub(crate) fn wait_until_drawn(&mut self, hwnd: isize) -> bool {
+        self.undrawn.replace(hwnd) != Some(hwnd)
+    }
+
+    /// Whether `hwnd` was last seen with nothing drawn.
+    pub(crate) fn is_undrawn(&self, hwnd: isize) -> bool {
+        self.undrawn == Some(hwnd)
+    }
+
+    /// The picture that stands for `hwnd` on the overlay.
+    pub(crate) fn picture_of(&self, hwnd: isize) -> Option<&GpuTexture> {
+        self.anims.iter().flatten().find(|a| a.hwnd == hwnd).map(|a| &a.primary_tex)
+    }
+
+    /// Whether `hwnd` is in front already, under the animation that brings it there. `None`: there
+    /// is no such animation.
+    pub(crate) fn activation_confirmed(&self, hwnd: isize) -> Option<bool> {
+        self.anims
+            .iter()
+            .flatten()
+            .find(|a| a.hwnd == hwnd && a.kind == AnimKind::ScaleActivate)
+            .map(|a| a.restore_confirmed_at.is_some())
     }
 
     pub(crate) fn idle_release_deadline(&self) -> Option<Instant> {
@@ -1429,6 +1449,7 @@ impl OverlayRenderer {
 
     pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
         self.last_present_static = false;
+        self.undrawn.take_if(|hwnd| *hwnd == anim.hwnd);
         for slot in &mut self.anims {
             if slot.as_ref().is_some_and(|a| a.hwnd == anim.hwnd) {
                 *slot = Some(anim);
@@ -1651,11 +1672,8 @@ impl OverlayRenderer {
         self.glass_feed.publish();
         self.last_present_static = self.all_active_held();
         // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
-        PRESENTS.swap(0, Ordering::Relaxed);
-        WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
-        LAST_PRESENT_US.store(0, Ordering::Relaxed);
-        PRESENTS.fetch_add(1, Ordering::Relaxed);
-        note_present();
+        gaps::start();
+        gaps::presented();
         if let Some(q) = &self.gpu_event_query {
             let sync_deadline = Instant::now() + GPU_EVENT_SYNC_TIMEOUT;
             let mut gpu_done: u32 = 0;
@@ -1789,7 +1807,9 @@ impl OverlayRenderer {
                     || !unsafe { IsWindowVisible(hwnd) }.as_bool()
                     || is_window_cloaked(hwnd);
                 let bounds = if alive { extended_frame_bounds(hwnd) } else { None };
-                let outcome = hold_outcome(&hold, now, iconic, gone, bounds);
+                // SAFETY: Read-only state query.
+                let asks = hold.enabled && alive && !unsafe { IsWindowEnabled(hwnd) }.as_bool();
+                let outcome = hold_outcome(&hold, now, iconic, gone, asks, bounds);
                 match outcome {
                     HoldOutcome::Wait => {}
                     HoldOutcome::Drop => {
@@ -1913,13 +1933,15 @@ impl OverlayRenderer {
                 }
 
                 if progress >= 1.0 {
-                    let deadline = *anim
-                        .restore_deadline
-                        .get_or_insert(now + RESTORE_HANDOFF_SAFETY_TIMEOUT);
+                    let undrawn = self.undrawn == Some(anim.hwnd);
+                    let ended = *anim.restore_ended_at.get_or_insert(now);
+                    let deadline =
+                        ended + if undrawn { UNDRAWN_WAIT } else { RESTORE_HANDOFF_SAFETY_TIMEOUT };
                     let live_settled = restore_live_frame_settled(
                         now,
                         anim.restore_confirmed_at,
                         anim.secondary_attached_at,
+                        undrawn,
                     );
                     if should_retire_genie_restore(
                         now,
@@ -1935,7 +1957,7 @@ impl OverlayRenderer {
                             "genie: {:?} hwnd={:#x} done after {} (confirmed={})",
                             anim.kind,
                             anim.hwnd,
-                            take_present_stats(),
+                            gaps::take(),
                             anim.restore_confirmed_at.is_some()
                         ));
                         *slot = None;
@@ -1949,7 +1971,7 @@ impl OverlayRenderer {
                         "genie: {:?} hwnd={:#x} done after {}",
                         anim.kind,
                         anim.hwnd,
-                        take_present_stats()
+                        gaps::take()
                     ));
                     *slot = None;
                     continue;
@@ -1959,7 +1981,7 @@ impl OverlayRenderer {
                     "genie: {:?} hwnd={:#x} done after {}",
                     anim.kind,
                     anim.hwnd,
-                    take_present_stats()
+                    gaps::take()
                 ));
                 if anim.kind == AnimKind::ScaleClose && anim.needs_close_cleanup {
                     report.completed_closes.push(anim.hwnd);
@@ -1999,6 +2021,7 @@ impl OverlayRenderer {
         };
 
         let drawn = self.draw_frame(&rtv, &progresses, now);
+        gaps::spent(Part::Draw);
         drop(rtv);
         for anim in self.anims.iter_mut().flatten() {
             if anim.kind.hands_off_to_window() && anim.restore_confirmed_at.is_some() {
@@ -2015,10 +2038,10 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return report;
         }
+        gaps::spent(Part::Present);
         self.glass_feed.publish();
         self.last_present_static = self.all_active_held();
-        PRESENTS.fetch_add(1, Ordering::Relaxed);
-        note_present();
+        gaps::presented();
 
         if need_show {
             self.show_overlay_in_z_order(bounds);
@@ -2092,30 +2115,44 @@ impl OverlayRenderer {
         true
     }
 
-    /// Bulletproof Z-order placement: promotes `overlay_hwnd` into the topmost band FIRST so it
-    /// can never fall behind normal app windows, then tucks it right behind the Docks that show
-    /// on its displays.
+    /// Shows the overlay always on top, over the app windows and right behind the Docks that show
+    /// on its displays. It takes its place before it shows: a frame composed with it over the Dock
+    /// would have the Dock gone from the screen.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
         crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
-        // SAFETY: Positions click-through overlay without stealing activation.
-        unsafe {
-            let _ = SetWindowPos(
-                self.overlay_hwnd,
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
         let docks: Vec<HWND> = self
             .docks
             .iter()
             .filter(|dock| !intersection(dock.display, bounds).is_empty())
             .map(|dock| HWND(dock.hwnd as *mut c_void))
             .collect();
+        if !self.visible {
+            // SAFETY: Restacks our own window, hidden still, without activating it.
+            let _ = unsafe {
+                SetWindowPos(
+                    self.overlay_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                )
+            };
+        }
         crate::z_order::put_behind(self.overlay_hwnd, &docks);
+        // SAFETY: Places and shows our click-through overlay where it is in the z-order.
+        let _ = unsafe {
+            SetWindowPos(
+                self.overlay_hwnd,
+                None,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
+        };
         self.visible = true;
         self.hidden_at = None;
     }
@@ -2498,7 +2535,7 @@ mod tests {
 
     #[test]
     fn gpu_anim_pipeline_initializes_headless() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let pipeline = GpuAnimPipeline::new(dcomp.device());
@@ -2510,14 +2547,16 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         // Not shown yet: the live frame does not hold anything up.
-        assert!(restore_live_frame_settled(t0, None, None));
+        assert!(restore_live_frame_settled(t0, None, None, false));
         // Shown, no fresh frame yet: wait, then give up.
-        assert!(!restore_live_frame_settled(t0 + ms(60), Some(t0), None));
-        assert!(restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None));
+        assert!(!restore_live_frame_settled(t0 + ms(60), Some(t0), None, false));
+        assert!(restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None, false));
+        // One came with nothing drawn: the picture stays, and the safety deadline ends it.
+        assert!(!restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None, true));
         // A fresh frame arrived: hold until its crossfade is done, even past the wait.
         let at = t0 + ms(130);
-        assert!(!restore_live_frame_settled(t0 + ms(180), Some(t0), Some(at)));
-        assert!(restore_live_frame_settled(at + RESTORE_LIVE_CROSSFADE, Some(t0), Some(at)));
+        assert!(!restore_live_frame_settled(t0 + ms(180), Some(t0), Some(at), false));
+        assert!(restore_live_frame_settled(at + RESTORE_LIVE_CROSSFADE, Some(t0), Some(at), true));
     }
 
     #[test]
@@ -2595,7 +2634,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -2637,7 +2676,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2670,7 +2709,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2706,7 +2745,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
             hold: None,
@@ -2827,7 +2866,7 @@ mod tests {
 
     #[test]
     fn a_screen_copy_is_left_out_under_the_docks_glass() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -2860,7 +2899,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -2891,7 +2930,7 @@ mod tests {
 
     #[test]
     fn the_docks_glass_keeps_what_it_saw_while_a_window_comes_forward() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -2927,7 +2966,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -2966,7 +3005,7 @@ mod tests {
     /// funnel, and nothing of it after that.
     #[test]
     fn the_docks_glass_sees_a_genie_as_the_screen_does_until_it_is_a_funnel() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -2999,7 +3038,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3031,7 +3070,7 @@ mod tests {
     /// takes over.
     #[test]
     fn the_last_restore_frame_is_the_capture_pixel_for_pixel() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3076,7 +3115,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3105,7 +3144,7 @@ mod tests {
 
     #[test]
     fn scale_quad_matches_capture_pixel_for_pixel_and_skips_zero_alpha_pass() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3161,7 +3200,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3188,6 +3227,7 @@ mod tests {
             watch: HoldWatch::Launch,
             bounds: overlay,
             deadline: now + Duration::from_secs(1),
+            enabled: true,
         });
         let pixels_hold = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.5, now);
         assert!(
@@ -3198,7 +3238,7 @@ mod tests {
 
     #[test]
     fn scale_unmaximize_masks_real_window_with_excluded_backdrop() {
-        let Some(dcomp) = DCompContext::new() else {
+        let Some(dcomp) = DCompAlone::new() else {
             return;
         };
         let device = dcomp.device();
@@ -3233,7 +3273,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3279,13 +3319,14 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: Some(Hold {
                 watch: HoldWatch::Launch,
                 bounds,
                 deadline: now + Duration::from_secs(1),
+                enabled: true,
             }),
         };
 
@@ -3364,7 +3405,7 @@ mod tests {
             restore_signal: None,
             restore_confirmed_at: None,
             restore_confirmed_frames: 0,
-            restore_deadline: None,
+            restore_ended_at: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
             hold: None,
@@ -3391,6 +3432,7 @@ mod hold_tests {
             watch,
             bounds: ScreenRect::new(10, 20, 800, 600),
             deadline: now + Duration::from_millis(150),
+            enabled: true,
         }
     }
 
@@ -3399,14 +3441,14 @@ mod hold_tests {
         let now = Instant::now();
         let cover = hold(HoldWatch::Launch, now);
         // The window it waits for is hidden ("gone"), elsewhere, or not even known: it waits.
-        assert_eq!(hold_outcome(&cover, now, false, true, None), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&cover, now, false, true, false, None), HoldOutcome::Wait);
         assert_eq!(
-            hold_outcome(&cover, now, false, true, Some(ScreenRect::new(0, 0, 50, 50))),
+            hold_outcome(&cover, now, false, true, false, Some(ScreenRect::new(0, 0, 50, 50))),
             HoldOutcome::Wait
         );
-        assert_eq!(hold_outcome(&cover, now, true, false, None), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&cover, now, true, false, false, None), HoldOutcome::Wait);
         assert_eq!(
-            hold_outcome(&cover, cover.deadline, false, true, None),
+            hold_outcome(&cover, cover.deadline, false, true, false, None),
             HoldOutcome::Drop
         );
     }
@@ -3416,24 +3458,28 @@ mod hold_tests {
         let now = Instant::now();
         let b = Some(ScreenRect::new(10, 20, 800, 600));
         let either = hold(HoldWatch::Either, now);
-        assert_eq!(hold_outcome(&either, now, false, false, b), HoldOutcome::Wait);
-        assert_eq!(hold_outcome(&either, now, true, false, b), HoldOutcome::Minimized);
-        assert_eq!(hold_outcome(&either, now, false, true, None), HoldOutcome::Closed);
+        assert_eq!(hold_outcome(&either, now, false, false, false, b), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&either, now, true, false, false, b), HoldOutcome::Minimized);
+        assert_eq!(hold_outcome(&either, now, false, true, false, None), HoldOutcome::Closed);
         // Maximized or dragged: let go at once, the window is changing under the frame.
         let moved = Some(ScreenRect::new(0, 0, 1920, 1032));
-        assert_eq!(hold_outcome(&either, now, false, false, moved), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&either, now, false, false, false, moved), HoldOutcome::Drop);
         // Nothing happened: let go at the deadline.
         let late = now + Duration::from_millis(151);
-        assert_eq!(hold_outcome(&either, late, false, false, b), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&either, late, false, false, false, b), HoldOutcome::Drop);
     }
 
     #[test]
     fn a_known_button_only_waits_for_its_own_action() {
         let now = Instant::now();
         let min = hold(HoldWatch::Minimize, now);
-        assert_eq!(hold_outcome(&min, now, false, true, None), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&min, now, false, true, false, None), HoldOutcome::Drop);
         let close = hold(HoldWatch::Close, now);
-        assert_eq!(hold_outcome(&close, now, true, false, None), HoldOutcome::Drop);
-        assert_eq!(hold_outcome(&close, now, false, true, None), HoldOutcome::Closed);
+        // It asks something first: the question is not to be covered. Gone is gone all the same.
+        let there = Some(close.bounds);
+        assert_eq!(hold_outcome(&close, now, false, false, true, there), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&close, now, false, true, true, None), HoldOutcome::Closed);
+        assert_eq!(hold_outcome(&close, now, true, false, false, None), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&close, now, false, true, false, None), HoldOutcome::Closed);
     }
 }

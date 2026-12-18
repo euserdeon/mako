@@ -17,6 +17,7 @@ pub(super) enum SidebarGlyph {
     Desktop,
     Displays,
     MenuBar,
+    Island,
     Launcher,
     Spotlight,
     Wallpaper,
@@ -45,10 +46,23 @@ pub(super) fn mask(kind: SidebarGlyph, size: u32) -> Vec<u8> {
         SidebarGlyph::Wallpaper => set::PHOTO,
         SidebarGlyph::Notifications => set::BELL_FILL,
         SidebarGlyph::Sound => set::SPEAKER_2_FILL,
-        // The set has none for it.
+        // The set has none for these.
+        SidebarGlyph::Island => return island(size),
         SidebarGlyph::Accessibility => return accessibility(size),
     };
     set::mask(icon, size)
+}
+
+/// A display with the island at its top.
+fn island(size: u32) -> Vec<u8> {
+    glyph_mask(size, |x, y, stroke| {
+        let rounded = |cx: f32, cy: f32, w: f32, h: f32, r: f32| {
+            let (qx, qy) = ((x - cx).abs() - w + r, (y - cy).abs() - h + r);
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        };
+        let display = rounded(0.0, 0.0, 0.76, 0.56, 0.2).abs() - stroke * 0.62;
+        display.min(rounded(0.0, -0.36, 0.36, 0.17, 0.15))
+    })
 }
 
 /// A figure with its arms out, in a ring.
@@ -88,6 +102,7 @@ mod tests {
             SidebarGlyph::Desktop,
             SidebarGlyph::Displays,
             SidebarGlyph::MenuBar,
+            SidebarGlyph::Island,
             SidebarGlyph::Launcher,
             SidebarGlyph::Spotlight,
             SidebarGlyph::Wallpaper,

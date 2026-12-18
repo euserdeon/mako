@@ -102,6 +102,7 @@ pub struct MillerColumnLayout {
 pub struct MillerInspectorLayout {
     pub rect: RectF,
     pub preview_rect: RectF,
+    pub content_rect: RectF,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -514,10 +515,17 @@ impl FinderLayout {
         // 4b. Optional Collapsible Right Preview / Inspector Pane (List & Icon Views)
         let (list_area_w, preview_inspector) =
             if model.config.show_preview_pane && model.config.view_mode != ViewMode::Columns && main_w >= 460.0 * s {
-                let insp_w = (264.0 * s).min((main_w * 0.36).max(196.0 * s)).round();
+                let insp_w = (main_w * 0.28)
+                    .clamp(216.0 * s, 360.0 * s)
+                    .min((main_w - 220.0 * s).max(196.0 * s))
+                    .round();
                 let area_w = (main_w - insp_w).max(200.0 * s);
                 let insp_rect = RectF::new(main_x + area_w, content_top, insp_w, main_rect.height);
-                let prev_sz = (112.0 * s).min(insp_w - 36.0 * s).max(64.0 * s).round();
+                let prev_sz = (insp_w * 0.44)
+                    .min((main_rect.height * 0.26).max(56.0 * s))
+                    .min(insp_w - 36.0 * s)
+                    .clamp(56.0 * s, 152.0 * s)
+                    .round();
                 let preview_rect = RectF::new(
                     (insp_rect.center_x() - prev_sz * 0.5).round(),
                     insp_rect.y + (20.0 * s).round(),
@@ -545,7 +553,7 @@ impl FinderLayout {
                 let btn_h = (26.0 * s).round();
                 let btn_gap = (6.0 * s).round();
                 let btn_w = ((rw - btn_gap) * 0.5).floor();
-                let row2_y = (insp_rect.bottom() - pad - btn_h).max(tag_y + 120.0 * s);
+                let row2_y = (insp_rect.bottom() - pad - btn_h).max(tag_y + dot_sz + 8.0 * s + btn_h + btn_gap);
                 let row1_y = row2_y - btn_gap - btn_h;
                 let action_quick_look = RectF::new(insp_rect.x + pad, row1_y, btn_w, btn_h);
                 let action_open = RectF::new(action_quick_look.right() + btn_gap, row1_y, btn_w, btn_h);
@@ -717,6 +725,7 @@ impl FinderLayout {
             }
             ViewMode::Columns => {
                 let col_w = (model.config.miller_column_width * s).round();
+                let cols_w = (active_tab.miller_columns.len() as f32) * col_w;
                 let mut x = content_viewport.x - miller_scroll_x;
                 let col_row_h = miller_row_height;
                 for (col_idx, col) in active_tab.miller_columns.iter().enumerate() {
@@ -765,22 +774,55 @@ impl FinderLayout {
                     .active_entry_for_view(ViewMode::Columns)
                     .is_some_and(|e| !e.is_dir);
                 if selected_is_file {
-                    let insp_w = (270.0 * s).max(content_viewport.right() - x).min(360.0 * s);
+                    let min_insp_w = (260.0 * s)
+                        .min(content_viewport.width.max(180.0 * s))
+                        .round();
+                    let remaining_w = (content_viewport.width - cols_w).max(0.0);
+                    let insp_w = remaining_w.max(min_insp_w).round();
                     let insp_rect = RectF::new(x, content_viewport.y, insp_w, content_viewport.height);
-                    let prev_sz = (128.0 * s).min(insp_w - 40.0 * s).max(64.0 * s);
+
+                    let pad = (insp_w * 0.06).clamp(16.0 * s, 32.0 * s).round();
+                    let max_content_w = (540.0 * s).round();
+                    let content_w = (insp_w - pad * 2.0).clamp(40.0, max_content_w).round();
+                    let content_x = (insp_rect.center_x() - content_w * 0.5).round();
+
+                    let icon_gap = (16.0 * s).round();
+                    let meta_block_h = (184.0 * s).round();
+                    let min_top_pad = (12.0 * s).round();
+                    let avail_prev_h = (insp_rect.height - min_top_pad - meta_block_h).max(48.0 * s);
+                    let target_by_w = (content_w * 0.44).round();
+                    let target_by_h = (insp_rect.height * 0.34).round();
+                    let prev_sz = target_by_w
+                        .min(target_by_h)
+                        .min(avail_prev_h)
+                        .clamp((56.0 * s).round(), (208.0 * s).round())
+                        .min((insp_rect.height - min_top_pad * 2.0).max(32.0 * s))
+                        .round();
+
+                    let total_block_h = prev_sz + meta_block_h;
+                    let extra_h = (insp_rect.height - total_block_h).max(0.0);
+                    let top_pad = (min_top_pad + extra_h * 0.22).min((64.0 * s).round()).round();
                     let preview_rect = RectF::new(
                         (insp_rect.center_x() - prev_sz * 0.5).round(),
-                        insp_rect.y + (28.0 * s).round(),
+                        insp_rect.y + top_pad,
                         prev_sz,
                         prev_sz,
+                    );
+                    let content_y = preview_rect.bottom() + icon_gap;
+                    let content_rect = RectF::new(
+                        content_x,
+                        content_y,
+                        content_w,
+                        (insp_rect.bottom() - content_y).max(0.0),
                     );
                     miller_inspector = Some(MillerInspectorLayout {
                         rect: insp_rect,
                         preview_rect,
+                        content_rect,
                     });
-                    x += insp_w;
                 }
-                content_total_width = (x + miller_scroll_x - content_viewport.x).max(content_viewport.width);
+                content_total_width = (cols_w + miller_inspector.map_or(0.0, |i| i.rect.width))
+                    .max(content_viewport.width);
             }
         }
 
@@ -1170,6 +1212,135 @@ mod tests {
             assert!(l.content_viewport.height > 100.0);
             assert!(l.toolbar.search_pill.right() <= w);
             assert!(l.status_bar_rect.bottom() <= h + 0.5);
+        }
+    }
+
+    #[test]
+    fn miller_inspector_molds_to_window_across_sizes_columns_and_dpis() {
+        use finder_core::{FileEntry, MillerColumn, SortColumn, SortOrder};
+        use shell_ports::FsEntryRaw;
+
+        let cfg = FinderConfig {
+            view_mode: ViewMode::Columns,
+            ..Default::default()
+        };
+        let mut model = FinderModel::new(
+            cfg,
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Videos")),
+            0,
+        );
+        let video = FileEntry::from_raw(
+            FsEntryRaw {
+                name: "2026-12-15 17-49-28.mp4".to_string(),
+                path: PathBuf::from(r"C:\Users\Deon\Videos\2026-12-15 17-49-28.mp4"),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 15_900_000,
+                modified_unix_secs: 1_765_831_740,
+                created_unix_secs: 1_765_831_740,
+                extension: "mp4".to_string(),
+            },
+            Vec::new(),
+        );
+        model
+            .active_tab_mut()
+            .set_entries(vec![video], SortColumn::Name, SortOrder::Asc, true, None);
+        model.active_tab_mut().select_miller_entry(0, 0);
+
+        // 1. Wide window: inspector fills the entire remaining width (no 360px cap!)
+        let med = FinderLayout::compute(&model, 1100.0, 620.0, 1.0, 0.0, 0.0, 0.0);
+        let med_insp = med.miller_inspector.expect("miller inspector present");
+        assert!(
+            med_insp.rect.width > 500.0,
+            "expected inspector to expand beyond 360px, got {}",
+            med_insp.rect.width
+        );
+        assert!(
+            (med_insp.rect.right() - med.content_viewport.right()).abs() <= 1.0,
+            "inspector should flush-fill right edge of viewport"
+        );
+        assert!(
+            (med_insp.preview_rect.center_x() - med_insp.rect.center_x()).abs() <= 1.0,
+            "preview icon should be centered in full inspector width"
+        );
+        assert!(
+            (med_insp.content_rect.center_x() - med_insp.rect.center_x()).abs() <= 1.0,
+            "metadata content block should be centered in inspector"
+        );
+
+        // 2. Larger / maximized window: pane grows further, preview grows, content stays readable
+        let wide = FinderLayout::compute(&model, 1920.0, 1080.0, 1.0, 0.0, 0.0, 0.0);
+        let wide_insp = wide.miller_inspector.expect("wide inspector");
+        assert!(wide_insp.rect.width > med_insp.rect.width + 500.0);
+        assert!((wide_insp.rect.right() - wide.content_viewport.right()).abs() <= 1.0);
+        assert!(wide_insp.preview_rect.width > med_insp.preview_rect.width);
+        assert!(wide_insp.content_rect.width <= 540.5);
+
+        // 3. Short window: preview shrinks gracefully so content stays inside pane
+        let short = FinderLayout::compute(&model, 1100.0, 340.0, 1.0, 0.0, 0.0, 0.0);
+        let short_insp = short.miller_inspector.expect("short inspector");
+        assert!(short_insp.preview_rect.width < med_insp.preview_rect.width);
+        assert!(short_insp.preview_rect.bottom() < short_insp.rect.bottom());
+        assert!(short_insp.content_rect.y > short_insp.preview_rect.bottom());
+
+        // 4. Multiple DPIs (100%, 150%, 200%) keep all rects inside inspector
+        for &dpi in &[1.0_f32, 1.5, 2.0] {
+            let l = FinderLayout::compute(&model, 1280.0 * dpi, 760.0 * dpi, dpi, 0.0, 0.0, 0.0);
+            let insp = l.miller_inspector.expect("dpi inspector");
+            assert!(insp.preview_rect.x >= insp.rect.x);
+            assert!(insp.preview_rect.right() <= insp.rect.right());
+            assert!(insp.content_rect.x >= insp.rect.x);
+            assert!(insp.content_rect.right() <= insp.rect.right());
+            assert!((insp.rect.right() - l.content_viewport.right()).abs() <= 1.0);
+        }
+
+        // 5. Many open columns overflow horizontally while preserving minimum readable width
+        for i in 1..=4 {
+            let mut col = MillerColumn::new(PathBuf::from(format!(r"C:\Users\Deon\Sub{i}")));
+            if i == 4 {
+                col.entries = model.active_tab().entries.clone();
+                col.selected_index = Some(0);
+            }
+            model.active_tab_mut().miller_columns.push(col);
+        }
+        model.active_tab_mut().active_miller_col = 4;
+        let overflow = FinderLayout::compute(&model, 960.0, 600.0, 1.0, 0.0, 0.0, 0.0);
+        let ov_insp = overflow.miller_inspector.expect("overflow inspector");
+        assert!(ov_insp.rect.width >= 260.0);
+        assert!(overflow.content_total_width > overflow.content_viewport.width);
+    }
+
+    #[test]
+    fn preview_inspector_scales_with_window_and_stays_in_bounds() {
+        let cfg = FinderConfig {
+            show_preview_pane: true,
+            ..Default::default()
+        };
+        let model = FinderModel::new(
+            cfg,
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+            0,
+        );
+        let narrow = FinderLayout::compute(&model, 760.0, 520.0, 1.0, 0.0, 0.0, 0.0);
+        let wide = FinderLayout::compute(&model, 1440.0, 860.0, 1.0, 0.0, 0.0, 0.0);
+        let n_insp = narrow.preview_inspector.expect("narrow preview inspector");
+        let w_insp = wide.preview_inspector.expect("wide preview inspector");
+        assert!(w_insp.rect.width > n_insp.rect.width);
+        assert!(w_insp.preview_rect.width > n_insp.preview_rect.width);
+
+        let short = FinderLayout::compute(&model, 900.0, 360.0, 1.0, 0.0, 0.0, 0.0);
+        let s_insp = short.preview_inspector.expect("short preview inspector");
+        assert!(s_insp.preview_rect.width <= n_insp.preview_rect.width);
+
+        // However short the window, the buttons never climb over the tags.
+        for height in [240.0, 300.0, 360.0, 520.0] {
+            let l = FinderLayout::compute(&model, 900.0, height, 1.0, 0.0, 0.0, 0.0);
+            let insp = l.preview_inspector.expect("preview inspector");
+            assert!(insp.action_quick_look.y >= insp.tag_dots[0].bottom(), "at {height}");
         }
     }
 }

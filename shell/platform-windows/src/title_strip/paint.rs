@@ -28,12 +28,70 @@ const HANDLE: u32 = 0x0100_0000;
 pub(super) struct Outline {
     pub rim: i32,
     pub corner: i32,
+    /// Where the line around the window is part of its own buttons.
+    pub pressed: Pressed,
+}
+
+/// Whether the window's own buttons go on to the very top of it, and to its right end. Where they
+/// do not, the line there resizes the window, and stays the app's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Pressed {
+    pub top: bool,
+    pub right: bool,
 }
 
 impl Outline {
     pub fn new(rim: i32, round: bool, scale: f32) -> Self {
         let corner = if round { (CORNER * scale).ceil() as i32 } else { 0 };
-        Self { rim, corner }
+        Self { rim, corner, pressed: Pressed::default() }
+    }
+
+    /// How much of the pixel `n` from the right end and `y` from the top is inside of the line
+    /// around the window, round corner and all.
+    fn within(self, n: i32, y: i32) -> f32 {
+        if n < self.rim || y < self.rim {
+            return 0.0;
+        }
+        if n >= self.corner || y >= self.corner {
+            return 1.0;
+        }
+        let round = self.corner as f32;
+        let (dx, dy) = (round - n as f32 - 0.5, round - y as f32 - 0.5);
+        ((self.corner - self.rim) as f32 - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// The rows of a bar down to `height`, from the line around the window on, as from one to the
+    /// next and how far each is from the right end: those beside the round corner, then the rest.
+    pub fn rows(self, height: i32) -> Vec<(i32, i32, i32)> {
+        let mut rows: Vec<(i32, i32, i32)> = Vec::new();
+        for y in self.rim..height {
+            let inset = if y < self.corner { self.inset(y) } else { self.rim };
+            match rows.last_mut() {
+                Some((_, to, last)) if *last == inset => *to = y + 1,
+                _ => rows.push((y, y + 1, inset)),
+            }
+        }
+        rows
+    }
+
+    /// Where row `y` of the bar is whole, from the right end.
+    pub fn inset(self, y: i32) -> i32 {
+        (0..self.corner).find(|&n| self.within(n, y) >= 1.0).unwrap_or(self.corner.max(self.rim))
+    }
+
+    /// The window's own buttons go on under its round corner: the patch follows that, and what is
+    /// seen of the outline cannot be pressed but where it resizes the window.
+    fn close(self, pixels: &mut [u32], width: i32, height: i32) {
+        let reach = self.corner.max(self.rim).min(width);
+        for y in 0..height {
+            let across = if y < self.rim { width } else { reach };
+            for n in 0..across {
+                let pixel = &mut pixels[(y * width + width - 1 - n) as usize];
+                let free = (y < self.rim && !self.pressed.top)
+                    || (n < self.rim && !self.pressed.right);
+                *pixel = if free { 0 } else { faded(*pixel, self.within(n, y)).max(HANDLE) };
+            }
+        }
     }
 
     fn uncover(self, pixels: &mut [u32], width: i32, height: i32, side: Side) {
@@ -53,13 +111,26 @@ impl Outline {
     }
 }
 
-/// An ink column, from the top down, over `width`, up to the right end of the window.
-pub(super) fn band(ink: &[u32], width: i32, outline: Outline) -> Vec<u32> {
-    let mut pixels: Vec<u32> = ink
-        .iter()
-        .flat_map(|ink| std::iter::repeat_n(*ink, width.max(0) as usize))
-        .collect();
-    outline.uncover(&mut pixels, width, ink.len() as i32, Side::Right);
+/// What goes over the window's own buttons, `width` up to its right end. `ink` is the bar behind
+/// them, from the top down, and `tint` what it has in each column, as seen at `middle`.
+pub(super) fn band(
+    ink: &[u32],
+    (tint, middle): (&[u32], i32),
+    width: i32,
+    outline: Outline,
+) -> Vec<u32> {
+    let width = width.max(0);
+    let from = ink.get(middle.max(0) as usize).copied().unwrap_or_default();
+    let tint = &tint[tint.len().saturating_sub(width as usize)..];
+    let mut pixels = Vec::with_capacity(ink.len() * width as usize);
+    for ink in ink {
+        if tint.len() == width as usize {
+            pixels.extend(tint.iter().map(|to| moved_on(*ink, from, *to)));
+        } else {
+            pixels.extend(std::iter::repeat_n(*ink, width as usize));
+        }
+    }
+    outline.close(&mut pixels, width, ink.len() as i32);
     pixels
 }
 
@@ -308,12 +379,41 @@ mod tests {
 
     #[test]
     fn the_patch_leaves_the_outline_on_the_right() {
-        let pixels = band(&[0xFFFF_FFFF; 30], 100, Outline::new(1, true, 1.0));
+        let pixels = band(&[0xFFFF_FFFF; 30], (&[], 15), 100, Outline::new(1, true, 1.0));
         let at = |x: usize, y: usize| pixels[y * 100 + x];
-        assert_eq!((at(0, 1), at(99, 1), at(92, 7), at(99, 20)), (0xFFFF_FFFF, 0, 0, 0));
-        assert_eq!((at(91, 7), at(98, 20)), (0xFFFF_FFFF, 0xFFFF_FFFF));
-        let full = band(&[0xFFFF_FFFF; 30], 100, Outline::new(0, false, 1.0));
+        assert_eq!((at(0, 0), at(99, 1), at(99, 20)), (0, 0, 0), "they resize the window");
+        assert_eq!((at(0, 1), at(91, 7), at(98, 20)), (0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+        assert_eq!(at(94, 5), 0xFFFF_FFFF, "the bar goes on into the round corner");
+        assert_eq!(at(98, 1), HANDLE, "outside of it nothing is seen, nor pressed");
+        let full = band(&[0xFFFF_FFFF; 30], (&[], 15), 100, Outline::new(0, false, 1.0));
         assert!(full.iter().all(|pixel| *pixel == 0xFFFF_FFFF), "maximized it has none");
+    }
+
+    #[test]
+    fn what_is_shown_live_goes_around_the_round_corner() {
+        let outline = Outline::new(1, true, 1.0);
+        let rows = outline.rows(42);
+        assert_eq!((rows[0].0, rows[rows.len() - 1].1), (1, 42), "{rows:?}");
+        assert!(rows.windows(2).all(|two| two[0].1 == two[1].0), "with no gap: {rows:?}");
+        assert!(rows.windows(2).all(|two| two[0].2 > two[1].2), "ever wider: {rows:?}");
+        assert!(rows[0].2 >= 7 && rows.len() <= 7, "{rows:?}");
+        for &(from, to, inset) in &rows {
+            assert!((from..to).all(|y| outline.within(inset, y) >= 1.0), "{rows:?}");
+        }
+        assert_eq!(Outline::new(0, false, 1.0).rows(42), [(0, 42, 0)], "maximized");
+    }
+
+    /// In the Task Manager the button that closes goes on to the last pixel of the corner.
+    #[test]
+    fn nothing_of_the_buttons_can_be_pressed_where_they_go_on_to_the_edge() {
+        let mut outline = Outline::new(1, true, 1.0);
+        outline.pressed = Pressed { top: true, right: true };
+        let pixels = band(&[0xFFFF_FFFF; 30], (&[], 15), 100, outline);
+        assert!(pixels.iter().all(|pixel| pixel >> 24 > 0));
+        assert_eq!((pixels[50], pixels[20 * 100 + 99]), (HANDLE, HANDLE), "the line is still seen");
+        outline.pressed.right = false;
+        let pixels = band(&[0xFFFF_FFFF; 30], (&[], 15), 100, outline);
+        assert_eq!((pixels[50], pixels[99], pixels[20 * 100 + 99]), (HANDLE, 0, 0));
     }
 
     #[test]
@@ -360,6 +460,19 @@ mod tests {
                 "no hole to the app"
             );
         }
+    }
+
+    #[test]
+    fn the_patch_changes_along_the_bar_as_the_bar_does() {
+        // Lighter to the right, and to the bottom.
+        let ink: Vec<u32> = (0..30).map(|y| 0xFF20_2020 + y * 0x01_0101).collect();
+        let tint: Vec<u32> = (0..1000).map(|x| 0xFF10_1010 + (x / 20) * 0x01_0101).collect();
+        let seen_at = 15;
+        let pixels = band(&ink, (&tint, seen_at), 100, Outline::new(0, false, 1.0));
+        let row = |y: usize| &pixels[y * 100..(y + 1) * 100];
+        assert_eq!(row(15)[0], tint[900], "as the bar is right there");
+        assert_eq!(row(15)[99], tint[999]);
+        assert_eq!(row(20)[99] - row(15)[99], 5 * 0x01_0101, "and further down");
     }
 
     #[test]

@@ -5,7 +5,7 @@ pub mod finder;
 
 pub use finder::{
     ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw,
-    KnownFolderKind, SystemFonts,
+    FallbackGlyph, GlyphFallback, KnownFolderKind, MakesFallback, SystemFonts,
 };
 
 use shell_core::{IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo};

@@ -19,8 +19,13 @@ Mako ships as a cohesive six-binary Liquid Glass suite:
 - **`mako-finder.exe`** — Native macOS-inspired file manager with live Tidal Glass sidebar/toolbar, List/Icon/Miller Column views, clickable breadcrumb Path Bar (with drag-and-drop), Go to Folder (`Ctrl+Shift+G`/`Ctrl+L`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Duplicate (`Ctrl+D`), Batch Rename (`F2`), collapsible Preview/Inspector pane (`Ctrl+Shift+I`), Quick Look Pro (`Space` with syntax highlighting + multi-page PDF navigation), color tags, pinned Favorites, and external OLE drag-and-drop.
 - **`mako-settings.exe`** — Native Liquid Glass Settings app with live sidebar search (`Ctrl+F`), Appearance & Liquid Glass tuning, Desktop & Dock, Menu Bar, Spotlight hotkey & category controls, Wallpaper & dynamic Light/Dark wallpaper pairs, and General (startup, taskbar replacement, JSON profile export/import, recovery watchdog status).
 - **`mako-calendar.exe`** — Native Calendar, Timers, Alarms, Stopwatch, and World Clock companion synchronized live with the Menu Bar and Spotlight.
+- **`mako-activity.exe`** — Activity Monitor: CPU, memory, energy, disk and network by program, and ending one that hangs
 - **`mako-desktop.exe`** — The macOS-style desktop (*Settings → Desktop*, off by default): icons from the top right, Stacks, Sort By, Clean Up, rename in place, Quick Look, drag and drop, and the Finder's menus, in place of Explorer's icons, which come back when it is turned off, on exit and after a crash.
 - **`shell-recovery.exe`** — Standalone emergency recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog.
+
+## Version
+
+The first version, `0.1.0`, is named **MakoOS Carina**. What is in it is in the [changelog](CHANGELOG.md).
 
 ## Workspace Layout
 
@@ -45,6 +50,7 @@ shell/
   finder-bin/         mako-finder.exe (Finder Pro + async FS/icon/thumbnail/Quick Look workers)
   settings-bin/       mako-settings.exe (Mako Settings)
   calendar-bin/       mako-calendar.exe (Mako Calendar, Timers & Alarms)
+  activity-bin/       mako-activity.exe (Activity Monitor)
   desktop-bin/        mako-desktop.exe (the desktop in place of Explorer's)
 tools/
   shell-recovery/     shell-recovery.exe (standalone recovery utility and kernel-wait crash failsafe)
@@ -81,7 +87,7 @@ Optional Windows installer (Inno Setup 6):
 iscc /DMyAppVersion=0.1.0 installer\mako.iss
 ```
 
-Keep all six executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-desktop.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
+Keep all seven executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 
 ## Running & Essential Shortcuts
 

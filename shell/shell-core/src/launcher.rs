@@ -36,6 +36,14 @@ impl LauncherTab {
             Self::Clipboard => t.launcher_tab_clipboard,
         }
     }
+
+    /// The same, short enough to go under its icon in the launcher's bar.
+    pub const fn short_label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Clipboard => t.launcher_tab_clipboard_short,
+            _ => self.label(t),
+        }
+    }
 }
 
 /// A card of the launcher's side column.
