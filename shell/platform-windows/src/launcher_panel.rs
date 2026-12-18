@@ -28,9 +28,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
     VK_TAB, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-};
 
 use super::page_turn::{PageLeft, PageLook};
 use super::stack_panel::{StackIconJob, StackIconWorker};
@@ -2213,17 +2210,7 @@ impl GlassPanelController for LauncherPanel {
 
 /// Whether Windows animates what is in windows (`Settings -> Accessibility -> Visual effects`).
 fn windows_animates() -> bool {
-    let mut on = windows::core::BOOL(1);
-    // SAFETY: It writes one BOOL, which `on` is.
-    let read = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut on).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    read.is_err() || on.as_bool()
+    !crate::app_kit::input::system_prefers_reduced_motion()
 }
 
 /// Opens the launcher out of the Dock on its display, and returns once it is back in it.

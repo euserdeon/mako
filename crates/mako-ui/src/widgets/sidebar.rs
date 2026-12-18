@@ -34,6 +34,7 @@ pub struct SidebarPhysics<P> {
     pub hover_alpha_velocity: f32,
     pub hovered: Option<P>,
     pub last_step: Option<Instant>,
+    reduced_motion: bool,
 }
 
 impl<P: Copy + PartialEq> SidebarPhysics<P> {
@@ -52,6 +53,15 @@ impl<P: Copy + PartialEq> SidebarPhysics<P> {
             .filter(|&page| page != layout.current())
             .and_then(|page| Self::row_center(layout, page));
         (selection, hover)
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.hover_velocity = 0.0;
+            self.hover_alpha_velocity = 0.0;
+            self.last_step = None;
+        }
     }
 
     /// Snaps immediately to the layout (use on resize or DPI change).
@@ -106,6 +116,20 @@ impl<P: Copy + PartialEq> SidebarPhysics<P> {
         if !self.is_moving(layout) {
             self.last_step = None;
             return false;
+        }
+        if self.reduced_motion {
+            let (selection, hover) = self.targets(layout);
+            self.selection = selection.map(|y| (y, 0.0));
+            if let Some(y) = hover {
+                self.hover_y = y;
+                self.hover_alpha = 1.0;
+            } else {
+                self.hover_alpha = 0.0;
+            }
+            self.hover_velocity = 0.0;
+            self.hover_alpha_velocity = 0.0;
+            self.last_step = None;
+            return true;
         }
         let dt = dt.clamp(0.0, 1.0 / 30.0);
         let (selection, hover) = self.targets(layout);
@@ -180,6 +204,7 @@ impl<P> Default for SidebarPhysics<P> {
             hover_alpha_velocity: 0.0,
             hovered: None,
             last_step: None,
+            reduced_motion: false,
         }
     }
 }
@@ -290,5 +315,17 @@ mod tests {
         }
         assert!(!phys.is_moving(&rows));
         assert_eq!(phys.motion().selection_y, Some(160.0));
+    }
+
+    #[test]
+    fn sidebar_reduced_motion_snaps_in_single_step() {
+        let mut phys = SidebarPhysics::default();
+        phys.set_reduced_motion(true);
+        let mut rows = DummyRows(0);
+        phys.snap(&rows);
+        rows.0 = 3;
+        assert!(phys.step_dt(1.0 / 120.0, &rows));
+        assert!(!phys.is_moving(&rows));
+        assert_eq!(phys.motion().selection_y, Some(190.0));
     }
 }

@@ -36,7 +36,9 @@ pub use glass_surface::{
     Frost, GlassKeep, LensSource, box_blur, glass_capsule, glass_panel, glass_rim, liquid_lens,
 };
 pub use icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
-pub use motion::{DampedSpring, SmoothScroller, SpringSpec, spring_step, spring_substep};
+pub use motion::{
+    DampedSpring, MotionPreference, SmoothScroller, SpringSpec, spring_step, spring_substep,
+};
 pub use sdf::GlyphCache;
 pub use text::{FontFace, TextEngine};
 pub use tokens::{CornerRadius, ThemeTokens, Typography};
