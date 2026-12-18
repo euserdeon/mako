@@ -11,6 +11,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Minimized windows in the Dock, as on the Mac:** a window you minimize gets a tile of its own at the right of the Dock, showing a miniature of it with its app's icon at the corner; the genie lands on it, a click brings the window back out of it, and its name shows on hover. The Dock opens and closes round the tiles smoothly. *Settings → Desktop & Dock → Minimize windows into application icon* keeps the old way.
 - **Activity Monitor (`mako-activity.exe`):** what runs on the computer and what it uses, as macOS' own: CPU, memory, energy, disk and network, with search, details and *Force Quit*. Open it from the Mako menu, Spotlight or the launcher.
   - A program is ended only if it is still the one asked about, as Windows gives a dead one's number to a new one, and one Windows cannot live without is never ended. *Quit* asks a window to close and never ends a program by force on its own.
   - It reads nothing while minimized. What each program sends and receives needs Mako run as administrator.

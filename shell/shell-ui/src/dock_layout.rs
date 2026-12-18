@@ -443,6 +443,8 @@ struct UtilitySpringState {
     id: String,
     display_name: String,
     is_trash: bool,
+    /// A pinned folder Stack: the only utility that can be dragged.
+    is_stack: bool,
     scale: Spring1D,
     lift_y: Spring1D,
     offset_x: Spring1D,
@@ -459,6 +461,7 @@ impl UtilitySpringState {
             id: item.id.clone(),
             display_name: item.display_name.clone(),
             is_trash: matches!(item.kind, DockUtilityKind::Trash { .. }),
+            is_stack: matches!(item.kind, DockUtilityKind::Stack(_)),
             scale: Spring1D::new(1.0),
             lift_y: Spring1D::new(0.0),
             offset_x: Spring1D::new(0.0),
@@ -496,6 +499,15 @@ impl UtilitySpringState {
     }
 }
 
+/// A utility that went away (a restored window's tile, an unpinned Stack), shrinking out of
+/// the row next to the utility it used to follow.
+#[derive(Debug, Clone)]
+struct LeavingUtility {
+    state: UtilitySpringState,
+    /// Id of the nearest earlier utility still in the Dock (`None`: first).
+    after: Option<String>,
+}
+
 /// Subtle swell scale applied to a utility drop target (e.g. Trash) while files hover over it.
 const DROP_HOVER_SCALE: f32 = 1.18;
 
@@ -511,6 +523,7 @@ pub struct DockUiState {
     springs: Vec<ItemSpringState>,
     utilities: Vec<UtilitySpringState>,
     leaving: Vec<LeavingItem>,
+    leaving_utilities: Vec<LeavingUtility>,
     pill_width: Spring1D,
     tooltip_alpha: Spring1D,
     tooltip_x: Spring1D,
@@ -545,6 +558,7 @@ impl DockUiState {
             springs: Vec::new(),
             utilities: Vec::new(),
             leaving: Vec::new(),
+            leaving_utilities: Vec::new(),
             pill_width: Spring1D::new(200.0),
             tooltip_alpha: Spring1D::new(0.0),
             tooltip_x: Spring1D::new(100.0),
@@ -652,7 +666,9 @@ impl DockUiState {
         (canvas_w, canvas_h.max(176))
     }
 
-    /// Synchronizes right-hand utility slots (Trash, and future Stacks) by stable `id`.
+    /// Synchronizes right-hand utility slots (Stacks, minimized windows, Trash) by stable `id`.
+    /// After the first layout one that shows up grows in, and one that goes away shrinks out
+    /// where it was, the glass opening and closing around them.
     pub fn set_utilities(&mut self, utilities: &[DockUtilityItem]) {
         if self.utilities.len() == utilities.len()
             && self
@@ -664,24 +680,67 @@ impl DockUiState {
             for (st, u) in self.utilities.iter_mut().zip(utilities) {
                 st.display_name.clone_from(&u.display_name);
                 st.is_trash = matches!(u.kind, DockUtilityKind::Trash { .. });
+                st.is_stack = matches!(u.kind, DockUtilityKind::Stack(_));
             }
             return;
         }
+        let animate = self.initialized_width;
         let mut old: Vec<Option<UtilitySpringState>> =
             std::mem::take(&mut self.utilities).into_iter().map(Some).collect();
+        // A utility that comes back while still leaving picks up where it was.
+        let mut returning: Vec<Option<LeavingUtility>> =
+            std::mem::take(&mut self.leaving_utilities).into_iter().map(Some).collect();
+        let kept = |id: &str| utilities.iter().any(|u| u.id == id);
+        let mut last_kept: Option<String> = None;
+        for slot in &mut old {
+            let Some(st) = slot.as_ref() else { continue };
+            if kept(&st.id) {
+                last_kept = Some(st.id.clone());
+            } else if let Some(mut st) = slot.take()
+                && animate
+            {
+                st.appear.set_target(0.0);
+                st.pressed = false;
+                st.drop_highlight.set_target(0.0);
+                returning.push(Some(LeavingUtility {
+                    state: st,
+                    after: last_kept.clone(),
+                }));
+            }
+        }
         self.utilities = utilities
             .iter()
             .map(|u| {
-                let mut st = old
+                let reused = old
                     .iter_mut()
                     .find(|slot| slot.as_ref().is_some_and(|s| s.id == u.id))
                     .and_then(Option::take)
-                    .unwrap_or_else(|| UtilitySpringState::settled(u));
+                    .or_else(|| {
+                        returning
+                            .iter_mut()
+                            .find(|g| g.as_ref().is_some_and(|g| g.state.id == u.id))
+                            .and_then(Option::take)
+                            .map(|g| {
+                                let mut st = g.state;
+                                st.appear.set_target(1.0);
+                                st
+                            })
+                    });
+                let mut st = reused.unwrap_or_else(|| {
+                    let mut st = UtilitySpringState::settled(u);
+                    if animate {
+                        st.appear = Spring1D::new(0.0);
+                        st.appear.set_target(1.0);
+                    }
+                    st
+                });
                 st.display_name.clone_from(&u.display_name);
                 st.is_trash = matches!(u.kind, DockUtilityKind::Trash { .. });
+                st.is_stack = matches!(u.kind, DockUtilityKind::Stack(_));
                 st
             })
             .collect();
+        self.leaving_utilities = returning.into_iter().flatten().collect();
         if self
             .drop_hover_utility
             .is_some_and(|idx| idx >= self.utilities.len())
@@ -757,6 +816,7 @@ impl DockUiState {
             || !self.drag_sep_scale.is_settled()
             || !self.sep_offset_x.is_settled()
             || !self.leaving.is_empty()
+            || !self.leaving_utilities.is_empty()
             || self.drag.as_ref().is_some_and(DragState::moving)
             || self.stack_drag.as_ref().is_some_and(StackDragState::moving)
             || self.springs.iter().any(ItemSpringState::moving)
@@ -865,7 +925,7 @@ impl DockUiState {
         let Some(util) = self.utilities.get(utility_index) else {
             return false;
         };
-        if util.is_trash {
+        if !util.is_stack {
             return false;
         }
         let stack_id = util.id.clone();
@@ -1137,6 +1197,13 @@ impl DockUiState {
         for st in &mut self.utilities {
             st.advance(dt);
         }
+        for gone in &mut self.leaving_utilities {
+            gone.state.scale.set_target(1.0);
+            gone.state.lift_y.set_target(0.0);
+            gone.state.advance(dt);
+        }
+        self.leaving_utilities
+            .retain(|gone| gone.state.appear.value > 0.01);
         if let Some(drag) = &mut self.drag {
             drag.advance(dt);
         }
@@ -1280,7 +1347,7 @@ impl DockUiState {
             && !self
                 .utilities
                 .iter()
-                .any(|u| !u.is_trash && u.id == sdrag.stack_id)
+                .any(|u| u.is_stack && u.id == sdrag.stack_id)
         {
             self.stack_drag = None;
         }
@@ -1729,7 +1796,7 @@ impl DockUiState {
             0.0
         };
         let util_count = self.utilities.len();
-        let stack_count = self.utilities.iter().filter(|u| !u.is_trash).count();
+        let stack_count = self.utilities.iter().filter(|u| u.is_stack).count();
         let trash_idx = self.utilities.iter().position(|u| u.is_trash);
         let has_util_sep = util_count > 0 && !items.is_empty();
         let util_sep_w = if has_util_sep {
@@ -2000,10 +2067,42 @@ impl DockUiState {
         } else {
             0.0
         };
+        // The right-hand section, with each utility that is leaving still next to the one it
+        // used to follow.
+        #[derive(Clone, Copy)]
+        enum UtilEntry {
+            Live(usize),
+            Gone(usize),
+        }
+        let mut util_order: Vec<UtilEntry> =
+            Vec::with_capacity(self.utilities.len() + self.leaving_utilities.len());
+        let mut util_placed = vec![false; self.leaving_utilities.len()];
+        let mut place_util_after = |order: &mut Vec<UtilEntry>, after: Option<&str>| {
+            for (g, gone) in self.leaving_utilities.iter().enumerate() {
+                if !util_placed[g] && gone.after.as_deref() == after {
+                    util_placed[g] = true;
+                    order.push(UtilEntry::Gone(g));
+                }
+            }
+        };
+        place_util_after(&mut util_order, None);
+        for (u, st) in self.utilities.iter().enumerate() {
+            util_order.push(UtilEntry::Live(u));
+            place_util_after(&mut util_order, Some(&st.id));
+        }
+        for (g, done) in util_placed.iter().enumerate() {
+            if !done {
+                util_order.push(UtilEntry::Gone(g));
+            }
+        }
+        let util_state = |entry: UtilEntry| match entry {
+            UtilEntry::Live(u) => &self.utilities[u],
+            UtilEntry::Gone(g) => &self.leaving_utilities[g].state,
+        };
         let gap_after = |k: usize| -> f32 {
             match order.get(k + 1) {
                 Some(&next) => theme.icon_gap * slot(order[k]).1.min(slot(next).1),
-                None if !self.utilities.is_empty() => theme.icon_gap * slot(order[k]).1,
+                None if !util_order.is_empty() => theme.icon_gap * slot(order[k]).1,
                 None => 0.0,
             }
         };
@@ -2011,12 +2110,11 @@ impl DockUiState {
             .iter()
             .map(|&e| slot(e).1)
             .fold(0.0f32, f32::max);
-        let util_open = self
-            .utilities
+        let util_open = util_order
             .iter()
-            .map(|st| st.appear.value.clamp(0.0, 1.0))
+            .map(|&e| util_state(e).appear.value.clamp(0.0, 1.0))
             .fold(0.0f32, f32::max);
-        let util_sep_w = if !self.utilities.is_empty() && app_open > 0.0 && util_open > 0.0 {
+        let util_sep_w = if !util_order.is_empty() && app_open > 0.0 && util_open > 0.0 {
             theme.separator_width * app_open.min(util_open)
         } else {
             0.0
@@ -2025,13 +2123,16 @@ impl DockUiState {
         for (k, &entry) in order.iter().enumerate() {
             live_content_w += theme.base_icon_size * slot(entry).0 + gap_after(k);
         }
-        for (u, st) in self.utilities.iter().enumerate() {
+        let util_gap_after = |k: usize| -> f32 {
+            util_order.get(k + 1).map_or(0.0, |&next| {
+                let here = util_state(util_order[k]).appear.value.clamp(0.0, 1.0);
+                theme.icon_gap * here.min(util_state(next).appear.value.clamp(0.0, 1.0))
+            })
+        };
+        for (k, &entry) in util_order.iter().enumerate() {
+            let st = util_state(entry);
             let appear = st.appear.value.max(0.0);
-            live_content_w += theme.base_icon_size * st.scale.value * appear;
-            if u + 1 < self.utilities.len() {
-                let next_appear = self.utilities[u + 1].appear.value.clamp(0.0, 1.0);
-                live_content_w += theme.icon_gap * appear.min(1.0).min(next_appear);
-            }
+            live_content_w += theme.base_icon_size * st.scale.value * appear + util_gap_after(k);
         }
 
         // Tightly hug the live icon row like macOS, with a sleek high-radius pill capsule silhouette.
@@ -2048,7 +2149,7 @@ impl DockUiState {
 
         let mut cur_x = (canvas_width as f32 - live_content_w) * 0.5;
         scene.icons.clear();
-        scene.icons.reserve(order.len() + self.utilities.len());
+        scene.icons.reserve(order.len() + util_order.len());
         scene.separators.clear();
         let drag_idx = self
             .drag
@@ -2179,16 +2280,17 @@ impl DockUiState {
             }
             cur_x += util_sep_w;
         }
-        for (u, st) in self.utilities.iter().enumerate() {
+        for (k, &entry) in util_order.iter().enumerate() {
+            let st = util_state(entry);
             let appear = st.appear.value.max(0.0);
             let slot_w = theme.base_icon_size * st.scale.value * appear;
-            let next_gap = if u + 1 < self.utilities.len() {
-                let next_appear = self.utilities[u + 1].appear.value.clamp(0.0, 1.0);
-                theme.icon_gap * appear.min(1.0).min(next_appear)
-            } else {
-                0.0
+            let next_gap = util_gap_after(k);
+            let live = match entry {
+                UtilEntry::Live(u) => Some(u),
+                UtilEntry::Gone(_) => None,
             };
             if let Some(sdrag) = self.stack_drag.as_ref()
+                && let Some(u) = live
                 && Some(u) == stack_drag_idx
             {
                 let icon = theme.base_icon_size * sdrag.scale.value.max(0.25);
@@ -2216,7 +2318,14 @@ impl DockUiState {
                 cur_x += slot_w + next_gap;
                 continue;
             }
-            let icon = theme.base_icon_size * st.scale.value;
+            // As an app's icon: never below half size while its slot opens, and all the way
+            // down when it leaves.
+            let presence = if live.is_some() {
+                0.5 + 0.5 * appear.min(1.0) + (appear - 1.0).max(0.0)
+            } else {
+                appear
+            };
+            let icon = theme.base_icon_size * st.scale.value * presence;
             let icon_y = baseline_y - icon - st.lift_y.value;
             let full = RectF::new(cur_x + (slot_w - icon) * 0.5, icon_y, icon, icon);
             let pk = st.press.clamp(0.0, 1.0);
@@ -2229,14 +2338,14 @@ impl DockUiState {
             );
             scene.icons.push(IconSlotLayout {
                 item_index: usize::MAX,
-                utility_index: Some(u),
+                utility_index: live,
                 rect,
                 scale: st.scale.value,
                 is_running: false,
                 is_focused: false,
                 needs_attention: false,
                 dot_center: (rect.center_x(), dot_y),
-                leaving: None,
+                leaving: live.is_none().then(|| st.id.clone()),
                 press_inset: (icon - pressed) * 0.5,
                 opacity: 1.0,
                 is_dragged: false,
@@ -3027,6 +3136,77 @@ mod tests {
         assert!(end.icons.iter().all(|s| !s.is_leaving()), "gone at the end");
         assert!(end.separators.is_empty(), "the separator closed with it");
         assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn a_minimized_windows_tile_opens_before_trash_and_closes_when_it_comes_back() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size_with_utilities(
+            model.items().len() + 1,
+            2,
+            2,
+            &theme,
+            1920,
+        );
+        let mut ui = DockUiState::new();
+        let window = notes_window();
+        model.sync_windows(std::slice::from_ref(&window), 0);
+        ui.set_utilities(model.utilities());
+        settle(&mut ui, &model, &theme, size, 120);
+        let before = scene(&ui, &model, &theme, size);
+        let trash_x = before.icons.last().unwrap().rect.x;
+
+        let mut minimized = window.clone();
+        minimized.is_minimized = true;
+        model.sync_windows(std::slice::from_ref(&minimized), 0);
+        ui.set_utilities(model.utilities());
+        assert!(ui.is_animating(), "the tile grows in");
+        let mut widths = vec![before.pill_rect.width];
+        for _ in 0..240 {
+            ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            widths.push(scene(&ui, &model, &theme, size).pill_rect.width);
+        }
+        for pair in widths.windows(2) {
+            assert!((pair[1] - pair[0]).abs() < 6.0, "opens smoothly");
+        }
+        assert!(!ui.is_animating(), "and settles");
+        let open = scene(&ui, &model, &theme, size);
+        let tile = open
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(0))
+            .expect("the tile");
+        // Where the Dock says it will be before it opens: where Trash was, half a slot back.
+        let step = theme.base_icon_size + theme.icon_gap;
+        assert!((tile.rect.x - (trash_x - step * 0.5)).abs() < 0.5, "{} vs {trash_x}", tile.rect.x);
+        assert!((tile.rect.width - theme.base_icon_size).abs() < 0.5);
+        assert!((open.pill_rect.width - before.pill_rect.width - step).abs() < 0.5);
+        assert_eq!(
+            DockUiState::hit_test(&open, tile.rect.center_x(), tile.rect.center_y()),
+            HitResult::Utility(0)
+        );
+
+        // Restored: the tile shrinks out where it was, taking no clicks, and the Dock closes.
+        model.sync_windows(std::slice::from_ref(&window), 0);
+        ui.set_utilities(model.utilities());
+        ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+        let first = scene(&ui, &model, &theme, size);
+        let ghost = first.icons.iter().find(|s| s.is_leaving()).expect("still drawn while leaving");
+        assert_eq!(
+            ghost.leaving.as_deref(),
+            Some(shell_core::minimized_utility_id(window.id).as_str())
+        );
+        assert!((ghost.rect.center_x() - tile.rect.center_x()).abs() < 2.0);
+        assert_ne!(
+            DockUiState::hit_test(&first, ghost.rect.center_x(), ghost.rect.center_y()),
+            HitResult::Utility(0)
+        );
+        settle(&mut ui, &model, &theme, size, 300);
+        let end = scene(&ui, &model, &theme, size);
+        assert!(end.icons.iter().all(|s| !s.is_leaving()), "gone at the end");
+        assert!((end.pill_rect.width - before.pill_rect.width).abs() < 0.5);
+        assert!(!ui.is_animating(), "idle again");
     }
 
     #[test]

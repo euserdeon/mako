@@ -220,6 +220,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::ToggleMinimizeIntoIcon),
+        title: |t| t.minimize_into_icon,
+        extras: &[|t| t.dock, |t| t.minimize],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::ToggleAppIcons),
         title: |t| t.app_icons,
         extras: &[|t| t.dock, |t| t.launcher, |t| t.window_switcher],

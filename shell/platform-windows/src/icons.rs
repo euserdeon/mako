@@ -279,6 +279,14 @@ impl Win32IconProvider {
         self.cache.insert(key, (mip, generation));
     }
 
+    /// Installs an icon drawn by the Dock at the size it is drawn (a minimized window's tile,
+    /// whose picture would blur at the 84 pixels of the others), under a new generation.
+    pub fn set_icon_exact(&mut self, key: impl Into<String>, bitmap: IconBitmap) {
+        let key = key.into().to_ascii_lowercase();
+        let generation = self.bump_gen();
+        self.cache.insert(key, (bitmap, generation));
+    }
+
     /// Synchronously ensures the icon for `app_id` is cached (used during initial startup so Frame #0
     /// has real icons with zero pop-in).
     pub fn ensure_icon(

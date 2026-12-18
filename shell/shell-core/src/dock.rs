@@ -125,6 +125,9 @@ pub struct DockConfig {
     /// Mako's own icons for the apps it has one for.
     #[serde(default = "default_true")]
     pub app_icons: bool,
+    /// `Settings → Desktop & Dock → Minimize windows into application icon`.
+    #[serde(default)]
+    pub minimize_into_app_icon: bool,
     /// `Settings → Launcher`: what it shows, in which order, and its look.
     #[serde(default)]
     pub launcher: LauncherPreferences,
@@ -281,6 +284,7 @@ impl DockConfig {
             show_window_tiling: true,
             launcher_key: true,
             app_icons: true,
+            minimize_into_app_icon: false,
             launcher: LauncherPreferences::default(),
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
@@ -403,6 +407,7 @@ impl DockConfig {
                 launcher_key: self.launcher_key,
                 app_icons: self.app_icons,
                 launcher_icon: self.pinned.iter().any(PinnedApp::is_launcher),
+                minimize_into_app_icon: self.minimize_into_app_icon,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
@@ -436,6 +441,7 @@ impl DockConfig {
         self.show_window_tiling = dock.show_window_tiling;
         self.launcher_key = dock.launcher_key;
         self.app_icons = dock.app_icons;
+        self.minimize_into_app_icon = dock.minimize_into_app_icon;
         show_launcher(&mut self.pinned, dock.launcher_icon);
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
@@ -637,6 +643,26 @@ pub enum DockUtilityKind {
         /// Total item count reported by the OS Recycle Bin.
         item_count: u64,
     },
+    /// A minimized window in a tile of its own, as on macOS with `Minimize windows into
+    /// application icon` off: after the Stacks, before Trash, in the order they were minimized.
+    Minimized {
+        window: WindowId,
+        /// The app it belongs to, as its Dock item has it: its icon is the tile's badge.
+        app_id: String,
+    },
+}
+
+/// The id of the tile of a minimized window.
+pub fn minimized_utility_id(window: WindowId) -> String {
+    format!("mako-minimized-{:x}", window.0)
+}
+
+/// A window in a tile of its own, as the model keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MinimizedWindow {
+    window: WindowId,
+    app_id: String,
+    title: String,
 }
 
 /// A single slot in the right-hand utility section of the Dock.
@@ -676,6 +702,10 @@ pub struct DockModel {
     trash_full: bool,
     trash_count: u64,
     utilities: Vec<DockUtilityItem>,
+    /// Minimized windows go into their app's icon, not into tiles of their own.
+    minimize_into_app_icon: bool,
+    /// The windows in tiles, oldest minimized first.
+    minimized: Vec<MinimizedWindow>,
 }
 
 fn sanitize_recent_apps(raw: Vec<PinnedApp>, pinned: &[PinnedApp]) -> Vec<PinnedApp> {
@@ -743,6 +773,8 @@ impl DockModel {
             trash_full: false,
             trash_count: 0,
             utilities: Vec::new(),
+            minimize_into_app_icon: config.minimize_into_app_icon,
+            minimized: Vec::new(),
         };
         model.rebuild_items(&[], 0);
         model.rebuild_utilities();
@@ -983,6 +1015,48 @@ impl DockModel {
         }
     }
 
+    /// Whether minimized windows go into their app's icon rather than tiles of their own.
+    pub fn minimize_into_app_icon(&self) -> bool {
+        self.minimize_into_app_icon
+    }
+
+    /// Switches where windows minimize to. Returns `true` if the utility row changed; the
+    /// windows already minimized move at the next `sync_windows` (`windows` here).
+    pub fn set_minimize_into_app_icon(
+        &mut self,
+        into_icon: bool,
+        windows: &[WindowInfo],
+        shell_pid: u32,
+    ) -> bool {
+        if self.minimize_into_app_icon == into_icon {
+            return false;
+        }
+        self.minimize_into_app_icon = into_icon;
+        self.rebuild_items(windows, shell_pid);
+        self.rebuild_utilities();
+        true
+    }
+
+    /// The window in utility slot `index`, when that slot is a minimized window's tile.
+    pub fn minimized_window_at(&self, index: usize) -> Option<WindowId> {
+        match self.utilities.get(index)?.kind {
+            DockUtilityKind::Minimized { window, .. } => Some(window),
+            _ => None,
+        }
+    }
+
+    /// The utility slot of `window`'s tile, when it has one.
+    pub fn minimized_tile_index(&self, window: WindowId) -> Option<usize> {
+        self.utilities.iter().position(
+            |u| matches!(u.kind, DockUtilityKind::Minimized { window: w, .. } if w == window),
+        )
+    }
+
+    /// The windows in tiles of their own, oldest minimized first.
+    pub fn minimized_windows(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.minimized.iter().map(|m| m.window)
+    }
+
     fn rebuild_utilities(&mut self) {
         self.utilities.clear();
         for stack in &self.stacks {
@@ -990,6 +1064,16 @@ impl DockModel {
                 id: stack.id.clone(),
                 display_name: stack.name.clone(),
                 kind: DockUtilityKind::Stack(stack.clone()),
+            });
+        }
+        for min in &self.minimized {
+            self.utilities.push(DockUtilityItem {
+                id: minimized_utility_id(min.window),
+                display_name: min.title.clone(),
+                kind: DockUtilityKind::Minimized {
+                    window: min.window,
+                    app_id: min.app_id.clone(),
+                },
             });
         }
         if self.show_trash {
@@ -1059,13 +1143,55 @@ impl DockModel {
     /// Returns `true` if the visible dock item list or running/focus/attention state changed.
     pub fn sync_windows(&mut self, windows: &[WindowInfo], shell_pid: u32) -> bool {
         let prev = self.items.clone();
+        let prev_minimized = self.minimized.clone();
         self.rebuild_items(windows, shell_pid);
+        if self.minimized != prev_minimized {
+            self.rebuild_utilities();
+            return true;
+        }
         self.items != prev
+    }
+
+    /// Keeps the tiles of minimized windows: ones newly minimized go after the others, ones
+    /// restored or closed go. A tile says its window's title, or its app's name without one.
+    fn sync_minimized(&mut self, minimized_now: &[(WindowId, String, String)]) {
+        if self.minimize_into_app_icon {
+            self.minimized.clear();
+            return;
+        }
+        self.minimized
+            .retain(|m| minimized_now.iter().any(|(id, ..)| *id == m.window));
+        for (window, app_id, title) in minimized_now {
+            let name = || {
+                self.items
+                    .iter()
+                    .find(|it| it.app_id == *app_id)
+                    .map(|it| it.display_name.clone())
+                    .unwrap_or_default()
+            };
+            let title = if title.trim().is_empty() {
+                name()
+            } else {
+                title.trim().to_string()
+            };
+            match self.minimized.iter_mut().find(|m| m.window == *window) {
+                Some(known) => {
+                    known.app_id.clone_from(app_id);
+                    known.title = title;
+                }
+                None => self.minimized.push(MinimizedWindow {
+                    window: *window,
+                    app_id: app_id.clone(),
+                    title,
+                }),
+            }
+        }
     }
 
     fn rebuild_items(&mut self, windows: &[WindowInfo], shell_pid: u32) {
         let mut grouped: HashMap<String, Vec<&WindowInfo>> = HashMap::new();
         let mut live_ids: HashSet<WindowId> = HashSet::new();
+        let mut minimized_now: Vec<(WindowId, String, String)> = Vec::new();
         for win in windows {
             if !should_show_in_dock(win, shell_pid) {
                 continue;
@@ -1076,6 +1202,9 @@ impl DockModel {
             } else {
                 normalize_app_id(&win.exe_path, &win.title)
             };
+            if win.is_minimized {
+                minimized_now.push((win.id, key.clone(), win.title.clone()));
+            }
             grouped.entry(key).or_default().push(win);
         }
         // Drop attention for windows that closed or just gained focus.
@@ -1218,6 +1347,7 @@ impl DockModel {
         }
 
         self.items = next_items;
+        self.sync_minimized(&minimized_now);
     }
 
     /// Computes the left-click action for the item at `index`.
@@ -1415,6 +1545,7 @@ impl DockModel {
             show_window_tiling: true,
             launcher_key: true,
             app_icons: true,
+            minimize_into_app_icon: false,
             launcher: LauncherPreferences::default(),
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
@@ -1453,6 +1584,7 @@ mod tests {
             launcher_key: false,
             app_icons: false,
             launcher_icon: false,
+            minimize_into_app_icon: true,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1488,6 +1620,10 @@ mod tests {
         );
         assert_eq!(old.apps_scope, DockAppsScope::AllDisplays);
         assert_eq!(old.reveal_delay_ms, 0, "a hidden Dock comes back at once");
+        assert!(
+            !old.minimize_into_app_icon,
+            "windows minimize into tiles of their own, as on macOS"
+        );
         let json = config.to_json_pretty().unwrap();
         assert!(json.contains(r#""reveal_delay_ms": 250"#), "{json}");
         assert!(json.contains(r#""hide_mode": "when_covered""#), "{json}");
@@ -1985,6 +2121,95 @@ mod tests {
         assert_eq!(model.items()[p].app_id, "gamma");
         assert_eq!(model.items()[p + 1].app_id, "alpha");
         assert_eq!(model.items()[p + 2].app_id, "beta");
+    }
+
+    fn minimized(mut win: WindowInfo) -> WindowInfo {
+        win.is_minimized = true;
+        win
+    }
+
+    fn tile_windows(model: &DockModel) -> Vec<u64> {
+        model.minimized_windows().map(|w| w.0).collect()
+    }
+
+    #[test]
+    fn minimized_windows_get_tiles_after_the_stacks_before_trash_in_the_order_minimized() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.stacks = vec![PinnedStack::from_folder_path(r"C:\Users\Test\Downloads").unwrap()];
+        let mut model = DockModel::from_config(&cfg);
+        let a = mk_win(1, "notes", "notes.exe", false);
+        let b = mk_win(2, "paint", "paint.exe", true);
+        let c = mk_win(3, "notes", "notes.exe", false);
+        model.sync_windows(&[a.clone(), b.clone(), c.clone()], 99);
+        assert!(tile_windows(&model).is_empty());
+
+        // The second window, then the first: tiles in that order.
+        assert!(model.sync_windows(&[a.clone(), minimized(b.clone()), c.clone()], 99));
+        assert!(model.sync_windows(&[minimized(a.clone()), minimized(b.clone()), c.clone()], 99));
+        assert_eq!(tile_windows(&model), [2, 1]);
+        let kinds: Vec<&str> = model
+            .utilities()
+            .iter()
+            .map(|u| match u.kind {
+                DockUtilityKind::Stack(_) => "stack",
+                DockUtilityKind::Minimized { .. } => "window",
+                DockUtilityKind::Trash { .. } => "trash",
+            })
+            .collect();
+        assert_eq!(kinds, ["stack", "window", "window", "trash"]);
+        // A tile says its window's title, and keeps its app for the badge.
+        let tile = &model.utilities()[1];
+        assert_eq!(tile.display_name, "paint window 2");
+        assert_eq!(tile.id, minimized_utility_id(WindowId(2)));
+        assert!(
+            matches!(&tile.kind, DockUtilityKind::Minimized { window, app_id }
+                if *window == WindowId(2) && app_id == "paint")
+        );
+        assert_eq!(model.minimized_window_at(1), Some(WindowId(2)));
+        assert_eq!(model.minimized_tile_index(WindowId(1)), Some(2));
+        // Its app still lists it, running.
+        let paint = model.index_of("paint").unwrap();
+        assert_eq!(model.items()[paint].windows, [WindowId(2)]);
+
+        // Restored: its tile goes. Closed: the same. Nothing else moves.
+        assert!(model.sync_windows(&[minimized(a.clone()), b.clone(), c.clone()], 99));
+        assert_eq!(tile_windows(&model), [1]);
+        assert!(model.sync_windows(&[b.clone(), c.clone()], 99));
+        assert!(tile_windows(&model).is_empty());
+        assert_eq!(model.utilities().len(), 2, "the stack and Trash");
+    }
+
+    #[test]
+    fn minimizing_into_the_app_icon_keeps_no_tiles_and_switching_moves_them_live() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.minimize_into_app_icon = true;
+        let mut model = DockModel::from_config(&cfg);
+        assert!(model.minimize_into_app_icon());
+        let wins = [minimized(mk_win(5, "notes", "notes.exe", false))];
+        model.sync_windows(&wins, 99);
+        assert!(tile_windows(&model).is_empty());
+        assert!(model.set_minimize_into_app_icon(false, &wins, 99));
+        assert_eq!(tile_windows(&model), [5]);
+        assert!(!model.set_minimize_into_app_icon(false, &wins, 99), "no change");
+        assert!(model.set_minimize_into_app_icon(true, &wins, 99));
+        assert!(tile_windows(&model).is_empty());
+        assert!(
+            model
+                .utilities()
+                .iter()
+                .all(|u| !matches!(u.kind, DockUtilityKind::Minimized { .. }))
+        );
+    }
+
+    #[test]
+    fn a_tile_follows_its_windows_title() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let mut win = minimized(mk_win(7, "paint", r"C:\Apps\paint.exe", false));
+        model.sync_windows(std::slice::from_ref(&win), 99);
+        assert_eq!(model.utilities()[0].display_name, "paint window 7");
+        win.title = "  Untitled - Paint ".to_string();
+        assert!(model.sync_windows(&[win], 99));
+        assert_eq!(model.utilities()[0].display_name, "Untitled - Paint");
     }
 
     #[test]

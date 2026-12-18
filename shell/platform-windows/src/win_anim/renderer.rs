@@ -1252,6 +1252,11 @@ impl OverlayRenderer {
         }
     }
 
+    /// The windows with an animation of `kind` on now.
+    pub(crate) fn hwnds_of_kind(&self, kind: AnimKind) -> impl Iterator<Item = isize> + '_ {
+        self.anims.iter().flatten().filter(move |a| a.kind == kind).map(|a| a.hwnd)
+    }
+
     pub(crate) fn has_active_kind_for(&self, hwnd: isize, kind: AnimKind) -> bool {
         self.anims
             .iter()

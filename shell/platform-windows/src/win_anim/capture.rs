@@ -1011,6 +1011,41 @@ fn picture_detail(
     unsafe { picture._texture.GetDesc(&mut desc) };
     let level = (0..desc.MipLevels)
         .find(|level| (desc.Width.max(desc.Height) >> level) <= DETAIL_SIZE)?;
+    let (pixels, w, _) = read_level(device, context, picture, &desc, level)?;
+    Some(detail_of(&pixels, w as usize))
+}
+
+/// A small copy of a window's picture, for the Dock's tile of it once minimized: the smallest
+/// level of its mip chain at least `at_least` pixels across its longer side (the picture itself
+/// when it is smaller). One copy of a few hundred pixels, read back once.
+pub(crate) fn picture_thumbnail(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    picture: &GpuTexture,
+    at_least: u32,
+) -> Option<shell_core::IconBitmap> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Read-only D3D11 texture descriptor query.
+    unsafe { picture._texture.GetDesc(&mut desc) };
+    let longer = desc.Width.max(desc.Height);
+    let level = (0..desc.MipLevels.max(1))
+        .rev()
+        .find(|level| (longer >> level) >= at_least)
+        .unwrap_or(0);
+    let (pixels, w, h) = read_level(device, context, picture, &desc, level)?;
+    // BGRA bytes as DWM draws them, premultiplied: the Dock's icons are the same.
+    let bgra = pixels.iter().map(|px| u32::from_le_bytes(*px)).collect();
+    Some(shell_core::IconBitmap::new(w, h, bgra))
+}
+
+/// Reads level `level` of `picture` back, as rows of BGRA points, with its width and height.
+fn read_level(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    picture: &GpuTexture,
+    desc: &D3D11_TEXTURE2D_DESC,
+    level: u32,
+) -> Option<(Vec<[u8; 4]>, u32, u32)> {
     let (w, h) = ((desc.Width >> level).max(1), (desc.Height >> level).max(1));
     let small = D3D11_TEXTURE2D_DESC {
         Width: w,
@@ -1020,7 +1055,7 @@ fn picture_detail(
         BindFlags: 0,
         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
         MiscFlags: 0,
-        ..desc
+        ..*desc
     };
     let mut staging = None;
     let mut pixels = Vec::with_capacity((w * h) as usize);
@@ -1040,7 +1075,7 @@ fn picture_detail(
         }
         context.Unmap(&staging, 0);
     }
-    Some(detail_of(&pixels, w as usize))
+    Some((pixels, w, h))
 }
 
 /// The share of points that differ from the one to their right or below, leaving out the rim,

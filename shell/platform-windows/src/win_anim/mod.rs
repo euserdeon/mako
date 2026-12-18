@@ -127,7 +127,26 @@ struct IconTargetMap {
     busy: Vec<ScreenRect>,
     /// The Docks to wake when `busy` changes.
     docks: Vec<DockWakeHandle>,
+    /// Where the next minimized window's tile of the main Dock will be, once the Dock has
+    /// opened for it; `None` while windows minimize into their app's icon.
+    next_tile: Option<ScreenRect>,
+    /// The pictures of minimized windows for their tiles, read back once as they minimized.
+    thumbnails: HashMap<WindowId, WindowThumbnail>,
+    /// Counts the pictures published, so a Dock tells a new one of a window from the last.
+    thumbnail_generation: u64,
 }
+
+/// The picture of a minimized window for its tile in the Dock.
+#[derive(Clone)]
+pub struct WindowThumbnail {
+    /// Grows with each picture published.
+    pub generation: u64,
+    pub picture: Arc<shell_core::IconBitmap>,
+}
+
+/// Longer side, at least, of the picture read back for a minimized window's tile: a magnified
+/// tile at 2x stays sharp.
+const THUMBNAIL_AT_LEAST: u32 = 256;
 
 /// A Dock on screen, the main one or another display's.
 #[derive(Clone)]
@@ -150,6 +169,8 @@ struct OtherDockTargets {
     by_window: HashMap<WindowId, ScreenRect>,
     by_app: HashMap<String, ScreenRect>,
     pill_center: ScreenRect,
+    /// As `IconTargetMap::next_tile`, for that Dock.
+    next_tile: Option<ScreenRect>,
 }
 
 /// The icon for `win_id` (or its app, or the middle of the Dock) in one Dock's icons.
@@ -244,15 +265,19 @@ impl DockIconTargets {
         pill_center: ScreenRect,
     ) {
         if let Ok(mut map) = self.0.write() {
-            let targets = OtherDockTargets {
-                display,
-                by_window,
-                by_app,
-                pill_center,
-            };
             match map.others.iter_mut().find(|dock| dock.display == display) {
-                Some(dock) => *dock = targets,
-                None => map.others.push(targets),
+                Some(dock) => {
+                    dock.by_window = by_window;
+                    dock.by_app = by_app;
+                    dock.pill_center = pill_center;
+                }
+                None => map.others.push(OtherDockTargets {
+                    display,
+                    by_window,
+                    by_app,
+                    pill_center,
+                    next_tile: None,
+                }),
             }
         }
     }
@@ -299,6 +324,73 @@ impl DockIconTargets {
         };
         for dock in docks {
             dock.wake();
+        }
+    }
+
+    /// Where the next window minimized into the Dock on `display` (`None`: the main Dock) will
+    /// have its tile, or `None` while windows minimize into their app's icon.
+    pub fn set_next_tile(&self, display: Option<ScreenRect>, tile: Option<ScreenRect>) {
+        if let Ok(mut map) = self.0.write() {
+            match display {
+                None => map.next_tile = tile,
+                Some(display) => {
+                    if let Some(dock) = map.others.iter_mut().find(|dock| dock.display == display)
+                    {
+                        dock.next_tile = tile;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where a window being minimized goes: the tile it is about to have in the Dock it is in,
+    /// or its app's icon while windows minimize into it (`rect_for_window`).
+    pub fn minimize_target(&self, win_id: WindowId, app_id: Option<&str>) -> Option<ScreenRect> {
+        let tile = self.0.read().ok().and_then(|map| {
+            if !map.others.is_empty()
+                && let Some(display) = crate::dpi::display_rect_of_window(win_id)
+                && let Some(dock) = map.others.iter().find(|dock| dock.display == display)
+                && icon_in(&dock.by_window, &dock.by_app, dock.pill_center, win_id, app_id)
+                    .is_some()
+            {
+                return dock.next_tile.filter(|_| dock.by_window.contains_key(&win_id));
+            }
+            map.next_tile.filter(|_| map.by_window.contains_key(&win_id))
+        });
+        tile.or_else(|| self.rect_for_window(win_id, app_id))
+    }
+
+    /// Keeps the picture of a window just minimized for its tile, and wakes the Docks to show it.
+    pub fn publish_thumbnail(&self, win_id: WindowId, picture: shell_core::IconBitmap) {
+        let docks = match self.0.write() {
+            Ok(mut map) => {
+                map.thumbnail_generation += 1;
+                let generation = map.thumbnail_generation;
+                map.thumbnails.insert(
+                    win_id,
+                    WindowThumbnail {
+                        generation,
+                        picture: Arc::new(picture),
+                    },
+                );
+                map.docks.clone()
+            }
+            Err(_) => return,
+        };
+        for dock in docks {
+            dock.wake();
+        }
+    }
+
+    /// The picture of minimized window `win_id`, when one was kept.
+    pub fn thumbnail(&self, win_id: WindowId) -> Option<WindowThumbnail> {
+        self.0.read().ok()?.thumbnails.get(&win_id).cloned()
+    }
+
+    /// Lets go of the pictures of every window but `keep` (those still in tiles).
+    pub fn retain_thumbnails(&self, keep: impl Fn(WindowId) -> bool) {
+        if let Ok(mut map) = self.0.write() {
+            map.thumbnails.retain(|win, _| keep(*win));
         }
     }
 
@@ -1006,6 +1098,8 @@ fn worker_main(
     let mut next_frame_at: Option<Instant> = None;
     // The Dock icons the last frame had windows going into, and those the Docks were told of.
     let (mut dock_icons, mut called_icons) = (Vec::new(), Vec::new());
+    // The windows on their way into the Dock, whose pictures their tiles get once they are in.
+    let mut going_in: Vec<isize> = Vec::new();
     let mut force_immediate_frame = false;
     let mut last_stale_evict = Instant::now();
     let mut running = true;
@@ -1610,11 +1704,29 @@ fn worker_main(
                 if let Some(bc) = &mut backdrop_cap {
                     bc.clear_cached_backdrop();
                 }
+                // SAFETY: Only asks whether a window (or what was one) is minimized.
+                targets.retain_thumbnails(|win| unsafe {
+                    IsIconic(HWND(win.0 as isize as *mut c_void)).as_bool()
+                });
                 last_stale_evict = now;
             }
         }
 
         renderer.end_still(Instant::now());
+
+        // 7a. A window that went into the Dock leaves its picture for its tile there.
+        going_in.retain(|&raw| {
+            let still = renderer.has_active_kind_for(raw, AnimKind::GenieMinimize);
+            if !still {
+                publish_tile_picture(raw, &cache, &renderer, &targets);
+            }
+            still
+        });
+        for raw in renderer.hwnds_of_kind(AnimKind::GenieMinimize) {
+            if !going_in.contains(&raw) {
+                going_in.push(raw);
+            }
+        }
 
         // 7b. A hidden Dock comes for a window on its way to it, and goes once it is in.
         if dock_icons != called_icons {
@@ -2052,6 +2164,32 @@ fn handle_dock_minimize(
     }
 }
 
+/// Reads back a small copy of the picture of `raw`, minimized, for its tile in the Dock (once,
+/// as it goes in: nothing is read while it stays there).
+fn publish_tile_picture(
+    raw: isize,
+    cache: &SnapshotCache,
+    renderer: &OverlayRenderer,
+    targets: &DockIconTargets,
+) {
+    // SAFETY: Only asks whether the window is minimized.
+    if !unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool() {
+        return;
+    }
+    let Some(snap) = cache.peek(raw) else {
+        return;
+    };
+    let dcomp = renderer.dcomp();
+    if let Some(picture) = capture::picture_thumbnail(
+        dcomp.device(),
+        dcomp.immediate_context(),
+        &snap.texture,
+        THUMBNAIL_AT_LEAST,
+    ) {
+        targets.publish_thumbnail(WindowId(raw as u64), picture);
+    }
+}
+
 /// A snapshot this recent still shows the window as it is when its minimize button is clicked.
 const CAPTION_SNAPSHOT_FRESH: Duration = Duration::from_millis(250);
 /// Longest the caption minimize waits for the window's capture to arrive.
@@ -2078,7 +2216,7 @@ fn prewarm_caption(
         caption::CaptionButton::Minimize if settings.genie_active() => {
             let app_id = registry.get(raw).map(|m| m.app_id.clone());
             targets
-                .rect_for_window(WindowId(raw as u64), app_id.as_deref())
+                .minimize_target(WindowId(raw as u64), app_id.as_deref())
                 .map(|icon| compute_genie_surface_and_target(src, icon).0)
         }
         _ => None,
@@ -2324,7 +2462,7 @@ fn start_caption_hold(
     let app_id = registry.get(raw).map(|m| m.app_id.clone());
     let genie = if minimize && watch != HoldWatch::Close {
         targets
-            .rect_for_window(WindowId(raw as u64), app_id.as_deref())
+            .minimize_target(WindowId(raw as u64), app_id.as_deref())
             .map(|icon| compute_genie_surface_and_target(src, icon))
     } else {
         None
@@ -2609,6 +2747,8 @@ fn handle_hook_event(
             registry.mark_minimized(raw, true);
             cache.mark_minimized(raw, true);
             if !settings.genie_active() {
+                // No genie to wait for: its tile gets the picture there is now.
+                publish_tile_picture(raw, cache, renderer, targets);
                 return;
             }
             // Deduplicate against Dock-initiated Genie Minimize (in-flight, active, or just fired).
@@ -2636,7 +2776,7 @@ fn handle_hook_event(
                 return;
             }
             let app_id = registry.get(raw).map(|m| m.app_id.as_str());
-            let Some(raw_dst) = targets.rect_for_window(WindowId(raw as u64), app_id) else {
+            let Some(raw_dst) = targets.minimize_target(WindowId(raw as u64), app_id) else {
                 return;
             };
             let (overlay_bounds, dst) = compute_genie_surface_and_target(src, raw_dst);

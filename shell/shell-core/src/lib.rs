@@ -48,7 +48,7 @@ pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_a
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,
     MAX_DOCK_MENU_WINDOWS, MAX_RECENT_DOCK_APPS, PinnedApp, TRASH_UTILITY_ID,
-    format_dock_window_label,
+    format_dock_window_label, minimized_utility_id,
 };
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
