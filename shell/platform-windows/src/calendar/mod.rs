@@ -55,6 +55,7 @@ use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::alerts::ALARM_SOUNDS;
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, WinCursor,
@@ -373,6 +374,8 @@ pub fn run_calendar_app() -> Result<(), PortError> {
     );
     app.inbox = Some(rx);
     app.sounds = true;
+    app.system_reduce_motion = system_prefers_reduced_motion();
+    app.sync_reduced_motion();
     let runtime_path = path_beside(&app.data_path, store::RUNTIME_FILE);
     app.runtime = runtime_path
         .as_deref()
@@ -1381,6 +1384,9 @@ struct CalendarApp {
     picker: Option<CityPicker>,
     /// Open pop-up choice list anchored over a chooser button inside an editor card.
     popup: Option<PopupList<CalendarPopup>>,
+    /// OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION`); kept `false` in unit tests so
+    /// spring tests remain deterministic regardless of the host's desktop setting.
+    system_reduce_motion: bool,
 }
 
 fn in_sidebar(hit: Option<Hit>) -> bool {
@@ -1506,9 +1512,51 @@ impl CalendarApp {
             composer,
             picker: None,
             popup: None,
+            system_reduce_motion: false,
         };
+        app.sync_reduced_motion();
         app.refresh();
         app
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.state.appearance.reduce_motion || self.system_reduce_motion
+    }
+
+    fn sync_reduced_motion(&mut self) {
+        let reduced = self.reduced_motion();
+        self.switch.set_reduced_motion(reduced);
+        self.sidebar.set_reduced_motion(reduced);
+        self.buttons.set_reduced_motion(reduced);
+        self.pill.set_reduced_motion(reduced);
+        self.selection.set_reduced_motion(reduced);
+        self.mini_selection.set_reduced_motion(reduced);
+        for kind in ScrollKind::ALL {
+            self.scrollers.get_mut(kind).set_reduced_motion(reduced);
+        }
+        if let Some(list) = self.popup.as_mut() {
+            list.set_reduced_motion(reduced);
+            if list.is_gone() {
+                self.popup = None;
+            }
+        }
+        if reduced {
+            self.slide = None;
+            self.mini_slide = None;
+            self.zoom = None;
+            self.card_pop = None;
+            self.fades.clear();
+            self.lights_anim = ChromeAnimation::from_state(&self.state.lights.state);
+            self.state.lights.anim = self.lights_anim.snapshot();
+            self.lights_tick = None;
+            self.state.switch_motion = self.switch.motion();
+            self.sidebar.snap(&self.layout);
+            let _ = self.sidebar.step(Instant::now(), &self.layout);
+            self.state.sidebar = self.sidebar.motion();
+            if !self.scrollers.is_animating() {
+                self.scrollers.last_step = None;
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -1599,6 +1647,10 @@ impl CalendarApp {
     /// before it was fully open keeps the pixels it was carried by, and its size, and fades
     /// out from where it was.
     fn begin_pop(&mut self, card: RectF, opening: bool) {
+        if self.reduced_motion() {
+            self.card_pop = None;
+            return;
+        }
         let dark = self.state.dark();
         let s = self.layout.scale;
         let sheet = matches!(self.section, Section::Alarms | Section::WorldClock);
@@ -2169,6 +2221,10 @@ impl CalendarApp {
             _ => None,
         };
         if self.sidebar.set_hovered(row) {
+            if self.reduced_motion() {
+                let _ = self.sidebar.step(Instant::now(), &self.layout);
+                self.state.sidebar = self.sidebar.motion();
+            }
             self.damage.mark(Damage::Sidebar);
         }
     }
@@ -2189,6 +2245,7 @@ impl CalendarApp {
     fn set_appearance(&mut self, appearance: Appearance) {
         if self.state.appearance != appearance {
             self.state.appearance = appearance;
+            self.sync_reduced_motion();
             self.damage = Damage::Full;
         }
         self.localize(
@@ -2254,7 +2311,7 @@ impl CalendarApp {
     /// Slides the small month that was on show (`leaving`) out, and the new one in from the
     /// side it comes from (`direction` +1 for a later month).
     fn begin_mini_slide(&mut self, leaving: (MiniMonth, Vec<(Date, u32)>), direction: f32) {
-        if self.section != Section::Calendar || direction == 0.0 {
+        if self.reduced_motion() || self.section != Section::Calendar || direction == 0.0 {
             return;
         }
         let (mini, marks) = leaving;
@@ -2297,6 +2354,10 @@ impl CalendarApp {
     }
 
     fn begin_slide(&mut self, to: Date) {
+        if self.reduced_motion() {
+            self.slide = None;
+            return;
+        }
         self.slide = Some(SlideState {
             layout: self.layout.clone(),
             page: self.page.clone(),
@@ -2337,7 +2398,7 @@ impl CalendarApp {
             self.select(day);
             return;
         }
-        let snapshot = self.snapshot();
+        let snapshot = (!self.reduced_motion()).then(|| self.snapshot()).flatten();
         let (old_period, old_days) = (self.period, period_days(old, self.period));
         let start = period_start(view, day, self.state.week_start);
         let focus = focus.or_else(|| self.layout.span_rect(start, period_days(view, start)));
@@ -2434,6 +2495,11 @@ impl CalendarApp {
             self.state.keyboard_focus = None;
             self.section = section;
             self.update_layout();
+            if self.reduced_motion() {
+                self.sidebar.snap(&self.layout);
+                let _ = self.sidebar.step(Instant::now(), &self.layout);
+                self.state.sidebar = self.sidebar.motion();
+            }
             self.damage = Damage::Full;
         }
     }
@@ -2760,6 +2826,7 @@ impl CalendarApp {
         ) else {
             return;
         };
+        list.set_reduced_motion(self.reduced_motion());
         match pointer {
             Some((x, y)) => {
                 list.press(x, y, true, now);
@@ -4180,6 +4247,9 @@ impl CalendarApp {
     /// a fade of the same kind still running).
     fn begin_fade(&mut self, kind: FadeKind, rect: RectF) {
         self.fades.retain(|fade| fade.kind != kind);
+        if self.reduced_motion() {
+            return;
+        }
         let Some((pixels, region)) = self.snapshot_of(rect) else {
             return;
         };
@@ -4556,7 +4626,12 @@ impl CalendarApp {
     /// Retargets the traffic light springs after their state changed.
     fn lights_changed(&mut self, changed: bool) {
         if changed {
-            self.lights_anim.sync_targets(&self.state.lights.state);
+            if self.reduced_motion() {
+                self.lights_anim = ChromeAnimation::from_state(&self.state.lights.state);
+                self.lights_tick = None;
+            } else {
+                self.lights_anim.sync_targets(&self.state.lights.state);
+            }
             self.state.lights.anim = self.lights_anim.snapshot();
             self.damage.mark(Damage::Lights);
         }
@@ -8551,6 +8626,92 @@ mod tests {
         assert!(app.card_pop.is_some());
         settle(&mut app);
         assert!(app.card_pop.is_none());
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn reduce_motion_snaps_calendar_springs_scrollers_popups_and_cards_to_idle() {
+        let mut app = clock_app();
+        for name in [
+            "São Paulo",
+            "Lisbon",
+            "New York",
+            "Los Angeles",
+            "Tokyo",
+            "Sydney",
+            "New Delhi",
+            "London",
+            "Paris",
+        ] {
+            let city = find_city(name).unwrap();
+            let id = app.data.new_id();
+            app.data.world_clocks.push(WorldClock {
+                id,
+                city: city.name_en.into(),
+                zone: city.zone.into(),
+            });
+        }
+        // Enable reduce_motion live via set_appearance.
+        app.set_appearance(Appearance {
+            reduce_motion: true,
+            ..app.state.appearance
+        });
+
+        // View switch has no zoom/slide and snaps the pill.
+        app.key(KEY_1 + 1, CTRL);
+        assert!(app.zoom.is_none());
+        assert!(app.slide.is_none());
+        app.step_motion(Instant::now());
+        let week = app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap();
+        assert_eq!(app.pill.motion().unwrap().center, week.center_x());
+        assert!(!app.pill.is_moving());
+
+        // Day selection has no fade, selection glide, or mini slide.
+        app.select(TODAY.add_days(35));
+        assert!(app.fades.is_empty());
+        assert!(app.mini_slide.is_none());
+        assert!(!app.selection.is_moving());
+
+        // Editor and PopupList open/close immediately with no CardPop or fade frames.
+        app.new_event(TODAY);
+        assert!(app.card_pop.is_none());
+        let repeat = app
+            .layout
+            .editor
+            .as_ref()
+            .unwrap()
+            .field(EditorField::Repeat)
+            .unwrap();
+        click(&mut app, center(repeat));
+        assert_eq!(app.popup.as_ref().unwrap().shown(), 1.0);
+        assert!(!app.popup.as_ref().unwrap().is_moving());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(!app.popup_is_open());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.editor.is_none());
+        assert!(app.card_pop.is_none());
+
+        // Scroll in WorldClock snaps offset immediately to target (only scrollbar fade runs).
+        app.show_section(Section::WorldClock);
+        assert!(app.fades.is_empty());
+        let area = app.layout.world.as_ref().unwrap().area;
+        app.wheel(area.center_x(), area.center_y(), -1.0, false);
+        assert_eq!(app.scrollers.world.offset(), WHEEL_STEP);
+        assert_eq!(app.scrollers.world.target(), WHEEL_STEP);
+
+        // Alarms editor & CityPicker open/close without CardPop.
+        app.show_section(Section::Alarms);
+        app.new_alarm();
+        assert!(app.card_pop.is_none());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.card_pop.is_none());
+
+        app.show_section(Section::WorldClock);
+        app.open_picker();
+        assert!(app.card_pop.is_none());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.card_pop.is_none());
+        settle(&mut app);
         assert!(!app.needs_frame(false));
     }
 }
