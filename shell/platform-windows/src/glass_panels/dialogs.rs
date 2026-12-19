@@ -1,0 +1,852 @@
+use super::*;
+
+// ===========================================================================
+// 6. About Mako / Info Card Liquid Glass Dialog
+// ===========================================================================
+
+pub(super) struct AboutMakoPanel {
+    pub(super) info: SystemInfoSnapshot,
+    pub(super) lang: Language,
+    pub(super) close_btn: UiRect,
+}
+
+impl GlassPanelController for AboutMakoPanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        (340.0, 278.0)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let str_tbl = ui_strings(self.lang);
+        let pad = 20.0 * s;
+        let inner_w = 340.0 * s - pad * 2.0;
+
+        let side = 60.0 * s;
+        let logo = UiRect::new(170.0 * s - side * 0.5, pad - 5.0 * s, side, side);
+        c.draw_bitmap_rounded(&mako_logo(c.dark), logo, 0.0);
+
+        c.draw_text(
+            "Mako Shell",
+            UiRect::new(pad, pad + 58.0 * s, inner_w, 24.0 * s),
+            FontRole::Title,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_text(
+            &format!("{} {}", str_tbl.version_label, self.info.version),
+            UiRect::new(pad, pad + 82.0 * s, inner_w, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Center,
+            c.muted_rgb(),
+            0.90,
+        );
+
+        c.draw_divider(pad, pad + inner_w, pad + 108.0 * s);
+
+        let rows = [
+            (str_tbl.system_label, self.info.os_name.as_str()),
+            (str_tbl.processor_label, self.info.cpu_summary.as_str()),
+            (str_tbl.memory_label, self.info.ram_summary.as_str()),
+            (str_tbl.display_label, self.info.display_summary.as_str()),
+        ];
+        let mut y = pad + 116.0 * s;
+        for (k, v) in rows {
+            c.draw_text(
+                k,
+                UiRect::new(pad, y, inner_w * 0.36, 20.0 * s),
+                FontRole::Small,
+                TextAlign::Left,
+                c.muted_rgb(),
+                0.88,
+            );
+            c.draw_text(
+                v,
+                UiRect::new(pad + inner_w * 0.36, y, inner_w * 0.64, 20.0 * s),
+                FontRole::Small,
+                TextAlign::Right,
+                c.text_rgb(),
+                0.95,
+            );
+            y += 22.0 * s;
+        }
+
+        self.close_btn = UiRect::new(
+            170.0 * s - 56.0 * s,
+            278.0 * s - 46.0 * s,
+            112.0 * s,
+            30.0 * s,
+        );
+        let hov = c.over(hover_pt, self.close_btn);
+        c.draw_card(self.close_btn, 9.0 * s, hov);
+        c.draw_text(
+            str_tbl.close_btn,
+            self.close_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.96,
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.close_btn.contains(lx, ly) {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+            PanelAction::Close(PanelOutcome::Closed)
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+pub fn show_about_mako_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    info: SystemInfoSnapshot,
+    lang: Language,
+    backdrop: GlassBackdropContext<'_>,
+) {
+    let mut panel = AboutMakoPanel {
+        info,
+        lang,
+        close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+}
+
+// ===========================================================================
+// 7. Generic Info Card Dialog (About Active App / Mako Shortcuts)
+// ===========================================================================
+
+pub(super) struct InfoCardPanel {
+    pub(super) title: String,
+    pub(super) lines: Vec<(String, String)>,
+    pub(super) close_label: String,
+    pub(super) close_btn: UiRect,
+}
+
+impl GlassPanelController for InfoCardPanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        let w = if self.lines.len() >= 6 { 456.0 } else { 360.0 };
+        (
+            w,
+            (118.0 + self.lines.len() as f32 * 26.0).clamp(180.0, 440.0),
+        )
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let (dw, dh) = self.size_dip();
+        let pad = 18.0 * s;
+        let inner_w = dw * s - pad * 2.0;
+
+        c.draw_text(
+            &self.title,
+            UiRect::new(pad, pad, inner_w, 24.0 * s),
+            FontRole::Title,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_divider(pad, pad + inner_w, pad + 32.0 * s);
+
+        let mut y = pad + 42.0 * s;
+        for (left, right) in &self.lines {
+            c.draw_text(
+                left,
+                UiRect::new(pad, y, inner_w * 0.56, 20.0 * s),
+                FontRole::Regular,
+                TextAlign::Left,
+                c.text_rgb(),
+                0.94,
+            );
+            c.draw_text(
+                right,
+                UiRect::new(pad + inner_w * 0.56, y, inner_w * 0.44, 20.0 * s),
+                FontRole::Small,
+                TextAlign::Right,
+                c.muted_rgb(),
+                0.90,
+            );
+            y += 26.0 * s;
+        }
+
+        self.close_btn = UiRect::new(
+            dw * s * 0.5 - 56.0 * s,
+            dh * s - 46.0 * s,
+            112.0 * s,
+            30.0 * s,
+        );
+        let hov = c.over(hover_pt, self.close_btn);
+        c.draw_card(self.close_btn, 9.0 * s, hov);
+        c.draw_text(
+            &self.close_label,
+            self.close_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.96,
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.close_btn.contains(lx, ly) {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+            PanelAction::Close(PanelOutcome::Closed)
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+pub fn show_info_card_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    title: String,
+    lines: Vec<(String, String)>,
+    lang: Language,
+    backdrop: GlassBackdropContext<'_>,
+) {
+    let mut panel = InfoCardPanel {
+        title,
+        lines,
+        close_label: ui_strings(lang).close_btn.to_string(),
+        close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+}
+
+// ===========================================================================
+// 7b. First-Run Welcome / Onboarding Liquid Glass Dialog
+// ===========================================================================
+
+/// Action chosen by the user when closing the Liquid Glass Welcome dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeOutcome {
+    Dismissed,
+    OpenSettings,
+}
+
+pub(super) struct WelcomePanel {
+    pub(super) lang: Language,
+    pub(super) spotlight_hotkey: String,
+    pub(super) open_settings_btn: UiRect,
+    pub(super) start_btn: UiRect,
+    pub(super) focus_idx: usize, // 0 = Get Started (primary), 1 = Open Settings
+    pub(super) outcome: WelcomeOutcome,
+}
+
+impl GlassPanelController for WelcomePanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        (468.0, 386.0)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let (dw, dh) = self.size_dip();
+        let w = dw * s;
+        let h = dh * s;
+        let pad = 20.0 * s;
+        let inner_w = w - pad * 2.0;
+        let str_tbl = ui_strings(self.lang);
+
+        c.draw_text(
+            str_tbl.welcome_title,
+            UiRect::new(pad, pad, inner_w, 26.0 * s),
+            FontRole::Title,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_text(
+            str_tbl.welcome_subtitle,
+            UiRect::new(pad, pad + 26.0 * s, inner_w, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            c.muted_rgb(),
+            0.90,
+        );
+        c.draw_divider(pad, pad + inner_w, pad + 52.0 * s);
+
+        let cards = [
+            (
+                str_tbl.welcome_spotlight_title,
+                str_tbl.welcome_spotlight_desc,
+                self.spotlight_hotkey.as_str(),
+            ),
+            (
+                str_tbl.welcome_windows_title,
+                str_tbl.welcome_windows_desc,
+                "Alt+Tab",
+            ),
+            (
+                str_tbl.welcome_apps_title,
+                str_tbl.welcome_apps_desc,
+                "Ctrl+Shift+P",
+            ),
+            (
+                str_tbl.welcome_recovery_title,
+                str_tbl.welcome_recovery_desc,
+                "Ctrl+Alt+Shift+F11",
+            ),
+        ];
+
+        let card_h = 54.0 * s;
+        let card_gap = 8.0 * s;
+        let mut y = pad + 64.0 * s;
+        for (title, desc, badge) in cards {
+            let r = UiRect::new(pad, y, inner_w, card_h);
+            c.draw_card(r, 11.0 * s, false);
+
+            let badge_w = ((badge.chars().count() as f32) * 6.4 + 18.0).clamp(58.0, 128.0) * s;
+            let badge_r = UiRect::new(
+                r.right() - badge_w - 10.0 * s,
+                r.y + 10.0 * s,
+                badge_w,
+                20.0 * s,
+            );
+            c.fill_rounded_rect(badge_r, 6.0 * s, c.hover_rgb(), c.hover_alpha().max(0.14));
+            c.draw_text(
+                badge,
+                badge_r,
+                FontRole::Small,
+                TextAlign::Center,
+                c.text_rgb(),
+                0.88,
+            );
+
+            c.draw_text(
+                title,
+                UiRect::new(
+                    r.x + 12.0 * s,
+                    r.y + 8.0 * s,
+                    r.w - badge_w - 28.0 * s,
+                    19.0 * s,
+                ),
+                FontRole::Semibold,
+                TextAlign::Left,
+                c.text_rgb(),
+                0.96,
+            );
+            c.draw_text(
+                desc,
+                UiRect::new(r.x + 12.0 * s, r.y + 28.0 * s, r.w - 24.0 * s, 18.0 * s),
+                FontRole::Small,
+                TextAlign::Left,
+                c.muted_rgb(),
+                0.88,
+            );
+            y += card_h + card_gap;
+        }
+
+        let btn_h = 32.0 * s;
+        let btn_y = h - pad - btn_h;
+        let start_w = 128.0 * s;
+        let settings_w = 138.0 * s;
+        self.start_btn = UiRect::new(pad + inner_w - start_w, btn_y, start_w, btn_h);
+        self.open_settings_btn = UiRect::new(
+            self.start_btn.x - 10.0 * s - settings_w,
+            btn_y,
+            settings_w,
+            btn_h,
+        );
+
+        let settings_hov = c.over(hover_pt, self.open_settings_btn) || self.focus_idx == 1;
+        c.draw_card(self.open_settings_btn, 9.0 * s, settings_hov);
+        c.draw_text(
+            str_tbl.welcome_open_settings,
+            self.open_settings_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.95,
+        );
+
+        let start_hov = c.over(hover_pt, self.start_btn) || self.focus_idx == 0;
+        let start_alpha = if start_hov { 0.96 } else { 0.86 };
+        c.fill_rounded_rect(self.start_btn, 9.0 * s, c.accent_rgb(), start_alpha);
+        c.draw_text(
+            str_tbl.welcome_get_started,
+            self.start_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            (255, 255, 255),
+            0.98,
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.open_settings_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::OpenSettings;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if self.start_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::Dismissed;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        const VK_TAB_CODE: u16 = 0x09;
+        const VK_SPACE_CODE: u16 = 0x20;
+        if vk == VK_ESCAPE.0 {
+            self.outcome = WelcomeOutcome::Dismissed;
+            PanelAction::Close(PanelOutcome::Closed)
+        } else if vk == VK_TAB_CODE {
+            self.focus_idx = 1 - self.focus_idx;
+            PanelAction::Redraw
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE_CODE {
+            self.outcome = if self.focus_idx == 1 {
+                WelcomeOutcome::OpenSettings
+            } else {
+                WelcomeOutcome::Dismissed
+            };
+            PanelAction::Close(PanelOutcome::Closed)
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+/// Shows Mako's centered Liquid Glass first-run Welcome dialog.
+pub fn show_welcome_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    lang: Language,
+    spotlight_hotkey: String,
+    backdrop: GlassBackdropContext<'_>,
+) -> WelcomeOutcome {
+    let mut panel = WelcomePanel {
+        lang,
+        spotlight_hotkey,
+        open_settings_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        start_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        focus_idx: 0,
+        outcome: WelcomeOutcome::Dismissed,
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+    panel.outcome
+}
+
+// ===========================================================================
+// 8. Force Quit Applications Liquid Glass Dialog
+// ===========================================================================
+
+pub(super) struct ForceQuitPanel {
+    pub(super) apps: Vec<ForceQuitAppEntry>,
+    pub(super) selected: usize,
+    pub(super) lang: Language,
+    pub(super) row_rects: Vec<UiRect>,
+    pub(super) quit_btn: UiRect,
+    pub(super) cancel_btn: UiRect,
+}
+
+impl GlassPanelController for ForceQuitPanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        (380.0, 340.0)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let str_tbl = ui_strings(self.lang);
+        let pad = 18.0 * s;
+        let inner_w = 380.0 * s - pad * 2.0;
+
+        c.draw_text(
+            str_tbl.force_quit_title,
+            UiRect::new(pad, pad, inner_w, 22.0 * s),
+            FontRole::Title,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_text(
+            str_tbl.force_quit_subtitle,
+            UiRect::new(pad, pad + 24.0 * s, inner_w, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            c.muted_rgb(),
+            0.90,
+        );
+
+        let list_box = UiRect::new(pad, pad + 50.0 * s, inner_w, 206.0 * s);
+        c.draw_card(list_box, 12.0 * s, false);
+
+        self.row_rects.clear();
+        if self.apps.is_empty() {
+            c.draw_text(
+                str_tbl.no_open_apps,
+                list_box,
+                FontRole::Regular,
+                TextAlign::Center,
+                c.muted_rgb(),
+                0.80,
+            );
+        } else {
+            let mut y = list_box.y + 6.0 * s;
+            for (idx, app) in self.apps.iter().take(6).enumerate() {
+                let r = UiRect::new(list_box.x + 6.0 * s, y, list_box.w - 12.0 * s, 31.0 * s);
+                self.row_rects.push(r);
+                let is_sel = idx == self.selected;
+                let hov = c.over(hover_pt, r);
+                if is_sel {
+                    c.fill_rounded_rect(r, 8.0 * s, c.accent_rgb(), 0.90);
+                } else if hov {
+                    c.fill_rounded_rect(r, 8.0 * s, c.hover_rgb(), c.hover_alpha());
+                }
+                let fg = if is_sel {
+                    (255, 255, 255)
+                } else {
+                    c.text_rgb()
+                };
+                let sub = if is_sel {
+                    (232, 242, 255)
+                } else {
+                    c.muted_rgb()
+                };
+                c.draw_text(
+                    &app.name,
+                    UiRect::new(r.x + 10.0 * s, r.y, r.w - 86.0 * s, r.h),
+                    FontRole::Semibold,
+                    TextAlign::Left,
+                    fg,
+                    0.96,
+                );
+                c.draw_text(
+                    &format!("PID {}", app.pid),
+                    UiRect::new(r.right() - 78.0 * s, r.y, 68.0 * s, r.h),
+                    FontRole::Small,
+                    TextAlign::Right,
+                    sub,
+                    0.88,
+                );
+                y += 33.0 * s;
+            }
+        }
+
+        let btn_y = 340.0 * s - 50.0 * s;
+        self.quit_btn = UiRect::new(pad + inner_w - 156.0 * s, btn_y, 156.0 * s, 32.0 * s);
+        self.cancel_btn = UiRect::new(self.quit_btn.x - 104.0 * s, btn_y, 94.0 * s, 32.0 * s);
+
+        let cancel_hov = c.over(hover_pt, self.cancel_btn);
+        c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
+        c.draw_text(
+            str_tbl.cancel_btn,
+            self.cancel_btn,
+            FontRole::Regular,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.94,
+        );
+
+        let can_quit = !self.apps.is_empty();
+        c.fill_rounded_rect(
+            self.quit_btn,
+            9.0 * s,
+            c.destructive_rgb(),
+            if can_quit { 0.90 } else { 0.32 },
+        );
+        c.draw_text(
+            str_tbl.force_quit_btn,
+            self.quit_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            (255, 255, 255),
+            if can_quit { 0.98 } else { 0.55 },
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.cancel_btn.contains(lx, ly) {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        for (idx, r) in self.row_rects.iter().enumerate() {
+            if r.contains(lx, ly) {
+                self.selected = idx;
+                return PanelAction::Redraw;
+            }
+        }
+        if self.quit_btn.contains(lx, ly) {
+            return self.force_quit_selected();
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            return self.force_quit_selected();
+        }
+        if vk == VK_DOWN.0 && !self.apps.is_empty() {
+            self.selected = (self.selected + 1) % self.apps.len();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_UP.0 && !self.apps.is_empty() {
+            self.selected = (self.selected + self.apps.len() - 1) % self.apps.len();
+            return PanelAction::Redraw;
+        }
+        PanelAction::None
+    }
+}
+
+impl ForceQuitPanel {
+    pub(super) fn force_quit_selected(&mut self) -> PanelAction {
+        if let Some(app) = self.apps.get(self.selected)
+            && force_terminate_pid(app.pid)
+        {
+            self.apps.remove(self.selected);
+            if self.selected >= self.apps.len() && !self.apps.is_empty() {
+                self.selected = self.apps.len() - 1;
+            }
+            return PanelAction::Redraw;
+        }
+        PanelAction::None
+    }
+}
+
+pub fn show_force_quit_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    apps: Vec<ForceQuitAppEntry>,
+    lang: Language,
+    backdrop: GlassBackdropContext<'_>,
+) {
+    let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+    let mut panel = ForceQuitPanel {
+        apps,
+        selected: 0,
+        lang,
+        row_rects: Vec::new(),
+        quit_btn: zero,
+        cancel_btn: zero,
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+}
+
+// ===========================================================================
+// 9. Power Action Confirmation Liquid Glass Modal
+// ===========================================================================
+
+pub(super) struct ConfirmPanel {
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) confirm_label: String,
+    pub(super) cancel_label: String,
+    pub(super) destructive: bool,
+    pub(super) confirmed: bool,
+    pub(super) ok_btn: UiRect,
+    pub(super) cancel_btn: UiRect,
+}
+
+impl GlassPanelController for ConfirmPanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        (360.0, 168.0)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let pad = 20.0 * s;
+        let inner_w = 360.0 * s - pad * 2.0;
+
+        c.draw_text(
+            &self.title,
+            UiRect::new(pad, pad, inner_w, 24.0 * s),
+            FontRole::Title,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_text(
+            &self.body,
+            UiRect::new(pad, pad + 32.0 * s, inner_w, 42.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            c.muted_rgb(),
+            0.92,
+        );
+
+        let btn_y = 168.0 * s - 50.0 * s;
+        self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
+        if self.cancel_label.is_empty() {
+            self.cancel_btn = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        } else {
+            self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
+            let cancel_hov = c.over(hover_pt, self.cancel_btn);
+            c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
+            c.draw_text(
+                &self.cancel_label,
+                self.cancel_btn,
+                FontRole::Regular,
+                TextAlign::Center,
+                c.text_rgb(),
+                0.94,
+            );
+        }
+
+        let ok_rgb = if self.destructive {
+            c.destructive_rgb()
+        } else {
+            c.accent_rgb()
+        };
+        c.fill_rounded_rect(self.ok_btn, 9.0 * s, ok_rgb, 0.92);
+        c.draw_text(
+            &self.confirm_label,
+            self.ok_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            (255, 255, 255),
+            0.98,
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.ok_btn.contains(lx, ly) {
+            self.confirmed = true;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if self.cancel_btn.contains(lx, ly) {
+            self.confirmed = false;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
+            self.confirmed = false;
+            PanelAction::Close(PanelOutcome::Closed)
+        } else if vk == VK_RETURN.0 {
+            self.confirmed = true;
+            PanelAction::Close(PanelOutcome::Closed)
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_confirm_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    destructive: bool,
+    backdrop: GlassBackdropContext<'_>,
+) -> bool {
+    let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+    let mut panel = ConfirmPanel {
+        title: title.to_string(),
+        body: body.to_string(),
+        confirm_label: confirm_label.to_string(),
+        cancel_label: cancel_label.to_string(),
+        destructive,
+        confirmed: false,
+        ok_btn: zero,
+        cancel_btn: zero,
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+    panel.confirmed
+}
+
