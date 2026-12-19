@@ -527,10 +527,10 @@ impl PendingFinderMenu {
             entries.push(item(
                 ID_REMOVE_SIDEBAR,
                 t.remove_from_sidebar,
-                GlassMenuIcon::Trash,
+                GlassMenuIcon::Unpin,
                 None,
                 false,
-                true,
+                false,
             ));
         } else if spec.is_path_bar_menu {
             entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
@@ -721,7 +721,7 @@ impl PendingFinderMenu {
                     entries.push(item(
                         ID_REMOVE_SIDEBAR,
                         t.remove_from_sidebar,
-                        GlassMenuIcon::Folder,
+                        GlassMenuIcon::Unpin,
                         None,
                         false,
                         false,

@@ -301,7 +301,7 @@ impl Scene {
         if let (Some(renaming), Some(field)) = (&ui.renaming, field) {
             let state = &renaming.state;
             let mut hasher = DefaultHasher::new();
-            (&state.buffer, state.cursor_char, state.selection_chars).hash(&mut hasher);
+            (state.field.text(), state.field.cursor(), state.field.selection()).hash(&mut hasher);
             (look.accent, look.dark).hash(&mut hasher);
             prints.push(Print {
                 area: pixels(inflate(field, 5.0), scale),
@@ -872,17 +872,21 @@ fn paint_field(canvas: &mut Canvas<'_>, ui: &mut DesktopUi, field: RectF, look: 
     );
     canvas.fill_rounded_rect(rect, 3.0 * scale, paper);
     let state = &renaming.state;
-    ui.labels.text.draw_editable_text(
+    let style = mako_ui::widgets::text_field::FieldStyle {
+        face: FACE,
+        size_px: (ui.prefs.text_size * scale).max(8.0),
+        text: ink,
+        placeholder: ink,
+        selection: marked,
+        caret: ink,
+    };
+    state.field.draw(
+        &mut ui.labels.text,
         canvas,
-        &state.buffer,
         inflate(rect, -scale),
-        FACE,
-        (ui.prefs.text_size * scale).max(8.0),
-        ink,
-        state.selection_chars,
-        marked,
-        state.cursor_char,
-        ink,
+        &style,
+        true,
+        "",
     );
 }
 
