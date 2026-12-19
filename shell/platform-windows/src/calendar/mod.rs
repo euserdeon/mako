@@ -4345,6 +4345,21 @@ impl CalendarApp {
                 self.reveal_alarm(row);
                 self.damage = Damage::Full;
             }
+            vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => {
+                let Some(list) = self.layout.alarms.as_ref() else {
+                    return;
+                };
+                let page =
+                    (list.area.height / self.layout.scale - alarms::ROW_H).max(alarms::ROW_H);
+                let max = list.max_scroll;
+                let by = match key {
+                    vk::PAGE_UP => -page,
+                    vk::PAGE_DOWN => page,
+                    vk::HOME => -max,
+                    _ => max,
+                };
+                self.scroll_by_kind(ScrollKind::Alarms, by);
+            }
             KEY_N if mods.ctrl => self.new_alarm(),
             _ => {}
         }
@@ -8365,5 +8380,37 @@ mod tests {
             section: Section::Timer,
         }));
         assert_eq!(app.section, Section::Timer);
+    }
+
+    #[test]
+    fn alarms_page_keys_scroll_and_overlay_scrollbars_render_cleanly() {
+        let mut app = app_with(&[]);
+        for hour in 5..15u8 {
+            add_alarm(&mut app, "Alarme", (hour, 0), WeekdaySet::WEEKDAYS, true);
+        }
+        show_alarms(&mut app);
+        settle(&mut app);
+        let max = app.layout.alarms.as_ref().unwrap().max_scroll;
+        assert!(max > alarms::ROW_H, "{max}");
+
+        // Wheel over the sidebar does not scroll the alarms list.
+        app.wheel(20.0, 200.0, -1.0, false);
+        assert_eq!(app.scrollers.alarms.target(), 0.0);
+
+        app.key(vk::PAGE_DOWN, NO_MODS);
+        assert!(app.scrollers.alarms.target() > 0.0);
+        assert_eq!(app.scrollers.alarms.scrollbar_alpha, 1.0);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+
+        app.key(vk::END, NO_MODS);
+        assert_eq!(app.scrollers.alarms.target(), max);
+        app.key(vk::PAGE_UP, NO_MODS);
+        assert!(app.scrollers.alarms.target() < max);
+        app.key(vk::HOME, NO_MODS);
+        assert_eq!(app.scrollers.alarms.target(), 0.0);
+        settle(&mut app);
+        assert_eq!(app.scrollers.alarms.scrollbar_alpha, 0.0);
+        assert!(!app.needs_frame(false));
     }
 }
