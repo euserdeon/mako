@@ -651,7 +651,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         frame: Vec::new(),
         size: (width as usize, height as usize),
         open_rect: None,
-        appearance: appearance.clone(),
+        appearance,
         turn: 0,
         found,
         tell,
