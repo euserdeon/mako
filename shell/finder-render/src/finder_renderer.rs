@@ -17,6 +17,7 @@ use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
+use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
 use mako_ui::widgets::segmented::{IconSegment, draw_icon_segmented};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
@@ -433,6 +434,17 @@ impl FinderRenderer {
                 }
             }
         }
+
+        draw_overlay_scrollbar(
+            &mut sb_canvas,
+            layout.sidebar_scroll_viewport,
+            ctrl.sidebar_scroll.offset(),
+            ctrl.sidebar_scroll.max_offset,
+            ctrl.sidebar_scroll.scrollbar_alpha,
+            false,
+            &tokens,
+            s,
+        );
     }
 
     fn render_toolbar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -944,7 +956,7 @@ impl FinderRenderer {
         }
 
         // Overlay Scrollbar
-        self.render_overlay_scrollbar(&mut vp, layout.scrollbar_thumb, ctrl.content_scroll.scrollbar_alpha, ctrl.hovered == FinderHitTarget::ScrollbarThumb, theme);
+        Self::draw_content_scrollbar(&mut vp, ctrl);
     }
 
     fn render_icon_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1034,7 +1046,7 @@ impl FinderRenderer {
             }
         }
 
-        self.render_overlay_scrollbar(&mut vp, layout.scrollbar_thumb, ctrl.content_scroll.scrollbar_alpha, ctrl.hovered == FinderHitTarget::ScrollbarThumb, theme);
+        Self::draw_content_scrollbar(&mut vp, ctrl);
     }
 
     fn render_miller_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1042,6 +1054,7 @@ impl FinderRenderer {
         let layout = &ctrl.layout;
         let model = &ctrl.model;
         let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
         let s = layout.scale;
         let tab = model.active_tab();
 
@@ -1166,6 +1179,18 @@ impl FinderRenderer {
                 }
             }
 
+            // Overlay vertical scrollbar for this column
+            draw_overlay_scrollbar(
+                &mut col_canvas,
+                col_l.rect,
+                col.scroll.offset(),
+                (col_l.content_height - col_l.rect.height).max(0.0),
+                col.scroll.scrollbar_alpha,
+                ctrl.hovered == FinderHitTarget::MillerScrollbarThumb(col_l.col_idx),
+                &tokens,
+                s,
+            );
+
             // Right hairline separating Miller columns
             vp.fill_rect(
                 RectF::new(col_l.rect.right() - 1.0, col_l.rect.y, 1.0, col_l.rect.height),
@@ -1240,6 +1265,18 @@ impl FinderRenderer {
                 y += row_step;
             }
         }
+
+        // Horizontal overlay scrollbar across all columns
+        draw_overlay_scrollbar_horizontal(
+            &mut vp,
+            layout.content_viewport,
+            ctrl.miller_scroll_x.offset(),
+            ctrl.miller_scroll_x.max_offset,
+            ctrl.miller_scroll_x.scrollbar_alpha,
+            false,
+            &tokens,
+            s,
+        );
     }
 
     fn render_preview_inspector(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -2602,27 +2639,19 @@ impl FinderRenderer {
         self.text.draw_text_centered(canvas, &label, rect, FontFace::Semibold, (12.0 * s).round(), theme.text_primary);
     }
 
-    fn render_overlay_scrollbar(
-        &self,
-        canvas: &mut Canvas<'_>,
-        thumb: Option<RectF>,
-        alpha: f32,
-        hovered: bool,
-        theme: &finder_core::FinderTheme,
-    ) {
-        let Some(rect) = thumb else {
-            return;
-        };
-        let eff_alpha = if hovered { 1.0 } else { alpha.max(0.28) };
-        let base = if hovered {
-            theme.scrollbar_thumb_hover
-        } else {
-            theme.scrollbar_thumb
-        };
-        let base_a = ((base >> 24) & 0xFF) as f32;
-        let a = ((base_a * eff_alpha).round() as u32).min(255);
-        let col = (a << 24) | (base & 0x00FF_FFFF);
-        canvas.fill_rounded_rect(rect, rect.width * 0.5, col);
+    /// List / Icon view vertical overlay scrollbar (same geometry the layout hit-tests).
+    fn draw_content_scrollbar(canvas: &mut Canvas<'_>, ctrl: &FinderController) {
+        let layout = &ctrl.layout;
+        draw_overlay_scrollbar(
+            canvas,
+            layout.content_viewport,
+            ctrl.content_scroll.offset(),
+            ctrl.content_scroll.max_offset,
+            ctrl.content_scroll.scrollbar_alpha,
+            ctrl.hovered == FinderHitTarget::ScrollbarThumb,
+            &Self::tokens_for(&ctrl.model),
+            layout.scale,
+        );
     }
 
     fn draw_toolbar_icon(

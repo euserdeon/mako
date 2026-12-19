@@ -43,6 +43,7 @@ pub enum FinderHitTarget {
     MillerRow { col_idx: usize, entry_idx: usize },
     MillerColumnBg(usize),
     MillerColumnDivider(usize),
+    MillerScrollbarThumb(usize),
     ScrollbarThumb,
     ScrollbarTrack,
     ContentEmpty,
@@ -338,6 +339,13 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         for col in &layout.miller_columns {
             if col.divider_rect.contains(x, y) {
                 return FinderHitTarget::MillerColumnDivider(col.col_idx);
+            }
+            if let Some(thumb) = col.scrollbar_thumb {
+                let pad = 3.0 * layout.scale;
+                let hit = shell_ui::RectF::new(thumb.x - pad, thumb.y, thumb.width + pad * 2.0, thumb.height);
+                if hit.contains(x, y) {
+                    return FinderHitTarget::MillerScrollbarThumb(col.col_idx);
+                }
             }
             if col.rect.contains(x, y) {
                 for row in &col.rows {

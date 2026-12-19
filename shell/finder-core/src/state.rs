@@ -129,7 +129,8 @@ pub struct MillerColumn {
     pub path: PathBuf,
     pub entries: Vec<FileEntry>,
     pub selected_index: Option<usize>,
-    pub scroll_offset: f32,
+    /// Per-column smooth vertical scroll (spring + overlay scrollbar fade).
+    pub scroll: mako_ui::motion::SmoothScroller,
     pub is_loading: bool,
 }
 
@@ -139,7 +140,7 @@ impl MillerColumn {
             path,
             entries: Vec::new(),
             selected_index: None,
-            scroll_offset: 0.0,
+            scroll: mako_ui::motion::SmoothScroller::new(),
             is_loading: true,
         }
     }

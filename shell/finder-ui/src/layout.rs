@@ -5,6 +5,7 @@ use finder_core::{
 };
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
+use mako_ui::widgets::scrollbar::overlay_scrollbar_thumb;
 use shell_ui::RectF;
 
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
@@ -95,6 +96,8 @@ pub struct MillerColumnLayout {
     pub rect: RectF,
     pub divider_rect: RectF,
     pub rows: Vec<ListRowLayout>,
+    /// Total scrollable height of this column's rows.
+    pub content_height: f32,
     pub scrollbar_thumb: Option<RectF>,
 }
 
@@ -735,13 +738,13 @@ impl FinderLayout {
                     if col_rect.right() >= content_viewport.x && col_rect.x <= content_viewport.right() {
                         let (start, end) = visible_index_range(
                             col.entries.len(),
-                            col.scroll_offset,
+                            col.scroll.offset(),
                             col_rect.height,
                             col_row_h,
                             2,
                         );
                         for i in start..end {
-                            let ry = col_rect.y + 4.0 * s + (i as f32) * col_row_h - col.scroll_offset;
+                            let ry = col_rect.y + 4.0 * s + (i as f32) * col_row_h - col.scroll.offset();
                             let r = RectF::new(col_rect.x, ry, col_rect.width, col_row_h);
                             let pill = RectF::new(col_rect.x + 6.0 * s, ry + 1.0, (col_rect.width - 12.0 * s).max(20.0), (col_row_h - 2.0).max(16.0));
                             rows.push(ListRowLayout {
@@ -752,11 +755,11 @@ impl FinderLayout {
                         }
                     }
                     let col_total_h = (col.entries.len() as f32) * col_row_h + 10.0 * s;
-                    let thumb = compute_scrollbar_thumb(
-                        RectF::new(col_rect.right() - 7.0 * s, col_rect.y + 4.0 * s, 5.0 * s, (col_rect.height - 8.0 * s).max(10.0)),
-                        col_total_h,
-                        col_rect.height,
-                        col.scroll_offset,
+                    let thumb = overlay_scrollbar_thumb(
+                        col_rect,
+                        col.scroll.offset(),
+                        (col_total_h - col_rect.height).max(0.0),
+                        true,
                         s,
                     );
                     miller_columns.push(MillerColumnLayout {
@@ -764,6 +767,7 @@ impl FinderLayout {
                         rect: col_rect,
                         divider_rect,
                         rows,
+                        content_height: col_total_h,
                         scrollbar_thumb: thumb,
                     });
                     x += col_w;
@@ -826,19 +830,19 @@ impl FinderLayout {
             }
         }
 
-        // Overlay vertical scrollbar for List / Icon views
+        // Overlay vertical scrollbar for List / Icon views (thumb geometry shared with mako-ui drawing)
         let scrollbar_track = RectF::new(
             content_viewport.right() - (9.0 * s).round(),
             content_viewport.y + (4.0 * s).round(),
-            (6.0 * s).round(),
+            (9.0 * s).round(),
             (content_viewport.height - 8.0 * s).max(12.0),
         );
         let scrollbar_thumb = if matches!(model.config.view_mode, ViewMode::List | ViewMode::Icons) {
-            compute_scrollbar_thumb(
-                scrollbar_track,
-                content_total_height,
-                content_viewport.height,
+            overlay_scrollbar_thumb(
+                content_viewport,
                 content_scroll_y,
+                (content_total_height - content_viewport.height).max(0.0),
+                true,
                 s,
             )
         } else {
@@ -1164,24 +1168,6 @@ impl FinderLayout {
             status_action_btn,
         }
     }
-}
-
-fn compute_scrollbar_thumb(
-    track: RectF,
-    content_h: f32,
-    viewport_h: f32,
-    scroll_y: f32,
-    scale: f32,
-) -> Option<RectF> {
-    if content_h <= viewport_h + 1.0 || track.height <= 4.0 {
-        return None;
-    }
-    let ratio = (viewport_h / content_h).clamp(0.05, 1.0);
-    let thumb_h = (track.height * ratio).max(28.0 * scale).min(track.height);
-    let max_scroll = (content_h - viewport_h).max(1.0);
-    let progress = (scroll_y / max_scroll).clamp(0.0, 1.0);
-    let thumb_y = track.y + progress * (track.height - thumb_h);
-    Some(RectF::new(track.x, thumb_y, track.width, thumb_h))
 }
 
 #[cfg(test)]

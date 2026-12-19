@@ -15,6 +15,7 @@ use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
 use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
+use mako_ui::widgets::scrollbar::overlay_scrollbar_offset_at;
 use mako_ui::widgets::state::{
     Key as UiKey, Modifiers as UiModifiers,
 };
@@ -269,6 +270,7 @@ enum ResizeDrag {
     ListColumn { col_idx: usize, start_x: f32, start_width: f32 },
     MillerColumn { start_x: f32, start_width: f32 },
     Scrollbar { grab_offset_y: f32 },
+    MillerScrollbar { col_idx: usize, grab_offset_y: f32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -520,6 +522,12 @@ impl FinderController {
         self.sidebar_scroll.is_animating()
             || self.content_scroll.is_animating()
             || self.miller_scroll_x.is_animating()
+            || self
+                .model
+                .active_tab()
+                .miller_columns
+                .iter()
+                .any(|c| c.scroll.is_animating())
             || self.chrome_anim.is_animating()
             || self.sidebar_physics.is_moving(&self.sidebar_rows_view())
             || self.model.active_tab().is_loading
@@ -541,6 +549,15 @@ impl FinderController {
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
         }
         if self.miller_scroll_x.step(dt) {
+            moving = true;
+            layout_dirty = true;
+            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        }
+        let mut column_moved = false;
+        for col in &mut self.model.active_tab_mut().miller_columns {
+            column_moved |= col.scroll.step(dt);
+        }
+        if column_moved {
             moving = true;
             layout_dirty = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
@@ -628,7 +645,22 @@ impl FinderController {
             self.layout.content_total_width,
             self.layout.content_viewport.width,
         );
-        if (self.sidebar_scroll.offset() - prev_sidebar).abs() > 0.5
+        let column_bounds: Vec<(usize, f32, f32)> = self
+            .layout
+            .miller_columns
+            .iter()
+            .map(|c| (c.col_idx, c.content_height, c.rect.height))
+            .collect();
+        let mut columns_clamped = false;
+        for (col_idx, content_h, viewport_h) in column_bounds {
+            if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
+                let before = col.scroll.offset();
+                col.scroll.set_bounds(content_h, viewport_h);
+                columns_clamped |= (col.scroll.offset() - before).abs() > 0.5;
+            }
+        }
+        if columns_clamped
+            || (self.sidebar_scroll.offset() - prev_sidebar).abs() > 0.5
             || (self.content_scroll.offset() - prev_content).abs() > 0.5
             || (self.miller_scroll_x.offset() - prev_miller_x).abs() > 0.5
         {
@@ -803,6 +835,29 @@ impl FinderController {
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::CONTENT);
                     }
+                }
+                ResizeDrag::MillerScrollbar {
+                    col_idx,
+                    grab_offset_y,
+                } => {
+                    let s = self.layout.scale;
+                    let Some((rect, content_h)) = self
+                        .layout
+                        .miller_columns
+                        .iter()
+                        .find(|c| c.col_idx == col_idx)
+                        .map(|c| (c.rect, c.content_height))
+                    else {
+                        return;
+                    };
+                    if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
+                        let max = (content_h - rect.height).max(0.0);
+                        let target = overlay_scrollbar_offset_at(rect.height, max, y - rect.y, grab_offset_y, s);
+                        col.scroll.jump_to(target);
+                        col.scroll.scrollbar_alpha = 1.0;
+                    }
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::CONTENT);
                 }
             }
             return;
@@ -1009,6 +1064,20 @@ impl FinderController {
             FinderHitTarget::ScrollbarThumb => {
                 if let Some(thumb) = self.layout.scrollbar_thumb {
                     self.resize_drag = Some(ResizeDrag::Scrollbar {
+                        grab_offset_y: y - thumb.y,
+                    });
+                }
+            }
+            FinderHitTarget::MillerScrollbarThumb(col_idx) => {
+                if let Some(thumb) = self
+                    .layout
+                    .miller_columns
+                    .iter()
+                    .find(|c| c.col_idx == col_idx)
+                    .and_then(|c| c.scrollbar_thumb)
+                {
+                    self.resize_drag = Some(ResizeDrag::MillerScrollbar {
+                        col_idx,
                         grab_offset_y: y - thumb.y,
                     });
                 }
@@ -1630,11 +1699,8 @@ impl FinderController {
             for col_layout in &self.layout.miller_columns {
                 if col_layout.rect.contains(x, y) {
                     let col_idx = col_layout.col_idx;
-                    let col_row_h = self.layout.miller_row_height;
                     if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
-                        let max_s = ((col.entries.len() as f32) * col_row_h + 10.0 * ui_scale - col_layout.rect.height).max(0.0);
-                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * content_scale).clamp(0.0, max_s);
-                        self.recompute_layout();
+                        col.scroll.scroll_by(-delta_y * 54.0 * content_scale);
                         self.mark_dirty(DirtyRegion::CONTENT);
                     }
                     return;
