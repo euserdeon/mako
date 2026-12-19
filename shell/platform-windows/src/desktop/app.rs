@@ -610,9 +610,44 @@ impl App {
                     self.heard(message);
                     Vec::new()
                 }
+                News::Error(message) => {
+                    self.show_error_dialog(&message);
+                    Vec::new()
+                }
             };
             self.follow(effects);
         }
+    }
+
+    fn show_error_dialog(&self, message: &str) {
+        let (Some(window), Some(display)) = (self.windows.first(), self.ui.displays.first()) else {
+            return;
+        };
+        let theme = DockTheme::from_appearance(self.appearance, self.os_dark);
+        let backdrop = GlassBackdropContext {
+            dcomp_ctx: self.gpu.as_deref(),
+            capture_source: self
+                .menu_capture
+                .as_ref()
+                .and_then(|made| made.get())
+                .and_then(Option::as_ref),
+            host_backdrop: None,
+            liquid_droplet: false,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
+        };
+        let _ = crate::glass_panels::show_confirm_dialog(
+            window.rect,
+            &theme,
+            display.scale,
+            shell_core::i18n::finder_strings().window_title,
+            message,
+            "OK",
+            "",
+            false,
+            backdrop,
+        );
     }
 
     fn heard(&mut self, message: DesktopMessage) {

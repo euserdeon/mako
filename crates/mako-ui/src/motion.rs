@@ -75,6 +75,13 @@ impl SpringSpec {
         pos_eps: 0.002,
         vel_eps: 0.01,
     };
+    /// Critically-damped desktop icon/label glide (no overshoot).
+    pub const DESKTOP_GLIDE: Self = Self {
+        stiffness: 225.0,
+        zeta: 1.0,
+        pos_eps: 0.04,
+        vel_eps: 1.0,
+    };
 }
 
 /// One semi-implicit Euler step of a damped spring (`zeta < 1` overshoots).
