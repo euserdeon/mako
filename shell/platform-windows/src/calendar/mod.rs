@@ -48,7 +48,9 @@ use mako_ui::widgets::switch;
 
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::glide::RectGlide;
+use mako_ui::widgets::popup::{PopupList, Release as PopupRelease};
 use mako_ui::widgets::segmented::PillGlide;
+use shell_core::calendar::alerts::ALARM_SOUNDS;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{
@@ -63,9 +65,12 @@ use crate::system_status::LocalClockNow;
 use crate::{all_monitors_metrics, system_prefers_24h_clock, system_ui_language};
 
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
-use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
+use self::editor::{
+    DeleteScope, Editor, EditorField, EditorOutcome, REPEAT_UNITS, alert_choices, default_start,
+};
 use self::layout::{
-    ClockContent, Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS, section_ready,
+    CalendarPopup, ClockContent, Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS,
+    section_ready,
 };
 use self::scene::{
     ClockView, DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates,
@@ -1292,6 +1297,8 @@ struct CalendarApp {
     world_scroll: f32,
     /// The card that finds a city to add, while it is open.
     picker: Option<CityPicker>,
+    /// Open pop-up choice list anchored over a chooser button inside an editor card.
+    popup: Option<PopupList<CalendarPopup>>,
 }
 
 fn in_sidebar(hit: Option<Hit>) -> bool {
@@ -1421,6 +1428,7 @@ impl CalendarApp {
             laps_scroll: 0.0,
             world_scroll: 0.0,
             picker: None,
+            popup: None,
         };
         app.refresh();
         app
@@ -1498,6 +1506,7 @@ impl CalendarApp {
     fn open_alarm_editor(&mut self, editor: AlarmEditor) {
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
+        self.popup = None;
         self.state.keyboard_focus = None;
         self.press = None;
         self.alarm_editor = Some(editor);
@@ -1606,6 +1615,7 @@ impl CalendarApp {
         }
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
+        self.popup = None;
         self.press = None;
         self.refresh_today();
         let now = self.now();
@@ -1694,9 +1704,16 @@ impl CalendarApp {
         double: bool,
     ) -> bool {
         let field = match target {
-            AlarmHit::Field(field) | AlarmHit::Previous(field) => field,
+            AlarmHit::Field(field) => field,
             _ => return false,
         };
+        if field == AlarmField::Sound {
+            if let Some(editor) = self.alarm_editor.as_mut() {
+                editor.focus_on(field);
+            }
+            self.open_popup(CalendarPopup::Sound, Some((x, self.pointer.map_or(0.0, |p| p.1))));
+            return true;
+        }
         let index = self.alarm_field_index(field, x);
         let Some(editor) = self.alarm_editor.as_mut() else {
             return false;
@@ -1975,6 +1992,8 @@ impl CalendarApp {
             self.strings = calendar_strings(lang);
             self.ui = ui_strings(lang);
             self.state.h24 = h24;
+            // An open pop-up list holds labels in the old language.
+            self.popup = None;
             self.damage = Damage::Full;
         }
     }
@@ -2217,6 +2236,7 @@ impl CalendarApp {
             let pane = self.layout.pane;
             self.dismiss_editor();
             self.dismiss_alarm_editor();
+            self.popup = None;
             self.drop_card();
             self.card_pop = None;
             self.mini_slide = None;
@@ -2290,6 +2310,7 @@ impl CalendarApp {
     fn open_editor(&mut self, editor: Editor, anchor: Date) {
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
+        self.popup = None;
         let focused = self.state.keyboard_focus.take().is_some();
         self.state.drag = None;
         self.state.time_drag = None;
@@ -2383,6 +2404,7 @@ impl CalendarApp {
         };
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
+        self.popup = None;
         self.press = None;
         let mut go_to = None;
         let changed = match how {
@@ -2508,6 +2530,129 @@ impl CalendarApp {
         Some(text.index_at(self.scene.text(), rect, x, &style))
     }
 
+    fn popup_is_open(&self) -> bool {
+        self.popup.as_ref().is_some_and(PopupList::is_open)
+    }
+
+    fn popup_button_rect(&self, id: CalendarPopup) -> Option<RectF> {
+        match id {
+            CalendarPopup::Repeat => self.layout.editor.as_ref()?.field(EditorField::Repeat),
+            CalendarPopup::Alert => self.layout.editor.as_ref()?.field(EditorField::Alert),
+            CalendarPopup::Calendar => self.layout.editor.as_ref()?.field(EditorField::Calendar),
+            CalendarPopup::Sound => self
+                .layout
+                .alarms
+                .as_ref()?
+                .editor
+                .as_ref()?
+                .field(AlarmField::Sound),
+        }
+    }
+
+    fn mark_popup(&mut self) {
+        if let Some(region) = self.popup.as_ref().map(PopupList::region) {
+            self.damage_area(region);
+        }
+    }
+
+    fn open_popup(&mut self, id: CalendarPopup, pointer: Option<(f32, f32)>) {
+        let Some(button) = self.popup_button_rect(id) else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(mut list) = self.scene.open_popup(
+            id,
+            button,
+            &self.layout,
+            &self.data,
+            self.editor.as_ref().map(|open| &open.editor),
+            self.alarm_editor.as_ref(),
+            self.strings,
+            now,
+        ) else {
+            return;
+        };
+        match pointer {
+            Some((x, y)) => {
+                list.press(x, y, true, now);
+            }
+            None => {
+                list.highlight(list.checked);
+            }
+        }
+        self.mark_popup();
+        self.popup = Some(list);
+        self.mark_popup();
+        self.state.hovered = None;
+        self.state.pressed = None;
+        self.press = None;
+    }
+
+    fn close_popup(&mut self) {
+        if let Some(list) = self.popup.as_mut() {
+            list.close(Instant::now());
+            self.mark_popup();
+        }
+    }
+
+    fn choose_popup(&mut self, index: usize) {
+        let Some(id) = self.popup.as_ref().map(|list| list.id) else {
+            return;
+        };
+        self.close_popup();
+        match id {
+            CalendarPopup::Repeat => {
+                if let Some(&unit) = REPEAT_UNITS.get(index) {
+                    self.with_editor(|editor, _| {
+                        editor.repeat = unit;
+                        EditorOutcome::Redraw
+                    });
+                }
+            }
+            CalendarPopup::Alert => {
+                let current = self.editor.as_ref().map(|open| open.editor.alert);
+                if let Some(current) = current
+                    && let Some(&choice) = alert_choices(current).get(index)
+                {
+                    self.with_editor(|editor, _| {
+                        editor.alert = choice;
+                        EditorOutcome::Redraw
+                    });
+                }
+            }
+            CalendarPopup::Calendar => {
+                let cal = self
+                    .editor
+                    .as_ref()
+                    .and_then(|open| open.editor.calendars().get(index).copied());
+                if let Some(cal) = cal {
+                    self.with_editor(|editor, _| {
+                        editor.calendar = cal;
+                        EditorOutcome::Redraw
+                    });
+                }
+            }
+            CalendarPopup::Sound => {
+                let sound = (index as u8 + 1).clamp(1, ALARM_SOUNDS);
+                self.with_alarm_editor(|editor, _| {
+                    if editor.sound != sound {
+                        editor.sound = sound;
+                        editor.touched = true;
+                    }
+                    EditorOutcome::Redraw
+                });
+            }
+        }
+    }
+
+    fn apply_popup_release(&mut self, release: PopupRelease) {
+        match release {
+            PopupRelease::Keep => {}
+            PopupRelease::Choose(index) => self.choose_popup(index),
+            PopupRelease::Dismiss => self.close_popup(),
+        }
+    }
+
     /// Does what a control does when it is clicked, or when Enter is pressed on it.
     fn activate(&mut self, hit: Hit) {
         if bounces(hit) {
@@ -2551,24 +2696,24 @@ impl CalendarApp {
             }
             Hit::Agenda { event, start } => self.open_event(event, start, self.state.selected),
             Hit::Editor(EditorHit::Card) => {}
-            Hit::Editor(EditorHit::Previous(field)) => self.with_editor(|editor, _| {
-                editor.cycle(field, false);
-                EditorOutcome::Redraw
-            }),
-            Hit::Editor(EditorHit::Field(field)) => self.with_editor(|editor, _| {
-                if editor.cycle(field, true) {
-                    EditorOutcome::Redraw
-                } else {
-                    editor.activate(field)
-                }
-            }),
+            Hit::Editor(EditorHit::Field(EditorField::Repeat)) => {
+                self.open_popup(CalendarPopup::Repeat, None);
+            }
+            Hit::Editor(EditorHit::Field(EditorField::Alert)) => {
+                self.open_popup(CalendarPopup::Alert, None);
+            }
+            Hit::Editor(EditorHit::Field(EditorField::Calendar)) => {
+                self.open_popup(CalendarPopup::Calendar, None);
+            }
+            Hit::Editor(EditorHit::Field(field)) => {
+                self.with_editor(|editor, _| editor.activate(field));
+            }
             Hit::Alarm(AlarmHit::Row(id)) => self.open_alarm(id),
             Hit::Alarm(AlarmHit::Switch(id)) => self.toggle_alarm(id),
             Hit::Alarm(AlarmHit::Card) => {}
-            Hit::Alarm(AlarmHit::Previous(field)) => self.with_alarm_editor(|editor, _| {
-                editor.cycle(field, false);
-                EditorOutcome::Redraw
-            }),
+            Hit::Alarm(AlarmHit::Field(AlarmField::Sound)) => {
+                self.open_popup(CalendarPopup::Sound, None);
+            }
             Hit::Alarm(AlarmHit::Field(field)) => {
                 self.with_alarm_editor(|editor, _| editor.activate(field));
             }
@@ -2904,6 +3049,12 @@ impl CalendarApp {
     /// The pointer moved to `(x, y)`.
     fn pointer_moved(&mut self, x: f32, y: f32, mods: WinModifiers) {
         self.pointer = Some((x, y));
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            if list.point_at(x, y) {
+                self.mark_popup();
+            }
+            return;
+        }
         let s = self.layout.scale;
         match self.press {
             Some(Press::Chip {
@@ -3038,6 +3189,12 @@ impl CalendarApp {
 
     fn pointer_left(&mut self) {
         self.pointer = None;
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            if list.highlight(None) {
+                self.mark_popup();
+            }
+            return;
+        }
         if self.state.drag.is_none() {
             self.set_hovered(None);
         }
@@ -3050,6 +3207,17 @@ impl CalendarApp {
     fn pressed(&mut self, x: f32, y: f32, mods: WinModifiers, double: bool) -> PointerAsk {
         self.pointer = Some((x, y));
         let mut ask = PointerAsk::default();
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            let now = Instant::now();
+            let region = list.region();
+            if list.press(x, y, false, now) {
+                ask.capture = true;
+                self.damage_area(region);
+            } else {
+                self.close_popup();
+            }
+            return ask;
+        }
         let hit = self.layout.hit(x, y);
         // A double click is two presses on the same thing: not a click that changed the view
         // and a press on what the new view has there.
@@ -3095,7 +3263,7 @@ impl CalendarApp {
         }
         if self.alarm_editor.is_some() {
             match hit {
-                Some(Hit::Alarm(target @ (AlarmHit::Field(_) | AlarmHit::Previous(_)))) => {
+                Some(Hit::Alarm(target @ AlarmHit::Field(_))) => {
                     ask.capture = self.alarm_editor_pressed(target, x, mods, double)
                 }
                 // The second press of the double click that opened the editor.
@@ -3191,8 +3359,20 @@ impl CalendarApp {
     ) -> bool {
         let field = match target {
             EditorHit::Card => return false,
-            EditorHit::Field(field) | EditorHit::Previous(field) => field,
+            EditorHit::Field(field) => field,
         };
+        if let Some(popup_id) = match field {
+            EditorField::Repeat => Some(CalendarPopup::Repeat),
+            EditorField::Alert => Some(CalendarPopup::Alert),
+            EditorField::Calendar => Some(CalendarPopup::Calendar),
+            _ => None,
+        } {
+            if let Some(open) = self.editor.as_mut() {
+                open.editor.focus_on(field);
+            }
+            self.open_popup(popup_id, Some((x, self.pointer.map_or(0.0, |p| p.1))));
+            return true;
+        }
         let index = self.field_index(field, x);
         let Some(open) = self.editor.as_mut() else {
             return false;
@@ -3228,6 +3408,12 @@ impl CalendarApp {
     fn released(&mut self, x: f32, y: f32) -> PointerAsk {
         self.pointer = Some((x, y));
         let mut ask = PointerAsk::default();
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            let release = list.release(x, y, Instant::now());
+            ask.release = true;
+            self.apply_popup_release(release);
+            return ask;
+        }
         let press = self.press.take();
         if self.state.nav.pressed.take().is_some() {
             self.damage.mark(Damage::Pane);
@@ -3351,7 +3537,16 @@ impl CalendarApp {
     /// pointer or turns the page; `sideways` (a tilted wheel, or Shift), with `delta` > 0
     /// going later, it turns the page in every view.
     fn wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
-        if self.state.drag.is_some() || self.state.time_drag.is_some() || delta == 0.0 {
+        if delta == 0.0 {
+            return;
+        }
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            if !sideways && list.scroll_by(-delta * WHEEL_STEP) {
+                self.mark_popup();
+            }
+            return;
+        }
+        if self.state.drag.is_some() || self.state.time_drag.is_some() || self.card_drag.is_some() {
             return;
         }
         match self.section {
@@ -3362,15 +3557,21 @@ impl CalendarApp {
             Section::Calendar => {}
         }
         if self.editor.is_some() {
-            // Over a date, a time or a chooser, the wheel steps it.
-            if let Some(Hit::Editor(EditorHit::Field(field) | EditorHit::Previous(field))) =
-                self.layout.hit(x, y)
+            // Over a date or a time, the wheel steps it; chooser pop-ups only scroll when open.
+            if let Some(Hit::Editor(EditorHit::Field(field))) = self.layout.hit(x, y)
+                && matches!(
+                    field,
+                    EditorField::StartDate
+                        | EditorField::StartTime
+                        | EditorField::EndDate
+                        | EditorField::EndTime
+                )
             {
                 self.with_editor(|editor, _| {
                     if editor.text_field(field).is_some() {
                         editor.focus_on(field);
                     }
-                    if editor.step(field, delta > 0.0) || editor.cycle(field, delta < 0.0) {
+                    if editor.step(field, delta > 0.0) {
                         EditorOutcome::Redraw
                     } else {
                         EditorOutcome::Kept
@@ -3417,14 +3618,10 @@ impl CalendarApp {
     /// scrolls the alarms.
     fn alarms_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
         if self.alarm_editor.is_some() {
-            if let Some(Hit::Alarm(AlarmHit::Field(field) | AlarmHit::Previous(field))) =
-                self.layout.hit(x, y)
-            {
+            if let Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time))) = self.layout.hit(x, y) {
                 self.with_alarm_editor(|editor, _| {
-                    if editor.text_field(field).is_some() {
-                        editor.focus_on(field);
-                    }
-                    if editor.step(field, delta > 0.0) || editor.cycle(field, delta < 0.0) {
+                    editor.focus_on(AlarmField::Time);
+                    if editor.step(AlarmField::Time, delta > 0.0) {
                         EditorOutcome::Redraw
                     } else {
                         EditorOutcome::Kept
@@ -3602,13 +3799,54 @@ impl CalendarApp {
     }
 
     fn key(&mut self, key: u16, mods: WinModifiers) {
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            let mut changed = false;
+            let mut release = PopupRelease::Keep;
+            match key {
+                vk::UP => changed = list.step_highlight(false),
+                vk::DOWN => changed = list.step_highlight(true),
+                vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
+                vk::END | vk::PAGE_DOWN => {
+                    let last = list.len().checked_sub(1);
+                    changed = list.highlight(last);
+                }
+                vk::ENTER | vk::SPACE => {
+                    release = list
+                        .highlighted()
+                        .map_or(PopupRelease::Dismiss, PopupRelease::Choose);
+                }
+                vk::ESCAPE | vk::TAB => release = PopupRelease::Dismiss,
+                _ => {}
+            }
+            if changed {
+                self.mark_popup();
+            }
+            self.apply_popup_release(release);
+            return;
+        }
         self.kick_from_keyboard(key);
-        if self.editor.is_some() {
+        if let Some(open) = &self.editor {
+            let chooser = match open.editor.focus {
+                EditorField::Repeat => Some(CalendarPopup::Repeat),
+                EditorField::Alert => Some(CalendarPopup::Alert),
+                EditorField::Calendar => Some(CalendarPopup::Calendar),
+                _ => None,
+            };
+            if let Some(id) = chooser
+                && matches!(key, vk::SPACE | vk::DOWN | vk::UP)
+            {
+                self.open_popup(id, None);
+                return;
+            }
             // The editor takes every key while it is open.
             self.with_editor(|editor, clipboard| editor.key(key, mods, clipboard));
             return;
         }
-        if self.alarm_editor.is_some() {
+        if let Some(editor) = &self.alarm_editor {
+            if editor.focus == AlarmField::Sound && matches!(key, vk::SPACE | vk::DOWN | vk::UP) {
+                self.open_popup(CalendarPopup::Sound, None);
+                return;
+            }
             self.with_alarm_editor(|editor, clipboard| editor.key(key, mods, clipboard));
             return;
         }
@@ -4054,6 +4292,12 @@ impl CalendarApp {
     }
 
     fn typed(&mut self, ch: char) {
+        if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
+            if list.type_to(ch) {
+                self.mark_popup();
+            }
+            return;
+        }
         if self.alarm_editor.is_some() {
             self.with_alarm_editor(|editor, _| editor.char(ch));
             return;
@@ -4076,7 +4320,8 @@ impl CalendarApp {
 
     fn resize(&mut self, size: (u32, u32, f32)) {
         self.size = size;
-        // The leaving page was laid out for the old size, as was a card on its way.
+        // The leaving page was laid out for the old size, as was a card or pop-up on its way.
+        self.popup = None;
         self.slide = None;
         self.card_pop = None;
         self.card_drag = None;
@@ -4188,6 +4433,16 @@ impl CalendarApp {
                 }
             }
         }
+        if let Some(list) = &mut self.popup {
+            let changed = list.step(now);
+            let gone = list.is_gone();
+            if changed || gone {
+                self.mark_popup();
+            }
+            if gone {
+                self.popup = None;
+            }
+        }
     }
 
     /// The buttons' springs and the view switcher's pill: they follow the pointer, and only
@@ -4222,7 +4477,7 @@ impl CalendarApp {
         // On the open editor's card, only the card changes (a field's well, the focus).
         let on_card = match hit {
             Hit::Editor(_) => self.editor.is_some(),
-            Hit::Alarm(AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card) => {
+            Hit::Alarm(AlarmHit::Field(_) | AlarmHit::Card) => {
                 self.alarm_editor.is_some()
             }
             _ => false,
@@ -4270,6 +4525,9 @@ impl CalendarApp {
     /// Whether `draw` is only part of the open card, with nothing moving under it: the scene
     /// copies the card's glass back there, whatever the card is over.
     fn within_card(&self, draw: ScreenRect) -> bool {
+        if self.popup.is_some() {
+            return false;
+        }
         let still = !self.backdrop_moves() && !self.sidebar.is_moving(&self.layout);
         self.open_card().is_some_and(|card| {
             let on_card = intersect(rect_f(draw), inset_rect(card, 1.0));
@@ -4368,6 +4626,7 @@ impl CalendarApp {
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
                 || self.zoom.is_some()
+                || self.popup.as_ref().is_some_and(PopupList::is_moving)
                 || self.stopwatch_live()
                 || self.needs_paint())
     }
@@ -4559,6 +4818,7 @@ impl CalendarApp {
     fn close(&mut self, window: &MakoAppWindow) {
         self.dismiss_editor();
         self.dismiss_alarm_editor();
+        self.popup = None;
         self.picker = None;
         // Remembered as it was when last a plain window, not maximized or minimized.
         if !window.is_minimized() && !window.is_maximized() {
@@ -4774,6 +5034,7 @@ impl CalendarApp {
             veil: (self.alarm_editor.is_some()
                 && (self.card_pop.is_none() || pass == Pass::PageAndEditors))
                 || self.picker.is_some(),
+            popup: self.popup.as_ref().filter(|_| editors),
         };
         if pass == Pass::CarriedCard {
             // The page under it stays put while it is carried: blurred once, not at each step.
@@ -4926,12 +5187,16 @@ impl AppWindowHandler for CalendarApp {
             }
             // The mouse's side buttons turn the calendar's page, as in a browser.
             AppWindowEvent::MouseDown { button: 3, .. }
-                if self.editor.is_none() && self.section == Section::Calendar =>
+                if !self.popup_is_open()
+                    && self.editor.is_none()
+                    && self.section == Section::Calendar =>
             {
                 self.turn(-1);
             }
             AppWindowEvent::MouseDown { button: 4, .. }
-                if self.editor.is_none() && self.section == Section::Calendar =>
+                if !self.popup_is_open()
+                    && self.editor.is_none()
+                    && self.section == Section::Calendar =>
             {
                 self.turn(1);
             }
@@ -4972,12 +5237,17 @@ impl AppWindowHandler for CalendarApp {
                 if focused {
                     self.refresh_today();
                 } else {
+                    self.popup = None;
                     window.release_pointer();
                     self.press_cancelled();
                 }
                 self.set_focused(focused);
                 // Focus rings and the caret show only in the active window.
-                if self.state.keyboard_focus.is_some() || self.editor.is_some() {
+                if self.state.keyboard_focus.is_some()
+                    || self.editor.is_some()
+                    || self.alarm_editor.is_some()
+                    || self.picker.is_some()
+                {
                     self.damage = Damage::Full;
                 }
             }
@@ -5396,12 +5666,19 @@ mod tests {
         settle(&mut app);
         assert!(!app.needs_frame(false), "and stops");
 
-        // The chooser's two ends step back and forth.
+        // The Repeat chooser opens a pop-up list; select Day, then go back to Never.
         let card = app.layout.editor.clone().unwrap();
         let repeat = card.field(EditorField::Repeat).unwrap();
-        click(&mut app, (repeat.right() - 6.0, repeat.center_y()));
+        click(&mut app, center(repeat));
+        assert!(app.popup_is_open());
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::ENTER, NO_MODS);
+        assert!(!app.popup_is_open());
         assert_eq!(app.editor.as_ref().unwrap().editor.repeat, RepeatUnit::Day);
-        click(&mut app, (repeat.x + 6.0, repeat.center_y()));
+        app.key(vk::SPACE, NO_MODS);
+        assert!(app.popup_is_open());
+        app.key(vk::HOME, NO_MODS);
+        app.key(vk::ENTER, NO_MODS);
         assert_eq!(
             app.editor.as_ref().unwrap().editor.repeat,
             RepeatUnit::Never
@@ -5784,11 +6061,14 @@ mod tests {
             let at = center(card.field(AlarmField::Day(day)).unwrap());
             click(&mut app, at);
         }
-        // The sound's two ends step it; the snooze switch slides and stops.
+        // The sound chooser opens a pop-up list; pick the second sound via keyboard.
         let sound = card.field(AlarmField::Sound).unwrap();
-        click(&mut app, (sound.right() - 6.0, sound.center_y()));
-        click(&mut app, (sound.right() - 6.0, sound.center_y()));
-        click(&mut app, (sound.x + 6.0, sound.center_y()));
+        click(&mut app, center(sound));
+        assert!(app.popup_is_open());
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::ENTER, NO_MODS);
+        assert!(!app.popup_is_open());
+        assert_eq!(app.alarm_editor.as_ref().unwrap().sound, 2);
         let snooze = center(card.field(AlarmField::Snooze).unwrap());
         app.pointer_moved(snooze.0, snooze.1, NO_MODS);
         assert!(app.pressed(snooze.0, snooze.1, NO_MODS, false).capture);
@@ -7008,7 +7288,7 @@ mod tests {
             ),
             (
                 |app| app.new_event_at(Date::new(2026, 12, 16).at(14, 0)),
-                |app| app.layout.editor.as_ref()?.field(EditorField::Repeat),
+                |app| app.layout.editor.as_ref()?.field(EditorField::Save),
                 false,
             ),
         ];
