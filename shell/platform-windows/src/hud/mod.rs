@@ -547,7 +547,12 @@ impl HudWindow {
             HudGlass::Plain(_) => GlassText::of_theme(&look.theme),
         };
         let dark = text.light;
-        let accent = xrgb_to_rgb(look.appearance.accent.rgb());
+        let accent_argb = if look.appearance.accent == shell_core::AccentColor::Multicolor {
+            if dark { 0xFF_0A84FF } else { 0xFF_007AFF }
+        } else {
+            look.appearance.accent.rgb()
+        };
+        let accent = xrgb_to_rgb(accent_argb);
         match state.kind() {
             SystemHudKind::MediaTrack => paint_media_hud_overlay(
                 &mut self.overlay,

@@ -216,7 +216,7 @@ pub fn query_system_info(display_rect: ScreenRect, dpi_scale: f32, gpu_active: b
     SystemInfoSnapshot {
         version: env!("CARGO_PKG_VERSION"),
         os_name,
-        cpu_summary: format!("{cores} logical cores (x86_64)"),
+        cpu_summary: format!("{cores} logical cores ({})", std::env::consts::ARCH),
         ram_summary: if ram_gb > 0 {
             format!("{ram_gb} GB RAM")
         } else {
