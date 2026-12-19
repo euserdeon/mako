@@ -52,13 +52,25 @@ pub(super) enum EditorOutcome {
     Delete(DeleteScope),
 }
 
-const REPEAT_UNITS: [RepeatUnit; 5] = [
+pub(super) const REPEAT_UNITS: [RepeatUnit; 5] = [
     RepeatUnit::Never,
     RepeatUnit::Day,
     RepeatUnit::Week,
     RepeatUnit::Month,
     RepeatUnit::Year,
 ];
+
+/// Alert choices offered by the editor's pop-up list; includes `current` when the stored event
+/// carries a custom lead time not present in `ALERT_CHOICES`.
+pub(super) fn alert_choices(current: Option<u32>) -> Vec<Option<u32>> {
+    let mut choices: Vec<Option<u32>> = ALERT_CHOICES.to_vec();
+    if let Some(minutes) = current
+        && !choices.contains(&Some(minutes))
+    {
+        choices.push(Some(minutes));
+    }
+    choices
+}
 const TITLE_LIMIT: usize = 120;
 const LINE_LIMIT: usize = 200;
 /// What an arrow key or a wheel notch moves a time by, in minutes.
@@ -188,6 +200,11 @@ impl Editor {
             .set_text(&format_date(self.end.date, self.lang));
         self.end_time
             .set_text(&format_time(self.end.time, self.h24));
+    }
+
+    /// Calendars the event can be placed in, in sidebar order.
+    pub(super) fn calendars(&self) -> &[ItemId] {
+        &self.calendars
     }
 
     /// The text field behind `field`, when it is one.
