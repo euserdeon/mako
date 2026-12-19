@@ -15,7 +15,11 @@ use finder_core::{
     unix_secs_to_local_datetime,
 };
 use finder_render::MacIconAtlas;
+use finder_render::quick_look::{
+    MAX_PREVIEW_TEXT_BYTES, PREVIEW_MAX_LINES, PREVIEW_READ_LIMIT, fit_bitmap_in_rect,
+};
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
+use mako_ui::geom::inset_rect;
 use mako_ui::sdf::segment;
 use mako_ui::{Canvas, ClipRect, FontFace, RectF, TextEngine, ThemeTokens};
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
@@ -38,7 +42,6 @@ const ARG: &str = "--quick-look";
 const BAR: f32 = 44.0;
 const PAD: f32 = 12.0;
 const LINE: f32 = 17.0;
-const MOST_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Opens the window for `paths`.
 pub(super) fn show(paths: &[PathBuf]) {
@@ -181,7 +184,7 @@ impl Painter {
         match &view.seen {
             Seen::Nothing => {}
             Seen::Picture(picture) => {
-                canvas.blit_bitmap(picture, fitted(picture, inset(space, PAD * s)), 1.0);
+                canvas.blit_bitmap(picture, fit_bitmap_in_rect(picture, inset_rect(space, PAD * s)), 1.0);
             }
             Seen::Page {
                 picture,
@@ -190,7 +193,7 @@ impl Painter {
             } => {
                 let foot = 26.0 * s;
                 let paper = RectF::new(space.x, space.y, space.width, space.height - foot);
-                let sheet = fitted(picture, inset(paper, PAD * s));
+                let sheet = fit_bitmap_in_rect(picture, inset_rect(paper, PAD * s));
                 canvas.draw_rounded_shadow(sheet, 2.0 * s, 10.0 * s, 2.0 * s, 0x40_000000);
                 canvas.fill_rect(sheet, 0xFF_FFFFFF);
                 canvas.blit_bitmap(picture, sheet, 1.0);
@@ -277,28 +280,6 @@ impl Painter {
     }
 }
 
-fn inset(rect: RectF, by: f32) -> RectF {
-    RectF::new(
-        rect.x + by,
-        rect.y + by,
-        (rect.width - by * 2.0).max(1.0),
-        (rect.height - by * 2.0).max(1.0),
-    )
-}
-
-/// `picture` in the middle of `room`, whole, and never larger than it is.
-fn fitted(picture: &IconBitmap, room: RectF) -> RectF {
-    let (w, h) = (picture.width.max(1) as f32, picture.height.max(1) as f32);
-    let share = (room.width / w).min(room.height / h).min(1.0);
-    let (w, h) = ((w * share).round(), (h * share).round());
-    RectF::new(
-        (room.center_x() - w * 0.5).round(),
-        (room.center_y() - h * 0.5).round(),
-        w,
-        h,
-    )
-}
-
 fn unix_secs(at: Option<SystemTime>) -> i64 {
     at.and_then(|at| at.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs() as i64)
@@ -350,8 +331,8 @@ fn look(entry: &FileEntry, page: u32, most: (u32, u32)) -> Seen {
     }
     if !entry.is_dir
         && entry.kind.is_previewable_text(&entry.extension)
-        && entry.size_bytes <= MOST_TEXT_BYTES
-        && let Ok((lines, _)) = files.load_text_preview(&entry.path, 256 * 1024, 4_000)
+        && entry.size_bytes <= MAX_PREVIEW_TEXT_BYTES
+        && let Ok((lines, _)) = files.load_text_preview(&entry.path, PREVIEW_READ_LIMIT, PREVIEW_MAX_LINES)
     {
         return Seen::Text(lines);
     }
@@ -407,6 +388,21 @@ struct QuickLook {
 }
 
 impl QuickLook {
+    /// Resolves only the default program on a worker (avoids re-decoding the initial preview).
+    fn lookup_program(&mut self) {
+        let turn = self.turn;
+        let (tell, wake) = (self.tell.clone(), self.wake);
+        let path = self.view.entry.path.clone();
+        let _ = std::thread::Builder::new()
+            .name("mako-quick-look-prog".into())
+            .spawn(move || {
+                let program = shell_open::programs(&path).into_iter().next();
+                if tell.send(Found(turn, Seen::Nothing, program)).is_ok() {
+                    wake.wake();
+                }
+            });
+    }
+
     /// Reads the file on a worker, which wakes the window when it is done.
     fn look_at(&mut self, page: u32) {
         self.turn += 1;
@@ -561,7 +557,9 @@ impl AppWindowHandler for QuickLook {
             AppWindowEvent::WorkerWake => {
                 while let Ok(Found(turn, seen, program)) = self.found.try_recv() {
                     if turn == self.turn {
-                        self.view.seen = seen;
+                        if !matches!(seen, Seen::Nothing) {
+                            self.view.seen = seen;
+                        }
                         self.view.program = program;
                     }
                 }
@@ -664,8 +662,8 @@ pub(super) fn run(args: &[OsString]) -> bool {
     };
     app.draw(&mut window);
     window.focus_and_restore();
-    // Which program opens it is asked for once the window is there.
-    app.look_at(0);
+    // Which program opens it is asked for once the window is there (without re-decoding).
+    app.lookup_program();
     window.run_event_loop(&mut app);
     true
 }
@@ -696,9 +694,9 @@ mod tests {
     #[test]
     fn a_picture_is_shown_whole_and_never_larger_than_it_is() {
         let room = RectF::new(0.0, 0.0, 400.0, 300.0);
-        let small = fitted(&IconBitmap::new(40, 20, vec![0; 800]), room);
+        let small = fit_bitmap_in_rect(&IconBitmap::new(40, 20, vec![0; 800]), room);
         assert_eq!((small.width, small.height), (40.0, 20.0));
-        let wide = fitted(&IconBitmap::new(800, 100, vec![0; 80_000]), room);
+        let wide = fit_bitmap_in_rect(&IconBitmap::new(800, 100, vec![0; 80_000]), room);
         assert_eq!((wide.width, wide.height), (400.0, 50.0));
         assert_eq!(wide.center_y(), 150.0);
     }
