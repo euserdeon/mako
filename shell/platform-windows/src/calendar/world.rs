@@ -23,6 +23,8 @@ pub(super) enum WorldHit {
     Remove(ItemId),
     /// The city picker's search field.
     Search,
+    /// The clear (`×`) button inside the city picker's search field.
+    SearchClear,
     /// A city the search found, by its place among them.
     Result(usize),
     /// The picker's card, between its parts.
@@ -96,6 +98,11 @@ impl CityPicker {
             scroll: 0.0,
             lang,
         }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.query.set_text("");
+        self.search();
     }
 
     fn search(&mut self) {
@@ -193,6 +200,8 @@ pub(super) struct PickerLayout {
     pub card: RectF,
     pub heading: RectF,
     pub search: RectF,
+    /// Clear (`×`) button inside `search` when the query is non-empty (matches `draw_search_field`).
+    pub search_clear: Option<RectF>,
     /// Where the results scroll.
     pub list: RectF,
     /// Each result on show (by its place among them) and where it is.
@@ -214,6 +223,7 @@ impl FloatingCard for PickerLayout {
                 &mut self.list,
             ]
             .into_iter()
+            .chain(&mut self.search_clear)
             .chain(self.rows.iter_mut().map(|(_, rect)| rect)),
             dx,
             dy,
@@ -222,15 +232,13 @@ impl FloatingCard for PickerLayout {
 }
 
 impl PickerLayout {
-    /// Where the search field draws its text: after its magnifier.
+    /// Where the search field draws its text (matches `mako_ui::widgets::text_field::draw_search_field`).
     pub fn search_text(&self, s: f32) -> RectF {
         let x = self.search.x + (24.0 * s).round();
-        RectF::new(
-            x,
-            self.search.y,
-            (self.search.right() - (6.0 * s).round() - x).max(1.0),
-            self.search.height,
-        )
+        let right = self
+            .search_clear
+            .map_or(self.search.right() - 8.0 * s, |clear| clear.x - 2.0 * s);
+        RectF::new(x, self.search.y, (right - x).max(4.0), self.search.height)
     }
 
     pub fn row(&self, index: usize) -> Option<RectF> {
@@ -334,6 +342,11 @@ impl WorldLayout {
             if !card.card.contains(x, y) {
                 return None;
             }
+            if let Some(clear) = card.search_clear
+                && clear.contains(x, y)
+            {
+                return Some(WorldHit::SearchClear);
+            }
             if card.search.contains(x, y) {
                 return Some(WorldHit::Search);
             }
@@ -364,6 +377,7 @@ impl WorldLayout {
             WorldHit::Row(id) => self.row(id).map(|row| row.rect),
             WorldHit::Remove(id) => self.row(id).map(|row| row.remove),
             WorldHit::Search => self.picker.as_ref().map(|card| card.search),
+            WorldHit::SearchClear => self.picker.as_ref().and_then(|card| card.search_clear),
             WorldHit::Result(index) => self.picker.as_ref()?.row(index),
             WorldHit::Card => self.picker.as_ref().map(|card| card.card),
         }
@@ -422,10 +436,21 @@ fn picker_layout(picker: &CityPicker, pane: RectF, scale: f32) -> PickerLayout {
             )
         })
         .collect();
+    let search = px(RectF::new(x + 16.0, y + 46.0, CARD_W - 32.0, 32.0));
+    let search_clear = (!picker.query.is_empty()).then(|| {
+        let side = (search.height - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
+        RectF::new(
+            (search.right() - side - 4.0 * s).round(),
+            (search.center_y() - side * 0.5).round(),
+            side,
+            side,
+        )
+    });
     PickerLayout {
         card: px(RectF::new(x, y, CARD_W, height)),
         heading: px(RectF::new(x + 16.0, y + 12.0, CARD_W - 32.0, 24.0)),
-        search: px(RectF::new(x + 16.0, y + 46.0, CARD_W - 32.0, 32.0)),
+        search,
+        search_clear,
         list: px(list),
         rows,
         max_scroll,

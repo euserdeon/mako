@@ -7,11 +7,10 @@ use std::f32::consts::TAU;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, with_alpha};
 use mako_ui::geom::inflate;
-use mako_ui::icons::{ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::sdf::segment;
 use mako_ui::text::FontFace;
 use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::text_field::FieldStyle;
+use mako_ui::widgets::text_field::{FieldStyle, SearchFieldLook, draw_search_field};
 use shell_core::calendar::cities::find_city;
 use shell_core::calendar::clocks::{
     format_countdown, format_duration, format_offset, format_stopwatch,
@@ -27,7 +26,9 @@ use super::super::timers::{
     ComposerField, ComposerLayout, PRESETS, RING_WIDTH, TimerAction, TimerHit, TimerRow, actions,
 };
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
-use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today_red, visible};
+use super::{
+    Scene, View, card_shadow, card_tint, card_veil, drop_shadow, focus_ring, section_tile, visible,
+};
 use mako_ui::widgets::button::{ButtonMotion, ButtonTone};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 
@@ -44,19 +45,11 @@ enum Tone {
     Plain,
 }
 
-const fn green(dark: bool) -> u32 {
-    if dark { 0xFF_30D158 } else { 0xFF_34C759 }
-}
-
-const fn orange(dark: bool) -> u32 {
-    if dark { 0xFF_FF9F0A } else { 0xFF_FF9500 }
-}
-
-fn tone_color(tone: Tone, dark: bool) -> Option<u32> {
+fn tone_color(tone: Tone, palette: &Palette) -> Option<u32> {
     match tone {
-        Tone::Go => Some(green(dark)),
-        Tone::Hold => Some(orange(dark)),
-        Tone::Stop => Some(today_red(dark)),
+        Tone::Go => Some(palette.success),
+        Tone::Hold => Some(palette.warning),
+        Tone::Stop => Some(palette.destructive),
         Tone::Plain => None,
     }
 }
@@ -190,7 +183,7 @@ fn draw_dial(canvas: &mut Canvas<'_>, rect: RectF, time: TimeOfDay, palette: &Pa
         1.6 * s,
         ink,
     );
-    canvas.fill_circle(cx, cy, 2.4 * s, orange(night));
+    canvas.fill_circle(cx, cy, 2.4 * s, Palette::new(night).warning);
 }
 
 impl Scene {
@@ -256,7 +249,7 @@ impl Scene {
     /// A card of the list: shadow, fill, a wash under the pointer, rim and focus ring. One that
     /// does something (`hit`) rises a little under the pointer, its shadow growing, and settles
     /// when pressed, on springs.
-    fn draw_card(
+    pub(super) fn draw_card(
         &mut self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
@@ -312,7 +305,7 @@ impl Scene {
         } else {
             (rect.height * 0.5).round()
         };
-        let color = tone_color(tone, dark);
+        let color = tone_color(tone, palette);
         let drawn = self.glass_button(
             canvas,
             rect,
@@ -415,7 +408,13 @@ impl Scene {
                 },
             );
             if field == ComposerField::Duration && composer.invalid {
-                focus_ring(canvas, rect, radius, with_alpha(today_red(dark), 0.85), s);
+                focus_ring(
+                    canvas,
+                    rect,
+                    radius,
+                    with_alpha(palette.destructive, 0.85),
+                    s,
+                );
             } else if focused {
                 focus_ring(canvas, rect, radius, with_alpha(palette.blue, 0.8), s);
             }
@@ -482,10 +481,10 @@ impl Scene {
 
         // The ring: what is left of it, coloured by what the timer is doing.
         let color = match timer.state {
-            _ if finished => today_red(dark),
-            TimerState::Running { .. } => green(dark),
-            TimerState::Paused { .. } => orange(dark),
-            TimerState::Idle => with_alpha(green(dark), 0.55),
+            _ if finished => palette.destructive,
+            TimerState::Running { .. } => palette.success,
+            TimerState::Paused { .. } => palette.warning,
+            TimerState::Idle => with_alpha(palette.success, 0.55),
         };
         let width = (RING_WIDTH * s).round();
         let center = (row.ring.center_x(), row.ring.center_y());
@@ -503,7 +502,7 @@ impl Scene {
         );
 
         let ink = match timer.state {
-            _ if finished => today_red(dark),
+            _ if finished => palette.destructive,
             TimerState::Idle => with_alpha(palette.primary, 0.62),
             _ => palette.primary,
         };
@@ -538,7 +537,7 @@ impl Scene {
             FontFace::Regular,
             size,
             if finished {
-                today_red(dark)
+                palette.destructive
             } else {
                 palette.secondary
             },
@@ -627,7 +626,6 @@ impl Scene {
         let Some(page) = layout.stopwatch.as_ref() else {
             return;
         };
-        let dark = view.state.dark();
         let strings = view.strings;
         let stopwatch = &view.data.stopwatch;
         let now = view.clocks.now_ms;
@@ -706,8 +704,8 @@ impl Scene {
                     (laps, extremes)
                 });
                 let color = match *extremes {
-                    Some((best, _)) if best == index => green(dark),
-                    Some((_, worst)) if worst == index => today_red(dark),
+                    Some((best, _)) if best == index => palette.success,
+                    Some((_, worst)) if worst == index => palette.destructive,
                     _ => palette.primary,
                 };
                 (laps.get(index).copied().unwrap_or(0), color)
@@ -921,7 +919,7 @@ impl Scene {
             // A drop of clear glass that turns red as the pointer comes onto it.
             let rect = row.remove;
             let dark = view.state.dark();
-            let red = today_red(dark);
+            let red = palette.destructive;
             let toward = view.motion(remove).hover.clamp(0.0, 1.0);
             let drawn = self.glass_button(
                 canvas,
@@ -963,23 +961,8 @@ impl Scene {
         let dark = state.dark();
         let strings = view.strings;
         let radius = (18.0 * s).round();
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            48.0 * s,
-            16.0 * s,
-            if dark { 0x58_000000 } else { 0x2A_000000 },
-        );
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            7.0 * s,
-            1.5 * s,
-            if dark { 0x40_000000 } else { 0x1C_000000 },
-        );
-        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        card_shadow(canvas, card.card, radius, s, dark, true, 1.0);
+        let tint = card_tint(palette);
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         canvas.stroke_rounded_rect_specular(
@@ -999,39 +982,22 @@ impl Scene {
             palette.primary,
         );
 
-        // The search field: always the one with the caret while the card is open.
-        let search = card.search;
-        let field_radius = (8.0 * s).round();
-        canvas.fill_rounded_rect(
-            search,
-            field_radius,
-            with_alpha(palette.primary, if dark { 0.12 } else { 0.07 }),
-        );
-        focus_ring(
+        // The search field: unified Golden Gate capsule with caret, magnifier, and clear button.
+        let _ = draw_search_field(
             canvas,
-            search,
-            field_radius,
-            with_alpha(palette.blue, 0.8),
-            s,
-        );
-        let icon = (12.0 * s).round();
-        blit_toolbar_icon(
-            canvas,
-            &mut self.icons,
-            ToolbarIconKind::Search,
-            icon as u32,
-            search.x + (8.0 * s).round() + icon * 0.5,
-            search.center_y(),
-            with_alpha(palette.primary, 0.55),
-        );
-        let style = Self::clock_field_style(false, palette, s);
-        picker.query.draw(
             &mut self.text,
-            canvas,
-            card.search_text(s),
-            &style,
-            state.focused,
+            &mut self.icons,
+            card.search,
+            &picker.query,
             strings.search_city,
+            SearchFieldLook {
+                focused: state.focused,
+                clear_hovered: view.hovered(Hit::World(WorldHit::SearchClear)),
+                clear_pressed: view.pressed(Hit::World(WorldHit::SearchClear)),
+                dimmed: false,
+            },
+            palette,
+            s,
         );
 
         let mut list = canvas.with_clip(RenderClip::from_rect_f(card.list));

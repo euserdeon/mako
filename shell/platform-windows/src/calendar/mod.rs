@@ -46,10 +46,13 @@ use mako_ui::motion::{SmoothScroller, spring_step as spring};
 use mako_ui::widgets::chrome::NavButton;
 use mako_ui::widgets::switch;
 
+use mako_ui::text::FontFace;
+use mako_ui::tokens::Typography;
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::glide::RectGlide;
 use mako_ui::widgets::popup::{PopupList, Release as PopupRelease};
 use mako_ui::widgets::segmented::PillGlide;
+use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::alerts::ALARM_SOUNDS;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::wallpaper::WallpaperProbe;
@@ -1598,8 +1601,8 @@ impl CalendarApp {
     fn begin_pop(&mut self, card: RectF, opening: bool) {
         let dark = self.state.dark();
         let s = self.layout.scale;
-        let alarm = self.section == Section::Alarms;
-        let radius = (if alarm { 18.0 } else { 16.0 } * s).round();
+        let sheet = matches!(self.section, Section::Alarms | Section::WorldClock);
+        let radius = (if sheet { 18.0 } else { 16.0 } * s).round();
         let mut pop = match self.card_pop.take() {
             Some(mut pop) if !opening && !pop.pixels.is_empty() => {
                 pop.closing_size = pop.size();
@@ -1608,7 +1611,7 @@ impl CalendarApp {
             }
             _ => {
                 let mut pop = CardPop::new(card, radius, opening);
-                (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
+                (pop.alarm, pop.dark, pop.scale) = (sheet, dark, s);
                 if !opening {
                     // The card as it is on screen now.
                     let (w, h, _) = self.size;
@@ -1620,11 +1623,11 @@ impl CalendarApp {
                 pop
             }
         };
-        pop.veil = alarm.then_some(card_veil(dark));
-        (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
+        pop.veil = sheet.then_some(card_veil(dark));
+        (pop.alarm, pop.dark, pop.scale) = (sheet, dark, s);
         let bounds = pop.bounds(s);
         self.card_pop = Some(pop);
-        if alarm {
+        if sheet {
             self.damage.mark(Damage::Pane);
         } else {
             self.damage_area(bounds);
@@ -3028,6 +3031,14 @@ impl CalendarApp {
     fn world_activate(&mut self, hit: WorldHit) {
         match hit {
             WorldHit::Remove(id) => self.remove_city(id),
+            WorldHit::SearchClear => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.clear();
+                    self.jump_scroll(ScrollKind::Picker, 0.0);
+                    self.update_layout();
+                    self.damage.mark(Damage::Pane);
+                }
+            }
             WorldHit::Result(index) => {
                 let city = self
                     .picker
@@ -3049,20 +3060,30 @@ impl CalendarApp {
         self.press = None;
         self.update_layout();
         self.damage = Damage::Full;
+        if let Some(card) = self.open_card() {
+            self.begin_pop(card, true);
+        }
     }
 
     fn close_picker(&mut self) {
+        let Some(card) = self.open_card().filter(|_| self.picker.is_some()) else {
+            return;
+        };
         self.drop_card();
-        if self.picker.take().is_some() {
-            self.press = None;
-            self.update_layout();
-            self.damage = Damage::Full;
-        }
+        self.begin_pop(card, false);
+        self.picker = None;
+        self.press = None;
+        self.update_layout();
+        self.damage = Damage::Full;
     }
 
     /// Puts `city` on the world clock (a city already on it is only shown) and closes the
     /// picker; with `keyboard`, the city's card takes the keyboard.
     fn add_city(&mut self, city: &'static City, keyboard: bool) {
+        if let Some(card) = self.open_card().filter(|_| self.picker.is_some()) {
+            self.drop_card();
+            self.begin_pop(card, false);
+        }
         let known = self
             .data
             .world_clocks
@@ -3081,7 +3102,6 @@ impl CalendarApp {
         if known.is_none() {
             self.save();
         }
-        self.drop_card();
         self.picker = None;
         self.press = None;
         self.update_layout();
@@ -3158,11 +3178,19 @@ impl CalendarApp {
         Some(text.index_at(self.scene.text(), rect, x, &style))
     }
 
-    /// The character of the city picker's search nearest to `x`.
+    /// The character of the city picker's search nearest to `x` (matches `draw_search_field`).
     fn search_index(&mut self, x: f32) -> Option<usize> {
         let s = self.layout.scale;
         let rect = self.layout.world.as_ref()?.picker.as_ref()?.search_text(s);
-        let style = Scene::clock_field_style(false, &Scene::palette(&self.state), s);
+        let palette = Scene::palette(&self.state);
+        let style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: (Typography::CAPTION * s).round(),
+            text: palette.primary,
+            placeholder: palette.primary,
+            selection: palette.blue,
+            caret: palette.blue,
+        };
         let text = &self.picker.as_ref()?.query;
         Some(text.index_at(self.scene.text(), rect, x, &style))
     }
@@ -3466,7 +3494,7 @@ impl CalendarApp {
                     self.search_pressed(x, mods, double);
                     ask.capture = true;
                 }
-                Some(target @ Hit::World(WorldHit::Result(_))) => {
+                Some(target @ Hit::World(WorldHit::Result(_) | WorldHit::SearchClear)) => {
                     self.state.pressed = Some(target);
                     self.press = Some(Press::Control(target));
                     self.damage.mark(Damage::Pane);
@@ -5204,9 +5232,8 @@ impl CalendarApp {
                 picker: self.picker.as_ref().filter(|_| editors),
             },
             // A card on its way brings its own veil.
-            veil: (self.alarm_editor.is_some()
-                && (self.card_pop.is_none() || pass == Pass::PageAndEditors))
-                || self.picker.is_some(),
+            veil: (self.alarm_editor.is_some() || self.picker.is_some())
+                && (self.card_pop.is_none() || pass == Pass::PageAndEditors),
             popup: self.popup.as_ref().filter(|_| editors),
             scroll: self.scrollers.view(),
         };

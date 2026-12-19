@@ -294,9 +294,9 @@ pub(super) fn animates(hit: Hit) -> bool {
     }
 }
 
-/// Today's marker, as on every calendar: red, whatever the accent colour.
-const fn today_red(dark: bool) -> u32 {
-    if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
+/// Frosted glass tint shared by all three floating cards (event editor, alarm editor, city picker).
+fn card_tint(palette: &Palette) -> u32 {
+    with_alpha(palette.popup_tint, if palette.dark { 0.84 } else { 0.87 })
 }
 
 /// A sidebar section's tile: its glyph and colour.
@@ -817,7 +817,6 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        let dark = view.state.dark();
         for &(date, cell) in &mini.days {
             let rect = shifted(cell, dx);
             let in_month = date.month == mini.month.month && date.year == mini.month.year;
@@ -827,9 +826,14 @@ impl Scene {
             let radius = (rect.width.min(rect.height) * 0.5 - s).floor();
             if today {
                 if selected {
-                    canvas.fill_circle(cx, cy, radius + 2.0 * s, with_alpha(today_red(dark), 0.3));
+                    canvas.fill_circle(
+                        cx,
+                        cy,
+                        radius + 2.0 * s,
+                        with_alpha(palette.destructive, 0.3),
+                    );
                 }
-                canvas.fill_circle(cx, cy, radius, today_red(dark));
+                canvas.fill_circle(cx, cy, radius, palette.destructive);
             } else if selected {
                 if !(live && view.mini_selection.is_some()) {
                     canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
@@ -1353,7 +1357,7 @@ impl Scene {
                     number.center_x(),
                     number.center_y(),
                     badge * 0.5,
-                    today_red(dark),
+                    palette.destructive,
                 );
             }
             self.text.draw_text_centered(
@@ -1736,7 +1740,7 @@ impl Scene {
                 FontFace::Regular,
                 size,
                 if today {
-                    today_red(dark)
+                    palette.destructive
                 } else {
                     with_alpha(palette.secondary, if weekend { 0.6 } else { 0.9 })
                 },
@@ -1744,7 +1748,7 @@ impl Scene {
             let center = (x + name_w + gap + number_w * 0.5).round();
             let cy = rect.center_y().round();
             if today {
-                canvas.fill_circle(center, cy, badge * 0.5, today_red(dark));
+                canvas.fill_circle(center, cy, badge * 0.5, palette.destructive);
             } else if selected {
                 canvas.fill_circle(
                     center,
@@ -1845,7 +1849,7 @@ impl Scene {
                 text_rect(y),
                 FontFace::Semibold,
                 size,
-                today_red(state.dark()),
+                palette.destructive,
             );
         }
     }
@@ -2065,7 +2069,7 @@ impl Scene {
             .iter()
             .find(|&&(date, _)| date == state.today)
         {
-            let red = today_red(dark);
+            let red = palette.destructive;
             let y = timeline.y_of(state.now.minutes() as f32).round();
             let thick = (1.5 * s).round().max(1.0);
             if week {
@@ -2345,7 +2349,7 @@ impl Scene {
                 FontFace::Semibold,
                 title_size,
                 if current {
-                    today_red(dark)
+                    palette.destructive
                 } else if hovered {
                     palette.blue
                 } else {
@@ -2377,10 +2381,10 @@ impl Scene {
                             cx,
                             cy,
                             radius + 2.0 * s,
-                            with_alpha(today_red(dark), 0.3),
+                            with_alpha(palette.destructive, 0.3),
                         );
                     }
-                    canvas.fill_circle(cx, cy, radius, today_red(dark));
+                    canvas.fill_circle(cx, cy, radius, palette.destructive);
                 } else if selected {
                     canvas.fill_circle(
                         cx,
@@ -2450,7 +2454,7 @@ impl Scene {
             FontFace::Semibold,
             (15.0 * s).round(),
             if day == state.today {
-                today_red(state.dark())
+                palette.destructive
             } else {
                 palette.primary
             },
@@ -2648,7 +2652,7 @@ impl Scene {
         let radius = (16.0 * s).round();
         card_shadow(canvas, card.card, radius, s, dark, false, 1.0);
         // A thick pane of glass: the month shows through as blurred colour, never as text.
-        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        let tint = card_tint(palette);
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         glass_rim(
@@ -2952,32 +2956,7 @@ impl Scene {
         let active = alarm.is_active(view.runtime);
         let hit = Hit::Alarm(AlarmHit::Row(row.id));
         let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
-        let radius = (14.0 * s).round();
-        // Under the pointer the card rises a little (its shadow grows); pressed, it settles.
-        let motion = view.motion(hit);
-        let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
-        drop_shadow(
-            canvas,
-            row.rect,
-            radius,
-            (6.0 + 6.0 * lift) * s,
-            (1.0 + 2.0 * lift) * s,
-            with_alpha(palette.panel_shadow, 0.85 + 0.15 * lift),
-        );
-        canvas.fill_rounded_rect(row.rect, radius, palette.card);
-        let lit = 0.035 * motion.hover.clamp(0.0, 1.0) + 0.035 * motion.press.max(0.0);
-        if lit > 0.001 {
-            canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
-        }
-        canvas.stroke_rounded_rect_specular(
-            row.rect,
-            radius,
-            palette.card_rim,
-            palette.card_rim_low,
-        );
-        if view.focused(hit) {
-            focus_ring(canvas, row.rect, radius, with_alpha(palette.blue, 0.75), s);
-        }
+        self.draw_card(canvas, row.rect, Some(hit), view, palette, s);
 
         // An alarm that is off keeps its time, faded.
         let ink = if active {
@@ -3102,7 +3081,7 @@ impl Scene {
         let strings = view.strings;
         let radius = (18.0 * s).round();
         card_shadow(canvas, card.card, radius, s, dark, true, 1.0);
-        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        let tint = card_tint(palette);
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         glass_rim(
@@ -3736,7 +3715,7 @@ mod tests {
                 ScreenRect::new(0, 0, w as i32, h as i32),
             );
             let at = |x: f32, y: f32| frame[y as usize * w as usize + x as usize];
-            let red = today_red(dark) & 0xFF_FFFF;
+            let red = Palette::new(dark).destructive & 0xFF_FFFF;
             let reddish = |px: u32| {
                 let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
                 r > 0xC0 && g < 0x70 && b < 0x70
