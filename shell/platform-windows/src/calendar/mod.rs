@@ -8413,4 +8413,144 @@ mod tests {
         assert_eq!(app.scrollers.alarms.scrollbar_alpha, 0.0);
         assert!(!app.needs_frame(false));
     }
+
+    #[test]
+    fn popup_lists_support_calendar_dots_custom_alerts_type_ahead_and_cancel() {
+        let mut app = app_with(&[("Consulta", TODAY, 14)]);
+        app.data.events[0].reminders = vec![42];
+        app.refresh();
+        let event_id = app.data.events[0].id;
+        let second_cal = app.data.calendars[1].id;
+        app.open_event(event_id, TODAY.at(14, 0), TODAY);
+        app.card_pop = None;
+
+        // Custom reminder (42 min) stays visible in the dynamic Alert PopupList alongside presets.
+        let alert_btn = app.layout.editor.as_ref().unwrap().field(EditorField::Alert).unwrap();
+        let (items, checked) = scene::popup_items(
+            CalendarPopup::Alert,
+            &app.data,
+            app.editor.as_ref().map(|open| &open.editor),
+            None,
+            app.strings,
+        )
+        .unwrap();
+        assert_eq!(checked, Some(items.len() - 1));
+        assert_eq!(items.last().unwrap().label.as_ref(), "42 min");
+
+        // Open Alert via click, cancel with Escape leaving reminder unchanged.
+        click(&mut app, center(alert_btn));
+        assert!(app.popup_is_open());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(!app.popup_is_open());
+        assert_eq!(app.editor.as_ref().unwrap().editor.alert, Some(42));
+
+        // Calendar PopupList exposes color dots for every calendar and switches on Enter.
+        let (cal_items, cal_checked) = scene::popup_items(
+            CalendarPopup::Calendar,
+            &app.data,
+            app.editor.as_ref().map(|open| &open.editor),
+            None,
+            app.strings,
+        )
+        .unwrap();
+        assert_eq!(cal_checked, Some(0));
+        assert_eq!(cal_items.len(), app.data.calendars.len());
+        assert!(cal_items.iter().all(|item| item.dot.is_some()));
+
+        let cal_btn = app
+            .layout
+            .editor
+            .as_ref()
+            .unwrap()
+            .field(EditorField::Calendar)
+            .unwrap();
+        click(&mut app, center(cal_btn));
+        assert!(app.popup_is_open());
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::ENTER, NO_MODS);
+        assert_eq!(app.editor.as_ref().unwrap().editor.calendar, second_cal);
+
+        // Type-ahead jumps to matching Repeat entry.
+        let repeat_btn = app
+            .layout
+            .editor
+            .as_ref()
+            .unwrap()
+            .field(EditorField::Repeat)
+            .unwrap();
+        click(&mut app, center(repeat_btn));
+        app.typed('t'); // "Todo dia" in pt-BR
+        app.key(vk::ENTER, NO_MODS);
+        assert_eq!(app.editor.as_ref().unwrap().editor.repeat, RepeatUnit::Day);
+    }
+
+    #[test]
+    fn city_picker_search_clear_button_resets_query_and_scroll() {
+        let mut app = clock_app();
+        app.show_section(Section::WorldClock);
+        settle(&mut app);
+        app.open_picker();
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        settle(&mut app);
+        assert!(app.card_pop.is_none());
+
+        assert!(
+            app.layout
+                .world
+                .as_ref()
+                .unwrap()
+                .picker
+                .as_ref()
+                .unwrap()
+                .search_clear
+                .is_none()
+        );
+        type_text(&mut app, "a");
+        let list = app
+            .layout
+            .world
+            .as_ref()
+            .unwrap()
+            .picker
+            .as_ref()
+            .unwrap()
+            .list;
+        app.wheel(list.center_x(), list.center_y(), -2.0, false);
+        assert!(app.scrollers.picker.target() > 0.0);
+        let clear = app
+            .layout
+            .world
+            .as_ref()
+            .unwrap()
+            .picker
+            .as_ref()
+            .unwrap()
+            .search_clear
+            .expect("clear button visible with query");
+        click(&mut app, center(clear));
+        let picker = app.picker.as_ref().unwrap();
+        assert!(picker.query.is_empty());
+        assert_eq!(picker.scroll, 0.0);
+        assert_eq!(app.scrollers.picker.offset(), 0.0);
+        assert!(
+            app.layout
+                .world
+                .as_ref()
+                .unwrap()
+                .picker
+                .as_ref()
+                .unwrap()
+                .search_clear
+                .is_none()
+        );
+
+        // Closing via Escape animates CardPop and settles to 0% idle.
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.card_pop.is_some());
+        settle(&mut app);
+        assert!(app.card_pop.is_none());
+        assert!(!app.needs_frame(false));
+    }
 }
