@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::finder_strings;
 
 use crate::model::FileEntry;
@@ -192,9 +193,8 @@ pub struct BatchRenameState {
     pub mode: BatchRenameMode,
     pub position: BatchRenamePosition,
     pub active_field: BatchRenameField,
-    pub primary: String,
-    pub secondary: String,
-    pub cursor_char: usize,
+    pub primary_field: TextField,
+    pub secondary_field: TextField,
 }
 
 impl BatchRenameState {
@@ -215,10 +215,17 @@ impl BatchRenameState {
             mode: BatchRenameMode::ReplaceText,
             position: BatchRenamePosition::AfterName,
             active_field: BatchRenameField::Primary,
-            primary: String::new(),
-            secondary: String::new(),
-            cursor_char: 0,
+            primary_field: TextField::new("", 0),
+            secondary_field: TextField::new("", 0),
         })
+    }
+
+    pub fn primary(&self) -> &str {
+        self.primary_field.text()
+    }
+
+    pub fn secondary(&self) -> &str {
+        self.secondary_field.text()
     }
 
     pub fn set_mode(&mut self, mode: BatchRenameMode) {
@@ -227,10 +234,9 @@ impl BatchRenameState {
         }
         self.mode = mode;
         self.active_field = BatchRenameField::Primary;
-        if mode == BatchRenameMode::Format && self.secondary.trim().parse::<u32>().is_err() {
-            self.secondary = "1".to_string();
+        if mode == BatchRenameMode::Format && self.secondary().trim().parse::<u32>().is_err() {
+            self.secondary_field.set_text("1");
         }
-        self.cursor_char = self.primary.chars().count();
     }
 
     pub fn set_active_field(&mut self, field: BatchRenameField) {
@@ -238,7 +244,6 @@ impl BatchRenameState {
             return;
         }
         self.active_field = field;
-        self.cursor_char = self.active_text().chars().count();
     }
 
     pub fn toggle_field(&mut self) {
@@ -250,20 +255,19 @@ impl BatchRenameState {
             BatchRenameField::Primary => BatchRenameField::Secondary,
             BatchRenameField::Secondary => BatchRenameField::Primary,
         };
-        self.cursor_char = self.active_text().chars().count();
     }
 
     pub fn active_text(&self) -> &str {
         match self.active_field {
-            BatchRenameField::Primary => &self.primary,
-            BatchRenameField::Secondary => &self.secondary,
+            BatchRenameField::Primary => self.primary_field.text(),
+            BatchRenameField::Secondary => self.secondary_field.text(),
         }
     }
 
-    fn active_text_mut(&mut self) -> &mut String {
+    pub fn active_field_mut(&mut self) -> &mut TextField {
         match self.active_field {
-            BatchRenameField::Primary => &mut self.primary,
-            BatchRenameField::Secondary => &mut self.secondary,
+            BatchRenameField::Primary => &mut self.primary_field,
+            BatchRenameField::Secondary => &mut self.secondary_field,
         }
     }
 
@@ -277,60 +281,68 @@ impl BatchRenameState {
         if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
             return;
         }
-        let pos = self.cursor_char;
-        let buf = self.active_text_mut();
-        let mut chars: Vec<char> = buf.chars().collect();
-        let insert_at = pos.min(chars.len());
-        chars.insert(insert_at, ch);
-        *buf = chars.into_iter().collect();
-        self.cursor_char = insert_at + 1;
+        self.active_field_mut().char(ch);
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        let filtered: String = text
+            .chars()
+            .filter(|&ch| {
+                if ch.is_control() {
+                    return false;
+                }
+                if self.mode == BatchRenameMode::Format
+                    && self.active_field == BatchRenameField::Secondary
+                    && !ch.is_ascii_digit()
+                {
+                    return false;
+                }
+                !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+            .collect();
+        if !filtered.is_empty() {
+            self.active_field_mut().insert(&filtered);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.active_field_mut().select_all();
     }
 
     pub fn backspace(&mut self) {
-        if self.cursor_char == 0 {
-            return;
-        }
-        let pos = self.cursor_char;
-        let buf = self.active_text_mut();
-        let mut chars: Vec<char> = buf.chars().collect();
-        let idx = (pos - 1).min(chars.len().saturating_sub(1));
-        if idx < chars.len() {
-            chars.remove(idx);
-            *buf = chars.into_iter().collect();
-            self.cursor_char = idx;
-        }
+        self.active_field_mut().delete_back(false);
     }
 
     pub fn delete_forward(&mut self) {
-        let pos = self.cursor_char;
-        let buf = self.active_text_mut();
-        let mut chars: Vec<char> = buf.chars().collect();
-        if pos < chars.len() {
-            chars.remove(pos);
-            *buf = chars.into_iter().collect();
-        }
+        self.active_field_mut().delete_forward(false);
     }
 
     pub fn move_left(&mut self) {
-        self.cursor_char = self.cursor_char.saturating_sub(1);
+        let field = self.active_field_mut();
+        let cursor = field.cursor().saturating_sub(1);
+        field.move_to(cursor, false);
     }
 
     pub fn move_right(&mut self) {
-        let len = self.active_text().chars().count();
-        self.cursor_char = (self.cursor_char + 1).min(len);
+        let field = self.active_field_mut();
+        let cursor = (field.cursor() + 1).min(field.len());
+        field.move_to(cursor, false);
     }
 
     pub fn move_home(&mut self) {
-        self.cursor_char = 0;
+        self.active_field_mut().move_to(0, false);
     }
 
     pub fn move_end(&mut self) {
-        self.cursor_char = self.active_text().chars().count();
+        let field = self.active_field_mut();
+        field.move_to(field.len(), false);
     }
 
     /// Evaluates the rename plan across all selected items with collision and validity checks.
     pub fn plan(&self) -> BatchRenamePlan {
-        let start_num: u32 = self.secondary.trim().parse().unwrap_or(1);
+        let primary = self.primary();
+        let secondary = self.secondary();
+        let start_num: u32 = secondary.trim().parse().unwrap_or(1);
         let pad_width = if self.entries.len() >= 100 {
             3
         } else if self.entries.len() >= 10 {
@@ -348,19 +360,19 @@ impl BatchRenameState {
             let (stem, ext) = split_stem_ext(name, *is_dir);
             let next_name = match self.mode {
                 BatchRenameMode::ReplaceText => {
-                    if self.primary.is_empty() {
+                    if primary.is_empty() {
                         name.clone()
                     } else {
-                        name.replace(&self.primary, &self.secondary)
+                        name.replace(primary, secondary)
                     }
                 }
                 BatchRenameMode::AddText => match self.position {
-                    BatchRenamePosition::BeforeName => format!("{}{name}", self.primary),
-                    BatchRenamePosition::AfterName => format!("{stem}{}{ext}", self.primary),
+                    BatchRenamePosition::BeforeName => format!("{primary}{name}"),
+                    BatchRenamePosition::AfterName => format!("{stem}{primary}{ext}"),
                 },
                 BatchRenameMode::Format => {
                     let num = start_num.saturating_add(idx as u32);
-                    let prefix = self.primary.trim();
+                    let prefix = primary.trim();
                     if prefix.is_empty() {
                         name.clone()
                     } else if pad_width > 1 {
@@ -499,8 +511,8 @@ mod tests {
         let mut br = BatchRenameState::from_entries(&refs).expect("batch rename");
 
         // Replace Text
-        br.primary = "IMG_".to_string();
-        br.secondary = "Photo_".to_string();
+        br.primary_field.set_text("IMG_");
+        br.secondary_field.set_text("Photo_");
         let plan = br.plan();
         assert!(plan.can_apply());
         assert_eq!(plan.pairs[0].1, "Photo_01.png");
@@ -509,7 +521,7 @@ mod tests {
 
         // Add Text after stem preserves extension
         br.set_mode(BatchRenameMode::AddText);
-        br.primary = "_final".to_string();
+        br.primary_field.set_text("_final");
         br.position = BatchRenamePosition::AfterName;
         let plan = br.plan();
         assert_eq!(plan.pairs[0].1, "IMG_01_final.png");
@@ -517,8 +529,8 @@ mod tests {
 
         // Format mode numbers sequentially
         br.set_mode(BatchRenameMode::Format);
-        br.primary = "Vacation".to_string();
-        br.secondary = "10".to_string();
+        br.primary_field.set_text("Vacation");
+        br.secondary_field.set_text("10");
         let plan = br.plan();
         assert!(plan.can_apply());
         assert_eq!(plan.pairs[0].1, "Vacation 10.png");
@@ -526,8 +538,8 @@ mod tests {
 
         // Conflict detection when two items map to the same name
         br.set_mode(BatchRenameMode::ReplaceText);
-        br.primary = "01".to_string();
-        br.secondary = "02".to_string();
+        br.primary_field.set_text("01");
+        br.secondary_field.set_text("02");
         let conflict = br.plan();
         assert!(conflict.has_conflict);
         assert!(!conflict.can_apply());

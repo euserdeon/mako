@@ -138,8 +138,8 @@ fn a_double_click_opens_and_a_slow_second_one_renames() {
     assert!(click(&mut ui, name, PLAIN).contains(&Effect::RenameSoon));
     ui.rename_due();
     let state = &ui.renaming.as_ref().expect("editing").state;
-    assert_eq!(state.buffer, "a.txt");
-    assert_eq!(state.selection_chars, Some((0, 1)), "not the extension");
+    assert_eq!(state.field.text(), "a.txt");
+    assert_eq!(state.field.selection(), Some((0, 1)), "not the extension");
     ui.letter('z', 0);
     ui.letter(':', 0);
     assert_eq!(
@@ -574,7 +574,7 @@ fn a_name_is_edited_with_the_pointer_and_the_clipboard_too() {
     let end = (field.right() - 3.0, field.center_y());
     ui.pointer_down(display, end, PLAIN, 1);
     let state = &ui.renaming.as_ref().expect("still editing").state;
-    assert_eq!((state.cursor_char, state.selection_chars), (5, None));
+    assert_eq!((state.field.cursor(), state.field.selection()), (5, None));
     ui.pointer_down(display, end, PLAIN, 2);
     assert_eq!(
         ui.key(Key::Letter('x'), CTRL),
