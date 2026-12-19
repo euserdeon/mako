@@ -29,6 +29,7 @@ use super::super::timers::{
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
 use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today_red, visible};
 use mako_ui::widgets::button::{ButtonMotion, ButtonTone};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 
 /// What a button's colour says.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -367,6 +368,18 @@ impl Scene {
             if visible(&clipped, inflate(row.rect, 4.0 * s)) {
                 self.draw_timer_row(&mut clipped, row, view, palette, s);
             }
+        }
+        if timers.max_scroll > 0.5 && view.scroll.timers_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                canvas,
+                timers.area,
+                view.scroll.timers * s,
+                timers.max_scroll * s,
+                view.scroll.timers_alpha,
+                false,
+                palette,
+                s,
+            );
         }
     }
 
@@ -731,6 +744,18 @@ impl Scene {
                 line,
             );
         }
+        if page.max_scroll > 0.5 && view.scroll.laps_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut list,
+                page.laps,
+                view.scroll.laps * s,
+                page.max_scroll * s,
+                view.scroll.laps_alpha,
+                false,
+                palette,
+                s,
+            );
+        }
     }
 
     pub(super) fn draw_world(
@@ -765,6 +790,18 @@ impl Scene {
                 {
                     self.draw_city_row(&mut clipped, row, city, now, view, palette, s);
                 }
+            }
+            if world.max_scroll > 0.5 && view.scroll.world_alpha > 0.01 {
+                draw_overlay_scrollbar(
+                    canvas,
+                    world.area,
+                    view.scroll.world * s,
+                    world.max_scroll * s,
+                    view.scroll.world_alpha,
+                    false,
+                    palette,
+                    s,
+                );
             }
         }
         if view.veil {
@@ -1066,6 +1103,18 @@ impl Scene {
                     sub,
                 );
             }
+        }
+        if card.max_scroll > 0.5 && view.scroll.picker_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut list,
+                card.list,
+                picker.scroll * s,
+                card.max_scroll * s,
+                view.scroll.picker_alpha,
+                false,
+                palette,
+                s,
+            );
         }
     }
 }

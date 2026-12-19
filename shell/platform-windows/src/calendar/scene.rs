@@ -33,6 +33,7 @@ use mako_ui::widgets::button::{
     ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
 use mako_ui::widgets::popup::{self, PopupButtonLook, PopupItem, PopupList};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 use shell_core::calendar::alerts::ALARM_SOUNDS;
 
@@ -206,6 +207,25 @@ pub(super) struct View<'a> {
     pub veil: bool,
     /// Open pop-up list anchored over a chooser button inside the event or alarm editor.
     pub popup: Option<&'a PopupList<CalendarPopup>>,
+    /// Current scroll offsets (DIPs) and overlay scrollbar opacities for all 7 scrollable lists.
+    pub scroll: ScrollView,
+}
+
+/// Scroll positions (DIPs) and overlay scrollbar opacities for every scrollable Calendar/Clock list.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ScrollView {
+    pub agenda: f32,
+    pub alarms: f32,
+    pub timers: f32,
+    pub laps: f32,
+    pub world: f32,
+    pub hours_alpha: f32,
+    pub agenda_alpha: f32,
+    pub alarms_alpha: f32,
+    pub timers_alpha: f32,
+    pub laps_alpha: f32,
+    pub world_alpha: f32,
+    pub picker_alpha: f32,
 }
 
 /// What lies over the pane under the alarm editor and the city picker, as under a sheet: what
@@ -1635,6 +1655,18 @@ impl Scene {
                 RectF::new(timeline.strip.x, card.y, hairline, card.height),
                 palette.separator,
             );
+            if timeline.max_scroll > 0.5 && view.scroll.hours_alpha > 0.01 {
+                draw_overlay_scrollbar(
+                    &mut inner,
+                    timeline.view,
+                    timeline.scroll,
+                    timeline.max_scroll * s,
+                    view.scroll.hours_alpha,
+                    false,
+                    palette,
+                    s,
+                );
+            }
         }
         canvas.round_corners(card, radius, straight_to_premul(palette.background));
         canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
@@ -2549,6 +2581,18 @@ impl Scene {
                 with_alpha(palette.secondary, 0.9),
             );
         }
+        if layout.agenda_max_scroll > 0.5 && view.scroll.agenda_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut list,
+                layout.agenda_view,
+                view.scroll.agenda * s,
+                layout.agenda_max_scroll * s,
+                view.scroll.agenda_alpha,
+                false,
+                palette,
+                s,
+            );
+        }
     }
 
     /// The copy of a dragged event that follows the pointer.
@@ -2874,6 +2918,18 @@ impl Scene {
                     self.draw_alarm_row(&mut clipped, row, now, view, palette, s);
                 }
             }
+        }
+        if list.max_scroll > 0.5 && view.scroll.alarms_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                canvas,
+                list.area,
+                view.scroll.alarms * s,
+                list.max_scroll * s,
+                view.scroll.alarms_alpha,
+                false,
+                palette,
+                s,
+            );
         }
         if view.veil {
             canvas.fill_rect(layout.pane, card_veil(dark));
@@ -3502,6 +3558,7 @@ mod tests {
                 mini_slide: None,
                 clocks: ClockView::default(),
                 popup: None,
+                scroll: ScrollView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3668,6 +3725,7 @@ mod tests {
                 mini_slide: None,
                 clocks: ClockView::default(),
                 popup: None,
+                scroll: ScrollView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
