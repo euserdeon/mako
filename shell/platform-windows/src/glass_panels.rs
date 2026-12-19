@@ -5221,6 +5221,9 @@ impl GlassPanelController for NowPlayingPanel {
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
         if vk == VK_TAB.0 {
             let delta = if current_ui_modifiers().shift { -1 } else { 1 };
             let next_idx = match self.focused {
@@ -6411,15 +6414,8 @@ impl GlassPanelController for ForceQuitPanel {
                 return PanelAction::Redraw;
             }
         }
-        if self.quit_btn.contains(lx, ly)
-            && let Some(app) = self.apps.get(self.selected)
-            && force_terminate_pid(app.pid)
-        {
-            self.apps.remove(self.selected);
-            if self.selected >= self.apps.len() && !self.apps.is_empty() {
-                self.selected = self.apps.len() - 1;
-            }
-            return PanelAction::Redraw;
+        if self.quit_btn.contains(lx, ly) {
+            return self.force_quit_selected();
         }
         PanelAction::None
     }
@@ -6428,12 +6424,30 @@ impl GlassPanelController for ForceQuitPanel {
         if vk == VK_ESCAPE.0 {
             return PanelAction::Close(PanelOutcome::Closed);
         }
+        if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            return self.force_quit_selected();
+        }
         if vk == VK_DOWN.0 && !self.apps.is_empty() {
             self.selected = (self.selected + 1) % self.apps.len();
             return PanelAction::Redraw;
         }
         if vk == VK_UP.0 && !self.apps.is_empty() {
             self.selected = (self.selected + self.apps.len() - 1) % self.apps.len();
+            return PanelAction::Redraw;
+        }
+        PanelAction::None
+    }
+}
+
+impl ForceQuitPanel {
+    fn force_quit_selected(&mut self) -> PanelAction {
+        if let Some(app) = self.apps.get(self.selected)
+            && force_terminate_pid(app.pid)
+        {
+            self.apps.remove(self.selected);
+            if self.selected >= self.apps.len() && !self.apps.is_empty() {
+                self.selected = self.apps.len() - 1;
+            }
             return PanelAction::Redraw;
         }
         PanelAction::None
