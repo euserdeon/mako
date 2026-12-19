@@ -391,6 +391,9 @@ struct QuickLook {
     painter: Painter,
     frame: Vec<u32>,
     size: (usize, usize),
+    /// Cached Open button bounds so `chrome_hit_test` only excludes the button, not half the bar.
+    open_rect: Option<RectF>,
+    appearance: Appearance,
     /// Counts the looks, so that a late answer is not shown.
     turn: u64,
     found: Receiver<Found>,
@@ -455,6 +458,7 @@ impl QuickLook {
             return;
         }
         self.frame.resize(w * h, 0);
+        self.open_rect = self.painter.open_rect(&self.view, w as f32);
         self.painter.paint(&mut self.frame, self.size, &self.view);
         let whole = [ScreenRect::new(0, 0, w as i32, h as i32)];
         let _ = window.present_rects(w as u32, h as u32, &self.frame, &whole);
@@ -503,11 +507,9 @@ impl QuickLook {
 
 impl AppWindowHandler for QuickLook {
     fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
-        // The end of the bar has a button in it; the rest of it moves the window.
-        let by_the_button = self.view.open_label().is_some() && x > self.size.0 as f32 * 0.5;
         if y < BAR * self.painter.scale
             && !self.painter.close_rect().contains(x, y)
-            && !by_the_button
+            && !self.open_rect.is_some_and(|r| r.contains(x, y))
         {
             ChromeHitTarget::DragArea
         } else {
@@ -526,7 +528,10 @@ impl AppWindowHandler for QuickLook {
                 Some(false) => {}
                 None => return,
             },
-            AppWindowEvent::Wheel { delta_y, .. } => self.scroll(-delta_y),
+            AppWindowEvent::Wheel { delta_y, .. } => {
+                let by = -delta_y * 3.0 * LINE * self.painter.scale;
+                self.scroll(by);
+            }
             AppWindowEvent::MouseMove { x, y, .. } => {
                 let over = self.button_at(x, y);
                 if over == self.view.hovered {
@@ -569,6 +574,9 @@ impl AppWindowHandler for QuickLook {
             } => {
                 self.size = (width as usize, height as usize);
                 self.painter.scale = dpi_scale;
+            }
+            AppWindowEvent::SystemThemeChanged(dark) => {
+                self.painter.tokens = ThemeTokens::from_appearance(&self.appearance, dark);
             }
             AppWindowEvent::CloseRequested => return window.request_close(),
             AppWindowEvent::PaintRequested => {}
@@ -642,6 +650,8 @@ pub(super) fn run(args: &[OsString]) -> bool {
         painter: Painter::new(TextEngine::from_system_fonts(&fonts), tokens, scale),
         frame: Vec::new(),
         size: (width as usize, height as usize),
+        open_rect: None,
+        appearance: appearance.clone(),
         turn: 0,
         found,
         tell,

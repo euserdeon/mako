@@ -277,7 +277,10 @@ fn could_not(why: impl std::fmt::Display) -> String {
 
 /// Says something went wrong. On the worker's thread, which waits for the answer.
 fn say(what: &str) {
-    let (text, title) = (HSTRING::from(what), HSTRING::from("Finder"));
+    let (text, title) = (
+        HSTRING::from(what),
+        HSTRING::from(shell_core::i18n::finder_strings().window_title),
+    );
     // SAFETY: Both strings outlive the call, and the box belongs to no window.
     unsafe {
         MessageBoxW(
