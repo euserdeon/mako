@@ -1,5 +1,7 @@
-//! Procedural monochrome glyphs for the Calendar app: its sidebar tiles and the tick of a
-//! calendar's checkbox.
+//! Cupertino symbols for the Calendar app: its sidebar tiles and the tick of a calendar's
+//! checkbox.
+
+use mako_ui::cupertino as set;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Glyph {
@@ -13,10 +15,9 @@ pub(crate) enum Glyph {
     Cross,
 }
 
-/// The alpha mask of a glyph at the requested physical size.
-pub(crate) fn mask(kind: Glyph, size: u32) -> Vec<u8> {
-    use mako_ui::cupertino as set;
-    let icon = match kind {
+/// The Cupertino symbol behind a glyph.
+pub(crate) fn symbol(kind: Glyph) -> char {
+    match kind {
         Glyph::Calendar => set::CALENDAR,
         Glyph::Alarm => set::ALARM,
         Glyph::Timer => set::HOURGLASS,
@@ -24,16 +25,22 @@ pub(crate) fn mask(kind: Glyph, size: u32) -> Vec<u8> {
         Glyph::Globe => set::GLOBE,
         Glyph::Check => set::CHECKMARK,
         Glyph::Cross => set::XMARK,
-    };
-    set::mask(icon, size)
+    }
+}
+
+/// The alpha mask of a glyph at the requested physical size.
+pub(crate) fn mask(kind: Glyph, size: u32) -> Vec<u8> {
+    mako_ui::cupertino::mask(symbol(kind), size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mako_ui::icons::SymbolAtlas;
 
     #[test]
     fn every_calendar_glyph_rasterizes_a_visible_mark_inside_its_square() {
+        let mut atlas = SymbolAtlas::new();
         for glyph in [
             Glyph::Calendar,
             Glyph::Alarm,
@@ -44,7 +51,7 @@ mod tests {
             Glyph::Cross,
         ] {
             for size in [12, 15, 23, 30] {
-                let mask = mask(glyph, size);
+                let mask = atlas.mask(symbol(glyph), size);
                 assert_eq!(mask.len(), (size * size) as usize);
                 assert!(
                     mask.iter().filter(|coverage| **coverage > 160).count() >= 6,

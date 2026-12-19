@@ -2,14 +2,12 @@
 //! month, the hours of a week or a day, a year) with its events, the selected day's agenda and
 //! the event editor's glass card.
 
-use std::collections::HashMap;
-
 use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::geom::{RectF, inflate, inset_rect, pill_overlap};
 use mako_ui::glass_surface::{Frost, GlassKeep, glass_rim};
-use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens as Palette;
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState, draw_nav_pill, draw_traffic_lights};
@@ -368,7 +366,7 @@ pub(super) struct Scene {
     text: TextEngine,
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
-    glyphs: HashMap<(Glyph, u32), Vec<u8>>,
+    glyphs: SymbolAtlas,
     /// The open card's pane of glass (an editor's, or the city picker's), kept while the
     /// card's buttons move on it.
     card_glass: GlassKeep,
@@ -382,7 +380,7 @@ impl Scene {
             text: TextEngine::from_system_fonts(fonts),
             icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
-            glyphs: HashMap::new(),
+            glyphs: SymbolAtlas::default(),
             card_glass: GlassKeep::default(),
             popup_scratch: Vec::new(),
         }
@@ -3294,14 +3292,8 @@ impl Scene {
         cy: f32,
         color: u32,
     ) {
-        let mask = self
-            .glyphs
-            .entry((glyph, size))
-            .or_insert_with(|| glyphs::mask(glyph, size));
-        let side = size as i32;
-        let x = (cx - side as f32 * 0.5).round() as i32;
-        let y = (cy - side as f32 * 0.5).round() as i32;
-        canvas.blit_alpha_mask(mask, size as usize, size as usize, x, y, color);
+        let mask = self.glyphs.mask(glyphs::symbol(glyph), size);
+        canvas.blit_centered_mask(mask, cx, cy, color);
     }
 }
 
