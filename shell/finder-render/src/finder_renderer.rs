@@ -18,7 +18,7 @@ use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
-use mako_ui::widgets::segmented::{IconSegment, draw_icon_segmented};
+use mako_ui::widgets::segmented::{IconSegment, Segment, draw_icon_segmented, draw_segmented};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use shell_core::i18n::{fill, finder_strings};
@@ -1902,37 +1902,33 @@ impl FinderRenderer {
         );
 
         // Mode segmented control (Replace Text | Add Text | Format)
-        let track_r = (8.0 * s).round();
-        canvas.fill_rounded_rect(br_layout.mode_track, track_r, tokens.search);
-        canvas.stroke_rounded_rect_specular(
-            br_layout.mode_track,
-            track_r,
-            tokens.search_rim,
-            tokens.search_rim_low,
-        );
-        for (mode, rect, label) in [
-            (BatchRenameMode::ReplaceText, br_layout.mode_replace_btn, t.batch_mode_replace),
-            (BatchRenameMode::AddText, br_layout.mode_add_btn, t.batch_mode_add),
-            (BatchRenameMode::Format, br_layout.mode_format_btn, t.batch_mode_format),
-        ] {
-            let active = br.mode == mode;
-            let hovered = ctrl.hovered == FinderHitTarget::BatchRenameMode(mode);
-            let seg_r = (6.0 * s).round();
-            if active {
-                canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
-                canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
-            } else if hovered {
-                canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
-            }
-            self.text.draw_text_centered(
-                canvas,
-                label,
-                rect,
-                if active { FontFace::Semibold } else { FontFace::Regular },
-                (12.0 * s).round(),
-                if active { theme.text_primary } else { theme.text_secondary },
-            );
-        }
+        let mode_segments = [
+            Segment {
+                rect: br_layout.mode_replace_btn,
+                label: t.batch_mode_replace,
+                selected: br.mode == BatchRenameMode::ReplaceText,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::ReplaceText),
+                focused: false,
+                dimmed: false,
+            },
+            Segment {
+                rect: br_layout.mode_add_btn,
+                label: t.batch_mode_add,
+                selected: br.mode == BatchRenameMode::AddText,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::AddText),
+                focused: false,
+                dimmed: false,
+            },
+            Segment {
+                rect: br_layout.mode_format_btn,
+                label: t.batch_mode_format,
+                selected: br.mode == BatchRenameMode::Format,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::Format),
+                focused: false,
+                dimmed: false,
+            },
+        ];
+        draw_segmented(canvas, &mut self.text, br_layout.mode_track, &mode_segments, &tokens, s);
 
         // Primary label & input
         let primary_label = match br.mode {
@@ -1988,30 +1984,25 @@ impl FinderRenderer {
             br_layout.pos_before_btn,
             br_layout.pos_after_btn,
         ) {
-            canvas.fill_rounded_rect(pt, track_r, tokens.search);
-            canvas.stroke_rounded_rect_specular(pt, track_r, tokens.search_rim, tokens.search_rim_low);
-            for (pos, rect, label) in [
-                (BatchRenamePosition::BeforeName, before_r, t.batch_before_name),
-                (BatchRenamePosition::AfterName, after_r, t.batch_after_name),
-            ] {
-                let active = br.position == pos;
-                let hovered = ctrl.hovered == FinderHitTarget::BatchRenamePosition(pos);
-                let seg_r = (6.0 * s).round();
-                if active {
-                    canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
-                    canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
-                } else if hovered {
-                    canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
-                }
-                self.text.draw_text_centered(
-                    canvas,
-                    label,
-                    rect,
-                    if active { FontFace::Semibold } else { FontFace::Regular },
-                    (12.0 * s).round(),
-                    if active { theme.text_primary } else { theme.text_secondary },
-                );
-            }
+            let pos_segments = [
+                Segment {
+                    rect: before_r,
+                    label: t.batch_before_name,
+                    selected: br.position == BatchRenamePosition::BeforeName,
+                    hovered: ctrl.hovered == FinderHitTarget::BatchRenamePosition(BatchRenamePosition::BeforeName),
+                    focused: false,
+                    dimmed: false,
+                },
+                Segment {
+                    rect: after_r,
+                    label: t.batch_after_name,
+                    selected: br.position == BatchRenamePosition::AfterName,
+                    hovered: ctrl.hovered == FinderHitTarget::BatchRenamePosition(BatchRenamePosition::AfterName),
+                    focused: false,
+                    dimmed: false,
+                },
+            ];
+            draw_segmented(canvas, &mut self.text, pt, &pos_segments, &tokens, s);
         }
 
         // Live Example Preview or validation warning
@@ -2662,7 +2653,7 @@ impl FinderRenderer {
         size: u32,
         argb: u32,
     ) {
-        let mask = self.icons.toolbar_mask(kind, size);
+        let mask = self.toolbar_icons.mask(kind, size);
         let mask_side = mask.len().isqrt();
         let x = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
         let y = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;

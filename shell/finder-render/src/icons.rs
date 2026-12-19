@@ -92,7 +92,6 @@ pub struct MacIconAtlas {
     folders: HashMap<(SpecialFolderGlyph, u32, FinderThemeMode), IconBitmap>,
     file_fallbacks: HashMap<(FileIconVariant, u32), IconBitmap>,
     sidebar_masks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
-    toolbar_masks: HashMap<(ToolbarIconKind, u32), Vec<u8>>,
 }
 
 impl Default for MacIconAtlas {
@@ -108,7 +107,6 @@ impl MacIconAtlas {
             folders: HashMap::new(),
             file_fallbacks: HashMap::new(),
             sidebar_masks: HashMap::new(),
-            toolbar_masks: HashMap::new(),
         }
     }
 
@@ -119,7 +117,6 @@ impl MacIconAtlas {
             self.folders.clear();
             self.file_fallbacks.clear();
             self.sidebar_masks.clear();
-            self.toolbar_masks.clear();
         }
     }
 
@@ -157,16 +154,13 @@ impl MacIconAtlas {
 
     pub fn sidebar_mask(&mut self, kind: SidebarIconKind, size: u32) -> &[u8] {
         let sz = size.clamp(8, 64);
+        let key = (kind, sz);
+        if !self.sidebar_masks.contains_key(&key) && self.sidebar_masks.len() >= 128 {
+            self.sidebar_masks.clear();
+        }
         self.sidebar_masks
-            .entry((kind, sz))
+            .entry(key)
             .or_insert_with(|| sidebar_symbol(kind, sz))
-    }
-
-    pub fn toolbar_mask(&mut self, kind: ToolbarIconKind, size: u32) -> &[u8] {
-        let sz = size.clamp(8, 64);
-        self.toolbar_masks
-            .entry((kind, sz))
-            .or_insert_with(|| mako_ui::icons::render_toolbar_glyph(kind, sz))
     }
 }
 
