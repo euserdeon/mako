@@ -49,8 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, WDA_NONE, WINDOW_EX_STYLE, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND,
     WM_COPYDATA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -69,7 +69,7 @@ use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::ole_drag::{OleInitGuard, start_ole_file_drag, start_ole_text_drag};
-use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
+use crate::probe_dwm_visual::capture_log;
 use crate::system_status::{
     LocalClockNow, MediaCommand, MediaTimeline, MediaWatcher, copy_text_to_clipboard,
     query_media_playback, query_media_timeline, seek_media, send_media_command,
@@ -496,15 +496,14 @@ impl Drawn {
         let hwnd = OwnWindow(make_window(w!("Mako Island"), style, rect)?);
         // SAFETY: This thread's own window.
         let _ = unsafe { SetLayeredWindowAttributes(hwnd.0, COLORREF(0), 255, LWA_ALPHA) };
-        // SAFETY: This thread's own window. Screen captures see it, as they do the Dock.
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd.0, WDA_NONE) };
-        let seen_through = capture
-            .filter(|source| {
-                look == IslandLook::Glass
-                    && source.uses_dwm_visual()
-                    && set_excluded_from_live_preview(hwnd.0, true)
-            })
-            .and_then(|source| MenuShader::new(ctx, hwnd.0, rect, Some(source)).ok());
+        // Screen captures see it, as they do the Dock.
+        crate::glass_popup::configure_capture_visible(hwnd.0);
+        let seen_through = if look == IslandLook::Glass {
+            crate::glass_popup::try_create_dwm_shader(Some(ctx), hwnd.0, rect, capture, "island")
+                .map(|boxed| *boxed)
+        } else {
+            None
+        };
         let glass = seen_through.is_some();
         // With no view of the desktop to be had it is black.
         let shader = match seen_through {

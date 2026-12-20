@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_NONE, WM_APP,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
     WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -46,8 +46,6 @@ use crate::glass_menu::gpu::MenuShader;
 use crate::glass_menu::HighResTimer;
 use crate::icons::{WM_APP_ICON_READY, Win32IconProvider, downscale_area_premul};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::menu_styler::MenuPalette;
-use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::tracker::ComStaGuard;
 use crate::window::DockWakeHandle;
 use crate::display_clock::{DisplayClock, display_period};
@@ -460,24 +458,11 @@ impl SwitcherWindow {
             )
             .ok()?
         };
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        crate::glass_popup::configure_capture_visible(hwnd);
 
-        let shader_glass = dcomp
-            .zip(capture)
-            .filter(|(_, cap)| cap.uses_dwm_visual() && set_excluded_from_live_preview(hwnd, true))
-            .and_then(|(ctx, cap)| match MenuShader::new(ctx, hwnd, r, Some(cap)) {
-                Ok(shader) => {
-                    if let Some(ready) = shader.waitable_handle() {
-                        let _ = unsafe { WaitForSingleObject(ready, 100) };
-                    }
-                    Some(SwitcherGlass::Shader(Box::new(shader)))
-                }
-                Err(err) => {
-                    crate::shell_diag(&format!("switcher: glass shader: {err}"));
-                    set_excluded_from_live_preview(hwnd, false);
-                    None
-                }
-            });
+        let shader_glass =
+            crate::glass_popup::try_create_dwm_shader(dcomp, hwnd, r, capture, "switcher")
+                .map(SwitcherGlass::Shader);
         crate::shell_diag(&format!(
             "switcher: glass at {r:?}: shader={} dcomp={} capture={} dwm_visual={}",
             shader_glass.is_some(),
@@ -487,26 +472,21 @@ impl SwitcherWindow {
         ));
 
         let glass = shader_glass.or_else(|| {
-            let ctx = dcomp?;
-            let dxgi = ctx.dxgi_device().ok()?;
             let theme = &look.theme;
             let tint = if theme.mode.is_dark() {
                 [0.105, 0.112, 0.132, 0.56]
             } else {
                 [0.97, 0.982, 0.996, 0.68]
             };
-            let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, tint);
-            HostBackdrop::new_menu(
+            crate::glass_popup::create_plain_glass_backdrop(
+                dcomp,
                 hwnd,
                 r,
-                &dxgi,
-                theme.mode,
+                theme,
                 tint,
-                theme.glass.blurred(theme.mode, SWITCHER_PLAIN_BLUR),
-                theme.glass.saturation_boost,
-                tone_curve,
+                SWITCHER_PLAIN_BLUR,
+                "switcher",
             )
-            .ok()
             .map(SwitcherGlass::Plain)
         });
 

@@ -75,6 +75,8 @@ pub mod glass_menu;
 #[cfg(windows)]
 pub mod glass_panels;
 #[cfg(windows)]
+mod glass_popup;
+#[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
 mod hud;
