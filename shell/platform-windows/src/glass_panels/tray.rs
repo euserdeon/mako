@@ -298,7 +298,7 @@ impl GlassPanelController for TrayPanel<'_> {
         let refresh_sz = 26.0 * s;
         let refresh_rect = UiRect::new(w - pad - refresh_sz, 8.0 * s, refresh_sz, refresh_sz);
         self.refresh_rect = refresh_rect;
-        let refresh_hov = hover_pt.is_some_and(|(hx, hy)| refresh_rect.contains(hx, hy));
+        let refresh_hov = c.over(hover_pt, refresh_rect);
         if refresh_hov {
             c.fill_rounded_rect(refresh_rect, 7.0 * s, hover_rgb, hover_a * 1.15);
         }
@@ -341,9 +341,11 @@ impl GlassPanelController for TrayPanel<'_> {
                 0.85,
             );
         } else {
+            let max_scroll = self.max_scroll_px(s);
+            let has_scroll = max_scroll > 0.5;
             let row_h = Self::ROW_H_DIP * s;
             let row_x = pad - 2.0 * s;
-            let row_w = w - row_x * 2.0;
+            let row_w = w - row_x * 2.0 - if has_scroll { 7.0 * s } else { 0.0 };
             let scroll = self.scroll_y;
             let pill_a = self.pill_alpha.clamp(0.0, 1.0);
             let pill_y = self.pill_y;
@@ -364,6 +366,7 @@ impl GlassPanelController for TrayPanel<'_> {
                         continue;
                     }
                     let row = UiRect::new(row_x, ry, row_w, row_h - 2.0 * s);
+                    let _ = c.over(hover_pt, row);
                     let btn_sz = 24.0 * s;
                     let menu_btn = UiRect::new(
                         row.right() - btn_sz - 6.0 * s,
@@ -451,7 +454,7 @@ impl GlassPanelController for TrayPanel<'_> {
                     }
 
                     // Pin to Menu Bar button (live toggle!)
-                    let pin_hov = hover_pt.is_some_and(|(hx, hy)| pin_btn.contains(hx, hy));
+                    let pin_hov = c.over(hover_pt, pin_btn);
                     if pin_hov {
                         c.fill_rounded_rect(pin_btn, 6.0 * s, hover_rgb, hover_a * 1.25);
                     }
@@ -471,13 +474,16 @@ impl GlassPanelController for TrayPanel<'_> {
                     );
 
                     // Native context-menu (`...`) button
-                    let menu_hov = hover_pt.is_some_and(|(hx, hy)| menu_btn.contains(hx, hy));
+                    let menu_hov = c.over(hover_pt, menu_btn);
                     if menu_hov {
                         c.fill_rounded_rect(menu_btn, 6.0 * s, hover_rgb, hover_a * 1.25);
                     }
                     Self::draw_dots_glyph(c, menu_btn, if menu_hov { text } else { muted }, 0.84);
                 }
             });
+            if has_scroll {
+                c.draw_overlay_scrollbar(viewport, scroll, max_scroll, 0.92);
+            }
             self.row_rects = rects_out;
         }
 
@@ -491,7 +497,7 @@ impl GlassPanelController for TrayPanel<'_> {
             28.0 * s,
         );
         self.footer_rect = footer_rect;
-        let footer_hov = hover_pt.is_some_and(|(hx, hy)| footer_rect.contains(hx, hy));
+        let footer_hov = c.over(hover_pt, footer_rect);
         if footer_hov {
             c.fill_rounded_rect(footer_rect, 8.0 * s, hover_rgb, hover_a);
         }

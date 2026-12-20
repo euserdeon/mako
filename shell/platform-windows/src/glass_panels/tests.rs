@@ -1767,3 +1767,57 @@ use super::tray::*;
             PanelAction::Close(PanelOutcome::Closed)
         ));
     }
+
+    #[test]
+    fn tray_panel_registers_hot_zones_and_draws_scrollbar_when_overflowing() {
+        let items: Vec<TrayIconEntry> = (0..10)
+            .map(|i| TrayIconEntry {
+                id: format!("app-{i}"),
+                title: format!("Tray App {i}"),
+                tooltip: format!("Status {i}"),
+                uia_name: format!("Tray App {i}"),
+                exe_path: None,
+                icon: None,
+                is_overflow: false,
+                is_pinned: i == 0,
+            })
+            .collect();
+        let mut panel = TrayPanel::new(items, vec!["app-0".into()], Language::EnUs, 1.0, None);
+        let (_, hot) = drawn_with_pointer(&mut panel, None);
+        assert!(hot.iter().any(|r| r.contains(panel.refresh_rect.cx(), panel.refresh_rect.cy())));
+        assert!(hot.iter().any(|r| r.contains(panel.footer_rect.cx(), panel.footer_rect.cy())));
+        let (_, _, pin_btn, menu_btn) = panel.row_rects[0];
+        assert!(hot.iter().any(|r| r.contains(pin_btn.cx(), pin_btn.cy())));
+        assert!(hot.iter().any(|r| r.contains(menu_btn.cx(), menu_btn.cy())));
+        assert!(panel.max_scroll_px(1.0) > 0.5);
+    }
+
+    #[test]
+    fn spotlight_input_supports_click_to_caret_and_horizontal_scroll() {
+        let mut panel = SpotlightPanel::new(
+            Arc::from(Vec::new()),
+            CalendarData::default(),
+            Runtime::default(),
+            Date::new(2026, 12, 13).at(10, 0),
+            5_000_000,
+            Language::EnUs,
+            true,
+            true,
+        );
+        let long_query = "a very long spotlight query string that overflows the horizontal input width easily";
+        for ch in long_query.chars() {
+            assert!(panel.on_char(ch));
+        }
+        let _ = drawn_with_pointer(&mut panel, None);
+        assert!(
+            panel.input_scroll_x > 0.0,
+            "long query must scroll horizontally to keep caret visible"
+        );
+        // Click near the left edge of the input bar moves the caret backward.
+        let before = panel.query.cursor();
+        assert!(matches!(
+            panel.on_click(panel.input_rect.x + 12.0, panel.input_rect.cy()),
+            PanelAction::Redraw
+        ));
+        assert!(panel.query.cursor() < before);
+    }

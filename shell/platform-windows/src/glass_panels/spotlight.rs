@@ -19,6 +19,10 @@ pub(super) struct SpotlightPanel {
     pub(super) results: Vec<SpotlightEntry>,
     pub(super) selected: usize,
     pub(super) pressed: Option<usize>,
+    pub(super) input_rect: UiRect,
+    pub(super) input_scroll_x: f32,
+    /// Cumulative x-offset (px, un-scrolled) for each character boundary `0..=query.len()`.
+    pub(super) char_xs: Vec<f32>,
     pub(super) row_rects: Vec<UiRect>,
 }
 
@@ -135,6 +139,9 @@ impl SpotlightPanel {
             results: Vec::new(),
             selected: 0,
             pressed: None,
+            input_rect: UiRect::new(0.0, 0.0, 0.0, 0.0),
+            input_scroll_x: 0.0,
+            char_xs: vec![0.0],
             row_rects: Vec::new(),
         };
         s.recompute_results();
@@ -226,8 +233,12 @@ impl GlassPanelController for SpotlightPanel {
             0.0,
         );
         let text_rect = UiRect::new(pad + 34.0 * s, pad, inner_w - 40.0 * s, input_h);
-        let query = self.query.text();
+        self.input_rect = text_rect;
+        let query = self.query.text().to_string();
+        self.char_xs.clear();
+        self.char_xs.push(0.0);
         if query.is_empty() {
+            self.input_scroll_x = 0.0;
             c.draw_text(
                 str_tbl.search_placeholder,
                 text_rect,
@@ -237,45 +248,68 @@ impl GlassPanelController for SpotlightPanel {
                 0.72,
             );
         } else {
-            if let Some((from, to)) = self.query.selection() {
-                let prefix: String = query.chars().take(from).collect();
-                let upto: String = query.chars().take(to).collect();
-                let x0 = c.measure_text_w(&prefix, FontRole::Title).min(text_rect.w);
-                let x1 = c.measure_text_w(&upto, FontRole::Title).min(text_rect.w);
-                if x1 > x0 {
-                    c.fill_rounded_rect(
-                        UiRect::new(
-                            text_rect.x + x0,
-                            text_rect.y + 9.0 * s,
-                            (x1 - x0).max(2.0 * s),
-                            28.0 * s,
-                        ),
-                        5.0 * s,
-                        c.accent_rgb(),
-                        0.32,
-                    );
-                }
+            for (byte_idx, ch) in query.char_indices() {
+                let end = byte_idx + ch.len_utf8();
+                self.char_xs.push(c.measure_text_w(&query[..end], FontRole::Title));
             }
-            c.draw_text(
-                query,
-                text_rect,
-                FontRole::Title,
-                TextAlign::Left,
-                c.text_rgb(),
-                0.98,
-            );
-            // Crisp caret line at the exact TextField cursor position
-            let before_caret: String = query.chars().take(self.query.cursor()).collect();
-            let tw = c
-                .measure_text_w(&before_caret, FontRole::Title)
-                .min(text_rect.w - 4.0);
-            let caret = UiRect::new(
-                text_rect.x + tw + 1.0 * s,
-                text_rect.y + 11.0 * s,
-                1.8 * s,
-                24.0 * s,
-            );
-            c.fill_rounded_rect(caret, 1.0 * s, c.accent_rgb(), 0.92);
+            let total_w = self.char_xs.last().copied().unwrap_or(0.0);
+            let avail_w = (text_rect.w - 4.0 * s).max(16.0);
+            let caret_idx = self.query.cursor().min(self.char_xs.len().saturating_sub(1));
+            let caret_x = self.char_xs[caret_idx];
+            if total_w <= avail_w {
+                self.input_scroll_x = 0.0;
+            } else {
+                let margin = 12.0 * s;
+                if caret_x - self.input_scroll_x > avail_w - margin {
+                    self.input_scroll_x = (caret_x - (avail_w - margin)).max(0.0);
+                } else if caret_x - self.input_scroll_x < margin {
+                    self.input_scroll_x = (caret_x - margin).max(0.0);
+                }
+                self.input_scroll_x = self.input_scroll_x.clamp(0.0, (total_w - avail_w).max(0.0));
+            }
+            let scroll_x = self.input_scroll_x;
+            let sel = self.query.selection();
+            let char_xs = &self.char_xs;
+            c.clipped(text_rect, |c| {
+                if let Some((from, to)) = sel {
+                    let x0 = char_xs.get(from).copied().unwrap_or(0.0) - scroll_x;
+                    let x1 = char_xs.get(to).copied().unwrap_or(total_w) - scroll_x;
+                    if x1 > x0 {
+                        c.fill_rounded_rect(
+                            UiRect::new(
+                                text_rect.x + x0,
+                                text_rect.y + 9.0 * s,
+                                (x1 - x0).max(2.0 * s),
+                                28.0 * s,
+                            ),
+                            5.0 * s,
+                            c.accent_rgb(),
+                            0.32,
+                        );
+                    }
+                }
+                c.draw_text(
+                    &query,
+                    UiRect::new(
+                        text_rect.x - scroll_x,
+                        text_rect.y,
+                        total_w.max(text_rect.w) + 8.0 * s,
+                        text_rect.h,
+                    ),
+                    FontRole::Title,
+                    TextAlign::Left,
+                    c.text_rgb(),
+                    0.98,
+                );
+                // Crisp caret line at the exact scrolled TextField cursor position
+                let caret = UiRect::new(
+                    text_rect.x + (caret_x - scroll_x) + 1.0 * s,
+                    text_rect.y + 11.0 * s,
+                    1.8 * s,
+                    24.0 * s,
+                );
+                c.fill_rounded_rect(caret, 1.0 * s, c.accent_rgb(), 0.92);
+            });
         }
 
         c.draw_divider(pad, pad + inner_w, pad + input_h + 6.0 * s);
@@ -370,6 +404,22 @@ impl GlassPanelController for SpotlightPanel {
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.input_rect.contains(lx, ly) {
+            let target_x = (lx - self.input_rect.x + self.input_scroll_x).max(0.0);
+            let idx = self
+                .char_xs
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (**a - target_x)
+                        .abs()
+                        .total_cmp(&(**b - target_x).abs())
+                })
+                .map_or(0, |(i, _)| i);
+            self.query.move_to(idx, current_ui_modifiers().shift);
+            self.pressed = None;
+            return PanelAction::Redraw;
+        }
         if let Some(idx) = self.hit_row(lx, ly) {
             self.selected = idx;
             self.pressed = Some(idx);
