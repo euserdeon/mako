@@ -1631,6 +1631,7 @@ use super::tray::*;
             open_settings_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
             start_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
             focus_idx: 0,
+            pressed: None,
             outcome: WelcomeOutcome::Dismissed,
         };
         assert!(!panel.is_animating());
@@ -1640,19 +1641,129 @@ use super::tray::*;
         assert!(pixels.iter().any(|&p| p != 0));
         assert!(panel.open_settings_btn.w > 80.0 && panel.start_btn.w > 80.0);
 
-        // Tab switches focus to Open Settings, Enter activates it.
+        // Tab switches focus to Open Settings (drawing a distinct focus ring), Enter activates it.
         assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
         assert_eq!(panel.focus_idx, 1);
+        let (focused_settings, _) = drawn_with_pointer(&mut panel, None);
+        assert!(focused_settings != pixels);
         assert!(matches!(
             panel.on_key(VK_RETURN.0),
             PanelAction::Close(PanelOutcome::Closed)
         ));
         assert_eq!(panel.outcome, WelcomeOutcome::OpenSettings);
 
-        // Clicking Get Started dismisses cleanly.
+        // Press and release outside does not dismiss; release on Get Started dismisses cleanly.
         assert!(matches!(
             panel.on_click(panel.start_btn.cx(), panel.start_btn.cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(panel.on_release(1.0, 1.0), PanelAction::Redraw));
+        assert_eq!(panel.outcome, WelcomeOutcome::OpenSettings);
+
+        assert!(matches!(
+            panel.on_click(panel.start_btn.cx(), panel.start_btn.cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(
+            panel.on_release(panel.start_btn.cx(), panel.start_btn.cy()),
             PanelAction::Close(PanelOutcome::Closed)
         ));
         assert_eq!(panel.outcome, WelcomeOutcome::Dismissed);
+    }
+
+    #[test]
+    fn confirm_panel_supports_hover_tab_focus_and_release_to_confirm() {
+        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        let mut panel = ConfirmPanel {
+            title: "Restart".into(),
+            body: "Are you sure?".into(),
+            confirm_label: "Restart".into(),
+            cancel_label: "Cancel".into(),
+            destructive: true,
+            confirmed: false,
+            focus_idx: 0,
+            pressed: None,
+            ok_btn: zero,
+            cancel_btn: zero,
+        };
+        let (rest, _) = drawn_with_pointer(&mut panel, None);
+        let ok_pt = (panel.ok_btn.cx(), panel.ok_btn.cy());
+        let (hovered_ok, _) = drawn_with_pointer(&mut panel, Some(ok_pt));
+        assert!(hovered_ok != rest, "Confirm button must react to hover");
+
+        // Tab moves focus to Cancel, Space closes with confirmed = false.
+        assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
+        assert_eq!(panel.focus_idx, 1);
+        assert!(matches!(
+            panel.on_key(VK_SPACE.0),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
+        assert!(!panel.confirmed);
+
+        // Press on Confirm + release outside cancels; press + release on Confirm sets confirmed = true.
+        assert!(matches!(
+            panel.on_click(panel.ok_btn.cx(), panel.ok_btn.cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(panel.on_release(2.0, 2.0), PanelAction::Redraw));
+        assert!(!panel.confirmed);
+
+        assert!(matches!(
+            panel.on_click(panel.ok_btn.cx(), panel.ok_btn.cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(
+            panel.on_release(panel.ok_btn.cx(), panel.ok_btn.cy()),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
+        assert!(panel.confirmed);
+    }
+
+    #[test]
+    fn force_quit_panel_scrolls_beyond_six_apps_and_supports_keyboard_focus() {
+        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        let apps = (1..=10)
+            .map(|i| ForceQuitAppEntry {
+                pid: 1000 + i,
+                name: format!("App {i}"),
+                app_id: format!("app-{i}"),
+                window_count: 1,
+            })
+            .collect();
+        let mut panel = ForceQuitPanel {
+            apps,
+            selected: 0,
+            scroll_offset: 0,
+            focus: ForceQuitFocus::List,
+            pressed: None,
+            lang: Language::EnUs,
+            row_rects: Vec::new(),
+            quit_btn: zero,
+            cancel_btn: zero,
+        };
+        assert!(!panel.is_animating());
+
+        let (initial, _) = drawn_with_pointer(&mut panel, None);
+        assert_eq!(panel.row_rects.len(), FORCE_QUIT_VISIBLE_ROWS);
+        assert_eq!(panel.row_rects[0].0, 0);
+
+        // End jumps to the 10th app and scrolls the viewport so it is rendered.
+        assert!(matches!(panel.on_key(VK_END.0), PanelAction::Redraw));
+        assert_eq!(panel.selected, 9);
+        assert_eq!(panel.scroll_offset, 4);
+        let (scrolled, _) = drawn_with_pointer(&mut panel, None);
+        assert!(scrolled != initial);
+        assert_eq!(panel.row_rects.last().unwrap().0, 9);
+
+        // Wheel up scrolls back by one row.
+        assert!(panel.on_wheel(1.0));
+        assert_eq!(panel.scroll_offset, 3);
+
+        // Tab cycles List -> Cancel; Enter on Cancel closes cleanly without terminating.
+        assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
+        assert_eq!(panel.focus, ForceQuitFocus::Cancel);
+        assert!(matches!(
+            panel.on_key(VK_RETURN.0),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
     }

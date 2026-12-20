@@ -529,6 +529,38 @@ impl<'a> PanelCanvas<'a> {
         self.stroke_rounded_rect(r, radius, 1.0 * self.scale, border_rgb, border_a);
     }
 
+    /// Standard macOS outer accent focus ring around an interactive button or row.
+    fn draw_focus_ring(&mut self, r: UiRect, radius: f32) {
+        let s = self.scale;
+        let pad = 1.5 * s;
+        let outer = UiRect::new(r.x - pad, r.y - pad, r.w + pad * 2.0, r.h + pad * 2.0);
+        self.stroke_rounded_rect(outer, radius + pad, 2.0 * s, self.accent_rgb(), 0.90);
+    }
+
+    /// Thin macOS overlay scrollbar pill matching `mako_ui::widgets::scrollbar` thumb geometry.
+    fn draw_overlay_scrollbar(
+        &mut self,
+        viewport: UiRect,
+        scroll: f32,
+        max_scroll: f32,
+        alpha: f32,
+    ) {
+        if alpha <= 0.01 {
+            return;
+        }
+        let vp = mako_ui::RectF::new(viewport.x, viewport.y, viewport.w, viewport.h);
+        if let Some(thumb) = mako_ui::widgets::scrollbar::overlay_scrollbar_thumb(
+            vp,
+            scroll,
+            max_scroll,
+            false,
+            self.scale,
+        ) {
+            let r = UiRect::new(thumb.x, thumb.y, thumb.width, thumb.height);
+            self.fill_rounded_rect(r, r.w * 0.5, self.muted_rgb(), 0.50 * alpha.clamp(0.0, 1.0));
+        }
+    }
+
     fn draw_divider(&mut self, x0: f32, x1: f32, y: f32) {
         let py = (self.oy + y).round() as i32;
         if py < 0 || py >= self.h as i32 {

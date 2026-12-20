@@ -279,6 +279,7 @@ pub(super) struct WelcomePanel {
     pub(super) open_settings_btn: UiRect,
     pub(super) start_btn: UiRect,
     pub(super) focus_idx: usize, // 0 = Get Started (primary), 1 = Open Settings
+    pub(super) pressed: Option<usize>,
     pub(super) outcome: WelcomeOutcome,
 }
 
@@ -401,8 +402,19 @@ impl GlassPanelController for WelcomePanel {
             btn_h,
         );
 
-        let settings_hov = c.over(hover_pt, self.open_settings_btn) || self.focus_idx == 1;
-        c.draw_card(self.open_settings_btn, 9.0 * s, settings_hov);
+        let settings_hov = c.over(hover_pt, self.open_settings_btn);
+        let settings_prs = self.pressed == Some(1);
+        c.draw_card(
+            self.open_settings_btn,
+            9.0 * s,
+            settings_hov || settings_prs,
+        );
+        if settings_prs {
+            c.fill_rounded_rect(self.open_settings_btn, 9.0 * s, c.hover_rgb(), 0.14);
+        }
+        if self.focus_idx == 1 {
+            c.draw_focus_ring(self.open_settings_btn, 9.0 * s);
+        }
         c.draw_text(
             str_tbl.welcome_open_settings,
             self.open_settings_btn,
@@ -412,9 +424,19 @@ impl GlassPanelController for WelcomePanel {
             0.95,
         );
 
-        let start_hov = c.over(hover_pt, self.start_btn) || self.focus_idx == 0;
-        let start_alpha = if start_hov { 0.96 } else { 0.86 };
+        let start_hov = c.over(hover_pt, self.start_btn);
+        let start_prs = self.pressed == Some(0);
+        let start_alpha = if start_prs {
+            0.76
+        } else if start_hov {
+            0.98
+        } else {
+            0.90
+        };
         c.fill_rounded_rect(self.start_btn, 9.0 * s, c.accent_rgb(), start_alpha);
+        if self.focus_idx == 0 {
+            c.draw_focus_ring(self.start_btn, 9.0 * s);
+        }
         c.draw_text(
             str_tbl.welcome_get_started,
             self.start_btn,
@@ -427,26 +449,42 @@ impl GlassPanelController for WelcomePanel {
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
         if self.open_settings_btn.contains(lx, ly) {
-            self.outcome = WelcomeOutcome::OpenSettings;
-            return PanelAction::Close(PanelOutcome::Closed);
+            self.focus_idx = 1;
+            self.pressed = Some(1);
+            return PanelAction::Redraw;
         }
         if self.start_btn.contains(lx, ly) {
-            self.outcome = WelcomeOutcome::Dismissed;
-            return PanelAction::Close(PanelOutcome::Closed);
+            self.focus_idx = 0;
+            self.pressed = Some(0);
+            return PanelAction::Redraw;
         }
+        self.pressed = None;
         PanelAction::None
     }
 
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        if pressed == 1 && self.open_settings_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::OpenSettings;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if pressed == 0 && self.start_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::Dismissed;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::Redraw
+    }
+
     fn on_key(&mut self, vk: u16) -> PanelAction {
-        const VK_TAB_CODE: u16 = 0x09;
-        const VK_SPACE_CODE: u16 = 0x20;
         if vk == VK_ESCAPE.0 {
             self.outcome = WelcomeOutcome::Dismissed;
             PanelAction::Close(PanelOutcome::Closed)
-        } else if vk == VK_TAB_CODE {
+        } else if vk == VK_TAB.0 || vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
             self.focus_idx = 1 - self.focus_idx;
             PanelAction::Redraw
-        } else if vk == VK_RETURN.0 || vk == VK_SPACE_CODE {
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
             self.outcome = if self.focus_idx == 1 {
                 WelcomeOutcome::OpenSettings
             } else {
@@ -474,6 +512,7 @@ pub fn show_welcome_dialog(
         open_settings_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
         start_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
         focus_idx: 0,
+        pressed: None,
         outcome: WelcomeOutcome::Dismissed,
     };
     let _ = run_glass_panel(
@@ -496,11 +535,29 @@ pub fn show_welcome_dialog(
 // 8. Force Quit Applications Liquid Glass Dialog
 // ===========================================================================
 
+pub(super) const FORCE_QUIT_VISIBLE_ROWS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForceQuitFocus {
+    List,
+    Cancel,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForceQuitButton {
+    Cancel,
+    Quit,
+}
+
 pub(super) struct ForceQuitPanel {
     pub(super) apps: Vec<ForceQuitAppEntry>,
     pub(super) selected: usize,
+    pub(super) scroll_offset: usize,
+    pub(super) focus: ForceQuitFocus,
+    pub(super) pressed: Option<ForceQuitButton>,
     pub(super) lang: Language,
-    pub(super) row_rects: Vec<UiRect>,
+    pub(super) row_rects: Vec<(usize, UiRect)>,
     pub(super) quit_btn: UiRect,
     pub(super) cancel_btn: UiRect,
 }
@@ -540,6 +597,7 @@ impl GlassPanelController for ForceQuitPanel {
         let list_box = UiRect::new(pad, pad + 50.0 * s, inner_w, 206.0 * s);
         c.draw_card(list_box, 12.0 * s, false);
 
+        self.clamp_scroll();
         self.row_rects.clear();
         if self.apps.is_empty() {
             c.draw_text(
@@ -551,10 +609,15 @@ impl GlassPanelController for ForceQuitPanel {
                 0.80,
             );
         } else {
+            let has_scroll = self.apps.len() > FORCE_QUIT_VISIBLE_ROWS;
+            let right_pad = if has_scroll { 18.0 * s } else { 12.0 * s };
+            let start = self.scroll_offset;
+            let end = (start + FORCE_QUIT_VISIBLE_ROWS).min(self.apps.len());
             let mut y = list_box.y + 6.0 * s;
-            for (idx, app) in self.apps.iter().take(6).enumerate() {
-                let r = UiRect::new(list_box.x + 6.0 * s, y, list_box.w - 12.0 * s, 31.0 * s);
-                self.row_rects.push(r);
+            for idx in start..end {
+                let app = &self.apps[idx];
+                let r = UiRect::new(list_box.x + 6.0 * s, y, list_box.w - right_pad, 31.0 * s);
+                self.row_rects.push((idx, r));
                 let is_sel = idx == self.selected;
                 let hov = c.over(hover_pt, r);
                 if is_sel {
@@ -590,6 +653,17 @@ impl GlassPanelController for ForceQuitPanel {
                 );
                 y += 33.0 * s;
             }
+            if has_scroll {
+                let row_step = 33.0 * s;
+                let max_scroll =
+                    (self.apps.len() - FORCE_QUIT_VISIBLE_ROWS) as f32 * row_step;
+                c.draw_overlay_scrollbar(
+                    list_box,
+                    self.scroll_offset as f32 * row_step,
+                    max_scroll,
+                    0.95,
+                );
+            }
         }
 
         let btn_y = 340.0 * s - 50.0 * s;
@@ -597,7 +671,14 @@ impl GlassPanelController for ForceQuitPanel {
         self.cancel_btn = UiRect::new(self.quit_btn.x - 104.0 * s, btn_y, 94.0 * s, 32.0 * s);
 
         let cancel_hov = c.over(hover_pt, self.cancel_btn);
-        c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
+        let cancel_prs = self.pressed == Some(ForceQuitButton::Cancel);
+        c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov || cancel_prs);
+        if cancel_prs {
+            c.fill_rounded_rect(self.cancel_btn, 9.0 * s, c.hover_rgb(), 0.14);
+        }
+        if self.focus == ForceQuitFocus::Cancel {
+            c.draw_focus_ring(self.cancel_btn, 9.0 * s);
+        }
         c.draw_text(
             str_tbl.cancel_btn,
             self.cancel_btn,
@@ -608,12 +689,21 @@ impl GlassPanelController for ForceQuitPanel {
         );
 
         let can_quit = !self.apps.is_empty();
-        c.fill_rounded_rect(
-            self.quit_btn,
-            9.0 * s,
-            c.destructive_rgb(),
-            if can_quit { 0.90 } else { 0.32 },
-        );
+        let quit_hov = c.over(hover_pt, self.quit_btn) && can_quit;
+        let quit_prs = self.pressed == Some(ForceQuitButton::Quit) && can_quit;
+        let quit_alpha = if !can_quit {
+            0.32
+        } else if quit_prs {
+            0.72
+        } else if quit_hov {
+            0.98
+        } else {
+            0.88
+        };
+        c.fill_rounded_rect(self.quit_btn, 9.0 * s, c.destructive_rgb(), quit_alpha);
+        if self.focus == ForceQuitFocus::Quit && can_quit {
+            c.draw_focus_ring(self.quit_btn, 9.0 * s);
+        }
         c.draw_text(
             str_tbl.force_quit_btn,
             self.quit_btn,
@@ -626,33 +716,113 @@ impl GlassPanelController for ForceQuitPanel {
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
         if self.cancel_btn.contains(lx, ly) {
-            return PanelAction::Close(PanelOutcome::Closed);
+            self.focus = ForceQuitFocus::Cancel;
+            self.pressed = Some(ForceQuitButton::Cancel);
+            return PanelAction::Redraw;
         }
-        for (idx, r) in self.row_rects.iter().enumerate() {
+        for &(idx, r) in &self.row_rects {
             if r.contains(lx, ly) {
                 self.selected = idx;
+                self.focus = ForceQuitFocus::List;
+                self.pressed = None;
                 return PanelAction::Redraw;
             }
         }
-        if self.quit_btn.contains(lx, ly) {
-            return self.force_quit_selected();
+        if self.quit_btn.contains(lx, ly) && !self.apps.is_empty() {
+            self.focus = ForceQuitFocus::Quit;
+            self.pressed = Some(ForceQuitButton::Quit);
+            return PanelAction::Redraw;
         }
+        self.pressed = None;
         PanelAction::None
+    }
+
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        match pressed {
+            ForceQuitButton::Cancel if self.cancel_btn.contains(lx, ly) => {
+                PanelAction::Close(PanelOutcome::Closed)
+            }
+            ForceQuitButton::Quit if self.quit_btn.contains(lx, ly) => self.force_quit_selected(),
+            _ => PanelAction::Redraw,
+        }
+    }
+
+    fn on_wheel(&mut self, delta_lines: f32) -> bool {
+        let max_off = self.max_scroll_offset();
+        if max_off == 0 {
+            return false;
+        }
+        let step = if delta_lines > 0.0 { -1isize } else { 1isize };
+        let next = (self.scroll_offset as isize + step).clamp(0, max_off as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
         if vk == VK_ESCAPE.0 {
             return PanelAction::Close(PanelOutcome::Closed);
         }
-        if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-            return self.force_quit_selected();
-        }
-        if vk == VK_DOWN.0 && !self.apps.is_empty() {
-            self.selected = (self.selected + 1) % self.apps.len();
+        if vk == VK_TAB.0 {
+            let reverse = current_ui_modifiers().shift;
+            let order: &[ForceQuitFocus] = if self.apps.is_empty() {
+                &[ForceQuitFocus::Cancel]
+            } else {
+                &[
+                    ForceQuitFocus::List,
+                    ForceQuitFocus::Cancel,
+                    ForceQuitFocus::Quit,
+                ]
+            };
+            let pos = order.iter().position(|&f| f == self.focus).unwrap_or(0) as isize;
+            let next = (pos + if reverse { -1 } else { 1 }).rem_euclid(order.len() as isize);
+            self.focus = order[next as usize];
             return PanelAction::Redraw;
         }
-        if vk == VK_UP.0 && !self.apps.is_empty() {
-            self.selected = (self.selected + self.apps.len() - 1) % self.apps.len();
+        if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            if self.focus == ForceQuitFocus::Cancel {
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
+            return self.force_quit_selected();
+        }
+        if self.apps.is_empty() {
+            return PanelAction::None;
+        }
+        let len = self.apps.len();
+        if vk == VK_DOWN.0 {
+            self.selected = (self.selected + 1) % len;
+            self.ensure_selected_visible();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_UP.0 {
+            self.selected = (self.selected + len - 1) % len;
+            self.ensure_selected_visible();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_HOME.0 {
+            self.selected = 0;
+            self.ensure_selected_visible();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_END.0 {
+            self.selected = len - 1;
+            self.ensure_selected_visible();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_PRIOR.0 {
+            self.selected = self.selected.saturating_sub(FORCE_QUIT_VISIBLE_ROWS);
+            self.ensure_selected_visible();
+            return PanelAction::Redraw;
+        }
+        if vk == VK_NEXT.0 {
+            self.selected = (self.selected + FORCE_QUIT_VISIBLE_ROWS).min(len - 1);
+            self.ensure_selected_visible();
             return PanelAction::Redraw;
         }
         PanelAction::None
@@ -660,6 +830,23 @@ impl GlassPanelController for ForceQuitPanel {
 }
 
 impl ForceQuitPanel {
+    pub(super) fn max_scroll_offset(&self) -> usize {
+        self.apps.len().saturating_sub(FORCE_QUIT_VISIBLE_ROWS)
+    }
+
+    pub(super) fn clamp_scroll(&mut self) {
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
+    }
+
+    pub(super) fn ensure_selected_visible(&mut self) {
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + FORCE_QUIT_VISIBLE_ROWS {
+            self.scroll_offset = self.selected + 1 - FORCE_QUIT_VISIBLE_ROWS;
+        }
+        self.clamp_scroll();
+    }
+
     pub(super) fn force_quit_selected(&mut self) -> PanelAction {
         if let Some(app) = self.apps.get(self.selected)
             && force_terminate_pid(app.pid)
@@ -668,6 +855,7 @@ impl ForceQuitPanel {
             if self.selected >= self.apps.len() && !self.apps.is_empty() {
                 self.selected = self.apps.len() - 1;
             }
+            self.clamp_scroll();
             return PanelAction::Redraw;
         }
         PanelAction::None
@@ -686,6 +874,9 @@ pub fn show_force_quit_dialog(
     let mut panel = ForceQuitPanel {
         apps,
         selected: 0,
+        scroll_offset: 0,
+        focus: ForceQuitFocus::List,
+        pressed: None,
         lang,
         row_rects: Vec::new(),
         quit_btn: zero,
@@ -717,6 +908,8 @@ pub(super) struct ConfirmPanel {
     pub(super) cancel_label: String,
     pub(super) destructive: bool,
     pub(super) confirmed: bool,
+    pub(super) focus_idx: usize, // 0 = Confirm, 1 = Cancel
+    pub(super) pressed: Option<usize>,
     pub(super) ok_btn: UiRect,
     pub(super) cancel_btn: UiRect,
 }
@@ -754,12 +947,20 @@ impl GlassPanelController for ConfirmPanel {
 
         let btn_y = 168.0 * s - 50.0 * s;
         self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
-        if self.cancel_label.is_empty() {
+        let has_cancel = !self.cancel_label.is_empty();
+        if !has_cancel {
             self.cancel_btn = UiRect::new(0.0, 0.0, 0.0, 0.0);
         } else {
             self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
             let cancel_hov = c.over(hover_pt, self.cancel_btn);
-            c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
+            let cancel_prs = self.pressed == Some(1);
+            c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov || cancel_prs);
+            if cancel_prs {
+                c.fill_rounded_rect(self.cancel_btn, 9.0 * s, c.hover_rgb(), 0.14);
+            }
+            if self.focus_idx == 1 {
+                c.draw_focus_ring(self.cancel_btn, 9.0 * s);
+            }
             c.draw_text(
                 &self.cancel_label,
                 self.cancel_btn,
@@ -775,7 +976,19 @@ impl GlassPanelController for ConfirmPanel {
         } else {
             c.accent_rgb()
         };
-        c.fill_rounded_rect(self.ok_btn, 9.0 * s, ok_rgb, 0.92);
+        let ok_hov = c.over(hover_pt, self.ok_btn);
+        let ok_prs = self.pressed == Some(0);
+        let ok_alpha = if ok_prs {
+            0.74
+        } else if ok_hov {
+            0.98
+        } else {
+            0.90
+        };
+        c.fill_rounded_rect(self.ok_btn, 9.0 * s, ok_rgb, ok_alpha);
+        if self.focus_idx == 0 || !has_cancel {
+            c.draw_focus_ring(self.ok_btn, 9.0 * s);
+        }
         c.draw_text(
             &self.confirm_label,
             self.ok_btn,
@@ -788,22 +1001,45 @@ impl GlassPanelController for ConfirmPanel {
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
         if self.ok_btn.contains(lx, ly) {
+            self.focus_idx = 0;
+            self.pressed = Some(0);
+            return PanelAction::Redraw;
+        }
+        if !self.cancel_label.is_empty() && self.cancel_btn.contains(lx, ly) {
+            self.focus_idx = 1;
+            self.pressed = Some(1);
+            return PanelAction::Redraw;
+        }
+        self.pressed = None;
+        PanelAction::None
+    }
+
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        if pressed == 0 && self.ok_btn.contains(lx, ly) {
             self.confirmed = true;
             return PanelAction::Close(PanelOutcome::Closed);
         }
-        if self.cancel_btn.contains(lx, ly) {
+        if pressed == 1 && !self.cancel_label.is_empty() && self.cancel_btn.contains(lx, ly) {
             self.confirmed = false;
             return PanelAction::Close(PanelOutcome::Closed);
         }
-        PanelAction::None
+        PanelAction::Redraw
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
         if vk == VK_ESCAPE.0 {
             self.confirmed = false;
             PanelAction::Close(PanelOutcome::Closed)
-        } else if vk == VK_RETURN.0 {
-            self.confirmed = true;
+        } else if (vk == VK_TAB.0 || vk == VK_LEFT.0 || vk == VK_RIGHT.0)
+            && !self.cancel_label.is_empty()
+        {
+            self.focus_idx = 1 - self.focus_idx;
+            PanelAction::Redraw
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            self.confirmed = self.focus_idx == 0 || self.cancel_label.is_empty();
             PanelAction::Close(PanelOutcome::Closed)
         } else {
             PanelAction::None
@@ -831,6 +1067,8 @@ pub fn show_confirm_dialog(
         cancel_label: cancel_label.to_string(),
         destructive,
         confirmed: false,
+        focus_idx: 0,
+        pressed: None,
         ok_btn: zero,
         cancel_btn: zero,
     };
