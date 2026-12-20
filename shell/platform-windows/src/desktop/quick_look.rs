@@ -1,13 +1,13 @@
 //! Quick Look for what is on the desktop: one window over everything with a picture, the pages
-//! of a PDF, a text, or else what is known of the file. Space or Escape closes it, and the
-//! arrows go through the items it was opened with, or through the pages.
+//! of a PDF, a syntax-highlighted text, or else what is known of the file. Space or Escape closes
+//! it, and the arrows go through the items it was opened with, or through the pages.
 //!
 //! It runs in a process of its own, so a file that cannot be read takes nothing else with it.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use desktop_ui::scene::count_of_items;
 use finder_core::{
@@ -16,14 +16,23 @@ use finder_core::{
 };
 use finder_render::MacIconAtlas;
 use finder_render::quick_look::{
-    MAX_PREVIEW_TEXT_BYTES, PREVIEW_MAX_LINES, PREVIEW_READ_LIMIT, fit_bitmap_in_rect,
+    MAX_PREVIEW_TEXT_BYTES, PREVIEW_LINE_HEIGHT_DIP, PREVIEW_MAX_LINES, PREVIEW_READ_LIMIT,
+    draw_media_preview, draw_text_preview, text_preview_content_height,
 };
-use mako_chrome::{ChromeHitTarget, WindowCapabilities};
-use mako_ui::geom::inset_rect;
-use mako_ui::sdf::segment;
-use mako_ui::{Canvas, ClipRect, FontFace, RectF, TextEngine, ThemeTokens};
+use mako_chrome::{
+    ChromeAction, ChromeAnimation, ChromeClipRect, ChromeHitTarget, ChromeLayout, ChromeRect,
+    ChromeStyle, ChromeThemeMode, TrafficLightMetrics, TrafficLightPalette,
+    TrafficLightRasterCache, TrafficLightSide, WindowCapabilities, WindowChromeState,
+    render_traffic_lights_animated,
+};
+use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::motion::SmoothScroller;
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::{Canvas, FontFace, RectF, TextEngine, ThemeTokens};
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
-use shell_core::{Appearance, DockConfig, IconBitmap, ScreenRect, set_active_language};
+use shell_core::{
+    Appearance, DockConfig, GlassProfile, IconBitmap, ScreenRect, set_active_language,
+};
 use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
@@ -38,10 +47,17 @@ use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem, local_utc_offset_
 use crate::tracker::ComStaGuard;
 
 const ARG: &str = "--quick-look";
-/// The bar with the close button, the name and what opens the file.
+/// The titlebar with standard traffic lights, the file name, and what opens the file.
 const BAR: f32 = 44.0;
 const PAD: f32 = 12.0;
-const LINE: f32 = 17.0;
+const FOOT: f32 = 30.0;
+
+const QUICK_LOOK_CAPABILITIES: WindowCapabilities = WindowCapabilities {
+    closable: true,
+    minimizable: false,
+    maximizable: false,
+    resizable: true,
+};
 
 /// Opens the window for `paths`.
 pub(super) fn show(paths: &[PathBuf]) {
@@ -62,7 +78,10 @@ pub(super) enum Seen {
         page: u32,
         pages: u32,
     },
-    Text(Vec<String>),
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+    },
     /// Its icon, and what is known of it.
     About {
         icon: Option<IconBitmap>,
@@ -70,23 +89,34 @@ pub(super) enum Seen {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Button {
+    Open,
+    PrevPage,
+    NextPage,
+}
+
 /// What the window shows now.
 pub(super) struct View {
     pub(super) entry: FileEntry,
     pub(super) program: Option<String>,
     pub(super) seen: Seen,
-    pub(super) scroll: f32,
+    pub(super) scroller: SmoothScroller,
     pub(super) hovered: Option<Button>,
+    pub(super) pressed: Option<Button>,
 }
 
 impl View {
-    pub(super) fn new(entry: FileEntry) -> Self {
+    pub(super) fn new(entry: FileEntry, reduced_motion: bool) -> Self {
+        let mut scroller = SmoothScroller::new();
+        scroller.set_reduced_motion(reduced_motion);
         Self {
             entry,
             program: None,
             seen: Seen::Nothing,
-            scroll: 0.0,
+            scroller,
             hovered: None,
+            pressed: None,
         }
     }
 
@@ -97,106 +127,232 @@ impl View {
         let program = self.program.as_ref()?;
         Some(fill(desktop_strings().open_with_program, &[program]))
     }
+
+    fn text_viewport(size: (usize, usize), scale: f32) -> RectF {
+        let top = (BAR * scale).round();
+        RectF::new(
+            0.0,
+            top,
+            size.0 as f32,
+            (size.1 as f32 - top).max(1.0),
+        )
+    }
+
+    fn sync_scroll_bounds(&mut self, size: (usize, usize), scale: f32) {
+        if let Seen::Text { lines, truncated } = &self.seen {
+            let vp = Self::text_viewport(size, scale);
+            let content_h = text_preview_content_height(lines.len(), *truncated, scale);
+            self.scroller.set_bounds(content_h, vp.height);
+        } else {
+            self.scroller.set_bounds(0.0, 0.0);
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Button {
-    Close,
-    Open,
+pub(super) fn compute_chrome_layout(width: f32, height: f32, scale: f32) -> ChromeLayout {
+    ChromeLayout::compute(
+        width,
+        height,
+        scale,
+        ChromeStyle::UnifiedTitlebar {
+            height_dip: BAR,
+            side: TrafficLightSide::Left,
+            margin_x_dip: 14.0,
+        },
+        QUICK_LOOK_CAPABILITIES,
+        false,
+        TrafficLightMetrics::MACOS_STANDARD,
+    )
 }
 
 /// Draws the window. All sizes are in pixels.
 pub(super) struct Painter {
     text: TextEngine,
     atlas: MacIconAtlas,
+    toolbar_icons: ToolbarIconAtlas,
+    tl_cache: TrafficLightRasterCache,
     tokens: ThemeTokens,
+    glass: GlassProfile,
     scale: f32,
 }
 
 impl Painter {
-    pub(super) fn new(text: TextEngine, tokens: ThemeTokens, scale: f32) -> Self {
+    pub(super) fn new(
+        text: TextEngine,
+        tokens: ThemeTokens,
+        glass: GlassProfile,
+        scale: f32,
+    ) -> Self {
         Self {
             text,
             atlas: MacIconAtlas::new(),
+            toolbar_icons: ToolbarIconAtlas::new(),
+            tl_cache: TrafficLightRasterCache::new(),
             tokens,
+            glass,
             scale,
         }
-    }
-
-    fn close_rect(&self) -> RectF {
-        let s = self.scale;
-        RectF::new(PAD * s, (BAR * 0.5 - 13.0) * s, 26.0 * s, 26.0 * s)
     }
 
     /// The button that opens the file, as wide as what it says.
     fn open_rect(&mut self, view: &View, width: f32) -> Option<RectF> {
         let label = view.open_label()?;
         let s = self.scale;
-        let wide = self.text.measure_width(&label, FontFace::Semibold, 12.5 * s) + 26.0 * s;
-        let x = width - PAD * s - wide;
-        Some(RectF::new(x, (BAR * 0.5 - 13.0) * s, wide, 26.0 * s))
+        let wide = self.text.measure_width(&label, FontFace::Semibold, (12.5 * s).round())
+            + (26.0 * s).round();
+        let h = (26.0 * s).round();
+        let x = (width - PAD * s - wide).round();
+        Some(RectF::new(x, ((BAR * s - h) * 0.5).round(), wide, h))
     }
 
-    pub(super) fn paint(&mut self, pixels: &mut [u32], size: (usize, usize), view: &View) {
+    /// PDF pagination buttons `(prev, next)` centered around the page indicator in the footer.
+    fn page_buttons(&self, view: &View, size: (usize, usize)) -> Option<(RectF, RectF)> {
+        let Seen::Page { pages, .. } = view.seen else {
+            return None;
+        };
+        if pages <= 1 {
+            return None;
+        }
+        let s = self.scale;
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let foot = (FOOT * s).round();
+        let btn_sz = (22.0 * s).round();
+        let y = (h - foot + (foot - btn_sz) * 0.5).round();
+        let half_gap = (62.0 * s).round();
+        let cx = w * 0.5;
+        let prev = RectF::new((cx - half_gap - btn_sz).round(), y, btn_sz, btn_sz);
+        let next = RectF::new((cx + half_gap).round(), y, btn_sz, btn_sz);
+        Some((prev, next))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint(
+        &mut self,
+        pixels: &mut [u32],
+        size: (usize, usize),
+        view: &View,
+        chrome_layout: &ChromeLayout,
+        chrome_state: &WindowChromeState,
+        chrome_anim: &ChromeAnimation,
+    ) {
         let (w, h) = (size.0 as f32, size.1 as f32);
         let mut canvas = Canvas::new(pixels, size.0, size.1);
         let paper = self.tokens.background | 0xFF00_0000;
         canvas.fill_rect(RectF::new(0.0, 0.0, w, h), paper);
-        self.paint_bar(&mut canvas, view);
-        let top = BAR * self.scale;
-        self.paint_seen(&mut canvas, view, RectF::new(0.0, top, w, (h - top).max(1.0)));
+        self.paint_bar(&mut canvas, view, chrome_layout, chrome_state, chrome_anim);
+        let top = (BAR * self.scale).round();
+        self.paint_seen(
+            &mut canvas,
+            view,
+            RectF::new(0.0, top, w, (h - top).max(1.0)),
+            size,
+        );
         let line = RectF::new(0.0, top - 1.0, w, 1.0);
         canvas.fill_rect(line, self.tokens.separator);
     }
 
-    fn paint_bar(&mut self, canvas: &mut Canvas<'_>, view: &View) {
+    fn paint_bar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        view: &View,
+        chrome_layout: &ChromeLayout,
+        chrome_state: &WindowChromeState,
+        chrome_anim: &ChromeAnimation,
+    ) {
         let (s, t, w) = (self.scale, self.tokens, canvas.width as f32);
-        let button = |canvas: &mut Canvas<'_>, rect: RectF, which: Button| {
-            let over = view.hovered == Some(which);
-            // The plain `control` is white, as the window is in the light theme.
-            let fill = if over { t.control_pressed } else { t.control_hover };
-            canvas.fill_rounded_rect(rect, rect.height * 0.5, fill);
-        };
-        let close = self.close_rect();
-        button(canvas, close, Button::Close);
-        let (cx, cy, arm) = (close.center_x(), close.center_y(), 4.0 * s);
-        canvas.fill_sdf(close, t.primary, |x, y| {
-            let down = segment(x, y, cx - arm, cy - arm, cx + arm, cy + arm);
-            let up = segment(x, y, cx - arm, cy + arm, cx + arm, cy - arm);
-            down.min(up) - 0.85 * s
+        let anim_snap = chrome_anim.snapshot();
+        let palette = TrafficLightPalette::for_mode(if t.dark {
+            ChromeThemeMode::Dark
+        } else {
+            ChromeThemeMode::Light
         });
+        render_traffic_lights_animated(
+            canvas.pixels,
+            canvas.width,
+            canvas.height,
+            ChromeClipRect {
+                x0: 0,
+                y0: 0,
+                x1: canvas.width as i32,
+                y1: (BAR * s).ceil() as i32,
+            },
+            &chrome_layout.traffic_lights,
+            chrome_state,
+            &anim_snap,
+            &palette,
+            &mut self.tl_cache,
+        );
+
         let open = self.open_rect(view, w);
         if let (Some(open), Some(label)) = (open, view.open_label()) {
-            button(canvas, open, Button::Open);
-            self.text
-                .draw_text_centered(canvas, &label, open, FontFace::Semibold, 12.5 * s, t.primary);
+            let look = ButtonLook {
+                hovered: view.hovered == Some(Button::Open),
+                pressed: view.pressed == Some(Button::Open) && view.hovered == Some(Button::Open),
+                focused: false,
+                disabled: false,
+            };
+            draw_button(
+                canvas,
+                &mut self.text,
+                open,
+                &label,
+                ButtonVariant::Secondary,
+                look,
+                self.glass,
+                &t,
+                s,
+            );
         }
-        let x = close.right() + 12.0 * s;
+
+        let x = chrome_layout.traffic_lights.group_rect.right() + 14.0 * s;
         let end = open.map_or(w, |open| open.x) - 12.0 * s;
         let room = RectF::new(x, 0.0, (end - x).max(1.0), BAR * s);
         let name = &view.entry.name;
-        self.text
-            .draw_text_in_rect(canvas, name, room, FontFace::Semibold, 13.5 * s, t.primary);
+        self.text.draw_text_in_rect(
+            canvas,
+            name,
+            room,
+            FontFace::Semibold,
+            (13.5 * s).round(),
+            t.primary,
+        );
     }
 
-    fn paint_seen(&mut self, canvas: &mut Canvas<'_>, view: &View, space: RectF) {
+    fn paint_seen(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        view: &View,
+        space: RectF,
+        size: (usize, usize),
+    ) {
         let (s, t) = (self.scale, self.tokens);
         match &view.seen {
             Seen::Nothing => {}
             Seen::Picture(picture) => {
-                canvas.blit_bitmap(picture, fit_bitmap_in_rect(picture, inset_rect(space, PAD * s)), 1.0);
+                let foot = (FOOT * s).round();
+                let media_room =
+                    RectF::new(space.x, space.y, space.width, (space.height - foot).max(1.0));
+                draw_media_preview(canvas, picture, media_room, false, PAD * s, s);
+                let dims = format!("{} \u{d7} {}", picture.width, picture.height);
+                let under = RectF::new(space.x, space.bottom() - foot, space.width, foot);
+                self.text.draw_text_centered(
+                    canvas,
+                    &dims,
+                    under,
+                    FontFace::Regular,
+                    (11.5 * s).round(),
+                    t.secondary,
+                );
             }
             Seen::Page {
                 picture,
                 page,
                 pages,
             } => {
-                let foot = 26.0 * s;
-                let paper = RectF::new(space.x, space.y, space.width, space.height - foot);
-                let sheet = fit_bitmap_in_rect(picture, inset_rect(paper, PAD * s));
-                canvas.draw_rounded_shadow(sheet, 2.0 * s, 10.0 * s, 2.0 * s, 0x40_000000);
-                canvas.fill_rect(sheet, 0xFF_FFFFFF);
-                canvas.blit_bitmap(picture, sheet, 1.0);
+                let foot = (FOOT * s).round();
+                let paper =
+                    RectF::new(space.x, space.y, space.width, (space.height - foot).max(1.0));
+                draw_media_preview(canvas, picture, paper, true, PAD * s, s);
                 let says = fill(finder_strings().quicklook_page_of, &[&(page + 1), pages]);
                 let under = RectF::new(space.x, space.bottom() - foot, space.width, foot);
                 self.text.draw_text_centered(
@@ -204,29 +360,70 @@ impl Painter {
                     &says,
                     under,
                     FontFace::Regular,
-                    12.0 * s,
+                    (12.0 * s).round(),
                     t.secondary,
                 );
-            }
-            Seen::Text(lines) => {
-                canvas.fill_rect(space, t.card | 0xFF00_0000);
-                let mut page = canvas.with_clip(ClipRect::from_rect_f(space));
-                let line_h = (LINE * s).round();
-                let wide = space.width - PAD * 3.0 * s;
-                for (n, line) in lines.iter().enumerate() {
-                    let y = space.y + PAD * s + n as f32 * line_h - view.scroll;
-                    if y < space.bottom() && y + line_h > space.y {
-                        let rect = RectF::new(PAD * 1.5 * s, y, wide, line_h);
-                        self.text.draw_text_in_rect(
-                            &mut page,
-                            line,
+                if let Some((prev_r, next_r)) = self.page_buttons(view, size) {
+                    let glyph_px = (10.0 * s).round().max(8.0) as u32;
+                    for (rect, btn, icon, disabled) in [
+                        (prev_r, Button::PrevPage, ToolbarIconKind::Back, *page == 0),
+                        (
+                            next_r,
+                            Button::NextPage,
+                            ToolbarIconKind::Forward,
+                            *page + 1 >= *pages,
+                        ),
+                    ] {
+                        let look = ButtonLook {
+                            hovered: view.hovered == Some(btn) && !disabled,
+                            pressed: view.pressed == Some(btn)
+                                && view.hovered == Some(btn)
+                                && !disabled,
+                            focused: false,
+                            disabled,
+                        };
+                        draw_button(
+                            canvas,
+                            &mut self.text,
                             rect,
-                            FontFace::Mono,
-                            12.5 * s,
-                            t.primary,
+                            "",
+                            ButtonVariant::Secondary,
+                            look,
+                            self.glass,
+                            &t,
+                            s,
+                        );
+                        let tint = if disabled {
+                            mako_ui::color::with_alpha(t.secondary, 0.45)
+                        } else {
+                            t.primary
+                        };
+                        blit_toolbar_icon(
+                            canvas,
+                            &mut self.toolbar_icons,
+                            icon,
+                            glyph_px,
+                            rect.center_x(),
+                            rect.center_y(),
+                            tint,
                         );
                     }
                 }
+            }
+            Seen::Text { lines, truncated } => {
+                canvas.fill_rect(space, t.card | 0xFF00_0000);
+                draw_text_preview(
+                    canvas,
+                    &mut self.text,
+                    space,
+                    lines,
+                    &view.entry.extension,
+                    *truncated,
+                    view.scroller.offset(),
+                    view.scroller.scrollbar_alpha.max(0.45),
+                    &t,
+                    s,
+                );
             }
             Seen::About { icon, lines } => {
                 self.paint_about(canvas, view, icon.as_ref(), lines, space);
@@ -269,10 +466,10 @@ impl Painter {
         let top = space.center_y() - (lines.len() + 1) as f32 * line_h * 0.5;
         let wide = (space.right() - x - PAD * s).max(1.0);
         let place = |n: usize| RectF::new(x, top + n as f32 * line_h, wide, line_h);
-        let name = (&entry.name, FontFace::Semibold, 17.0 * s, t.primary);
+        let name = (&entry.name, FontFace::Semibold, (17.0 * s).round(), t.primary);
         let rest = lines
             .iter()
-            .map(|line| (line, FontFace::Regular, 13.0 * s, t.secondary));
+            .map(|line| (line, FontFace::Regular, (13.0 * s).round(), t.secondary));
         for (n, (line, face, size, ink)) in std::iter::once(name).chain(rest).enumerate() {
             self.text
                 .draw_text_in_rect(canvas, line, place(n), face, size, ink);
@@ -289,24 +486,31 @@ fn unix_secs(at: Option<SystemTime>) -> i64 {
 fn entry_of(path: &Path) -> FileEntry {
     let meta = std::fs::metadata(path).ok();
     let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-    let extension = path
-        .extension()
-        .filter(|_| !is_dir)
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
     let raw = FsEntryRaw {
-        name: path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        ),
+        name,
         path: path.to_path_buf(),
         is_dir,
         is_hidden: false,
         is_system: false,
         is_symlink: false,
-        size_bytes: meta.as_ref().map_or(0, std::fs::Metadata::len),
-        modified_unix_secs: unix_secs(meta.as_ref().and_then(|meta| meta.modified().ok())),
-        created_unix_secs: unix_secs(meta.as_ref().and_then(|meta| meta.created().ok())),
+        size_bytes: if is_dir {
+            0
+        } else {
+            meta.as_ref().map_or(0, std::fs::Metadata::len)
+        },
+        modified_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.modified().ok())),
+        created_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.created().ok())),
         extension,
     };
     FileEntry::from_raw(raw, Vec::new())
@@ -332,9 +536,10 @@ fn look(entry: &FileEntry, page: u32, most: (u32, u32)) -> Seen {
     if !entry.is_dir
         && entry.kind.is_previewable_text(&entry.extension)
         && entry.size_bytes <= MAX_PREVIEW_TEXT_BYTES
-        && let Ok((lines, _)) = files.load_text_preview(&entry.path, PREVIEW_READ_LIMIT, PREVIEW_MAX_LINES)
+        && let Ok((lines, truncated)) =
+            files.load_text_preview(&entry.path, PREVIEW_READ_LIMIT, PREVIEW_MAX_LINES)
     {
-        return Seen::Text(lines);
+        return Seen::Text { lines, truncated };
     }
     let size = if entry.is_dir {
         let list = files.list_dir(&entry.path, false);
@@ -370,17 +575,20 @@ struct QuickLook {
     at: usize,
     view: View,
     painter: Painter,
+    chrome_layout: ChromeLayout,
+    chrome_state: WindowChromeState,
+    chrome_anim: ChromeAnimation,
     frame: Vec<u32>,
     size: (usize, usize),
     /// Cached Open button bounds so `chrome_hit_test` only excludes the button, not half the bar.
     open_rect: Option<RectF>,
     appearance: Appearance,
+    last_tick: Instant,
     /// Counts the looks, so that a late answer is not shown.
     turn: u64,
     found: Receiver<Found>,
     tell: Sender<Found>,
     wake: AppWakeHandle,
-    pressed: Option<Button>,
     /// The largest picture worth reading.
     most: (u32, u32),
     /// Whether directories open in Mako Finder or Windows File Explorer.
@@ -426,17 +634,29 @@ impl QuickLook {
         let count = self.paths.len() as isize;
         if count > 1 {
             self.at = (self.at as isize + by).rem_euclid(count) as usize;
-            self.view = View::new(entry_of(&self.paths[self.at]));
+            self.view = View::new(
+                entry_of(&self.paths[self.at]),
+                self.appearance.reduce_motion,
+            );
             self.look_at(0);
         }
     }
 
     fn button_at(&mut self, x: f32, y: f32) -> Option<Button> {
-        if self.painter.close_rect().contains(x, y) {
-            return Some(Button::Close);
+        if let Some(open) = self.painter.open_rect(&self.view, self.size.0 as f32)
+            && open.contains(x, y)
+        {
+            return Some(Button::Open);
         }
-        let open = self.painter.open_rect(&self.view, self.size.0 as f32)?;
-        open.contains(x, y).then_some(Button::Open)
+        if let Some((prev, next)) = self.painter.page_buttons(&self.view, self.size) {
+            if prev.contains(x, y) {
+                return Some(Button::PrevPage);
+            }
+            if next.contains(x, y) {
+                return Some(Button::NextPage);
+            }
+        }
+        None
     }
 
     fn open(&self) {
@@ -448,24 +668,56 @@ impl QuickLook {
         }
     }
 
+    fn is_animating(&self) -> bool {
+        self.view.scroller.is_animating() || self.chrome_anim.is_animating()
+    }
+
+    fn sync_animation(&mut self, window: &mut MakoAppWindow) {
+        let active = self.is_animating();
+        if active {
+            self.last_tick = Instant::now();
+        }
+        window.set_animating(active);
+    }
+
     fn draw(&mut self, window: &mut MakoAppWindow) {
         let (w, h) = self.size;
         if w == 0 || h == 0 {
             return;
         }
+        self.view.sync_scroll_bounds(self.size, self.painter.scale);
         self.frame.resize(w * h, 0);
         self.open_rect = self.painter.open_rect(&self.view, w as f32);
-        self.painter.paint(&mut self.frame, self.size, &self.view);
+        self.painter.paint(
+            &mut self.frame,
+            self.size,
+            &self.view,
+            &self.chrome_layout,
+            &self.chrome_state,
+            &self.chrome_anim,
+        );
         let whole = [ScreenRect::new(0, 0, w as i32, h as i32)];
         let _ = window.present_rects(w as u32, h as u32, &self.frame, &whole);
+        self.sync_animation(window);
     }
 
     fn scroll(&mut self, by: f32) {
-        if let Seen::Text(lines) = &self.view.seen {
-            let s = self.painter.scale;
-            let all = lines.len() as f32 * (LINE * s).round() + PAD * 2.0 * s;
-            let room = self.size.1 as f32 - BAR * s;
-            self.view.scroll = (self.view.scroll + by).clamp(0.0, (all - room).max(0.0));
+        if matches!(self.view.seen, Seen::Text { .. }) {
+            self.view.sync_scroll_bounds(self.size, self.painter.scale);
+            self.view.scroller.scroll_by(by);
+        }
+    }
+
+    fn turn_page(&mut self, forward: bool) {
+        if let Seen::Page { page, pages, .. } = self.view.seen {
+            let next = if forward {
+                page + 1
+            } else {
+                page.saturating_sub(1)
+            };
+            if next != page && next < pages {
+                self.look_at(next);
+            }
         }
     }
 
@@ -481,18 +733,15 @@ impl QuickLook {
             }
             0x25 => self.step(-1),
             0x27 => self.step(1),
-            // Up, down, and the same by pages.
+            // Up, down, PageUp, PageDown.
             0x26 | 0x28 | 0x21 | 0x22 => {
                 let on = matches!(vk, 0x28 | 0x22);
-                if let Seen::Page { page, pages, .. } = &self.view.seen {
-                    let next = if on { page + 1 } else { page.saturating_sub(1) };
-                    if next != *page && next < *pages {
-                        self.look_at(next);
-                    }
+                if matches!(self.view.seen, Seen::Page { .. }) {
+                    self.turn_page(on);
                     return None;
                 }
                 let lines = if matches!(vk, 0x21 | 0x22) { 20.0 } else { 3.0 };
-                let by = lines * LINE * self.painter.scale;
+                let by = lines * PREVIEW_LINE_HEIGHT_DIP * self.painter.scale;
                 self.scroll(if on { by } else { -by });
             }
             _ => return None,
@@ -503,14 +752,11 @@ impl QuickLook {
 
 impl AppWindowHandler for QuickLook {
     fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
-        if y < BAR * self.painter.scale
-            && !self.painter.close_rect().contains(x, y)
-            && !self.open_rect.is_some_and(|r| r.contains(x, y))
-        {
-            ChromeHitTarget::DragArea
-        } else {
-            ChromeHitTarget::Client
+        let mut exclusions = Vec::with_capacity(1);
+        if let Some(open) = self.open_rect {
+            exclusions.push(ChromeRect::new(open.x, open.y, open.width, open.height));
         }
+        self.chrome_layout.hit_test(x, y, &exclusions, &[])
     }
 
     fn cursor_shape(&self) -> WinCursor {
@@ -525,40 +771,94 @@ impl AppWindowHandler for QuickLook {
                 None => return,
             },
             AppWindowEvent::Wheel { delta_y, .. } => {
-                let by = -delta_y * 3.0 * LINE * self.painter.scale;
+                let by = -delta_y * 3.0 * PREVIEW_LINE_HEIGHT_DIP * self.painter.scale;
                 self.scroll(by);
             }
             AppWindowEvent::MouseMove { x, y, .. } => {
+                let tl_changed = self
+                    .chrome_state
+                    .on_pointer_move(&self.chrome_layout.traffic_lights, x, y);
+                if tl_changed {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
                 let over = self.button_at(x, y);
-                if over == self.view.hovered {
+                if !tl_changed && over == self.view.hovered {
                     return;
                 }
                 self.view.hovered = over;
             }
-            AppWindowEvent::MouseLeave => self.view.hovered = None,
+            AppWindowEvent::MouseLeave => {
+                if self.chrome_state.on_pointer_leave() {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
+                self.view.hovered = None;
+            }
             AppWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
-                self.pressed = self.button_at(x, y);
+                if self
+                    .chrome_state
+                    .on_pointer_down(&self.chrome_layout.traffic_lights, x, y)
+                {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.draw(window);
+                    return;
+                }
+                self.view.pressed = self.button_at(x, y);
+                if self.view.pressed.is_some() {
+                    self.draw(window);
+                }
                 return;
             }
             AppWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
-                let pressed = self.pressed.take();
-                if pressed.is_some() && pressed == self.button_at(x, y) {
-                    if pressed == Some(Button::Open) {
-                        self.open();
-                    }
-                    window.request_close();
+                let chrome_upd = self
+                    .chrome_state
+                    .on_pointer_up(&self.chrome_layout.traffic_lights, x, y);
+                if chrome_upd.dirty {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
                 }
-                return;
+                if chrome_upd.action == Some(ChromeAction::Close) {
+                    return window.request_close();
+                }
+                let pressed = self.view.pressed.take();
+                if pressed.is_some() && pressed == self.button_at(x, y) {
+                    match pressed {
+                        Some(Button::Open) => {
+                            self.open();
+                            return window.request_close();
+                        }
+                        Some(Button::PrevPage) => self.turn_page(false),
+                        Some(Button::NextPage) => self.turn_page(true),
+                        None => {}
+                    }
+                }
+            }
+            AppWindowEvent::FocusChanged(focused) => {
+                if self.chrome_state.on_focus_changed(focused) {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                } else {
+                    return;
+                }
+            }
+            AppWindowEvent::AnimationTick => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+                self.last_tick = now;
+                let moved = self.view.scroller.step(dt) | self.chrome_anim.step(dt);
+                if !moved {
+                    window.set_animating(false);
+                    return;
+                }
             }
             AppWindowEvent::WorkerWake => {
                 while let Ok(Found(turn, seen, program)) = self.found.try_recv() {
                     if turn == self.turn {
                         if !matches!(seen, Seen::Nothing) {
                             self.view.seen = seen;
+                            self.view.scroller.jump_to(0.0);
+                            self.view.sync_scroll_bounds(self.size, self.painter.scale);
                         }
                         self.view.program = program;
                     }
@@ -572,9 +872,12 @@ impl AppWindowHandler for QuickLook {
             } => {
                 self.size = (width as usize, height as usize);
                 self.painter.scale = dpi_scale;
+                self.chrome_layout = compute_chrome_layout(width as f32, height as f32, dpi_scale);
+                self.view.sync_scroll_bounds(self.size, dpi_scale);
             }
             AppWindowEvent::SystemThemeChanged(dark) => {
                 self.painter.tokens = ThemeTokens::from_appearance(&self.appearance, dark);
+                window.set_dark_mode(self.appearance.interface.dark(dark));
             }
             AppWindowEvent::CloseRequested => return window.request_close(),
             AppWindowEvent::PaintRequested => {}
@@ -606,7 +909,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         (work.width as f32 * 0.72) as u32,
         (work.height as f32 * 0.78) as u32,
     );
-    let mut view = View::new(entry_of(first));
+    let mut view = View::new(entry_of(first), appearance.reduce_motion);
     {
         // The window is as large as what it shows, so that is read first.
         let _com = ComStaGuard::init();
@@ -624,16 +927,11 @@ pub(super) fn run(args: &[OsString]) -> bool {
         ),
         min_size: (320, 200),
         dark_mode: appearance.interface.dark(os_dark),
-        enable_glass_backdrop: false,
-        golden_gate_frame: false,
+        enable_glass_backdrop: true,
+        golden_gate_frame: true,
         accept_drops: false,
         auto_capture_on_lbutton: true,
-        capabilities: WindowCapabilities {
-            closable: true,
-            minimizable: false,
-            maximizable: false,
-            resizable: true,
-        },
+        capabilities: QUICK_LOOK_CAPABILITIES,
     });
     let Ok(mut window) = window else {
         return true;
@@ -643,18 +941,30 @@ pub(super) fn run(args: &[OsString]) -> bool {
     fonts.mono = Win32FontSource.load_mono_font();
     let tokens = ThemeTokens::from_appearance(&appearance, os_dark);
     let (tell, found) = channel();
+    let chrome_layout = compute_chrome_layout(width as f32, height as f32, scale);
+    let chrome_state = WindowChromeState::new(QUICK_LOOK_CAPABILITIES);
+    let chrome_anim = ChromeAnimation::from_state(&chrome_state);
+    view.sync_scroll_bounds((width as usize, height as usize), scale);
     let mut app = QuickLook {
         at: 0,
-        painter: Painter::new(TextEngine::from_system_fonts(&fonts), tokens, scale),
+        painter: Painter::new(
+            TextEngine::from_system_fonts(&fonts),
+            tokens,
+            appearance.glass,
+            scale,
+        ),
+        chrome_layout,
+        chrome_state,
+        chrome_anim,
         frame: Vec::new(),
         size: (width as usize, height as usize),
         open_rect: None,
         appearance,
+        last_tick: Instant::now(),
         turn: 0,
         found,
         tell,
         wake: window.wake_handle(),
-        pressed: None,
         most,
         use_finder: appearance.defaults.finder_for_mako_folders,
         paths,
@@ -671,14 +981,12 @@ pub(super) fn run(args: &[OsString]) -> bool {
 /// As large as what it shows, between two sizes.
 fn window_size(seen: &Seen, scale: f32, most: (u32, u32)) -> (i32, i32) {
     let dip = |points: f32| (points * scale) as u32;
-    let (pad, bar) = (dip(PAD * 2.0), dip(BAR));
+    let (pad, bar, foot) = (dip(PAD * 2.0), dip(BAR), dip(FOOT));
     let (w, h) = match seen {
-        Seen::Picture(picture) => (picture.width + pad, picture.height + pad + bar),
-        Seen::Page { picture, .. } => (
-            picture.width + pad,
-            picture.height + pad + bar + dip(26.0),
-        ),
-        Seen::Text(_) => (dip(760.0), dip(620.0)),
+        Seen::Picture(picture) | Seen::Page { picture, .. } => {
+            (picture.width + pad, picture.height + pad + bar + foot)
+        }
+        Seen::Text { .. } => (dip(760.0), dip(620.0)),
         Seen::About { .. } | Seen::Nothing => (dip(620.0), dip(320.0)),
     };
     (
@@ -690,6 +998,7 @@ fn window_size(seen: &Seen, scale: f32, most: (u32, u32)) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use finder_render::quick_look::fit_bitmap_in_rect;
 
     #[test]
     fn a_picture_is_shown_whole_and_never_larger_than_it_is() {
@@ -709,6 +1018,47 @@ mod tests {
         assert!(w <= 1400 && h <= 800);
         let tiny = Seen::Picture(IconBitmap::new(10, 10, vec![0; 100]));
         assert_eq!(window_size(&tiny, 1.0, most), (420, 260));
+    }
+
+    #[test]
+    fn chrome_hit_test_exposes_resize_borders_traffic_light_and_full_titlebar_drag() {
+        let layout = compute_chrome_layout(600.0, 400.0, 1.0);
+        let open = ChromeRect::new(510.0, 9.0, 78.0, 26.0);
+        // Right edge is resizable.
+        assert!(matches!(
+            layout.hit_test(598.0, 200.0, &[open], &[]),
+            ChromeHitTarget::Resize(_)
+        ));
+        // Right side of the titlebar outside the Open button still drags the window.
+        assert_eq!(
+            layout.hit_test(450.0, 20.0, &[open], &[]),
+            ChromeHitTarget::DragArea
+        );
+        // Open button itself stays interactive client area.
+        assert_eq!(
+            layout.hit_test(540.0, 20.0, &[open], &[]),
+            ChromeHitTarget::Client
+        );
+    }
+
+    #[test]
+    fn text_preview_scrolls_smoothly_and_settles_to_zero_idle() {
+        let mut view = View::new(entry_of(Path::new("demo.rs")), false);
+        view.seen = Seen::Text {
+            lines: (0..200).map(|i| format!("let line_{i} = {i};")).collect(),
+            truncated: false,
+        };
+        view.sync_scroll_bounds((600, 400), 1.0);
+        assert!(view.scroller.max_offset > 0.0);
+        assert!(!view.scroller.is_animating());
+
+        view.scroller.scroll_by(PREVIEW_LINE_HEIGHT_DIP * 6.0);
+        assert!(view.scroller.is_animating());
+        for _ in 0..360 {
+            view.scroller.step(1.0 / 120.0);
+        }
+        assert!(!view.scroller.is_animating(), "scroller must settle to 0% idle");
+        assert!(view.scroller.offset() > 50.0);
     }
 
     #[test]
