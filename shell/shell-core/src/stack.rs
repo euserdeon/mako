@@ -284,21 +284,9 @@ pub fn natural_cmp_ascii_ci(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Formats a byte count cleanly (`42 B`, `12 KB`, `3.4 MB`, `1.2 GB`).
+/// Formats a byte count cleanly (`42 B`, `12 KB`, `3.4 MB`, `1.20 GB`).
 pub fn format_stack_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MB {
-        format!("{:.0} KB", b / KB)
-    } else if b < GB {
-        format!("{:.1} MB", b / MB)
-    } else {
-        format!("{:.2} GB", b / GB)
-    }
+    crate::i18n::format::format_bytes(bytes)
 }
 
 /// One visited folder in a Stack popover's Back/Forward navigation history.

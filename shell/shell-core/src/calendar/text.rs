@@ -8,15 +8,7 @@ use super::strings::CalendarStrings;
 
 /// "09:30", or "9:30 AM" on a 12-hour clock.
 pub fn format_time(time: TimeOfDay, h24: bool) -> String {
-    if h24 {
-        return format!("{:02}:{:02}", time.hour, time.minute);
-    }
-    let hour = match time.hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
-    let half = if time.hour < 12 { "AM" } else { "PM" };
-    format!("{hour}:{:02} {half}", time.minute)
+    crate::i18n::format::format_clock_time(time.hour, time.minute, h24)
 }
 
 /// A time as typed: "9", "930", "0930", "9:30", "9h30", "9h", "21.15", "9pm", "9:30 am".

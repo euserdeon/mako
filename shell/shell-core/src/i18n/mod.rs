@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 
 pub mod en_us;
+pub mod format;
 pub mod pt_br;
 
 /// A language Mako speaks.
@@ -198,6 +199,7 @@ macro_rules! catalog {
 
         impl $name {
             /// Every text, with its name.
+            #[allow(clippy::vec_init_then_push)]
             pub fn entries(&self) -> Vec<(&'static str, &'static str)> {
                 let mut out = Vec::new();
                 $(
@@ -228,6 +230,7 @@ macro_rules! catalog {
 
         impl $name {
             /// Every text, with its name.
+            #[allow(clippy::vec_init_then_push)]
             pub fn entries(&self) -> Vec<(&'static str, &'static str)> {
                 let mut out = Vec::new();
                 $(

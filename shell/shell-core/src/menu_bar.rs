@@ -822,25 +822,12 @@ pub fn format_calendar_heading(
     weekday_sun0: u8,
     lang: Language,
 ) -> String {
-    let s = ui_strings(lang);
-    let wd = s.weekdays_full[(weekday_sun0 as usize) % 7];
-    let mo = s.months_full[(month.saturating_sub(1) as usize) % 12];
-    match lang {
-        Language::PtBr => format!("{wd}, {day} de {mo}"),
-        Language::EnUs => format!("{wd}, {mo} {day}"),
-    }
+    crate::i18n::format::format_calendar_heading(month, day, weekday_sun0, lang)
 }
 
-/// Formats estimated remaining battery time (e.g. `"3h 42min"`).
+/// Formats estimated remaining battery time (e.g. `"3h 42m"`).
 pub fn format_remaining_time(secs: u32) -> String {
-    let total_mins = secs / 60;
-    let hours = total_mins / 60;
-    let mins = total_mins % 60;
-    if hours > 0 {
-        format!("{hours}h {mins:02}m")
-    } else {
-        format!("{mins} min")
-    }
+    crate::i18n::format::format_remaining_duration(secs)
 }
 
 /// Pure Gregorian calendar math for the monthly mini-calendar grid.
