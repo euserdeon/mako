@@ -796,24 +796,7 @@ impl<'a> StackPanel<'a> {
     }
 
     fn draw_scrollbar(&self, c: &mut PanelCanvas<'_>, area: UiRect) {
-        let max_scroll = self.max_scroll_px();
-        if max_scroll <= 1.0 {
-            return;
-        }
-        let s = self.scale;
-        let track_h = (area.h - 8.0 * s).max(20.0);
-        let total_h = area.h + max_scroll;
-        let thumb_h = ((area.h / total_h) * track_h).clamp(24.0 * s, track_h);
-        let t = (self.scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = area.y + 4.0 * s + t * (track_h - thumb_h);
-        let thumb_w = 3.5 * s;
-        let thumb_x = area.right() - thumb_w - 1.0 * s;
-        c.fill_rounded_rect(
-            UiRect::new(thumb_x, thumb_y, thumb_w, thumb_h),
-            thumb_w * 0.5,
-            c.hover_rgb(),
-            if c.dark { 0.34 } else { 0.24 },
-        );
+        c.draw_overlay_scrollbar(area, self.scroll_y, self.max_scroll_px(), 0.90);
     }
 
     fn draw_gliding_lens(&self, c: &mut PanelCanvas<'_>) {
