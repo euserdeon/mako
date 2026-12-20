@@ -82,7 +82,7 @@ flowchart TB
 | Crate | Safety | Responsibility |
 | --- | --- | --- |
 | `crates/mako-chrome` | `#![forbid(unsafe_code)]` | Canonical marble visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer. |
-| `crates/mako-ui` | `#![forbid(unsafe_code)]` | Unified Golden Gate UI design system (Light/Dark tokens, AccentColor, widgets, spring motion, sidebar physics, SDF helpers). |
+| `crates/mako-ui` | `#![forbid(unsafe_code)]` | Single source of truth for the Golden Gate UI design system: Light/Dark `ThemeTokens`, `AccentColor`, unified widgets (`TextField`, `PopupList`, buttons, segmented controls, cards, vertical/horizontal overlay scrollbars), `DampedSpring` / `SmoothScroller` with `MotionPreference::Reduced`, bounded `SymbolAtlas` / `ToolbarIconAtlas`, and SDF helpers. |
 | `crates/tidal-glass` | `#![forbid(unsafe_code)]` | Zero-allocation-per-frame CPU optical glass engine (Snell meniscus refraction, Gaussian blur, superellipse SDF, polynomial smooth-min, 1D/2D spring physics) + optional standalone `demo-app`. |
 | `shell/shell-core` | `#![forbid(unsafe_code)]` | Pure domain state for Dock, Stacks, Menu Bar, Spotlight, Converter, Clipboard History, HUD, Window Switcher, Window Tiling, Calendar/Timers/Alarms, Appearance, i18n (`en_us`/`pt_br`), and `dock.json` persistence. |
 | `shell/shell-ipc` | `#![forbid(unsafe_code)]` | Newline-delimited JSON protocol and named-pipe client helpers connecting Dock ↔ Finder ↔ Settings ↔ Calendar. |
@@ -91,8 +91,8 @@ flowchart TB
 | `shell/shell-render` | `#![forbid(unsafe_code)]` | `SceneRenderer` trait and `TidalGlassDockRenderer` CPU fallback renderer. |
 | `shell/finder-core` | `#![forbid(unsafe_code)]` | Pure Finder state (tabs, scroll-restoring history, breadcrumbs, Go to Folder, Undo/Redo, Batch Rename, Miller columns, Quick Look state, color tags, `finder.json`). |
 | `shell/finder-ui` | `#![forbid(unsafe_code)]` | Finder input controller, geometry layout (Path Bar, Preview Inspector, modals), hit-testing, dirty-region tracking, and smooth scroll physics. |
-| `shell/finder-render` | `#![forbid(unsafe_code)]` | CPU BGRA Finder renderer, procedural icons, zero-dependency syntax highlighter, thumbnail framing, text layout (`fontdue`), and `IconLruCache`. |
-| `shell/platform-windows` | Win32 FFI (RAII) | Win32 windows, DirectComposition/D3D11 glass shaders (`dock_glass.hlsl`, `menu_bar_glass.hlsl`, `menu_glass.hlsl`), DWM shared visual & DXGI capture, WIC/WinRT PDF & SMTC media, clipboard listener, tray proxy, Settings/Calendar/Finder hosts. |
+| `shell/finder-render` | `#![forbid(unsafe_code)]` | CPU BGRA Finder renderer, shared `quick_look` preview helpers (reused by Finder and Desktop), procedural icons, zero-dependency syntax highlighter, thumbnail framing, text layout (`fontdue`), and `IconLruCache`. |
+| `shell/platform-windows` | Win32 FFI (RAII) | Win32 windows, single `MakoAppWindow` host (Settings, Calendar, Activity, Quick Look), modular `glass_panels/` popovers and dialogs, DirectComposition/D3D11 glass shaders (`dock_glass.hlsl`, `menu_bar_glass.hlsl`, `menu_glass.hlsl`), DWM shared visual & DXGI capture, WIC/WinRT PDF & SMTC media, clipboard listener, tray proxy, and Finder/Desktop hosts. |
 | `shell/platform-linux` | `#![forbid(unsafe_code)]` | Wayland/Linux stub implementing `shell-ports` (including portable `std::fs` directory listing) to enforce OS-agnostic core boundaries in CI. |
 | `shell/shell-bin` | `#![forbid(unsafe_code)]` | `mako-shell.exe` entry point (Dock, Menu Bar, Spotlight, HUD, Switcher, Tiling, Welcome dialog, `SentinelGuard`). |
 | `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point + async FS, icon, thumbnail, path-completion, and Quick Look workers. |
@@ -151,3 +151,11 @@ flowchart TB
    - Registered via Win32 `RegisterHotKey` so the user can cleanly exit `mako-shell.exe` and restore the native taskbar from anywhere.
 3. **UI Stall Watchdog (`SentinelGuard`):**
    - A lightweight background thread (`mako-sentinel`) checks UI heartbeat every 125 ms and logs any stall `>= 250 ms` to `%LOCALAPPDATA%\MakoShell\sentinel.log` without disrupting execution.
+
+## Unified UI System & Guardrails
+
+- **Single Widget & Motion Source (`crates/mako-ui`):** All native apps (Settings, Calendar, Activity Monitor, Finder, Desktop) share `ThemeTokens`, `TextField`, `PopupList`, `draw_button`, `draw_segmented`, `draw_overlay_scrollbar(_horizontal)`, `DampedSpring`, `SmoothScroller`, and bounded glyph atlases (`SymbolAtlas`, `ToolbarIconAtlas`), honoring `MotionPreference::Reduced` and settling to 0% idle GPU/CPU.
+- **Single Native Window Host (`MakoAppWindow`):** Settings, Calendar, Activity Monitor, and Desktop Quick Look all run on `platform-windows::MakoAppWindow` with `mako-chrome` traffic lights, DPI awareness, and live theme updates.
+- **Semantic Popover Split:** Context and action menus use the native DirectComposition `glass_menu` popup, while in-sheet value pickers use `mako_ui::widgets::popup::PopupList`.
+- **Modular Shell Panels (`glass_panels/`):** Top-bar popovers and modal dialogs are split by SRP into `glass_panels/{mod, battery, network, clock, agenda, now_playing, spotlight, dialogs, tray, tests}.rs`.
+- **Automated i18n Guardrail (`shell-core/tests/no_loose_text.rs`):** Scans 43 UI files/directories across Finder, Desktop, Settings, Calendar, Activity Monitor, Glass Panels, HUD, Island, Launcher, Switcher, and Title Strip to fail CI if user-facing text bypasses `shell_core::i18n`.
