@@ -985,7 +985,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.apply_action(action);
                 return LRESULT(0);
             }
-            let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            let ctrl_down = current_ui_modifiers().ctrl;
             if ctrl_down && (vk == VK_OEM_4.0 || vk == VK_OEM_6.0) {
                 let delta = if vk == VK_OEM_4.0 { -1 } else { 1 };
                 let action = rt.controller.on_navigate_history(delta);

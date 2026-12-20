@@ -7,8 +7,8 @@
 //! - Pointer/focus/maximize/press interaction state machine with release-to-confirm clicks (`state`)
 //! - Zero-allocation analytic SDF rasterizer for circles, hairline rims, and glyphs (`raster`)
 //!
-//! Zero OS dependencies so every Mako native app (`mako-finder`, future `mako-settings`, etc.)
-//! and the optional third-party Win32 titlebar decorator DLL share pixel-identical traffic lights.
+//! Zero OS dependencies so every native Mako app (`mako-finder`, `mako-settings`,
+//! `mako-calendar`, `mako-activity`, Desktop Quick Look) shares pixel-identical traffic lights.
 
 pub mod anim;
 pub mod layout;

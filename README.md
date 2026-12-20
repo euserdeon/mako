@@ -13,7 +13,7 @@
 
 Lightweight, native desktop shell for Windows 11 written in Rust. Built to run smoothly with **0% GPU/CPU at idle** and zero Electron, WebView2, or heavy runtime overhead.
 
-Mako ships as a cohesive six-binary Liquid Glass suite:
+Mako ships as a cohesive seven-binary Liquid Glass suite:
 
 - **`mako-shell.exe`** — Liquid Glass Dock (parabolic magnification, folder Stacks, live Trash, recent apps, multi-display support), launcher poured out of the Dock by the Windows key, macOS-style Top Menu Bar (Control Center, System Tray proxy, live Timer/Agenda pill, interactive Now Playing media pill), Spotlight Pro (`Alt+Space` — apps, math, unit/currency converter, open windows, clipboard history, quick timers/alarms/events), Liquid Glass `Alt+Tab` Window Switcher, `Ctrl+Alt` Window Tiling with snap preview, floating Volume/Brightness/Media HUD, and first-run Welcome guide.
 - **`mako-finder.exe`** — Native macOS-inspired file manager with live Tidal Glass sidebar/toolbar, List/Icon/Miller Column views, clickable breadcrumb Path Bar (with drag-and-drop), Go to Folder (`Ctrl+Shift+G`/`Ctrl+L`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Duplicate (`Ctrl+D`), Batch Rename (`F2`), collapsible Preview/Inspector pane (`Ctrl+Shift+I`), Quick Look Pro (`Space` with syntax highlighting + multi-page PDF navigation), color tags, pinned Favorites, and external OLE drag-and-drop.
@@ -54,13 +54,9 @@ shell/
   desktop-bin/        mako-desktop.exe (the desktop in place of Explorer's)
 tools/
   shell-recovery/     shell-recovery.exe (standalone recovery utility and kernel-wait crash failsafe)
-decorator/
-  decorator-policy/   Pure safety policy & quarantine ledger for optional third-party titlebar decorator
-  mako-decorator-host/ Out-of-context WinEvent observer host (disabled by default)
-  mako-decorator-hook/ Isolated panic-free DLL (disabled by default)
 ```
 
-All 19 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows`, `shell-recovery`, and the optional isolated `decorator/` binaries.
+All 19 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows` and `shell-recovery`.
 
 ## Building & Packaging
 
@@ -71,8 +67,8 @@ Requires Rust **1.85+** (edition 2024) on Windows `x86_64` MSVC.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Build all six core release binaries
-cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p desktop-bin -p shell-recovery
+# Build all seven core release binaries
+cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p shell-recovery
 ```
 
 To build a portable standalone ZIP release (static CRT, no VC++ redistributable needed) with `SHA256SUMS.txt`:
