@@ -151,23 +151,97 @@ pub fn fill(text: &str, args: &[&dyn Display]) -> String {
     out
 }
 
+/// Expands a `catalog!` field's optional array length into `&'static str` or `[&'static str; N]`.
+macro_rules! catalog_field_ty {
+    () => {
+        &'static str
+    };
+    ([$len:expr]) => {
+        [&'static str; $len]
+    };
+}
+
+/// Pushes a scalar or fixed-array `catalog!` field into the verification list.
+macro_rules! catalog_push_entries {
+    ($out:ident, $self:ident, $field:ident) => {
+        $out.push((stringify!($field), $self.$field));
+    };
+    ($out:ident, $self:ident, $field:ident, [$len:expr]) => {
+        for item in $self.$field {
+            $out.push((stringify!($field), item));
+        }
+    };
+}
+
 /// Declares a catalog of texts and, for the tests, the list of them all.
+///
+/// Supports scalar `&'static str` entries, fixed-size `[&'static str; N]` arrays (`field: [N]`),
+/// and an optional leading `lang: Language,` metadata field (`pub struct Name (lang) { ... }`).
 macro_rules! catalog {
-    ($(#[$doc:meta])* pub struct $name:ident { $($field:ident,)* }) => {
+    (
+        $(#[$doc:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$fdoc:meta])*
+                $field:ident $(: [$len:expr])?,
+            )*
+        }
+    ) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy)]
         pub struct $name {
-            $(pub $field: &'static str,)*
+            $(
+                $(#[$fdoc])*
+                pub $field: $crate::i18n::catalog_field_ty!($([$len])?),
+            )*
         }
 
         impl $name {
             /// Every text, with its name.
             pub fn entries(&self) -> Vec<(&'static str, &'static str)> {
-                vec![$((stringify!($field), self.$field),)*]
+                let mut out = Vec::new();
+                $(
+                    $crate::i18n::catalog_push_entries!(out, self, $field $(, [$len])?);
+                )*
+                out
+            }
+        }
+    };
+    (
+        $(#[$doc:meta])*
+        pub struct $name:ident (lang) {
+            $(
+                $(#[$fdoc:meta])*
+                $field:ident $(: [$len:expr])?,
+            )*
+        }
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            pub lang: $crate::i18n::Language,
+            $(
+                $(#[$fdoc])*
+                pub $field: $crate::i18n::catalog_field_ty!($([$len])?),
+            )*
+        }
+
+        impl $name {
+            /// Every text, with its name.
+            pub fn entries(&self) -> Vec<(&'static str, &'static str)> {
+                let mut out = Vec::new();
+                $(
+                    $crate::i18n::catalog_push_entries!(out, self, $field $(, [$len])?);
+                )*
+                out
             }
         }
     };
 }
+
+pub(crate) use catalog;
+pub(crate) use catalog_field_ty;
+pub(crate) use catalog_push_entries;
 
 catalog! {
     /// What Settings says.
@@ -1542,394 +1616,394 @@ catalog! {
     }
 }
 
-/// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
-#[derive(Debug, Clone, Copy)]
-pub struct UiStrings {
-    pub lang: Language,
-    // Top-level horizontal menus
-    pub menu_file: &'static str,
-    pub menu_edit: &'static str,
-    pub menu_view: &'static str,
-    pub menu_go: &'static str,
-    pub menu_window: &'static str,
-    pub menu_help: &'static str,
+catalog! {
+    /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
+    pub struct UiStrings (lang) {
+        // Top-level horizontal menus
+        menu_file,
+        menu_edit,
+        menu_view,
+        menu_go,
+        menu_window,
+        menu_help,
 
-    // Mako menu
-    pub about_mako: &'static str,
-    pub mako_preferences: &'static str,
-    pub appearance: &'static str,
-    pub theme_light: &'static str,
-    pub theme_dark: &'static str,
-    pub theme_dynamic_light: &'static str,
-    pub theme_dynamic_dark: &'static str,
-    pub force_quit: &'static str,
-    pub activity_monitor: &'static str,
-    pub sleep: &'static str,
-    pub restart: &'static str,
-    pub shutdown: &'static str,
-    pub lock_screen: &'static str,
-    pub quit_mako_restore: &'static str,
-    pub key_space: &'static str,
+        // Mako menu
+        about_mako,
+        mako_preferences,
+        appearance,
+        theme_light,
+        theme_dark,
+        theme_dynamic_light,
+        theme_dynamic_dark,
+        force_quit,
+        activity_monitor,
+        sleep,
+        restart,
+        shutdown,
+        lock_screen,
+        quit_mako_restore,
+        key_space,
 
-    // App lifecycle menu
-    pub about_prefix: &'static str,
-    pub hide_prefix: &'static str,
-    pub hide_others: &'static str,
-    pub show_all: &'static str,
-    pub quit_prefix: &'static str,
+        // App lifecycle menu
+        about_prefix,
+        hide_prefix,
+        hide_others,
+        show_all,
+        quit_prefix,
 
-    // File menu
-    pub new_finder_window: &'static str,
-    pub new_window: &'static str,
-    pub new_folder: &'static str,
-    pub open: &'static str,
-    pub save: &'static str,
-    pub print: &'static str,
-    pub get_info: &'static str,
-    pub close_window: &'static str,
+        // File menu
+        new_finder_window,
+        new_window,
+        new_folder,
+        open,
+        save,
+        print,
+        get_info,
+        close_window,
 
-    // Edit menu
-    pub undo: &'static str,
-    pub redo: &'static str,
-    pub cut: &'static str,
-    pub copy: &'static str,
-    pub paste: &'static str,
-    pub select_all: &'static str,
-    pub find: &'static str,
+        // Edit menu
+        undo,
+        redo,
+        cut,
+        copy,
+        paste,
+        select_all,
+        find,
 
-    // View menu
-    pub as_icons: &'static str,
-    pub as_list: &'static str,
-    pub as_columns: &'static str,
-    pub show_hidden_files: &'static str,
-    pub refresh: &'static str,
-    pub zoom_in: &'static str,
-    pub zoom_out: &'static str,
-    pub actual_size: &'static str,
-    pub toggle_fullscreen: &'static str,
+        // View menu
+        as_icons,
+        as_list,
+        as_columns,
+        show_hidden_files,
+        refresh,
+        zoom_in,
+        zoom_out,
+        actual_size,
+        toggle_fullscreen,
 
-    // Go menu
-    pub go_recents: &'static str,
-    pub go_home: &'static str,
-    pub go_desktop: &'static str,
-    pub go_documents: &'static str,
-    pub go_downloads: &'static str,
-    pub go_pictures: &'static str,
-    pub go_music: &'static str,
-    pub go_this_pc: &'static str,
-    pub go_terminal: &'static str,
+        // Go menu
+        go_recents,
+        go_home,
+        go_desktop,
+        go_documents,
+        go_downloads,
+        go_pictures,
+        go_music,
+        go_this_pc,
+        go_terminal,
 
-    // Window menu
-    pub minimize: &'static str,
-    pub maximize_restore: &'static str,
-    pub tile_left: &'static str,
-    pub tile_right: &'static str,
-    pub center_window: &'static str,
-    pub bring_all_to_front: &'static str,
+        // Window menu
+        minimize,
+        maximize_restore,
+        tile_left,
+        tile_right,
+        center_window,
+        bring_all_to_front,
 
-    // Help menu
-    pub app_help: &'static str,
-    pub mako_shortcuts: &'static str,
-    pub mako_search: &'static str,
+        // Help menu
+        app_help,
+        mako_shortcuts,
+        mako_search,
 
-    // Battery panel
-    pub battery_title: &'static str,
-    pub power_source_battery: &'static str,
-    pub power_source_ac: &'static str,
-    pub charging: &'static str,
-    pub fully_charged: &'static str,
-    pub calculating_time: &'static str,
-    pub remaining_suffix: &'static str,
-    pub power_mode_label: &'static str,
-    pub power_saver: &'static str,
-    pub power_balanced: &'static str,
-    pub power_performance: &'static str,
+        // Battery panel
+        battery_title,
+        power_source_battery,
+        power_source_ac,
+        charging,
+        fully_charged,
+        calculating_time,
+        remaining_suffix,
+        power_mode_label,
+        power_saver,
+        power_balanced,
+        power_performance,
 
-    // Network panel
-    pub wifi_title: &'static str,
-    pub ethernet_title: &'static str,
-    pub connected_label: &'static str,
-    pub ethernet_connected: &'static str,
-    pub disconnected: &'static str,
-    pub connected: &'static str,
-    pub available_networks: &'static str,
-    pub no_networks_found: &'static str,
-    pub network_settings: &'static str,
-    pub wifi_off: &'static str,
+        // Network panel
+        wifi_title,
+        ethernet_title,
+        connected_label,
+        ethernet_connected,
+        disconnected,
+        connected,
+        available_networks,
+        no_networks_found,
+        network_settings,
+        wifi_off,
 
-    // Spotlight Search
-    pub search_placeholder: &'static str,
-    pub search_calculator: &'static str,
-    pub search_converter: &'static str,
-    pub search_currency_approx: &'static str,
-    pub search_open_window: &'static str,
-    pub search_clipboard_category: &'static str,
-    pub search_apps: &'static str,
-    pub search_folders: &'static str,
-    pub search_recent: &'static str,
-    pub search_copy_hint: &'static str,
-    pub search_no_results: &'static str,
-    pub search_timer_start: &'static str,
-    pub search_timer_start_named: &'static str,
-    pub search_timer_subtitle: &'static str,
-    pub search_timer_running: &'static str,
-    pub search_timer_paused: &'static str,
-    pub search_timer_pause_hint: &'static str,
-    pub search_timer_resume_hint: &'static str,
-    pub search_alarm_create: &'static str,
-    pub search_alarm_create_named: &'static str,
-    pub search_alarm_subtitle: &'static str,
-    pub search_event_create: &'static str,
-    pub search_event_subtitle: &'static str,
-    pub search_event_open_hint: &'static str,
-    pub search_action_category: &'static str,
-    pub search_settings_category: &'static str,
-    pub search_action_light_mode: &'static str,
-    pub search_action_dark_mode: &'static str,
-    pub search_action_auto_mode: &'static str,
-    pub search_action_toggle_dnd: &'static str,
-    pub search_action_empty_trash: &'static str,
-    pub search_action_clear_clipboard: &'static str,
-    pub search_action_lock_screen: &'static str,
-    pub search_action_sleep: &'static str,
-    pub search_action_open_calendar: &'static str,
-    pub search_action_open_timers: &'static str,
-    pub search_action_open_alarms: &'static str,
-    pub search_action_open_stopwatch: &'static str,
-    pub search_action_open_world_clock: &'static str,
-    pub search_action_open_activity_monitor: &'static str,
-    pub search_footer_hint: &'static str,
+        // Spotlight Search
+        search_placeholder,
+        search_calculator,
+        search_converter,
+        search_currency_approx,
+        search_open_window,
+        search_clipboard_category,
+        search_apps,
+        search_folders,
+        search_recent,
+        search_copy_hint,
+        search_no_results,
+        search_timer_start,
+        search_timer_start_named,
+        search_timer_subtitle,
+        search_timer_running,
+        search_timer_paused,
+        search_timer_pause_hint,
+        search_timer_resume_hint,
+        search_alarm_create,
+        search_alarm_create_named,
+        search_alarm_subtitle,
+        search_event_create,
+        search_event_subtitle,
+        search_event_open_hint,
+        search_action_category,
+        search_settings_category,
+        search_action_light_mode,
+        search_action_dark_mode,
+        search_action_auto_mode,
+        search_action_toggle_dnd,
+        search_action_empty_trash,
+        search_action_clear_clipboard,
+        search_action_lock_screen,
+        search_action_sleep,
+        search_action_open_calendar,
+        search_action_open_timers,
+        search_action_open_alarms,
+        search_action_open_stopwatch,
+        search_action_open_world_clock,
+        search_action_open_activity_monitor,
+        search_footer_hint,
 
-    // Menu Bar Live Timer & Agenda Popover
-    pub menubar_live_title: &'static str,
-    pub menubar_live_quick_timers: &'static str,
-    pub menubar_live_active_timers: &'static str,
-    pub menubar_live_no_timers: &'static str,
-    pub menubar_live_up_next: &'static str,
-    pub menubar_live_no_events: &'static str,
-    pub menubar_live_open_calendar: &'static str,
-    pub menubar_live_open_timers: &'static str,
-    pub menubar_live_plus_one_min: &'static str,
-    pub menubar_live_now: &'static str,
-    pub island_copied: &'static str,
-    pub island_cpu: &'static str,
-    pub island_memory: &'static str,
-    pub island_ram: &'static str,
-    pub island_video: &'static str,
-    pub island_timer: &'static str,
-    pub island_next: &'static str,
-    pub island_nothing_next: &'static str,
-    pub island_last_copied: &'static str,
-    pub island_nothing_copied: &'static str,
-    pub island_nothing_plays: &'static str,
-    pub island_lyrics_search: &'static str,
-    pub island_no_lyrics: &'static str,
-    pub island_lyrics_offline: &'static str,
-    pub island_output: &'static str,
-    pub island_in_tray: &'static str,
-    pub island_tray: &'static str,
-    pub island_drop_here: &'static str,
-    pub island_alarm: &'static str,
-    pub island_open: &'static str,
-    pub island_dismiss: &'static str,
-    pub menubar_live_in_minutes: &'static str,
-    pub menubar_live_in_hours_mins: &'static str,
-    pub menubar_live_in_hours: &'static str,
+        // Menu Bar Live Timer & Agenda Popover
+        menubar_live_title,
+        menubar_live_quick_timers,
+        menubar_live_active_timers,
+        menubar_live_no_timers,
+        menubar_live_up_next,
+        menubar_live_no_events,
+        menubar_live_open_calendar,
+        menubar_live_open_timers,
+        menubar_live_plus_one_min,
+        menubar_live_now,
+        island_copied,
+        island_cpu,
+        island_memory,
+        island_ram,
+        island_video,
+        island_timer,
+        island_next,
+        island_nothing_next,
+        island_last_copied,
+        island_nothing_copied,
+        island_nothing_plays,
+        island_lyrics_search,
+        island_no_lyrics,
+        island_lyrics_offline,
+        island_output,
+        island_in_tray,
+        island_tray,
+        island_drop_here,
+        island_alarm,
+        island_open,
+        island_dismiss,
+        menubar_live_in_minutes,
+        menubar_live_in_hours_mins,
+        menubar_live_in_hours,
 
-    // Control Center
-    pub control_center_title: &'static str,
-    pub bluetooth: &'static str,
-    pub focus_dnd: &'static str,
-    pub dnd_on: &'static str,
-    pub dnd_off: &'static str,
-    pub on_label: &'static str,
-    pub off_label: &'static str,
-    pub display_brightness: &'static str,
-    pub brightness_unavailable: &'static str,
-    pub sound_volume: &'static str,
-    pub muted_label: &'static str,
-    pub output_device: &'static str,
-    pub sound_settings: &'static str,
-    pub now_playing: &'static str,
-    pub nothing_playing: &'static str,
-    pub cc_nearby_title: &'static str,
-    pub cc_nearby_detail_title: &'static str,
-    pub cc_nearby_my_devices: &'static str,
-    pub cc_nearby_everyone: &'static str,
-    pub cc_nearby_settings: &'static str,
-    pub cc_edit_controls: &'static str,
-    pub cc_searching: &'static str,
-    pub cc_devices: &'static str,
-    pub cc_no_devices: &'static str,
-    pub cc_bluetooth_settings: &'static str,
-    pub cc_wifi_settings: &'static str,
-    pub cc_dark_mode: &'static str,
-    pub cc_display_settings: &'static str,
-    pub cc_output: &'static str,
-    pub cc_focus_settings: &'static str,
-    pub cc_not_available_yet: &'static str,
+        // Control Center
+        control_center_title,
+        bluetooth,
+        focus_dnd,
+        dnd_on,
+        dnd_off,
+        on_label,
+        off_label,
+        display_brightness,
+        brightness_unavailable,
+        sound_volume,
+        muted_label,
+        output_device,
+        sound_settings,
+        now_playing,
+        nothing_playing,
+        cc_nearby_title,
+        cc_nearby_detail_title,
+        cc_nearby_my_devices,
+        cc_nearby_everyone,
+        cc_nearby_settings,
+        cc_edit_controls,
+        cc_searching,
+        cc_devices,
+        cc_no_devices,
+        cc_bluetooth_settings,
+        cc_wifi_settings,
+        cc_dark_mode,
+        cc_display_settings,
+        cc_output,
+        cc_focus_settings,
+        cc_not_available_yet,
 
-    // Calendar & Notifications panel
-    pub today: &'static str,
-    pub notifications_agenda: &'static str,
-    pub open_notifications: &'static str,
-    pub open_calendar_settings: &'static str,
+        // Calendar & Notifications panel
+        today,
+        notifications_agenda,
+        open_notifications,
+        open_calendar_settings,
 
-    // Dialogs (About, Preferences, Force Quit, Power Confirm, Shortcuts)
-    pub version_label: &'static str,
-    pub system_label: &'static str,
-    pub processor_label: &'static str,
-    pub memory_label: &'static str,
-    pub display_label: &'static str,
-    pub close_btn: &'static str,
-    pub cancel_btn: &'static str,
-    pub confirm_btn: &'static str,
-    pub force_quit_title: &'static str,
-    pub force_quit_subtitle: &'static str,
-    pub force_quit_btn: &'static str,
-    pub no_open_apps: &'static str,
-    pub confirm_sleep_title: &'static str,
-    pub confirm_sleep_body: &'static str,
-    pub confirm_restart_title: &'static str,
-    pub confirm_restart_body: &'static str,
-    pub confirm_shutdown_title: &'static str,
-    pub confirm_shutdown_body: &'static str,
-    pub shortcuts_title: &'static str,
-    pub shortcut_window_switcher: &'static str,
-    /// The launcher, as the Dock's menu names it.
-    pub launcher: &'static str,
-    pub launcher_search: &'static str,
-    pub launcher_most_used: &'static str,
-    pub launcher_recent_files: &'static str,
-    pub launcher_all_apps: &'static str,
-    pub launcher_power: &'static str,
-    /// The user's own account, and what can be done with it.
-    pub launcher_account: &'static str,
-    pub launcher_account_settings: &'static str,
-    pub sign_out: &'static str,
-    pub confirm_sign_out_title: &'static str,
-    pub confirm_sign_out_body: &'static str,
-    /// While the apps on this PC are still being looked for.
-    pub launcher_no_apps: &'static str,
-    pub launcher_no_recent_files: &'static str,
-    pub launcher_files_more: &'static str,
-    pub launcher_kind_all: &'static str,
-    pub launcher_kind_create: &'static str,
-    pub launcher_kind_games: &'static str,
-    pub launcher_kind_chat: &'static str,
-    pub launcher_kind_internet: &'static str,
-    pub launcher_kind_work: &'static str,
-    pub launcher_kind_tools: &'static str,
-    pub launcher_files_all: &'static str,
-    pub launcher_files_images: &'static str,
-    pub launcher_files_documents: &'static str,
-    pub launcher_files_folders: &'static str,
-    pub launcher_files_none: &'static str,
-    pub launcher_actions_hint: &'static str,
-    pub launcher_action_timer: &'static str,
-    /// Under the timer's number of minutes.
-    pub launcher_action_minutes: &'static str,
-    pub launcher_action_stopwatch: &'static str,
-    pub launcher_action_calendar: &'static str,
-    pub launcher_action_capture: &'static str,
-    pub launcher_action_look: &'static str,
-    pub launcher_action_wallpaper: &'static str,
-    pub launcher_action_trash: &'static str,
-    pub launcher_trash_empty: &'static str,
-    pub launcher_action_dnd: &'static str,
-    pub launcher_action_customize: &'static str,
-    pub launcher_action_dock: &'static str,
-    pub launcher_clipboard_hint: &'static str,
-    pub launcher_clipboard_empty: &'static str,
-    pub launcher_clipboard_off: &'static str,
-    pub launcher_clipboard_clear: &'static str,
-    pub shortcut_window_tiling: &'static str,
-    pub shortcut_finder_goto: &'static str,
-    pub shortcut_finder_bars: &'static str,
-    pub shortcut_finder_quicklook: &'static str,
-    pub shortcut_finder_ops: &'static str,
-    pub welcome_menu: &'static str,
-    pub welcome_title: &'static str,
-    pub welcome_subtitle: &'static str,
-    pub welcome_spotlight_title: &'static str,
-    pub welcome_spotlight_desc: &'static str,
-    pub welcome_windows_title: &'static str,
-    pub welcome_windows_desc: &'static str,
-    pub welcome_apps_title: &'static str,
-    pub welcome_apps_desc: &'static str,
-    pub welcome_recovery_title: &'static str,
-    pub welcome_recovery_desc: &'static str,
-    pub welcome_open_settings: &'static str,
-    pub welcome_get_started: &'static str,
-    pub dock_menu_settings: &'static str,
-    pub dock_menu_replace_taskbar: &'static str,
-    pub dock_menu_autostart: &'static str,
-    pub dock_menu_pin: &'static str,
-    pub dock_menu_unpin: &'static str,
-    pub dock_menu_remove_recent: &'static str,
-    pub dock_menu_show: &'static str,
-    pub dock_menu_show_all_windows: &'static str,
-    pub dock_menu_minimize_all: &'static str,
-    pub dock_menu_close: &'static str,
-    pub dock_menu_close_all: &'static str,
-    pub dock_menu_quit: &'static str,
-    pub dock_trash: &'static str,
-    pub dock_menu_open: &'static str,
-    pub dock_menu_empty_trash: &'static str,
-    pub dock_menu_add_folder: &'static str,
+        // Dialogs (About, Preferences, Force Quit, Power Confirm, Shortcuts)
+        version_label,
+        system_label,
+        processor_label,
+        memory_label,
+        display_label,
+        close_btn,
+        cancel_btn,
+        confirm_btn,
+        force_quit_title,
+        force_quit_subtitle,
+        force_quit_btn,
+        no_open_apps,
+        confirm_sleep_title,
+        confirm_sleep_body,
+        confirm_restart_title,
+        confirm_restart_body,
+        confirm_shutdown_title,
+        confirm_shutdown_body,
+        shortcuts_title,
+        shortcut_window_switcher,
+        /// The launcher, as the Dock's menu names it.
+        launcher,
+        launcher_search,
+        launcher_most_used,
+        launcher_recent_files,
+        launcher_all_apps,
+        launcher_power,
+        /// The user's own account, and what can be done with it.
+        launcher_account,
+        launcher_account_settings,
+        sign_out,
+        confirm_sign_out_title,
+        confirm_sign_out_body,
+        /// While the apps on this PC are still being looked for.
+        launcher_no_apps,
+        launcher_no_recent_files,
+        launcher_files_more,
+        launcher_kind_all,
+        launcher_kind_create,
+        launcher_kind_games,
+        launcher_kind_chat,
+        launcher_kind_internet,
+        launcher_kind_work,
+        launcher_kind_tools,
+        launcher_files_all,
+        launcher_files_images,
+        launcher_files_documents,
+        launcher_files_folders,
+        launcher_files_none,
+        launcher_actions_hint,
+        launcher_action_timer,
+        /// Under the timer's number of minutes.
+        launcher_action_minutes,
+        launcher_action_stopwatch,
+        launcher_action_calendar,
+        launcher_action_capture,
+        launcher_action_look,
+        launcher_action_wallpaper,
+        launcher_action_trash,
+        launcher_trash_empty,
+        launcher_action_dnd,
+        launcher_action_customize,
+        launcher_action_dock,
+        launcher_clipboard_hint,
+        launcher_clipboard_empty,
+        launcher_clipboard_off,
+        launcher_clipboard_clear,
+        shortcut_window_tiling,
+        shortcut_finder_goto,
+        shortcut_finder_bars,
+        shortcut_finder_quicklook,
+        shortcut_finder_ops,
+        welcome_menu,
+        welcome_title,
+        welcome_subtitle,
+        welcome_spotlight_title,
+        welcome_spotlight_desc,
+        welcome_windows_title,
+        welcome_windows_desc,
+        welcome_apps_title,
+        welcome_apps_desc,
+        welcome_recovery_title,
+        welcome_recovery_desc,
+        welcome_open_settings,
+        welcome_get_started,
+        dock_menu_settings,
+        dock_menu_replace_taskbar,
+        dock_menu_autostart,
+        dock_menu_pin,
+        dock_menu_unpin,
+        dock_menu_remove_recent,
+        dock_menu_show,
+        dock_menu_show_all_windows,
+        dock_menu_minimize_all,
+        dock_menu_close,
+        dock_menu_close_all,
+        dock_menu_quit,
+        dock_trash,
+        dock_menu_open,
+        dock_menu_empty_trash,
+        dock_menu_add_folder,
 
-    // Dock Stacks (pinned folders)
-    pub stack_sort_by: &'static str,
-    pub stack_sort_name: &'static str,
-    pub stack_sort_date_modified: &'static str,
-    pub stack_sort_date_created: &'static str,
-    pub stack_sort_kind: &'static str,
-    pub stack_display_as: &'static str,
-    pub stack_display_folder: &'static str,
-    pub stack_display_stack: &'static str,
-    pub stack_view_as: &'static str,
-    pub stack_view_auto: &'static str,
-    pub stack_view_fan: &'static str,
-    pub stack_view_grid: &'static str,
-    pub stack_view_list: &'static str,
-    pub stack_open_in_finder: &'static str,
-    pub stack_remove_from_dock: &'static str,
-    pub stack_empty: &'static str,
-    pub stack_empty_hint: &'static str,
-    pub stack_missing: &'static str,
-    pub stack_missing_hint: &'static str,
-    pub stack_more_in_finder: &'static str,
-    pub stack_item_count_one: &'static str,
-    pub stack_item_count_many: &'static str,
+        // Dock Stacks (pinned folders)
+        stack_sort_by,
+        stack_sort_name,
+        stack_sort_date_modified,
+        stack_sort_date_created,
+        stack_sort_kind,
+        stack_display_as,
+        stack_display_folder,
+        stack_display_stack,
+        stack_view_as,
+        stack_view_auto,
+        stack_view_fan,
+        stack_view_grid,
+        stack_view_list,
+        stack_open_in_finder,
+        stack_remove_from_dock,
+        stack_empty,
+        stack_empty_hint,
+        stack_missing,
+        stack_missing_hint,
+        stack_more_in_finder,
+        stack_item_count_one,
+        stack_item_count_many,
 
-    // Floating System HUD (Volume / Mute / Brightness)
-    pub hud_volume: &'static str,
-    pub hud_muted: &'static str,
-    pub hud_brightness: &'static str,
+        // Floating System HUD (Volume / Mute / Brightness)
+        hud_volume,
+        hud_muted,
+        hud_brightness,
 
-    // Liquid Glass Alt+Tab Window Switcher
-    pub switcher_minimized: &'static str,
+        // Liquid Glass Alt+Tab Window Switcher
+        switcher_minimized,
 
-    // System Tray popover & pinned bar menu
-    pub tray_title: &'static str,
-    pub tray_empty: &'static str,
-    pub tray_empty_hint: &'static str,
-    pub tray_open_windows: &'static str,
-    pub tray_pin_bar: &'static str,
-    pub tray_unpin_bar: &'static str,
-    pub tray_open_app: &'static str,
-    pub tray_native_menu: &'static str,
-    pub tray_open_panel: &'static str,
-    pub tray_pinned_section: &'static str,
-    pub tray_hidden_section: &'static str,
-    pub tray_hint: &'static str,
+        // System Tray popover & pinned bar menu
+        tray_title,
+        tray_empty,
+        tray_empty_hint,
+        tray_open_windows,
+        tray_pin_bar,
+        tray_unpin_bar,
+        tray_open_app,
+        tray_native_menu,
+        tray_open_panel,
+        tray_pinned_section,
+        tray_hidden_section,
+        tray_hint,
 
-    // Calendar names
-    pub weekdays_short: [&'static str; 7],
-    pub weekdays_letter: [&'static str; 7],
-    pub weekdays_full: [&'static str; 7],
-    pub months_short: [&'static str; 12],
-    pub months_full: [&'static str; 12],
+        // Calendar names
+        weekdays_short: [7],
+        weekdays_letter: [7],
+        weekdays_full: [7],
+        months_short: [12],
+        months_full: [12],
+    }
 }
 
 #[inline]
@@ -2059,12 +2133,18 @@ mod tests {
             all.extend(activity_strings_in(lang).entries());
             all.extend(space_strings(lang).entries());
             all.extend(sonari_strings_in(lang).entries());
+            all.extend(ui_strings(lang).entries());
+            all.extend(crate::calendar::calendar_strings(lang).entries());
             all
         };
         let english = texts(Language::EnUs);
         for lang in Language::ALL {
             for ((name, text), (_, original)) in texts(lang).iter().zip(&english) {
-                assert!(!text.trim().is_empty(), "{lang:?} says nothing for {name}");
+                let allowed_whitespace_joiner = *name == "day_month_joiner" && !text.is_empty();
+                assert!(
+                    !text.trim().is_empty() || allowed_whitespace_joiner,
+                    "{lang:?} says nothing for {name}"
+                );
                 assert_eq!(asks_for(text), asks_for(original), "{lang:?}: {name}");
             }
         }
