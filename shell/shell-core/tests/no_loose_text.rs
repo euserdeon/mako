@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// What draws text, under `shell/`. A folder stands for every file in it.
-const SOURCES: [&str; 31] = [
+/// What draws text, under `shell/`. A folder stands for every non-test file in it.
+const SOURCES: [&str; 44] = [
     "desktop-ui/src/labels.rs",
     "desktop-ui/src/menu.rs",
     "desktop-ui/src/scene.rs",
@@ -15,7 +15,10 @@ const SOURCES: [&str; 31] = [
     "finder-core/src/state.rs",
     "finder-core/src/tags.rs",
     "finder-render/src/finder_renderer.rs",
+    "finder-render/src/quick_look.rs",
     "finder-ui/src/controller.rs",
+    "platform-windows/src/activity",
+    "platform-windows/src/alerts/banner.rs",
     "platform-windows/src/calendar",
     "platform-windows/src/control_center/detail.rs",
     "platform-windows/src/control_center/draw.rs",
@@ -28,10 +31,20 @@ const SOURCES: [&str; 31] = [
     "platform-windows/src/finder_window.rs",
     "platform-windows/src/glass_menu.rs",
     "platform-windows/src/glass_panels",
+    "platform-windows/src/hud/mod.rs",
+    "platform-windows/src/hud/render.rs",
+    "platform-windows/src/island",
+    "platform-windows/src/launcher",
+    "platform-windows/src/launcher_panel.rs",
     "platform-windows/src/menu_bar_controller.rs",
     "platform-windows/src/menu_bar_window.rs",
     "platform-windows/src/settings",
     "platform-windows/src/sonari",
+    "platform-windows/src/stack_panel.rs",
+    "platform-windows/src/switcher",
+    "platform-windows/src/title_strip/mod.rs",
+    "platform-windows/src/title_strip/paint.rs",
+    "platform-windows/src/title_strip/pointer.rs",
     "shell-core/src/appearance.rs",
     "shell-core/src/display.rs",
     "shell-core/src/dock_visibility.rs",
@@ -39,7 +52,7 @@ const SOURCES: [&str; 31] = [
 ];
 
 /// What reads the same in every language: names, formats and units.
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 32] = [
     "Mako",
     "Mako Shell",
     "Mako Finder",
@@ -60,6 +73,9 @@ const NAMES: [&str; 29] = [
     "7-Zip",
     "Finder",
     "PID {}",
+    "PID {pid}",
+    "{} \u{b7} PID {}",
+    "{} (PID {})",
     "{} min",
     "{mins} min",
     // Folders on disk.
@@ -75,7 +91,7 @@ const NAMES: [&str; 29] = [
 ];
 
 /// Calls whose text goes to a log, a panic or Windows, not to the screen.
-const NOT_SHOWN: [&str; 19] = [
+const NOT_SHOWN: [&str; 20] = [
     "eprintln!",
     "println!",
     "panic!",
@@ -99,6 +115,8 @@ const NOT_SHOWN: [&str; 19] = [
     "devtools(",
     // What the Chrome Web Store's page reads back, in Chrome's own words.
     "store_words(",
+    // Test-only fixture values.
+    "cfg!(test)",
 ];
 
 #[test]
@@ -171,7 +189,7 @@ fn rust_files(path: &Path) -> Vec<PathBuf> {
 /// The texts in `code` (tests aside) that read as words for the screen, with their lines.
 fn loose_texts(code: &str) -> Vec<(usize, String)> {
     let code = code.replace("\r\n", "\n");
-    let code = code.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+    let code = code.split("#[cfg(test)]\n").next().unwrap_or_default();
     literals(code)
         .into_iter()
         .filter(|&(start, ref text)| reads_as_words(text) && !is_not_shown(&code[..start]))
@@ -228,8 +246,12 @@ fn reads_as_words(text: &str) -> bool {
             _ => {}
         }
     }
-    // Paths, window classes, settings keys and links.
-    if plain.contains(['\\', '/', '_', '#', '=']) || plain.contains("::") || plain.contains(':') {
+    // Paths, window classes, internal cache keys, settings keys and links.
+    if plain.starts_with('?')
+        || plain.contains(['\\', '/', '_', '#', '='])
+        || plain.contains("::")
+        || plain.contains(':')
+    {
         return false;
     }
     let words: Vec<&str> = plain
