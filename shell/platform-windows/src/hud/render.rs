@@ -9,6 +9,7 @@ use shell_ui::RectF;
 
 use crate::glass_menu::{LiquidMorphFrame, compute_fade_morph_frame};
 use crate::menu_bar_icons::{plot_ink_pixel, sd_rounded_box};
+use crate::panel_glyphs;
 use crate::ui_text::{self, Align, TextStyle};
 
 const PILL_W_DIP: f32 = 272.0;
@@ -131,214 +132,33 @@ fn fill_rounded_rect(
     }
 }
 
+/// Blits a cached Cupertino icon mask centered on `(cx, cy)`.
 #[allow(clippy::too_many_arguments)]
-fn fill_circle(
+fn draw_hud_symbol(
     buf: &mut [u32],
     bw: usize,
     bh: usize,
+    icon: char,
     cx: f32,
     cy: f32,
-    radius: f32,
+    size_px: f32,
     rgb: (u8, u8, u8),
     alpha: f32,
 ) {
-    if alpha <= 0.002 || radius <= 0.0 {
+    if alpha <= 0.002 {
         return;
     }
-    let min_x = (cx - radius - 1.5).floor().max(0.0) as i32;
-    let max_x = (cx + radius + 1.5).ceil().min(bw as f32 - 1.0) as i32;
-    let min_y = (cy - radius - 1.5).floor().max(0.0) as i32;
-    let max_y = (cy + radius + 1.5).ceil().min(bh as f32 - 1.0) as i32;
-    for py in min_y..=max_y {
-        let dy = py as f32 + 0.5 - cy;
-        for px in min_x..=max_x {
-            let dx = px as f32 + 0.5 - cx;
-            let d = dx.hypot(dy) - radius;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.004 {
-                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha);
-            }
+    let side = size_px.round().clamp(8.0, 96.0) as u32;
+    let mask = panel_glyphs::symbol_mask(icon, side);
+    let x0 = (cx - side as f32 * 0.5).round() as i32;
+    let y0 = (cy - side as f32 * 0.5).round() as i32;
+    for (i, &a) in mask.iter().enumerate() {
+        if a == 0 {
+            continue;
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_capsule_segment(
-    buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    alpha: f32,
-) {
-    let min_x = (ax.min(bx) - radius - 1.5).floor().max(0.0) as i32;
-    let max_x = (ax.max(bx) + radius + 1.5).ceil().min(bw as f32 - 1.0) as i32;
-    let min_y = (ay.min(by) - radius - 1.5).floor().max(0.0) as i32;
-    let max_y = (ay.max(by) + radius + 1.5).ceil().min(bh as f32 - 1.0) as i32;
-    let abx = bx - ax;
-    let aby = by - ay;
-    let ab_len2 = (abx * abx + aby * aby).max(1e-6);
-    for py in min_y..=max_y {
-        let pyf = py as f32 + 0.5;
-        for px in min_x..=max_x {
-            let pxf = px as f32 + 0.5;
-            let t = (((pxf - ax) * abx + (pyf - ay) * aby) / ab_len2).clamp(0.0, 1.0);
-            let dx = pxf - (ax + abx * t);
-            let dy = pyf - (ay + aby * t);
-            let d = dx.hypot(dy) - radius;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.004 {
-                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha);
-            }
-        }
-    }
-}
-
-/// Draws a crisp SDF speaker glyph with 0–3 acoustic arcs (or muted diagonal slash).
-#[allow(clippy::too_many_arguments)]
-fn draw_volume_icon(
-    buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    level: f32,
-    muted: bool,
-    rgb: (u8, u8, u8),
-    slash_rgb: (u8, u8, u8),
-    alpha: f32,
-) {
-    // 1. Speaker base rectangle + flared trapezoid cone.
-    let base_x0 = cx - 8.5 * s;
-    let base_x1 = cx - 4.5 * s;
-    let cone_x1 = cx - 0.5 * s;
-    let half_base = 3.1 * s;
-    let half_cone = 6.4 * s;
-    let min_x = (base_x0 - 1.5).floor().max(0.0) as i32;
-    let max_x = (cone_x1 + 1.5).ceil().min(bw as f32 - 1.0) as i32;
-    let min_y = (cy - half_cone - 1.5).floor().max(0.0) as i32;
-    let max_y = (cy + half_cone + 1.5).ceil().min(bh as f32 - 1.0) as i32;
-
-    for py in min_y..=max_y {
-        let fy = py as f32 + 0.5;
-        let ay = (fy - cy).abs();
-        for px in min_x..=max_x {
-            let fx = px as f32 + 0.5;
-            let d_base = sd_rounded_box(
-                fx - (base_x0 + base_x1) * 0.5,
-                fy - cy,
-                (base_x1 - base_x0) * 0.5,
-                half_base,
-                1.2 * s,
-            );
-            let cone_t = ((fx - base_x1) / (cone_x1 - base_x1).max(0.1)).clamp(0.0, 1.0);
-            let cone_h = half_base + (half_cone - half_base) * cone_t;
-            let d_cone = (base_x1 - fx)
-                .max(fx - cone_x1)
-                .max(ay - cone_h);
-            let d = d_base.min(d_cone);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.004 {
-                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha * if muted { 0.72 } else { 0.96 });
-            }
-        }
-    }
-
-    if muted {
-        // Crisp diagonal mute slash across speaker.
-        draw_capsule_segment(
-            buf,
-            bw,
-            bh,
-            cx - 7.5 * s,
-            cy - 6.5 * s,
-            cx + 7.5 * s,
-            cy + 6.5 * s,
-            1.15 * s,
-            slash_rgb,
-            alpha * 0.96,
-        );
-        return;
-    }
-
-    // 2. Curved acoustic arcs (1–3 depending on volume level).
-    let wave_count = if level <= 0.01 {
-        0
-    } else if level <= 0.34 {
-        1
-    } else if level <= 0.67 {
-        2
-    } else {
-        3
-    };
-    let origin_x = cx - 1.2 * s;
-    let stroke_half = 0.85 * s;
-    for i in 0..wave_count {
-        let radius = (3.8 + i as f32 * 2.8) * s;
-        let max_ang = 0.68 + i as f32 * 0.08;
-        let wmin_x = (origin_x).floor().max(0.0) as i32;
-        let wmax_x = (origin_x + radius + stroke_half + 1.5).ceil().min(bw as f32 - 1.0) as i32;
-        let wmin_y = (cy - radius - stroke_half - 1.5).floor().max(0.0) as i32;
-        let wmax_y = (cy + radius + stroke_half + 1.5).ceil().min(bh as f32 - 1.0) as i32;
-        for py in wmin_y..=wmax_y {
-            let dy = py as f32 + 0.5 - cy;
-            for px in wmin_x..=wmax_x {
-                let dx = px as f32 + 0.5 - origin_x;
-                if dx <= 0.0 {
-                    continue;
-                }
-                let ang = dy.atan2(dx).abs();
-                let dist = dx.hypot(dy);
-                let d_arc = (dist - radius).abs() - stroke_half;
-                let d_ang = (ang - max_ang) * radius;
-                let d = d_arc.max(d_ang);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.004 {
-                    plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha * 0.94);
-                }
-            }
-        }
-    }
-}
-
-/// Draws a crisp SDF sun glyph whose 8 radial rays subtly expand with brightness level.
-#[allow(clippy::too_many_arguments)]
-fn draw_brightness_icon(
-    buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    level: f32,
-    rgb: (u8, u8, u8),
-    alpha: f32,
-) {
-    let core_r = (3.5 + 0.7 * level.clamp(0.0, 1.0)) * s;
-    fill_circle(buf, bw, bh, cx, cy, core_r, rgb, alpha * 0.96);
-
-    let inner_r = (5.4 + 0.4 * level) * s;
-    let outer_r = (7.2 + 2.2 * level.clamp(0.0, 1.0)) * s;
-    for i in 0..8 {
-        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-        let (sa, ca) = angle.sin_cos();
-        draw_capsule_segment(
-            buf,
-            bw,
-            bh,
-            cx + ca * inner_r,
-            cy + sa * inner_r,
-            cx + ca * outer_r,
-            cy + sa * outer_r,
-            0.85 * s,
-            rgb,
-            alpha * 0.92,
-        );
+        let px = x0 + (i as u32 % side) as i32;
+        let py = y0 + (i as u32 / side) as i32;
+        plot_ink_pixel(buf, bw, bh, px, py, f32::from(a) / 255.0, rgb, alpha);
     }
 }
 
@@ -430,121 +250,6 @@ fn draw_rounded_artwork(
     }
 }
 
-/// Draws a crisp SDF musical-note fallback glyph when SMTC provides no album art thumbnail.
-#[allow(clippy::too_many_arguments)]
-fn draw_music_note_icon(
-    buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    rgb: (u8, u8, u8),
-    alpha: f32,
-) {
-    // Two note heads + vertical stems + angled top beam.
-    fill_circle(buf, bw, bh, cx - 4.2 * s, cy + 5.0 * s, 2.7 * s, rgb, alpha * 0.95);
-    fill_circle(buf, bw, bh, cx + 4.4 * s, cy + 3.4 * s, 2.7 * s, rgb, alpha * 0.95);
-    draw_capsule_segment(
-        buf,
-        bw,
-        bh,
-        cx - 1.9 * s,
-        cy + 4.4 * s,
-        cx - 1.9 * s,
-        cy - 5.2 * s,
-        0.95 * s,
-        rgb,
-        alpha * 0.95,
-    );
-    draw_capsule_segment(
-        buf,
-        bw,
-        bh,
-        cx + 6.7 * s,
-        cy + 2.8 * s,
-        cx + 6.7 * s,
-        cy - 6.8 * s,
-        0.95 * s,
-        rgb,
-        alpha * 0.95,
-    );
-    draw_capsule_segment(
-        buf,
-        bw,
-        bh,
-        cx - 1.9 * s,
-        cy - 5.2 * s,
-        cx + 6.7 * s,
-        cy - 6.8 * s,
-        1.45 * s,
-        rgb,
-        alpha * 0.95,
-    );
-}
-
-/// Draws a crisp SDF Play triangle or Pause bars badge on the right side of the Media Track HUD.
-#[allow(clippy::too_many_arguments)]
-fn draw_playback_badge(
-    buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    playing: bool,
-    rgb: (u8, u8, u8),
-    alpha: f32,
-) {
-    if !playing {
-        let bar_w = 2.6 * s;
-        let bar_h = 10.6 * s;
-        let gap = 2.2 * s;
-        fill_rounded_rect(
-            buf,
-            bw,
-            bh,
-            RectF::new(cx - gap * 0.5 - bar_w, cy - bar_h * 0.5, bar_w, bar_h),
-            1.1 * s,
-            rgb,
-            alpha * 0.92,
-        );
-        fill_rounded_rect(
-            buf,
-            bw,
-            bh,
-            RectF::new(cx + gap * 0.5, cy - bar_h * 0.5, bar_w, bar_h),
-            1.1 * s,
-            rgb,
-            alpha * 0.92,
-        );
-        return;
-    }
-
-    // Crisp right-pointing triangle (`playing == true`).
-    let left = cx - 4.0 * s;
-    let right = cx + 5.4 * s;
-    let half_h = 5.6 * s;
-    let min_x = (left - 1.5).floor().max(0.0) as i32;
-    let max_x = (right + 1.5).ceil().min(bw as f32 - 1.0) as i32;
-    let min_y = (cy - half_h - 1.5).floor().max(0.0) as i32;
-    let max_y = (cy + half_h + 1.5).ceil().min(bh as f32 - 1.0) as i32;
-    let span_x = (right - left).max(1.0);
-    for py in min_y..=max_y {
-        let dy = (py as f32 + 0.5 - cy).abs();
-        for px in min_x..=max_x {
-            let fx = px as f32 + 0.5;
-            let t = ((fx - left) / span_x).clamp(0.0, 1.0);
-            let allowed_y = half_h * (1.0 - t);
-            let d = (left - fx).max(fx - right).max(dy - allowed_y);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.004 {
-                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha * 0.95);
-            }
-        }
-    }
-}
-
 #[inline]
 const fn hud_ink_rgb(dark: bool) -> (u8, u8, u8) {
     if dark { (248, 250, 255) } else { (18, 24, 34) }
@@ -593,22 +298,28 @@ pub(crate) fn paint_media_hud_overlay(
     } else {
         let tile_a = if dark { 0.24 } else { 0.16 };
         fill_rounded_rect(overlay, bw, bh, art_rect, art_radius, accent, tile_a * alpha);
-        draw_music_note_icon(
+        draw_hud_symbol(
             overlay,
             bw,
             bh,
+            mako_ui::cupertino::MUSIC_NOTE,
             art_rect.center_x(),
             art_rect.center_y(),
-            s,
+            19.0 * s,
             if dark { (248, 250, 255) } else { accent },
-            alpha,
+            alpha * 0.95,
         );
     }
 
     // 2. Right Play / Pause glyph.
     let badge_cx = card.right() - 23.0 * s;
     let badge_rgb = if dark { (248, 250, 255) } else { accent };
-    draw_playback_badge(overlay, bw, bh, badge_cx, cy, s, playing, badge_rgb, alpha);
+    let badge_icon = if playing {
+        mako_ui::cupertino::PLAY_FILL
+    } else {
+        mako_ui::cupertino::PAUSE_FILL
+    };
+    draw_hud_symbol(overlay, bw, bh, badge_icon, badge_cx, cy, 15.0 * s, badge_rgb, alpha * 0.94);
 
     // 3. Center clipped track title and artist.
     let text_x = art_rect.right() + 12.0 * s;
@@ -682,24 +393,29 @@ pub(crate) fn paint_hud_overlay(
     let muted_rgb = hud_muted_rgb(dark);
     let slash_rgb: (u8, u8, u8) = if dark { (255, 105, 97) } else { (215, 58, 52) };
 
-    // 1. Left SDF icon.
+    // 1. Left cached Cupertino icon.
     let icon_cx = card.x + 26.0 * s;
     match kind {
-        SystemHudKind::Volume => draw_volume_icon(
-            overlay,
-            bw,
-            bh,
-            icon_cx,
-            cy,
-            s,
-            display_level,
-            muted,
-            ink_rgb,
-            slash_rgb,
-            alpha,
-        ),
+        SystemHudKind::Volume => {
+            let (icon, rgb) = if muted {
+                (mako_ui::cupertino::SPEAKER_SLASH_FILL, slash_rgb)
+            } else {
+                (mako_ui::cupertino::SPEAKER_2_FILL, ink_rgb)
+            };
+            draw_hud_symbol(overlay, bw, bh, icon, icon_cx, cy, 19.0 * s, rgb, alpha * 0.96);
+        }
         SystemHudKind::Brightness => {
-            draw_brightness_icon(overlay, bw, bh, icon_cx, cy, s, display_level, ink_rgb, alpha)
+            draw_hud_symbol(
+                overlay,
+                bw,
+                bh,
+                mako_ui::cupertino::SUN_MAX_FILL,
+                icon_cx,
+                cy,
+                19.0 * s,
+                ink_rgb,
+                alpha * 0.96,
+            );
         }
         SystemHudKind::MediaTrack => return,
     }
