@@ -83,16 +83,7 @@ pub struct SpotlightEntry {
 
 /// Formats a [`TimeOfDay`] in 24-hour (`14:30`) or 12-hour (`2:30 PM`) style.
 pub fn format_wall_time(time: TimeOfDay, use_24h: bool) -> String {
-    if use_24h {
-        format!("{:02}:{:02}", time.hour, time.minute)
-    } else {
-        let suffix = if time.hour < 12 { "AM" } else { "PM" };
-        let h12 = match time.hour % 12 {
-            0 => 12,
-            h => h,
-        };
-        format!("{h12}:{:02} {suffix}", time.minute)
-    }
+    crate::i18n::format::format_clock_time(time.hour, time.minute, use_24h)
 }
 
 /// Formats a short human-readable date/time summary for a calendar occurrence relative to `now`.
