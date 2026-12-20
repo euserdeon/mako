@@ -23,7 +23,7 @@ use shell_core::{
     build_spotlight_results, format_calendar_heading, format_event_when, format_remaining_time,
     ui_strings,
 };
-use shell_ui::{AnchorPlacement, RectF, compute_menu_origin};
+use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF, compute_menu_origin};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
@@ -73,7 +73,7 @@ use crate::glass_menu::gpu::{
 use crate::glass_menu::{
     CLOSE_FADE_DURATION, GlassBackdropContext, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
-    park_foreground_for_next_popup, primary_refresh_period,
+    park_foreground_for_next_popup, primary_refresh_period, show_glass_menu,
 };
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
@@ -957,6 +957,10 @@ trait GlassPanelController {
     fn on_right_click(&mut self, _lx: f32, _ly: f32) -> PanelAction {
         PanelAction::None
     }
+    /// Called after the user selects an item from a `PanelAction::ContextMenu` popup.
+    fn on_context_menu(&mut self, _id: u32) -> PanelAction {
+        PanelAction::None
+    }
     fn on_wheel(&mut self, _delta_lines: f32) -> bool {
         false
     }
@@ -1111,6 +1115,31 @@ enum PanelAction {
     /// Switch the theme to this mode at once (the panel's own glass and the shell's), the
     /// panel staying open.
     SetTheme(DockThemeMode),
+    /// Open a shared Liquid Glass context menu at card-local `(x, y)` outside `DispatchMessageW`,
+    /// keeping the panel open while the menu runs and delivering any picked ID to `on_context_menu`.
+    ContextMenu {
+        x: f32,
+        y: f32,
+        entries: Vec<GlassMenuEntry>,
+    },
+}
+
+/// Builds a standard enabled `GlassMenuEntry::Item` for panel context menus.
+pub(super) fn menu_item(
+    id: u32,
+    label: &str,
+    icon: GlassMenuIcon,
+    destructive: bool,
+) -> GlassMenuEntry {
+    GlassMenuEntry::Item {
+        id,
+        label: label.to_string(),
+        icon,
+        shortcut_text: None,
+        checked: false,
+        destructive,
+        enabled: true,
+    }
 }
 
 enum PanelPresenter {
@@ -1223,6 +1252,10 @@ struct PanelRuntime<'a> {
     /// Asked to close at once (`WM_APP_DISMISS_POPUP`): something opens in its place, with no
     /// wait.
     dismissed: bool,
+    /// Deferred context menu requested by a panel controller, shown outside `DispatchMessageW`.
+    pending_context_menu: Option<(f32, f32, Vec<GlassMenuEntry>)>,
+    /// True while a child `glass_menu` popup is open so focus loss does not dismiss the panel.
+    context_menu_open: bool,
 }
 
 /// A panel fades in as it opens and out as it closes, as the menus do.
@@ -1742,6 +1775,23 @@ impl PanelRuntime<'_> {
     fn inside_card(&self, lx: f32, ly: f32) -> bool {
         lx >= 0.0 && lx <= self.cap_w && ly >= 0.0 && ly <= self.cap_h
     }
+
+    fn apply_action(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::None => {}
+            PanelAction::Redraw => self.redraw(),
+            PanelAction::SetTheme(mode) => self.set_theme(mode),
+            PanelAction::Close(outcome) => {
+                self.outcome = outcome;
+                self.done.store(true, Ordering::Release);
+            }
+            PanelAction::ContextMenu { x, y, entries } => {
+                if !entries.is_empty() {
+                    self.pending_context_menu = Some((x, y, entries));
+                }
+            }
+        }
+    }
 }
 
 /// Whether a drawing that asked about the pointer over `zones` comes out the same with the
@@ -1967,15 +2017,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
             rt.dragging = true;
-            match rt.controller.on_click(lx, ly) {
-                PanelAction::None => {}
-                PanelAction::Redraw => rt.redraw(),
-                PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                PanelAction::Close(outcome) => {
-                    rt.outcome = outcome;
-                    rt.done.store(true, Ordering::Release);
-                }
-            }
+            let action = rt.controller.on_click(lx, ly);
+            rt.apply_action(action);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -1988,12 +2031,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.controller.on_drag_end();
                 match rt.controller.on_release(lx, ly) {
                     PanelAction::None => rt.redraw(),
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(outcome) => {
-                        rt.outcome = outcome;
-                        rt.done.store(true, Ordering::Release);
-                    }
+                    other => rt.apply_action(other),
                 }
             }
             return LRESULT(0);
@@ -2006,15 +2044,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 _ => 0,
             };
             if delta != 0 {
-                match rt.controller.on_navigate_history(delta) {
-                    PanelAction::None => {}
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(outcome) => {
-                        rt.outcome = outcome;
-                        rt.done.store(true, Ordering::Release);
-                    }
-                }
+                let action = rt.controller.on_navigate_history(delta);
+                rt.apply_action(action);
                 return LRESULT(1);
             }
             return LRESULT(0);
@@ -2029,15 +2060,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.done.store(true, Ordering::Release);
                 return LRESULT(0);
             }
-            match rt.controller.on_right_click(lx, ly) {
-                PanelAction::None => {}
-                PanelAction::Redraw => rt.redraw(),
-                PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                PanelAction::Close(outcome) => {
-                    rt.outcome = outcome;
-                    rt.done.store(true, Ordering::Release);
-                }
-            }
+            let action = rt.controller.on_right_click(lx, ly);
+            rt.apply_action(action);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -2054,15 +2078,8 @@ unsafe extern "system" fn panel_wnd_proc(
             let vk = wparam.0 as u16;
             if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
-                match rt.controller.on_navigate_history(delta) {
-                    PanelAction::None => {}
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(outcome) => {
-                        rt.outcome = outcome;
-                        rt.done.store(true, Ordering::Release);
-                    }
-                }
+                let action = rt.controller.on_navigate_history(delta);
+                rt.apply_action(action);
                 return LRESULT(0);
             }
             // Let system keys (Alt+F4, Alt+Space) keep their OS defaults.
@@ -2071,29 +2088,15 @@ unsafe extern "system" fn panel_wnd_proc(
             let vk = wparam.0 as u16;
             if vk == VK_BROWSER_BACK.0 || vk == VK_BROWSER_FORWARD.0 {
                 let delta = if vk == VK_BROWSER_BACK.0 { -1 } else { 1 };
-                match rt.controller.on_navigate_history(delta) {
-                    PanelAction::None => {}
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(outcome) => {
-                        rt.outcome = outcome;
-                        rt.done.store(true, Ordering::Release);
-                    }
-                }
+                let action = rt.controller.on_navigate_history(delta);
+                rt.apply_action(action);
                 return LRESULT(0);
             }
             let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
             if ctrl_down && (vk == VK_OEM_4.0 || vk == VK_OEM_6.0) {
                 let delta = if vk == VK_OEM_4.0 { -1 } else { 1 };
-                match rt.controller.on_navigate_history(delta) {
-                    PanelAction::None => {}
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(outcome) => {
-                        rt.outcome = outcome;
-                        rt.done.store(true, Ordering::Release);
-                    }
-                }
+                let action = rt.controller.on_navigate_history(delta);
+                rt.apply_action(action);
                 return LRESULT(0);
             }
             if rt.controller.supports_scrub()
@@ -2106,24 +2109,12 @@ unsafe extern "system" fn panel_wnd_proc(
                         rt.outcome = PanelOutcome::NavigateHorizontal(delta);
                         rt.done.store(true, Ordering::Release);
                     }
-                    PanelAction::Redraw => rt.redraw(),
-                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                    PanelAction::Close(o) => {
-                        rt.outcome = o;
-                        rt.done.store(true, Ordering::Release);
-                    }
+                    other => rt.apply_action(other),
                 }
                 return LRESULT(0);
             }
-            match rt.controller.on_key(vk) {
-                PanelAction::None => {}
-                PanelAction::Redraw => rt.redraw(),
-                PanelAction::SetTheme(mode) => rt.set_theme(mode),
-                PanelAction::Close(o) => {
-                    rt.outcome = o;
-                    rt.done.store(true, Ordering::Release);
-                }
-            }
+            let action = rt.controller.on_key(vk);
+            rt.apply_action(action);
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -2136,6 +2127,7 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
+                && !rt.context_menu_open
                 && rt.opened_at.elapsed() >= Duration::from_millis(80)
             {
                 rt.outcome = PanelOutcome::Closed;
@@ -2152,7 +2144,9 @@ unsafe extern "system" fn panel_wnd_proc(
             return LRESULT(0);
         }
         WM_KILLFOCUS | WM_CANCELMODE | WM_CLOSE => {
-            if rt.opened_at.elapsed() >= Duration::from_millis(80) || msg == WM_CLOSE {
+            if msg == WM_CLOSE
+                || (!rt.context_menu_open && rt.opened_at.elapsed() >= Duration::from_millis(80))
+            {
                 rt.outcome = PanelOutcome::Closed;
                 rt.done.store(true, Ordering::Release);
             }
@@ -2216,6 +2210,9 @@ fn run_frames(
             break 'frames;
         }
         if open_done.is_some_and(|done| done.load(Ordering::Acquire)) {
+            break;
+        }
+        if open_done.is_some() && unsafe { (*rt_ptr).pending_context_menu.is_some() } {
             break;
         }
         if let Some(handle) = waitable
@@ -2529,6 +2526,8 @@ fn run_glass_panel<'a>(
         dirty: ContentDirty::None,
         tracking_leave: false,
         dismissed: false,
+        pending_context_menu: None,
+        context_menu_open: false,
     };
 
     if matches!(runtime.presenter, PanelPresenter::Layered { .. }) {
@@ -2573,6 +2572,51 @@ fn run_glass_panel<'a>(
         run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
     }
     while !done.load(Ordering::Acquire) {
+        // Run any deferred context menu outside `DispatchMessageW` so the panel window stays
+        // alive and re-entrancy into `panel_wnd_proc` cannot occur.
+        if let Some((lx, ly, entries)) = unsafe { (*rt_ptr).pending_context_menu.take() } {
+            let menu_theme = unsafe {
+                let rt = &mut *rt_ptr;
+                rt.context_menu_open = true;
+                rt.theme.clone()
+            };
+            let menu_anchor = (
+                cap_screen_x + lx.round() as i32,
+                cap_screen_y + ly.round() as i32,
+            );
+            let menu_backdrop = GlassBackdropContext {
+                dcomp_ctx: backdrop.dcomp_ctx,
+                capture_source: backdrop.capture_source,
+                host_backdrop: backdrop.host_backdrop,
+                liquid_droplet: false,
+                dock_material: false,
+                hands_back_foreground: false,
+                instant_open: false,
+            };
+            let picked = show_glass_menu(
+                menu_anchor,
+                monitor_rect,
+                AnchorPlacement::BelowLeft,
+                &menu_theme,
+                dpi_scale,
+                &entries,
+                menu_backdrop,
+            );
+            unsafe {
+                let rt = &mut *rt_ptr;
+                rt.context_menu_open = false;
+                if let Some(id) = picked {
+                    let action = rt.controller.on_context_menu(id);
+                    rt.apply_action(action);
+                }
+                if !done.load(Ordering::Acquire) {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                    rt.redraw();
+                }
+            }
+            continue;
+        }
         // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
         if unsafe {
             (*rt_ptr).controller.is_animating()

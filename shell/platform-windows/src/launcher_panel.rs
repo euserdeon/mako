@@ -18,11 +18,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use shell_core::i18n::{finder_strings, with_language};
 use shell_core::{
     AppKind, ControlCenterState, DockThemeMode, IconBitmap, Language, LauncherCard,
     LauncherPreferences, LauncherTab, ScreenRect, SpotlightAction, SpotlightEntry, SpotlightItem,
     SpotlightItemKind, build_spotlight_results, fold_latin_lower, ui_strings,
 };
+use shell_ui::{GlassMenuEntry, GlassMenuIcon};
 use tidal_glass::math::{Spring1D, SpringParams};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
@@ -37,11 +39,12 @@ use super::{
     MediaCommand, MediaWatcher, Motion, PanelAction, PanelCanvas, PanelGlyph, PanelOutcome,
     PanelWake, PowerAction, Runtime, SECOND_SLACK_MS, SystemClipboard, TextAlign, TextField,
     UiRect, copy_text_to_clipboard, current_ui_modifiers, draw_result_badge, draw_search_icon,
-    mix_rgb, open_shell_target, panel_glyphs, prebake_rounded_bitmap, rgb_from_u32,
+    menu_item, mix_rgb, open_shell_target, panel_glyphs, prebake_rounded_bitmap, rgb_from_u32,
     run_glass_panel, send_media_command, set_bluetooth_enabled, set_dnd_enabled, set_master_mute,
     set_master_volume, set_monitor_brightness, set_wifi_enabled, smoothstep,
     spotlight_now_snapshot, to_ui_key,
 };
+use crate::finder_fs::reveal_path_in_explorer;
 use crate::glass_menu::gpu::CardPlace;
 use crate::glass_ink::Behind;
 use crate::launcher::docks::{
@@ -177,6 +180,38 @@ enum Page {
     Tab(LauncherTab),
     Account,
     Confirm(PowerAction),
+}
+
+const LAUNCHER_CTX_OPEN: u32 = 1;
+const LAUNCHER_CTX_OPEN_IN_FINDER: u32 = 2;
+const LAUNCHER_CTX_COPY_PATH: u32 = 3;
+const LAUNCHER_CTX_REVEAL_EXPLORER: u32 = 4;
+const LAUNCHER_CTX_COPY_TEXT: u32 = 5;
+
+enum LauncherContextTarget {
+    Item {
+        control: Control,
+        path: Option<String>,
+    },
+    Clip {
+        text: String,
+    },
+}
+
+fn looks_like_fs_path(target: &str) -> bool {
+    target.contains('\\') || target.contains('/')
+}
+
+fn parent_folder_for(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        path.to_owned()
+    } else {
+        p.parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_owned())
+    }
 }
 
 /// What can be pointed at, pressed or reached with the keyboard.
@@ -325,6 +360,7 @@ struct LauncherPanel {
     pressed: Option<Control>,
     /// The pointer is selecting text in the search field.
     selecting: bool,
+    context_target: Option<LauncherContextTarget>,
 
     icons: HashMap<IconKey, Arc<IconBitmap>>,
     asked: HashSet<IconKey>,
@@ -445,6 +481,7 @@ impl LauncherPanel {
             by_keys: false,
             pressed: None,
             selecting: false,
+            context_target: None,
             icons: HashMap::new(),
             asked: HashSet::new(),
             worker: None,
@@ -2110,6 +2147,173 @@ impl GlassPanelController for LauncherPanel {
         }
         self.aim_lens();
         action
+    }
+
+    fn on_right_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(control) = self.hit(lx, ly) else {
+            return PanelAction::None;
+        };
+        let f = with_language(self.lang, finder_strings);
+        let u = ui_strings(self.lang);
+        let path_menu = |target: &str| {
+            let mut entries = vec![menu_item(LAUNCHER_CTX_OPEN, f.open, GlassMenuIcon::Open, false)];
+            if looks_like_fs_path(target) {
+                entries.push(menu_item(
+                    LAUNCHER_CTX_OPEN_IN_FINDER,
+                    u.stack_open_in_finder,
+                    GlassMenuIcon::Folder,
+                    false,
+                ));
+                entries.push(GlassMenuEntry::Separator);
+                entries.push(menu_item(
+                    LAUNCHER_CTX_COPY_PATH,
+                    f.copy_path,
+                    GlassMenuIcon::Copy,
+                    false,
+                ));
+                entries.push(menu_item(
+                    LAUNCHER_CTX_REVEAL_EXPLORER,
+                    f.reveal_in_explorer,
+                    GlassMenuIcon::Reveal,
+                    false,
+                ));
+            } else {
+                entries.push(GlassMenuEntry::Separator);
+                entries.push(menu_item(
+                    LAUNCHER_CTX_COPY_PATH,
+                    f.copy_path,
+                    GlassMenuIcon::Copy,
+                    false,
+                ));
+            }
+            entries
+        };
+
+        let entries = match control {
+            Control::App(i) => {
+                let idx = match self.page {
+                    Page::Tab(LauncherTab::Apps) => self.apps.get(i),
+                    _ => self.most_used.get(i),
+                };
+                let Some(&cat_idx) = idx else {
+                    return PanelAction::None;
+                };
+                let target = self.catalog[cat_idx].target.clone();
+                let entries = path_menu(&target);
+                self.context_target = Some(LauncherContextTarget::Item {
+                    control,
+                    path: Some(target),
+                });
+                entries
+            }
+            Control::File(i) => {
+                let idx = match self.page {
+                    Page::Tab(LauncherTab::Files) => self.files.get(i),
+                    _ => self.recents.get(i),
+                };
+                let Some(&cat_idx) = idx else {
+                    return PanelAction::None;
+                };
+                let target = self.catalog[cat_idx].target.clone();
+                let entries = path_menu(&target);
+                self.context_target = Some(LauncherContextTarget::Item {
+                    control,
+                    path: Some(target),
+                });
+                entries
+            }
+            Control::Clip(i) => {
+                let Some(&cat_idx) = self.clips.get(i) else {
+                    return PanelAction::None;
+                };
+                self.context_target = Some(LauncherContextTarget::Clip {
+                    text: self.catalog[cat_idx].target.clone(),
+                });
+                vec![menu_item(
+                    LAUNCHER_CTX_COPY_TEXT,
+                    f.copy,
+                    GlassMenuIcon::Copy,
+                    false,
+                )]
+            }
+            Control::Result(i) => {
+                let Some(entry) = self.results.get(i) else {
+                    return PanelAction::None;
+                };
+                match &entry.action {
+                    SpotlightAction::OpenFinderPath(path) | SpotlightAction::LaunchTarget(path) => {
+                        let target = path.clone();
+                        let entries = path_menu(&target);
+                        self.context_target = Some(LauncherContextTarget::Item {
+                            control,
+                            path: Some(target),
+                        });
+                        entries
+                    }
+                    SpotlightAction::CopyText(text) => {
+                        self.context_target = Some(LauncherContextTarget::Clip {
+                            text: text.clone(),
+                        });
+                        vec![menu_item(
+                            LAUNCHER_CTX_COPY_TEXT,
+                            f.copy,
+                            GlassMenuIcon::Copy,
+                            false,
+                        )]
+                    }
+                    _ => {
+                        self.context_target = Some(LauncherContextTarget::Item {
+                            control,
+                            path: None,
+                        });
+                        vec![menu_item(
+                            LAUNCHER_CTX_OPEN,
+                            f.open,
+                            GlassMenuIcon::Open,
+                            false,
+                        )]
+                    }
+                }
+            }
+            _ => return PanelAction::None,
+        };
+
+        PanelAction::ContextMenu {
+            x: lx,
+            y: ly,
+            entries,
+        }
+    }
+
+    fn on_context_menu(&mut self, id: u32) -> PanelAction {
+        let Some(target) = self.context_target.take() else {
+            return PanelAction::None;
+        };
+        match (target, id) {
+            (LauncherContextTarget::Item { control, .. }, LAUNCHER_CTX_OPEN) => {
+                self.activate(control)
+            }
+            (LauncherContextTarget::Item { path: Some(path), .. }, LAUNCHER_CTX_OPEN_IN_FINDER) => {
+                PanelAction::Close(PanelOutcome::OpenFinderFolder(parent_folder_for(&path)))
+            }
+            (LauncherContextTarget::Item { path: Some(path), .. }, LAUNCHER_CTX_COPY_PATH) => {
+                if !cfg!(test) {
+                    copy_text_to_clipboard(&path);
+                }
+                PanelAction::None
+            }
+            (LauncherContextTarget::Item { path: Some(path), .. }, LAUNCHER_CTX_REVEAL_EXPLORER) => {
+                reveal_path_in_explorer(std::path::Path::new(&path));
+                PanelAction::Close(PanelOutcome::Closed)
+            }
+            (LauncherContextTarget::Clip { text }, LAUNCHER_CTX_COPY_TEXT) => {
+                if !cfg!(test) {
+                    copy_text_to_clipboard(&text);
+                }
+                PanelAction::Close(PanelOutcome::Closed)
+            }
+            _ => PanelAction::None,
+        }
     }
 
     fn on_wheel(&mut self, delta_lines: f32) -> bool {
