@@ -155,6 +155,18 @@ pub trait FilesystemPort: Send + Sync {
         max_h: u32,
     ) -> Result<IconBitmap, PortError>;
 
+    /// Loads a scaled image preview alongside the image's natural `(width, height)` in pixels.
+    fn load_image_preview_with_size(
+        &self,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(IconBitmap, u32, u32), PortError> {
+        let bitmap = self.load_image_preview(path, max_w, max_h)?;
+        let (w, h) = (bitmap.width, bitmap.height);
+        Ok((bitmap, w, h))
+    }
+
     /// Renders page 1 of a PDF file into a premultiplied BGRA bitmap scaled to fit `(max_w, max_h)`.
     fn load_pdf_preview(
         &self,

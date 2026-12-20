@@ -100,7 +100,6 @@ jobs:
             "shell/calendar-bin/src/main.rs"
             "shell/desktop-bin/src/main.rs"
             "shell/desktop-ui/src/lib.rs"
-            "decorator/decorator-policy/src/lib.rs"
           )
 
           missing=0

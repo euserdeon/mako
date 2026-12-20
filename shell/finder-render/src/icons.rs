@@ -168,6 +168,11 @@ impl MacIconAtlas {
             .entry(key)
             .or_insert_with(|| crate::sidebar_glyphs::mask(kind, sz))
     }
+
+    /// Returns the cached Cupertino folder symbol mask for Path Bar and Go to Folder rows.
+    pub fn folder_mask(&mut self, size: u32) -> &[u8] {
+        self.sidebar_symbols.mask(mako_ui::cupertino::FOLDER, size.max(8))
+    }
 }
 
 /// Maps Finder sidebar icons onto `mako_ui::cupertino` symbols where available.

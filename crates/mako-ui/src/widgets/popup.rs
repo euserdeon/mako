@@ -330,6 +330,9 @@ impl<Id: Copy> PopupList<Id> {
     }
 
     pub fn step_highlight(&mut self, down: bool) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
         let last = self.len().saturating_sub(1);
         let next = match self.highlighted {
             Some(index) if down => (index + 1).min(last),
@@ -720,5 +723,12 @@ mod tests {
         assert!(long_list.scroll_by(40.0));
         long_list.highlight(Some(11));
         assert!(long_list.scroll > 40.0);
+
+        // Empty list never sets an out-of-bounds highlight index.
+        let mut empty =
+            PopupList::open((), BUTTON, Vec::<PopupItem>::new(), None, 100.0, BOUNDS, 1.0, now);
+        assert!(!empty.step_highlight(true));
+        assert!(!empty.step_highlight(false));
+        assert_eq!(empty.highlighted(), None);
     }
 }

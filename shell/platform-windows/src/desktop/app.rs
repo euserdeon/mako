@@ -103,6 +103,7 @@ enum Job {
         at: (f32, f32),
     },
     Drag(Vec<PathBuf>),
+    ErrorDialog(String),
 }
 
 const TIMER_RENAME: usize = 1;
@@ -212,6 +213,7 @@ pub(super) fn run_jobs() {
         match job {
             Job::Menu { kind, display, at } => run_menu(&kind, display, at),
             Job::Drag(paths) => run_drag(&paths),
+            Job::ErrorDialog(message) => run_error_dialog(&message),
         }
     }
     BUSY.set(false);
@@ -254,6 +256,32 @@ fn run_menu(kind: &MenuKind, display: usize, at: (f32, f32)) {
             app.draw();
         });
     }
+}
+
+fn run_error_dialog(message: &str) {
+    let Some(ready) = with_app(|app| app.error_dialog_ready()).flatten() else {
+        return;
+    };
+    let lang = shell_core::i18n::active_language();
+    let _ = crate::glass_panels::show_confirm_dialog(
+        ready.rect,
+        &ready.theme,
+        ready.scale,
+        shell_core::i18n::desktop_strings().title,
+        message,
+        shell_core::i18n::ui_strings(lang).ok_btn,
+        "",
+        false,
+        GlassBackdropContext {
+            dcomp_ctx: ready.gpu.as_deref(),
+            capture_source: ready.capture.as_ref(),
+            host_backdrop: None,
+            liquid_droplet: false,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
+        },
+    );
 }
 
 fn run_drag(paths: &[PathBuf]) {
@@ -346,6 +374,15 @@ struct MenuReady {
     programs: Vec<String>,
     /// What it was opened for.
     chosen: std::collections::BTreeSet<desktop_ui::NodeKey>,
+}
+
+/// An error alert about to open outside the `APP` borrow.
+struct ErrorDialogReady {
+    rect: ScreenRect,
+    scale: f32,
+    theme: DockTheme,
+    gpu: Option<std::sync::Arc<DCompContext>>,
+    capture: Option<CaptureSource>,
 }
 
 /// How the process was started.
@@ -626,7 +663,7 @@ impl App {
                     Vec::new()
                 }
                 News::Error(message) => {
-                    self.show_error_dialog(&message);
+                    JOBS.with_borrow_mut(|jobs| jobs.push_back(Job::ErrorDialog(message)));
                     Vec::new()
                 }
             };
@@ -634,35 +671,22 @@ impl App {
         }
     }
 
-    fn show_error_dialog(&self, message: &str) {
-        let (Some(window), Some(display)) = (self.windows.first(), self.ui.displays.first()) else {
-            return;
-        };
+    fn error_dialog_ready(&mut self) -> Option<ErrorDialogReady> {
+        let (window, display) = (self.windows.first()?, self.ui.displays.first()?);
+        let rect = window.rect;
+        let scale = display.scale;
         let theme = DockTheme::from_appearance(self.appearance, self.os_dark);
-        let backdrop = GlassBackdropContext {
-            dcomp_ctx: self.gpu.as_deref(),
-            capture_source: self
-                .menu_capture
-                .as_ref()
-                .and_then(|made| made.get())
-                .and_then(Option::as_ref),
-            host_backdrop: None,
-            liquid_droplet: false,
-            dock_material: true,
-            hands_back_foreground: false,
-            instant_open: false,
-        };
-        let _ = crate::glass_panels::show_confirm_dialog(
-            window.rect,
-            &theme,
-            display.scale,
-            shell_core::i18n::finder_strings().window_title,
-            message,
-            "OK",
-            "",
-            false,
-            backdrop,
-        );
+        let gpu = self.gpu.clone();
+        let capture = self
+            .start_menu_capture()
+            .and_then(|made| wait_for_menu_capture(&made));
+        Some(ErrorDialogReady {
+            rect,
+            scale,
+            theme,
+            gpu,
+            capture,
+        })
     }
 
     fn heard(&mut self, message: DesktopMessage) {

@@ -2028,6 +2028,8 @@ impl AppWindowHandler for ActivityApp {
         standard_chrome_hit_test(
             self.width as f32,
             self.height as f32,
+            self.layout.scale,
+            true,
             self.maximized,
             local_x,
             local_y,
@@ -2286,7 +2288,9 @@ impl AppWindowHandler for ActivityApp {
                 window.request_close();
                 return;
             }
-            AppWindowEvent::WallpaperChanged | AppWindowEvent::ExternalDrop(_) => {}
+            AppWindowEvent::WallpaperChanged
+            | AppWindowEvent::ExternalDrop(_)
+            | AppWindowEvent::KeyUp { .. } => {}
         }
         window.set_animating(self.needs_frame());
     }

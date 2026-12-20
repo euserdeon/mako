@@ -40,7 +40,6 @@ use mako_chrome::TrafficLightRasterCache;
 use shell_core::tiling::TileHistory;
 use shell_core::{AccentColor, AppExe, WindowButtonsPreferences, WindowId};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
     GetCurrentThreadId, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
@@ -293,10 +292,12 @@ impl Pace {
     }
 
     fn next(&self) -> Option<HANDLE> {
-        // In tenths of microseconds, from now.
-        let soon = -5_000;
+        self.next_after(-5_000)
+    }
+
+    fn next_after(&self, due_100ns: i64) -> Option<HANDLE> {
         // SAFETY: Our own timer, and a time read during the call.
-        unsafe { SetWaitableTimer(self.0, &raw const soon, 0, None, None, false) }.ok()?;
+        unsafe { SetWaitableTimer(self.0, &raw const due_100ns, 0, None, None, false) }.ok()?;
         Some(self.0)
     }
 }
@@ -493,12 +494,26 @@ impl Strips {
         self.look_around();
 
         let pace = Pace::new();
+        let anim_due_100ns = -((crate::glass_menu::primary_refresh_period().as_nanos() / 100)
+            .clamp(10_000, 166_667) as i64);
         loop {
-            let wait = self.wait();
-            // A window that is dragged is looked for all the time: Windows tells of each step some
-            // milliseconds late, and a frame has few.
+            let animating = self
+                .strips
+                .iter()
+                .any(|strip| !strip.hidden && strip.anim.is_animating());
             let chased = self.strips.iter().any(Strip::is_dragged);
-            let turn = pace.as_ref().filter(|_| chased).and_then(Pace::next);
+            let wait = self.wait(pace.is_some(), animating);
+            // A window that is dragged is looked for all the time; animating marbles pace off
+            // the high-resolution waitable timer (never `DwmFlush` after `UpdateLayeredWindow`).
+            let turn = pace.as_ref().and_then(|p| {
+                if chased {
+                    p.next()
+                } else if animating {
+                    p.next_after(anim_due_100ns)
+                } else {
+                    None
+                }
+            });
             // SAFETY: Waits for messages, and for a timer of ours.
             unsafe {
                 let turn = turn.as_ref().map(std::slice::from_ref);
@@ -551,10 +566,9 @@ impl Strips {
     }
 
     /// Milliseconds until there is something to do: forever when there is nothing.
-    fn wait(&self) -> u32 {
-        let moving = |strip: &Strip| !strip.hidden && strip.anim.is_animating();
-        if self.strips.iter().any(moving) {
-            return 0;
+    fn wait(&self, has_pace: bool, animating: bool) -> u32 {
+        if animating && !has_pace {
+            return 8;
         }
         // Less than a frame, for as long as a window is dragged and a moment after.
         let most = if self.strips.iter().any(Strip::is_dragged) { 3 } else { u32::MAX };
@@ -1323,10 +1337,6 @@ impl Strips {
             strip.paint_lights(&mut self.lights);
         }
         self.last_frame = moving.then_some(now);
-        if moving {
-            // SAFETY: One step for each frame of the display.
-            let _ = unsafe { DwmFlush() };
-        }
     }
 }
 

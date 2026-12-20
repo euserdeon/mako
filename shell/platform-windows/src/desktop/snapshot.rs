@@ -415,7 +415,7 @@ fn quick_look_and_drag_snapshot() {
             );
             let text = "fn main() {\n    println!(\"Olá\");\n}".lines();
             let shots = [
-                ("picture", "Praia.jpg", false, Seen::Picture(photo(720, 420, 1))),
+                ("picture", "Praia.jpg", false, Seen::Picture { bitmap: photo(720, 420, 1), natural_width: 720, natural_height: 420 }),
                 (
                     "page",
                     "Contrato.pdf",

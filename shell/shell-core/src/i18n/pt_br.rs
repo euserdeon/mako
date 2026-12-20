@@ -228,6 +228,7 @@ pub const SHELL: UiStrings = UiStrings {
     close_btn: "Fechar",
     cancel_btn: "Cancelar",
     confirm_btn: "Confirmar",
+    ok_btn: "OK",
     force_quit_title: "Forçar Encerramento de Aplicativos",
     force_quit_subtitle: "Selecione um aplicativo que não esteja respondendo:",
     force_quit_btn: "Forçar Encerramento",
@@ -1057,6 +1058,7 @@ pub const FINDER: FinderStrings = FinderStrings {
 
 /// The desktop: its menus, its stacks and what goes wrong there.
 pub const DESKTOP: DesktopStrings = DesktopStrings {
+    title: "Mesa",
     new_folder: "Nova Pasta",
     new_folder_with: "Nova Pasta com Seleção ({0} Itens)",
     new_folder_with_items: "Nova Pasta com Itens",

@@ -201,13 +201,19 @@ pub(super) struct Surface {
     hwnd: HWND,
     /// Where it lives, when not on the thread that uses it.
     home: Option<Arc<Home>>,
+    /// Reusable GDI DIB section so animating marble frames never reallocate DC/bitmap per frame.
+    dib: RefCell<Option<DibSurface>>,
 }
 
 impl Surface {
     /// One on this thread that belongs to nobody.
     pub fn new(kind: Kind) -> Option<Self> {
         let hwnd = Self::create(kind, None)?;
-        Some(Self { hwnd, home: None })
+        Some(Self {
+            hwnd,
+            home: None,
+            dib: RefCell::new(None),
+        })
     }
 
     /// One at `home` that belongs to `owner`: it is over that, always. Windows does not let it with
@@ -218,7 +224,11 @@ impl Surface {
             Self::create(kind, Some(super::window(raw))).map(|hwnd| hwnd.0 as isize)
         });
         let hwnd = super::window(made??);
-        Some(Self { hwnd, home: Some(Arc::clone(home)) })
+        Some(Self {
+            hwnd,
+            home: Some(Arc::clone(home)),
+            dib: RefCell::new(None),
+        })
     }
 
     /// Does what only the thread it lives on can do with it.
@@ -323,7 +333,15 @@ impl Surface {
         if width <= 0 || height <= 0 || pixels.len() < (width * height) as usize {
             return;
         }
-        let Ok(mut dib) = DibSurface::new(width as u32, height as u32) else {
+        let (w, h) = (width as u32, height as u32);
+        let mut slot = self.dib.borrow_mut();
+        if slot.as_ref().is_none_or(|d| d.width() != w || d.height() != h) {
+            let Ok(created) = DibSurface::new(w, h) else {
+                return;
+            };
+            *slot = Some(created);
+        }
+        let Some(dib) = slot.as_mut() else {
             return;
         };
         let count = (width * height) as usize;

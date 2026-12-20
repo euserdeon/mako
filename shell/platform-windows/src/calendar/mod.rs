@@ -5417,6 +5417,8 @@ impl AppWindowHandler for CalendarApp {
         standard_chrome_hit_test(
             self.size.0 as f32,
             self.size.1 as f32,
+            self.layout.scale,
+            true,
             self.maximized,
             x,
             y,

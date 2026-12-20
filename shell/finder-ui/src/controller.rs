@@ -118,6 +118,7 @@ pub enum UiInput {
         mods: Modifiers,
     },
     PointerLeave,
+    CaptureLost,
     PointerDown {
         x: f32,
         y: f32,
@@ -936,6 +937,33 @@ impl FinderController {
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
+            UiInput::CaptureLost => {
+                let mut dirty = DirtyRegion::NONE;
+                if self.chrome.on_pointer_leave() {
+                    self.chrome_anim.sync_targets(&self.chrome);
+                    dirty = dirty.union(DirtyRegion::TRAFFIC_LIGHTS);
+                }
+                if self.resize_drag.take().is_some() {
+                    dirty = dirty.union(DirtyRegion::FULL);
+                }
+                if self.marquee_drag.take().is_some() {
+                    self.marquee_rect = None;
+                    dirty = dirty.union(DirtyRegion::CONTENT);
+                }
+                if self.model.drag.take().is_some() {
+                    dirty = dirty.union(DirtyRegion::FULL);
+                }
+                if self.pressed != FinderHitTarget::None {
+                    dirty = dirty.union(region_for_hit(self.pressed));
+                    self.pressed = FinderHitTarget::None;
+                }
+                if self.view_glide.set_held(false) {
+                    dirty = dirty.union(DirtyRegion::TOOLBAR);
+                }
+                if !dirty.is_empty() {
+                    self.mark_dirty(dirty);
+                }
+            }
             UiInput::PointerLeave => {
                 let chrome_dirty = self.chrome.on_pointer_leave();
                 if chrome_dirty {
@@ -1183,9 +1211,31 @@ impl FinderController {
             }
         }
 
-        // Commit inline rename if clicking anywhere outside the row being renamed.
-        if self.model.rename.is_some() {
-            self.commit_rename(effects);
+        // Keep inline rename active when clicking inside the item being renamed; commit when
+        // clicking anywhere outside it.
+        if let Some(ref rename) = self.model.rename {
+            let target_path = &rename.target_path;
+            let inside_rename = match hit {
+                FinderHitTarget::ListRow(idx) | FinderHitTarget::IconCell(idx) => self
+                    .model
+                    .active_tab()
+                    .visible_entry(idx)
+                    .is_some_and(|e| &e.path == target_path),
+                FinderHitTarget::MillerRow { col_idx, entry_idx } => self
+                    .model
+                    .active_tab()
+                    .miller_columns
+                    .get(col_idx)
+                    .and_then(|c| c.entries.get(entry_idx))
+                    .is_some_and(|e| &e.path == target_path),
+                _ => false,
+            };
+            if inside_rename && button == MouseButton::Left {
+                return;
+            }
+            if !inside_rename {
+                self.commit_rename(effects);
+            }
         }
 
         // Unfocus search bar when clicking elsewhere
@@ -2416,6 +2466,7 @@ impl FinderController {
                     }
                     _ => {}
                 }
+                return;
             }
         }
 
@@ -4717,5 +4768,72 @@ mod tests {
             mods: Modifiers::default(),
         });
         assert_eq!(ctrl.focus, FinderFocus::Content);
+    }
+
+    #[test]
+    fn non_content_focus_blocks_file_shortcuts_and_capture_lost_cancels_press() {
+        let mut ctrl = sample_controller();
+        ctrl.model.config.view_mode = ViewMode::List;
+        ctrl.recompute_layout();
+        ctrl.model.active_tab_mut().selection.select_only(0);
+        ctrl.focus = FinderFocus::ToolbarViewIcons;
+
+        for (key, mods) in [
+            (KeyCode::Delete, Modifiers::default()),
+            (
+                KeyCode::Delete,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            (KeyCode::Backspace, Modifiers::default()),
+            (KeyCode::F2, Modifiers::default()),
+        ] {
+            let effects = ctrl.handle_input(UiInput::KeyDown { key, mods });
+            assert!(
+                effects.is_empty() && ctrl.model.rename.is_none(),
+                "key {key:?} leaked from Toolbar focus into content: {effects:?}"
+            );
+        }
+
+        // CaptureLost cancels active press without activating release target.
+        let icons_btn = ctrl.layout.toolbar.view_icons_btn;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: icons_btn.center_x(),
+            y: icons_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.pressed, FinderHitTarget::ToolbarViewIcons);
+        let _ = ctrl.handle_input(UiInput::CaptureLost);
+        assert_eq!(ctrl.pressed, FinderHitTarget::None);
+        let effects = ctrl.handle_input(UiInput::PointerUp {
+            x: icons_btn.center_x(),
+            y: icons_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(effects.is_empty());
+
+        // Clicking inside the item being inline-renamed keeps rename open; clicking outside commits.
+        ctrl.focus = FinderFocus::Content;
+        ctrl.start_inline_rename();
+        assert!(ctrl.model.rename.is_some());
+        let row_rect = ctrl.layout.list_rows[0].pill_rect;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: row_rect.center_x(),
+            y: row_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.rename.is_some(), "click inside renamed item must keep rename open");
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: ctrl.layout.content_viewport.center_x(),
+            y: ctrl.layout.content_viewport.bottom() - 4.0,
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.rename.is_none(), "click outside must commit rename");
     }
 }

@@ -850,7 +850,17 @@ impl FilesystemPort for Win32Filesystem {
         max_w: u32,
         max_h: u32,
     ) -> Result<IconBitmap, PortError> {
-        decode_wic_image_scaled(path, max_w.max(32), max_h.max(32), false)
+        decode_wic_image_scaled_with_size(path, max_w.max(32), max_h.max(32), false)
+            .map(|(bitmap, _, _)| bitmap)
+    }
+
+    fn load_image_preview_with_size(
+        &self,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(IconBitmap, u32, u32), PortError> {
+        decode_wic_image_scaled_with_size(path, max_w.max(32), max_h.max(32), false)
     }
 
     fn load_image_thumbnail(&self, path: &Path, max_side: u32) -> Result<IconBitmap, PortError> {
@@ -858,7 +868,7 @@ impl FilesystemPort for Win32Filesystem {
         if let Some(cached) = extract_cached_shell_thumbnail(path, side) {
             return Ok(cached);
         }
-        decode_wic_image_scaled(path, side, side, true)
+        decode_wic_image_scaled_with_size(path, side, side, true).map(|(bitmap, _, _)| bitmap)
     }
 
     fn load_pdf_page_preview(
@@ -990,13 +1000,14 @@ fn extract_cached_shell_thumbnail(path: &Path, max_side: u32) -> Option<IconBitm
     }
 }
 
-/// Converts any `IWICBitmapSource` into a scaled premultiplied BGRA `IconBitmap`.
-unsafe fn wic_source_to_scaled_bitmap(
+/// Converts any `IWICBitmapSource` into a scaled premultiplied BGRA `IconBitmap`, returning
+/// `(bitmap, natural_width, natural_height)`.
+unsafe fn wic_source_to_scaled_bitmap_with_size(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
     max_w: u32,
     max_h: u32,
-) -> Result<IconBitmap, PortError> {
+) -> Result<(IconBitmap, u32, u32), PortError> {
     let mut src_w = 0u32;
     let mut src_h = 0u32;
     unsafe { source.GetSize(&mut src_w, &mut src_h) }.map_err(|e| PortError::OsError {
@@ -1059,18 +1070,29 @@ unsafe fn wic_source_to_scaled_bitmap(
     for chunk in bytes.as_chunks::<4>().0 {
         pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
-    Ok(IconBitmap::new(dst_w, dst_h, pixels))
+    Ok((IconBitmap::new(dst_w, dst_h, pixels), src_w, src_h))
 }
 
-/// Decodes PNG/JPG/BMP/WEBP/GIF/ICO via WIC directly into an aspect-fitted premultiplied BGRA `IconBitmap`.
+unsafe fn wic_source_to_scaled_bitmap(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    max_w: u32,
+    max_h: u32,
+) -> Result<IconBitmap, PortError> {
+    unsafe { wic_source_to_scaled_bitmap_with_size(factory, source, max_w, max_h) }
+        .map(|(bitmap, _, _)| bitmap)
+}
+
+/// Decodes PNG/JPG/BMP/WEBP/GIF/ICO via WIC directly into an aspect-fitted premultiplied BGRA
+/// `IconBitmap` along with its natural `(width, height)`.
 /// When `allow_embedded_thumb` is `true`, uses the file's embedded EXIF thumbnail if large enough
 /// so high-megapixel photos decode in `< 0.5 ms`.
-fn decode_wic_image_scaled(
+fn decode_wic_image_scaled_with_size(
     path: &Path,
     max_w: u32,
     max_h: u32,
     allow_embedded_thumb: bool,
-) -> Result<IconBitmap, PortError> {
+) -> Result<(IconBitmap, u32, u32), PortError> {
     // SAFETY: Initializes COM apartment for WIC decoding on this worker thread.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let should_uninit = hr.is_ok();
@@ -1127,14 +1149,14 @@ fn decode_wic_image_scaled(
                 && tw >= max_w.min(48)
                 && th >= max_h.min(48)
             {
-                return wic_source_to_scaled_bitmap(&factory, &thumb, max_w, max_h);
+                return wic_source_to_scaled_bitmap_with_size(&factory, &thumb, max_w, max_h);
             }
         }
         let source: IWICBitmapSource = frame.cast().map_err(|e| PortError::OsError {
             op: "Cast(IWICBitmapSource)",
             message: e.to_string(),
         })?;
-        wic_source_to_scaled_bitmap(&factory, &source, max_w, max_h)
+        wic_source_to_scaled_bitmap_with_size(&factory, &source, max_w, max_h)
     }
 }
 

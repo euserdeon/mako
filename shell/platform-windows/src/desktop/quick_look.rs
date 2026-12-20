@@ -72,7 +72,11 @@ pub(super) fn show(paths: &[PathBuf]) {
 /// What there is to see of a file.
 pub(super) enum Seen {
     Nothing,
-    Picture(IconBitmap),
+    Picture {
+        bitmap: IconBitmap,
+        natural_width: u32,
+        natural_height: u32,
+    },
     Page {
         picture: IconBitmap,
         page: u32,
@@ -328,12 +332,16 @@ impl Painter {
         let (s, t) = (self.scale, self.tokens);
         match &view.seen {
             Seen::Nothing => {}
-            Seen::Picture(picture) => {
+            Seen::Picture {
+                bitmap: picture,
+                natural_width,
+                natural_height,
+            } => {
                 let foot = (FOOT * s).round();
                 let media_room =
                     RectF::new(space.x, space.y, space.width, (space.height - foot).max(1.0));
                 draw_media_preview(canvas, picture, media_room, false, PAD * s, s);
-                let dims = format!("{} \u{d7} {}", picture.width, picture.height);
+                let dims = format!("{natural_width} \u{d7} {natural_height}");
                 let under = RectF::new(space.x, space.bottom() - foot, space.width, foot);
                 self.text.draw_text_centered(
                     canvas,
@@ -520,9 +528,14 @@ fn entry_of(path: &Path) -> FileEntry {
 fn look(entry: &FileEntry, page: u32, most: (u32, u32)) -> Seen {
     let files = Win32Filesystem;
     if FileKind::is_previewable_image(&entry.extension)
-        && let Ok(picture) = files.load_image_preview(&entry.path, most.0, most.1)
+        && let Ok((bitmap, natural_width, natural_height)) =
+            files.load_image_preview_with_size(&entry.path, most.0, most.1)
     {
-        return Seen::Picture(picture);
+        return Seen::Picture {
+            bitmap,
+            natural_width,
+            natural_height,
+        };
     }
     if FileKind::is_previewable_pdf(&entry.extension)
         && let Ok((picture, pages)) = files.load_pdf_page_preview(&entry.path, page, most.0, most.1)
@@ -879,6 +892,16 @@ impl AppWindowHandler for QuickLook {
                 self.painter.tokens = ThemeTokens::from_appearance(&self.appearance, dark);
                 window.set_dark_mode(self.appearance.interface.dark(dark));
             }
+            AppWindowEvent::CaptureLost => {
+                let had_press = self.view.pressed.take().is_some();
+                let had_chrome = self.chrome_state.on_pointer_leave();
+                if had_chrome {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
+                if !had_press && !had_chrome {
+                    return;
+                }
+            }
             AppWindowEvent::CloseRequested => return window.request_close(),
             AppWindowEvent::PaintRequested => {}
             _ => return,
@@ -983,7 +1006,10 @@ fn window_size(seen: &Seen, scale: f32, most: (u32, u32)) -> (i32, i32) {
     let dip = |points: f32| (points * scale) as u32;
     let (pad, bar, foot) = (dip(PAD * 2.0), dip(BAR), dip(FOOT));
     let (w, h) = match seen {
-        Seen::Picture(picture) | Seen::Page { picture, .. } => {
+        Seen::Picture {
+            bitmap: picture, ..
+        }
+        | Seen::Page { picture, .. } => {
             (picture.width + pad, picture.height + pad + bar + foot)
         }
         Seen::Text { .. } => (dip(760.0), dip(620.0)),
@@ -1013,10 +1039,18 @@ mod tests {
     #[test]
     fn the_window_fits_what_it_shows_on_the_display() {
         let most = (1400, 800);
-        let huge = Seen::Picture(IconBitmap::new(1400, 800, vec![0; 1400 * 800]));
+        let huge = Seen::Picture {
+            bitmap: IconBitmap::new(1400, 800, vec![0; 1400 * 800]),
+            natural_width: 1400,
+            natural_height: 800,
+        };
         let (w, h) = window_size(&huge, 1.0, most);
         assert!(w <= 1400 && h <= 800);
-        let tiny = Seen::Picture(IconBitmap::new(10, 10, vec![0; 100]));
+        let tiny = Seen::Picture {
+            bitmap: IconBitmap::new(10, 10, vec![0; 100]),
+            natural_width: 10,
+            natural_height: 10,
+        };
         assert_eq!(window_size(&tiny, 1.0, most), (420, 260));
     }
 

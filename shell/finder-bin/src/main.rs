@@ -1309,12 +1309,15 @@ mod windows_finder {
                                         fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
                                     QuickLookContent::FolderSummary { item_count: count }
                                 } else if FileKind::is_previewable_image(&entry.extension) {
-                                    match fs.load_image_preview(&entry.path, max_w, max_h) {
-                                        Ok(bitmap) => QuickLookContent::Image {
-                                            natural_width: bitmap.width,
-                                            natural_height: bitmap.height,
-                                            bitmap,
-                                        },
+                                    match fs.load_image_preview_with_size(&entry.path, max_w, max_h)
+                                    {
+                                        Ok((bitmap, natural_width, natural_height)) => {
+                                            QuickLookContent::Image {
+                                                bitmap,
+                                                natural_width,
+                                                natural_height,
+                                            }
+                                        }
                                         Err(_) => QuickLookContent::MetadataOnly,
                                     }
                                 } else if FileKind::is_previewable_pdf(&entry.extension) {
@@ -2579,6 +2582,7 @@ mod windows_finder {
                             && ql.entry.path == path
                         {
                             ql.content = content;
+                            self.controller.recompute_layout();
                             self.controller.mark_dirty(DirtyRegion::FULL);
                         }
                     }
@@ -2713,10 +2717,7 @@ mod windows_finder {
                             "columns" => finder_core::ViewMode::Columns,
                             _ => finder_core::ViewMode::List,
                         };
-                        self.controller.model.config.view_mode = next_view;
-                        self.controller.recompute_layout();
-                        self.controller.mark_dirty(DirtyRegion::FULL);
-                        ipc_effects.push(FinderEffect::SaveConfig);
+                        self.controller.switch_view_mode(next_view, &mut ipc_effects);
                         window.focus_and_restore();
                     }
                     DockMessage::ToggleHiddenFiles => {
@@ -2910,6 +2911,12 @@ mod windows_finder {
                 }
                 FinderWindowEvent::MouseLeave => {
                     let effects = self.controller.handle_input(UiInput::PointerLeave);
+                    self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::CaptureLost => {
+                    let effects = self.controller.handle_input(UiInput::CaptureLost);
                     self.dispatch_effects(window, effects);
                     self.ensure_animation_timer(window);
                     self.render_if_dirty(window);

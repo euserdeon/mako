@@ -1078,8 +1078,11 @@ impl Runtime {
                 }
             }
             Heard::Pressed(x, y) => {
-                self.dirty |= self.pressed_target.take().is_some();
-                self.press(x, y);
+                let pressed = self.pressed_target.take();
+                self.dirty |= pressed.is_some();
+                if self.target_at(x, y) == pressed {
+                    self.press(x, y);
+                }
             }
             Heard::Dragged(x, y) => {
                 self.dirty |= self.pressed_target.take().is_some();

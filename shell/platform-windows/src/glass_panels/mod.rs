@@ -2028,8 +2028,9 @@ unsafe extern "system" fn panel_wnd_proc(
                 let lx = x - rt.cap_x;
                 let ly = y - rt.cap_y;
                 rt.dragging = false;
+                let action = rt.controller.on_release(lx, ly);
                 rt.controller.on_drag_end();
-                match rt.controller.on_release(lx, ly) {
+                match action {
                     PanelAction::None => rt.redraw(),
                     other => rt.apply_action(other),
                 }
