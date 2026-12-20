@@ -545,6 +545,16 @@ fn draw_playback_badge(
     }
 }
 
+#[inline]
+const fn hud_ink_rgb(dark: bool) -> (u8, u8, u8) {
+    if dark { (248, 250, 255) } else { (18, 24, 34) }
+}
+
+#[inline]
+const fn hud_muted_rgb(dark: bool) -> (u8, u8, u8) {
+    if dark { (194, 202, 218) } else { (72, 82, 98) }
+}
+
 /// Paints the Media Track HUD foreground: rounded album art (or musical-note fallback), stacked
 /// track title + artist, and play/pause status glyph.
 #[allow(clippy::too_many_arguments)]
@@ -571,8 +581,8 @@ pub(crate) fn paint_media_hud_overlay(
     let card = layout.card;
     let cy = card.center_y();
 
-    let ink_rgb: (u8, u8, u8) = if dark { (248, 250, 255) } else { (18, 24, 34) };
-    let muted_rgb: (u8, u8, u8) = if dark { (194, 202, 218) } else { (72, 82, 98) };
+    let ink_rgb = hud_ink_rgb(dark);
+    let muted_rgb = hud_muted_rgb(dark);
 
     // 1. Left rounded album-art tile (`40x40 DIP`).
     let art_size = 40.0 * s;
@@ -668,8 +678,8 @@ pub(crate) fn paint_hud_overlay(
     let card = layout.card;
     let cy = card.center_y();
 
-    let ink_rgb: (u8, u8, u8) = if dark { (248, 250, 255) } else { (18, 24, 34) };
-    let muted_rgb: (u8, u8, u8) = if dark { (176, 184, 198) } else { (84, 94, 112) };
+    let ink_rgb = hud_ink_rgb(dark);
+    let muted_rgb = hud_muted_rgb(dark);
     let slash_rgb: (u8, u8, u8) = if dark { (255, 105, 97) } else { (215, 58, 52) };
 
     // 1. Left SDF icon.
