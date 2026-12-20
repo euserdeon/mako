@@ -626,7 +626,7 @@ fn main() {
         pids
     }
 
-    // 1. Ask `MakoShellDockWindow` and optional `MakoDecoratorHostWindow` to close gracefully first.
+    // 1. Ask `MakoShellDockWindow` to close gracefully first.
     // SAFETY: Read-only window lookup and async `WM_CLOSE` post.
     if let Ok(dock_hwnd) = unsafe { FindWindowW(w!("MakoShellDockWindow"), PCWSTR::null()) }
         && !dock_hwnd.is_invalid()

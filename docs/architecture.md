@@ -98,10 +98,10 @@ flowchart TB
 | `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point + async FS, icon, thumbnail, path-completion, and Quick Look workers. |
 | `shell/settings-bin` | `#![forbid(unsafe_code)]` | `mako-settings.exe` single-instance native Settings application. |
 | `shell/calendar-bin` | `#![forbid(unsafe_code)]` | `mako-calendar.exe` single-instance native Calendar, Timers, Alarms, Stopwatch, and World Clock application. |
+| `shell/activity-bin` | `#![forbid(unsafe_code)]` | `mako-activity.exe` single-instance native Activity Monitor application. |
 | `shell/desktop-bin` | `#![forbid(unsafe_code)]` | `mako-desktop.exe`, started by the Dock while *Settings → Desktop* is on; it also starts itself again for Quick Look, properties and Windows' own menu. |
 | `shell/desktop-ui` | `#![forbid(unsafe_code)]` | The desktop in place of Explorer's: grid and places, Stacks, selection, rename, menus, and a CPU scene that draws only what changed. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
-| `decorator/*` | Policy: `#![forbid(unsafe_code)]`; Host/Hook: isolated Win32 | Optional, disabled-by-default third-party Win32 titlebar decorator (`decorator-policy`, `mako-decorator-host`, `mako-decorator-hook`). |
 
 ## Rendering & Backdrop Pipelines
 
@@ -157,5 +157,5 @@ flowchart TB
 - **Single Widget & Motion Source (`crates/mako-ui`):** All native apps (Settings, Calendar, Activity Monitor, Finder, Desktop) share `ThemeTokens`, `TextField`, `PopupList`, `draw_button`, `draw_segmented`, `draw_overlay_scrollbar(_horizontal)`, `DampedSpring`, `SmoothScroller`, and bounded glyph atlases (`SymbolAtlas`, `ToolbarIconAtlas`), honoring `MotionPreference::Reduced` and settling to 0% idle GPU/CPU.
 - **Single Native Window Host (`MakoAppWindow`):** Settings, Calendar, Activity Monitor, and Desktop Quick Look all run on `platform-windows::MakoAppWindow` with `mako-chrome` traffic lights, DPI awareness, and live theme updates.
 - **Semantic Popover Split:** Context and action menus use the native DirectComposition `glass_menu` popup, while in-sheet value pickers use `mako_ui::widgets::popup::PopupList`.
-- **Modular Shell Panels (`glass_panels/`):** Top-bar popovers and modal dialogs are split by SRP into `glass_panels/{mod, battery, network, clock, agenda, now_playing, spotlight, dialogs, tray, tests}.rs`.
-- **Automated i18n Guardrail (`shell-core/tests/no_loose_text.rs`):** Scans 43 UI files/directories across Finder, Desktop, Settings, Calendar, Activity Monitor, Glass Panels, HUD, Island, Launcher, Switcher, and Title Strip to fail CI if user-facing text bypasses `shell_core::i18n`.
+- **Modular Shell Panels (`glass_panels/`):** Top-bar popovers and modal dialogs are split by SRP into `glass_panels/{mod, host, canvas, motion, battery, network, clock, agenda, now_playing, spotlight, dialogs, tray, tests}.rs`, sharing `platform-windows::app_kit::damage::Damage` with Settings/Activity for dirty-rect painting.
+- **Automated Guardrails (`shell-core/tests/`):** `no_loose_text.rs` scans 43 UI files/directories to fail CI if user-facing text bypasses `shell_core::i18n`. `architecture_gates.rs` enforces non-injection (no removed decorator symbols), zero raw `MessageBoxW` dialogs, centralized `GetKeyState`, full `#![forbid(unsafe_code)]` classification, and CI binary build coverage.

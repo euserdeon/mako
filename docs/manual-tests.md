@@ -52,34 +52,6 @@
 
 ---
 
-## Optional Third-Party Win32 Titlebar Decorator (`mako-decorator.exe` + `mako_decorator_hook.dll`)
-
-### Build
-```powershell
-# 1. Build the panic-free unwind DLL (`panic = "unwind"`)
-cargo build --profile release-dll -p mako-decorator-hook
-
-# 2. Build the isolated decorator host
-cargo build --release -p mako-decorator-host
-
-# 3. Place both artifacts side-by-side before testing
-Copy-Item target\release-dll\mako_decorator_hook.dll target\release\mako_decorator_hook.dll -Force
-```
-
-### Verification Checklist
-1. **Disabled by default**: Run `mako-decorator.exe` with default `%APPDATA%\MakoShell\decorator.json` (`"enabled": false`) -> exits immediately with zero hooks and zero DLL loads.
-2. **Allowlist attach & real-time disable**:
-   - Launch classic Notepad / Notepad++ / 7-Zip (`7zFM.exe`) / PuTTY.
-   - Run `.\target\release\mako-decorator.exe --force-enable`.
-   - Verify standardized `mako-chrome` marbles appear with zero drag lag, native Aero Snap, and top-edge resizing.
-   - Close `mako-decorator.exe` (or run `shell-recovery.exe`) and verify original native titlebars restore immediately and `mako_decorator_hook.dll` unloads from the target process's module list.
-3. **Crash watchdog auto-detach**:
-   - Terminate `mako-decorator.exe` forcibly in Task Manager -> verify all decorated windows automatically restore their native Windows titlebar within `< 100 ms`.
-4. **Games / Anti-cheat / Custom Chrome exclusion**:
-   - Verify Chrome/Edge/VS Code, Steam/Launchers, elevated Admin windows, and fullscreen games are never attached (`decorator.log` shows zero attach attempts).
-
----
-
 ## Finder Pro (`mako-finder.exe`)
 
 1. **Path Bar & Go to Folder (`Ctrl+Shift+P`, `Ctrl+Shift+G` / `Ctrl+L`)**:
@@ -90,7 +62,7 @@ Copy-Item target\release-dll\mako_decorator_hook.dll target\release\mako_decorat
    - Select 2+ files, press `F2`, test *Replace Text*, *Add Text*, and *Format* modes with live Example preview, apply, and verify `Ctrl+Z` reverts all names cleanly.
 3. **Preview Inspector, Quick Look Pro & Pinned Favorites (`Ctrl+Shift+I`, `Space`)**:
    - Press `Ctrl+Shift+I` to toggle the Preview Inspector in List and Icon views; click color tag dots and Quick Actions (*Quick Look*, *Open*, *Copy Path*, *Reveal*/*Terminal*), and select 2+ items to confirm multi-selection summary.
-   - Press `Space` on a `.rs`/`.ts`/`.py` file to verify syntax highlighting + line numbers, and on a multi-page `.pdf` to step pages with `←`/`→`.
+   - Press `Space` on a `.rs`/`.ts`/`.py` file to verify syntax highlighting + line numbers (scroll with `↑`/`↓`/`PageUp`/`PageDown`), on a multi-page `.pdf` to step pages with `↑`/`↓`/`PageUp`/`PageDown`, and switch files with `←`/`→`.
    - Right-click a folder -> *Add to Sidebar*, restart Finder to verify persistence, then right-click the pinned Favorite -> *Remove from Sidebar*.
 
 ---

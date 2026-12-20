@@ -98,6 +98,7 @@ jobs:
             "shell/finder-bin/src/main.rs"
             "shell/settings-bin/src/main.rs"
             "shell/calendar-bin/src/main.rs"
+            "shell/activity-bin/src/main.rs"
             "shell/desktop-bin/src/main.rs"
             "shell/desktop-ui/src/lib.rs"
           )
@@ -130,7 +131,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Windows binaries
-        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p desktop-bin -p shell-recovery
+        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p shell-recovery
 
       - name: Check tidal-glass feature matrix
         run: |

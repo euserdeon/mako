@@ -9,10 +9,8 @@
 
 2. **Unified `mako-ui` Widgets, Motion & Modular `glass_panels/`**:
    - `crates/mako-ui::widgets` is the single source of truth for Liquid Glass controls (`TextField`, `PopupList`, buttons, segmented controls, cards, vertical/horizontal overlay scrollbars), `DampedSpring` / `SmoothScroller` (with `MotionPreference::Reduced`), and bounded glyph caches (`SymbolAtlas`, `ToolbarIconAtlas`).
-   - `platform-windows::glass_panels` is split into SRP submodules (`mod`, `battery`, `network`, `clock`, `agenda`, `now_playing`, `spotlight`, `dialogs`, `tray`, `tests`) with focus rings, release-to-confirm, Cupertino vector symbols, and `shell-core/tests/no_loose_text.rs` guarding user-facing strings across all UI surfaces.
+   - `platform-windows::glass_panels` is split into SRP submodules (`mod`, `host`, `canvas`, `motion`, `battery`, `network`, `clock`, `agenda`, `now_playing`, `spotlight`, `dialogs`, `tray`, `tests`) with focus rings, release-to-confirm, Cupertino vector symbols, and centralized `current_ui_modifiers()`.
+   - `shell-core/tests/no_loose_text.rs` guards user-facing strings across all UI surfaces, and `shell-core/tests/architecture_gates.rs` enforces non-injection, zero raw `MessageBoxW`, centralized `GetKeyState`, CI `#![forbid(unsafe_code)]` coverage, and CI binary build coverage.
 
-3. **Optional Third-Party Win32 Titlebar Decorator (`decorator/`)**:
-   - Isolated completely from the Mako core (`mako-shell.exe`, `mako-finder.exe`, `platform-windows`) and disabled by default.
-   - `decorator/decorator-policy`: pure `#![forbid(unsafe_code)]` 7-layer safety policy (immutable anti-cheat/game/launcher/system denylist, user allowlist/denylist, session quarantine).
-   - `decorator/mako-decorator-host` (`mako-decorator.exe`): out-of-context `SetWinEventHook` observer, read-only external filtering, targeted per-thread attach (never global), and real-time named-pipe control.
-   - `decorator/mako-decorator-hook` (`mako_decorator_hook.dll`): panic-free `cdylib` (`panic = "unwind"` profile), `SetWindowSubclass` + frame-locked layered titlebar band rendering `mako-chrome` marbles, per-HWND circuit-breaker, host-exit crash watchdog, and safe `FreeLibraryAndExitThread` self-unload.
+3. **Strict Non-Injection Policy**:
+   - Mako contains zero DWM/process injection, zero third-party window subclassing, and zero decorator DLLs. All window chrome and animations apply exclusively to Mako's own windows or run out-of-process with `WDA_NONE` for the Dock, menus, and overlays.

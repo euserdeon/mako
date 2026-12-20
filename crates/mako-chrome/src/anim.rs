@@ -1,8 +1,8 @@
 //! Viscous Liquid Glass spring animations for Mako Window Chrome traffic lights.
 //!
-//! Zero heap allocations, zero external dependencies, and automatic settle detection so both
-//! native Mako apps (`DwmVsyncPacer`) and the third-party Win32 decorator DLL drop straight
-//! back to `0.00%` idle CPU the instant transitions settle (~180 ms).
+//! Zero heap allocations, zero external dependencies, and automatic settle detection so native
+//! Mako apps (`DwmVsyncPacer`) drop straight back to `0.00%` idle CPU the instant transitions
+//! settle (~180 ms).
 
 use crate::spec::TrafficLightKind;
 use crate::state::WindowChromeState;
