@@ -380,6 +380,11 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        if matches!(event, AppWindowEvent::WallpaperChanged)
+            && let Some(dcomp) = window.ensure_dcomp_ctx()
+        {
+            self.ops.borrow_mut().menu_capture = start_menu_capture(&dcomp);
+        }
         let mut ctx = FinderWindowCtx {
             app: window,
             ops: &self.ops,
