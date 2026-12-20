@@ -417,6 +417,30 @@ pub struct SearchFieldLook {
 /// Draws a Golden Gate search capsule (gradient well, specular rim, focus ring, leading search
 /// glyph, editable [`TextField`], and trailing clear button when non-empty).
 /// Returns the clear button's hit rectangle when `!field.is_empty()`.
+/// Returns the clear (`×`) button rect inside a search field drawn with `draw_search_field`.
+pub fn search_clear_rect(rect: RectF, s: f32) -> RectF {
+    let side = (rect.height - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
+    RectF::new(
+        (rect.right() - side - 4.0 * s).round(),
+        (rect.center_y() - side * 0.5).round(),
+        side,
+        side,
+    )
+}
+
+/// Returns the editable text box rect inside a search field drawn with `draw_search_field`.
+pub fn search_text_rect(rect: RectF, has_text: bool, s: f32) -> RectF {
+    let clear_x = has_text.then(|| search_clear_rect(rect, s).x);
+    let text_left = rect.x + (24.0 * s).round();
+    let text_right = clear_x.map_or(rect.right() - 8.0 * s, |x| x - 2.0 * s);
+    RectF::new(
+        text_left,
+        rect.y,
+        (text_right - text_left).max(4.0),
+        rect.height,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_search_field(
     canvas: &mut Canvas<'_>,
@@ -448,24 +472,8 @@ pub fn draw_search_field(
         with_alpha(tokens.primary, if look.dimmed { 0.45 } else { 0.82 }),
     );
 
-    let clear_rect = (!field.is_empty()).then(|| {
-        let side = (rect.height - 6.0 * s).clamp(14.0 * s, 20.0 * s).round();
-        RectF::new(
-            (rect.right() - side - 4.0 * s).round(),
-            (rect.center_y() - side * 0.5).round(),
-            side,
-            side,
-        )
-    });
-
-    let text_left = rect.x + (24.0 * s).round();
-    let text_right = clear_rect.map_or(rect.right() - 8.0 * s, |r| r.x - 2.0 * s);
-    let text_rect = RectF::new(
-        text_left,
-        rect.y,
-        (text_right - text_left).max(4.0),
-        rect.height,
-    );
+    let clear_rect = (!field.is_empty()).then(|| search_clear_rect(rect, s));
+    let text_rect = search_text_rect(rect, !field.is_empty(), s);
     let style = FieldStyle {
         face: FontFace::Regular,
         size_px: (Typography::CAPTION * s).round(),

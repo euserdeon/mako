@@ -342,6 +342,14 @@ impl<Id: Copy> PopupList<Id> {
         self.highlight(Some(next))
     }
 
+    pub fn step_to_edge(&mut self, end: bool) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let target = if end { self.len() - 1 } else { 0 };
+        self.highlight(Some(target))
+    }
+
     pub fn type_to(&mut self, typed: char) -> bool {
         let begins = |label: &str| {
             label
@@ -418,9 +426,6 @@ pub struct PopupButtonLook {
     pub dot: Option<u32>,
 }
 
-/// Alias matching existing callers (`popup::ButtonLook`).
-pub type ButtonLook = PopupButtonLook;
-
 /// Draws the pop-up button: optional dot, current choice label, double chevrons, and unified
 /// keyboard focus ring.
 pub fn draw_button(
@@ -485,18 +490,6 @@ pub fn draw_button(
             segment(dx, dy, 0.0, gap + rise, half_w, gap) - 0.7 * s
         },
     );
-}
-
-/// Draws the pop-up list over `canvas` at its current opacity.
-pub fn draw_list<Id: Copy>(
-    canvas: &mut Canvas<'_>,
-    text: &mut TextEngine,
-    list: &PopupList<Id>,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-) {
-    let mut scratch = Vec::new();
-    draw_list_with_scratch(canvas, text, list, glass, tokens, &mut scratch);
 }
 
 /// Draws the pop-up list reusing `scratch` during fade frames to avoid per-frame heap allocations.

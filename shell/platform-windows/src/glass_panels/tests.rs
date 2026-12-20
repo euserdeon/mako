@@ -1057,6 +1057,8 @@ use super::tray::*;
                             },
                             lang,
                             close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+                            pressed: false,
+                            focused: false,
                         }),
                     ),
                     (

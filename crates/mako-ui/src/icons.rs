@@ -95,20 +95,6 @@ impl SymbolAtlas {
     }
 }
 
-/// Blits a cached Cupertino `symbol` centered on `(cx, cy)`.
-pub fn blit_symbol(
-    canvas: &mut Canvas<'_>,
-    symbols: &mut SymbolAtlas,
-    symbol: char,
-    size: u32,
-    cx: f32,
-    cy: f32,
-    color: u32,
-) {
-    let mask = symbols.mask(symbol, size);
-    canvas.blit_centered_mask(mask, cx, cy, color);
-}
-
 /// The alpha mask of a toolbar or chrome icon, `size` pixels square.
 pub fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
     use crate::cupertino as icon;

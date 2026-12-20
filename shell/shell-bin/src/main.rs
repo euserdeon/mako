@@ -771,6 +771,9 @@ mod windows_app {
             // Settle the springs so the very first frame is crisp and idle.
             let mut ui = DockUiState::new();
             ui.set_position(appearance.dock.position);
+            ui.set_reduced_motion(
+                appearance.reduce_motion || platform_windows::system_prefers_reduced_motion(),
+            );
             ui.set_utilities(model.utilities());
             let canvas_size = (rect.width as u32, rect.height as u32);
             for _ in 0..90 {
@@ -3111,6 +3114,9 @@ mod windows_app {
                 let language = spoken(&appearance);
                 let language_changed = spoken(&self.appearance) != language;
                 self.appearance = appearance;
+                self.ui.set_reduced_motion(
+                    appearance.reduce_motion || platform_windows::system_prefers_reduced_motion(),
+                );
                 if let DockRole::Main(main) = &mut self.role {
                     main.window_animator.apply_settings(appearance.animations);
                     self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
@@ -4165,7 +4171,6 @@ mod windows_app {
                             if !over_launcher || launcher_open() {
                                 self.is_hovering = false;
                                 self.ui.set_hover(None);
-                                self.ui.dismiss_tooltip_immediately();
                                 self.wake_animation(window);
                                 self.toggle_launcher(window);
                             }
@@ -4340,10 +4345,6 @@ mod windows_app {
                                 // so the Stack popover unfurls cleanly above the resting Dock pill.
                                 self.is_hovering = false;
                                 self.ui.set_hover(None);
-                                self.ui.dismiss_tooltip_immediately();
-                                if self.scene.tooltip.is_some() {
-                                    self.render_and_present(window);
-                                }
                                 self.ui.update_targets(
                                     self.model.items(),
                                     self.model.pinned_count(),
@@ -4467,10 +4468,6 @@ mod windows_app {
 
                     self.is_hovering = false;
                     self.ui.set_hover(None);
-                    self.ui.dismiss_tooltip_immediately();
-                    if self.scene.tooltip.is_some() {
-                        self.render_and_present(window);
-                    }
                     self.ui.update_targets(
                         self.model.items(),
                         self.model.pinned_count(),
@@ -5447,7 +5444,8 @@ mod windows_app {
                         catalog,
                         updates,
                         control_center: Box::new(worker.control_center()),
-                        animated: self.appearance.animations.enabled,
+                        animated: self.appearance.animations.enabled
+                            && !self.appearance.reduce_motion,
                         notify_hwnd_raw: window.hwnd().0 as isize,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),

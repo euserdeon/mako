@@ -15,7 +15,7 @@ use shell_ui::{GlassMenuEntry, GlassMenuIcon};
 use tidal_glass::math::{Spring1D, SpringParams};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::finder_fs::reveal_path_in_explorer;
@@ -613,19 +613,12 @@ impl<'a> StackPanel<'a> {
         rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        let s = c.scale;
-        let cx = r.cx();
-        let cy = r.cy();
-        let arm = 3.4 * s;
-        let steps = (arm * 3.0).ceil().max(6.0) as i32;
-        let dir = if right_pointing { 1.0 } else { -1.0 };
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let dx = dir * (-arm * 0.45 + arm * t);
-            let dy = arm * (1.0 - t);
-            c.fill_circle(cx + dx, cy - dy, 0.9 * s, rgb, alpha);
-            c.fill_circle(cx + dx, cy + dy, 0.9 * s, rgb, alpha);
-        }
+        let icon = if right_pointing {
+            mako_ui::cupertino::CHEVRON_RIGHT
+        } else {
+            mako_ui::cupertino::CHEVRON_LEFT
+        };
+        c.draw_symbol(icon, r.cx(), r.cy(), 13.0 * c.scale, rgb, alpha);
     }
 
     fn draw_view_glyph(
@@ -645,34 +638,7 @@ impl<'a> StackPanel<'a> {
     }
 
     fn draw_focus_ring(c: &mut PanelCanvas<'_>, r: UiRect, radius: f32) {
-        let s = c.scale;
-        let accent = c.accent_rgb();
-        // Crisp 2 DIP inset accent ring (legible on both light and dark Liquid Glass).
-        let outer = UiRect::new(r.x + 0.5 * s, r.y + 0.5 * s, (r.w - s).max(1.0), (r.h - s).max(1.0));
-        c.fill_rounded_rect(
-            UiRect::new(outer.x, outer.y, outer.w, 1.8 * s),
-            radius.min(1.8 * s),
-            accent,
-            0.85,
-        );
-        c.fill_rounded_rect(
-            UiRect::new(outer.x, outer.bottom() - 1.8 * s, outer.w, 1.8 * s),
-            radius.min(1.8 * s),
-            accent,
-            0.85,
-        );
-        c.fill_rounded_rect(
-            UiRect::new(outer.x, outer.y, 1.8 * s, outer.h),
-            radius.min(1.8 * s),
-            accent,
-            0.85,
-        );
-        c.fill_rounded_rect(
-            UiRect::new(outer.right() - 1.8 * s, outer.y, 1.8 * s, outer.h),
-            radius.min(1.8 * s),
-            accent,
-            0.85,
-        );
+        c.draw_focus_ring(r, radius);
     }
 
     fn draw_header(&self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
@@ -1318,7 +1284,9 @@ impl GlassPanelController for StackPanel<'_> {
                 PanelAction::None
             }
             (StackContextTarget::Item { path, .. }, CTX_REVEAL_EXPLORER) => {
-                reveal_path_in_explorer(Path::new(&path));
+                if !cfg!(test) {
+                    reveal_path_in_explorer(Path::new(&path));
+                }
                 PanelAction::Close(PanelOutcome::Closed)
             }
             (StackContextTarget::Background, CTX_REMOVE_STACK) => {
@@ -1366,9 +1334,7 @@ impl GlassPanelController for StackPanel<'_> {
             return self.activate_control(StackControl::Back);
         }
         if vk == VK_TAB.0 {
-            let shift = unsafe {
-                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT.0 as i32) < 0
-            };
+            let shift = super::current_ui_modifiers().shift;
             let order = self.tab_order();
             if order.is_empty() {
                 return PanelAction::None;

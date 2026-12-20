@@ -211,7 +211,10 @@ impl GlassPanelController for NetworkPanel {
         );
         let sw = UiRect::new(pad + inner_w - 38.0 * s, pad + 1.0 * s, 38.0 * s, 21.0 * s);
         self.toggle_rect = sw;
-        let _ = c.over(hover_pt, sw);
+        let sw_hov = c.over(hover_pt, sw);
+        if sw_hov {
+            c.fill_rounded_rect(sw.inflate(2.5 * s), sw.h * 0.5 + 2.5 * s, c.hover_rgb(), c.hover_alpha());
+        }
         c.draw_toggle_switch(sw, self.status.wifi_enabled);
         if self.keyboard_focus_visible && self.focused == Some(NetworkControl::Toggle) {
             c.draw_focus_ring(sw, sw.h * 0.5);

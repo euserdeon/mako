@@ -10,7 +10,7 @@ use crate::app_window::{WinModifiers, vk};
 
 /// Whether the user has disabled client-area animations in Windows Accessibility settings
 /// (`Settings -> Accessibility -> Visual effects`).
-pub(crate) fn system_prefers_reduced_motion() -> bool {
+pub fn system_prefers_reduced_motion() -> bool {
     let mut animates = windows::core::BOOL(1);
     // SAFETY: Queries a single `BOOL` flag from Win32 `SystemParametersInfoW`.
     let ok = unsafe {

@@ -107,7 +107,7 @@ pub fn draw_nav_pill(
         RectF::new(
             pill.center_x().round(),
             pill.y + 8.0 * s,
-            1.0,
+            s.round().max(1.0),
             pill.height - 16.0 * s,
         ),
         with_alpha(tokens.secondary, 0.15),

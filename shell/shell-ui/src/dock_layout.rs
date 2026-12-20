@@ -535,6 +535,7 @@ pub struct DockUiState {
     pending_sep_x: Option<f32>,
     /// Prevents a torn-off unpinned icon from spawning a leaving ghost inside the closed row.
     suppress_leaving_app: Option<String>,
+    reduced_motion: bool,
 }
 
 impl Default for DockUiState {
@@ -564,7 +565,47 @@ impl DockUiState {
             pending_util_glide: Vec::new(),
             pending_sep_x: None,
             suppress_leaving_app: None,
+            reduced_motion: false,
         }
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.snap_springs_to_targets();
+        }
+    }
+
+    fn snap_springs_to_targets(&mut self) {
+        let snap = |sp: &mut Spring1D| {
+            sp.value = sp.target;
+            sp.velocity = 0.0;
+        };
+        for st in &mut self.springs {
+            snap(&mut st.scale);
+            snap(&mut st.lift_y);
+            snap(&mut st.offset_x);
+            snap(&mut st.offset_y);
+            snap(&mut st.appear);
+            st.appear_delay = 0.0;
+            st.bounce = None;
+            st.bounce_hops_left = None;
+            st.press = if st.pressed { 1.0 } else { 0.0 };
+        }
+        self.leaving.clear();
+        for st in &mut self.utilities {
+            snap(&mut st.scale);
+            snap(&mut st.lift_y);
+            snap(&mut st.offset_x);
+            snap(&mut st.offset_y);
+            snap(&mut st.appear);
+            snap(&mut st.drop_highlight);
+            st.press = if st.pressed { 1.0 } else { 0.0 };
+        }
+        self.leaving_utilities.clear();
+        snap(&mut self.drag_sep_scale);
+        snap(&mut self.sep_offset_x);
+        snap(&mut self.pill_width);
     }
 
     pub const fn position(&self) -> DockPosition {
@@ -759,9 +800,6 @@ impl DockUiState {
     pub fn set_hover(&mut self, pos: Option<(f32, f32)>) {
         self.hover_pos = pos;
     }
-
-    /// Retained for API compatibility; the Dock tooltip is rendered by its own native window.
-    pub fn dismiss_tooltip_immediately(&mut self) {}
 
     /// Marks item `index` as held down (it shrinks), or releases all presses with `None`.
     pub fn set_pressed(&mut self, index: Option<usize>) {
@@ -1167,6 +1205,11 @@ impl DockUiState {
     ) -> bool {
         self.reconcile(items);
         self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
+
+        if self.reduced_motion {
+            self.snap_springs_to_targets();
+            return self.is_animating();
+        }
 
         let dt = dt.clamp(0.0, 0.1);
         for st in &mut self.springs {

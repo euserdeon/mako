@@ -294,8 +294,6 @@ impl ControlCenterPanel {
     pub(super) const GATHER: f32 = 0.21;
     /// How near (DIPs) the modules melt together while they part or meet.
     pub(super) const BRIDGE: f32 = 22.0;
-    /// The knob of the launcher's sliders (`draw_thin_slider`), which Control Center no longer has.
-    pub(super) const KNOB: f32 = 8.0;
     /// A slider's track: this thick at rest, and this much thicker under the pointer.
     const TRACK: f32 = 4.0;
     const TRACK_GROW: f32 = 2.0;
@@ -1118,7 +1116,7 @@ impl GlassPanelController for ControlCenterPanel {
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        let shift = current_ui_modifiers().shift;
         match vk {
             v if v == VK_ESCAPE.0 => {
                 if self.detail.is_some() && self.expand.target > 0.5 {

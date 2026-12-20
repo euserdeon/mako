@@ -27,17 +27,6 @@ pub struct Segment<'a> {
     pub dimmed: bool,
 }
 
-/// One monochrome icon segment in a static segmented control.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IconSegment {
-    pub rect: RectF,
-    pub icon: ToolbarIconKind,
-    pub selected: bool,
-    pub hovered: bool,
-    pub focused: bool,
-    pub dimmed: bool,
-}
-
 /// One text segment in a Liquid Glass segmented control.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassSegment<'a> {
@@ -364,6 +353,57 @@ pub fn draw_glass_segmented(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_segments_core(
+    canvas: &mut Canvas<'_>,
+    track: RectF,
+    pill: Option<PillMotion>,
+    glass: GlassProfile,
+    tokens: &ThemeTokens,
+    s: f32,
+    count: usize,
+    meta: impl Fn(usize) -> (RectF, f32, bool, bool),
+    mut draw_item: impl FnMut(&mut Canvas<'_>, usize, bool, f32),
+) {
+    draw_glass_track(canvas, track, glass, tokens, s);
+    let well = if tokens.dark {
+        0xFF_FFFFFF
+    } else {
+        tokens.primary
+    };
+    for i in 0..count {
+        let (rect, hover, _, dimmed) = meta(i);
+        if !dimmed && hover > 0.0 {
+            canvas.fill_rounded_rect(
+                rect,
+                rect.height * 0.5,
+                with_alpha(well, 0.08 * hover.min(1.0)),
+            );
+        }
+        draw_item(canvas, i, false, if dimmed { 0.4 } else { 1.0 });
+    }
+    if let Some(pill) = pill
+        && count > 0
+    {
+        let first_rect = meta(0).0;
+        draw_gliding_pill(canvas, first_rect, pill, glass, tokens, s, |on_pill, rect, solid| {
+            for i in 0..count {
+                let (seg_rect, _, _, dimmed) = meta(i);
+                if seg_rect.right() > rect.x && seg_rect.x < rect.right() {
+                    let alpha = solid * solid * if dimmed { 0.45 } else { 1.0 };
+                    draw_item(on_pill, i, true, alpha);
+                }
+            }
+        });
+    }
+    for i in 0..count {
+        let (rect, _, focused, dimmed) = meta(i);
+        if !dimmed && focused {
+            canvas.focus_ring(rect, rect.height * 0.5, with_alpha(tokens.blue, 0.75), s);
+        }
+    }
+}
+
 /// Draws a Liquid Glass text segmented control with an explicit DIP font size.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_segmented_sized(
@@ -377,58 +417,26 @@ pub fn draw_glass_segmented_sized(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    draw_glass_track(canvas, track, glass, tokens, s);
     let size = (font_dip * s).round();
-    let well = if tokens.dark {
-        0xFF_FFFFFF
-    } else {
-        tokens.primary
-    };
-    for segment in segments {
-        if !segment.dimmed && segment.hover > 0.0 {
-            canvas.fill_rounded_rect(
-                segment.rect,
-                segment.rect.height * 0.5,
-                with_alpha(well, 0.08 * segment.hover.min(1.0)),
-            );
-        }
-        let alpha = if segment.dimmed { 0.4 } else { 0.88 };
-        text.draw_text_centered(
-            canvas,
-            segment.label,
-            segment.rect,
-            FontFace::Regular,
-            size,
-            with_alpha(tokens.primary, alpha),
-        );
-    }
-    if let (Some(pill), Some(first)) = (pill, segments.first()) {
-        draw_gliding_pill(canvas, first.rect, pill, glass, tokens, s, |on_pill, rect, solid| {
-            for segment in segments {
-                if segment.rect.right() > rect.x && segment.rect.x < rect.right() {
-                    let alpha = solid * solid * if segment.dimmed { 0.45 } else { 1.0 };
-                    text.draw_text_centered(
-                        on_pill,
-                        segment.label,
-                        segment.rect,
-                        FontFace::Semibold,
-                        size,
-                        with_alpha(tokens.primary, alpha),
-                    );
-                }
-            }
-        });
-    }
-    for segment in segments {
-        if !segment.dimmed && segment.focused {
-            canvas.focus_ring(
-                segment.rect,
-                segment.rect.height * 0.5,
-                with_alpha(tokens.blue, 0.75),
-                s,
-            );
-        }
-    }
+    draw_glass_segments_core(
+        canvas,
+        track,
+        pill,
+        glass,
+        tokens,
+        s,
+        segments.len(),
+        |i| {
+            let seg = segments[i];
+            (seg.rect, seg.hover, seg.focused, seg.dimmed)
+        },
+        |dst, i, on_pill, alpha| {
+            let seg = segments[i];
+            let face = if on_pill { FontFace::Semibold } else { FontFace::Regular };
+            let fg = if on_pill { alpha } else { alpha.min(0.88) };
+            text.draw_text_centered(dst, seg.label, seg.rect, face, size, with_alpha(tokens.primary, fg));
+        },
+    );
 }
 
 /// Draws a Liquid Glass icon segmented control with gliding lens pill and focus rings.
@@ -444,60 +452,39 @@ pub fn draw_glass_icon_segmented(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    draw_glass_track(canvas, track, glass, tokens, s);
     let icon_px = (icon_dip * s).round().max(10.0) as u32;
-    let well = if tokens.dark {
-        0xFF_FFFFFF
-    } else {
-        tokens.primary
-    };
-    for segment in segments {
-        if !segment.dimmed && segment.hover > 0.0 {
-            canvas.fill_rounded_rect(
-                segment.rect,
-                segment.rect.height * 0.5,
-                with_alpha(well, 0.08 * segment.hover.min(1.0)),
+    draw_glass_segments_core(
+        canvas,
+        track,
+        pill,
+        glass,
+        tokens,
+        s,
+        segments.len(),
+        |i| {
+            let seg = segments[i];
+            (seg.rect, seg.hover, seg.focused, seg.dimmed)
+        },
+        |dst, i, on_pill, alpha| {
+            let seg = segments[i];
+            let fg = if on_pill {
+                alpha
+            } else if seg.dimmed {
+                0.35
+            } else {
+                0.72
+            };
+            blit_toolbar_icon(
+                dst,
+                icons,
+                seg.icon,
+                icon_px,
+                seg.rect.center_x(),
+                seg.rect.center_y(),
+                with_alpha(tokens.primary, fg),
             );
-        }
-        let alpha = if segment.dimmed { 0.35 } else { 0.72 };
-        blit_toolbar_icon(
-            canvas,
-            icons,
-            segment.icon,
-            icon_px,
-            segment.rect.center_x(),
-            segment.rect.center_y(),
-            with_alpha(tokens.primary, alpha),
-        );
-    }
-    if let (Some(pill), Some(first)) = (pill, segments.first()) {
-        draw_gliding_pill(canvas, first.rect, pill, glass, tokens, s, |on_pill, rect, solid| {
-            for segment in segments {
-                if segment.rect.right() > rect.x && segment.rect.x < rect.right() {
-                    let alpha = solid * solid * if segment.dimmed { 0.45 } else { 1.0 };
-                    blit_toolbar_icon(
-                        on_pill,
-                        icons,
-                        segment.icon,
-                        icon_px,
-                        segment.rect.center_x(),
-                        segment.rect.center_y(),
-                        with_alpha(tokens.primary, alpha),
-                    );
-                }
-            }
-        });
-    }
-    for segment in segments {
-        if !segment.dimmed && segment.focused {
-            canvas.focus_ring(
-                segment.rect,
-                segment.rect.height * 0.5,
-                with_alpha(tokens.blue, 0.75),
-                s,
-            );
-        }
-    }
+        },
+    );
 }
 
 /// Draws a Golden Gate static text segmented control at the standard 12pt caption size.
@@ -578,70 +565,6 @@ pub fn draw_segmented_sized(
             },
             (font_dip * s).round(),
             fade(tokens.primary, segment.dimmed),
-        );
-    }
-}
-
-/// Draws a Golden Gate static icon segmented control.
-pub fn draw_icon_segmented(
-    canvas: &mut Canvas<'_>,
-    icons: &mut ToolbarIconAtlas,
-    track: RectF,
-    segments: &[IconSegment],
-    icon_dip: f32,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    let fade = |color: u32, dimmed: bool| {
-        if dimmed {
-            with_alpha(color, 0.45)
-        } else {
-            color
-        }
-    };
-    canvas.fill_rounded_rect(track, track.height * 0.5, tokens.track_fill);
-    for pair in segments.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
-        if !left.selected && !right.selected {
-            let a = left.rect;
-            canvas.fill_rect(
-                RectF::new(
-                    a.right().round(),
-                    a.y + 5.0 * s,
-                    s.round().max(1.0),
-                    (a.height - 10.0 * s).max(1.0),
-                ),
-                tokens.segment_divider,
-            );
-        }
-    }
-    let icon_px = (icon_dip * s).round().max(10.0) as u32;
-    for segment in segments {
-        let rect = segment.rect;
-        let radius = rect.height * 0.5;
-        if segment.selected {
-            canvas.draw_rounded_shadow(rect, radius, 2.0 * s, 0.5 * s, tokens.button_shadow);
-            canvas.fill_rounded_rect(rect, radius, fade(tokens.segment, segment.dimmed));
-            canvas.stroke_rounded_rect_specular(rect, radius, tokens.button_rim, 0x0C_000000);
-        } else if segment.hovered {
-            canvas.fill_rounded_rect(rect, radius, tokens.segment_hover);
-        }
-        if !segment.dimmed && segment.focused {
-            canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.75), s);
-        }
-        let icon_color = if segment.selected {
-            fade(tokens.primary, segment.dimmed)
-        } else {
-            fade(with_alpha(tokens.primary, 0.72), segment.dimmed)
-        };
-        blit_toolbar_icon(
-            canvas,
-            icons,
-            segment.icon,
-            icon_px,
-            rect.center_x(),
-            rect.center_y(),
-            icon_color,
         );
     }
 }

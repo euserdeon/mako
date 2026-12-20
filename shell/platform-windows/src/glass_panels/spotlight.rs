@@ -247,10 +247,19 @@ impl GlassPanelController for SpotlightPanel {
                 c.muted_rgb(),
                 0.72,
             );
+            let caret = UiRect::new(
+                text_rect.x + 1.0 * s,
+                text_rect.y + 11.0 * s,
+                1.8 * s,
+                24.0 * s,
+            );
+            c.fill_rounded_rect(caret, 1.0 * s, c.accent_rgb(), 0.92);
         } else {
-            for (byte_idx, ch) in query.char_indices() {
-                let end = byte_idx + ch.len_utf8();
-                self.char_xs.push(c.measure_text_w(&query[..end], FontRole::Title));
+            let mut acc = 0.0f32;
+            let mut ch_buf = [0u8; 4];
+            for ch in query.chars() {
+                acc += c.measure_text_w(ch.encode_utf8(&mut ch_buf), FontRole::Title);
+                self.char_xs.push(acc);
             }
             let total_w = self.char_xs.last().copied().unwrap_or(0.0);
             let avail_w = (text_rect.w - 4.0 * s).max(16.0);

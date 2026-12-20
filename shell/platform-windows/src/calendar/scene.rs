@@ -1116,32 +1116,27 @@ impl Scene {
             with_alpha(palette.primary, 0.9),
         );
 
+        let nav_focused = if view.focused(Hit::Nav(NavButton::Back)) {
+            Some(NavButton::Back)
+        } else if view.focused(Hit::Nav(NavButton::Forward)) {
+            Some(NavButton::Forward)
+        } else {
+            None
+        };
         draw_nav_pill(
             canvas,
             &mut self.icons,
             layout.nav_pill,
             layout.nav_back,
             layout.nav_forward,
-            view.state.nav,
+            NavState {
+                focused: nav_focused,
+                ..view.state.nav
+            },
             view.state.appearance.glass,
             palette,
             s,
         );
-        for (button, half) in [
-            (NavButton::Back, layout.nav_back),
-            (NavButton::Forward, layout.nav_forward),
-        ] {
-            if view.focused(Hit::Nav(button)) {
-                let well = inset_rect(half, 3.0 * s);
-                focus_ring(
-                    canvas,
-                    well,
-                    (well.height * 0.5).round(),
-                    with_alpha(palette.blue, 0.75),
-                    s,
-                );
-            }
-        }
 
         // The period on show: the month (or the day, or the year) in full weight, the year
         // beside it, lighter.
@@ -2876,35 +2871,15 @@ impl Scene {
             return;
         };
         let dark = view.state.dark();
-        if let Some([tile, title, hint]) = list.empty {
-            let (glyph, color) = section_tile(Section::Alarms);
-            let radius = (12.0 * s).round();
-            canvas.draw_rounded_shadow(tile, radius, 4.0 * s, 1.0 * s, 0x2A_000000);
-            canvas.fill_rounded_rect(tile, radius, color);
-            canvas.stroke_rounded_rect_specular(tile, radius, 0x55_FFFFFF, 0x1A_000000);
-            self.blit_glyph(
+        if let Some(empty) = list.empty {
+            self.draw_empty(
                 canvas,
-                glyph,
-                (32.0 * s).round() as u32,
-                tile.center_x(),
-                tile.center_y(),
-                0xFF_FFFFFF,
-            );
-            self.text.draw_text_centered(
-                canvas,
+                Section::Alarms,
+                empty,
                 view.strings.no_alarms,
-                title,
-                FontFace::Semibold,
-                (17.0 * s).round(),
-                palette.primary,
-            );
-            self.text.draw_text_centered(
-                canvas,
                 view.strings.no_alarms_hint,
-                hint,
-                FontFace::Regular,
-                (12.5 * s).round(),
-                palette.secondary,
+                palette,
+                s,
             );
         }
         {

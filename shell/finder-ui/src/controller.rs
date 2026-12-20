@@ -2173,7 +2173,7 @@ impl FinderController {
             }
         }
 
-        // 3. Quick Look overlay owns the keyboard while open
+        // 3. Quick Look overlay owns the keyboard while open (canonical shortcuts shared with Desktop QL).
         if self.model.quick_look.is_some() {
             match key {
                 KeyCode::Escape | KeyCode::Space => {
@@ -2181,8 +2181,20 @@ impl FinderController {
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::FULL);
                 }
-                KeyCode::Up | KeyCode::Down => {
-                    let delta = if key == KeyCode::Up { -1 } else { 1 };
+                KeyCode::Char('w') | KeyCode::Char('W') if mods.ctrl => {
+                    self.model.quick_look = None;
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+                KeyCode::Enter => {
+                    if let Some(ql) = self.model.quick_look.take() {
+                        self.activate_entry(&ql.entry, effects);
+                    }
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    let delta = if key == KeyCode::Left { -1 } else { 1 };
                     self.move_selection_linear(delta, false);
                     if let Some(entry) = self
                         .model
@@ -2193,11 +2205,32 @@ impl FinderController {
                         self.open_quick_look_for(entry, effects);
                     }
                 }
-                KeyCode::Left => {
-                    self.step_quick_look_pdf_page(-1, effects);
-                }
-                KeyCode::Right => {
-                    self.step_quick_look_pdf_page(1, effects);
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                    let forward = matches!(key, KeyCode::Down | KeyCode::PageDown);
+                    let is_pdf = self
+                        .model
+                        .quick_look
+                        .as_ref()
+                        .is_some_and(|ql| matches!(ql.content, QuickLookContent::PdfPage { .. }));
+                    if is_pdf {
+                        self.step_quick_look_pdf_page(if forward { 1 } else { -1 }, effects);
+                    } else if let Some(ref mut ql) = self.model.quick_look
+                        && let QuickLookContent::Text { ref lines, .. } = ql.content
+                    {
+                        let lines_step = if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
+                            20.0
+                        } else {
+                            3.0
+                        };
+                        let by = (if forward { lines_step } else { -lines_step })
+                            * 18.0
+                            * self.dpi_scale;
+                        let max_scroll =
+                            (lines.len() as f32 * 18.0 * self.dpi_scale - 300.0 * self.dpi_scale)
+                                .max(0.0);
+                        ql.scroll_y = (ql.scroll_y + by).clamp(0.0, max_scroll);
+                        self.mark_dirty(DirtyRegion::FULL);
+                    }
                 }
                 _ => {}
             }
@@ -4258,7 +4291,7 @@ mod tests {
         assert!(ctrl.model.quick_look.is_some());
         assert!(ql_eff.iter().any(|e| matches!(e, FinderEffect::LoadQuickLook(_))));
 
-        // Simulate multi-page PDF loaded in Quick Look and press Right arrow -> loads page 1
+        // Simulate multi-page PDF loaded in Quick Look and press Down arrow -> loads page 1
         ctrl.model.quick_look.as_mut().unwrap().content = QuickLookContent::PdfPage {
             bitmap: shell_core::IconBitmap {
                 width: 4,
@@ -4270,7 +4303,7 @@ mod tests {
         };
         ctrl.recompute_layout();
         let page_eff = ctrl.handle_input(UiInput::KeyDown {
-            key: KeyCode::Right,
+            key: KeyCode::Down,
             mods: Modifiers::default(),
         });
         assert!(page_eff.iter().any(|e| matches!(

@@ -972,8 +972,14 @@ impl SwitcherRuntime {
     }
 
     fn tick(&mut self, dt: f32) {
+        let reduced = self.look.appearance.reduce_motion
+            || crate::app_kit::input::system_prefers_reduced_motion();
         let stepped = if self.state.is_animating() {
-            self.state.step(dt)
+            if reduced {
+                self.state.snap_to_targets()
+            } else {
+                self.state.step(dt)
+            }
         } else {
             false
         };

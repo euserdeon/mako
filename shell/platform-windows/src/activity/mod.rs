@@ -45,6 +45,7 @@ use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
 use crate::app_window::{
     AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, ModalTask, WinCursor,
@@ -154,94 +155,6 @@ struct ColumnDrag {
 struct StatusBanner {
     text: String,
     expires_at: Instant,
-}
-
-/// What part of the Activity Monitor window needs repainting & uploading on the next frame.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Damage {
-    full: bool,
-    parts: Vec<RectF>,
-}
-
-impl Damage {
-    const CLEAN: Self = Self {
-        full: false,
-        parts: Vec::new(),
-    };
-    const FULL: Self = Self {
-        full: true,
-        parts: Vec::new(),
-    };
-
-    fn is_dirty(&self) -> bool {
-        self.full || !self.parts.is_empty()
-    }
-
-    fn mark_full(&mut self) {
-        self.full = true;
-        self.parts.clear();
-    }
-
-    fn mark(&mut self, rect: RectF) {
-        if !self.full && rect.width > 0.0 && rect.height > 0.0 && !self.parts.contains(&rect) {
-            self.parts.push(rect);
-        }
-    }
-
-    /// Converts accumulated damage into non-overlapping physical-pixel rectangles.
-    /// `whole` lists small glass pills that should be drawn completely if touched.
-    fn take_rects(&mut self, width: u32, height: u32, whole: &[RectF]) -> Vec<ScreenRect> {
-        let w = width as i32;
-        let h = height as i32;
-        if w <= 0 || h <= 0 {
-            *self = Self::CLEAN;
-            return Vec::new();
-        }
-        let window = ScreenRect::new(0, 0, w, h);
-        let damage = std::mem::take(self);
-        if damage.full {
-            return vec![window];
-        }
-        let snap = |r: &RectF| {
-            let x = (r.x.floor() as i32).max(0);
-            let y = (r.y.floor() as i32).max(0);
-            let right = (r.right().ceil() as i32).min(w);
-            let bottom = (r.bottom().ceil() as i32).min(h);
-            Some(ScreenRect::new(x, y, right - x, bottom - y)).filter(|sr| !sr.is_empty())
-        };
-        let meet = |a: ScreenRect, b: ScreenRect| {
-            a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
-        };
-        let join = |a: ScreenRect, b: ScreenRect| {
-            let x = a.x.min(b.x);
-            let y = a.y.min(b.y);
-            let right = a.right().max(b.right());
-            let bottom = a.bottom().max(b.bottom());
-            ScreenRect::new(x, y, right - x, bottom - y)
-        };
-        let whole: Vec<ScreenRect> = whole.iter().filter_map(snap).collect();
-        let mut rects: Vec<ScreenRect> = Vec::new();
-        for mut rect in damage.parts.iter().filter_map(snap) {
-            loop {
-                let before = rect;
-                for &glass in whole.iter().filter(|&&glass| meet(glass, before)) {
-                    rect = join(rect, glass);
-                }
-                rects.retain(|&other| {
-                    let apart = !meet(other, rect);
-                    if !apart {
-                        rect = join(rect, other);
-                    }
-                    apart
-                });
-                if rect == before {
-                    break;
-                }
-            }
-            rects.push(rect);
-        }
-        rects
-    }
 }
 
 /// Runs the native Mako Activity Monitor window until closed.
@@ -523,6 +436,7 @@ impl ActivityApp {
         self.scroller.set_reduced_motion(reduced);
         self.tab_glide.set_reduced_motion(reduced);
         self.buttons.set_reduced_motion(reduced);
+        self.chrome_anim.set_reduced_motion(reduced);
     }
 
     fn strings(&self) -> &'static ActivityStrings {
@@ -718,6 +632,9 @@ impl ActivityApp {
         self.pending_menu = None;
         self.hovered = None;
         self.pressed = None;
+        self.keyboard_focus = None;
+        self.column_drag = None;
+        self.tab_glide.set_held(false);
         self.scroller.jump_to(0.0);
         self.rebuild_rows();
         self.tab_glide.aim(tab, self.layout.tab_rect(tab));
@@ -849,10 +766,19 @@ impl ActivityApp {
                 moved = true;
             }
         }
+        let before_scroll = self.scroller.offset();
+        let before_alpha = self.scroller.scrollbar_alpha;
         if self.scroller.step(dt) {
-            self.recompute_layout();
-            self.scene.forget_overlay_glass();
-            self.mark_rect(self.layout.table_viewport);
+            let off_changed = (self.scroller.offset() - before_scroll).abs() > 1e-4;
+            if off_changed {
+                self.recompute_layout();
+                self.scene.forget_overlay_glass();
+                self.mark_rect(self.layout.table_viewport);
+            } else if (self.scroller.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+                let s = self.scale;
+                let vp = self.layout.table_viewport;
+                self.mark_rect(RectF::new(vp.right() - 14.0 * s, vp.y, 14.0 * s, vp.height));
+            }
             moved = true;
         }
         if !self.needs_animation() {
@@ -927,7 +853,7 @@ impl ActivityApp {
         ];
         let rects = self
             .damage
-            .take_rects(self.width, self.height, &whole_glass);
+            .take_rects((self.width as i32, self.height as i32), &whole_glass);
         if rects.is_empty() {
             window.set_animating(self.needs_frame());
             return;
@@ -2124,6 +2050,10 @@ impl AppWindowHandler for ActivityApp {
                 }
                 self.mark_full();
             }
+            AppWindowEvent::SystemMotionChanged(reduced) => {
+                self.system_reduce_motion = reduced;
+                self.sync_motion_preference();
+            }
             AppWindowEvent::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.column_drag {
                     let delta_dips = (x - drag.start_x) / self.scale.max(0.5);
@@ -2888,7 +2818,7 @@ mod tests {
         let mut app = test_app(1060, 660, 1.0, true);
         app.selected_pid = Some(4096);
         // Paint initial full frame and verify idle rest state.
-        let initial_rects = app.damage.take_rects(app.width, app.height, &[]);
+        let initial_rects = app.damage.take_rects((app.width as i32, app.height as i32), &[]);
         assert_eq!(initial_rects.len(), 1);
         app.render_rect(initial_rects[0]);
         assert!(!app.needs_frame(), "rest state must not request frames");
@@ -3064,7 +2994,7 @@ mod tests {
             app.step_animations(sim_now);
         }
         assert!(!app.scroller.is_animating());
-        let rects = app.damage.take_rects(app.width, app.height, &[]);
+        let rects = app.damage.take_rects((app.width as i32, app.height as i32), &[]);
         for r in rects {
             app.render_rect(r);
         }
