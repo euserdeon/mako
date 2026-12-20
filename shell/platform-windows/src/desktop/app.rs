@@ -187,6 +187,21 @@ pub(super) fn dropped(hwnd: HWND, at: (i32, i32), own: bool, names: &[String]) {
     });
 }
 
+/// Whether `(x, y)` (in client pixels of `display`) lies inside the active inline rename field.
+pub(super) fn is_over_rename_field(display: usize, at: (i32, i32)) -> bool {
+    with_app(|app| {
+        let Some((rename_display, rect)) = app.ui.rename_field() else {
+            return false;
+        };
+        if rename_display != display {
+            return false;
+        }
+        let scale = app.ui.displays.get(display).map_or(1.0, |d| d.scale).max(0.5);
+        rect.contains(at.0 as f32 / scale, at.1 as f32 / scale)
+    })
+    .unwrap_or(false)
+}
+
 /// Runs the menus and drags that were asked for.
 pub(super) fn run_jobs() {
     if BUSY.replace(true) {

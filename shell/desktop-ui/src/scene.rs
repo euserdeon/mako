@@ -545,11 +545,11 @@ impl Scene {
         // The lowest first. The angles and the share of the room are those of the Finder's.
         let turns = [(6.0f32, 0.80f32), (-5.0, 0.84), (0.0, 0.88)];
         if *open {
-            let sheet = open_sheet(size, false);
+            let sheet = open_sheet(size, false, look.dark);
             for &(degrees, share) in &turns[..2] {
                 turned(&mut pixels, side, &sheet, degrees, share * 0.98);
             }
-            turned(&mut pixels, side, &open_sheet(size, true), 0.0, 0.84);
+            turned(&mut pixels, side, &open_sheet(size, true, look.dark), 0.0, 0.84);
             return IconBitmap::new(size, size, pixels);
         }
         let shown: Vec<usize> = members.iter().copied().take(3).collect();
@@ -1001,7 +1001,8 @@ fn make_stamp(
 }
 
 /// The sheet an open stack shows: light grey with a line around it, and an arrow on the top one.
-fn open_sheet(size: u32, arrow: bool) -> IconBitmap {
+fn open_sheet(size: u32, arrow: bool, dark: bool) -> IconBitmap {
+    let tokens = mako_ui::ThemeTokens::new(dark);
     let side = size as usize;
     let full = size as f32;
     let mut pixels = vec![0u32; side * side];
@@ -1009,17 +1010,31 @@ fn open_sheet(size: u32, arrow: bool) -> IconBitmap {
     let sheet = RectF::new(full * 0.10, full * 0.10, full * 0.80, full * 0.80);
     let radius = full * 0.12;
     canvas.draw_rounded_shadow(sheet, radius, full * 0.06, full * 0.015, 0x40_000000);
-    canvas.fill_rounded_rect(sheet, radius, if arrow { 0xF2_E9E9EB } else { 0xE6_CFCFD3 });
+    let fill = match (dark, arrow) {
+        (false, true) => 0xF2_E9E9EB,
+        (false, false) => 0xE6_CFCFD3,
+        (true, true) => 0xF2_2E3036,
+        (true, false) => 0xE6_202228,
+    };
+    let rim = if arrow {
+        tokens.panel_rim
+    } else if dark {
+        0x50_FFFFFF
+    } else {
+        0xB3_F4F4F6
+    };
+    canvas.fill_rounded_rect(sheet, radius, fill);
     outline(
         &mut canvas,
         sheet,
         radius,
         (full * 0.028).max(1.0),
-        if arrow { 0xFF_FFFFFF } else { 0xB3_F4F4F6 },
+        rim,
     );
     if arrow {
         let (cx, cy, reach) = (full * 0.5, full * 0.52, full * 0.17);
-        canvas.fill_sdf(sheet, 0xFF_7C7C82, |x, y| {
+        let glyph_color = if dark { tokens.primary } else { 0xFF_7C7C82 };
+        canvas.fill_sdf(sheet, glyph_color, |x, y| {
             let left = mako_ui::sdf::segment(x, y, cx - reach, cy - reach * 0.5, cx, cy + reach * 0.5);
             let right = mako_ui::sdf::segment(x, y, cx + reach, cy - reach * 0.5, cx, cy + reach * 0.5);
             left.min(right) - full * 0.032
