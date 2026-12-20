@@ -635,21 +635,7 @@ fn main() {
         let _ = unsafe { PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(250));
     }
-    if let Ok(dec_hwnd) = unsafe {
-        FindWindowExW(
-            Some(HWND_MESSAGE),
-            None,
-            w!("MakoDecoratorHostWindow"),
-            PCWSTR::null(),
-        )
-    } && !dec_hwnd.is_invalid()
-    {
-        let _ = unsafe { PostMessageW(Some(dec_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        std::thread::sleep(Duration::from_millis(250));
-    }
-
-    // 2. Terminate any remaining `mako-shell.exe`, `mako-decorator.exe` or `mako-desktop.exe`.
-    // (Terminating `mako-decorator.exe` triggers the DLL's host-exit watchdog to auto-detach!)
+    // 2. Terminate any remaining `mako-shell.exe` or `mako-desktop.exe`.
     let remaining = find_pids_by_name("mako-shell.exe");
     for pid in &remaining {
         // SAFETY: Terminates hung `mako-shell.exe` instance during emergency recovery.
@@ -659,8 +645,7 @@ fn main() {
             let _ = unsafe { TerminateProcess(proc_h.0, 0) };
         }
     }
-    let mut others = find_pids_by_name("mako-decorator.exe");
-    others.extend(find_pids_by_name("mako-desktop.exe"));
+    let others = find_pids_by_name("mako-desktop.exe");
     for pid in &others {
         if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
             let proc_h = OwnedHandle(proc_h);

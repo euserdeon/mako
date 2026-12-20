@@ -1684,12 +1684,11 @@ impl FinderRenderer {
             }
 
             // Mini folder / drive icon
-            let icon_kind = if seg.is_drive {
-                SidebarIconKind::Drive
+            let mask = if seg.is_drive {
+                self.icons.sidebar_mask(SidebarIconKind::Drive, icon_sz)
             } else {
-                SidebarIconKind::Documents
+                self.icons.folder_mask(icon_sz)
             };
-            let mask = self.icons.sidebar_mask(icon_kind, icon_sz);
             let mask_side = mask.len().isqrt();
             let ix = (seg.rect.x + 5.0 * s).round() as i32;
             let iy = (seg.rect.center_y() - mask_side as f32 * 0.5).round() as i32;
@@ -1858,7 +1857,7 @@ impl FinderRenderer {
                 canvas.fill_rounded_rect(*row_rect, row_r, theme.row_hover_bg);
             }
 
-            let mask = self.icons.sidebar_mask(SidebarIconKind::Documents, icon_sz);
+            let mask = self.icons.folder_mask(icon_sz);
             let mask_side = mask.len().isqrt();
             let ix = (row_rect.x + 8.0 * s).round() as i32;
             let iy = (row_rect.center_y() - mask_side as f32 * 0.5).round() as i32;

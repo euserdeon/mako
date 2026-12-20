@@ -663,10 +663,7 @@ unsafe fn mako_app_button(root: HWND, pt: POINT) -> Option<Option<CaptionButton>
     // SAFETY: Valid buffer for the class name.
     let len = unsafe { GetClassNameW(root, &mut class) }.max(0) as usize;
     let name = String::from_utf16_lossy(&class[..len]);
-    if !matches!(
-        name.as_str(),
-        "MakoFinderWindow" | "MakoSettingsWindow" | "MakoCalendarWindow"
-    ) {
+    if !super::launch::is_mako_class(&name) && name != "MakoQuickLook" {
         return None;
     }
     let msg = window_button_query_message();

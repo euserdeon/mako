@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 thread_local! {
-    /// The Settings window this thread hosts, and its shadow.
-    static ATTACHED: RefCell<Option<Attached>> = const { RefCell::new(None) };
+    /// Shadow windows hosted by this thread, keyed by their owner HWND.
+    static ATTACHED: RefCell<Vec<Attached>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Attached {
@@ -49,13 +49,15 @@ pub(crate) fn attach(owner: HWND, radius_dip: f32, dark: bool) -> bool {
         return false;
     };
     ATTACHED.with(|cell| {
-        *cell.borrow_mut() = Some(Attached {
+        let mut list = cell.borrow_mut();
+        list.retain(|a| a.owner != owner);
+        list.push(Attached {
             owner,
             shadow,
             radius: radius_dip,
             active: false,
             dark,
-        })
+        });
     });
     true
 }
@@ -73,10 +75,7 @@ pub(crate) fn observe(owner: HWND, msg: u32, wparam: usize) {
         WM_WINDOWPOSCHANGED | WM_SHOWWINDOW => with_owner(owner, |_| {}),
         WM_DESTROY => {
             ATTACHED.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.as_ref().is_some_and(|a| a.owner == owner) {
-                    *slot = None;
-                }
+                cell.borrow_mut().retain(|a| a.owner != owner);
             });
         }
         _ => {}
@@ -85,10 +84,10 @@ pub(crate) fn observe(owner: HWND, msg: u32, wparam: usize) {
 
 fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
     ATTACHED.with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
+        let Ok(mut list) = cell.try_borrow_mut() else {
             return;
         };
-        let Some(a) = slot.as_mut().filter(|a| a.owner == owner) else {
+        let Some(a) = list.iter_mut().find(|a| a.owner == owner) else {
             return;
         };
         update(a);

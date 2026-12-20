@@ -246,6 +246,14 @@ impl GlassPanelController for LiveAgendaTimerPanel {
         Some((ms.saturating_add(20)).clamp(40, 1_050) as u32)
     }
 
+    fn on_timer(&mut self) -> bool {
+        let (now, now_ms) = spotlight_now_snapshot();
+        self.now = now;
+        self.now_ms = now_ms;
+        self.refresh_lists();
+        true
+    }
+
     fn on_wake(&mut self) -> bool {
         if !self.dispatch_ipc {
             return false;

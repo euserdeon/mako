@@ -194,6 +194,13 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         let dragged = std::mem::take(&mut self.dragged).then_some(self.position >= 0.5);
         self.pressed = false;
         self.grab = None;
+        if self.reduced_motion {
+            self.control = None;
+            self.velocity = 0.0;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.last_step = None;
+        }
         dragged
     }
 
@@ -201,6 +208,13 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         self.pressed = false;
         self.dragged = false;
         self.grab = None;
+        if self.reduced_motion {
+            self.control = None;
+            self.velocity = 0.0;
+            self.morph = 0.0;
+            self.morph_velocity = 0.0;
+            self.last_step = None;
+        }
     }
 
     pub fn morph_target(&self, target: f32) -> f32 {
@@ -378,5 +392,12 @@ mod tests {
         phys.step(now, Some(true));
         assert!(!phys.is_moving());
         assert!(phys.motion().is_none());
+
+        // Canceling a pressed drag under reduced motion clears the control immediately.
+        phys.press(1u8, false, Some(10.0));
+        phys.drag(22.0, 20.0, 1.0);
+        phys.cancel();
+        assert!(phys.motion().is_none());
+        assert!(!phys.is_moving());
     }
 }

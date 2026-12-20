@@ -1843,6 +1843,9 @@ impl SettingsApp {
 
     fn select_next_control(&mut self, reverse: bool) {
         let n = self.layout.controls.len();
+        if n == 0 {
+            return;
+        }
         let current = self.view.keyboard_focus.and_then(|id| {
             self.layout
                 .controls
@@ -2016,6 +2019,8 @@ impl AppWindowHandler for SettingsApp {
         standard_chrome_hit_test(
             self.size.0 as f32,
             self.size.1 as f32,
+            self.layout.scale,
+            true,
             self.maximized,
             x,
             y,
@@ -4360,5 +4365,14 @@ mod tests {
         app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
         app.view.buttons.kick(Control::Reset);
         assert!(!app.view.buttons.is_moving());
+    }
+
+    #[test]
+    fn tab_on_empty_control_list_does_not_panic() {
+        let mut app = offscreen_app(Page::WindowButtons);
+        app.layout.controls.clear();
+        app.select_next_control(false);
+        app.select_next_control(true);
+        assert!(app.view.keyboard_focus.is_none());
     }
 }

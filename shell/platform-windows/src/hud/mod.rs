@@ -609,7 +609,7 @@ impl HudWindow {
                         }
                     }
                 }
-                let _ = plain.present(self.layout.win_rect, &self.overlay, &self.mask);
+                let _ = plain.present(self.layout.win_rect, &self.mask, &self.overlay);
             }
         }
     }

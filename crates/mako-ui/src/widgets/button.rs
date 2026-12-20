@@ -388,10 +388,10 @@ impl<K: Copy + PartialEq> ButtonPhysics<K> {
     /// Current motion snapshot for `key`.
     pub fn motion(&self, key: K) -> ButtonMotion {
         if self.reduced_motion {
-            let (hover, _) = self.targets(key);
+            let (hover, press) = self.targets(key);
             return ButtonMotion {
                 hover,
-                press: 0.0,
+                press,
                 pop: 0.0,
             };
         }
@@ -722,5 +722,15 @@ mod tests {
             button_ink(ButtonTone::Tinted(green & 0x80FF_FFFF), &light, false),
             green
         );
+    }
+
+    #[test]
+    fn reduced_motion_preserves_instant_press_feedback() {
+        let mut phys = ButtonPhysics::default();
+        phys.set_reduced_motion(true);
+        phys.set_pressed(Some(1u8));
+        assert_eq!(phys.motion(1u8).press, 1.0);
+        assert_eq!(phys.motion(2u8).press, 0.0);
+        assert!(!phys.is_moving());
     }
 }

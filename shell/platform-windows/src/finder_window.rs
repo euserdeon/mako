@@ -37,6 +37,7 @@ pub type FinderWakeHandle = AppWakeHandle;
 pub enum FinderWindowEvent {
     MouseMove { x: f32, y: f32, mods: WinModifiers },
     MouseLeave,
+    CaptureLost,
     MouseDown { x: f32, y: f32, button: u8, mods: WinModifiers },
     MouseUp { x: f32, y: f32, button: u8, mods: WinModifiers },
     DoubleClick { x: f32, y: f32, mods: WinModifiers },
@@ -63,7 +64,8 @@ impl FinderWindowEvent {
         Some(match ev {
             AppWindowEvent::MouseMove { x, y, mods } => Self::MouseMove { x, y, mods },
             AppWindowEvent::MouseLeave => Self::MouseLeave,
-            AppWindowEvent::CaptureLost | AppWindowEvent::Minimized => return None,
+            AppWindowEvent::CaptureLost => Self::CaptureLost,
+            AppWindowEvent::Minimized | AppWindowEvent::KeyUp { .. } => return None,
             AppWindowEvent::MouseDown { x, y, button, mods } => {
                 Self::MouseDown { x, y, button, mods }
             }
