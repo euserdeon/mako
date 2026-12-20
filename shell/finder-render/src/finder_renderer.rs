@@ -8,7 +8,7 @@ use finder_core::{
     SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
     format_macos_date, format_status_bar,
 };
-use finder_ui::{DirtyRegion, FinderController, FinderHitTarget, InspectorActionKind};
+use finder_ui::{DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::{inset_rect, pill_overlap};
@@ -18,7 +18,9 @@ use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
-use mako_ui::widgets::segmented::{IconSegment, Segment, draw_icon_segmented, draw_segmented};
+use mako_ui::widgets::segmented::{
+    GlassIconSegment, Segment, draw_glass_icon_segmented, draw_segmented,
+};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use shell_core::i18n::{fill, finder_strings};
@@ -353,6 +355,11 @@ impl FinderRenderer {
                     )
                 });
 
+                let focused_sidebar =
+                    model.window_focused && ctrl.focused_sidebar_item() == Some((item_layout.section_idx, item_layout.item_idx));
+                if focused_sidebar {
+                    sb_canvas.focus_ring(item_layout.rect, 7.0 * s, with_alpha(tokens.blue, 0.78), s);
+                }
                 if is_drop {
                     sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.drop_target_fill);
                     sb_canvas.stroke_rounded_rect_specular(
@@ -472,7 +479,15 @@ impl FinderRenderer {
                 FinderHitTarget::ToolbarForward => Some(NavButton::Forward),
                 _ => None,
             },
-            focused: None,
+            focused: if model.window_focused {
+                match ctrl.focus {
+                    FinderFocus::ToolbarBack => Some(NavButton::Back),
+                    FinderFocus::ToolbarForward => Some(NavButton::Forward),
+                    _ => None,
+                }
+            } else {
+                None
+            },
         };
         draw_nav_pill(
             canvas,
@@ -497,39 +512,50 @@ impl FinderRenderer {
             tokens.primary,
         );
 
-        // 3. View Switcher Golden Gate Segmented Control (Icons | List | Columns)
+        // 3. View Switcher Golden Gate Liquid Glass Segmented Control (Icons | List | Columns)
         let view_segments = [
-            IconSegment {
+            GlassIconSegment {
                 rect: tb.view_icons_btn,
                 icon: ToolbarIconKind::ViewIcons,
-                selected: model.config.view_mode == ViewMode::Icons,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewIcons,
-                focused: false,
+                hover: if ctrl.hovered == FinderHitTarget::ToolbarViewIcons {
+                    1.0
+                } else {
+                    0.0
+                },
+                focused: model.window_focused && ctrl.focus == FinderFocus::ToolbarViewIcons,
                 dimmed: false,
             },
-            IconSegment {
+            GlassIconSegment {
                 rect: tb.view_list_btn,
                 icon: ToolbarIconKind::ViewList,
-                selected: model.config.view_mode == ViewMode::List,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewList,
-                focused: false,
+                hover: if ctrl.hovered == FinderHitTarget::ToolbarViewList {
+                    1.0
+                } else {
+                    0.0
+                },
+                focused: model.window_focused && ctrl.focus == FinderFocus::ToolbarViewList,
                 dimmed: false,
             },
-            IconSegment {
+            GlassIconSegment {
                 rect: tb.view_columns_btn,
                 icon: ToolbarIconKind::ViewColumns,
-                selected: model.config.view_mode == ViewMode::Columns,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewColumns,
-                focused: false,
+                hover: if ctrl.hovered == FinderHitTarget::ToolbarViewColumns {
+                    1.0
+                } else {
+                    0.0
+                },
+                focused: model.window_focused && ctrl.focus == FinderFocus::ToolbarViewColumns,
                 dimmed: false,
             },
         ];
-        draw_icon_segmented(
+        draw_glass_icon_segmented(
             canvas,
             &mut self.toolbar_icons,
             tb.view_track,
             &view_segments,
+            ctrl.view_glide.motion(),
             13.5,
+            model.appearance.glass,
             &tokens,
             s,
         );
@@ -550,19 +576,35 @@ impl FinderRenderer {
             tokens.panel_rim,
             tokens.panel_rim_low,
         );
-        for (btn, hit_t) in [
-            (tb.action_share_btn, FinderHitTarget::ToolbarActionShare),
-            (tb.action_tag_btn, FinderHitTarget::ToolbarActionTag),
-            (tb.action_more_btn, FinderHitTarget::ToolbarActionMore),
+        for (btn, hit_t, focus_t) in [
+            (
+                tb.action_share_btn,
+                FinderHitTarget::ToolbarActionShare,
+                FinderFocus::ToolbarActionShare,
+            ),
+            (
+                tb.action_tag_btn,
+                FinderHitTarget::ToolbarActionTag,
+                FinderFocus::ToolbarActionTag,
+            ),
+            (
+                tb.action_more_btn,
+                FinderHitTarget::ToolbarActionMore,
+                FinderFocus::ToolbarActionMore,
+            ),
         ] {
+            let well = inset_rect(btn, 3.0 * s);
+            let well_r = (well.height * 0.5).round();
             if ctrl.hovered == hit_t || ctrl.pressed == hit_t {
                 let pressed = ctrl.pressed == hit_t && ctrl.hovered == hit_t;
-                let well = inset_rect(btn, 3.0 * s);
                 canvas.fill_rounded_rect(
                     well,
-                    (well.height * 0.5).round(),
+                    well_r,
                     with_alpha(tokens.primary, if pressed { 0.16 } else { 0.08 }),
                 );
+            }
+            if model.window_focused && ctrl.focus == focus_t {
+                canvas.focus_ring(well, well_r, with_alpha(tokens.blue, 0.78), s);
             }
         }
         let icon_tint = with_alpha(tokens.primary, 0.84);
@@ -584,6 +626,9 @@ impl FinderRenderer {
             );
             if ctrl.hovered == FinderHitTarget::ToolbarSearch {
                 canvas.fill_rounded_rect(tb.search_pill, search_r, with_alpha(tokens.primary, 0.06));
+            }
+            if model.window_focused && ctrl.focus == FinderFocus::ToolbarSearch {
+                canvas.focus_ring(tb.search_pill, search_r, with_alpha(tokens.blue, 0.78), s);
             }
         }
         canvas.stroke_rounded_rect_specular(

@@ -14,8 +14,9 @@ use finder_core::{
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
-use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
 use mako_ui::widgets::scrollbar::overlay_scrollbar_offset_at;
+use mako_ui::widgets::segmented::PillGlide;
+use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
 use mako_ui::widgets::state::{
     Key as UiKey, Modifiers as UiModifiers,
 };
@@ -405,6 +406,39 @@ impl SidebarRows<Option<(usize, usize)>> for FinderSidebarRows<'_> {
 
 /// Complete Finder UI controller combining `FinderModel`, `FinderLayout`, smooth scrollers,
 /// hover states, drag/resize gestures, and dirty-region invalidation.
+/// Keyboard focus target inside the Finder window (Tab order across toolbar, sidebar, and content).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FinderFocus {
+    #[default]
+    Content,
+    ToolbarBack,
+    ToolbarForward,
+    ToolbarViewIcons,
+    ToolbarViewList,
+    ToolbarViewColumns,
+    ToolbarActionShare,
+    ToolbarActionTag,
+    ToolbarActionMore,
+    ToolbarSearch,
+    Sidebar,
+}
+
+impl FinderFocus {
+    const ORDER: [Self; 11] = [
+        Self::Content,
+        Self::ToolbarBack,
+        Self::ToolbarForward,
+        Self::ToolbarViewIcons,
+        Self::ToolbarViewList,
+        Self::ToolbarViewColumns,
+        Self::ToolbarActionShare,
+        Self::ToolbarActionTag,
+        Self::ToolbarActionMore,
+        Self::ToolbarSearch,
+        Self::Sidebar,
+    ];
+}
+
 pub struct FinderController {
     pub model: FinderModel,
     pub layout: FinderLayout,
@@ -413,13 +447,18 @@ pub struct FinderController {
     pub miller_scroll_x: SmoothScroller,
     pub hovered: FinderHitTarget,
     pub pressed: FinderHitTarget,
+    pub focus: FinderFocus,
+    /// Flat index into visible sidebar items while `focus == FinderFocus::Sidebar`.
+    pub sidebar_focus_idx: usize,
     pub sidebar_physics: SidebarPhysics<Option<(usize, usize)>>,
+    pub view_glide: PillGlide<ViewMode>,
     pub chrome: WindowChromeState,
     pub chrome_anim: ChromeAnimation,
     pub cursor_shape: CursorShape,
     pub marquee_rect: Option<RectF>,
     /// Smooth continuous animation phase (radians) for loading/connecting spinners.
     pub spinner_phase: f32,
+    reduced_motion: bool,
     resize_drag: Option<ResizeDrag>,
     marquee_drag: Option<MarqueeDrag>,
     pending_scroll_restore: Option<f32>,
@@ -434,6 +473,7 @@ pub struct FinderController {
 
 impl FinderController {
     pub fn new(model: FinderModel, width: f32, height: f32, dpi_scale: f32) -> Self {
+        let initial_reduced = model.appearance.reduce_motion;
         let layout = FinderLayout::compute(&model, width, height, dpi_scale, 0.0, 0.0, 0.0);
         let mut ctrl = Self {
             model,
@@ -443,7 +483,10 @@ impl FinderController {
             miller_scroll_x: SmoothScroller::new(),
             hovered: FinderHitTarget::None,
             pressed: FinderHitTarget::None,
+            focus: FinderFocus::Content,
+            sidebar_focus_idx: 0,
             sidebar_physics: SidebarPhysics::default(),
+            view_glide: PillGlide::default(),
             chrome: WindowChromeState::new(WindowCapabilities::STANDARD),
             chrome_anim: ChromeAnimation::from_state(&WindowChromeState::new(
                 WindowCapabilities::STANDARD,
@@ -451,6 +494,7 @@ impl FinderController {
             cursor_shape: CursorShape::Arrow,
             marquee_rect: None,
             spinner_phase: 0.0,
+            reduced_motion: initial_reduced,
             resize_drag: None,
             marquee_drag: None,
             pending_scroll_restore: None,
@@ -462,9 +506,160 @@ impl FinderController {
             perf_trace: false,
             layout_samples_us: Vec::new(),
         };
+        ctrl.set_reduced_motion(initial_reduced);
         ctrl.recompute_layout();
         ctrl.snap_sidebar_physics();
         ctrl
+    }
+
+    /// Propagates the reduced-motion preference to all Finder springs and scrollers.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        self.sidebar_scroll.set_reduced_motion(reduced);
+        self.content_scroll.set_reduced_motion(reduced);
+        self.miller_scroll_x.set_reduced_motion(reduced);
+        for tab in &mut self.model.tabs {
+            for col in &mut tab.miller_columns {
+                col.scroll.set_reduced_motion(reduced);
+            }
+        }
+        self.sidebar_physics.set_reduced_motion(reduced);
+        self.view_glide.set_reduced_motion(reduced);
+    }
+
+    fn view_mode_rect(&self, mode: ViewMode) -> RectF {
+        let tb = &self.layout.toolbar;
+        match mode {
+            ViewMode::Icons => tb.view_icons_btn,
+            ViewMode::List => tb.view_list_btn,
+            ViewMode::Columns => tb.view_columns_btn,
+        }
+    }
+
+    /// Flat list of `(section_idx, item_idx)` for keyboard focus inside the sidebar.
+    pub fn focused_sidebar_item(&self) -> Option<(usize, usize)> {
+        if self.focus != FinderFocus::Sidebar {
+            return None;
+        }
+        let mut flat = 0usize;
+        for sec in &self.layout.sidebar_sections {
+            for item in &sec.items {
+                if flat == self.sidebar_focus_idx {
+                    return Some((item.section_idx, item.item_idx));
+                }
+                flat += 1;
+            }
+        }
+        None
+    }
+
+    fn sidebar_item_count(&self) -> usize {
+        self.layout
+            .sidebar_sections
+            .iter()
+            .map(|s| s.items.len())
+            .sum()
+    }
+
+    fn is_focus_enabled(&self, target: FinderFocus) -> bool {
+        match target {
+            FinderFocus::ToolbarBack => self.model.active_tab().can_go_back(),
+            FinderFocus::ToolbarForward => self.model.active_tab().can_go_forward(),
+            FinderFocus::Sidebar => self.sidebar_item_count() > 0,
+            _ => true,
+        }
+    }
+
+    fn step_focus(&mut self, reverse: bool) {
+        let len = FinderFocus::ORDER.len() as isize;
+        let cur = FinderFocus::ORDER
+            .iter()
+            .position(|&f| f == self.focus)
+            .unwrap_or(0) as isize;
+        let step = if reverse { -1 } else { 1 };
+        let mut next = cur;
+        for _ in 0..len {
+            next = (next + step).rem_euclid(len);
+            let candidate = FinderFocus::ORDER[next as usize];
+            if self.is_focus_enabled(candidate) {
+                self.focus = candidate;
+                if candidate == FinderFocus::Sidebar {
+                    let count = self.sidebar_item_count();
+                    if count > 0 {
+                        // Sync initial sidebar focus with the active location when entering Sidebar.
+                        if let Some((sec_i, item_i)) = Self::active_sidebar_index(&self.model) {
+                            let mut flat = 0usize;
+                            'outer: for sec in &self.layout.sidebar_sections {
+                                for it in &sec.items {
+                                    if it.section_idx == sec_i && it.item_idx == item_i {
+                                        self.sidebar_focus_idx = flat;
+                                        break 'outer;
+                                    }
+                                    flat += 1;
+                                }
+                            }
+                        }
+                        self.sidebar_focus_idx = self.sidebar_focus_idx.min(count - 1);
+                    }
+                }
+                self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::SIDEBAR));
+                return;
+            }
+        }
+    }
+
+    fn activate_focused_control(&mut self, effects: &mut Vec<FinderEffect>) {
+        let tb = self.layout.toolbar;
+        match self.focus {
+            FinderFocus::Content => {}
+            FinderFocus::ToolbarBack => self.navigate_back(effects),
+            FinderFocus::ToolbarForward => self.navigate_forward(effects),
+            FinderFocus::ToolbarViewIcons => self.switch_view_mode(ViewMode::Icons, effects),
+            FinderFocus::ToolbarViewList => self.switch_view_mode(ViewMode::List, effects),
+            FinderFocus::ToolbarViewColumns => self.switch_view_mode(ViewMode::Columns, effects),
+            FinderFocus::ToolbarActionShare => {
+                self.activate_release_target(
+                    FinderHitTarget::ToolbarActionShare,
+                    tb.action_share_btn.center_x(),
+                    tb.action_share_btn.center_y(),
+                    effects,
+                );
+            }
+            FinderFocus::ToolbarActionTag => {
+                self.activate_release_target(
+                    FinderHitTarget::ToolbarActionTag,
+                    tb.action_tag_btn.center_x(),
+                    tb.action_tag_btn.center_y(),
+                    effects,
+                );
+            }
+            FinderFocus::ToolbarActionMore => {
+                self.activate_release_target(
+                    FinderHitTarget::ToolbarActionMore,
+                    tb.action_more_btn.center_x(),
+                    tb.action_more_btn.center_y(),
+                    effects,
+                );
+            }
+            FinderFocus::ToolbarSearch => {
+                self.model.active_tab_mut().search_active = true;
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::TOOLBAR);
+            }
+            FinderFocus::Sidebar => {
+                if let Some((section_idx, item_idx)) = self.focused_sidebar_item() {
+                    self.activate_release_target(
+                        FinderHitTarget::SidebarItem {
+                            section_idx,
+                            item_idx,
+                        },
+                        0.0,
+                        0.0,
+                        effects,
+                    );
+                }
+            }
+        }
     }
 
     fn active_sidebar_index(model: &FinderModel) -> Option<(usize, usize)> {
@@ -530,6 +725,7 @@ impl FinderController {
                 .any(|c| c.scroll.is_animating())
             || self.chrome_anim.is_animating()
             || self.sidebar_physics.is_moving(&self.sidebar_rows_view())
+            || self.view_glide.is_moving()
             || self.model.active_tab().is_loading
             || self.model.any_drive_connecting()
     }
@@ -577,6 +773,10 @@ impl FinderController {
         if self.sidebar_physics.step_dt(dt, &rows) {
             moving = true;
             self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+        }
+        if self.view_glide.step_dt(dt) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::TOOLBAR);
         }
         let tab_loading = self.model.active_tab().is_loading;
         let drive_connecting = self.model.any_drive_connecting();
@@ -675,6 +875,9 @@ impl FinderController {
             );
             self.layout.chrome.maximized = self.chrome.maximized;
         }
+        let active_view_rect = self.view_mode_rect(self.model.config.view_mode);
+        self.view_glide
+            .aim(self.model.config.view_mode, active_view_rect);
         if let Some(start) = t0 {
             self.layout_samples_us
                 .push(start.elapsed().as_micros() as u64);
@@ -966,6 +1169,18 @@ impl FinderController {
         if button == MouseButton::Left {
             self.pressed = hit;
             self.mark_dirty(region_for_hit(hit));
+            if matches!(
+                hit,
+                FinderHitTarget::ToolbarViewIcons
+                    | FinderHitTarget::ToolbarViewList
+                    | FinderHitTarget::ToolbarViewColumns
+            ) {
+                self.view_glide.set_held(true);
+            }
+            if self.focus != FinderFocus::Content {
+                self.focus = FinderFocus::Content;
+                self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::SIDEBAR));
+            }
         }
 
         // Commit inline rename if clicking anywhere outside the row being renamed.
@@ -1447,6 +1662,9 @@ impl FinderController {
             return;
         }
         let was_pressed = std::mem::replace(&mut self.pressed, FinderHitTarget::None);
+        if self.view_glide.set_held(false) {
+            self.mark_dirty(DirtyRegion::TOOLBAR);
+        }
         if was_pressed != FinderHitTarget::None {
             self.mark_dirty(region_for_hit(was_pressed));
         }
@@ -2123,6 +2341,81 @@ impl FinderController {
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        // 4b. Tab order & keyboard focus across Toolbar and Sidebar (when no modal/search is active)
+        if !mods.ctrl && !mods.alt {
+            if key == KeyCode::Tab {
+                self.step_focus(mods.shift);
+                return;
+            }
+            if self.focus != FinderFocus::Content {
+                match key {
+                    KeyCode::Escape => {
+                        self.focus = FinderFocus::Content;
+                        self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::SIDEBAR));
+                        return;
+                    }
+                    KeyCode::Enter | KeyCode::Space => {
+                        self.activate_focused_control(effects);
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Down if self.focus == FinderFocus::Sidebar => {
+                        let count = self.sidebar_item_count();
+                        if count > 0 {
+                            self.sidebar_focus_idx = if key == KeyCode::Down {
+                                (self.sidebar_focus_idx + 1) % count
+                            } else {
+                                (self.sidebar_focus_idx + count - 1) % count
+                            };
+                            self.mark_dirty(DirtyRegion::SIDEBAR);
+                        }
+                        return;
+                    }
+                    KeyCode::Right if self.focus == FinderFocus::Sidebar => {
+                        self.focus = FinderFocus::Content;
+                        self.mark_dirty(DirtyRegion::SIDEBAR);
+                        return;
+                    }
+                    KeyCode::Left | KeyCode::Right
+                        if matches!(
+                            self.focus,
+                            FinderFocus::ToolbarViewIcons
+                                | FinderFocus::ToolbarViewList
+                                | FinderFocus::ToolbarViewColumns
+                        ) =>
+                    {
+                        let modes = [
+                            FinderFocus::ToolbarViewIcons,
+                            FinderFocus::ToolbarViewList,
+                            FinderFocus::ToolbarViewColumns,
+                        ];
+                        let cur = modes.iter().position(|&m| m == self.focus).unwrap_or(0) as isize;
+                        let delta = if key == KeyCode::Right { 1 } else { -1 };
+                        self.focus = modes[(cur + delta).rem_euclid(3) as usize];
+                        self.mark_dirty(DirtyRegion::TOOLBAR);
+                        return;
+                    }
+                    KeyCode::Left | KeyCode::Right
+                        if matches!(
+                            self.focus,
+                            FinderFocus::ToolbarBack | FinderFocus::ToolbarForward
+                        ) =>
+                    {
+                        let other = if self.focus == FinderFocus::ToolbarBack {
+                            FinderFocus::ToolbarForward
+                        } else {
+                            FinderFocus::ToolbarBack
+                        };
+                        if self.is_focus_enabled(other) {
+                            self.focus = other;
+                            self.mark_dirty(DirtyRegion::TOOLBAR);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -4088,7 +4381,12 @@ mod tests {
         });
         assert!(ctrl.layout.miller_inspector.is_some());
 
-        // Vertical wheel over inspector stays 0% GPU idle (does not wake unused content_scroll)
+        // Settle the toolbar view-switcher glide from switching to Columns, then confirm
+        // vertical wheel over inspector stays 0% GPU idle (does not wake unused content_scroll).
+        for _ in 0..240 {
+            ctrl.step_animations(1.0 / 120.0);
+        }
+        assert!(!ctrl.is_animating());
         ctrl.handle_input(UiInput::Wheel {
             x: after_drag.rect.center_x(),
             y: after_drag.rect.center_y(),
@@ -4319,5 +4617,105 @@ mod tests {
             ctrl.model.rename.as_ref().map(|r| r.target_path.clone()),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn view_switcher_pill_glides_and_settles_and_honors_reduced_motion() {
+        let mut ctrl = sample_controller();
+        assert!(!ctrl.is_animating(), "initial Finder must be 0% idle");
+
+        // Switching from List to Columns starts a gliding lens animation and settles to 0% idle.
+        let mut effects = Vec::new();
+        ctrl.switch_view_mode(ViewMode::Columns, &mut effects);
+        assert!(ctrl.view_glide.is_moving());
+        assert!(ctrl.is_animating());
+        for _ in 0..240 {
+            ctrl.step_animations(1.0 / 120.0);
+        }
+        assert!(!ctrl.view_glide.is_moving());
+        assert!(!ctrl.is_animating(), "view switcher glide must settle to 0% idle");
+
+        // With reduced motion enabled, switching view modes snaps immediately with 0% idle.
+        ctrl.set_reduced_motion(true);
+        ctrl.switch_view_mode(ViewMode::Icons, &mut effects);
+        assert!(!ctrl.view_glide.is_moving());
+        assert!(!ctrl.is_animating());
+    }
+
+    #[test]
+    fn tab_order_cycles_toolbar_and_sidebar_with_keyboard_activation_and_escape() {
+        let mut ctrl = sample_controller();
+        ctrl.model.sidebar_sections = vec![finder_core::SidebarSection {
+            title: "Favorites".to_string(),
+            items: vec![
+                finder_core::SidebarItem {
+                    id: "home".to_string(),
+                    label: "Home".to_string(),
+                    icon: finder_core::SidebarIconKind::Home,
+                    location: FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+                },
+                finder_core::SidebarItem {
+                    id: "docs".to_string(),
+                    label: "Documents".to_string(),
+                    icon: finder_core::SidebarIconKind::Documents,
+                    location: FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Documents")),
+                },
+            ],
+        }];
+        ctrl.recompute_layout();
+        assert_eq!(ctrl.focus, FinderFocus::Content);
+
+        // With empty history, Back & Forward are disabled so Tab lands on ToolbarViewIcons.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Tab,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.focus, FinderFocus::ToolbarViewIcons);
+
+        // Right arrow moves to ToolbarViewList, Right again to ToolbarViewColumns, Space activates Columns.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Right,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.focus, FinderFocus::ToolbarViewList);
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Right,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.focus, FinderFocus::ToolbarViewColumns);
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Space,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.config.view_mode, ViewMode::Columns);
+
+        // Shift+Tab from Content wraps around directly into Sidebar.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Escape,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.focus, FinderFocus::Content);
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Tab,
+            mods: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(ctrl.focus, FinderFocus::Sidebar);
+        assert!(ctrl.focused_sidebar_item().is_some());
+
+        // Down moves focus inside sidebar; Enter triggers navigation; Escape returns to Content.
+        let before = ctrl.sidebar_focus_idx;
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Down,
+            mods: Modifiers::default(),
+        });
+        assert_ne!(ctrl.sidebar_focus_idx, before);
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Escape,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.focus, FinderFocus::Content);
     }
 }
