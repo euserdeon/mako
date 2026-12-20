@@ -583,23 +583,28 @@ impl GlassPanelController for ClockCalendarPanel {
                     }
                 },
             );
-            for (button, label, dir) in [
-                (CalButton::Previous, "‹", -1.0),
-                (CalButton::Today, strings.today, 0.0),
-                (CalButton::Next, "›", 1.0),
+            use mako_ui::cupertino as set;
+            for (button, icon, label, dir) in [
+                (CalButton::Previous, Some(set::CHEVRON_LEFT), "", -1.0),
+                (CalButton::Today, None, strings.today, 0.0),
+                (CalButton::Next, Some(set::CHEVRON_RIGHT), "", 1.0),
             ] {
                 self.draw_button_glow(c, button, 6.0 * s);
                 let r = self.button_rect(button);
                 // The arrows kick the way they turn the calendar.
                 let nudge = dir * 12.0 * s * self.buttons[button as usize].pop.value;
-                c.draw_text(
-                    label,
-                    UiRect::new(r.x + nudge, r.y, r.w, r.h),
-                    FontRole::Small,
-                    TextAlign::Center,
-                    c.text_rgb(),
-                    0.94,
-                );
+                if let Some(sym) = icon {
+                    c.draw_symbol(sym, r.cx() + nudge, r.cy(), 11.0 * s, c.text_rgb(), 0.94);
+                } else {
+                    c.draw_text(
+                        label,
+                        UiRect::new(r.x + nudge, r.y, r.w, r.h),
+                        FontRole::Small,
+                        TextAlign::Center,
+                        c.text_rgb(),
+                        0.94,
+                    );
+                }
             }
         }
 

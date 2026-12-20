@@ -350,15 +350,21 @@ impl GlassPanelController for LiveAgendaTimerPanel {
                 let add_hit = LiveHit::TimerAddMin(timer.id);
                 let rm_hit = LiveHit::TimerRemove(timer.id);
 
-                for (rect, hit, text, primary) in [
+                use mako_ui::cupertino as set;
+                for (rect, hit, icon, text, primary) in [
                     (
                         tog_rect,
                         tog_hit,
-                        if timer.is_running() { "❚❚" } else { "▶" },
+                        Some(if timer.is_running() {
+                            set::PAUSE_FILL
+                        } else {
+                            set::PLAY_FILL
+                        }),
+                        "",
                         true,
                     ),
-                    (add_rect, add_hit, ui.menubar_live_plus_one_min, false),
-                    (rm_rect, rm_hit, "×", false),
+                    (add_rect, add_hit, None, ui.menubar_live_plus_one_min, false),
+                    (rm_rect, rm_hit, Some(set::XMARK), "", false),
                 ] {
                     self.hits.push((rect, hit));
                     let hov = c.over(hover_pt, rect);
@@ -389,7 +395,11 @@ impl GlassPanelController for LiveAgendaTimerPanel {
                     if foc {
                         c.stroke_rounded_rect(rect, 8.0 * s, 1.5 * s, c.accent_rgb(), 0.95);
                     }
-                    c.draw_text(text, rect, FontRole::Small, TextAlign::Center, fg, 0.96);
+                    if let Some(sym) = icon {
+                        c.draw_symbol(sym, rect.cx(), rect.cy(), 11.0 * s, fg, 0.96);
+                    } else {
+                        c.draw_text(text, rect, FontRole::Small, TextAlign::Center, fg, 0.96);
+                    }
                 }
 
                 // Subtle bottom progress bar

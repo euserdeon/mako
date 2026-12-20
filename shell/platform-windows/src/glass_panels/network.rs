@@ -210,25 +210,30 @@ impl GlassPanelController for NetworkPanel {
                     c.text_rgb(),
                     0.96,
                 );
-                let right_tag = if net.connected {
-                    "✓".to_string()
-                } else if net.secured {
-                    format!("• {}%", net.signal_pct)
+                if net.connected {
+                    c.draw_symbol(
+                        mako_ui::cupertino::CHECKMARK,
+                        row.right() - 16.0 * s,
+                        row.cy(),
+                        12.0 * s,
+                        c.accent_rgb(),
+                        0.94,
+                    );
                 } else {
-                    format!("{}%", net.signal_pct)
-                };
-                c.draw_text(
-                    &right_tag,
-                    UiRect::new(row.right() - 42.0 * s, row.y, 34.0 * s, row.h),
-                    FontRole::Small,
-                    TextAlign::Right,
-                    if net.connected {
-                        c.accent_rgb()
+                    let right_tag = if net.secured {
+                        format!("• {}%", net.signal_pct)
                     } else {
-                        c.muted_rgb()
-                    },
-                    0.94,
-                );
+                        format!("{}%", net.signal_pct)
+                    };
+                    c.draw_text(
+                        &right_tag,
+                        UiRect::new(row.right() - 42.0 * s, row.y, 34.0 * s, row.h),
+                        FontRole::Small,
+                        TextAlign::Right,
+                        c.muted_rgb(),
+                        0.94,
+                    );
+                }
                 y += 32.0 * s;
             }
         }
