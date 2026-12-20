@@ -84,7 +84,7 @@ use self::drags::DragWatch;
 use self::files::{Brought, What};
 use self::lyrics::{Finder, Found};
 use self::notices::{Notice, NoticeWatch};
-use self::paint::{CLIPS, Facts, Ink, Page, Painter, Place, Target};
+use self::paint::{CLIPS, Facts, Ink, Page, Painter, Place, PointerState, Target};
 use self::sound::Hearing;
 use self::stats::{Readings, Stats};
 
@@ -291,6 +291,7 @@ enum Heard {
     /// The pointer, in the window's pixels.
     At(i32, i32),
     Left,
+    Down(i32, i32),
     Pressed(i32, i32),
     /// The button went down there and the pointer away with it.
     Dragged(i32, i32),
@@ -367,7 +368,11 @@ unsafe extern "system" fn window_proc(
             DOWN.set(None);
             hear(Heard::Left);
         }
-        WM_LBUTTONDOWN => DOWN.set(Some(point())),
+        WM_LBUTTONDOWN => {
+            let at = point();
+            DOWN.set(Some(at));
+            hear(Heard::Down(at.0, at.1));
+        }
         WM_LBUTTONUP => {
             let (x, y) = point();
             if DOWN.take().is_some() {
@@ -574,6 +579,7 @@ struct Runtime {
     readings: Option<Readings>,
     display: MonitorMetrics,
     hovered: Option<Target>,
+    pressed_target: Option<Target>,
     system_lang: Language,
     full_screen: Option<isize>,
     started: Instant,
@@ -1063,9 +1069,23 @@ impl Runtime {
             Heard::Left => {
                 self.island.set_hovered(false);
                 self.dirty |= self.hovered.take().is_some();
+                self.dirty |= self.pressed_target.take().is_some();
             }
-            Heard::Pressed(x, y) => self.press(x, y),
-            Heard::Dragged(x, y) => self.drag(x, y),
+            Heard::Down(x, y) => {
+                let target = self.target_at(x, y);
+                if target != self.pressed_target {
+                    self.pressed_target = target;
+                    self.dirty = true;
+                }
+            }
+            Heard::Pressed(x, y) => {
+                self.dirty |= self.pressed_target.take().is_some();
+                self.press(x, y);
+            }
+            Heard::Dragged(x, y) => {
+                self.dirty |= self.pressed_target.take().is_some();
+                self.drag(x, y);
+            }
             Heard::Drags(begins) => {
                 self.drags = begins;
                 if !begins {
@@ -1517,7 +1537,9 @@ impl Runtime {
         } else {
             GlassText { light: true, shade: 1.0, busy: 0.0, moving: false }
         };
-        let ink = Ink(words.light);
+        let accent =
+            mako_ui::ThemeTokens::from_appearance(&self.look.appearance, words.light).blue;
+        let ink = Ink::new(words.light, accent);
 
         if fading.is_none() {
             self.rests = None;
@@ -1539,7 +1561,11 @@ impl Runtime {
             upload = Some(region);
             let t = ui_strings(lang);
             let tabs: Vec<IslandTab> = self.island.tabs().collect();
-            let (hovered, facts) = (self.hovered, &self.facts);
+            let pointer = PointerState {
+                hovered: self.hovered,
+                pressed: self.pressed_target,
+            };
+            let facts = &self.facts;
             let (w, h) = (drawn.rect.width as usize, drawn.rect.height as usize);
             // What is open is laid out as it will be; the rest goes along with the island's edges.
             let place = |view: IslandView| {
@@ -1576,7 +1602,7 @@ impl Runtime {
                 let mut whole = Canvas::new(pixels, w, h);
                 let (x0, y0, x1, y1) = (on.x, on.y, on.right(), on.bottom());
                 let mut canvas = whole.with_clip(ClipRect { x0, y0, x1, y1 });
-                let open = (&tabs[..], &prefs, hovered);
+                let open = (&tabs[..], &prefs, pointer);
                 painter.paint(&mut canvas, view, at, facts, ink, t, open, page);
             };
             if !paints {
@@ -1612,7 +1638,7 @@ impl Runtime {
                     // Drawn as it is at rest, and then made as small as the island is.
                     let size = self.island.size_of(part.view);
                     let at = Place { x: middle - size.0 * scale * 0.5, size, ..place(part.view) };
-                    if self.rests.replace((part.view, ink.0)) != Some((part.view, ink.0)) {
+                    if self.rests.replace((part.view, ink.light)) != Some((part.view, ink.light)) {
                         let whole = ScreenRect::new(0, 0, w as i32, h as i32);
                         self.resting.clear();
                         self.resting.resize(drawn.overlay.len(), 0);
@@ -1907,6 +1933,7 @@ fn run(
         readings: None,
         display: only_on.unwrap_or_else(primary_monitor_metrics),
         hovered: None,
+        pressed_target: None,
         system_lang: system_ui_language(),
         full_screen: None,
         started: Instant::now(),
