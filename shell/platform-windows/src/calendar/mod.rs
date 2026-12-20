@@ -1531,6 +1531,7 @@ impl CalendarApp {
         self.pill.set_reduced_motion(reduced);
         self.selection.set_reduced_motion(reduced);
         self.mini_selection.set_reduced_motion(reduced);
+        self.lights_anim.set_reduced_motion(reduced);
         for kind in ScrollKind::ALL {
             self.scrollers.get_mut(kind).set_reduced_motion(reduced);
         }
@@ -3891,8 +3892,8 @@ impl CalendarApp {
         }
     }
 
-    /// The wheel in the Alarms section: over the editor's time or sound it steps it; else it
-    /// scrolls the alarms.
+    /// The wheel in the Alarms section: over the editor's time it steps it; else it scrolls the
+    /// alarms.
     fn alarms_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
         if self.alarm_editor.is_some() {
             if let Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time))) = self.layout.hit(x, y) {
@@ -4071,11 +4072,8 @@ impl CalendarApp {
             match key {
                 vk::UP => changed = list.step_highlight(false),
                 vk::DOWN => changed = list.step_highlight(true),
-                vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
-                vk::END | vk::PAGE_DOWN => {
-                    let last = list.len().checked_sub(1);
-                    changed = list.highlight(last);
-                }
+                vk::HOME | vk::PAGE_UP => changed = list.step_to_edge(false),
+                vk::END | vk::PAGE_DOWN => changed = list.step_to_edge(true),
                 vk::ENTER | vk::SPACE => {
                     release = list
                         .highlighted()
@@ -4085,6 +4083,14 @@ impl CalendarApp {
                 _ => {}
             }
             if changed {
+                if let Some(list) = self.popup.as_ref()
+                    && list.id == CalendarPopup::Sound
+                    && let Some(index) = list.highlighted()
+                    && !cfg!(test)
+                {
+                    let sound = (index as u8 + 1).clamp(1, ALARM_SOUNDS);
+                    crate::alerts::preview(sound);
+                }
                 self.mark_popup();
             }
             self.apply_popup_release(release);
@@ -5520,6 +5526,10 @@ impl AppWindowHandler for CalendarApp {
             AppWindowEvent::SystemThemeChanged(dark) => {
                 self.state.os_dark = dark;
                 self.damage = Damage::Full;
+            }
+            AppWindowEvent::SystemMotionChanged(reduced) => {
+                self.system_reduce_motion = reduced;
+                self.sync_reduced_motion();
             }
             AppWindowEvent::MoveFinished => self.sample_wallpaper(window),
             AppWindowEvent::WallpaperChanged => {

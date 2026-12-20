@@ -154,6 +154,7 @@ pub struct ChromeAnimation {
     active_color_t: ChromeSpring,
     glare_angle: ChromeSpring,
     last_show_glyphs: bool,
+    reduced_motion: bool,
 }
 
 impl Default for ChromeAnimation {
@@ -191,7 +192,29 @@ impl ChromeAnimation {
             active_color_t: ChromeSpring::new(snap.active_color_t, 24.0, 0.90),
             glare_angle: ChromeSpring::new(snap.glare_angle, 22.0, 0.85),
             last_show_glyphs: state.show_glyphs(),
+            reduced_motion: false,
         }
+    }
+
+    /// Snaps all springs immediately to their targets when reduced motion is enabled.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.snap_to_targets();
+        }
+    }
+
+    /// Snaps every spring to its current target with zero velocity and no cascade delay.
+    pub fn snap_to_targets(&mut self) {
+        for i in 0..3 {
+            self.glyph_delay[i] = 0.0;
+            self.glyph_t[i].snap(self.glyph_t[i].target);
+            self.button_scale[i].snap(self.button_scale[i].target);
+            self.press_t[i].snap(self.press_t[i].target);
+            self.disabled_t[i].snap(self.disabled_t[i].target);
+        }
+        self.active_color_t.snap(self.active_color_t.target);
+        self.glare_angle.snap(self.glare_angle.target);
     }
 
     /// Updates spring targets from the latest `WindowChromeState`.
@@ -256,10 +279,16 @@ impl ChromeAnimation {
             _ => 0.0,
         };
         self.glare_angle.set_target(target_angle);
+        if self.reduced_motion {
+            self.snap_to_targets();
+        }
     }
 
     /// Returns `true` if any spring or cascade delay is still active.
     pub fn is_animating(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
         self.active_color_t.is_active()
             || self.glare_angle.is_active()
             || (0..3).any(|i| {
@@ -273,6 +302,10 @@ impl ChromeAnimation {
 
     /// Advances all chrome springs by `dt` seconds. Returns `true` if another frame is needed.
     pub fn step(&mut self, dt: f32) -> bool {
+        if self.reduced_motion {
+            self.snap_to_targets();
+            return false;
+        }
         let dt_eff = dt.clamp(0.001, 0.05);
         let mut moving = false;
 

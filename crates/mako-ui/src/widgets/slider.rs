@@ -29,6 +29,7 @@ pub struct SliderLook {
     pub morph: f32,
     pub stretch: f32,
     pub focused: bool,
+    pub hovered: bool,
     pub dimmed: bool,
     /// Number of equal intervals for inner tick dots (e.g., `8` draws 7 inner dots; `0` = none).
     pub ticks: u32,
@@ -236,6 +237,13 @@ pub fn draw_slider_track_and_knob(
     let radius = knob_h.min(knob_w) * 0.5;
     let liquid = look.morph.clamp(0.0, 1.0);
     let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
+    if !look.dimmed && look.hovered && liquid < 0.05 {
+        canvas.fill_rounded_rect(
+            RectF::new(knob.x - 1.5 * s, knob.y - 1.5 * s, knob.width + 3.0 * s, knob.height + 3.0 * s),
+            radius + 1.5 * s,
+            with_alpha(tokens.primary, 0.08),
+        );
+    }
     if !look.dimmed && look.focused {
         canvas.focus_ring(knob, radius, with_alpha(tokens.blue, 0.75), s);
     }

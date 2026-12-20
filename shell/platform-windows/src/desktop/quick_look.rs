@@ -596,6 +596,7 @@ struct QuickLook {
     /// Cached Open button bounds so `chrome_hit_test` only excludes the button, not half the bar.
     open_rect: Option<RectF>,
     appearance: Appearance,
+    system_reduce_motion: bool,
     last_tick: Instant,
     /// Counts the looks, so that a late answer is not shown.
     turn: u64,
@@ -649,7 +650,7 @@ impl QuickLook {
             self.at = (self.at as isize + by).rem_euclid(count) as usize;
             self.view = View::new(
                 entry_of(&self.paths[self.at]),
-                self.appearance.reduce_motion,
+                self.appearance.reduce_motion || self.system_reduce_motion,
             );
             self.look_at(0);
         }
@@ -661,11 +662,13 @@ impl QuickLook {
         {
             return Some(Button::Open);
         }
-        if let Some((prev, next)) = self.painter.page_buttons(&self.view, self.size) {
-            if prev.contains(x, y) {
+        if let Some((prev, next)) = self.painter.page_buttons(&self.view, self.size)
+            && let Seen::Page { page, pages, .. } = self.view.seen
+        {
+            if page > 0 && prev.contains(x, y) {
                 return Some(Button::PrevPage);
             }
-            if next.contains(x, y) {
+            if page + 1 < pages && next.contains(x, y) {
                 return Some(Button::NextPage);
             }
         }
@@ -780,7 +783,9 @@ impl AppWindowHandler for QuickLook {
         match event {
             AppWindowEvent::KeyDown { vk, mods } => match self.key(vk, mods.ctrl) {
                 Some(true) => return window.request_close(),
-                Some(false) => {}
+                Some(false) => {
+                    window.set_title(&self.view.entry.name);
+                }
                 None => return,
             },
             AppWindowEvent::Wheel { delta_y, .. } => {
@@ -892,6 +897,12 @@ impl AppWindowHandler for QuickLook {
                 self.painter.tokens = ThemeTokens::from_appearance(&self.appearance, dark);
                 window.set_dark_mode(self.appearance.interface.dark(dark));
             }
+            AppWindowEvent::SystemMotionChanged(reduced) => {
+                self.system_reduce_motion = reduced;
+                let effective = self.appearance.reduce_motion || reduced;
+                self.view.scroller.set_reduced_motion(effective);
+                self.chrome_anim.set_reduced_motion(effective);
+            }
             AppWindowEvent::CaptureLost => {
                 let had_press = self.view.pressed.take().is_some();
                 let had_chrome = self.chrome_state.on_pointer_leave();
@@ -932,7 +943,9 @@ pub(super) fn run(args: &[OsString]) -> bool {
         (work.width as f32 * 0.72) as u32,
         (work.height as f32 * 0.78) as u32,
     );
-    let mut view = View::new(entry_of(first), appearance.reduce_motion);
+    let system_reduce_motion = crate::app_kit::input::system_prefers_reduced_motion();
+    let effective_reduced = appearance.reduce_motion || system_reduce_motion;
+    let mut view = View::new(entry_of(first), effective_reduced);
     {
         // The window is as large as what it shows, so that is read first.
         let _com = ComStaGuard::init();
@@ -950,7 +963,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         ),
         min_size: (320, 200),
         dark_mode: appearance.interface.dark(os_dark),
-        enable_glass_backdrop: true,
+        enable_glass_backdrop: false,
         golden_gate_frame: true,
         accept_drops: false,
         auto_capture_on_lbutton: true,
@@ -966,7 +979,8 @@ pub(super) fn run(args: &[OsString]) -> bool {
     let (tell, found) = channel();
     let chrome_layout = compute_chrome_layout(width as f32, height as f32, scale);
     let chrome_state = WindowChromeState::new(QUICK_LOOK_CAPABILITIES);
-    let chrome_anim = ChromeAnimation::from_state(&chrome_state);
+    let mut chrome_anim = ChromeAnimation::from_state(&chrome_state);
+    chrome_anim.set_reduced_motion(effective_reduced);
     view.sync_scroll_bounds((width as usize, height as usize), scale);
     let mut app = QuickLook {
         at: 0,
@@ -983,6 +997,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         size: (width as usize, height as usize),
         open_rect: None,
         appearance,
+        system_reduce_motion,
         last_tick: Instant::now(),
         turn: 0,
         found,

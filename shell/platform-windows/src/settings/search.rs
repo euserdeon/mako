@@ -27,18 +27,7 @@ pub(super) struct SearchEntry {
 }
 
 fn page_icon(page: Page) -> (SidebarGlyph, u32) {
-    match page {
-        Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
-        Page::Defaults => (SidebarGlyph::Defaults, 0xFF_007AFF),
-        Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
-        Page::DesktopDock | Page::WindowButtons => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
-        Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
-        Page::Desktop => (SidebarGlyph::Desktop, 0xFF_34AADC),
-        Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
-        Page::Island => (SidebarGlyph::Island, 0xFF_1C1C1E),
-        Page::Spotlight => (SidebarGlyph::Spotlight, 0xFF_0A84FF),
-        Page::Wallpaper => (SidebarGlyph::Wallpaper, 0xFF_30B0C7),
-    }
+    super::layout::page_icon_spec(page)
 }
 
 struct IndexedItem {
@@ -146,6 +135,12 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::Reset),
         title: |t| t.reset,
         extras: &[|t| t.liquid_glass, |t| t.material],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::ToggleReduceMotion),
+        title: |t| t.reduce_motion,
+        extras: &[|t| t.motion, |t| t.reduce_motion_hint],
     },
     // Desktop & Dock
     IndexedItem {

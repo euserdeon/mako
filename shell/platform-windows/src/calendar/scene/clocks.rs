@@ -205,7 +205,7 @@ impl Scene {
 
     /// A section's picture, title and hint when it has nothing to list.
     #[allow(clippy::too_many_arguments)]
-    fn draw_empty(
+    pub(super) fn draw_empty(
         &mut self,
         canvas: &mut Canvas<'_>,
         section: Section,

@@ -242,6 +242,21 @@ pub fn draw_sidebar_material(
     );
 }
 
+/// Draws the unified Golden Gate keyboard focus ring around a sidebar row.
+pub fn draw_sidebar_focus_ring(
+    canvas: &mut Canvas<'_>,
+    row: RectF,
+    tokens: &ThemeTokens,
+    s: f32,
+) {
+    canvas.focus_ring(
+        row,
+        (CornerRadius::ROW_PILL * s).round(),
+        with_alpha(tokens.blue, 0.75),
+        s,
+    );
+}
+
 /// Draws the gliding hover and accent selection pills behind sidebar rows.
 pub fn draw_sidebar_pills(
     canvas: &mut Canvas<'_>,

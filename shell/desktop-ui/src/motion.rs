@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mako_ui::RectF;
-use mako_ui::motion::{DampedSpring, SpringSpec};
+use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
 
 use crate::grid::NodeKey;
 
@@ -26,15 +26,24 @@ pub(crate) struct Motion {
     /// Where each node lies, and on which display.
     laid: HashMap<NodeKey, (usize, Pose)>,
     moving: HashMap<NodeKey, [DampedSpring; 5]>,
+    reduced_motion: bool,
 }
 
 impl Motion {
+    pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.moving.clear();
+        }
+    }
+
     /// The nodes lie here from now on. Those that were on the same display glide there.
     pub(crate) fn lie(&mut self, nodes: Vec<(NodeKey, usize, Pose)>) {
         let was_laid = std::mem::take(&mut self.laid);
         let mut was_moving = std::mem::take(&mut self.moving);
         for (key, display, pose) in nodes {
-            if let Some((before, from)) = was_laid.get(&key)
+            if !self.reduced_motion
+                && let Some((before, from)) = was_laid.get(&key)
                 && *before == display
             {
                 let mut glides = was_moving.remove(&key).unwrap_or_else(|| from.map(glide));
@@ -58,10 +67,11 @@ impl Motion {
     /// `dt` seconds went by. Returns the displays something moved on.
     pub(crate) fn step(&mut self, dt: f32) -> BTreeSet<usize> {
         let dt = dt.clamp(0.0, LONGEST_STEP);
+        let motion = MotionPreference::from_reduced(self.reduced_motion);
         let displays = self.displays();
         self.moving.retain(|_, glides| {
             glides.iter_mut().for_each(|spring| {
-                spring.step(dt);
+                spring.step_with_motion(dt, motion);
             });
             glides.iter().any(DampedSpring::is_moving)
         });

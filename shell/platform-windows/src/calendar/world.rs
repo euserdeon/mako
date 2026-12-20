@@ -234,11 +234,11 @@ impl FloatingCard for PickerLayout {
 impl PickerLayout {
     /// Where the search field draws its text (matches `mako_ui::widgets::text_field::draw_search_field`).
     pub fn search_text(&self, s: f32) -> RectF {
-        let x = self.search.x + (24.0 * s).round();
-        let right = self
-            .search_clear
-            .map_or(self.search.right() - 8.0 * s, |clear| clear.x - 2.0 * s);
-        RectF::new(x, self.search.y, (right - x).max(4.0), self.search.height)
+        mako_ui::widgets::text_field::search_text_rect(
+            self.search,
+            self.search_clear.is_some(),
+            s,
+        )
     }
 
     pub fn row(&self, index: usize) -> Option<RectF> {

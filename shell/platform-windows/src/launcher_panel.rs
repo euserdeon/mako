@@ -2303,7 +2303,9 @@ impl GlassPanelController for LauncherPanel {
                 PanelAction::None
             }
             (LauncherContextTarget::Item { path: Some(path), .. }, LAUNCHER_CTX_REVEAL_EXPLORER) => {
-                reveal_path_in_explorer(std::path::Path::new(&path));
+                if !cfg!(test) {
+                    reveal_path_in_explorer(std::path::Path::new(&path));
+                }
                 PanelAction::Close(PanelOutcome::Closed)
             }
             (LauncherContextTarget::Clip { text }, LAUNCHER_CTX_COPY_TEXT) => {

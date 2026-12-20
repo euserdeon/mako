@@ -608,6 +608,49 @@ impl WindowSwitcherState {
         self.wide_lag <= 0.0 && self.pour_tall.is_settled() && self.pour_wide.is_settled()
     }
 
+    /// Snaps every spring and caption transition immediately to its target (for reduced motion).
+    pub fn snap_to_targets(&mut self) -> bool {
+        if self.phase == SwitcherPhase::Hidden {
+            return false;
+        }
+        let prev_phase = self.phase;
+        let prev_morph = self.morph.value;
+        let prev_drop = self.drop_slots();
+        let prev_scroll = self.scroll_slot.value;
+        let prev_pour = (self.pour_tall.value, self.pour_wide.value);
+        let prev_caption = self.caption_fade;
+
+        self.morph.snap(self.morph.target);
+        self.pour_tall.snap(self.pour_tall.target);
+        self.pour_wide.snap(self.pour_wide.target);
+        self.wide_lag = 0.0;
+        self.drop_lead.snap(self.drop_lead.target);
+        self.drop_tail.snap(self.drop_tail.target);
+        self.scroll_slot.snap(self.scroll_slot.target);
+        match self.phase {
+            SwitcherPhase::Opening => self.phase = SwitcherPhase::Active,
+            SwitcherPhase::Closing => self.hide_now(),
+            SwitcherPhase::Active | SwitcherPhase::Hidden => {}
+        }
+        if self.phase != SwitcherPhase::Hidden {
+            match self.wanted_caption().map(str::to_owned) {
+                Some(name) => {
+                    self.caption = name;
+                    self.caption_fade = 1.0;
+                }
+                None => self.caption_fade = 0.0,
+            }
+        }
+        prev_phase != self.phase
+            || self.caption_fade != prev_caption
+            || (self.morph.value - prev_morph).abs() > 1e-4
+            || (self.pour_tall.value - prev_pour.0).abs() > 1e-4
+            || (self.pour_wide.value - prev_pour.1).abs() > 1e-4
+            || (self.drop_lead.value - prev_drop.0).abs() > 1e-4
+            || (self.drop_tail.value - prev_drop.1).abs() > 1e-4
+            || (self.scroll_slot.value - prev_scroll).abs() > 1e-4
+    }
+
     /// Advances all springs by `dt` seconds. Returns `true` if a frame should be presented.
     pub fn step(&mut self, dt: f32) -> bool {
         if self.phase == SwitcherPhase::Hidden || !dt.is_finite() || dt <= 0.0 {

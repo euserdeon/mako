@@ -15,7 +15,7 @@ use shell_core::{
     DockTheme, ScreenRect, TileAction, TileHistory, WindowId, compute_cross_monitor_rect,
     compute_tile_rect,
 };
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
@@ -643,12 +643,17 @@ fn run_preview_overlay(
         };
 
         let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             let _ = unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageW(&msg) };
         }
         let wait_handle = frames.as_ref().and_then(|timer| timer.arm(period));
-        let handles: Vec<HANDLE> = wait_handle.into_iter().collect();
+        let handle_buf = [wait_handle.unwrap_or_default()];
+        let handles = if wait_handle.is_some() {
+            &handle_buf[..]
+        } else {
+            &[]
+        };
         let timeout = if handles.is_empty() {
             period.as_millis().max(1) as u32
         } else {
@@ -656,7 +661,7 @@ fn run_preview_overlay(
         };
         // SAFETY: Paces the snap preview to the display refresh period without busy-sleeping.
         unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(Some(handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
     }
 

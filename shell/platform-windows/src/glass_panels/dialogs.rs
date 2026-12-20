@@ -8,6 +8,8 @@ pub(super) struct AboutMakoPanel {
     pub(super) info: SystemInfoSnapshot,
     pub(super) lang: Language,
     pub(super) close_btn: UiRect,
+    pub(super) pressed: bool,
+    pub(super) focused: bool,
 }
 
 impl GlassPanelController for AboutMakoPanel {
@@ -82,7 +84,14 @@ impl GlassPanelController for AboutMakoPanel {
             30.0 * s,
         );
         let hov = c.over(hover_pt, self.close_btn);
-        c.draw_card(self.close_btn, 9.0 * s, hov);
+        let prs = self.pressed;
+        c.draw_card(self.close_btn, 9.0 * s, hov || prs);
+        if prs {
+            c.fill_rounded_rect(self.close_btn, 9.0 * s, c.hover_rgb(), 0.14);
+        }
+        if self.focused {
+            c.draw_focus_ring(self.close_btn, 9.0 * s);
+        }
         c.draw_text(
             str_tbl.close_btn,
             self.close_btn,
@@ -95,13 +104,33 @@ impl GlassPanelController for AboutMakoPanel {
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
         if self.close_btn.contains(lx, ly) {
-            return PanelAction::Close(PanelOutcome::Closed);
+            self.pressed = true;
+            self.focused = true;
+            return PanelAction::Redraw;
         }
         PanelAction::None
     }
 
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.pressed {
+            self.pressed = false;
+            if self.close_btn.contains(lx, ly) {
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
+            return PanelAction::Redraw;
+        }
+        PanelAction::None
+    }
+
+    fn on_drag_end(&mut self) {
+        self.pressed = false;
+    }
+
     fn on_key(&mut self, vk: u16) -> PanelAction {
-        if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+        if vk == VK_TAB.0 {
+            self.focused = true;
+            PanelAction::Redraw
+        } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 || vk == VK_SPACE.0 {
             PanelAction::Close(PanelOutcome::Closed)
         } else {
             PanelAction::None
@@ -121,6 +150,8 @@ pub fn show_about_mako_dialog(
         info,
         lang,
         close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        pressed: false,
+        focused: false,
     };
     let _ = run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
@@ -146,6 +177,8 @@ pub(super) struct InfoCardPanel {
     pub(super) lines: Vec<(String, String)>,
     pub(super) close_label: String,
     pub(super) close_btn: UiRect,
+    pub(super) pressed: bool,
+    pub(super) focused: bool,
 }
 
 impl GlassPanelController for InfoCardPanel {
@@ -205,7 +238,14 @@ impl GlassPanelController for InfoCardPanel {
             30.0 * s,
         );
         let hov = c.over(hover_pt, self.close_btn);
-        c.draw_card(self.close_btn, 9.0 * s, hov);
+        let prs = self.pressed;
+        c.draw_card(self.close_btn, 9.0 * s, hov || prs);
+        if prs {
+            c.fill_rounded_rect(self.close_btn, 9.0 * s, c.hover_rgb(), 0.14);
+        }
+        if self.focused {
+            c.draw_focus_ring(self.close_btn, 9.0 * s);
+        }
         c.draw_text(
             &self.close_label,
             self.close_btn,
@@ -218,13 +258,33 @@ impl GlassPanelController for InfoCardPanel {
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
         if self.close_btn.contains(lx, ly) {
-            return PanelAction::Close(PanelOutcome::Closed);
+            self.pressed = true;
+            self.focused = true;
+            return PanelAction::Redraw;
         }
         PanelAction::None
     }
 
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.pressed {
+            self.pressed = false;
+            if self.close_btn.contains(lx, ly) {
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
+            return PanelAction::Redraw;
+        }
+        PanelAction::None
+    }
+
+    fn on_drag_end(&mut self) {
+        self.pressed = false;
+    }
+
     fn on_key(&mut self, vk: u16) -> PanelAction {
-        if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+        if vk == VK_TAB.0 {
+            self.focused = true;
+            PanelAction::Redraw
+        } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 || vk == VK_SPACE.0 {
             PanelAction::Close(PanelOutcome::Closed)
         } else {
             PanelAction::None
@@ -246,6 +306,8 @@ pub fn show_info_card_dialog(
         lines,
         close_label: ui_strings(lang).close_btn.to_string(),
         close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        pressed: false,
+        focused: false,
     };
     let _ = run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
@@ -596,6 +658,9 @@ impl GlassPanelController for ForceQuitPanel {
 
         let list_box = UiRect::new(pad, pad + 50.0 * s, inner_w, 206.0 * s);
         c.draw_card(list_box, 12.0 * s, false);
+        if self.focus == ForceQuitFocus::List {
+            c.draw_focus_ring(list_box, 12.0 * s);
+        }
 
         self.clamp_scroll();
         self.row_rects.clear();

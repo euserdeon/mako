@@ -2,8 +2,13 @@
 //! for macOS-style grayscale antialiasing in `finder-render`.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use shell_ports::{FontSourcePort, SystemFonts};
+
+static REGULAR_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+static SEMIBOLD_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+static MONO_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32FontSource;
@@ -31,15 +36,22 @@ impl Win32FontSource {
 
 impl FontSourcePort for Win32FontSource {
     fn load_ui_fonts(&self) -> SystemFonts {
-        let dir = Self::fonts_dir();
-        let regular = Self::read_first_available(
-            &dir,
-            &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"],
-        );
-        let semibold = Self::read_first_available(
-            &dir,
-            &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"],
-        );
+        let regular = REGULAR_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(
+                    &Self::fonts_dir(),
+                    &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"],
+                )
+            })
+            .clone();
+        let semibold = SEMIBOLD_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(
+                    &Self::fonts_dir(),
+                    &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"],
+                )
+            })
+            .clone();
         // Defer monospace font loading until the user opens a Quick Look text preview.
         SystemFonts {
             regular,
@@ -50,10 +62,13 @@ impl FontSourcePort for Win32FontSource {
     }
 
     fn load_mono_font(&self) -> Vec<u8> {
-        let dir = Self::fonts_dir();
-        Self::read_first_available(
-            &dir,
-            &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
-        )
+        MONO_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(
+                    &Self::fonts_dir(),
+                    &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
+                )
+            })
+            .clone()
     }
 }

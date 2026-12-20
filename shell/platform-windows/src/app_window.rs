@@ -479,6 +479,8 @@ pub enum AppWindowEvent {
     FocusChanged(bool),
     /// Windows switched between light and dark app mode.
     SystemThemeChanged(bool),
+    /// Windows switched its client-area animation preference (`SPI_SETCLIENTAREAANIMATION`).
+    SystemMotionChanged(bool),
     /// The desktop wallpaper changed.
     WallpaperChanged,
     /// The user finished moving or resizing the window.
@@ -558,6 +560,7 @@ pub struct MakoAppWindow {
     tracking_leave: bool,
     show_on_loop_start: bool,
     last_system_dark_mode: bool,
+    last_system_reduce_motion: bool,
     _ole: Option<OleInitGuard>,
 }
 
@@ -693,6 +696,7 @@ impl MakoAppWindow {
             tracking_leave: false,
             show_on_loop_start: show,
             last_system_dark_mode: windows_apps_use_dark_theme(),
+            last_system_reduce_motion: crate::app_kit::input::system_prefers_reduced_motion(),
             _ole: ole,
         };
         win.set_dark_mode(config.dark_mode);
@@ -965,10 +969,6 @@ impl MakoAppWindow {
                 RELEASING_CAPTURE.set(false);
             }
         }
-    }
-
-    pub fn release_capture(&self) {
-        self.release_pointer();
     }
 
     pub fn request_close(&self) {
@@ -1249,9 +1249,14 @@ unsafe extern "system" fn app_wnd_proc(
             let _ = unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) };
             return LRESULT(0);
         }
-        if msg == WM_SETTINGCHANGE && is_immersive_color_or_null(lparam) {
-            // SAFETY: `lparam` pointer is transient; re-post `(0, 0)` safely.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+        if msg == WM_SETTINGCHANGE
+            && (is_immersive_color_or_null(lparam)
+                || wparam.0
+                    == windows::Win32::UI::WindowsAndMessaging::SPI_SETCLIENTAREAANIMATION.0
+                        as usize)
+        {
+            // SAFETY: `lparam` pointer is transient; re-post with `(wparam, 0)` safely.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, wparam, LPARAM(0)) };
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1402,6 +1407,17 @@ unsafe extern "system" fn app_wnd_proc(
             {
                 ctx.handler
                     .on_event(ctx.window, AppWindowEvent::WallpaperChanged);
+            }
+            if wparam.0
+                == windows::Win32::UI::WindowsAndMessaging::SPI_SETCLIENTAREAANIMATION.0 as usize
+                || lparam.0 == 0
+            {
+                let reduced = crate::app_kit::input::system_prefers_reduced_motion();
+                if reduced != ctx.window.last_system_reduce_motion {
+                    ctx.window.last_system_reduce_motion = reduced;
+                    ctx.handler
+                        .on_event(ctx.window, AppWindowEvent::SystemMotionChanged(reduced));
+                }
             }
             if is_immersive_color_or_null(lparam) {
                 let dark = windows_apps_use_dark_theme();

@@ -731,6 +731,7 @@ fn banner_look(look: &AlertLook, dark: bool, plain: bool) -> BannerLook {
     BannerLook {
         dark,
         accent,
+        glass: look.appearance.glass,
         paints_glass: plain,
     }
 }
@@ -1272,13 +1273,23 @@ impl Service {
         let Some(text) = self.text.as_mut() else {
             return;
         };
+        let reduced = self.look.appearance.reduce_motion
+            || crate::app_kit::input::system_prefers_reduced_motion();
         for banner in &mut self.banners {
             let sliding = !banner.slide.settled();
             if sliding {
-                banner.slide.step(dt);
+                if reduced {
+                    banner.slide.finish();
+                } else {
+                    banner.slide.step(dt);
+                }
             }
             if !banner.glide.settled() {
-                banner.glide.step(dt);
+                if reduced {
+                    banner.glide.finish();
+                } else {
+                    banner.glide.step(dt);
+                }
                 banner.move_to(banner.glide.at);
             }
             if (sliding || banner.dirty)
@@ -1415,6 +1426,7 @@ mod tests {
                 let look = BannerLook {
                     dark: theme.mode.is_dark(),
                     accent: 0xFF_0A84FF,
+                    glass: shell_core::GlassProfile::default(),
                     paints_glass: false,
                 };
                 let mut overlay = vec![0u32; (w * h) as usize];

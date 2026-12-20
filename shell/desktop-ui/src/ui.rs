@@ -278,6 +278,10 @@ impl DesktopUi {
         GridMetrics::new(&self.prefs)
     }
 
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.motion.set_reduced_motion(reduced);
+    }
+
     // What the desktop holds.
 
     /// Returns whether the places are to be saved, as an effect.

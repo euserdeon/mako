@@ -279,6 +279,8 @@ pub(super) enum Control {
     Slider(SliderId),
     ToggleAnimations,
     ToggleTopScale,
+    /// Appearance → `Reduce motion`.
+    ToggleReduceMotion,
     /// Desktop & Dock → `Volume & brightness HUD`.
     ToggleSystemHud,
     /// Desktop & Dock → `Now Playing HUD`.
@@ -451,6 +453,7 @@ impl Control {
             Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
             Self::GeneralRunAsAdmin => (general.run_as_admin, !general.may_be_admin),
             Self::ToggleAnimations => (anims.enabled, false),
+            Self::ToggleReduceMotion => (appearance.reduce_motion, false),
             Self::MenuBarShow => (bar.enabled, false),
             // Only a bar that shows its battery can print the percentage beside it.
             Self::MenuBarBatteryPercentage => (
@@ -557,6 +560,7 @@ pub(super) enum CardKind {
     Theme,
     GlassOptions,
     Material,
+    Motion,
     Dock,
     Windows,
     WindowButtons,
@@ -875,6 +879,19 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
         absent(|t| t.sound, SidebarGlyph::Sound, 0xFF_FF3B30),
     ],
 ];
+
+pub(super) fn page_icon_spec(page: Page) -> (SidebarGlyph, u32) {
+    let lookup = match page {
+        Page::WindowButtons => Page::DesktopDock,
+        other => other,
+    };
+    SIDEBAR_GROUPS
+        .iter()
+        .flat_map(|g| g.iter())
+        .find(|entry| entry.page == Some(lookup))
+        .map(|entry| (entry.glyph, entry.color))
+        .unwrap_or((SidebarGlyph::General, 0xFF_8E8E93))
+}
 
 impl Layout {
     pub fn new(
@@ -1200,6 +1217,24 @@ impl Layout {
             cards.push((
                 CardKind::Material,
                 RectF::new(content_x, material_top, card_w, y - material_top),
+            ));
+
+            y += 16.0;
+            sections.push((t.motion, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let motion_top = y;
+            toggles.push(ToggleRow {
+                control: Control::ToggleReduceMotion,
+                label: t.reduce_motion,
+                subtitle: t.reduce_motion_hint,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                divider: false,
+                enabled: true,
+            });
+            y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE + 4.0;
+            cards.push((
+                CardKind::Motion,
+                RectF::new(content_x, motion_top, card_w, y - motion_top),
             ));
 
             y
@@ -2491,34 +2526,13 @@ impl Layout {
     /// Circular `×` clear button inside the right edge of the sidebar search capsule
     /// (matches [`mako_ui::widgets::text_field::draw_search_field`]).
     pub fn search_clear_rect(&self) -> RectF {
-        let s = self.scale;
-        let side = (self.search.height - 6.0 * s)
-            .clamp(14.0 * s, 20.0 * s)
-            .round();
-        RectF::new(
-            (self.search.right() - side - 4.0 * s).round(),
-            (self.search.center_y() - side * 0.5).round(),
-            side,
-            side,
-        )
+        mako_ui::widgets::text_field::search_clear_rect(self.search, self.scale)
     }
 
     /// Editable text rectangle inside the sidebar search capsule
     /// (matches [`mako_ui::widgets::text_field::draw_search_field`]).
     pub fn search_text_rect(&self, has_query: bool) -> RectF {
-        let s = self.scale;
-        let text_left = self.search.x + (24.0 * s).round();
-        let text_right = if has_query {
-            self.search_clear_rect().x - 2.0 * s
-        } else {
-            self.search.right() - 8.0 * s
-        };
-        RectF::new(
-            text_left,
-            self.search.y,
-            (text_right - text_left).max(4.0),
-            self.search.height,
-        )
+        mako_ui::widgets::text_field::search_text_rect(self.search, has_query, self.scale)
     }
 
     /// Bounding rectangle for the `index`-th search result row inside the sidebar, or `None` if
@@ -2824,9 +2838,11 @@ mod tests {
             assert_eq!(layout.presets.len(), 5);
             assert_eq!(layout.sliders.len(), 8);
             assert_eq!(layout.colors.len(), 2);
-            // The window animation switches live in Desktop & Dock now.
-            assert!(layout.toggles.is_empty() && layout.popups.is_empty());
-            assert_eq!(layout.controls.len(), 39);
+            // The window animation switches live in Desktop & Dock now; Motion has Reduce motion.
+            assert_eq!(layout.toggles.len(), 1);
+            assert_eq!(layout.toggles[0].control, Control::ToggleReduceMotion);
+            assert!(layout.popups.is_empty());
+            assert_eq!(layout.controls.len(), 40);
         }
     }
 

@@ -162,34 +162,34 @@ impl<'a> TrayPanel<'a> {
         rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        let s = c.scale;
-        let cx = r.cx();
-        let cy = r.cy();
-        if pinned {
-            // Solid accent-tinted diamond/pin badge when pinned to the top menu bar.
-            c.fill_circle(cx, cy, 4.2 * s, rgb, alpha);
-            c.fill_circle(cx, cy, 1.8 * s, (255, 255, 255), 0.95);
+        let icon = if pinned {
+            mako_ui::cupertino::PIN
         } else {
-            // Crisp hollow ring when unpinned.
-            c.stroke_circle(cx, cy, 4.0 * s, rgb, alpha);
-        }
+            mako_ui::cupertino::PIN_SLASH
+        };
+        c.draw_symbol(icon, r.cx(), r.cy(), 13.0 * c.scale, rgb, alpha);
     }
 
     pub(super) fn draw_dots_glyph(c: &mut PanelCanvas<'_>, r: UiRect, rgb: (u8, u8, u8), alpha: f32) {
-        let s = c.scale;
-        let cy = r.cy();
-        let dot_r = 1.25 * s;
-        for dx in [-4.0, 0.0, 4.0] {
-            c.fill_circle(r.cx() + dx * s, cy, dot_r, rgb, alpha);
-        }
+        c.draw_symbol(
+            mako_ui::cupertino::ELLIPSIS_CIRCLE,
+            r.cx(),
+            r.cy(),
+            14.0 * c.scale,
+            rgb,
+            alpha,
+        );
     }
 
     pub(super) fn draw_refresh_glyph(c: &mut PanelCanvas<'_>, r: UiRect, rgb: (u8, u8, u8), alpha: f32) {
-        let s = c.scale;
-        let cx = r.cx();
-        let cy = r.cy();
-        c.stroke_circle(cx, cy, 4.8 * s, rgb, alpha);
-        c.fill_circle(cx + 3.4 * s, cy - 3.4 * s, 1.5 * s, rgb, alpha);
+        c.draw_symbol(
+            mako_ui::cupertino::ARROW_CLOCKWISE,
+            r.cx(),
+            r.cy(),
+            13.0 * c.scale,
+            rgb,
+            alpha,
+        );
     }
 }
 
@@ -562,7 +562,14 @@ impl GlassPanelController for TrayPanel<'_> {
         self.scroll_target = (self.scroll_target
             - delta_lines * Self::ROW_H_DIP * self.scale * 0.55)
             .clamp(0.0, max_s);
-        (self.scroll_target - prev).abs() > 0.25
+        let shift = prev - self.scroll_target;
+        if shift.abs() > 0.25 {
+            self.pill_target_y += shift;
+            self.pill_y += shift;
+            true
+        } else {
+            false
+        }
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
@@ -616,7 +623,7 @@ impl GlassPanelController for TrayPanel<'_> {
         {
             return self.invoke_row(idx, TrayAction::Primary);
         }
-        let shift_down = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        let shift_down = current_ui_modifiers().shift;
         if (vk == VK_APPS.0 || (vk == VK_F10.0 && shift_down))
             && let Some(idx) = self.focused
         {

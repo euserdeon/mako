@@ -860,9 +860,9 @@ fn paint_field(canvas: &mut Canvas<'_>, ui: &mut DesktopUi, field: RectF, look: 
     };
     let rect = snap_rect(scaled(field, scale));
     let (paper, ink, marked) = if look.dark {
-        (0xFF_1E1E1E, 0xFF_FFFFFF, 0xFF_3F638B)
+        (0xFF_1E1E1E, 0xFF_FFFFFF, with_alpha(look.accent, 0.45))
     } else {
-        (0xFF_FFFFFF, 0xFF_000000, 0xFF_B3D7FF)
+        (0xFF_FFFFFF, 0xFF_000000, with_alpha(look.accent, 0.30))
     };
     let ring = 3.0 * scale;
     canvas.fill_rounded_rect(

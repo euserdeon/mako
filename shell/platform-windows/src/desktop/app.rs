@@ -525,6 +525,10 @@ impl App {
                 // The space the bars leave, the theme: both come as this one message.
                 self.set_timer(TIMER_DISPLAYS, 120);
                 self.read_theme();
+                self.ui.set_reduced_motion(
+                    self.appearance.reduce_motion
+                        || crate::app_kit::input::system_prefers_reduced_motion(),
+                );
                 // And another wallpaper, which the glass of the menus shows.
                 if let Some(Some(capture)) = self.menu_capture.as_ref().and_then(|made| made.get()) {
                     capture.request_wallpaper_refresh();
@@ -700,6 +704,9 @@ impl App {
                 let spoke = set_active_language(language);
                 self.appearance = appearance;
                 self.look = Look::new(&appearance, self.os_dark);
+                self.ui.set_reduced_motion(
+                    appearance.reduce_motion || crate::app_kit::input::system_prefers_reduced_motion(),
+                );
                 self.ui.draw_all();
                 let effects = self.ui.set_prefs(appearance.desktop);
                 self.follow(effects);
@@ -1378,13 +1385,17 @@ pub fn run_desktop_app() -> Result<(), PortError> {
     let gpu = DCompContext::new().map(std::sync::Arc::new);
     // What the driver makes of the glass it keeps, and the first menu would wait for that.
     crate::glass_menu::prewarm_shader();
+    let mut ui = DesktopUi::new(
+        TextEngine::from_system_fonts(&fonts),
+        appearance.desktop,
+        places,
+        today(),
+    );
+    ui.set_reduced_motion(
+        appearance.reduce_motion || crate::app_kit::input::system_prefers_reduced_motion(),
+    );
     let app = App {
-        ui: DesktopUi::new(
-            TextEngine::from_system_fonts(&fonts),
-            appearance.desktop,
-            places,
-            today(),
-        ),
+        ui,
         scene: Scene::new(),
         look: Look::new(&appearance, os_dark),
         appearance,
