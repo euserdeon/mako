@@ -1433,6 +1433,7 @@ mod windows_finder {
             window: &mut MakoAppWindow,
         ) {
             let dark_changed = self.controller.model.apply_appearance(appearance, os_dark);
+            self.controller.set_reduced_motion(appearance.reduce_motion);
             if dark_changed {
                 let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
                 window.set_dark_mode(dark);
