@@ -1821,3 +1821,101 @@ use super::tray::*;
         ));
         assert!(panel.query.cursor() < before);
     }
+
+    #[test]
+    fn battery_panel_supports_release_to_confirm_and_keyboard_navigation() {
+        let status = BatteryStatus {
+            power_mode: PowerMode::Balanced,
+            ..BatteryStatus::default()
+        };
+        let mut panel = BatteryPanel::new(status, Language::EnUs);
+        let _ = drawn_with_pointer(&mut panel, None);
+
+        // Before Tab focus is visible, Left/Right stay unhandled so top-bar scrub works.
+        assert!(matches!(panel.on_key(VK_RIGHT.0), PanelAction::None));
+
+        // Tab makes focus visible on Balanced (idx 1); Right moves to HighPerformance; Space applies.
+        assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
+        assert!(panel.keyboard_focus_visible);
+        assert_eq!(panel.focused, 1);
+        assert!(matches!(panel.on_key(VK_RIGHT.0), PanelAction::Redraw));
+        assert_eq!(panel.focused, 2);
+        let _ = drawn_with_pointer(&mut panel, None);
+        assert!(matches!(panel.on_key(VK_SPACE.0), PanelAction::Redraw));
+        assert_eq!(panel.status.power_mode, PowerMode::HighPerformance);
+
+        // Press on PowerSaver, drag off to Balanced, release: must cancel cleanly.
+        let r0 = panel.mode_rects[0].0;
+        let r1 = panel.mode_rects[1].0;
+        assert!(matches!(panel.on_click(r0.cx(), r0.cy()), PanelAction::Redraw));
+        assert_eq!(panel.status.power_mode, PowerMode::HighPerformance);
+        assert!(matches!(panel.on_release(r1.cx(), r1.cy()), PanelAction::Redraw));
+        assert_eq!(panel.status.power_mode, PowerMode::HighPerformance);
+
+        // Press & release on PowerSaver applies PowerSaver.
+        assert!(matches!(panel.on_click(r0.cx(), r0.cy()), PanelAction::Redraw));
+        assert!(matches!(panel.on_release(r0.cx(), r0.cy()), PanelAction::Redraw));
+        assert_eq!(panel.status.power_mode, PowerMode::PowerSaver);
+        assert!(!panel.is_animating());
+    }
+
+    #[test]
+    fn network_panel_supports_release_to_confirm_and_keyboard_navigation() {
+        let status = NetworkStatus {
+            wifi_supported: true,
+            wifi_enabled: true,
+            kind: NetworkKind::Wifi {
+                ssid: "MakoLab".into(),
+                signal_pct: 92,
+            },
+            available_networks: vec![
+                shell_core::WifiNetwork {
+                    ssid: "MakoLab".into(),
+                    signal_pct: 92,
+                    secured: true,
+                    connected: true,
+                },
+                shell_core::WifiNetwork {
+                    ssid: "GuestNet".into(),
+                    signal_pct: 64,
+                    secured: false,
+                    connected: false,
+                },
+            ],
+        };
+        let mut panel = NetworkPanel::new(status, Language::EnUs);
+        let _ = drawn_with_pointer(&mut panel, None);
+
+        // Press on toggle and drag off cancels without flipping Wi-Fi.
+        let sw = panel.toggle_rect;
+        let srect = panel.settings_rect;
+        assert!(matches!(panel.on_click(sw.cx(), sw.cy()), PanelAction::Redraw));
+        assert!(panel.status.wifi_enabled);
+        assert!(matches!(panel.on_release(srect.cx(), srect.cy()), PanelAction::Redraw));
+        assert!(panel.status.wifi_enabled);
+
+        // Press & release on toggle flips Wi-Fi.
+        assert!(matches!(panel.on_click(sw.cx(), sw.cy()), PanelAction::Redraw));
+        assert!(matches!(panel.on_release(sw.cx(), sw.cy()), PanelAction::Redraw));
+        assert!(!panel.status.wifi_enabled);
+
+        // Keyboard Tab/Down cycles Toggle -> Network(0) -> Network(1) -> Settings.
+        assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
+        assert_eq!(panel.focused, Some(NetworkControl::Toggle));
+        assert!(matches!(panel.on_key(VK_SPACE.0), PanelAction::Redraw));
+        assert!(panel.status.wifi_enabled);
+
+        assert!(matches!(panel.on_key(VK_DOWN.0), PanelAction::Redraw));
+        assert_eq!(panel.focused, Some(NetworkControl::Network(0)));
+        let _ = drawn_with_pointer(&mut panel, None);
+
+        assert!(matches!(panel.on_key(VK_DOWN.0), PanelAction::Redraw));
+        assert_eq!(panel.focused, Some(NetworkControl::Network(1)));
+        assert!(matches!(panel.on_key(VK_DOWN.0), PanelAction::Redraw));
+        assert_eq!(panel.focused, Some(NetworkControl::Settings));
+        assert!(matches!(
+            panel.on_key(VK_RETURN.0),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
+        assert!(!panel.is_animating());
+    }

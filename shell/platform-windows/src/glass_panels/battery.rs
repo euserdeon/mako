@@ -8,10 +8,18 @@ pub(super) struct BatteryPanel {
     pub(super) status: BatteryStatus,
     pub(super) lang: Language,
     pub(super) mode_rects: [(UiRect, PowerMode); 3],
+    pub(super) focused: usize,
+    pub(super) keyboard_focus_visible: bool,
+    pub(super) pressed: Option<usize>,
 }
 
 impl BatteryPanel {
     pub(super) fn new(status: BatteryStatus, lang: Language) -> Self {
+        let focused = match status.power_mode {
+            PowerMode::PowerSaver => 0,
+            PowerMode::Balanced => 1,
+            PowerMode::HighPerformance => 2,
+        };
         Self {
             status,
             lang,
@@ -20,7 +28,26 @@ impl BatteryPanel {
                 (UiRect::new(0.0, 0.0, 0.0, 0.0), PowerMode::Balanced),
                 (UiRect::new(0.0, 0.0, 0.0, 0.0), PowerMode::HighPerformance),
             ],
+            focused,
+            keyboard_focus_visible: false,
+            pressed: None,
         }
+    }
+
+    fn hit_mode(&self, lx: f32, ly: f32) -> Option<usize> {
+        self.mode_rects
+            .iter()
+            .position(|(rect, _)| rect.contains(lx, ly))
+    }
+
+    fn apply_mode(&mut self, idx: usize) -> PanelAction {
+        let mode = self.mode_rects[idx].1;
+        self.focused = idx;
+        self.status.power_mode = mode;
+        if !cfg!(test) {
+            set_power_mode(mode);
+        }
+        PanelAction::Redraw
     }
 }
 
@@ -130,8 +157,9 @@ impl GlassPanelController for BatteryPanel {
             self.mode_rects[idx] = (r, *mode);
             let active = self.status.power_mode == *mode;
             let hovered = c.over(hover_pt, r);
+            let is_pressed = self.pressed == Some(idx);
             if active {
-                c.fill_rounded_rect(r, 9.0 * s, c.accent_rgb(), 0.92);
+                c.fill_rounded_rect(r, 9.0 * s, c.accent_rgb(), if is_pressed { 1.0 } else { 0.92 });
                 c.draw_text(
                     label,
                     r,
@@ -141,7 +169,10 @@ impl GlassPanelController for BatteryPanel {
                     0.98,
                 );
             } else {
-                c.draw_card(r, 9.0 * s, hovered);
+                c.draw_card(r, 9.0 * s, hovered || is_pressed);
+                if is_pressed {
+                    c.fill_rounded_rect(r, 9.0 * s, c.hover_rgb(), c.hover_alpha() * 0.9);
+                }
                 c.draw_text(
                     label,
                     r,
@@ -151,15 +182,59 @@ impl GlassPanelController for BatteryPanel {
                     0.94,
                 );
             }
+            if self.keyboard_focus_visible && self.focused == idx {
+                c.draw_focus_ring(r, 9.0 * s);
+            }
         }
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        for (rect, mode) in self.mode_rects {
-            if rect.contains(lx, ly) {
-                self.status.power_mode = mode;
-                set_power_mode(mode);
+        self.keyboard_focus_visible = false;
+        self.pressed = self.hit_mode(lx, ly);
+        if self.pressed.is_some() {
+            PanelAction::Redraw
+        } else {
+            PanelAction::None
+        }
+    }
+
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        if self.hit_mode(lx, ly) == Some(pressed) {
+            self.apply_mode(pressed)
+        } else {
+            PanelAction::Redraw
+        }
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if vk == VK_TAB.0 {
+            let shift = current_ui_modifiers().shift;
+            if !self.keyboard_focus_visible {
+                self.keyboard_focus_visible = true;
+            } else if shift {
+                self.focused = (self.focused + 2) % 3;
+            } else {
+                self.focused = (self.focused + 1) % 3;
+            }
+            return PanelAction::Redraw;
+        }
+        if self.keyboard_focus_visible {
+            if vk == VK_LEFT.0 {
+                self.focused = (self.focused + 2) % 3;
                 return PanelAction::Redraw;
+            }
+            if vk == VK_RIGHT.0 {
+                self.focused = (self.focused + 1) % 3;
+                return PanelAction::Redraw;
+            }
+            if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                return self.apply_mode(self.focused);
             }
         }
         PanelAction::None

@@ -4,12 +4,22 @@ use super::*;
 // 2. Wi-Fi / Network Panel
 // ===========================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NetworkControl {
+    Toggle,
+    Network(usize),
+    Settings,
+}
+
 pub(super) struct NetworkPanel {
     pub(super) status: NetworkStatus,
     pub(super) lang: Language,
     pub(super) toggle_rect: UiRect,
     pub(super) net_rects: Vec<(UiRect, String)>,
     pub(super) settings_rect: UiRect,
+    pub(super) focused: Option<NetworkControl>,
+    pub(super) keyboard_focus_visible: bool,
+    pub(super) pressed: Option<NetworkControl>,
 }
 
 impl NetworkPanel {
@@ -20,6 +30,79 @@ impl NetworkPanel {
             toggle_rect: UiRect::new(0.0, 0.0, 0.0, 0.0),
             net_rects: Vec::new(),
             settings_rect: UiRect::new(0.0, 0.0, 0.0, 0.0),
+            focused: None,
+            keyboard_focus_visible: false,
+            pressed: None,
+        }
+    }
+
+    fn focus_order(&self) -> Vec<NetworkControl> {
+        if !self.status.wifi_supported {
+            return vec![NetworkControl::Settings];
+        }
+        let mut order = Vec::with_capacity(self.status.available_networks.len().min(6) + 2);
+        order.push(NetworkControl::Toggle);
+        for i in 0..self.status.available_networks.len().min(6) {
+            order.push(NetworkControl::Network(i));
+        }
+        order.push(NetworkControl::Settings);
+        order
+    }
+
+    fn hit_control(&self, lx: f32, ly: f32) -> Option<NetworkControl> {
+        if self.toggle_rect.w > 0.0 && self.toggle_rect.contains(lx, ly) {
+            return Some(NetworkControl::Toggle);
+        }
+        for (idx, (r, _)) in self.net_rects.iter().enumerate() {
+            if r.contains(lx, ly) {
+                return Some(NetworkControl::Network(idx));
+            }
+        }
+        if self.settings_rect.w > 0.0 && self.settings_rect.contains(lx, ly) {
+            return Some(NetworkControl::Settings);
+        }
+        None
+    }
+
+    fn activate(&mut self, ctrl: NetworkControl) -> PanelAction {
+        match ctrl {
+            NetworkControl::Toggle => {
+                self.status.wifi_enabled = !self.status.wifi_enabled;
+                if !cfg!(test) {
+                    set_wifi_enabled(self.status.wifi_enabled);
+                }
+                PanelAction::Redraw
+            }
+            NetworkControl::Network(idx) => {
+                let ssid = self
+                    .net_rects
+                    .get(idx)
+                    .map(|(_, ssid)| ssid.clone())
+                    .or_else(|| {
+                        self.status
+                            .available_networks
+                            .get(idx)
+                            .map(|net| net.ssid.clone())
+                    });
+                if let Some(ssid) = ssid {
+                    if !cfg!(test) {
+                        connect_wifi_network(&ssid);
+                    }
+                    PanelAction::Close(PanelOutcome::Closed)
+                } else {
+                    PanelAction::None
+                }
+            }
+            NetworkControl::Settings => {
+                if !cfg!(test) {
+                    open_shell_target(if self.status.wifi_supported {
+                        "ms-settings:network-wifi"
+                    } else {
+                        "ms-settings:network-ethernet"
+                    });
+                }
+                PanelAction::Close(PanelOutcome::Closed)
+            }
         }
     }
 
@@ -75,8 +158,14 @@ impl NetworkPanel {
         c.draw_divider(pad, pad + inner_w, y);
         let srect = UiRect::new(pad - 4.0 * s, y + 10.0 * s, inner_w + 8.0 * s, 28.0 * s);
         self.settings_rect = srect;
-        if c.over(hover_pt, srect) {
-            c.fill_rounded_rect(srect, 8.0 * s, c.hover_rgb(), c.hover_alpha());
+        let pressed = self.pressed == Some(NetworkControl::Settings);
+        if c.over(hover_pt, srect) || pressed {
+            c.fill_rounded_rect(
+                srect,
+                8.0 * s,
+                c.hover_rgb(),
+                if pressed { c.hover_alpha() * 1.45 } else { c.hover_alpha() },
+            );
         }
         c.draw_text(
             str_tbl.network_settings,
@@ -86,6 +175,9 @@ impl NetworkPanel {
             c.text_rgb(),
             0.94,
         );
+        if self.keyboard_focus_visible && self.focused == Some(NetworkControl::Settings) {
+            c.draw_focus_ring(srect, 8.0 * s);
+        }
     }
 }
 
@@ -119,7 +211,11 @@ impl GlassPanelController for NetworkPanel {
         );
         let sw = UiRect::new(pad + inner_w - 38.0 * s, pad + 1.0 * s, 38.0 * s, 21.0 * s);
         self.toggle_rect = sw;
+        let _ = c.over(hover_pt, sw);
         c.draw_toggle_switch(sw, self.status.wifi_enabled);
+        if self.keyboard_focus_visible && self.focused == Some(NetworkControl::Toggle) {
+            c.draw_focus_ring(sw, sw.h * 0.5);
+        }
 
         // Current connection summary line
         let summary = match &self.status.kind {
@@ -168,12 +264,22 @@ impl GlassPanelController for NetworkPanel {
             );
             y += 32.0 * s;
         } else {
-            for net in self.status.available_networks.iter().take(6) {
+            for (idx, net) in self.status.available_networks.iter().take(6).enumerate() {
                 let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 30.0 * s);
                 self.net_rects.push((row, net.ssid.clone()));
                 let hovered = c.over(hover_pt, row);
-                if hovered {
-                    c.fill_rounded_rect(row, 8.0 * s, c.hover_rgb(), c.hover_alpha());
+                let is_pressed = self.pressed == Some(NetworkControl::Network(idx));
+                if hovered || is_pressed {
+                    c.fill_rounded_rect(
+                        row,
+                        8.0 * s,
+                        c.hover_rgb(),
+                        if is_pressed {
+                            c.hover_alpha() * 1.45
+                        } else {
+                            c.hover_alpha()
+                        },
+                    );
                 }
                 let badge_cx = row.x + 15.0 * s;
                 let badge_cy = row.cy();
@@ -234,6 +340,10 @@ impl GlassPanelController for NetworkPanel {
                         0.94,
                     );
                 }
+                if self.keyboard_focus_visible && self.focused == Some(NetworkControl::Network(idx))
+                {
+                    c.draw_focus_ring(row, 8.0 * s);
+                }
                 y += 32.0 * s;
             }
         }
@@ -241,8 +351,18 @@ impl GlassPanelController for NetworkPanel {
         c.draw_divider(pad, pad + inner_w, y + 4.0 * s);
         let srect = UiRect::new(pad - 4.0 * s, y + 10.0 * s, inner_w + 8.0 * s, 28.0 * s);
         self.settings_rect = srect;
-        if c.over(hover_pt, srect) {
-            c.fill_rounded_rect(srect, 8.0 * s, c.hover_rgb(), c.hover_alpha());
+        let settings_pressed = self.pressed == Some(NetworkControl::Settings);
+        if c.over(hover_pt, srect) || settings_pressed {
+            c.fill_rounded_rect(
+                srect,
+                8.0 * s,
+                c.hover_rgb(),
+                if settings_pressed {
+                    c.hover_alpha() * 1.45
+                } else {
+                    c.hover_alpha()
+                },
+            );
         }
         c.draw_text(
             str_tbl.network_settings,
@@ -253,27 +373,69 @@ impl GlassPanelController for NetworkPanel {
             c.text_rgb(),
             0.94,
         );
+        if self.keyboard_focus_visible && self.focused == Some(NetworkControl::Settings) {
+            c.draw_focus_ring(srect, 8.0 * s);
+        }
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        if self.toggle_rect.contains(lx, ly) {
-            self.status.wifi_enabled = !self.status.wifi_enabled;
-            set_wifi_enabled(self.status.wifi_enabled);
+        self.keyboard_focus_visible = false;
+        self.pressed = self.hit_control(lx, ly);
+        if self.pressed.is_some() {
+            PanelAction::Redraw
+        } else {
+            PanelAction::None
+        }
+    }
+
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        if self.hit_control(lx, ly) == Some(pressed) {
+            self.activate(pressed)
+        } else {
+            PanelAction::Redraw
+        }
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if vk == VK_TAB.0 || vk == VK_DOWN.0 || vk == VK_UP.0 {
+            let order = self.focus_order();
+            if order.is_empty() {
+                return PanelAction::None;
+            }
+            let backward = vk == VK_UP.0 || (vk == VK_TAB.0 && current_ui_modifiers().shift);
+            let next = match self
+                .focused
+                .and_then(|cur| order.iter().position(|&item| item == cur))
+            {
+                Some(idx) if self.keyboard_focus_visible => {
+                    if backward {
+                        (idx + order.len() - 1) % order.len()
+                    } else {
+                        (idx + 1) % order.len()
+                    }
+                }
+                _ => {
+                    if backward {
+                        order.len() - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            self.focused = Some(order[next]);
+            self.keyboard_focus_visible = true;
             return PanelAction::Redraw;
         }
-        for (r, ssid) in &self.net_rects {
-            if r.contains(lx, ly) {
-                connect_wifi_network(ssid);
-                return PanelAction::Close(PanelOutcome::Closed);
-            }
-        }
-        if self.settings_rect.contains(lx, ly) {
-            open_shell_target(if self.status.wifi_supported {
-                "ms-settings:network-wifi"
-            } else {
-                "ms-settings:network-ethernet"
-            });
-            return PanelAction::Close(PanelOutcome::Closed);
+        if (vk == VK_RETURN.0 || vk == VK_SPACE.0)
+            && let Some(ctrl) = self.focused.filter(|_| self.keyboard_focus_visible)
+        {
+            return self.activate(ctrl);
         }
         PanelAction::None
     }
