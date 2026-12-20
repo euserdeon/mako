@@ -503,6 +503,7 @@ impl Strips {
             &mut pixels,
             size.0,
             size.1,
+            metrics.dpi_scale,
             self.look.dark,
             self.look.accent,
         );
