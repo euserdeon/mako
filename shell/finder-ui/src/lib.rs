@@ -8,8 +8,8 @@ pub mod layout;
 pub mod scroll;
 
 pub use controller::{
-    ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers, MouseButton,
-    UiInput,
+    ContextMenuKind, DirtyRegion, FinderController, FinderEffect, FinderFocus, KeyCode, Modifiers,
+    MouseButton, UiInput,
 };
 pub use hit_test::{FinderHitTarget, InspectorActionKind, TrafficLightKind, hit_test};
 pub use layout::{
