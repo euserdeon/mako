@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What draws text, under `shell/`. A folder stands for every file in it.
-const SOURCES: [&str; 26] = [
+const SOURCES: [&str; 30] = [
     "desktop-ui/src/labels.rs",
     "desktop-ui/src/menu.rs",
     "desktop-ui/src/scene.rs",
@@ -17,6 +17,10 @@ const SOURCES: [&str; 26] = [
     "finder-render/src/finder_renderer.rs",
     "finder-ui/src/controller.rs",
     "platform-windows/src/calendar",
+    "platform-windows/src/control_center/detail.rs",
+    "platform-windows/src/control_center/draw.rs",
+    "platform-windows/src/control_center/flow.rs",
+    "platform-windows/src/control_center/mod.rs",
     "platform-windows/src/desktop/app.rs",
     "platform-windows/src/desktop/files.rs",
     "platform-windows/src/desktop/quick_look.rs",

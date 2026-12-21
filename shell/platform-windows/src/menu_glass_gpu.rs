@@ -456,11 +456,30 @@ impl MenuMaterial {
             (MENU, 0.55)
         };
         self.dock_light[3] = reach.kept(theme);
-        let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
+        if in_pieces {
+            // macOS 27's pieces blur what is behind by about 3.75 pt (a deviation, measured), a
+            // little more over something busy, and all of it from the wide blur, read once.
+            let blur = Self::PIECE_BLUR + Self::PIECE_BUSY_BLUR * text.busy.clamp(0.0, 1.0);
+            self.material[2] = 1.0;
+            self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
+            return self;
+        }
+        // macOS 27's menus blur what is behind by 12 pt (a deviation, measured over a desktop this
+        // reads as 0.83 busy), less over what is calm.
+        let own = theme.frost_dips();
+        let busy = least + (1.0 - least) * text.busy;
+        let blur = own + (own.max(Self::MENU_BUSY_BLUR) - own) * busy;
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
         self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
         self
     }
+
+    /// The blur of Control Center's pieces in DIPs (a Gaussian's deviation), and how much more
+    /// over something busy.
+    pub(crate) const PIECE_BLUR: f32 = 3.75;
+    /// A menu's over the busiest, in DIPs.
+    pub(crate) const MENU_BUSY_BLUR: f32 = 13.0;
+    pub(crate) const PIECE_BUSY_BLUR: f32 = 2.25;
 
     /// Its text is this light, `0..=1`: between the two of `with_text` and `with_fuse` while the
     /// one turns into the other. Goes after them.
@@ -2526,9 +2545,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Light falls on a menu from above and leaves below: there its edge has a fine line of what is
-    /// seen through it, lighter. Not at its sides, nor further in, and never plain white over the
-    /// dark: that is an outline, not glass.
+    /// The rim of a menu, as on macOS 27's: a fine line of what is seen through it, lighter. On light
+    /// glass brightest along its foot, less along its top and faint at its sides; on dark glass as
+    /// bright all round. Never further in, and never plain white over the dark: that is an outline,
+    /// not glass.
     #[test]
     fn a_menus_edge_glints_above_and_below_and_is_no_outline() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
@@ -2553,16 +2573,22 @@ pub(crate) mod tests {
                     .unwrap();
                 let at = |x: u32, y: u32| i32::from(unpack(out[(y * size.0 + x) as usize]).1);
                 let pane = at(120, 100);
-                let (above, below, side, inside) =
-                    (at(120, 32), at(120, 167), at(207, 100), at(120, 42));
+                // The side's last pixel is only partly covered: as light as it is where it is.
+                let (_, green, _, alpha) = unpack(out[(100 * size.0 + 207) as usize]);
+                let side = i32::from(green) * 255 / i32::from(alpha).max(1);
+                let (above, below, inside) = (at(120, 32), at(120, 167), at(120, 42));
                 let told = format!(
                     "{:?} {backdrop:08X}: {above} {below} {side} {inside} {pane}",
                     theme.mode
                 );
                 // There is no lighter than nearly white.
                 assert!(above > pane + 4 || pane > 235, "{told}");
-                assert!(above >= below && below >= pane - 1, "{told}");
-                assert!(side - pane <= (above - pane) / 2 + 2, "an outline: {told}");
+                if theme.mode.is_dark() {
+                    assert!((above - below).abs() <= 4 && (side - above).abs() <= 12, "{told}");
+                } else {
+                    assert!(below >= above && above >= pane - 1, "{told}");
+                    assert!(side - pane <= (above - pane) / 2 + 2, "an outline: {told}");
+                }
                 assert!((inside - pane).abs() <= 6, "a frame inside it: {told}");
                 assert!(
                     theme.mode.is_dark() == (pane < 128) && above < pane + 110,
@@ -2573,11 +2599,12 @@ pub(crate) mod tests {
     }
 
     /// The fine dark line around a menu is macOS 27's: the same on all four sides, half a DIP wide,
-    /// and much fainter on light glass than on dark.
+    /// and much fainter on light glass than on dark (with its shadow, 0.7 of what is behind is left
+    /// on the light one, measured over a known desktop).
     #[test]
     fn a_menus_dark_line_is_as_even_and_as_strong_as_the_macs() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
-        for (theme, strong) in [(DockTheme::dark(), 0.80), (DockTheme::light(), 0.21)] {
+        for (theme, strong) in [(DockTheme::dark(), 0.80), (DockTheme::light(), 0.17)] {
             for scale in [1.0f32, 2.0] {
                 let side = (240.0 * scale) as u32;
                 let middle = side / 2;
@@ -2667,6 +2694,40 @@ pub(crate) mod tests {
         assert!(seen(0xFFFF_FFFF) < 119.0);
     }
 
+    /// A light menu over grey backdrops, as macOS 27's is over a desktop seen without it and through
+    /// it (its Go menu): a little under half of how light what is behind is, on a light of its own.
+    #[test]
+    fn a_light_menu_is_as_light_as_the_macs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let theme = DockTheme::light();
+        let side = 240u32;
+        let menu = MenuMaterial::new(
+            GlassShape::rounded(Vec2::new(120.0, 120.0), Vec2::new(80.0, 80.0), 12.0, 4.0),
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [8.0, 0.0],
+            1.0,
+            &theme,
+            &MenuPalette::for_dock_theme(&theme),
+        )
+        .with_text(GlassText::of_theme(&theme), &theme);
+        let luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // As light behind as it was there, blurred.
+        for grey in [0x30u32, 0x60, 0x90, 0xC0] {
+            let pixels = (side * side) as usize;
+            let backdrop = 0xFF00_0000 | (grey * 0x01_0101);
+            let out = gpu
+                .render((side, side), &vec![backdrop; pixels], &vec![0; pixels], menu)
+                .unwrap();
+            let (r, g, b, _) = unpack(out[(120 * side + 120) as usize]);
+            let ours = luma(f32::from(r), f32::from(g), f32::from(b));
+            let mac = (0.45 * grey as f32 + 145.0).min(255.0);
+            assert!((ours - mac).abs() < 6.0, "{grey:#x}: {ours}, not {mac}");
+        }
+    }
+
     #[test]
     fn offscreen_light_menu_shader_avoids_flat_gray_and_renders_glass_optics() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
@@ -2753,14 +2814,22 @@ pub(crate) mod tests {
                     top_rim > r + part_of(r, 0.25),
                     "outer rim ({top_rim}) should gleam brighter than interior ({r})"
                 );
-                // It dies away around the corners: the light is above, not all around.
+                // It dies away around the corners toward the sides, where it is faint; at the foot it
+                // is brighter than at the top (macOS 27's light menus).
+                let foot_rim = (0..4usize)
+                    .map(|k| {
+                        let y = h as usize - 1 - pad as usize - k;
+                        unpremul_r(pixels[y * w as usize + (w as usize / 2)])
+                    })
+                    .max()
+                    .unwrap();
                 assert!(
                     top_left_corner > r && top_left_corner <= top_rim,
                     "top-left corner ({top_left_corner}) between the interior ({r}) and the top ({top_rim})"
                 );
                 assert!(
-                    bottom_right_corner > r && bottom_right_corner <= top_rim,
-                    "bottom-right corner ({bottom_right_corner}) between the interior ({r}) and the top ({top_rim})"
+                    bottom_right_corner > r && bottom_right_corner <= foot_rim,
+                    "bottom-right corner ({bottom_right_corner}) between the interior ({r}) and the foot ({foot_rim})"
                 );
                 assert!(
                     inner_bevel.0 >= r,
@@ -2768,7 +2837,8 @@ pub(crate) mod tests {
                     inner_bevel.0
                 );
 
-                // Verify wide diffuse shadow below the capsule and exact 0 alpha at window border.
+                // A faint shadow below it, as macOS 27's (a seventh of what is behind is taken 2..4
+                // DIPs below it, measured), feathering out to exactly nothing at the window's border.
                 let under_shadow =
                     unpack(pixels[(h as usize - pad as usize + 4) * w as usize + (w as usize / 2)]);
                 let far_shadow = unpack(
@@ -2776,12 +2846,12 @@ pub(crate) mod tests {
                 );
                 let border_px = unpack(pixels[(h as usize - 1) * w as usize + (w as usize / 2)]);
                 assert!(
-                    under_shadow.3 >= 50,
-                    "shadow under menu should be clearly visible (alpha={})",
+                    (25..=50).contains(&under_shadow.3),
+                    "shadow under menu should be faint, yet there (alpha={})",
                     under_shadow.3
                 );
                 assert!(
-                    far_shadow.3 > 8 && far_shadow.3 < under_shadow.3,
+                    far_shadow.3 > 4 && far_shadow.3 < under_shadow.3,
                     "shadow should feather softly outward (near={}, far={})",
                     under_shadow.3,
                     far_shadow.3
@@ -2803,9 +2873,9 @@ pub(crate) mod tests {
             c20.2
         );
         // Light enough for black labels over dark content, and still glass: it follows what is
-        // behind it.
+        // behind it, as macOS 27's (0.45 of how light that is, on 145 of its own: #9F over #20).
         assert!(
-            c20.0 >= 0xA8 && c60.0 >= c20.0 + 4 && c40.0 > c20.0 + 1,
+            (0x9A..=0xA6).contains(&c20.0) && c60.0 >= c20.0 + 4 && c40.0 > c20.0 + 1,
             "light glass must stay light and still follow #20->#40->#60 (got #20->{:02X}, #40->{:02X}, #60->{:02X})",
             c20.0,
             c40.0,
@@ -2828,8 +2898,8 @@ pub(crate) mod tests {
         for y in 0..h as usize {
             for x in 0..w as usize {
                 // Sharp dark-to-bright boundary where the inward-refracted lip taps straddle the edge
-                // (the Dock's lens reaches this far in with the default settings).
-                if x >= pad as usize + 9 {
+                // (a menu's lens looks this far in at its rim with the default settings).
+                if x >= pad as usize + 19 {
                     split_bg[y * w as usize + x] = 0xFF_F5F5F5;
                 }
             }

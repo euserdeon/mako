@@ -80,16 +80,23 @@ pub(crate) struct Reach {
     thick: bool,
     /// In the dark theme it has a grey light of its own (`menu_glass.hlsl`'s `night_glass`).
     night: bool,
+    /// Clear glass at the theme's own tone, as macOS 27's Control Center is: as light as what is
+    /// behind, its text following that; only a tone past the default fills it with that light.
+    clear: bool,
 }
 
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false };
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true, clear: false };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false, clear: true };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false, clear: false };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.
     pub(crate) fn kept(self, theme: &DockTheme) -> f32 {
+        if self.clear {
+            let own = theme.mode.default_tint_level();
+            return ((theme.tint_level - own) / (1.0 - own).max(1e-3)).clamp(0.0, 1.0);
+        }
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
@@ -393,7 +400,7 @@ mod tests {
     #[test]
     fn text_is_the_themes_at_its_own_tone() {
         for theme in [DockTheme::light(), DockTheme::dark()] {
-            for reach in [MENU, TILES, SHEET] {
+            for reach in [MENU, SHEET] {
                 for shade in [0.0, 0.2, 0.5, 0.8, 1.0] {
                     for kept in [1.0, 3.0] {
                         let theme = toned(&theme, kept);
@@ -403,6 +410,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Control Center's pieces are clear at the theme's own tone, as macOS 27's are: their text
+    /// follows what is behind. Filled to the full tone, it is the theme's.
+    #[test]
+    fn text_on_control_centers_pieces_follows_what_is_behind_until_the_tone_fills_them() {
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            let own = GlassInk::of_theme(&theme);
+            assert!(own.following(&all(0.06), &theme, TILES).light_text);
+            assert!(!own.following(&all(1.0), &theme, TILES).light_text);
+            let full = theme.clone().with_tint_level(Some(1.0));
+            let ink = GlassInk::of_theme(&full);
+            for shade in [0.0, 0.5, 1.0] {
+                let ink = ink.following(&all(shade), &full, TILES);
+                assert_eq!(ink.light_text, full.mode.is_dark(), "{shade}");
+            }
+            assert_eq!(TILES.kept(&theme), 0.0);
+            assert_eq!(TILES.kept(&full), 1.0);
         }
     }
 

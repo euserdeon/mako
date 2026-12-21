@@ -70,10 +70,11 @@ pub use launcher::{
 };
 pub use lyrics::{LyricLine, Lyrics, Song};
 pub use menu_bar::{
-    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
+    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus,
+    BluetoothDevice, BluetoothKind, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
     MenuBarBackground, MenuBarConfig, MenuBarEventMode, MenuBarHideMode, MenuBarLook, MenuBarShape, MenuBarStyle,
-    MenuBarTone, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
+    MenuBarTone, NearbySharing, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
     SpotlightHotkey, SpotlightItem, SpotlightItemKind, TopBarItemId, TopBarMenuKind,
     TopBarSystemItem,
     TrayDisplayMode, TrayIconEntry, WifiNetwork, evaluate_calculator_expr, fold_latin_lower,
