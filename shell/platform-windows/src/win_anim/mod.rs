@@ -22,6 +22,7 @@ mod hooks;
 mod launch;
 pub(crate) mod opening;
 mod renderer;
+mod tile_store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -31,7 +32,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shell_core::{ScreenRect, WindowAnimationSettings, WindowId};
+use shell_core::{
+    IconBitmap, MINIMIZED_PICTURE_SIDE, ScreenRect, WindowAnimationSettings, WindowId,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
@@ -44,7 +47,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MWMO_INPUTAVAILABLE,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, QS_ALLINPUT, SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE,
     SystemParametersInfoW, TranslateMessage, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
@@ -58,13 +62,13 @@ use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::update_recovery_min_animate;
-use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
+use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 use crate::window::DockWakeHandle;
 
 use capture::{
     Elsewhere,
     BackdropCapturer, CachedSnapshot, CoverageProbe, GpuTexture, LiveWindowCapture,
-    PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
+    PendingWgcSession, PictureReadback, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
     create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
     is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
     rects_on_screen, screen_crop_to_gpu, shows_nothing_of,
@@ -130,10 +134,13 @@ struct IconTargetMap {
     /// Where the next minimized window's tile of the main Dock will be, once the Dock has
     /// opened for it; `None` while windows minimize into their app's icon.
     next_tile: Option<ScreenRect>,
-    /// The pictures of minimized windows for their tiles, read back once as they minimized.
+    /// The pictures of minimized windows for their tiles, read back once as they minimized
+    /// (or found on disk, kept by the shell before this one).
     thumbnails: HashMap<WindowId, WindowThumbnail>,
     /// Counts the pictures published, so a Dock tells a new one of a window from the last.
     thumbnail_generation: u64,
+    /// Windows going into the Dock whose pictures are on their way: their tiles wait unseen.
+    pictures_coming: HashSet<WindowId>,
 }
 
 /// The picture of a minimized window for its tile in the Dock.
@@ -141,12 +148,8 @@ struct IconTargetMap {
 pub struct WindowThumbnail {
     /// Grows with each picture published.
     pub generation: u64,
-    pub picture: Arc<shell_core::IconBitmap>,
+    pub picture: Arc<IconBitmap>,
 }
-
-/// Longer side, at least, of the picture read back for a minimized window's tile: a magnified
-/// tile at 2x stays sharp.
-const THUMBNAIL_AT_LEAST: u32 = 256;
 
 /// A Dock on screen, the main one or another display's.
 #[derive(Clone)]
@@ -292,10 +295,16 @@ impl DockIconTargets {
     /// Wakes `dock` whenever a window starts going into a Dock or coming out of one, and when
     /// it is done (`receiving`).
     pub fn watch(&self, dock: DockWakeHandle) {
-        if let Ok(mut map) = self.0.write()
-            && !map.docks.contains(&dock)
-        {
-            map.docks.push(dock);
+        let pictures = match self.0.write() {
+            Ok(mut map) if !map.docks.contains(&dock) => {
+                map.docks.push(dock);
+                !map.thumbnails.is_empty()
+            }
+            _ => false,
+        };
+        // Pictures came before the Dock (found on disk as the shell started): it looks again.
+        if pictures {
+            dock.wake();
         }
     }
 
@@ -361,7 +370,7 @@ impl DockIconTargets {
     }
 
     /// Keeps the picture of a window just minimized for its tile, and wakes the Docks to show it.
-    pub fn publish_thumbnail(&self, win_id: WindowId, picture: shell_core::IconBitmap) {
+    pub fn publish_thumbnail(&self, win_id: WindowId, picture: Arc<IconBitmap>) {
         let docks = match self.0.write() {
             Ok(mut map) => {
                 map.thumbnail_generation += 1;
@@ -370,9 +379,38 @@ impl DockIconTargets {
                     win_id,
                     WindowThumbnail {
                         generation,
-                        picture: Arc::new(picture),
+                        picture,
                     },
                 );
+                map.docks.clone()
+            }
+            Err(_) => return,
+        };
+        for dock in docks {
+            dock.wake();
+        }
+    }
+
+    /// Whether the picture of minimized window `win_id` is on its way (it is going into the
+    /// Dock): its tile waits for it unseen.
+    pub fn picture_coming(&self, win_id: WindowId) -> bool {
+        self.0
+            .read()
+            .is_ok_and(|map| map.pictures_coming.contains(&win_id))
+    }
+
+    /// Says whether the picture of `win_id` is on its way, and wakes the Docks when that changes.
+    fn set_picture_coming(&self, win_id: WindowId, coming: bool) {
+        let docks = match self.0.write() {
+            Ok(mut map) => {
+                let changed = if coming {
+                    map.pictures_coming.insert(win_id)
+                } else {
+                    map.pictures_coming.remove(&win_id)
+                };
+                if !changed {
+                    return;
+                }
                 map.docks.clone()
             }
             Err(_) => return,
@@ -387,11 +425,20 @@ impl DockIconTargets {
         self.0.read().ok()?.thumbnails.get(&win_id).cloned()
     }
 
-    /// Lets go of the pictures of every window but `keep` (those still in tiles).
-    pub fn retain_thumbnails(&self, keep: impl Fn(WindowId) -> bool) {
+    /// Lets go of the pictures of every window but `keep` (those still in tiles), and says
+    /// which went.
+    pub fn retain_thumbnails(&self, keep: impl Fn(WindowId) -> bool) -> Vec<WindowId> {
+        let mut gone = Vec::new();
         if let Ok(mut map) = self.0.write() {
-            map.thumbnails.retain(|win, _| keep(*win));
+            map.thumbnails.retain(|win, _| {
+                let kept = keep(*win);
+                if !kept {
+                    gone.push(*win);
+                }
+                kept
+            });
         }
+        gone
     }
 
     /// The icon a window goes into: in the Dock on the window's own display when that display
@@ -833,7 +880,9 @@ impl WindowAnimator {
 
     /// Attempts to restore a minimized window from the Dock using Genie Reverse BEFORE revealing
     /// the real window (`t >= 0.85`), holding the overlay until the window is confirmed visible
-    /// and honoring `ActivationContext` cancellation (B2/B4).
+    /// and honoring `ActivationContext` cancellation (B2/B4). A window with no picture of it
+    /// (minimized before Mako started, or before Mako ever saw it) is restored under a copy of
+    /// the screen and pours out in its first frame instead (`launch::RestorePlan::Cover`).
     /// Returns `true` if Genie Reverse took ownership (caller must extend `activation_deadline`!).
     pub fn try_start_dock_restore(
         &self,
@@ -853,9 +902,10 @@ impl WindowAnimator {
             .read()
             .ok()
             .is_some_and(|set| set.contains(&raw));
-        if !has_cached {
-            return false;
-        }
+        trace.record(format_args!(
+            "restore: {}",
+            if has_cached { "out of its picture" } else { "no picture: under a cover" }
+        ));
         let restore_signal = Arc::new(AtomicU8::new(RESTORE_SIGNAL_PENDING));
         let restore_signal_cb = Arc::clone(&restore_signal);
         let on_restore: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1095,11 +1145,15 @@ fn worker_main(
     let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
     let mut active_fg_hwnd: isize = 0;
     let mut pending_launch: Option<launch::PendingLaunch> = None;
+    let mut pending_restore: Option<launch::PendingRestore> = None;
     let mut next_frame_at: Option<Instant> = None;
     // The Dock icons the last frame had windows going into, and those the Docks were told of.
     let (mut dock_icons, mut called_icons) = (Vec::new(), Vec::new());
     // The windows on their way into the Dock, whose pictures their tiles get once they are in.
     let mut going_in: Vec<isize> = Vec::new();
+    // Their pictures for their tiles, asked for as they start going in.
+    let mut tile_pictures = TilePictures::default();
+    restore_saved_tiles(targets.clone());
     let mut force_immediate_frame = false;
     let mut last_stale_evict = Instant::now();
     let mut running = true;
@@ -1202,7 +1256,7 @@ fn worker_main(
                 } => {
                     recently_dock_minimized.remove(&raw);
                     recently_restored.insert(raw, Instant::now());
-                    handle_dock_restore(
+                    if let Some(at) = handle_dock_restore(
                         raw,
                         icon_rect,
                         activation,
@@ -1211,8 +1265,12 @@ fn worker_main(
                         &mut registry,
                         &mut cache,
                         &mut renderer,
+                        &mut pending_restore,
                         &mut force_immediate_frame,
-                    );
+                    ) {
+                        next_frame_at = Some(at + frame_period);
+                        force_immediate_frame = false;
+                    }
                 }
                 WorkerCmd::CaptionArm {
                     hwnd: raw,
@@ -1439,10 +1497,10 @@ fn worker_main(
                     "launch: gave up awaiting app={} hwnd={:#x} (it did not show)",
                     pending.app_id, pending.hwnd
                 ));
-                pending_launch = None;
-                if renderer.take_launch_cover().is_some() {
+                if renderer.take_launch_cover(pending.hwnd).is_some() {
                     renderer.hide_if_idle();
                 }
+                pending_launch = None;
             }
         }
         // An app minimizing, hiding, closing or maximizing its window on its own: save what the
@@ -1487,8 +1545,52 @@ fn worker_main(
                 &mut active_fg_hwnd,
                 &mut batch_hides,
                 &mut force_immediate_frame,
+                &mut tile_pictures,
             );
             order_changed |= shown.is_some_and(|raw| registry.contains(raw));
+        }
+        // 4c. A minimized window with no picture of it, restored under the cover: once it is
+        //     back, it pours out of its icon in its first frame (see `launch.rs`).
+        if let Some(pending) = pending_restore.as_ref() {
+            let hwnd = HWND(pending.hwnd as *mut c_void);
+            // SAFETY: Read-only window state queries on a window that may be gone.
+            let back = unsafe {
+                IsWindow(Some(hwnd)).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+            } && !is_window_cloaked(hwnd);
+            let aborted =
+                pending.restore_signal.load(Ordering::Acquire) == RESTORE_SIGNAL_ABORTED;
+            match launch::restore_wait(back, aborted, pending.expired(Instant::now())) {
+                launch::RestoreWait::Wait => {}
+                launch::RestoreWait::Back => {
+                    if pour_out_restored(
+                        pending,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut in_flight,
+                        &mut cache,
+                        &cached_hwnds,
+                        &mut coverage_probe,
+                        &mut renderer,
+                    ) {
+                        next_frame_at = Some(Instant::now() + frame_period);
+                        force_immediate_frame = false;
+                    }
+                    pending_restore = None;
+                }
+                launch::RestoreWait::GiveUp(why) => {
+                    capture_log(&format!(
+                        "genie: restore hwnd={:#x} under the cover given up: {why}",
+                        pending.hwnd
+                    ));
+                    if renderer.take_launch_cover(pending.hwnd).is_some() {
+                        renderer.hide_if_idle();
+                    }
+                    pending_restore = None;
+                }
+            }
         }
 
         let now = Instant::now();
@@ -1704,24 +1806,38 @@ fn worker_main(
                 if let Some(bc) = &mut backdrop_cap {
                     bc.clear_cached_backdrop();
                 }
-                // SAFETY: Only asks whether a window (or what was one) is minimized.
-                targets.retain_thumbnails(|win| unsafe {
-                    IsIconic(HWND(win.0 as isize as *mut c_void)).as_bool()
+                // A picture goes once its window is back on screen or closed; one minimized,
+                // or hidden by its app from there, keeps it.
+                // SAFETY: Only asks about a window (or what was one).
+                let gone = targets.retain_thumbnails(|win| unsafe {
+                    let hwnd = HWND(win.0 as isize as *mut c_void);
+                    IsWindow(Some(hwnd)).as_bool()
+                        && (IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool())
                 });
+                for win in gone {
+                    capture_log(&format!("tile: picture of hwnd={:#x} let go", win.0));
+                    tile_store::forget(win);
+                }
                 last_stale_evict = now;
             }
         }
 
         renderer.end_still(Instant::now());
 
-        // 7a. A window that went into the Dock leaves its picture for its tile there.
+        // 7a. A window going into the Dock leaves its picture for its tile there: asked for as
+        // its genie starts, so it is in the tile as the genie lands. One that went in without
+        // its picture (no minimize seen for it) gets it as it lands.
         going_in.retain(|&raw| {
             let still = renderer.has_active_kind_for(raw, AnimKind::GenieMinimize);
-            if !still {
-                publish_tile_picture(raw, &cache, &renderer, &targets);
+            if !still
+                && !tile_pictures.knows(raw)
+                && targets.thumbnail(WindowId(raw as u64)).is_none()
+            {
+                tile_pictures.ask(raw, &cache, &renderer, &targets);
             }
             still
         });
+        tile_pictures.advance(&cache, &renderer, &targets, &in_flight);
         for raw in renderer.hwnds_of_kind(AnimKind::GenieMinimize) {
             if !going_in.contains(&raw) {
                 going_in.push(raw);
@@ -1746,6 +1862,9 @@ fn worker_main(
             deferred_fg_capture,
             if zooming.is_some() {
                 Some(Instant::now() + Duration::from_millis(8))
+            } else if !tile_pictures.is_idle() {
+                // A tile's picture on its way back: looked for again shortly.
+                Some(Instant::now() + TILE_READBACK_POLL)
             } else {
                 live.as_ref().and_then(LiveWindowCapture::due)
             },
@@ -2164,30 +2283,195 @@ fn handle_dock_minimize(
     }
 }
 
-/// Reads back a small copy of the picture of `raw`, minimized, for its tile in the Dock (once,
-/// as it goes in: nothing is read while it stays there).
-fn publish_tile_picture(
+/// How often a tile's picture on its way back from the GPU is looked for.
+const TILE_READBACK_POLL: Duration = Duration::from_millis(2);
+
+/// Longest a minimized window's picture waits for its genie to start (its capture), before it
+/// is read from the snapshot there is.
+const TILE_WAITS_FOR_GENIE: Duration = Duration::from_millis(600);
+/// A window just minimized is given this long for its genie to be started, before it is taken
+/// to have none.
+const TILE_GENIE_GRACE: Duration = Duration::from_millis(60);
+
+/// A window minimized whose picture its tile waits for.
+struct ComingTile {
     raw: isize,
-    cache: &SnapshotCache,
-    renderer: &OverlayRenderer,
-    targets: &DockIconTargets,
-) {
+    since: Instant,
+    /// Its picture was asked of the GPU (or could not be).
+    asked: bool,
+}
+
+/// The pictures of the windows going into the Dock, for their tiles: asked for of the GPU as
+/// their genies start, taken without waiting for it, and given to the Docks, which keep the
+/// tiles unseen until then.
+#[derive(Default)]
+struct TilePictures {
+    coming: Vec<ComingTile>,
+    /// On their way back from the GPU.
+    readbacks: Vec<(isize, PictureReadback)>,
+}
+
+impl TilePictures {
+    /// Nothing on its way: no need to look again.
+    fn is_idle(&self) -> bool {
+        self.coming.is_empty() && self.readbacks.is_empty()
+    }
+
+    /// Whether the picture of `raw` is awaited or on its way.
+    fn knows(&self, raw: isize) -> bool {
+        self.coming.iter().any(|c| c.raw == raw) || self.readbacks.iter().any(|(r, _)| *r == raw)
+    }
+
+    /// `raw` was minimized: its tile waits for its picture, when there is one to read.
+    fn expect(&mut self, raw: isize, cache: &SnapshotCache, targets: &DockIconTargets) {
+        if cache.peek(raw).is_none() {
+            return;
+        }
+        self.coming.retain(|c| c.raw != raw);
+        self.readbacks.retain(|(r, _)| *r != raw);
+        self.coming.push(ComingTile {
+            raw,
+            since: Instant::now(),
+            asked: false,
+        });
+        targets.set_picture_coming(WindowId(raw as u64), true);
+    }
+
+    /// Asks the GPU for a small copy of the picture of `raw`, minimized, for its tile: the
+    /// level of its mip chain just larger than the tile draws it. Once, as it goes in (nothing
+    /// is read while it stays there), and without waiting: [`Self::advance`] takes it.
+    fn ask(
+        &mut self,
+        raw: isize,
+        cache: &SnapshotCache,
+        renderer: &OverlayRenderer,
+        targets: &DockIconTargets,
+    ) {
+        if let Some(coming) = self.coming.iter_mut().find(|c| c.raw == raw) {
+            coming.asked = true;
+        }
+        // SAFETY: Only asks whether the window is minimized.
+        let minimized = unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool();
+        let dcomp = renderer.dcomp();
+        let readback = cache.peek(raw).filter(|_| minimized).and_then(|snap| {
+            PictureReadback::ask(
+                dcomp.device(),
+                dcomp.immediate_context(),
+                &snap.texture,
+                MINIMIZED_PICTURE_SIDE,
+            )
+        });
+        self.readbacks.retain(|(r, _)| *r != raw);
+        match readback {
+            Some(readback) => self.readbacks.push((raw, readback)),
+            None => {
+                self.coming.retain(|c| c.raw != raw);
+                targets.set_picture_coming(WindowId(raw as u64), false);
+            }
+        }
+    }
+
+    /// Takes the pictures the GPU has made and gives them to the tiles; asks for those whose
+    /// genies have started (or that will have none).
+    fn advance(
+        &mut self,
+        cache: &SnapshotCache,
+        renderer: &OverlayRenderer,
+        targets: &DockIconTargets,
+        in_flight: &[InFlightCapture],
+    ) {
+        if !self.readbacks.is_empty() {
+            let context = renderer.dcomp().immediate_context();
+            for (raw, readback) in std::mem::take(&mut self.readbacks) {
+                match readback.take(context) {
+                    Ok(picture) => publish_tile_picture(raw, picture, targets),
+                    Err(readback) => self.readbacks.push((raw, readback)),
+                }
+            }
+        }
+        let mut to_ask = Vec::new();
+        let readbacks = &self.readbacks;
+        self.coming.retain(|c| {
+            if readbacks.iter().any(|(r, _)| *r == c.raw) {
+                return true;
+            }
+            if c.asked {
+                // Its picture is in (or could not be had): the tile shows.
+                targets.set_picture_coming(WindowId(c.raw as u64), false);
+                return false;
+            }
+            let flying = renderer.has_active_kind_for(c.raw, AnimKind::GenieMinimize);
+            let starting = c.since.elapsed() < TILE_GENIE_GRACE
+                || in_flight.iter().any(|cap| {
+                    matches!(cap.purpose, CapturePurpose::DockMinimize { hwnd, .. } if hwnd == c.raw)
+                });
+            if flying || !starting || c.since.elapsed() >= TILE_WAITS_FOR_GENIE {
+                to_ask.push(c.raw);
+            }
+            true
+        });
+        for raw in to_ask {
+            self.ask(raw, cache, renderer, targets);
+        }
+    }
+}
+
+/// Gives the tile of `raw` its picture back from the GPU, made the size the largest tile draws
+/// it, and keeps it on disk for a shell started again.
+fn publish_tile_picture(raw: isize, picture: Option<IconBitmap>, targets: &DockIconTargets) {
+    let hwnd = HWND(raw as *mut c_void);
     // SAFETY: Only asks whether the window is minimized.
-    if !unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool() {
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        // Back on screen before its picture came: its tile is gone.
         return;
     }
-    let Some(snap) = cache.peek(raw) else {
+    let Some(picture) = picture.filter(IconBitmap::is_valid) else {
+        capture_log(&format!("tile: picture of hwnd={raw:#x} did not come back"));
         return;
     };
-    let dcomp = renderer.dcomp();
-    if let Some(picture) = capture::picture_thumbnail(
-        dcomp.device(),
-        dcomp.immediate_context(),
-        &snap.texture,
-        THUMBNAIL_AT_LEAST,
-    ) {
-        targets.publish_thumbnail(WindowId(raw as u64), picture);
-    }
+    let picture = Arc::new(picture.fit_within(MINIMIZED_PICTURE_SIDE));
+    let mut pid = 0u32;
+    // SAFETY: Reads the process of a window, into a local.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    capture_log(&format!(
+        "tile: picture of hwnd={raw:#x} {}x{}",
+        picture.width, picture.height
+    ));
+    let win = WindowId(raw as u64);
+    targets.publish_thumbnail(win, Arc::clone(&picture));
+    tile_store::save(win, pid, picture);
+}
+
+/// Gives the tiles of windows still minimized the pictures the shell before this one kept of
+/// them (an update or a restart in between), and deletes those of windows since restored or
+/// closed. Read off this thread: the files are small, but a disk may be slow to wake.
+fn restore_saved_tiles(targets: DockIconTargets) {
+    let _ = thread::Builder::new()
+        .name("mako-tile-restore".into())
+        .spawn(move || {
+            let Some(folder) = tile_store::folder() else {
+                return;
+            };
+            for saved in tile_store::load_all(&folder) {
+                let hwnd = HWND(saved.window.0 as isize as *mut c_void);
+                let mut pid = 0u32;
+                // SAFETY: Only asks about a window (or what was one), into a local.
+                let same = unsafe {
+                    IsWindow(Some(hwnd)).as_bool()
+                        && (IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool())
+                        && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
+                } && pid == saved.pid;
+                if !same {
+                    tile_store::forget(saved.window);
+                } else if targets.thumbnail(saved.window).is_none() {
+                    capture_log(&format!(
+                        "tile: picture of hwnd={:#x} found on disk",
+                        saved.window.0
+                    ));
+                    targets.publish_thumbnail(saved.window, Arc::new(saved.picture));
+                }
+            }
+        });
 }
 
 /// A snapshot this recent still shows the window as it is when its minimize button is clicked.
@@ -2527,20 +2811,28 @@ fn handle_dock_restore(
     registry: &mut KnownWindowRegistry,
     cache: &mut SnapshotCache,
     renderer: &mut OverlayRenderer,
+    pending_restore: &mut Option<launch::PendingRestore>,
     force_immediate_frame: &mut bool,
-) {
-    let Some(snap) = cache.get(raw) else {
-        capture_log(&format!("genie: restore hwnd={raw:#x} skipped: no snapshot"));
-        on_restore();
-        return;
-    };
-    if snap.extended_bounds.is_empty() {
-        capture_log(&format!("genie: restore hwnd={raw:#x} skipped: empty bounds"));
-        on_restore();
-        return;
-    }
+) -> Option<Instant> {
+    let snap = cache.get(raw).filter(|snap| !snap.extended_bounds.is_empty());
     // SAFETY: Read-only state query.
     let still_minimized = unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool();
+    let plan = launch::plan_restore(snap.is_some(), still_minimized, renderer.has_active());
+    let snap = match (plan, snap) {
+        (launch::RestorePlan::Genie, Some(snap)) => snap,
+        (launch::RestorePlan::Cover, _) => {
+            return restore_under_cover(raw, icon_rect, restore_signal, on_restore, renderer, pending_restore);
+        }
+        (plan, _) => {
+            let why = match plan {
+                launch::RestorePlan::Plain(why) => why,
+                _ => "no picture of it",
+            };
+            capture_log(&format!("genie: restore hwnd={raw:#x} plain: {why}"));
+            on_restore();
+            return None;
+        }
+    };
     capture_log(&format!(
         "genie: restore hwnd={raw:#x} window={:?} icon={icon_rect:?} still_minimized={still_minimized}",
         snap.extended_bounds
@@ -2575,6 +2867,116 @@ fn handle_dock_restore(
         hold: None,
     });
     *force_immediate_frame = true;
+    None
+}
+
+/// A minimized window with no picture of it: a copy of the screen covers where it will be, and it
+/// is restored and activated under the copy (`on_restore`). The worker pours it out of its icon
+/// once it is back (`pour_out_restored`). Returns when the cover reached the screen; otherwise the
+/// window is simply restored.
+fn restore_under_cover(
+    raw: isize,
+    icon_rect: ScreenRect,
+    restore_signal: Arc<AtomicU8>,
+    on_restore: Box<dyn FnOnce() + Send>,
+    renderer: &mut OverlayRenderer,
+    pending_restore: &mut Option<launch::PendingRestore>,
+) -> Option<Instant> {
+    let why = match launch::put_cover(raw, renderer) {
+        Ok(true) => None,
+        Ok(false) => {
+            if renderer.take_launch_cover(raw).is_some() {
+                renderer.hide_if_idle();
+            }
+            Some("the cover did not reach the screen")
+        }
+        Err(why) => Some(why),
+    };
+    if let Some(why) = why {
+        capture_log(&format!("genie: restore hwnd={raw:#x} plain: no picture of it, and {why}"));
+        on_restore();
+        return None;
+    }
+    let now = Instant::now();
+    *pending_restore = Some(launch::PendingRestore::new(raw, icon_rect, restore_signal, now));
+    on_restore();
+    capture_log(&format!(
+        "genie: restore hwnd={raw:#x} has no picture: covered, restoring it under the cover"
+    ));
+    Some(now)
+}
+
+/// The window restored under the cover (`restore_under_cover`) is back: capture its first frame
+/// and pour it out of its icon over the cover, or let it be. Returns whether it animates.
+#[allow(clippy::too_many_arguments)]
+fn pour_out_restored(
+    pending: &launch::PendingRestore,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    coverage_probe: &mut CoverageProbe,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let raw = pending.hwnd;
+    let hwnd = HWND(raw as *mut c_void);
+    let back_at = Instant::now();
+    let cover = renderer.take_launch_cover(raw);
+    let window = extended_frame_bounds(hwnd);
+    let plan = match window {
+        Some(window)
+            if !is_fullscreen_or_game(hwnd, window, monitor_bounds_for_hwnd(hwnd)) =>
+        {
+            launch::plan_show(cover.as_ref().map(|c| c.rect), window)
+        }
+        _ => launch::ShowPlan::Plain("fullscreen or no frame bounds"),
+    };
+    let (launch::ShowPlan::Animate, Some(window), Some(cover)) = (&plan, window, cover) else {
+        if let launch::ShowPlan::Plain(reason) = plan {
+            capture_log(&format!("genie: restore hwnd={raw:#x} under the cover, shown plain: {reason}"));
+        }
+        renderer.hide_if_idle();
+        return false;
+    };
+    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+    let first = capture_shown_window(
+        raw,
+        launch::WINDOW_CAPTURE_WAIT,
+        wake,
+        in_flight,
+        cache,
+        cached_hwnds,
+        coverage_probe,
+        renderer,
+    );
+    let frame = first
+        .texture
+        .filter(|_| extended_frame_bounds(hwnd) == Some(window));
+    let animated = frame.is_some_and(|tex| {
+        launch::pour_out(
+            raw,
+            window,
+            tex,
+            pending.icon_rect,
+            cover,
+            Arc::clone(&pending.restore_signal),
+            renderer,
+        )
+    });
+    capture_log(&format!(
+        "genie: restore hwnd={raw:#x} back {} ms after the click, {} (first frame after {} ms, {} empty before it, {:.0}% drawn)",
+        pending.armed_at.elapsed().as_millis(),
+        if animated { "pouring out of its icon" } else { "shown plain: no drawn frame in time" },
+        back_at.elapsed().as_millis(),
+        first.empty_frames,
+        first.coverage * 100.0,
+    ));
+    if !animated {
+        renderer.hide_if_idle();
+    }
+    animated
 }
 
 /// Whether a window told to close from outside it (a marble, the Dock) may have its picture put
@@ -2654,6 +3056,7 @@ fn handle_hook_event(
     active_fg_hwnd: &mut isize,
     batch_hides: &mut Vec<isize>,
     force_immediate_frame: &mut bool,
+    tile_pictures: &mut TilePictures,
 ) {
     match ev {
         // Handled (or dropped) with the Dock launch it belongs to, before this runs.
@@ -2746,9 +3149,11 @@ fn handle_hook_event(
         HookEvent::MinimizeStart(raw) => {
             registry.mark_minimized(raw, true);
             cache.mark_minimized(raw, true);
+            // Its tile waits unseen for its picture, read once its genie starts (now, with no
+            // genie to wait for).
+            tile_pictures.expect(raw, cache, targets);
             if !settings.genie_active() {
-                // No genie to wait for: its tile gets the picture there is now.
-                publish_tile_picture(raw, cache, renderer, targets);
+                tile_pictures.ask(raw, cache, renderer, targets);
                 return;
             }
             // Deduplicate against Dock-initiated Genie Minimize (in-flight, active, or just fired).
@@ -3842,7 +4247,7 @@ fn show_launched_window(
 ) -> bool {
     let hwnd = HWND(raw as *mut c_void);
     let shown_at = Instant::now();
-    let cover = renderer.take_launch_cover();
+    let cover = renderer.take_launch_cover(raw);
     let window = extended_frame_bounds(hwnd);
     let plan = match window {
         Some(window)

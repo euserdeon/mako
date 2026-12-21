@@ -665,6 +665,11 @@ pub enum DockUtilityKind {
     },
 }
 
+/// Longer side, in pixels, of the picture of a minimized window kept for its tile: the room
+/// inside the largest tile the Dock draws (128 pixels) at its 7% margin. Nothing larger is read
+/// back or kept.
+pub const MINIMIZED_PICTURE_SIDE: u32 = 111;
+
 /// The id of the tile of a minimized window.
 pub fn minimized_utility_id(window: WindowId) -> String {
     format!("mako-minimized-{:x}", window.0)

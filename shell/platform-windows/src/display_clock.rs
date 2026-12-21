@@ -10,12 +10,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
 };
 use windows::core::PCWSTR;
 
@@ -149,6 +149,58 @@ impl Refreshes {
             if !waited {
                 self.output = None;
             }
+        }
+        // SAFETY: Returns at DWM's next refresh.
+        if unsafe { DwmFlush() }.is_err() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        self.last = Some(Instant::now());
+    }
+}
+
+/// The refreshes of the display a point is on, waited for there. `DwmFlush` also waits for what
+/// apps have still to draw: with one busy, as a page drawing while its window is dragged, it
+/// comes back a refresh late, and what goes along with the pointer goes in steps of one and of two.
+#[derive(Default)]
+pub(crate) struct Vblank {
+    display: isize,
+    output: Option<IDXGIOutput>,
+    last: Option<Instant>,
+    /// The displays the point was on before, each with what its refreshes are waited on: found once,
+    /// as finding it takes longer than a frame and the point may go from one to the other and back.
+    known: Vec<(isize, Option<IDXGIOutput>)>,
+}
+
+impl Vblank {
+    /// Returns at the next refresh of the display `at` is on: by `DwmFlush` where that cannot be
+    /// waited for.
+    pub(crate) fn wait(&mut self, at: POINT) {
+        // SAFETY: A pure query; `MONITOR_DEFAULTTONEAREST` always returns a display.
+        let display = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        if display != self.display {
+            let left = (self.display, self.output.take());
+            self.known.retain(|(known, _)| *known != left.0);
+            self.known.push(left);
+            self.display = display;
+            self.output = match self.known.iter().position(|(known, _)| *known == display) {
+                Some(index) => self.known.swap_remove(index).1,
+                None => output_of(HMONITOR(display as *mut _)),
+            };
+            self.last = None;
+        }
+        // SAFETY: A plain blocking wait on this thread's own output.
+        let waited =
+            self.output.as_ref().is_some_and(|output| unsafe { output.WaitForVBlank() }.is_ok());
+        let now = Instant::now();
+        // One that is off may return at once every time.
+        let too_soon =
+            self.last.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(2));
+        if waited && !too_soon {
+            self.last = Some(now);
+            return;
+        }
+        if !waited {
+            self.output = None;
         }
         // SAFETY: Returns at DWM's next refresh.
         if unsafe { DwmFlush() }.is_err() {

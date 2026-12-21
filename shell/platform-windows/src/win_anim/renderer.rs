@@ -176,6 +176,13 @@ impl AnimKind {
         self.is_genie()
     }
 
+    /// Kinds whose backdrop, when they have one, is a copy of the screen at `backdrop_rect` alone,
+    /// taken before the window came up under the overlay: an activation, an app opening from the
+    /// Dock, and a minimized window with no picture of it, restored under that copy.
+    pub(crate) const fn backdrop_is_screen_copy(self) -> bool {
+        matches!(self, Self::ScaleActivate | Self::GenieRestore)
+    }
+
     /// Goes into the Dock, or comes out of it.
     pub(crate) const fn is_genie(self) -> bool {
         matches!(self, Self::GenieMinimize | Self::GenieRestore)
@@ -507,7 +514,8 @@ struct AnimParamsCb {
 const _: () = assert!(size_of::<AnimParamsCb>() == 176);
 
 /// Maps `backdrop_rect` into `tex_backdrop`'s normalized UV space:
-/// - `ScaleActivate` (including `HoldWatch::Launch`): `tex_backdrop` covers `backdrop_rect` alone.
+/// - `ScaleActivate` (including `HoldWatch::Launch`) and `GenieRestore` (a screen copy, see
+///   [`AnimKind::backdrop_is_screen_copy`]): `tex_backdrop` covers `backdrop_rect` alone.
 /// - `ScaleOpen` / `ScaleMaximize`: `tex_backdrop` covers `monitor_bounds`, so normalizing against
 ///   `monitor_bounds` keeps the backdrop pixel-locked even when `overlay_bounds` spans two monitors.
 fn backdrop_uv_bounds(
@@ -515,7 +523,7 @@ fn backdrop_uv_bounds(
     backdrop_rect: ScreenRect,
     monitor_bounds: ScreenRect,
 ) -> [f32; 4] {
-    if kind == AnimKind::ScaleActivate || monitor_bounds.width <= 0 || monitor_bounds.height <= 0 {
+    if kind.backdrop_is_screen_copy() || monitor_bounds.width <= 0 || monitor_bounds.height <= 0 {
         return [0.0, 0.0, 1.0, 1.0];
     }
     let mw = monitor_bounds.width as f32;
@@ -610,10 +618,17 @@ fn activate_frame(progress: f32, start: ScreenRect, end: ScreenRect) -> ([f32; 4
             lerp(start.width, end.width),
             lerp(start.height, end.height),
         ],
-        // Fades in over the whole animation, as a close fades out (shader mode 3).
-        1.0 - (1.0 - p) * (1.0 - p),
+        // Turns solid early, easing out by `ACTIVATE_SOLID_AT` of the way.
+        {
+            let solid = 1.0 - (p / ACTIVATE_SOLID_AT).min(1.0);
+            1.0 - solid * solid
+        },
     )
 }
+
+/// Mirror of `ACTIVATE_SOLID_AT` in `shader.hlsl`.
+#[cfg(test)]
+const ACTIVATE_SOLID_AT: f32 = 0.35;
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -963,7 +978,7 @@ impl GpuAnimPipeline {
                 [0.0; 4]
             } else {
                 match hole_in_copy(self.shell_glass.iter().copied(), anim.backdrop_rect) {
-                    Some((_, h)) if anim.kind == AnimKind::ScaleActivate => {
+                    Some((_, h)) if anim.kind.backdrop_is_screen_copy() => {
                         [h.x as f32, h.y as f32, h.width as f32, h.height as f32]
                     }
                     _ => [0.0; 4],
@@ -974,7 +989,7 @@ impl GpuAnimPipeline {
                 [0.0; 4]
             } else {
                 match &anim.glass_patch {
-                    Some(p) if anim.kind == AnimKind::ScaleActivate && !p.rect.is_empty() => [
+                    Some(p) if anim.kind.backdrop_is_screen_copy() && !p.rect.is_empty() => [
                         p.rect.x as f32,
                         p.rect.y as f32,
                         p.rect.width as f32,
@@ -1320,12 +1335,14 @@ impl OverlayRenderer {
         cancelled
     }
 
-    /// Takes the screen copy held for an app opening from the Dock, leaving the overlay up so
-    /// the caller can put the opening animation in its place without a gap.
-    pub(crate) fn take_launch_cover(&mut self) -> Option<LaunchCover> {
+    /// Takes the screen copy held over where `raw` is to show (an app opening from the Dock, a
+    /// minimized window restored under it), leaving the overlay up so the caller can put its
+    /// animation in its place without a gap. Another window's cover stays.
+    pub(crate) fn take_launch_cover(&mut self, raw: isize) -> Option<LaunchCover> {
         let slot = self.anims.iter_mut().find(|slot| {
-            slot.as_ref()
-                .is_some_and(|a| a.hold.is_some_and(|h| h.watch == HoldWatch::Launch))
+            slot.as_ref().is_some_and(|a| {
+                a.hwnd == raw && a.hold.is_some_and(|h| h.watch == HoldWatch::Launch)
+            })
         })?;
         let anim = slot.take()?;
         self.last_present_static = false;
@@ -2389,8 +2406,15 @@ mod tests {
             rect1,
             [window.x as f32, window.y as f32, window.width as f32, window.height as f32]
         );
-        // The fade runs the whole animation, as a close's does: 3/4 opaque at halfway.
-        assert_eq!(activate_frame(0.5, start, window).1, 0.75);
+        // The window turns solid in the first third and stays so: its glass is not left
+        // showing the screen through it for half the animation. At 60 Hz (200 ms, 12 frames)
+        // the second frame is past two thirds opaque and the fourth all but solid.
+        let alpha = |frame: f32| activate_frame(frame / 12.0, start, window).1;
+        assert!(alpha(2.0) > 0.65, "{}", alpha(2.0));
+        assert!(alpha(4.0) > 0.97, "{}", alpha(4.0));
+        assert_eq!(activate_frame(0.5, start, window).1, 1.0);
+        let steps: Vec<f32> = (0..=12).map(|f| alpha(f as f32)).collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]), "never fades back: {steps:?}");
         // Most of the growth happens early (ease-out).
         let (mid, _) = activate_frame(0.3, start, window);
         let grown = (mid[2] - start.width as f32) / (window.width - start.width) as f32;
@@ -3350,6 +3374,22 @@ mod tests {
         renderer.cancel_all();
         assert!(renderer.surface_rtv.is_none());
         assert!(renderer.surface.is_none());
+    }
+
+    #[test]
+    fn a_restore_with_no_picture_draws_its_screen_copy_where_it_was_taken() {
+        // The copy covers the work area alone, while the genie's overlay spans from the window's
+        // display to the Dock's: sampled against the overlay it would slide off its place.
+        let work = ScreenRect::new(-1366, 28, 1366, 740);
+        let overlay = ScreenRect::new(-1366, 0, 3286, 1080);
+        assert_eq!(
+            backdrop_uv_bounds(AnimKind::GenieRestore, work, overlay),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert!(AnimKind::GenieRestore.backdrop_is_screen_copy());
+        assert!(AnimKind::ScaleActivate.backdrop_is_screen_copy());
+        assert!(!AnimKind::ScaleOpen.backdrop_is_screen_copy(), "a full-display backdrop");
+        assert!(!AnimKind::ScaleMaximize.backdrop_is_screen_copy(), "a full-display backdrop");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use shell_core::{
     MenuBarBackground, MenuBarEventMode, MenuBarHideMode, MenuBarShape, MenuBarStyle, MenuBarTone, SpotlightHotkey,
     TrayDisplayMode, WallpaperFit,
 };
+use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
 use super::defaults_page::{self, DefaultsControl};
@@ -1000,8 +1001,14 @@ impl Layout {
         // Toolbar row: the glass `< >` pill and the title share the traffic lights' centre
         // line, with the pill clear of the floating sidebar like a Tahoe toolbar item.
         let toolbar_center = (lights.close.center_y() / scale).round();
+        let item = ToolbarMetrics::ITEM;
         let nav_pill = pixels(
-            RectF::new(pane_x + 6.0, toolbar_center - 16.0, 72.0, 32.0),
+            RectF::new(
+                pane_x + 6.0,
+                toolbar_center - item * 0.5,
+                ToolbarMetrics::CELL * 2.0,
+                item,
+            ),
             scale,
         );
         let nav_half = (nav_pill.width * 0.5).round();
@@ -1012,12 +1019,13 @@ impl Layout {
             nav_pill.width - nav_half,
             nav_pill.height,
         );
+        let title_x = pane_x + 6.0 + ToolbarMetrics::CELL * 2.0 + ToolbarMetrics::TITLE_GAP;
         let title = pixels(
             RectF::new(
-                pane_x + 92.0,
-                toolbar_center - 16.0,
+                title_x,
+                toolbar_center - item * 0.5,
                 (room - 76.0).max(1.0),
-                32.0,
+                item,
             ),
             scale,
         );

@@ -11,14 +11,16 @@ use finder_core::{
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget, InspectorActionKind};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
-use mako_ui::geom::{inset_rect, pill_overlap};
-use mako_ui::glass_surface::glass_capsule;
+use mako_ui::geom::pill_overlap;
 use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
-use mako_ui::widgets::segmented::{IconSegment, draw_icon_segmented};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
+use mako_ui::widgets::toolbar::{
+    SegmentFace, ToolbarCell, ToolbarMetrics, ToolbarSegment, draw_toolbar_glass, draw_toolbar_group,
+    draw_toolbar_segmented,
+};
 use shell_core::i18n::{fill, finder_strings};
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
@@ -443,7 +445,6 @@ impl FinderRenderer {
         let s = layout.scale;
         let tb = &layout.toolbar;
         let tab = model.active_tab();
-        let glyph_sz = (14.0 * s).round() as u32;
 
         // 1. Back / Forward Golden Gate Liquid Glass Pill Capsule (shared with Settings & Calendar)
         let nav_state = NavState {
@@ -473,114 +474,98 @@ impl FinderRenderer {
             s,
         );
 
-        // 2. Directory Title (Golden Gate 16pt Semibold)
+        // 2. Directory title, as macOS 27 sets it beside the `< >` capsule.
         let title = tab.title();
         self.text.draw_text_in_rect(
             canvas,
             &title,
             tb.title_rect,
             FontFace::Semibold,
-            (16.0 * s).round(),
+            (ToolbarMetrics::TITLE * s).round(),
             tokens.primary,
         );
 
-        // 3. View Switcher Golden Gate Segmented Control (Icons | List | Columns)
+        // 3. View switcher (Icons | List | Columns): the toolbar's segmented control.
+        let segment = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget| ToolbarSegment {
+            rect,
+            face: SegmentFace::Icon(icon),
+            hover: f32::from(u8::from(ctrl.hovered == hit)),
+            focused: false,
+            dimmed: false,
+        };
         let view_segments = [
-            IconSegment {
-                rect: tb.view_icons_btn,
-                icon: ToolbarIconKind::ViewIcons,
-                selected: model.config.view_mode == ViewMode::Icons,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewIcons,
-                focused: false,
-                dimmed: false,
-            },
-            IconSegment {
-                rect: tb.view_list_btn,
-                icon: ToolbarIconKind::ViewList,
-                selected: model.config.view_mode == ViewMode::List,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewList,
-                focused: false,
-                dimmed: false,
-            },
-            IconSegment {
-                rect: tb.view_columns_btn,
-                icon: ToolbarIconKind::ViewColumns,
-                selected: model.config.view_mode == ViewMode::Columns,
-                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewColumns,
-                focused: false,
-                dimmed: false,
-            },
+            segment(tb.view_icons_btn, ToolbarIconKind::ViewIcons, FinderHitTarget::ToolbarViewIcons),
+            segment(tb.view_list_btn, ToolbarIconKind::ViewList, FinderHitTarget::ToolbarViewList),
+            segment(
+                tb.view_columns_btn,
+                ToolbarIconKind::ViewColumns,
+                FinderHitTarget::ToolbarViewColumns,
+            ),
         ];
-        draw_icon_segmented(
+        let selected_view = match model.config.view_mode {
+            ViewMode::Icons => 0,
+            ViewMode::List => 1,
+            ViewMode::Columns => 2,
+        };
+        draw_toolbar_segmented(
             canvas,
             &mut self.toolbar_icons,
+            None,
             tb.view_track,
             &view_segments,
-            13.5,
+            Some(selected_view),
+            None,
+            model.appearance.glass,
             &tokens,
             s,
         );
 
-        // 4. Action 3-Segment Liquid Glass Capsule (Share/Open, Tag, More ...)
-        let act_r = (tb.action_pill.height * 0.5).round();
-        canvas.draw_rounded_shadow(tb.action_pill, act_r, 5.0 * s, 1.0 * s, tokens.panel_shadow);
-        glass_capsule(
+        // 4. Share, Tag and More in one capsule.
+        let cell = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget| {
+            let over = ctrl.hovered == hit;
+            ToolbarCell {
+                hover: f32::from(u8::from(over)),
+                press: f32::from(u8::from(over && ctrl.pressed == hit)),
+                ..ToolbarCell::new(rect, icon)
+            }
+        };
+        let actions = [
+            cell(tb.action_share_btn, ToolbarIconKind::Share, FinderHitTarget::ToolbarActionShare),
+            cell(tb.action_tag_btn, ToolbarIconKind::Tag, FinderHitTarget::ToolbarActionTag),
+            cell(tb.action_more_btn, ToolbarIconKind::More, FinderHitTarget::ToolbarActionMore),
+        ];
+        draw_toolbar_group(
             canvas,
+            &mut self.toolbar_icons,
             tb.action_pill,
-            s,
+            &actions,
+            false,
             model.appearance.glass,
-            tokens.glass_tint,
-        );
-        canvas.stroke_rounded_rect_specular(
-            tb.action_pill,
-            act_r,
-            tokens.panel_rim,
-            tokens.panel_rim_low,
-        );
-        for (btn, hit_t) in [
-            (tb.action_share_btn, FinderHitTarget::ToolbarActionShare),
-            (tb.action_tag_btn, FinderHitTarget::ToolbarActionTag),
-            (tb.action_more_btn, FinderHitTarget::ToolbarActionMore),
-        ] {
-            if ctrl.hovered == hit_t || ctrl.pressed == hit_t {
-                let pressed = ctrl.pressed == hit_t && ctrl.hovered == hit_t;
-                let well = inset_rect(btn, 3.0 * s);
-                canvas.fill_rounded_rect(
-                    well,
-                    (well.height * 0.5).round(),
-                    with_alpha(tokens.primary, if pressed { 0.16 } else { 0.08 }),
-                );
-            }
-        }
-        let icon_tint = with_alpha(tokens.primary, 0.84);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Share, tb.action_share_btn, glyph_sz, icon_tint);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Tag, tb.action_tag_btn, glyph_sz, icon_tint);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::More, tb.action_more_btn, glyph_sz, icon_tint);
-
-        // 5. Expandable Search Golden Gate Capsule
-        let search_r = (tb.search_pill.height * 0.5).round();
-        if tab.search_active {
-            canvas.fill_rounded_rect(tb.search_pill, search_r, tokens.search);
-            canvas.focus_ring(tb.search_pill, search_r, with_alpha(tokens.blue, 0.75), s);
-        } else {
-            canvas.fill_rounded_gradient(
-                tb.search_pill,
-                search_r,
-                tokens.search_top,
-                tokens.search,
-            );
-            if ctrl.hovered == FinderHitTarget::ToolbarSearch {
-                canvas.fill_rounded_rect(tb.search_pill, search_r, with_alpha(tokens.primary, 0.06));
-            }
-        }
-        canvas.stroke_rounded_rect_specular(
-            tb.search_pill,
-            search_r,
-            tokens.search_rim,
-            tokens.search_rim_low,
+            &tokens,
+            s,
         );
 
+        // 5. Search: a circle that opens into a field.
         let expanded = tb.search_pill.width > tb.search_pill.height + 12.0;
+        if expanded {
+            let search_r = tb.search_pill.height * 0.5;
+            draw_toolbar_glass(canvas, tb.search_pill, search_r, model.appearance.glass, &tokens, s);
+            if tab.search_active {
+                canvas.focus_ring(tb.search_pill, search_r, with_alpha(tokens.blue, 0.75), s);
+            }
+        } else {
+            let search = [cell(tb.search_pill, ToolbarIconKind::Search, FinderHitTarget::ToolbarSearch)];
+            draw_toolbar_group(
+                canvas,
+                &mut self.toolbar_icons,
+                tb.search_pill,
+                &search,
+                false,
+                model.appearance.glass,
+                &tokens,
+                s,
+            );
+        }
         if expanded {
             let mag_rect = RectF::new(tb.search_pill.x + 6.0 * s, tb.search_pill.y, 22.0 * s, tb.search_pill.height);
             self.draw_toolbar_icon(canvas, ToolbarIconKind::Search, mag_rect, (13.0 * s).round() as u32, theme.text_secondary);
@@ -633,8 +618,6 @@ impl FinderRenderer {
                     theme.text_secondary,
                 );
             }
-        } else {
-            self.draw_toolbar_icon(canvas, ToolbarIconKind::Search, tb.search_pill, glyph_sz, theme.toolbar_icon_color);
         }
 
         // 6. Optional Tab Strip
@@ -2880,6 +2863,7 @@ mod tests {
             ("light_wide", FinderThemeMode::Light, 1180, 620, 1.0),
             ("dark_short", FinderThemeMode::Dark, 1020, 360, 1.0),
             ("dark_2x", FinderThemeMode::Dark, 2200, 1200, 2.0),
+            ("light_2x", FinderThemeMode::Light, 2200, 1200, 2.0),
         ];
 
         for (label, theme_mode, w, h, dpi) in cases {

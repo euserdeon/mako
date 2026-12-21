@@ -111,6 +111,9 @@ pub(super) struct Reading {
     pub across: Option<i32>,
     /// It has tabs.
     pub tabs: bool,
+    /// Where the bar starts after the window's edge, which some apps draw as a rim of their own a few
+    /// pixels wide: `None` when that is not known.
+    pub edge: Option<i32>,
 }
 
 impl Reading {
@@ -139,6 +142,7 @@ impl Reading {
             even: false,
             across: None,
             tabs,
+            edge: None,
         }
     }
 
@@ -469,7 +473,14 @@ fn usual_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
 
 /// The first column at the left end with nothing but the bar in it.
 fn plain_end(picture: &Picture, height: i32, scale: f32) -> Option<i32> {
-    (2..(14.0 * scale) as i32).find(|&x| picture.plain(x, 4, height - 3))
+    // A thin line of another colour along the window's edge, its rim, is no part of the bar: the
+    // bar is as it is a little further in too.
+    let middle = height / 2;
+    let bar = |x: i32| {
+        picture.plain(x, 4, height - 3)
+            && (1..=2).all(|by| difference(picture.at(x, middle), picture.at(x + by, middle)) <= 2)
+    };
+    (2..(14.0 * scale) as i32).find(|&x| bar(x))
 }
 
 /// The colours of the bar at its left end, from the top down.
@@ -656,9 +667,46 @@ pub(super) fn across(picture: &Picture, height: i32, scale: f32) -> Option<i32> 
         .then_some(first)
 }
 
+/// Whether something drawn in the first `to` columns of the bar goes on below it, at least `least`
+/// columns wide: at the end of the bar it is not of the bar's colour, and past it not of what the app
+/// has below the bar where the bar ends with nothing drawn. A line under all of the bar is no such
+/// thing: there is nowhere the bar ends with nothing drawn.
+fn goes_on_below(picture: &Picture, to: i32, height: i32, bars: &[u32], least: i32) -> bool {
+    let (inside, past, deeper) = (height - 2, height + 1, height + 6);
+    let to = to.min(picture.width);
+    if to <= least || inside < 1 || deeper >= picture.height {
+        return false;
+    }
+    let of_bar = |ink: u32| bars.iter().any(|bar| difference(ink, *bar) <= 26);
+    // What the app has below the bar, where the bar ends with nothing drawn: some of it is enough.
+    let ground: Vec<u32> = (1..to)
+        .step_by(4)
+        .filter(|x| of_bar(picture.at(*x, inside)))
+        .map(|x| picture.at(x, past))
+        .collect();
+    if ground.is_empty() {
+        return false;
+    }
+    let of_ground = |ink: u32| {
+        let alike = ground.iter().filter(|it| difference(ink, **it) <= 16).count();
+        alike * 4 >= ground.len()
+    };
+    let crosses = |x: i32| {
+        !of_bar(picture.at(x, inside))
+            && !of_ground(picture.at(x, past))
+            && !of_ground(picture.at(x, deeper))
+    };
+    let mut run = 0;
+    (1..to).any(|x| {
+        run = if crosses(x) { run + 1 } else { 0 };
+        run >= least
+    })
+}
+
 /// Reads the bar in `picture`. `shift` is how much room the traffic lights take, `scale` the
 /// size of one point, `shown` how much is moved now (kept while it fits), and `drags` tells whether the app lets the window be dragged by a place
 /// of the bar (`None` when it does not say). `None` when the window has no buttons of its own.
+#[cfg(test)]
 pub(super) fn read(
     picture: &Picture,
     told: Told,
@@ -667,10 +715,32 @@ pub(super) fn read(
     shown: Option<i32>,
     drags: impl Fn(i32) -> Option<bool>,
 ) -> Option<Reading> {
+    read_bar(picture, told, shift, scale, shown, drags).ok()
+}
+
+/// Why a bar is not one to put the marbles on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unread {
+    /// No buttons of its own, or too little of it to tell yet.
+    Nothing,
+    /// What is at its start goes on below it, and moved over for the marbles it would be torn in
+    /// two: the window keeps its own buttons, whatever was seen of it before it was drawn.
+    NoRoom,
+}
+
+/// As [`read`], and why when it is not a bar for the marbles.
+pub(super) fn read_bar(
+    picture: &Picture,
+    told: Told,
+    shift: i32,
+    scale: f32,
+    shown: Option<i32>,
+    drags: impl Fn(i32) -> Option<bool>,
+) -> Result<Reading, Unread> {
     let px = |dip: f32| (dip * scale).round() as i32;
     let width = picture.width;
     if width < shift * 3 || picture.height < px(22.0) {
-        return None;
+        return Err(Unread::Nothing);
     }
     let mut drawn = drawn_buttons(picture, scale);
     // One mark alone, in a window that says nothing of buttons but should have more, is some icon
@@ -682,7 +752,7 @@ pub(super) fn read(
     let mut height = told.buttons.map_or(px(32.0), |(_, bottom)| bottom);
     let (mut buttons, mut middle) = match told.buttons {
         Some((left, _)) => (left, height / 2),
-        None => (drawn?.0, height / 2),
+        None => (drawn.ok_or(Unread::Nothing)?.0, height / 2),
     };
     if let Some((left, center, _)) = drawn {
         middle = center;
@@ -787,6 +857,16 @@ pub(super) fn read(
         }
         _ => room,
     };
+    // What is moved over for the marbles is only as tall as the bar: something there that goes on
+    // below it would be torn in two, its top beside the marbles and the rest under them.
+    let moved = match room {
+        Room::Free => 0,
+        Room::Piece(cut) => cut,
+        Room::Whole => buttons,
+    };
+    if !tabs && !told.standard && goes_on_below(picture, moved, height, &bars, px(12.0)) {
+        return Err(Unread::NoRoom);
+    }
     // The lights are at the left end, and so is the colour behind them.
     let left = end.unwrap_or(match room {
         Room::Free => px(10.0),
@@ -804,7 +884,7 @@ pub(super) fn read(
     let tint = tint(picture, middle, &plain, &between, picture.at(left, middle));
     let live = [(left, 0, shift + px(2.0)), (behind, buttons, width)]
         .map(|(x, from, to)| same_around(picture, (x, middle), height, &tint[from as usize..to as usize]));
-    Some(Reading {
+    Ok(Reading {
         width,
         height,
         middle,
@@ -819,6 +899,7 @@ pub(super) fn read(
         plain,
         across: across(picture, height, scale),
         tabs,
+        edge: end,
     })
 }
 
@@ -860,7 +941,8 @@ fn end_of_bar(
     let half = (picture.width / 2).max(200).min(picture.width);
     let first = |to: i32| {
         (height..=(height + reach).min(tallest - 1)).find(|&y| {
-            (7..to).all(|x| difference(picture.at(x, y), picture.at(x - 1, y)) <= 6)
+            let from = past_fade(picture, y, 7, to);
+            (from..to).all(|x| difference(picture.at(x, y), picture.at(x - 1, y)) <= 6)
         })
     };
     // What is below has another colour, at both ends of the bar: that may be sooner too.
@@ -875,6 +957,23 @@ fn end_of_bar(
         (smooth, below) => smooth.or(below).unwrap_or(height),
     };
     panels_begin(picture, least, end, buttons).unwrap_or(end)
+}
+
+/// Where a row settles, from `x` on, past the fade that a round corner of what lies below the bar
+/// starts its first row with: from the bar's colour to its own a step at a time, every step the same
+/// way. Anything else drawn there is no fade, and the row settles where it is.
+fn past_fade(picture: &Picture, y: i32, x: i32, to: i32) -> i32 {
+    let light = |x: i32| {
+        let ink = picture.at(x, y);
+        [0, 8, 16].map(|shift| i64::from((ink >> shift) & 255)).iter().sum::<i64>()
+    };
+    let way = (light(x) - light(x - 1)).signum();
+    (x..to)
+        .find(|&x| {
+            difference(picture.at(x, y), picture.at(x - 1, y)) <= 6
+                || (light(x) - light(x - 1)).signum() != way
+        })
+        .unwrap_or(to)
 }
 
 /// Where the panels below the bar begin, before its `end`: most of the bar's own colour gives way to
@@ -1215,6 +1314,36 @@ mod tests {
         );
     }
 
+    /// The start of a bar that goes on below it, as a picture of someone beside their name, cannot
+    /// be moved over for the marbles: what is below the bar would stay where it is.
+    #[test]
+    fn what_goes_on_below_the_bar_is_not_moved() {
+        let told = Told { buttons: Some((147, 30)), exact: true, standard: false, many: true };
+        let mut picture = Draw::bar(300, 30);
+        picture.fill(8, 6, 56, 56, 0x3A3A3A);
+        let picture = picture.words(64, 140, 15).buttons(15, 28, 8);
+        let no_room = read_bar(&picture.0, told, SHIFT, 1.0, None, silent);
+        assert_eq!(no_room.err(), Some(Unread::NoRoom));
+        // A face, of many colours.
+        let mut face = Draw::bar(300, 30);
+        for y in 4..44 {
+            let ink = [0xC0_4030, 0x60_2018, 0xE0_A080, 0x30_1010][(y / 3 % 4) as usize];
+            face.fill(6, y, 46, y + 1, ink);
+        }
+        let face = face.words(56, 120, 15).buttons(15, 28, 8);
+        assert_eq!(read(&face.0, told, SHIFT, 1.0, None, silent), None);
+        // Something that ends in the bar is moved, and so is a line that ends the whole bar.
+        let mut icon = Draw::bar(300, 30);
+        icon.fill(8, 6, 26, 24, 0x3A3A3A);
+        let icon = icon.words(64, 140, 15).buttons(15, 28, 8);
+        assert!(read(&icon.0, told, SHIFT, 1.0, None, silent).is_some());
+        let mut line = Draw::bar(300, 30);
+        line.fill(0, 28, 300, 30, 0x3A3A3A);
+        line.fill(0, 30, 300, 140, 0x3A3A3A);
+        let line = line.words(8, 60, 15).buttons(15, 28, 8);
+        assert!(read(&line.0, told, SHIFT, 1.0, None, silent).is_some());
+    }
+
     #[test]
     fn a_window_without_buttons_is_left_alone() {
         let draw = Draw::bar(1000, 40).words(20, 200, 20);
@@ -1449,6 +1578,16 @@ mod tests {
         assert!(difference(seen.tint[980], BAR) <= 2, "{:x}", seen.tint[980]);
     }
 
+    /// As Steam's: a line of another colour down the window's edge, and the bar after it.
+    #[test]
+    fn the_rim_of_the_window_is_not_the_colour_behind_the_marbles() {
+        let mut draw = Draw::bar(1000, 32).words(40, 120, 16);
+        draw.fill(0, 0, 2, 32, 0x1D232C);
+        draw.fill(2, 0, 3, 32, 0x1A2028);
+        let read = look(&draw.buttons(16, 46, 10), SILENT);
+        assert_eq!(read.left_ink[16] & 0xFF_FFFF, BAR & 0xFF_FFFF, "{:x}", read.left_ink[16]);
+    }
+
     #[test]
     fn a_bar_of_two_colours_keeps_each_at_its_end() {
         let mut draw = Draw::bar(1000, 28);
@@ -1656,6 +1795,29 @@ mod tests {
         // Maximized, the buttons are lower in the same bar.
         let low = Draw::bar(1000, 40).words(30, 90, 24).buttons(22, 46, 10);
         assert_eq!(look(&low, told).height, 40);
+    }
+
+    #[test]
+    fn the_bar_ends_where_the_round_corner_of_what_is_below_fades_in() {
+        // As a browser's toolbar: its first row fades in from the bar a step at a time a few pixels
+        // in, and each row after starts further left.
+        let mut draw = Draw::bar(1000, 40);
+        for (x, ink) in [(5, 0x1E1E20), (6, 0x1A1A1C), (7, 0x161618), (8, 0x131314)] {
+            draw.fill(x, 40, x + 1, 41, ink);
+        }
+        draw.fill(0, 40, 5, 41, BAR);
+        draw.fill(0, 41, 3, 42, BAR);
+        draw.fill(3, 41, 4, 42, 0x181819);
+        let draw = draw.words(30, 90, 24).buttons(20, 46, 10);
+        let told = Told { buttons: Some((862, 40)), exact: true, standard: false, many: true };
+        assert_eq!(look(&draw, told).height, 40, "not a row of what is below more");
+        // What is drawn at the start of a row of the bar is not such a fade: the bar goes on.
+        let mut draw = Draw::bar(1000, 42);
+        for (x, ink) in [(7, 0xF0F0F0), (8, 0x202124), (9, 0xF0F0F0)] {
+            draw.fill(x, 40, x + 1, 41, ink);
+        }
+        let draw = draw.words(30, 90, 24).buttons(21, 46, 10);
+        assert_eq!(look(&draw, told).height, 42);
     }
 
     #[test]

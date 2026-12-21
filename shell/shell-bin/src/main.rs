@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 mod windows_app {
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -341,8 +341,6 @@ mod windows_app {
         picture: u64,
         /// The generation of its app's icon, `0` with none.
         badge: u64,
-        /// Drawn empty, the window still on its way in.
-        waiting: bool,
         size: u32,
     }
 
@@ -392,6 +390,9 @@ mod windows_app {
         leaving_icons: HashMap<String, (u64, IconBitmap, u64)>,
         /// What each minimized window's tile was drawn from, to draw it again when that changes.
         tile_sources: HashMap<WindowId, TileSource>,
+        /// The tiles of windows still going into the Dock (or whose pictures are on their way):
+        /// unseen until they land, then faded in.
+        tiles_unseen: HashSet<WindowId>,
         /// Where the next minimized window's tile will be on screen, as of the Dock at rest.
         next_tile: Option<ScreenRect>,
         stack_previews: AsyncStackPreviewBuilder,
@@ -841,6 +842,7 @@ mod windows_app {
                 utility_icon_hashes: Vec::with_capacity(4),
                 leaving_icons: HashMap::new(),
                 tile_sources: HashMap::new(),
+                tiles_unseen: HashSet::new(),
                 next_tile: None,
                 stack_previews,
                 picked_stack_folder: Arc::new(Mutex::new(None)),
@@ -1671,12 +1673,32 @@ mod windows_app {
             let model = &self.model;
             self.tile_sources
                 .retain(|win, _| model.minimized_tile_index(*win).is_some());
+            self.tiles_unseen
+                .retain(|win| model.minimized_tile_index(*win).is_some());
+            self.sync_tile_reveal(receiving);
+        }
+
+        /// Keeps unseen the tiles of windows still going into the Dock, and fades in those that
+        /// have landed with their pictures. Returns whether one starts to show.
+        fn sync_tile_reveal(&mut self, receiving: bool) -> bool {
+            let mut revealed = false;
+            let unseen: Vec<WindowId> = self.tiles_unseen.iter().copied().collect();
+            for window in unseen {
+                let id = shell_core::minimized_utility_id(window);
+                if receiving || self.icon_targets.picture_coming(window) {
+                    self.ui.hold_utility_unseen(&id);
+                } else {
+                    self.tiles_unseen.remove(&window);
+                    revealed |= self.ui.reveal_utility(&id);
+                }
+            }
+            revealed
         }
 
         /// The icon of a minimized window's tile: its picture with its app's icon in the
-        /// corner, drawn again only when either changes. Empty while a window is still going
-        /// into the Dock without its picture yet (the genie is drawing it); its app's icon when
-        /// there is none (minimized before the shell started).
+        /// corner, drawn again only when either changes; its app's icon when there is none
+        /// (no picture of it was ever taken). A tile that shows up while its window is still
+        /// going into the Dock is kept unseen until it lands (`sync_tile_reveal`).
         fn ensure_tile_icon(
             &mut self,
             window: WindowId,
@@ -1687,11 +1709,14 @@ mod windows_app {
             let key = shell_core::minimized_utility_id(window);
             let thumbnail = self.icon_targets.thumbnail(window);
             let badge = self.icons.get_cached_with_gen(&app_id.to_ascii_lowercase());
-            let waiting = thumbnail.is_none() && receiving;
+            if !self.tile_sources.contains_key(&window)
+                && (receiving || self.icon_targets.picture_coming(window))
+            {
+                self.tiles_unseen.insert(window);
+            }
             let source = TileSource {
                 picture: thumbnail.as_ref().map_or(0, |t| t.generation),
                 badge: badge.map_or(0, |(_, generation)| generation),
-                waiting,
                 size,
             };
             if self.tile_sources.get(&window) == Some(&source)
@@ -1701,7 +1726,7 @@ mod windows_app {
             }
             let tile = shell_render::compose_minimized_tile(
                 thumbnail.as_ref().map(|t| &*t.picture),
-                badge.filter(|_| !waiting).map(|(icon, _)| icon),
+                badge.map(|(icon, _)| icon),
                 size,
             );
             self.icons.set_icon_exact(key.clone(), tile);
@@ -1710,7 +1735,7 @@ mod windows_app {
         }
 
         /// A window's picture arrived for its tile (or its app's icon changed): draws the tiles
-        /// again. Returns whether any changed.
+        /// again; a window landed: fades its tile in. Returns whether any changed.
         fn refresh_tile_icons(&mut self) -> bool {
             let receiving = self.icon_targets.receiving(self.monitor.screen_rect);
             let stale = self.model.utilities().iter().any(|util| {
@@ -1725,16 +1750,14 @@ mod windows_app {
                     .icons
                     .get_cached_with_gen(&app_id.to_ascii_lowercase())
                     .map_or(0, |(_, generation)| generation);
-                self.tile_sources.get(window).is_none_or(|known| {
-                    known.picture != picture
-                        || known.badge != badge
-                        || known.waiting != (picture == 0 && receiving)
-                })
+                self.tile_sources
+                    .get(window)
+                    .is_none_or(|known| known.picture != picture || known.badge != badge)
             });
             if stale {
                 self.ensure_all_icons(true);
             }
-            stale
+            self.sync_tile_reveal(receiving) || stale
         }
 
         /// Applies a live Recycle Bin fullness/count update and broadcasts it to secondary Docks.
@@ -5105,9 +5128,16 @@ mod windows_app {
                 DockWindowEvent::IpcWake => {
                     // It may be a window on its way into the Dock, or done.
                     self.update_visibility(window);
-                    // Or a minimized window's picture for its tile.
-                    if self.refresh_tile_icons() && !window.is_hidden() {
-                        self.render_and_present(window);
+                    // Or a minimized window's picture for its tile, or the window landed in it
+                    // (its tile fades in, also when an earlier change already started it).
+                    let tiles_changed = self.refresh_tile_icons();
+                    if !window.is_hidden() {
+                        if self.ui.is_animating() {
+                            self.wake_animation(window);
+                        }
+                        if tiles_changed {
+                            self.render_and_present(window);
+                        }
                     }
                     let DockRole::Main(main) = &self.role else {
                         self.handle_notes(window);

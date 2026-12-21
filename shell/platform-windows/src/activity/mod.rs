@@ -53,6 +53,7 @@ use crate::app_window::{
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::ActivityIpcServer;
+use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::settings::dock_config_path;
 use crate::system_ui_language;
@@ -289,6 +290,9 @@ pub fn run_activity_app() -> Result<(), PortError> {
             window.wake_handle(),
         );
         app.sampler = Some(sampler);
+        if app.menu_capture.is_none() {
+            app.menu_capture = window.ensure_dcomp_ctx().map(|ctx| start_menu_capture(&ctx));
+        }
 
         let opening = !window.is_visible();
         if !opening {
@@ -417,6 +421,8 @@ struct ActivityApp {
     quit_dialog: Option<ProcessKey>,
     inspect_pid: Option<u32>,
     pending_menu: Option<PendingActivityMenu>,
+    /// The Dock's glass for the menus, as Finder's have it; started with the first window.
+    menu_capture: Option<MenuCapture>,
     completed_menu_action: Rc<Cell<Option<Option<MenuAction>>>>,
     status: Option<StatusBanner>,
 
@@ -501,6 +507,7 @@ impl ActivityApp {
             quit_dialog: None,
             inspect_pid: None,
             pending_menu: None,
+            menu_capture: None,
             completed_menu_action: Rc::new(Cell::new(None)),
             status: None,
             chrome_state: WindowChromeState::new(WindowCapabilities::STANDARD),
@@ -2312,7 +2319,10 @@ impl AppWindowHandler for ActivityApp {
         let scale = self.scale;
         let dcomp_ctx = window.ensure_dcomp_ctx();
         let completed = Rc::clone(&self.completed_menu_action);
+        let capture = self.menu_capture.clone();
         Some(Box::new(move || {
+            // The system's blur only if the Dock's glass is not there by now.
+            let capture = capture.as_ref().and_then(wait_for_menu_capture);
             let cmd = show_glass_menu(
                 anchor,
                 monitor_rect,
@@ -2322,6 +2332,7 @@ impl AppWindowHandler for ActivityApp {
                 &menu.entries,
                 GlassBackdropContext {
                     dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture.as_ref(),
                     dock_material: true,
                     ..Default::default()
                 },

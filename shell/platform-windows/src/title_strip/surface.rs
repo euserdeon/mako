@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -31,7 +31,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE,
+    GetMessagePos, GetWindow, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOZORDER,
+    SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_NOPARENTNOTIFY,
     MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_PARENTOPENING, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_RBUTTONDOWN,
@@ -107,6 +112,37 @@ fn push(what: Seen) {
     }
 }
 
+/// What was seen, with moves that a later move on the same window, with the same buttons held, says
+/// all of left out: as Windows does with the moves it still has. A mouse that tells where it is a
+/// thousand times a second would otherwise have each one move a dragged window, which takes the app
+/// longer, and the window would fall further behind with every one.
+pub(super) fn coalesced(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut kept: Vec<Seen> = Vec::with_capacity(seen.len());
+    for what in seen {
+        if let (Some(Seen::Pointer(before)), Seen::Pointer(now)) = (kept.last(), &what)
+            && before.message == WM_MOUSEMOVE
+            && now.message == WM_MOUSEMOVE
+            && (before.surface, before.held) == (now.surface, now.held)
+        {
+            kept.pop();
+        }
+        kept.push(what);
+    }
+    kept
+}
+
+/// Where a pointer that is not the real one is, in a run over real apps that may not move it.
+#[cfg(test)]
+pub(super) static VIRTUAL: Mutex<Option<POINT>> = Mutex::new(None);
+
+/// A place packed as `GetMessagePos` packs it, left of the main display too.
+fn screen_point(packed: u32) -> POINT {
+    POINT {
+        x: i32::from(packed as u16 as i16),
+        y: i32::from((packed >> 16) as u16 as i16),
+    }
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: HWND,
     message: u32,
@@ -118,12 +154,14 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
         | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
-            let mut at = POINT {
-                x: i32::from(lparam.0 as u16 as i16),
-                y: i32::from((lparam.0 >> 16) as u16 as i16),
-            };
-            // SAFETY: Plain conversion for our own window.
-            let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+            // Where the pointer was when it happened, on the screen: not from where this window is
+            // now, which moves with the window that is dragged and is ahead of what is still to be
+            // read of the mouse.
+            // SAFETY: Plain read, of the message being handled.
+            let at = screen_point(unsafe { GetMessagePos() });
+            // A run over real apps that may not have the pointer is told where one would be.
+            #[cfg(test)]
+            let at = VIRTUAL.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(at);
             push(Seen::Pointer(Pointer {
                 surface: hwnd,
                 message,
@@ -160,6 +198,9 @@ pub(super) enum Kind {
     Label,
     /// Shows a live piece of another window.
     Mirror,
+    /// Inside of the app's window, over its bar, and not to be seen: it has the pointer there. To
+    /// the app the pointer is then on its own window, and it does not take it for gone.
+    Catcher,
 }
 
 /// What Windows draws behind a window that lets it: the wallpaper, dimmed, as it is at that very
@@ -221,6 +262,56 @@ impl Surface {
         Some(Self { hwnd, home: Some(Arc::clone(home)) })
     }
 
+    /// The thread it lives on, when not on that of the strips.
+    pub fn home(&self) -> Option<Arc<Home>> {
+        self.home.clone()
+    }
+
+    /// One at `home` inside of `owner`'s window, over all else in it.
+    pub fn inside(owner: HWND, home: &Arc<Home>) -> Option<Self> {
+        Self::of(owner, home, Kind::Catcher)
+    }
+
+    /// The pointer goes through it, to what is under it, while it still shows what it does.
+    pub fn let_through(&self) {
+        self.there(|hwnd| {
+            // SAFETY: Styles of our own window, and its opacity where it had none to keep.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let layered = style & WS_EX_LAYERED.0 as isize != 0;
+                let through = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | through);
+                // What paints itself all at once keeps doing so.
+                if !layered {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                }
+            }
+        });
+    }
+
+    /// Puts one inside of `owner` over `rect` of the screen, over all else in it, or hides it.
+    pub fn put_inside(&self, owner: HWND, rect: ScreenRect, show: bool) {
+        let raw = owner.0 as isize;
+        self.there(move |hwnd| {
+            let flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOSENDCHANGING;
+            if !show {
+                // SAFETY: Our own window.
+                let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_HIDEWINDOW) };
+                return;
+            }
+            let mut corner = POINT { x: rect.x, y: rect.y };
+            // SAFETY: A plain conversion, then our own window: the app may have put others of its
+            // own over it since.
+            unsafe {
+                let _ = ScreenToClient(super::window(raw), &mut corner);
+                let (w, h) = (rect.width.max(1), rect.height.max(1));
+                let after = GetWindow(hwnd, GW_HWNDPREV).ok().map(|_| HWND_TOP);
+                let order = if after.is_some() { flags } else { flags | SWP_NOZORDER };
+                let _ = SetWindowPos(hwnd, after, corner.x, corner.y, w, h, order | SWP_SHOWWINDOW);
+            }
+        });
+    }
+
     /// Does what only the thread it lives on can do with it.
     fn there(&self, what: impl FnOnce(HWND) + Send + 'static) {
         let raw = self.hwnd.0 as isize;
@@ -270,13 +361,18 @@ impl Surface {
                 Kind::Painted => WS_EX_LAYERED,
                 Kind::Label => WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 Kind::Mirror => WS_EX_NOREDIRECTIONBITMAP,
+                Kind::Catcher => WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
             };
-            let style = look | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let (style, frame) = if kind == Kind::Catcher {
+                (look | WS_EX_NOACTIVATE, WS_CHILD | WS_CLIPSIBLINGS)
+            } else {
+                (look | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP)
+            };
             let hwnd = CreateWindowExW(
                 style,
                 class,
                 None,
-                WS_POPUP,
+                frame,
                 0,
                 0,
                 1,
@@ -287,6 +383,10 @@ impl Surface {
                 None,
             )
             .ok()?;
+            if kind == Kind::Catcher {
+                // Seen by nobody, yet there for the pointer: what is not there at all lets it by.
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+            }
             let off = BOOL_TRUE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -356,8 +456,10 @@ impl Surface {
 
     /// Tells when the pointer goes away.
     pub fn watch_leave(&self) {
-        // Tests point with messages: the pointer itself is elsewhere, and would leave at once.
-        if cfg!(test) {
+        // Tests point with messages: the pointer itself is elsewhere, and would leave at once. Not
+        // in a run over real apps that points with it.
+        #[cfg(test)]
+        if !super::may_move_pointer() {
             return;
         }
         self.there(|hwnd| {
@@ -467,5 +569,61 @@ impl Drop for Mirror {
     fn drop(&mut self) {
         // SAFETY: Registered by us, once.
         let _ = unsafe { DwmUnregisterThumbnail(self.id) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_a_message_happened_is_read_left_of_and_above_the_main_display_too() {
+        let packed = |x: i16, y: i16| u32::from(x as u16) | (u32::from(y as u16) << 16);
+        assert_eq!(screen_point(packed(-1366, 14)), POINT { x: -1366, y: 14 });
+        assert_eq!(screen_point(packed(1919, -20)), POINT { x: 1919, y: -20 });
+        assert_eq!(screen_point(packed(0, 0)), POINT { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn moves_that_a_later_one_says_all_of_are_left_out() {
+        let (bar, lights) = (HWND(std::ptr::without_provenance_mut(1)), HWND(std::ptr::without_provenance_mut(2)));
+        let seen = |surface, message, x, held| {
+            Seen::Pointer(Pointer { surface, message, at: POINT { x, y: 10 }, held })
+        };
+        let left = 1;
+        let all = vec![
+            seen(bar, WM_LBUTTONDOWN, 0, left),
+            // A thousand a second while the window is dragged: only where it got to counts.
+            seen(bar, WM_MOUSEMOVE, 2, left),
+            seen(bar, WM_MOUSEMOVE, 4, left),
+            seen(bar, WM_MOUSEMOVE, 6, left),
+            // Each press and release stays where it was, with the move before it.
+            seen(bar, WM_LBUTTONUP, 6, 0),
+            seen(bar, WM_MOUSEMOVE, 8, 0),
+            // Another window, or other buttons, are moves of their own.
+            seen(lights, WM_MOUSEMOVE, 9, 0),
+            seen(lights, WM_MOUSEMOVE, 10, left),
+            Seen::Look,
+            seen(lights, WM_MOUSEMOVE, 11, left),
+        ];
+        let kept: Vec<(u32, i32)> = coalesced(all)
+            .into_iter()
+            .filter_map(|what| match what {
+                Seen::Pointer(pointer) => Some((pointer.message, pointer.at.x)),
+                Seen::Look => None,
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (WM_LBUTTONDOWN, 0),
+                (WM_MOUSEMOVE, 6),
+                (WM_LBUTTONUP, 6),
+                (WM_MOUSEMOVE, 8),
+                (WM_MOUSEMOVE, 9),
+                (WM_MOUSEMOVE, 10),
+                (WM_MOUSEMOVE, 11),
+            ]
+        );
     }
 }

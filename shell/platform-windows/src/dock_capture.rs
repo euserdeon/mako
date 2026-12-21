@@ -557,6 +557,9 @@ pub(crate) struct CaptureRequest {
     /// The part of it that a change has to reach for the client to be told: what its glass reads
     /// now. `None` for all of it.
     pub(crate) watched: Option<ScreenRect>,
+    /// Where no window is seen, only the wallpaper and what the window animations draw: a strip
+    /// windows are kept out of (`DockCapture::keep_clear`). `None` for nowhere.
+    pub(crate) clear: Option<ScreenRect>,
 }
 
 /// How soon a client needs the desktop's changes.
@@ -604,6 +607,7 @@ impl CaptureClient {
                 requested: ScreenRect::default(),
                 capacity: (0, 0),
                 watched: None,
+                clear: None,
             },
             pace: CapturePace::Live,
             frame: None,
@@ -1301,6 +1305,27 @@ impl DockCapture {
         }
     }
 
+    /// Keeps the windows out of `part` of the crop (`None`: out of none of it): there it has the
+    /// wallpaper, and what the window animations draw. For a strip that windows are kept out of,
+    /// the menu bar's, which some still reach into: the edge of a maximized window, which Windows
+    /// leaves under it, and an app being maximized, which draws its bar there for a frame or two
+    /// before it moves it down. Desktop duplication has no wallpaper of its own: it shows all.
+    pub(crate) fn keep_clear(&self, part: Option<ScreenRect>) {
+        if self.source.0.backend != CaptureBackend::DwmVisual {
+            return;
+        }
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+            && client.request.clear != part
+        {
+            client.request.clear = part;
+            drop(state);
+            shared.notify();
+        }
+    }
+
     /// How soon this crop needs what changes behind it. The shared-visual backend leaves the
     /// desktop's frames alone, at no GPU cost, while no client needs them; the newest is at hand
     /// for when one does.
@@ -1486,6 +1511,8 @@ pub(crate) struct CropLane {
     copied: Option<(u64, ScreenRect, u32)>,
     /// What the last look compared (`CaptureRegion::watched`): the rest may have changed since.
     watched: ScreenRect,
+    /// What the last look kept clear of windows (`CaptureRequest::clear`).
+    cleared: Option<ScreenRect>,
     serial: u64,
 }
 
@@ -1506,6 +1533,7 @@ impl CropLane {
                 || rotation != region.output.rotation
                 || intersection(copied, region.screen) != region.screen
                 || intersection(self.watched, region.watched) != region.watched
+                || self.cleared != region.request.clear
         })
     }
 
@@ -1641,6 +1669,7 @@ impl CropLane {
             true
         };
         self.watched = region.watched;
+        self.cleared = region.request.clear;
         if pixels_changed {
             let turn = gpu.turn();
             let needs_priv = self
@@ -2235,6 +2264,7 @@ mod tests {
             requested: ScreenRect::new(0, 0, 64, 64),
             capacity: (64, 64),
             watched,
+            clear: None,
         };
         let output = CaptureOutput {
             bounds: ScreenRect::new(0, 0, 64, 64),
@@ -2282,6 +2312,7 @@ mod tests {
                 requested: ScreenRect::new(0, 0, 64, 64),
                 capacity: (64, 64),
                 watched,
+                clear: None,
             };
             let output = CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),
@@ -2309,6 +2340,7 @@ mod tests {
             requested: ScreenRect::new(-20, 40, 100, 60),
             capacity: (100, 60),
             watched,
+            clear: None,
         };
         let output = CaptureOutput {
             bounds: ScreenRect::new(0, 0, 200, 80),
@@ -2375,6 +2407,7 @@ mod tests {
                 requested: ScreenRect::new(0, 0, 64, 64),
                 capacity: (64, 64),
                 watched: None,
+                clear: None,
             },
             CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),
