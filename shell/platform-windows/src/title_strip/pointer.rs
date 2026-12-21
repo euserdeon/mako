@@ -1,6 +1,9 @@
 //! What the pointer does on the strips: presses the lights, drags the window and reaches what
 //! the app has in its bar.
 
+// `#[cfg(all())] // DRAG-LOG` are switches for the drag log, flipped to `any()` to leave it out.
+#![allow(clippy::non_minimal_cfg)]
+
 use std::sync::mpsc::SendError;
 use std::time::{Duration, Instant};
 
@@ -1303,7 +1306,7 @@ fn zooms_on_second_press(
     double: Duration,
 ) -> bool {
     let came_off = off.is_some_and(|off| off.hwnd == hwnd && off.asked.elapsed() <= double);
-    !(came_off && !zoomed)
+    !came_off || zoomed
 }
 
 /// What a pointer message on the strips is while what is dragged goes along with the pointer seen.

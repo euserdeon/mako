@@ -81,7 +81,8 @@ fn decode(bytes: &[u8]) -> Option<IconBitmap> {
     if w == 0 || h == 0 || w > MOST || h > MOST || bytes.len() != 8 + (w * h * 4) as usize {
         return None;
     }
-    let pixels = bytes[8..].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let (words, _) = bytes[8..].as_chunks::<4>();
+    let pixels = words.iter().map(|w| u32::from_le_bytes(*w)).collect();
     Some(IconBitmap::new(w, h, pixels))
 }
 

@@ -26,6 +26,8 @@ pub(super) enum MapStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+// Every layer is one of Esri's: the name says whose tiles they are.
+#[allow(clippy::enum_variant_names)]
 pub(super) enum TileLayer {
     EsriDarkBase,
     EsriDarkLabels,

@@ -1960,9 +1960,9 @@ fn apply_bottom_scrim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32) {
             let idx = row_off + px as usize;
             let dst = canvas.pixels[idx];
             let a = (dst >> 24) & 0xFF;
-            let dr = (((dst >> 16) & 0xFF) * inv_256 >> 8) + add_r;
-            let dg = (((dst >> 8) & 0xFF) * inv_256 >> 8) + add_g;
-            let db = ((dst & 0xFF) * inv_256 >> 8) + add_b;
+            let dr = ((((dst >> 16) & 0xFF) * inv_256) >> 8) + add_r;
+            let dg = ((((dst >> 8) & 0xFF) * inv_256) >> 8) + add_g;
+            let db = (((dst & 0xFF) * inv_256) >> 8) + add_b;
             canvas.pixels[idx] = (a << 24) | (dr.min(255) << 16) | (dg.min(255) << 8) | db.min(255);
         }
     }

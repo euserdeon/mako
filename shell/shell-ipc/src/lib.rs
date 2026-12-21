@@ -118,6 +118,8 @@ pub enum SettingsMessage {
 /// Messages sent to the Space app (`\\.\pipe\mako-space-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum SpaceMessage {
     /// Bring the existing Mako Space window forward (single instance).
     Focus,

@@ -10,6 +10,9 @@
 //! When the button is let go the app's window is put where it was let go and seen again, and this
 //! goes.
 
+// `#[cfg(all())] // DRAG-LOG` are switches for the drag log, flipped to `any()` to leave it out.
+#![allow(clippy::non_minimal_cfg)]
+
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};

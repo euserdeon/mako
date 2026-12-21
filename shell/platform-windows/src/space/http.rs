@@ -48,12 +48,9 @@ struct ParsedUrl {
 
 fn parse_url(url: &str) -> Option<ParsedUrl> {
     let trimmed = url.trim();
-    let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return None;
+    let (https, rest) = match trimmed.strip_prefix("https://") {
+        Some(r) => (true, r),
+        None => (false, trimmed.strip_prefix("http://")?),
     };
 
     let (authority, path_and_query) = match rest.find('/') {

@@ -391,7 +391,7 @@ fn create_service_window() -> Option<HWND> {
 
 enum SwitcherGlass {
     Shader(Box<MenuShader>),
-    Plain(HostBackdrop),
+    Plain(Box<HostBackdrop>),
 }
 
 struct OwnedSwitcherHwnd(HWND);
@@ -500,7 +500,7 @@ impl SwitcherWindow {
                 tone_curve,
             )
             .ok()
-            .map(SwitcherGlass::Plain)
+            .map(|backdrop| SwitcherGlass::Plain(Box::new(backdrop)))
         });
 
         let Some(glass) = glass else {

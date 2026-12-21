@@ -370,7 +370,7 @@ fn create_service_window() -> Option<HWND> {
 
 enum HudGlass {
     Shader(Box<MenuShader>),
-    Plain(HostBackdrop),
+    Plain(Box<HostBackdrop>),
 }
 
 /// Owns the HUD HWND as the LAST field of `HudWindow` so `HudGlass` (`MenuShader` / `HostBackdrop`)
@@ -468,7 +468,7 @@ impl HudWindow {
                 tone_curve,
             )
             .ok()
-            .map(HudGlass::Plain)
+            .map(|backdrop| HudGlass::Plain(Box::new(backdrop)))
         });
 
         let Some(glass) = glass else {

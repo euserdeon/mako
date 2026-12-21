@@ -666,11 +666,10 @@ impl Scene {
         let active = view.tabs.active_index();
         let lifted = |n: usize| n == active || matches!(view.hovered, Some(Hit::Tab(k) | Hit::TabClose(k) | Hit::TabAudio(k)) if k == n);
         // Hairlines between tabs that are not lifted, as in Safari's tab bar.
-        for n in 1..layout.tabs.len() {
+        for (n, &r) in layout.tabs.iter().enumerate().skip(1) {
             if lifted(n) || lifted(n - 1) || view.drag.is_some() {
                 continue;
             }
-            let r = layout.tabs[n];
             let line = RectF::new((r.x - 1.0 * s).round(), r.y + r.height * 0.25, s.round().max(1.0), r.height * 0.5);
             canvas.fill_rect(line, with_alpha(palette.separator, 0.9));
         }

@@ -538,7 +538,7 @@ enum Glass {
     /// Dock's capture sees behind the banner.
     Shader(Box<MenuShader>),
     /// The system's blur behind the window, where the Dock's capture cannot be shared.
-    Plain(HostBackdrop),
+    Plain(Box<HostBackdrop>),
 }
 
 struct Banner {
@@ -1064,7 +1064,7 @@ impl Service {
         )
         .inspect_err(|err| crate::shell_diag(&format!("alerts: banner glass: {err}")))
         .ok()
-        .map(Glass::Plain)
+        .map(|backdrop| Glass::Plain(Box::new(backdrop)))
     }
 
     /// Sends every banner still open to its place down the stack; `moved` when the display

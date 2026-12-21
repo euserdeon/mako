@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mako_chrome::{ChromeAction, ChromeAnimation, TrafficLightKind};
+use mako_chrome::{ChromeAction, ChromeAnimation};
 use mako_ui::canvas::ClipRect;
 use mako_ui::geom::RectF;
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
@@ -1277,6 +1277,8 @@ impl AppWindowHandler for SpaceApp {
                 return;
             }
             AppWindowEvent::SmokeTimeout => {}
+            // Space keeps nothing dropped on it, and minimized it simply waits.
+            AppWindowEvent::Minimized | AppWindowEvent::ExternalDrop(_) => {}
         }
 
         if self.damage.is_dirty() {
@@ -1603,8 +1605,10 @@ mod tests {
                 let w = (1060.0 * scale) as u32;
                 let h = (720.0 * scale) as u32;
                 let mut scene = Scene::new(&fonts);
-                let mut appearance = Appearance::default();
-                appearance.interface = theme;
+                let appearance = Appearance {
+                    interface: theme,
+                    ..Appearance::default()
+                };
                 let lang = Language::PtBr;
                 let strings = space_strings(lang);
                 let ui = ui_strings(lang);
