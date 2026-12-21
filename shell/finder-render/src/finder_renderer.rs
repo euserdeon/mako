@@ -18,7 +18,7 @@ use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
 use mako_ui::widgets::segmented::{
-    GlassIconSegment, Segment, draw_glass_icon_segmented, draw_segmented,
+    Segment, draw_segmented,
 };
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
