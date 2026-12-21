@@ -8,11 +8,13 @@ use mako_chrome::{
     WindowChromeState,
 };
 use shell_core::{MonitorMetrics, ScreenRect};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Dwm::{DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GUI_INMOVESIZE,
+    ShowCursor,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumChildWindows, GA_PARENT,
+    GA_ROOTOWNER, GUI_INMOVESIZE,
     GUITHREADINFO, GW_HWNDFIRST, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowArranged, IsWindowVisible, IsZoomed,
@@ -20,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetWindowPos, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
+
+use windows::core::BOOL;
 
 use super::along::Along;
 use super::bare;
@@ -32,7 +36,7 @@ use super::under::{self, Under};
 use super::home::Home;
 use super::surface::{Backdrop, Kind, Mirror, Sink, Surface};
 use crate::dpi::monitor_metrics_at;
-use crate::window_query::{class_name, frame_rect, is_cloaked, window_rect};
+use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
 
 /// How long a new window may take to draw its bar, and one in use to change it.
 pub(super) const NEW_WINDOW: Duration = Duration::from_secs(8);
@@ -120,6 +124,8 @@ pub(super) enum Aside {
 
 pub(super) struct Strip {
     pub target: HWND,
+    /// The window the pointer is passed on to: the app's, or the web view in it that draws its bar.
+    pub input: HWND,
     pub pid: u32,
     pub reach: Reach,
     pub scale: f32,
@@ -138,6 +144,8 @@ pub(super) struct Strip {
     pub over: Option<i32>,
     /// How many looks in a row found the same over it.
     pub covered_looks: u32,
+    /// How many looks in a row found no room for the marbles in the bar.
+    pub no_room: u8,
     /// Whether the app's text cursor is in the bar, and when it was last asked for, with the
     /// window inside the app that has it.
     pub typing_in_bar: bool,
@@ -194,11 +202,90 @@ pub(super) struct Strip {
     cover: Surface,
     /// What covers the buttons from inside of the window, while that is dragged.
     under: Option<Under>,
+    /// The window came off the edge as it was dragged: its buttons are covered from outside until
+    /// it comes to rest. An app whose size just changed may still be putting its own windows over
+    /// anything inside of it.
+    pub came_off: bool,
+    /// What stands in for the window while it is dragged: the strip stays over it as it would
+    /// over the window, and leaves the window as it is, unseen, until it is there again.
+    pub stood_in: Option<HWND>,
+    /// The app put its own windows over what covered its buttons from inside of it: they are
+    /// covered from outside from then on.
+    overrun: bool,
     /// What Windows draws behind the app's bar, and behind ours.
     backdrop: Option<Backdrop>,
     lights: Surface,
+    /// Inside of the app's window, it has the pointer over the bar of an app that is told where it
+    /// is: see [`Kind::Catcher`]. What is over it lets the pointer through.
+    catcher: Option<Surface>,
+    /// Where it was put, and whether it shows.
+    caught: Option<(ScreenRect, bool)>,
+    /// The app moves something of its bar with the real pointer, which went where the app has it.
+    pub carries: bool,
     /// Those in the moved piece, then those in the cover.
     mirrors: Vec<Option<Mirror>>,
+}
+
+/// Whether the windows of a kind take a pointer that is on a window inside of them to be still on
+/// them: those built on Chrome do not tell their page it left, for the windows of plugins and of
+/// their own pages. Others, such as Firefox, take it for gone at once.
+fn keeps_pointer_inside(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin")
+}
+
+/// The window built on Chrome that draws the bar of `target` at `at`: the window itself, or, in an
+/// app made of a page in a web view, the deepest one inside of it that holds that place.
+fn drawing_chrome(target: HWND, at: POINT) -> Option<HWND> {
+    if keeps_pointer_inside(&class_name(target)) {
+        return Some(target);
+    }
+    unsafe extern "system" fn add(child: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the vector below, alive for the whole enumeration.
+        unsafe { (*(found.0 as *mut Vec<HWND>)).push(child) };
+        true.into()
+    }
+    let mut inside: Vec<HWND> = Vec::new();
+    // SAFETY: See `add`.
+    let _ = unsafe { EnumChildWindows(Some(target), Some(add), LPARAM(&raw mut inside as isize)) };
+    let candidates: Vec<(HWND, u32, ScreenRect)> = inside
+        .into_iter()
+        // SAFETY: Plain read.
+        .filter(|child| unsafe { IsWindowVisible(*child) }.as_bool())
+        .filter(|child| keeps_pointer_inside(&class_name(*child)))
+        .filter_map(|child| Some((child, depth_in(target, child)?, window_rect(child)?)))
+        .collect();
+    deepest_at(&candidates, at)
+}
+
+/// How many windows down `child` is in `target`.
+fn depth_in(target: HWND, child: HWND) -> Option<u32> {
+    let mut at = child;
+    for depth in 1..32 {
+        // SAFETY: Plain read.
+        let parent = unsafe { GetAncestor(at, GA_PARENT) };
+        if parent == target {
+            return Some(depth);
+        }
+        if parent.is_invalid() {
+            return None;
+        }
+        at = parent;
+    }
+    None
+}
+
+/// Of windows with how deep each is and where, the deepest that holds `at`.
+fn deepest_at<T: Copy>(candidates: &[(T, u32, ScreenRect)], at: POINT) -> Option<T> {
+    candidates
+        .iter()
+        .filter(|(_, _, rect)| rect.contains(at.x, at.y))
+        .max_by_key(|(_, depth, _)| *depth)
+        .map(|(window, ..)| *window)
+}
+
+/// The thread the windows of a strip live on, when they belong to the app's.
+fn home_of(surfaces: Option<&[Option<Surface>; 5]>) -> Option<Arc<Home>> {
+    surfaces?.iter().flatten().find_map(Surface::home)
 }
 
 pub(super) fn metrics(frame: ScreenRect) -> MonitorMetrics {
@@ -231,12 +318,29 @@ impl Strip {
             takes.then_some(made)
         });
         let owned = its_own.is_some();
+        // An app told where the pointer is lights what it is on itself, if only it takes the
+        // pointer to be on its window: the window that draws the bar, which may be a web view
+        // inside of the app's.
+        let near_top = POINT { x: frame.x + frame.width / 2, y: frame.y + (8.0 * scale) as i32 };
+        let drawing = drawing_chrome(target, near_top);
+        let catcher = home_of(its_own.as_ref())
+            .zip(drawing)
+            .and_then(|(home, drawing)| Surface::inside(drawing, &home));
+        let input = drawing.filter(|_| catcher.is_some()).unwrap_or(target);
+        let reach = if catcher.is_some() { Reach::Messages } else { Reach::of(&class_name(target)) };
         let [ground, moved, patch, cover, lights] =
             its_own.unwrap_or_else(|| kinds.map(Surface::new));
+        if catcher.is_some()
+            && let (Some(ground), Some(moved)) = (&ground, &moved)
+        {
+            ground.let_through();
+            moved.let_through();
+        }
         let mut strip = Self {
             target,
+            input,
             pid,
-            reach: Reach::of(&class_name(target)),
+            reach,
             scale,
             shift: (ROOM * scale).round() as i32,
             frame,
@@ -246,6 +350,7 @@ impl Strip {
             looks: [None, None],
             over: None,
             covered_looks: 0,
+            no_room: 0,
             typing_in_bar: false,
             caret: None,
             pending: None,
@@ -280,8 +385,14 @@ impl Strip {
             patch: patch?,
             cover: cover?,
             under: None,
+            came_off: false,
+            stood_in: None,
+            overrun: false,
             backdrop: None,
             lights: lights?,
+            catcher,
+            caught: None,
+            carries: false,
             mirrors: Vec::new(),
             moved: moved?,
         };
@@ -329,7 +440,14 @@ impl Strip {
         }
     }
 
-    pub fn part(&self, surface: HWND) -> Option<Part> {
+    /// Which part the pointer is on, at `at` of the screen.
+    pub fn part(&self, surface: HWND, at: POINT) -> Option<Part> {
+        if self.catcher.as_ref().is_some_and(|catcher| catcher.hwnd() == surface) {
+            // Before the moved piece is the bar behind the lights, and after it the bar itself.
+            let x = at.x - self.frame.x;
+            let solid = self.shape().map_or(0, |shape| shape.solid);
+            return Some(if (self.shift..solid).contains(&x) { Part::Moved } else { Part::Bar });
+        }
         if surface == self.lights.hwnd() {
             Some(Part::Lights)
         } else if surface == self.moved.hwnd() {
@@ -348,15 +466,84 @@ impl Strip {
     pub fn surface_of(&self, hwnd: HWND) -> Option<&Surface> {
         [&self.lights, &self.cover, &self.patch, &self.moved, &self.ground]
             .into_iter()
+            .chain(&self.catcher)
             .find(|surface| surface.hwnd() == hwnd)
     }
 
     pub fn surface(&self, part: Part) -> &Surface {
-        match part {
-            Part::Lights => &self.lights,
-            Part::Moved => &self.moved,
-            Part::Bar => &self.ground,
+        match (part, &self.catcher) {
+            (Part::Lights, _) => &self.lights,
+            (_, Some(catcher)) => catcher,
+            (Part::Moved, None) => &self.moved,
+            (Part::Bar, None) => &self.ground,
         }
+    }
+
+    /// Whether the app is told where the pointer is over its bar, and takes it to be on its window.
+    pub fn is_caught(&self, surface: HWND) -> bool {
+        self.catcher.as_ref().is_some_and(|catcher| catcher.hwnd() == surface)
+    }
+
+    /// Whether the app takes the pointer over its bar to be on its own window.
+    pub fn catches(&self) -> bool {
+        self.catcher.is_some()
+    }
+
+    /// Whether free `WM_MOUSEMOVE` messages to `self.input` must carry `MK_XBUTTON1` so Chromium's
+    /// `HWNDMessageHandler` skips `TrackMouseEvent(TME_LEAVE)` while Blink still updates `:hover`
+    /// and `WM_SETCURSOR`.
+    ///
+    /// Needed for embedded child `Chrome_WidgetWin` web views (`input != target`, such as CEF /
+    /// Steam on Chromium <= 127, WebView2, Tauri) that lack Chromium 128+'s `IsChild` guard on
+    /// `WM_MOUSELEAVE`. Top-level Chromium windows (`input == target`, such as Chrome/Edge/Brave)
+    /// are excluded so their Views `TabStrip` keeps receiving `ET_MOUSE_MOVED` hover events.
+    pub fn keeps_hover_with_button(&self) -> bool {
+        self.catches() && self.input != self.target
+    }
+
+    /// Whether the bar currently shows browser tabs that can be dragged with [`Strips::carry`].
+    pub fn has_tabs(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.reading.tabs)
+    }
+
+    /// Attaches (or re-attaches) the child catcher when an embedded `Chrome_WidgetWin` web view
+    /// appears after `Strip::new` (e.g. a CEF/WebView2 app that creates its top-level frame before
+    /// its child renderer window) or is recreated. Returns `true` when a catcher was newly attached.
+    pub fn ensure_catcher(&mut self) -> bool {
+        if self.catcher.is_some() && self.input != self.target {
+            let dead = !alive(self.input)
+                || self.catcher.as_ref().is_some_and(|catcher| !alive(catcher.hwnd()));
+            if !dead {
+                return false;
+            }
+            self.catcher = None;
+            self.caught = None;
+            self.input = self.target;
+            self.reach = Reach::of(&class_name(self.target));
+        }
+        if self.catcher.is_some() || !self.owned {
+            return false;
+        }
+        let Some(home) = self.ground.home() else {
+            return false;
+        };
+        let near_top = POINT {
+            x: self.frame.x + self.frame.width / 2,
+            y: self.frame.y + (8.0 * self.scale) as i32,
+        };
+        let Some(drawing) = drawing_chrome(self.target, near_top) else {
+            return false;
+        };
+        let Some(catcher) = Surface::inside(drawing, &home) else {
+            return false;
+        };
+        self.ground.let_through();
+        self.moved.let_through();
+        self.input = drawing;
+        self.reach = Reach::Messages;
+        self.catcher = Some(catcher);
+        self.caught = None;
+        true
     }
 
     pub fn is_dark(&self) -> bool {
@@ -374,7 +561,14 @@ impl Strip {
     pub fn lift(&mut self) {
         // SAFETY: Plain read.
         let zoomed = unsafe { IsZoomed(self.target) }.as_bool();
-        if self.under.is_some() || self.hidden || zoomed || self.aside != Aside::No {
+        // A tab the app drags may take its window along, whose buttons are to stay covered then.
+        let aside = matches!(self.aside, Aside::Menu | Aside::All);
+        // What a window built on Chrome draws goes over a window put inside of it, as with a tab
+        // dragged out of a browser, which Windows moves: what covers its buttons from outside goes
+        // along with it instead.
+        let draws_over = self.catcher.is_some();
+        let outside = zoomed || self.came_off || self.overrun;
+        if self.under.is_some() || self.hidden || outside || aside || draws_over {
             return;
         }
         let (Some(shown), Some(shape)) = (&self.shown, self.shape()) else {
@@ -420,6 +614,17 @@ impl Strip {
         self.backdrop.is_none() && self.under.as_ref().is_some_and(Under::is_up)
     }
 
+    /// Gives up what covers the buttons from inside once the app has put its own windows over it.
+    /// `true` when it did: what covers them from outside is to be put back.
+    fn give_up_inside(&mut self) -> bool {
+        if !self.under.as_ref().is_some_and(Under::is_overrun) {
+            return false;
+        }
+        self.under = None;
+        self.overrun = true;
+        true
+    }
+
     /// The colour of the bar in its last `own` columns, counted from its left end: that is where an
     /// app that is behind with a new width still has it. What is further than it was is as its last.
     fn tint_of(&self, reading: &Reading, own: i32) -> Vec<u32> {
@@ -436,6 +641,7 @@ impl Strip {
         }
         let sized = self.narrowest.1.take().is_some();
         let under = self.under.take();
+        self.came_off = false;
         self.went = (None, 0);
         if sized || under.is_some() {
             self.repaint();
@@ -537,6 +743,7 @@ impl Strip {
         self.over = None;
         self.items = None;
         self.tries = 0;
+        self.ensure_catcher();
         let first = old.is_none();
         self.repaint();
         self.place();
@@ -548,6 +755,7 @@ impl Strip {
         self.pending = None;
         self.guessed = false;
         self.tries = 0;
+        let attached = self.ensure_catcher();
         let same = self.shown.as_ref().is_some_and(|shown| {
             shown.reading.left_ink == probe.reading.left_ink
                 && shown.reading.is_of_the_tint_of(&probe.reading)
@@ -560,7 +768,7 @@ impl Strip {
                 && shown.reading.across == probe.reading.across
         });
         let bare = self.is_bare() != probe.bare;
-        if self.over.take().is_some() || bare {
+        if self.over.take().is_some() || bare || attached {
             // What lay over the bar is gone, or the buttons that were covered.
             self.shown = Some(probe);
             self.items = None;
@@ -616,9 +824,15 @@ impl Strip {
         } else {
             ((shape.width - shape.own).max(shape.solid), &shown.grips[..])
         };
-        let tint = (&reading.tint[..], self.shift + self.edge());
-        let ground =
+        let tint = (&reading.tint[..], self.shift + self.moved_from());
+        let mut ground =
             paint::ground(&reading.left_ink, tint, wide, shape.solid, grips, self.outline);
+        // The app's own rim is seen through, as it is all down its window.
+        let rim = self.own_rim().min(wide).max(0) as usize;
+        for row in ground.chunks_mut(wide.max(1) as usize) {
+            let rim = rim.min(row.len());
+            row[..rim].fill(0);
+        }
         self.ground.paint(&ground, wide, shape.height);
         let tint = self.tint_of(reading, shape.own);
         let tint = (&tint[..], reading.middle);
@@ -662,7 +876,7 @@ impl Strip {
             height: shape.height,
             shift: self.shift,
             cut: shape.cut,
-            edge: self.edge(),
+            edge: self.moved_from(),
             buttons: if shown.bare { 0 } else { shape.own },
             outline: self.outline,
             lights,
@@ -674,6 +888,19 @@ impl Strip {
     /// The first pixels of the bar are the edge of the window: they do not move.
     fn edge(&self) -> i32 {
         (2.0 * self.scale).round() as i32
+    }
+
+    /// How wide a rim the app draws along the left of its window, wider than the edge that is
+    /// always left of it, as Steam's: it stays the app's own, seen beside the marbles as all down
+    /// the window, and what moves starts after it. 0 for most, which draw none.
+    fn own_rim(&self) -> i32 {
+        let edge = self.shown.as_ref().and_then(|shown| shown.reading.edge);
+        edge.filter(|edge| *edge > self.edge()).unwrap_or(0)
+    }
+
+    /// Where what moved starts in the bar, past the window's edge.
+    fn moved_from(&self) -> i32 {
+        self.edge().max(self.own_rim())
     }
 
     /// Draws the piece of the app's bar where it moved to, and the bar itself behind the lights
@@ -757,7 +984,9 @@ impl Strip {
                 .then_some((client.x, client.y))
         };
         let (x, y) = corner?;
-        let (edge, rim) = (self.edge(), self.outline.rim);
+        let (edge, rim) = (self.moved_from(), self.outline.rim);
+        // Up to the end of the app's own rim the window is seen as it is.
+        let own_rim = self.own_rim().max(rim);
         let (x, y) = (self.frame.x - x, self.frame.y - y);
         // So much of the window from a place in it, as tall as what it goes to.
         let piece = |(left, wide): (i32, i32), top: i32, to: ScreenRect| {
@@ -788,8 +1017,8 @@ impl Strip {
                 rim,
                 ScreenRect::new(self.shift + edge - rim, 0, cut - edge, height - rim),
             ),
-            bar(rim, round, height),
-            bar(round, rim, round),
+            bar(own_rim, round, height),
+            bar(round.max(own_rim), rim, round),
         ];
         Some(in_moved.into_iter().chain(over_buttons.into_iter().flatten()).collect())
     }
@@ -806,6 +1035,7 @@ impl Strip {
     /// Puts everything where the window is, or hides it with the window. `true` when it came
     /// back into view.
     pub fn place(&mut self) -> bool {
+        self.give_up_inside();
         if let Some(frame) = frame_rect(self.target) {
             self.resized(frame.width);
             if frame != self.frame {
@@ -909,11 +1139,39 @@ impl Strip {
                 let _ = unsafe { SetWindowPos(window, None, x, y, w, h, common | flags) };
             }
         }
+        if let Some(catcher) = &self.catcher {
+            // Where the bar of ours is, up to the end of the moved piece: past that the app has its
+            // own where it shows it. It goes with the window by itself, so it is only put again
+            // when the bar changes.
+            let over = ScreenRect::new(x + rim, y + rim, solid - rim, height - rim);
+            let there = show && self.aside == Aside::No;
+            if self.caught != Some((over, there)) {
+                self.caught = Some((over, there));
+                catcher.put_inside(self.input, over, there);
+            }
+        }
         came_back
+    }
+
+    /// The app may have put a window of its own over ours inside of it, the one that takes the
+    /// pointer over the bar, as one that draws a page that opened: then the pointer went through
+    /// to the app where it really is, which lit what is that much to the right of what it is on as
+    /// shown. Ours goes over it again.
+    pub fn keep_catching(&self) {
+        let (Some(catcher), Some((over, true))) = (&self.catcher, self.caught) else {
+            return;
+        };
+        // SAFETY: Plain read.
+        if unsafe { GetWindow(catcher.hwnd(), GW_HWNDPREV) }.is_ok() {
+            catcher.put_inside(self.input, over, true);
+        }
     }
 
     /// Moves the window and the strip as one, so neither trails the other.
     pub fn move_by(&mut self, dx: i32, dy: i32) {
+        if self.give_up_inside() {
+            self.place();
+        }
         self.lift();
         // SAFETY: Plain read.
         if self.is_covered_inside() && unsafe { IsWindowVisible(self.patch.hwnd()) }.as_bool() {
@@ -947,9 +1205,52 @@ impl Strip {
         );
     }
 
+    /// The window's frame is at `at` from now, as what stands in for it shows it. Its own windows
+    /// stay where they are meanwhile, shown in that, and are put over the window when it goes.
+    pub fn frame_to(&mut self, at: POINT) {
+        self.frame = ScreenRect::new(at.x, at.y, self.frame.width, self.frame.height);
+    }
+
+    /// Its windows, from the back to the front.
+    pub fn back_to_front(&self) -> [HWND; 5] {
+        [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights].map(Surface::hwnd)
+    }
+
+    /// The lowest of its windows: what stands in for the window goes right under it.
+    pub fn lowest(&self) -> HWND {
+        self.ground.hwnd()
+    }
+
     /// From the front to the back.
     fn layers(&self) -> [HWND; 5] {
         [&self.lights, &self.cover, &self.patch, &self.moved, &self.ground].map(Surface::hwnd)
+    }
+
+    /// Whether `rect` overlaps the strip's title bar area.
+    pub fn overlaps_bar_rect(&self, rect: ScreenRect) -> bool {
+        self.bar()
+            .is_some_and(|(height, _)| rect_overlaps_bar(rect, self.frame, height))
+    }
+
+    fn overlaps_bar(&self, hwnd: HWND) -> bool {
+        window_rect(hwnd).is_some_and(|rect| self.overlaps_bar_rect(rect))
+    }
+
+    /// Whether `upper` sits above `lower` in the z-order.
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        // SAFETY: Plain z-order walk, bounded against transient races.
+        let mut at = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+        for _ in 0..1024 {
+            let Ok(window) = at else {
+                return false;
+            };
+            if window == lower {
+                return true;
+            }
+            // SAFETY: Plain read.
+            at = unsafe { GetWindow(window, GW_HWNDNEXT) };
+        }
+        false
     }
 
     /// Whether the strip is right over the window, with nothing of others in between.
@@ -962,12 +1263,21 @@ impl Strip {
             while let Ok(window) = at {
                 if next < layers.len() && window == layers[next] {
                     next += 1;
+                } else if Some(window) == self.stood_in {
+                    // Of the window itself, as it is seen.
                 } else if layers.contains(&window) {
                     return false;
                 } else if window == self.target {
                     return next == layers.len();
                 } else if next > 0 && !top && IsWindowVisible(window).as_bool() {
-                    return false;
+                    // An owned popup of this same window that sits completely below the title bar
+                    // (e.g. a dropdown menu) neither covers the strip nor is covered by it: leave
+                    // the z-order alone instead of restacking on every menu switch.
+                    let owned_below = GetAncestor(window, GA_ROOTOWNER) == self.target
+                        && !self.overlaps_bar(window);
+                    if !owned_below {
+                        return false;
+                    }
                 }
                 at = GetWindow(window, GW_HWNDNEXT);
             }
@@ -979,7 +1289,7 @@ impl Strip {
     /// a press on the app brings the app to the front and nothing tells; behind others it is
     /// right above its own.
     pub fn stack(&mut self, force: bool) {
-        if self.hidden && !self.stuck {
+        if self.hidden && !self.stuck || self.stood_in.is_some() {
             return;
         }
         // SAFETY: Plain read.
@@ -1038,7 +1348,12 @@ impl Strip {
                 over_target = Some(on_top.last().copied());
                 break;
             }
-            if !layers.contains(&window) {
+            // One out of sight does not count, as what stood in for a window in a drag, kept for the
+            // next: right under the strip, taken for where the strip goes, it would take the strip
+            // down under it one window at a time, and each in its turn would be a frame under the
+            // ones behind it, the marbles under the bar.
+            // SAFETY: Plain read.
+            if !layers.contains(&window) && unsafe { IsWindowVisible(window) }.as_bool() {
                 on_top.push(window);
             }
             // SAFETY: As above.
@@ -1051,8 +1366,12 @@ impl Strip {
         let mut above = match anchor {
             Some(anchor) => anchor,
             None => {
+                // Only one that is not on top: asked to leave and come back, it is under its
+                // window for as long as that takes, and may be missing from a frame.
                 for window in [layers[layers.len() - 1], layers[0]] {
-                    Self::ask_for_top(window);
+                    if !is_top(window) {
+                        Self::ask_for_top(window);
+                    }
                 }
                 layers[0]
             }
@@ -1099,8 +1418,25 @@ impl Strip {
         true
     }
 
-    fn follow_each_other(mut after: HWND, layers: [HWND; 5]) -> bool {
-        layers.into_iter().all(|layer| Self::restack(layer, std::mem::replace(&mut after, layer)))
+    fn follow_each_other(after: HWND, layers: [HWND; 5]) -> bool {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        // SAFETY: All five layers are top-level windows of this strip. Inserting back-to-front
+        // directly after `after` in one `DeferWindowPos` batch commits the whole stack atomically
+        // in a single DWM frame so `lights` never drops behind `ground` or `moved`.
+        let batched = unsafe {
+            BeginDeferWindowPos(layers.len() as i32)
+                .and_then(|batch| {
+                    layers.into_iter().rev().try_fold(batch, |batch, layer| {
+                        DeferWindowPos(batch, layer, Some(after), 0, 0, 0, 0, flags)
+                    })
+                })
+                .and_then(|batch| EndDeferWindowPos(batch))
+                .is_ok()
+        };
+        if batched {
+            return true;
+        }
+        layers.into_iter().rev().all(|layer| Self::restack(layer, after))
     }
 
     /// The same without a word of the window in front: the strip goes right under its window, and
@@ -1122,13 +1458,16 @@ impl Strip {
         unsafe { SetWindowPos(self.target, Some(layers[layers.len() - 1]), 0, 0, 0, 0, flags) }.is_ok()
     }
 
-    /// Puts the strip under a menu the app opened.
+    /// Puts the strip under a menu the app opened, atomically so the lights and bar do not blink.
     pub fn go_under(&self, popup: HWND) {
-        let mut above = popup;
-        for layer in self.layers() {
-            Self::restack(layer, above);
-            above = layer;
+        // SAFETY: Plain read.
+        if !unsafe { IsWindowVisible(popup) }.as_bool() || !Self::is_above(popup, self.target) {
+            return;
         }
+        if self.is_over(false) && Self::is_above(popup, self.lights.hwnd()) {
+            return;
+        }
+        let _ = Self::follow_each_other(popup, self.layers());
     }
 
     /// Follows the window to a display of another scale. `true` when it has to be read again.
@@ -1153,9 +1492,13 @@ impl Strip {
         self.hide_all();
     }
 
-    fn hide_all(&self) {
+    fn hide_all(&mut self) {
         for surface in [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights] {
             surface.hide();
+        }
+        if let Some(catcher) = &self.catcher {
+            catcher.put_inside(self.input, ScreenRect::new(0, 0, 0, 0), false);
+            self.caught = None;
         }
     }
 
@@ -1210,6 +1553,19 @@ impl Strip {
             self.repaint();
         }
         self.place()
+    }
+
+    /// Hides the pointer over the app, or shows it again. The thread of the window inside of the
+    /// app's shares its input, and with it whether the pointer shows.
+    pub fn hide_pointer(&self, hide: bool) -> bool {
+        let Some(home) = self.catcher.as_ref().and_then(Surface::home) else {
+            return false;
+        };
+        // SAFETY: Counts once each way: hidden, then shown again.
+        home.tell(move || {
+            unsafe { ShowCursor(!hide) };
+        });
+        true
     }
 
     /// Not to be seen until the window has changed its place.
@@ -1294,6 +1650,14 @@ fn border_of(hwnd: HWND) -> i32 {
     if read.is_ok() { thick.min(4) as i32 } else { 1 }
 }
 
+/// Whether `rect` intersects a window's title bar `[frame.x..frame.right(), frame.y..frame.y + height)`.
+fn rect_overlaps_bar(rect: ScreenRect, frame: ScreenRect, height: i32) -> bool {
+    rect.x < frame.right()
+        && rect.right() > frame.x
+        && rect.y < frame.y + height
+        && rect.bottom() > frame.y
+}
+
 /// When the last forwarded press was, and where the menus it opened were put.
 #[derive(Default)]
 pub(super) struct Opened {
@@ -1336,11 +1700,46 @@ mod tests {
     }
 
     #[test]
+    fn the_web_view_that_draws_the_bar_is_the_deepest_window_there() {
+        let at = POINT { x: 500, y: 10 };
+        let rect = |x, y, w, h| ScreenRect::new(x, y, w, h);
+        // The host of a web view, the web view in it, and a frame of the page lower down.
+        let windows = [
+            ("host", 1, rect(0, 0, 1000, 700)),
+            ("view", 2, rect(0, 0, 1000, 700)),
+            ("frame", 3, rect(0, 300, 1000, 400)),
+        ];
+        assert_eq!(deepest_at(&windows, at), Some("view"));
+        // A web view under a bar of the app's own has nothing to do with the bar.
+        assert_eq!(deepest_at(&[("view", 2, rect(0, 40, 1000, 660))], at), None);
+        assert_eq!(deepest_at::<&str>(&[], at), None);
+    }
+
+    #[test]
+    fn only_windows_built_on_chrome_have_the_pointer_from_inside() {
+        assert!(keeps_pointer_inside("Chrome_WidgetWin_1"));
+        assert!(!keeps_pointer_inside("MozillaWindowClass"), "Firefox takes it for gone");
+        assert!(!keeps_pointer_inside("CabinetWClass"));
+    }
+
+    #[test]
     fn only_apps_known_to_take_messages_get_them() {
         assert_eq!(Reach::of("Chrome_WidgetWin_1"), Reach::Messages);
         assert_eq!(Reach::of("MozillaWindowClass"), Reach::Messages);
         for other in ["CabinetWClass", "ApplicationFrameWindow", "Notepad"] {
             assert_eq!(Reach::of(other), Reach::Automation, "{other}");
         }
+    }
+
+    #[test]
+    fn dropdown_menus_below_the_bar_do_not_overlap_it_while_bubbles_touching_it_do() {
+        let frame = ScreenRect::new(-1366, 0, 1366, 720);
+        // Dropdown menu opened below a 32px bar (e.g. Steam Steam/Exibir/Amigos lists).
+        assert!(!rect_overlaps_bar(ScreenRect::new(-1285, 34, 210, 399), frame, 32));
+        assert!(!rect_overlaps_bar(ScreenRect::new(-1285, 32, 210, 200), frame, 32));
+        // A menu or bubble that reaches into the title bar overlaps it and must sit above the strip.
+        assert!(rect_overlaps_bar(ScreenRect::new(-1285, 28, 210, 200), frame, 32));
+        // Something on another monitor to the right does not overlap this bar.
+        assert!(!rect_overlaps_bar(ScreenRect::new(100, 10, 200, 200), frame, 32));
     }
 }

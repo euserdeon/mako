@@ -18,6 +18,7 @@
 mod along;
 mod bare;
 mod dress;
+mod ghost;
 mod home;
 mod items;
 mod known;
@@ -25,6 +26,7 @@ mod paint;
 mod pointer;
 mod probe;
 mod read;
+mod stand_in;
 mod strip;
 mod surface;
 mod under;
@@ -38,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use mako_chrome::TrafficLightRasterCache;
 use shell_core::tiling::TileHistory;
-use shell_core::{AccentColor, AppExe, WindowButtonsPreferences, WindowId};
+use shell_core::{AccentColor, AppExe, ScreenRect, WindowButtonsPreferences, WindowId};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::{
@@ -49,7 +51,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND,
+    EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GA_ROOTOWNER,
     GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongW,
     IsIconic, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
@@ -81,6 +84,23 @@ const MENU_AFTER: Duration = Duration::from_millis(1200);
 const MOST_READS: u8 = 14;
 /// How long a bar with tabs is left alone after something happened in it.
 const TABS_SETTLE_MS: u64 = 1200;
+/// How long a live-mirrored bar (`catches()`) waits after a click before re-probing, so `PrintWindow`
+/// and `WM_NCHITTEST` do not stall the app while a dropdown menu is opening.
+const CATCHES_SETTLE_MS: u64 = 450;
+/// Minimum time a 2-step popup stays cloaked while finishing its initial layout and first paint.
+const POPUP_SETTLE_MIN: Duration = Duration::from_millis(65);
+/// Extra quiet time after an app snaps a cloaked popup back to its unshifted position.
+const POPUP_SNAP_QUIET: Duration = Duration::from_millis(25);
+/// Hard cap so a popup never stays hidden for long even if an app keeps moving it.
+const POPUP_SETTLE_MAX: Duration = Duration::from_millis(120);
+/// How far below the title bar a popup opened by a control inside the moved piece may start
+/// (in logical pixels). Covers bar-bottom dropdowns, tab hover cards and drop-shadow gaps while
+/// excluding popups hanging from a second toolbar row below the bar (such as Steam's Library nav
+/// bar or a browser's bookmarks/address bar).
+const POPUP_BELOW_BAR_PX: f32 = 12.0;
+/// Horizontal/top slack around the unshifted moved piece (in logical pixels) for popups with a
+/// small shadow or alignment offset, while excluding unrelated windows of the same PID.
+const POPUP_SIDE_SLACK_PX: f32 = 16.0;
 /// How many apps' bars are remembered.
 const MOST_KNOWN: usize = 48;
 /// How soon a bar with something over it is looked at again, and at most how often in a row with
@@ -110,6 +130,22 @@ pub struct TitleStripLook {
     pub accent: AccentColor,
 }
 
+/// How long the thread of the strips may be held by one thing before it is written down: the pointer
+/// over every bar waits for it meanwhile.
+const SLOW: Duration = Duration::from_millis(250);
+
+/// Writes down what held the thread of the strips for long, to be looked into.
+fn slow(since: Instant, what: impl FnOnce() -> String) {
+    let took = since.elapsed();
+    if took >= SLOW {
+        let what = what();
+        crate::probe_dwm_visual::capture_log(&format!(
+            "title strips: {what} held the thread for {} ms",
+            took.as_millis()
+        ));
+    }
+}
+
 enum Word {
     Apply(WindowButtonsPreferences, TitleStripLook),
     /// And whether the app was busy before it could be looked at; with no look, it still is.
@@ -121,6 +157,19 @@ enum Word {
     /// What came of something asked through UI Automation.
     Items(Answer),
     Stop,
+}
+
+impl Word {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Apply(..) => "applying the preferences",
+            Self::Looked(..) => "a look at a bar",
+            Self::ZoomNow(_) => "zooming a window",
+            Self::Caret(..) => "the text cursor",
+            Self::Items(_) => "what is in a bar",
+            Self::Stop => "stopping",
+        }
+    }
 }
 
 /// To the thread of the strips, while there is one.
@@ -246,6 +295,8 @@ enum Event {
     Gone(HWND),
     Renamed(HWND),
     Turned(HWND),
+    /// A button was let go over the window, by what let go of the pointer in it.
+    Clicked(HWND),
 }
 
 thread_local! {
@@ -273,6 +324,9 @@ unsafe extern "system" fn heard(
         | EVENT_SYSTEM_MINIMIZEEND
         | EVENT_OBJECT_CLOAKED
         | EVENT_OBJECT_UNCLOAKED => Event::Turned(hwnd),
+        // What had the pointer may be inside the window.
+        // SAFETY: Plain read.
+        EVENT_SYSTEM_CAPTUREEND => Event::Clicked(unsafe { GetAncestor(hwnd, GA_ROOT) }),
         _ => return,
     };
     EVENTS.with(|events| {
@@ -326,6 +380,7 @@ impl Hooks {
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTUREEND),
         ];
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         Self(
@@ -371,6 +426,52 @@ enum Task {
     Tip,
     /// Asks where the text cursor of the app is.
     Caret,
+    /// Reveals a shifted popup once its app finished repositioning and painting its first frame.
+    RevealPopup,
+}
+
+/// A popup of another app kept invisible while it settles at its shifted position so the user
+/// sees neither the app's snap-back stutter nor its unrendered dark initial frame.
+struct CloakedPopup {
+    hwnd: HWND,
+    strip: HWND,
+    style: isize,
+    target_x: i32,
+    shown_at: Instant,
+    reveal_at: Instant,
+}
+
+fn popup_reveal_at(shown_at: Instant, now: Instant, snapped: bool) -> Instant {
+    let min = shown_at + POPUP_SETTLE_MIN;
+    let max = shown_at + POPUP_SETTLE_MAX;
+    let want = if snapped { min.max(now + POPUP_SNAP_QUIET) } else { min };
+    want.min(max)
+}
+
+/// Whether a popup at `rect` sits vertically near the title bar (hanging from or overlapping it,
+/// including upward-flipped menus whose bottom still meets the bar), rather than from a lower
+/// toolbar or content row.
+fn popup_near_bar_y(rect: ScreenRect, frame: ScreenRect, height: i32, scale: f32) -> bool {
+    let below = (POPUP_BELOW_BAR_PX * scale).round() as i32;
+    let above = (POPUP_SIDE_SLACK_PX * scale).round() as i32;
+    rect.y <= frame.y + height + below && rect.bottom() >= frame.y - above
+}
+
+/// Whether an unshifted popup at `rect` belongs to a control inside the strip's moved piece
+/// `[frame.x, frame.x + cut)` of height `height`.
+fn popup_from_moved(
+    rect: ScreenRect,
+    frame: ScreenRect,
+    height: i32,
+    cut: i32,
+    scale: f32,
+) -> bool {
+    let side = (POPUP_SIDE_SLACK_PX * scale).round() as i32;
+    rect.width > 30
+        && rect.height > 20
+        && rect.x >= frame.x - side
+        && rect.x < frame.x + cut + side
+        && popup_near_bar_y(rect, frame, height, scale)
 }
 
 /// Whose text cursor is asked for: the window, the one inside of it that has the cursor, and the
@@ -404,6 +505,17 @@ struct Strips {
     captured: Option<HWND>,
     /// The app that was last told where the pointer is, over the piece that moved.
     given: Option<HWND>,
+    /// A press on it not passed on yet: it goes with its release, or once it is a drag.
+    kept: Option<pointer::Kept>,
+    /// The pointer drawn over a tab that is dragged, with the window and how far it is from the
+    /// real one.
+    ghost: Option<(HWND, i32, ghost::Ghost)>,
+    /// A maximized window that is dragged, asked to come off the edge.
+    coming_off: Option<pointer::ComingOff>,
+    /// What is seen of a window dragged by its bar, with where on it it was taken hold of.
+    stand_in: Option<(stand_in::StandIn, POINT)>,
+    /// The refreshes the stand-in goes on, of the display the pointer is on.
+    vblank: crate::display_clock::Vblank,
     tip: Option<Surface>,
     preview: Option<Surface>,
     displays: Vec<MonitorEntry>,
@@ -416,8 +528,20 @@ struct Strips {
     carets: Option<Sender<CaretOf>>,
     /// To the thread that asks them what is in their bar, and where the last press was.
     asks: Option<Sender<Ask>>,
+    /// Popups kept temporarily invisible (`alpha = 0`) while settling at their shifted position.
+    cloaked_popups: Vec<CloakedPopup>,
     pressed_at: POINT,
     last_frame: Option<Instant>,
+}
+
+impl Drop for Strips {
+    fn drop(&mut self) {
+        for cloaked in self.cloaked_popups.drain(..) {
+            if alive(cloaked.hwnd) {
+                stand_in::show_clear(cloaked.hwnd, cloaked.style);
+            }
+        }
+    }
 }
 
 impl Strips {
@@ -446,6 +570,11 @@ impl Strips {
             sink: Sink::new(),
             captured: None,
             given: None,
+            kept: None,
+            ghost: None,
+            coming_off: None,
+            stand_in: None,
+            vblank: Default::default(),
             tip: None,
             preview: None,
             displays: all_monitors_metrics(),
@@ -455,6 +584,7 @@ impl Strips {
             alone: Vec::new(),
             carets: None,
             asks: None,
+            cloaked_popups: Vec::new(),
             pressed_at: POINT::default(),
             last_frame: None,
         }
@@ -490,6 +620,8 @@ impl Strips {
         // SAFETY: This very thread.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         self.sink.use_here();
+        // A window left clear by a drag that never ended, as Mako was gone, is seen again.
+        stand_in::bring_back_all();
         self.look_around();
 
         let pace = Pace::new();
@@ -517,20 +649,26 @@ impl Strips {
                 }
             }
             for word in words.try_iter() {
+                let (since, what) = (Instant::now(), word.name());
                 if !self.hear(word) {
                     return;
                 }
+                slow(since, || what.to_string());
             }
             for event in EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut())) {
+                let since = Instant::now();
                 self.notice(event);
+                slow(since, || format!("{event:?}"));
             }
             let went = moved.lock().map(|mut moved| std::mem::take(&mut *moved));
             for (raw, did) in went.unwrap_or_default() {
+                let since = Instant::now();
                 match did {
                     Did::Move => self.follow(window(raw)),
                     Did::Caret => self.caret_moved(window(raw)),
                     Did::Grab => self.grabbed(window(raw)),
                 }
+                slow(since, || format!("{did:?} {raw:#x}"));
             }
             for index in 0..self.strips.len() {
                 let strip = &self.strips[index];
@@ -538,22 +676,28 @@ impl Strips {
                     self.follow(strip.target);
                 }
             }
-            for seen in self.sink.take() {
+            for seen in surface::coalesced(self.sink.take()) {
+                let since = Instant::now();
                 match seen {
                     Seen::Pointer(pointer) => self.pointer(pointer),
                     Seen::Look => self.look_changed(),
                 }
+                slow(since, || format!("{seen:?}"));
             }
+            let since = Instant::now();
             self.check_front();
             self.run_due();
             self.animate();
+            self.stand_in_frame();
+            slow(since, || "tasks due".to_string());
         }
     }
 
     /// Milliseconds until there is something to do: forever when there is nothing.
     fn wait(&self) -> u32 {
         let moving = |strip: &Strip| !strip.hidden && strip.anim.is_animating();
-        if self.strips.iter().any(moving) {
+        // A window seen by its stand-in goes on at every frame, which `stand_in_frame` waits for.
+        if self.stand_in.is_some() || self.strips.iter().any(moving) {
             return 0;
         }
         // Less than a frame, for as long as a window is dragged and a moment after.
@@ -715,6 +859,24 @@ impl Strips {
         if self.over.is_some_and(|(of, _)| of == hwnd) {
             self.over = None;
         }
+        self.kept.take_if(|kept| kept.hwnd == hwnd);
+        if self.ghost.as_ref().is_some_and(|(of, ..)| *of == hwnd) {
+            self.let_the_pointer_be();
+        }
+        let mut i = 0;
+        while i < self.cloaked_popups.len() {
+            if self.cloaked_popups[i].strip == hwnd || self.cloaked_popups[i].hwnd == hwnd {
+                let cloaked = self.cloaked_popups.swap_remove(i);
+                if alive(cloaked.hwnd) {
+                    stand_in::show_clear(cloaked.hwnd, cloaked.style);
+                }
+                self.due.retain(|(_, other, task)| {
+                    !(*other == cloaked.hwnd && *task == Task::RevealPopup)
+                });
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// `false` when it is to stop.
@@ -799,8 +961,14 @@ impl Strips {
     fn look_after(&mut self, index: usize, ms: u64) {
         let strip = &self.strips[index];
         let tabs = strip.shown.as_ref().is_some_and(|shown| shown.reading.tabs);
-        let (hwnd, ms) = (strip.target, if tabs { TABS_SETTLE_MS } else { ms });
-        self.later(hwnd, Task::Read, ms);
+        let ms = if tabs {
+            TABS_SETTLE_MS
+        } else if strip.catches() {
+            ms.max(CATCHES_SETTLE_MS)
+        } else {
+            ms
+        };
+        self.later(strip.target, Task::Read, ms);
     }
 
     /// After something that may have changed the bar.
@@ -823,9 +991,13 @@ impl Strips {
         }
         // Every look is a hundred questions and a picture, while the app has all it can do to keep
         // up with the edge that is dragged. One that only starts is looked at once it is done.
-        if (strip.is_dragged() || strip.is_lifted()) && strip.shown.is_some() {
+        let stood_in = strip.stood_in.is_some();
+        let settling_popup = self.cloaked_popups.iter().any(|p| p.strip == strip.target);
+        if (strip.is_dragged() || strip.is_lifted() || stood_in || settling_popup)
+            && strip.shown.is_some()
+        {
             let hwnd = strip.target;
-            return self.later(hwnd, Task::Read, 60);
+            return self.later(hwnd, Task::Read, if settling_popup { 120 } else { 60 });
         }
         strip.reading = true;
         let (raw, shift, scale) = (strip.target.0 as isize, strip.shift, strip.scale);
@@ -880,12 +1052,17 @@ impl Strips {
         };
         let strip = &mut self.strips[index];
         strip.reading = false;
-        // An app may bring its window up late, with nothing to tell of it.
+        // An app may bring its window up late, with nothing to tell of it, or put one of its own
+        // over ours inside of it.
         strip.stack(false);
+        strip.keep_catching();
         strip.tries = strip.tries.saturating_add(1);
         let tries = strip.tries;
         if !matches!(look, Look::Covered(..)) {
             strip.covered_looks = 0;
+        }
+        if !matches!(look, Look::NoRoom) {
+            strip.no_room = 0;
         }
         let probe = match look {
             Look::Bar(probe) => Some(*probe),
@@ -897,6 +1074,25 @@ impl Strips {
                 strip.shown = None;
                 strip.over = None;
                 strip.hide();
+                return;
+            }
+            Look::NoRoom => {
+                strip.no_room = strip.no_room.saturating_add(1);
+                // Once may be a page on its way, under a bar that has room once it is there.
+                if strip.shown.is_some() && strip.no_room < 2 {
+                    self.later(hwnd, Task::Read, 120);
+                    return;
+                }
+                // Twice is the bar as it is, as one shown from a look before the app had drawn it
+                // all: it goes now, not after some looks that come to nothing, as those of a window
+                // that is only starting are not counted, and it would stay as it was for good.
+                strip.pending = None;
+                strip.over = None;
+                if strip.shown.take().is_some() {
+                    strip.hide();
+                    // The page may be one more on its way, with room once it is there.
+                    strip.stir(A_CHANGE);
+                }
                 return;
             }
             Look::Covered(from, ink) => {
@@ -1050,6 +1246,8 @@ impl Strips {
                 }
             }
             Event::Gone(hwnd) => {
+                self.opened.placed.retain(|(other, _)| *other != hwnd);
+                self.uncloak_popup(hwnd);
                 if !alive(hwnd) {
                     self.forget(hwnd);
                 } else if self.index(hwnd).is_some() {
@@ -1073,6 +1271,13 @@ impl Strips {
                 self.consider(hwnd);
                 self.turned(hwnd);
             }
+            Event::Clicked(hwnd) => {
+                // What was clicked in the window may have opened a page, drawn by a window of the
+                // app's that is new, and over ours.
+                if let Some(index) = self.index(hwnd) {
+                    self.strips[index].keep_catching();
+                }
+            }
         }
     }
 
@@ -1083,6 +1288,7 @@ impl Strips {
         let mut turned = Vec::new();
         for strip in &mut self.strips {
             let front = strip.in_front();
+            strip.keep_catching();
             if strip.chrome.on_focus_changed(front) {
                 if strip.back() {
                     strip.place();
@@ -1144,6 +1350,8 @@ impl Strips {
 
     /// The user took hold of a window, which did not move yet.
     fn grabbed(&mut self, hwnd: HWND) {
+        // A tab dragged out of the app is a window of its own, which goes with the real pointer.
+        self.let_the_pointer_be();
         if let Some(index) = self.index(hwnd) {
             self.strips[index].lift();
             self.later(hwnd, Task::Still, 400);
@@ -1155,7 +1363,9 @@ impl Strips {
             self.popup(hwnd);
             return;
         };
-        if matches!(self.held, Held::Window { strip, .. } if strip == hwnd) {
+        // Nor while it is seen by what stands in for it: its own window is still on its way there.
+        let stood_in = self.strips[index].stood_in.is_some();
+        if stood_in || matches!(self.held, Held::Window { strip, .. } if strip == hwnd) {
             return;
         }
         self.show_if_known(index);
@@ -1251,28 +1461,142 @@ impl Strips {
         let (Some(rect), Some((height, cut))) = (window_rect(hwnd), strip.bar()) else {
             return;
         };
+        if !shown || window_pid(hwnd) != strip.pid {
+            return;
+        }
         let frame = strip.frame;
-        let from_here = rect.width > 30
-            && rect.height > 20
-            && rect.x < frame.x + cut + strip.shift
-            && rect.y < frame.y + height + (60.0 * strip.scale) as i32;
-        if !shown || window_pid(hwnd) != strip.pid || !from_here {
+        let scale = strip.scale;
+        let strip_target = strip.target;
+        let strip_shift = strip.shift;
+        let embedded = strip.keeps_hover_with_button();
+        let known = self.opened.placed.iter().position(|(other, _)| *other == hwnd);
+        // Already at our shifted X and still anchored to the title bar: nothing to do.
+        if known.is_some_and(|n| self.opened.placed[n].1 == rect.x)
+            && popup_near_bar_y(rect, frame, height, scale)
+        {
             return;
         }
-        let placed = &mut self.opened.placed;
-        let known = placed.iter().position(|(other, _)| *other == hwnd);
-        if known.is_some_and(|n| placed[n].1 == rect.x) || placed.len() > 6 {
+        if !popup_from_moved(rect, frame, height, cut, scale) {
+            // If the app reused a previously shifted popup HWND for a menu outside the title bar
+            // (e.g. a second-row nav bar below it), stop tracking and reveal it where the app put it.
+            if let Some(n) = known {
+                self.opened.placed.swap_remove(n);
+            }
+            self.uncloak_popup(hwnd);
             return;
         }
-        let x = rect.x + strip.shift;
+        if known.is_none() && self.opened.placed.len() > 6 {
+            return;
+        }
+        let x = rect.x + strip_shift;
         match known {
-            Some(n) => placed[n].1 = x,
-            None => placed.push((hwnd, x)),
+            Some(n) => self.opened.placed[n].1 = x,
+            None => self.opened.placed.push((hwnd, x)),
         }
+        let now = Instant::now();
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        if let Some(cloaked) = self.cloaked_popups.iter_mut().find(|p| p.hwnd == hwnd) {
+            // The app snapped its popup back to its unshifted x while cloaked: move it back
+            // unseen and give it a brief quiet window before reveal.
+            // SAFETY: A menu that is up for a moment; only its place changes.
+            let _ = unsafe { SetWindowPos(hwnd, None, x, rect.y, 0, 0, flags) };
+            cloaked.target_x = x;
+            cloaked.reveal_at = popup_reveal_at(cloaked.shown_at, now, true);
+            let wait = cloaked.reveal_at.saturating_duration_since(now).as_millis() as u64;
+            self.later(hwnd, Task::RevealPopup, wait.max(1));
+            return;
+        }
+        let should_cloak = embedded || known.is_some();
+        if should_cloak
+            && let Some(style) = stand_in::hide_clear(hwnd)
+        {
+            // SAFETY: A menu that is up for a moment; only its place changes.
+            let _ = unsafe { SetWindowPos(hwnd, None, x, rect.y, 0, 0, flags) };
+            let reveal_at = popup_reveal_at(now, now, known.is_some());
+            self.cloaked_popups.push(CloakedPopup {
+                hwnd,
+                strip: strip_target,
+                style,
+                target_x: x,
+                shown_at: now,
+                reveal_at,
+            });
+            let wait = reveal_at.saturating_duration_since(now).as_millis() as u64;
+            self.later(hwnd, Task::RevealPopup, wait.max(1));
+            return;
+        }
         // SAFETY: A menu that is up for a moment; only its place changes.
         let _ = unsafe { SetWindowPos(hwnd, None, x, rect.y, 0, 0, flags) };
-        strip.go_under(hwnd);
+        let moved = ScreenRect::new(x, rect.y, rect.width, rect.height);
+        if self.strips[index].overlaps_bar_rect(moved) {
+            self.strips[index].go_under(hwnd);
+        }
+    }
+
+    /// Restores a cloaked popup immediately when it hides/closes before its settle timer fires.
+    fn uncloak_popup(&mut self, hwnd: HWND) {
+        let Some(pos) = self.cloaked_popups.iter().position(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let cloaked = self.cloaked_popups.swap_remove(pos);
+        self.due
+            .retain(|(_, other, task)| !(*other == hwnd && *task == Task::RevealPopup));
+        if alive(hwnd) {
+            stand_in::show_clear(hwnd, cloaked.style);
+        }
+    }
+
+    /// Reveals a cloaked popup once it has settled at `target_x` and painted its first frame.
+    fn reveal_popup(&mut self, hwnd: HWND) {
+        let Some(pos) = self.cloaked_popups.iter().position(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let now = Instant::now();
+        // SAFETY: Plain read.
+        let visible = alive(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if !visible {
+            let cloaked = self.cloaked_popups.swap_remove(pos);
+            if alive(hwnd) {
+                stand_in::show_clear(hwnd, cloaked.style);
+            }
+            return;
+        }
+        let target_x = self.cloaked_popups[pos].target_x;
+        let shown_at = self.cloaked_popups[pos].shown_at;
+        let strip_hwnd = self.cloaked_popups[pos].strip;
+        let mut final_rect = window_rect(hwnd);
+        let still_from_bar = self.index(strip_hwnd).zip(final_rect).is_some_and(|(idx, rect)| {
+            let strip = &self.strips[idx];
+            strip.bar().is_some_and(|(height, _)| {
+                popup_near_bar_y(rect, strip.frame, height, strip.scale)
+            })
+        });
+        if !still_from_bar {
+            self.opened.placed.retain(|(other, _)| *other != hwnd);
+        } else if let Some(rect) = final_rect
+            && rect.x != target_x
+        {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            // SAFETY: Keep the popup aligned under its shifted menu item before revealing it.
+            let _ = unsafe { SetWindowPos(hwnd, None, target_x, rect.y, 0, 0, flags) };
+            if now < shown_at + POPUP_SETTLE_MAX {
+                let reveal_at = popup_reveal_at(shown_at, now, true);
+                self.cloaked_popups[pos].reveal_at = reveal_at;
+                let wait = reveal_at.saturating_duration_since(now).as_millis() as u64;
+                self.later(hwnd, Task::RevealPopup, wait.max(1));
+                return;
+            }
+            // SAFETY: Ensure the final move lands before removing alpha=0.
+            let _ = unsafe { DwmFlush() };
+            final_rect = Some(ScreenRect::new(target_x, rect.y, rect.width, rect.height));
+        }
+        let cloaked = self.cloaked_popups.swap_remove(pos);
+        stand_in::show_clear(hwnd, cloaked.style);
+        if let (Some(index), Some(rect)) = (self.index(cloaked.strip), final_rect)
+            && self.strips[index].overlaps_bar_rect(rect)
+        {
+            self.strips[index].go_under(hwnd);
+        }
     }
 
     fn run_due(&mut self) {
@@ -1280,32 +1604,41 @@ impl Strips {
         let (ready, rest): (Vec<_>, Vec<_>) = self.due.drain(..).partition(|(at, ..)| *at <= now);
         self.due = rest;
         for (_, hwnd, task) in ready {
-            if matches!(task, Task::OrderSoon | Task::Order | Task::OrderLate) {
-                self.in_order();
-                continue;
-            }
-            let Some(index) = self.index(hwnd) else {
-                continue;
-            };
-            match task {
-                Task::Read | Task::ReadLate => self.read(index),
-                Task::OrderSoon | Task::Order | Task::OrderLate => {}
-                Task::Renew => self.strips[index].reflect(true),
-                Task::Still => {
-                    let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
-                    if held || !self.strips[index].came_to_rest() {
-                        self.later(hwnd, Task::Still, 120);
-                        continue;
-                    }
-                    self.follow(hwnd);
-                    // By then nothing of ours is inside of it.
-                    self.later(hwnd, Task::Read, 80);
-                    self.later(hwnd, Task::ReadLate, 600);
+            let since = Instant::now();
+            self.do_task(hwnd, task);
+            slow(since, || format!("{task:?} {:#x}", hwnd.0 as isize));
+        }
+    }
+
+    fn do_task(&mut self, hwnd: HWND, task: Task) {
+        if matches!(task, Task::OrderSoon | Task::Order | Task::OrderLate) {
+            return self.in_order();
+        }
+        if task == Task::RevealPopup {
+            return self.reveal_popup(hwnd);
+        }
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        match task {
+            Task::Read | Task::ReadLate => self.read(index),
+            Task::OrderSoon | Task::Order | Task::OrderLate => {}
+            Task::Renew => self.strips[index].reflect(true),
+            Task::Still => {
+                let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
+                let held = held || self.strips[index].stood_in.is_some();
+                if held || !self.strips[index].came_to_rest() {
+                    return self.later(hwnd, Task::Still, 120);
                 }
-                Task::TakeBack => self.take_back(hwnd),
-                Task::Tip => self.show_tip(),
-                Task::Caret => self.ask_caret(index),
+                self.follow(hwnd);
+                // By then nothing of ours is inside of it.
+                self.later(hwnd, Task::Read, 80);
+                self.later(hwnd, Task::ReadLate, 600);
             }
+            Task::TakeBack => self.take_back(hwnd),
+            Task::Tip => self.show_tip(),
+            Task::Caret => self.ask_caret(index),
+            Task::RevealPopup => {}
         }
     }
 
@@ -1451,8 +1784,20 @@ fn id_of(hwnd: HWND) -> WindowId {
     WindowId(hwnd.0 as usize as _)
 }
 
+/// Whether the pointer may be moved: never by a test, but by one run over real apps when asked.
+fn may_move_pointer() -> bool {
+    #[cfg(test)]
+    return tests::MOVES_POINTER.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    /// Set by a run over real apps that is told it may move the pointer, with `MAKO_STRIP_POINTER`.
+    pub(super) static MOVES_POINTER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     use super::*;
 
     #[test]
@@ -1469,6 +1814,65 @@ mod tests {
         assert!(wants(&preferences, app("code.exe")));
         preferences.on_the_left = false;
         assert!(!wants(&preferences, app("code.exe")));
+    }
+
+    #[test]
+    fn cloaked_popups_wait_for_snap_backs_and_never_exceed_their_cap() {
+        let t0 = Instant::now();
+        assert_eq!(popup_reveal_at(t0, t0, false), t0 + POPUP_SETTLE_MIN);
+        // An early snap-back stays at least until POPUP_SETTLE_MIN.
+        let t_early = t0 + Duration::from_millis(20);
+        assert_eq!(popup_reveal_at(t0, t_early, true), t0 + POPUP_SETTLE_MIN);
+        // A late snap-back extends by POPUP_SNAP_QUIET so the app settles cleanly before reveal.
+        let t_late = t0 + Duration::from_millis(60);
+        assert_eq!(popup_reveal_at(t0, t_late, true), t_late + POPUP_SNAP_QUIET);
+        // Repeated snap-backs are bounded by POPUP_SETTLE_MAX.
+        let t_cap = t0 + Duration::from_millis(110);
+        assert_eq!(popup_reveal_at(t0, t_cap, true), t0 + POPUP_SETTLE_MAX);
+    }
+
+    #[test]
+    fn popups_only_shift_when_anchored_to_the_moved_title_bar_piece() {
+        // Steam-like window at 100% DPI: 32px title bar, 267px moved piece (Steam..Ajuda).
+        let frame = ScreenRect::new(100, 50, 1366, 768);
+        let (height, cut, scale) = (32, 267, 1.0);
+
+        // Title-bar dropdowns (Steam, Exibir, Ajuda) open right at/below the 32px bar.
+        let steam_menu = ScreenRect::new(108, 78, 180, 260);
+        let ajuda_menu = ScreenRect::new(340, 82, 160, 180);
+        assert!(popup_from_moved(steam_menu, frame, height, cut, scale));
+        assert!(popup_from_moved(ajuda_menu, frame, height, cut, scale));
+
+        // Tab hover card slightly below the bar (8px gap).
+        let tab_card = ScreenRect::new(160, 90, 240, 140);
+        assert!(popup_from_moved(tab_card, frame, height, cut, scale));
+
+        // Second-row nav bar dropdowns (e.g. Steam LOJA / BIBLIOTECA below the 32px title bar)
+        // must never be shifted even right after clicking a title-bar menu.
+        let library_menu = ScreenRect::new(240, 122, 200, 220);
+        assert!(!popup_from_moved(library_menu, frame, height, cut, scale));
+        assert!(!popup_near_bar_y(library_menu, frame, height, scale));
+
+        // Unshifted right-side title-bar controls (e.g. profile/notifications) must not shift.
+        let right_menu = ScreenRect::new(1120, 82, 200, 240);
+        assert!(!popup_from_moved(right_menu, frame, height, cut, scale));
+
+        // Unrelated same-PID window to the left or above must not shift.
+        let left_window_popup = ScreenRect::new(20, 80, 160, 200);
+        assert!(!popup_from_moved(left_window_popup, frame, height, cut, scale));
+        let above_window_popup = ScreenRect::new(140, -180, 160, 150);
+        assert!(!popup_from_moved(above_window_popup, frame, height, cut, scale));
+
+        // Upward-flipped title-bar menu whose bottom still meets the bar is accepted.
+        let flipped_menu = ScreenRect::new(120, -100, 160, 160);
+        assert!(popup_from_moved(flipped_menu, frame, height, cut, scale));
+
+        // Scales proportionally at 150% DPI.
+        let (h150, cut150, s150) = (48, 400, 1.5);
+        let bar_menu_150 = ScreenRect::new(120, 110, 240, 300);
+        let second_row_150 = ScreenRect::new(260, 158, 260, 300);
+        assert!(popup_from_moved(bar_menu_150, frame, h150, cut150, s150));
+        assert!(!popup_from_moved(second_row_150, frame, h150, cut150, s150));
     }
 
     fn bar(height: i32, blank: bool) -> Probe {
@@ -1542,6 +1946,8 @@ mod tests {
         };
 
         crate::dpi::enable_per_monitor_v2();
+        let moves = std::env::var_os("MAKO_STRIP_POINTER").is_some();
+        MOVES_POINTER.store(moves, std::sync::atomic::Ordering::Relaxed);
         let chosen: Vec<AppExe> = std::env::var("MAKO_STRIP_APPS")
             .unwrap_or_default()
             .split(',')
@@ -1605,6 +2011,162 @@ mod tests {
         drop(service);
     }
 
+    /// Drags the window `MAKO_DRAG_TARGET` names (in hexadecimal) by its bar, as a mouse that tells
+    /// where it is a thousand times a second would, with a pointer of its own: the real one is not
+    /// touched. `MAKO_STRIP_APPS` names its app. Tells where the window ended up each time, and
+    /// whether anything was left of what stood in for it.
+    #[test]
+    #[ignore = "drags a window of another app; run by hand on the second display"]
+    fn drag_live() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+            GWL_EXSTYLE, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_LAYERED,
+        };
+        use windows::core::BOOL;
+
+        crate::dpi::enable_per_monitor_v2();
+        let Some(raw) = std::env::var("MAKO_DRAG_TARGET")
+            .ok()
+            .and_then(|hex| isize::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+        else {
+            return;
+        };
+        let target = window(raw);
+        let app = app_of(target).expect("an app");
+        let left_out = top_level_windows()
+            .into_iter()
+            .filter(|hwnd| is_app_window(*hwnd))
+            .filter_map(app_of)
+            .filter(|other| *other != app)
+            .collect();
+        let preferences = WindowButtonsPreferences { on_the_left: true, left_out };
+        let look = TitleStripLook { dark: true, accent: AccentColor::Blue };
+        let (actions, asked) = channel();
+        let service = TitleStripService::start(preferences, look, actions, DockWakeHandle(0));
+        assert!(service.is_some());
+        // With the animations of the windows, as Mako has them, with `MAKO_STRIP_ANIMATE`.
+        let animator = std::env::var_os("MAKO_STRIP_ANIMATE").map(|_| {
+            let mut animator = crate::win_anim::WindowAnimator::new(Default::default());
+            animator.apply_settings(shell_core::WindowAnimationSettings::default());
+            animator
+        });
+        let _passes = std::thread::spawn(move || {
+            while let Ok(action) = asked.recv() {
+                if let (TitleStripAction::Press(id), Some(animator)) = (action, &animator) {
+                    animator.window_pressed(id);
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_secs(3));
+
+        // The widest of the strip's windows is the ground, over all of the bar.
+        unsafe extern "system" fn add(hwnd: HWND, found: LPARAM) -> BOOL {
+            // SAFETY: `found` is the vector below, alive for the whole enumeration.
+            unsafe { (*(found.0 as *mut Vec<HWND>)).push(hwnd) };
+            true.into()
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        // SAFETY: See `add`.
+        let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut all as isize)) };
+        // Ours, not those of a Mako that runs meanwhile over the same window.
+        let ours = |hwnd: &HWND| {
+            let mut pid = 0;
+            // SAFETY: Plain read into a local.
+            unsafe { GetWindowThreadProcessId(*hwnd, Some(&raw mut pid)) };
+            pid == std::process::id()
+        };
+        let owned_strip = |hwnd: &HWND| {
+            // SAFETY: Plain reads.
+            unsafe { GetWindow(*hwnd, GW_OWNER) }.is_ok_and(|owner| owner == target)
+                && crate::window_query::class_name(*hwnd) == "MakoTitleStrip"
+                && ours(hwnd)
+        };
+        let ground = all
+            .into_iter()
+            .filter(owned_strip)
+            .filter_map(|hwnd| Some((hwnd, crate::window_query::window_rect(hwnd)?)))
+            .max_by_key(|(_, rect)| rect.width)
+            .map(|(hwnd, _)| hwnd)
+            .expect("the strip");
+
+        let post = |message: u32, held: usize, at: POINT| {
+            *surface::VIRTUAL.lock().unwrap() = Some(at);
+            let rect = crate::window_query::window_rect(ground).unwrap();
+            let (x, y) = (at.x - rect.x, at.y - rect.y);
+            let packed = ((y as u16 as isize) << 16) | (x as u16 as isize);
+            // SAFETY: A message to our own window, as the mouse would have it.
+            let _ = unsafe { PostMessageW(Some(ground), message, WPARAM(held), LPARAM(packed)) };
+        };
+        let left = 1;
+        // `MAKO_DRAG_LONG`: one slow drag of some seconds, as a window carried across a display.
+        // `MAKO_DRAG_MS` makes it that long, back and forth every two seconds.
+        let long: u64 = std::env::var("MAKO_DRAG_MS").ok().and_then(|it| it.parse().ok()).unwrap_or(3000);
+        let long = [(1, long, 100)];
+        let drags: &[(i32, u64, u64)] = if std::env::var_os("MAKO_DRAG_LONG").is_some() {
+            &long
+        } else {
+            &[(2, 100, 150), (2, 100, 150), (4, 60, 100), (1, 300, 100)]
+        };
+        for &(step, held_ms, after_ms) in drags {
+            let before = crate::window_query::frame_rect(target).unwrap();
+            let rect = crate::window_query::window_rect(ground).unwrap();
+            let from = POINT { x: rect.x + 300, y: rect.y + rect.height / 2 };
+            post(WM_LBUTTONDOWN, left, from);
+            let start = Instant::now();
+            let mut at = from;
+            for ms in 1..=held_ms {
+                // Slow, it goes a pixel every few milliseconds.
+                if held_ms > 1000 && ms % 5 != 0 {
+                    while start.elapsed() < Duration::from_millis(ms) {
+                        std::hint::spin_loop();
+                    }
+                    continue;
+                }
+                let back = held_ms > 1000 && (ms / 2000) % 2 == 1;
+                at.x += if back { -step } else { step };
+                post(WM_MOUSEMOVE, left, at);
+                while start.elapsed() < Duration::from_millis(ms) {
+                    std::hint::spin_loop();
+                }
+            }
+            let let_go = at;
+            post(WM_LBUTTONUP, 0, let_go);
+            for ms in 1..=after_ms {
+                at.x += step;
+                post(WM_MOUSEMOVE, 0, at);
+                while start.elapsed() < Duration::from_millis(held_ms + ms) {
+                    std::hint::spin_loop();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            let after = crate::window_query::frame_rect(target).unwrap();
+            // SAFETY: Plain read.
+            let style = unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) };
+            let stand_ins = {
+                let mut all: Vec<HWND> = Vec::new();
+                // SAFETY: See `add`.
+                let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut all as isize)) };
+                all.iter().filter(|hwnd| crate::window_query::class_name(**hwnd) == "MakoStandIn").count()
+            };
+            println!(
+                "DRAG step {step}: let go {} px along, the window went {} px; clear still: {}; stand-ins left: {stand_ins}",
+                let_go.x - from.x,
+                after.x - before.x,
+                style & WS_EX_LAYERED.0 as isize != 0,
+            );
+            *surface::VIRTUAL.lock().unwrap() = None;
+            // Back where it was.
+            let outer = crate::window_query::window_rect(target).unwrap();
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            // SAFETY: The window put back where it was.
+            let _ = unsafe {
+                SetWindowPos(target, None, outer.x - (after.x - before.x), outer.y, 0, 0, flags)
+            };
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        drop(service);
+    }
+
     /// The bars of some windows as they are and as they would be, one under the other, without
     /// putting anything on the screen: `MAKO_STRIP_WINDOWS` is a list of handles in hexadecimal,
     /// `MAKO_STRIP_PREVIEW` the folder for the pictures.
@@ -1612,6 +2174,55 @@ mod tests {
     #[ignore = "reads the windows of other apps"]
     fn title_strip_preview() {
         crate::dpi::enable_per_monitor_v2();
+        // What the app says is in the piece of its bar that moves.
+        if let Ok(name) = std::env::var("MAKO_STRIP_ITEMS") {
+            let hwnd = window(isize::from_str_radix(name.trim(), 16).unwrap());
+            let frame = crate::window_query::frame_rect(hwnd).unwrap();
+            let cut = std::env::var("MAKO_STRIP_CUT").ok().and_then(|it| it.parse().ok());
+            let piece = shell_core::ScreenRect::new(frame.x, frame.y, cut.unwrap_or(268), 32);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ask = items::start(move |answer| {
+                if let items::Answer::Listed(_, items) = answer {
+                    let _ = tx.send(items);
+                }
+            });
+            ask.send(items::Ask::List(hwnd.0 as isize, piece, 1.0)).unwrap();
+            let listed = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+            println!("frame {frame:?} piece {piece:?}: {} items", listed.len());
+            for item in listed {
+                println!("item {:?} at {:?}", item.name, item.rect);
+            }
+            return;
+        }
+        // How alike looks in a row are, with nothing done to the window: a bar whose colours differ
+        // from one look to the next keeps the strips looking.
+        if let Ok(name) = std::env::var("MAKO_STRIP_LOOKS") {
+            let hwnd = window(isize::from_str_radix(name.trim(), 16).unwrap());
+            let mut last: Option<read::Reading> = None;
+            for n in 0..8 {
+                let look = probe::look(hwnd, paint::ROOM as i32, 1.0, None, false);
+                if let probe::Look::Bar(probe) = look {
+                    let now = probe.reading;
+                    if let Some(last) = &last {
+                        let differ: Vec<usize> = (0..now.tint.len().min(last.tint.len()))
+                            .filter(|&x| now.tint[x] != last.tint[x])
+                            .collect();
+                        let shown = differ.iter().take(6).collect::<Vec<_>>();
+                        println!(
+                            "look {n}: tint same {} ({} columns differ, from {shown:?}), left ink same {}",
+                            now.is_of_the_tint_of(last),
+                            differ.len(),
+                            now.left_ink == last.left_ink
+                        );
+                    }
+                    last = Some(now);
+                } else {
+                    println!("look {n}: {}", format!("{look:?}").chars().take(30).collect::<String>());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            return;
+        }
         let to = std::path::PathBuf::from(std::env::var_os("MAKO_STRIP_PREVIEW").unwrap());
         for name in std::env::var("MAKO_STRIP_WINDOWS").unwrap().split(',') {
             let hwnd = window(isize::from_str_radix(name.trim(), 16).unwrap());

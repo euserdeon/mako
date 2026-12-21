@@ -68,7 +68,14 @@ impl Home {
         self.tell(move || {
             let _ = answer.send(what());
         });
-        answered.recv_timeout(ANSWER).ok()
+        let answer = answered.recv_timeout(ANSWER).ok();
+        if answer.is_none() {
+            crate::probe_dwm_visual::capture_log(&format!(
+                "title strips: what was asked of a window's thread took over {} ms",
+                ANSWER.as_millis()
+            ));
+        }
+        answer
     }
 
     fn post(&self, message: u32) {
