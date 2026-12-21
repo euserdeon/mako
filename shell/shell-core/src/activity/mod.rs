@@ -1105,22 +1105,7 @@ pub fn format_cpu_time(secs: f64) -> String {
 
 /// Formats byte sizes in human-readable binary/decimal-friendly macOS style (`"1.42 GB"`, `"248.6 MB"`).
 pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    let b = bytes as f64;
-    if b >= TB {
-        format!("{:.2} TB", b / TB)
-    } else if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
+    crate::i18n::format::format_bytes(bytes)
 }
 
 /// Formats integer counts with thousands separators (`"5,509"`).
@@ -1147,10 +1132,7 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
 
 /// Formats battery remaining duration in `H:MM` form (`"3:45"`).
 pub fn format_duration_hm(secs: u32) -> String {
-    let mins = secs / 60;
-    let h = mins / 60;
-    let m = mins % 60;
-    format!("{h}:{m:02}")
+    crate::i18n::format::format_duration_hm(secs)
 }
 
 /// Formats one process cell string for the requested column.

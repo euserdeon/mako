@@ -108,38 +108,7 @@ pub fn format_file_size(size_bytes: u64, is_dir: bool) -> String {
 
 /// Formats a byte count using crisp Finder SI/binary-friendly readable units (`420 B`, `1.4 KB`, `104 GB`).
 pub fn format_bytes_short(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MB {
-        let v = b / KB;
-        if v >= 100.0 {
-            format!("{v:.0} KB")
-        } else {
-            format!("{v:.1} KB")
-        }
-    } else if b < GB {
-        let v = b / MB;
-        if v >= 100.0 {
-            format!("{v:.0} MB")
-        } else {
-            format!("{v:.1} MB")
-        }
-    } else if b < TB {
-        let v = b / GB;
-        if v >= 100.0 {
-            format!("{v:.0} GB")
-        } else {
-            format!("{v:.1} GB")
-        }
-    } else {
-        format!("{:.2} TB", b / TB)
-    }
+    shell_core::i18n::format::format_bytes_compact(bytes)
 }
 
 /// Formats the centered bottom status bar text matching macOS Finder:
