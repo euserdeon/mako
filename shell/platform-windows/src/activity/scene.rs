@@ -8,12 +8,12 @@ use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::cupertino as cup;
 use mako_ui::geom::{RectF, inflate, inset_rect};
 use mako_ui::glass_surface::{GlassKeep, glass_rim};
-use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas};
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField};
 use shell_core::activity::{
     ActivityPreferences, ActivityTab, ColumnId, HistorySample, ProcessEntry, ProcessKey, ProcessKind,
     SortDirection, SystemSummary, TelemetryHistory, format_bytes, format_cell, format_count,
@@ -26,7 +26,11 @@ use shell_ports::SystemFonts;
 use mako_ui::widgets::button::{
     ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
-use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+use mako_ui::widgets::segmented::PillMotion;
+use mako_ui::widgets::toolbar::{
+    SHADOW_REACH, SegmentFace, ToolbarCell, ToolbarSegment, draw_toolbar_button, draw_toolbar_cells,
+    draw_toolbar_glyph, draw_toolbar_search_field, draw_toolbar_segmented, toolbar_ink,
+};
 
 use super::layout::{ButtonKey, Hit, Layout};
 
@@ -206,60 +210,43 @@ impl Scene {
             );
         }
 
-        // Left action buttons: Quit (x), Inspect (i), More (... v).
+        // Left action items: Quit (x) and Inspect (i) in one capsule, then More (... v).
         let has_sel = view.selected_pid.is_some();
         let glass = view.appearance.glass;
-        let icon_side = (14.0 * s).round() as u32;
-        let btn_pad = 14.0 * s;
+        let btn_pad = SHADOW_REACH * s;
 
-        // Quit button
-        if canvas.is_visible(inflate(layout.quit_btn, btn_pad)) {
-            let quit_drawn = draw_glass_button(
-                canvas,
-                layout.quit_btn,
-                layout.quit_btn.height * 0.5,
-                GlassButtonLook {
-                    tone: ButtonTone::Plain,
-                    motion: view.buttons.motion(ButtonKey::Quit),
-                    focused: view.focused && view.keyboard_focus == Some(Hit::QuitBtn),
-                    dimmed: !has_sel,
-                },
-                glass,
-                palette,
-                s,
-            );
-            let quit_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
-            let mask = self.glyphs.mask(cup::XMARK_OCTAGON, icon_side);
-            canvas.blit_centered_mask(mask, quit_drawn.center_x(), quit_drawn.center_y(), quit_ink);
+        if canvas.is_visible(inflate(layout.action_capsule, btn_pad)) {
+            let cell = |rect: RectF, key: ButtonKey, hit: Hit| {
+                let motion = view.buttons.motion(key);
+                ToolbarCell {
+                    enabled: has_sel,
+                    hover: motion.hover,
+                    press: motion.press.max(0.0),
+                    focused: view.focused && view.keyboard_focus == Some(hit),
+                    ..ToolbarCell::new(rect, ToolbarIconKind::More)
+                }
+            };
+            let cells = [
+                cell(layout.quit_btn, ButtonKey::Quit, Hit::QuitBtn),
+                cell(layout.inspect_btn, ButtonKey::Inspect, Hit::InspectBtn),
+            ];
+            draw_toolbar_cells(canvas, layout.action_capsule, &cells, false, glass, palette, s);
+            let ink = toolbar_ink(palette, has_sel);
+            let side = (20.0 * s).round() as u32;
+            for (rect, symbol) in [
+                (layout.quit_btn, cup::XMARK_OCTAGON),
+                (layout.inspect_btn, cup::INFO_CIRCLE),
+            ] {
+                let mask = self.glyphs.mask(symbol, side);
+                canvas.blit_centered_mask(mask, rect.center_x(), rect.center_y(), ink);
+            }
         }
 
-        // Inspect button
-        if canvas.is_visible(inflate(layout.inspect_btn, btn_pad)) {
-            let ins_drawn = draw_glass_button(
-                canvas,
-                layout.inspect_btn,
-                layout.inspect_btn.height * 0.5,
-                GlassButtonLook {
-                    tone: ButtonTone::Plain,
-                    motion: view.buttons.motion(ButtonKey::Inspect),
-                    focused: view.focused && view.keyboard_focus == Some(Hit::InspectBtn),
-                    dimmed: !has_sel,
-                },
-                glass,
-                palette,
-                s,
-            );
-            let ins_ink = button_ink(ButtonTone::Plain, palette, !has_sel);
-            let mask = self.glyphs.mask(cup::INFO_CIRCLE, icon_side);
-            canvas.blit_centered_mask(mask, ins_drawn.center_x(), ins_drawn.center_y(), ins_ink);
-        }
-
-        // More (...) button with tiny downward chevron
+        // More (...) with its chevron, as a lone toolbar button.
         if canvas.is_visible(inflate(layout.more_btn, btn_pad)) {
-            let more_drawn = draw_glass_button(
+            let more = draw_toolbar_button(
                 canvas,
                 layout.more_btn,
-                layout.more_btn.height * 0.5,
                 GlassButtonLook {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(ButtonKey::More),
@@ -270,41 +257,51 @@ impl Scene {
                 palette,
                 s,
             );
-            let more_ink = button_ink(ButtonTone::Plain, palette, false);
-            let dots_mask = self.glyphs.mask(cup::ELLIPSIS_CIRCLE, icon_side);
-            canvas.blit_centered_mask(
-                dots_mask,
-                more_drawn.center_x() - 5.0 * s,
-                more_drawn.center_y(),
-                more_ink,
+            let ink = toolbar_ink(palette, true);
+            draw_toolbar_glyph(
+                canvas,
+                &mut self.toolbar_icons,
+                ToolbarIconKind::More,
+                more.center_x() - 6.0 * s,
+                more.center_y(),
+                ink,
+                s,
             );
-            let chev_mask = self.glyphs.mask(cup::CHEVRON_DOWN, (9.0 * s).round() as u32);
-            canvas.blit_centered_mask(
-                chev_mask,
-                more_drawn.center_x() + 9.0 * s,
-                more_drawn.center_y() + 0.5 * s,
-                with_alpha(more_ink, 0.78),
+            draw_toolbar_glyph(
+                canvas,
+                &mut self.toolbar_icons,
+                ToolbarIconKind::ChevronDown,
+                more.center_x() + 11.0 * s,
+                more.center_y() + 0.5 * s,
+                ink,
+                s,
             );
         }
 
-        // Centered 5-tab Liquid Glass segmented control.
-        if canvas.is_visible(inflate(layout.tabs_track, 16.0 * s)) {
+        // Centered 5-tab toolbar segmented control.
+        if canvas.is_visible(inflate(layout.tabs_track, btn_pad)) {
             let mut segments = Vec::with_capacity(5);
-            for (tab, rect) in layout.tabs {
+            let mut selected = None;
+            for (index, (tab, rect)) in layout.tabs.into_iter().enumerate() {
                 let hovered = view.hovered == Some(Hit::Tab(tab)) && tab.is_ready();
-                segments.push(GlassSegment {
+                if tab == view.prefs.tab {
+                    selected = Some(index);
+                }
+                segments.push(ToolbarSegment {
                     rect,
-                    label: tab.label(view.strings),
+                    face: SegmentFace::Label(tab.label(view.strings)),
                     hover: if hovered { 1.0 } else { 0.0 },
                     focused: view.focused && view.keyboard_focus == Some(Hit::Tab(tab)),
                     dimmed: false,
                 });
             }
-            draw_glass_segmented(
+            draw_toolbar_segmented(
                 canvas,
-                &mut self.text,
+                &mut self.toolbar_icons,
+                Some(&mut self.text),
                 layout.tabs_track,
                 &segments,
+                selected,
                 view.tab_pill,
                 glass,
                 palette,
@@ -312,9 +309,9 @@ impl Scene {
             );
         }
 
-        // Right search pill (unified `mako_ui::widgets::text_field::draw_search_field`).
-        if canvas.is_visible(inflate(layout.search_pill, 6.0 * s)) {
-            draw_search_field(
+        // Right search field, in the toolbar's glass.
+        if canvas.is_visible(inflate(layout.search_pill, btn_pad)) {
+            draw_toolbar_search_field(
                 canvas,
                 &mut self.text,
                 &mut self.toolbar_icons,
@@ -328,6 +325,7 @@ impl Scene {
                     clear_pressed: view.pressed == Some(Hit::SearchClear),
                     dimmed: false,
                 },
+                glass,
                 palette,
                 s,
             );

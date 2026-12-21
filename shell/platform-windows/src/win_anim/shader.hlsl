@@ -10,6 +10,8 @@
 static const float PI = 3.14159265359;
 // Genie progress from which the window fades into the Dock icon.
 static const float GENIE_MELT_FROM = 0.85;
+// Activation progress by which the window is drawn solid (`activate_frame` mirrors it).
+static const float ACTIVATE_SOLID_AT = 0.35;
 
 cbuffer AnimParams : register(b0) {
     float4 viewport;      // x = overlay_x, y = overlay_y, z = overlay_w, w = overlay_h
@@ -236,13 +238,16 @@ MeshOut mesh_vs(MeshIn inp) {
         world = float2(x, y);
         anim_alpha *= 1.0 - e;
     } else if (mode > 4.5) {
-        // Mode 5: activate. Over the screen as it was, the window grows from `dst_rect` (a
-        // little smaller, anchored near its bottom) to its own bounds `src_rect`, easing out,
-        // while it fades in over the whole animation exactly as a close (mode 3) fades out.
+        // Mode 5: activate (and an app's window opening). Over the screen as it was, the window
+        // grows from `dst_rect` (a little smaller, anchored near its bottom) to its own bounds
+        // `src_rect`, easing out. It turns solid early, easing out by a third of the way: faded
+        // over the whole animation it stayed see-through for half of it, its glass showing the
+        // screen behind as if it had none yet.
         float e = 1.0 - pow(1.0 - progress, 3.4);
         float4 r = lerp(dst_rect, src_rect, e);
         world = r.xy + float2(u, v) * r.zw;
-        anim_alpha *= 1.0 - (1.0 - progress) * (1.0 - progress);
+        float solid = 1.0 - saturate(progress / ACTIVATE_SOLID_AT);
+        anim_alpha *= 1.0 - solid * solid;
     } else {
         // Mode 4: Critically-Damped Spring Maximize / Unmaximize.
         // All four edges move cohesively on the same spring curve (no initial snap, no vertical shear).

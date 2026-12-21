@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -31,7 +31,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE,
+    GetWindow, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOZORDER,
+    SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_NOPARENTNOTIFY,
     MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_PARENTOPENING, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_RBUTTONDOWN,
@@ -160,6 +165,9 @@ pub(super) enum Kind {
     Label,
     /// Shows a live piece of another window.
     Mirror,
+    /// Inside of the app's window, over its bar, and not to be seen: it has the pointer there. To
+    /// the app the pointer is then on its own window, and it does not take it for gone.
+    Catcher,
 }
 
 /// What Windows draws behind a window that lets it: the wallpaper, dimmed, as it is at that very
@@ -221,6 +229,56 @@ impl Surface {
         Some(Self { hwnd, home: Some(Arc::clone(home)) })
     }
 
+    /// The thread it lives on, when not on that of the strips.
+    pub fn home(&self) -> Option<Arc<Home>> {
+        self.home.clone()
+    }
+
+    /// One at `home` inside of `owner`'s window, over all else in it.
+    pub fn inside(owner: HWND, home: &Arc<Home>) -> Option<Self> {
+        Self::of(owner, home, Kind::Catcher)
+    }
+
+    /// The pointer goes through it, to what is under it, while it still shows what it does.
+    pub fn let_through(&self) {
+        self.there(|hwnd| {
+            // SAFETY: Styles of our own window, and its opacity where it had none to keep.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let layered = style & WS_EX_LAYERED.0 as isize != 0;
+                let through = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | through);
+                // What paints itself all at once keeps doing so.
+                if !layered {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                }
+            }
+        });
+    }
+
+    /// Puts one inside of `owner` over `rect` of the screen, over all else in it, or hides it.
+    pub fn put_inside(&self, owner: HWND, rect: ScreenRect, show: bool) {
+        let raw = owner.0 as isize;
+        self.there(move |hwnd| {
+            let flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOSENDCHANGING;
+            if !show {
+                // SAFETY: Our own window.
+                let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_HIDEWINDOW) };
+                return;
+            }
+            let mut corner = POINT { x: rect.x, y: rect.y };
+            // SAFETY: A plain conversion, then our own window: the app may have put others of its
+            // own over it since.
+            unsafe {
+                let _ = ScreenToClient(super::window(raw), &mut corner);
+                let (w, h) = (rect.width.max(1), rect.height.max(1));
+                let after = GetWindow(hwnd, GW_HWNDPREV).ok().map(|_| HWND_TOP);
+                let order = if after.is_some() { flags } else { flags | SWP_NOZORDER };
+                let _ = SetWindowPos(hwnd, after, corner.x, corner.y, w, h, order | SWP_SHOWWINDOW);
+            }
+        });
+    }
+
     /// Does what only the thread it lives on can do with it.
     fn there(&self, what: impl FnOnce(HWND) + Send + 'static) {
         let raw = self.hwnd.0 as isize;
@@ -270,13 +328,18 @@ impl Surface {
                 Kind::Painted => WS_EX_LAYERED,
                 Kind::Label => WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 Kind::Mirror => WS_EX_NOREDIRECTIONBITMAP,
+                Kind::Catcher => WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
             };
-            let style = look | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let (style, frame) = if kind == Kind::Catcher {
+                (look | WS_EX_NOACTIVATE, WS_CHILD | WS_CLIPSIBLINGS)
+            } else {
+                (look | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP)
+            };
             let hwnd = CreateWindowExW(
                 style,
                 class,
                 None,
-                WS_POPUP,
+                frame,
                 0,
                 0,
                 1,
@@ -287,6 +350,10 @@ impl Surface {
                 None,
             )
             .ok()?;
+            if kind == Kind::Catcher {
+                // Seen by nobody, yet there for the pointer: what is not there at all lets it by.
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+            }
             let off = BOOL_TRUE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -356,8 +423,10 @@ impl Surface {
 
     /// Tells when the pointer goes away.
     pub fn watch_leave(&self) {
-        // Tests point with messages: the pointer itself is elsewhere, and would leave at once.
-        if cfg!(test) {
+        // Tests point with messages: the pointer itself is elsewhere, and would leave at once. Not
+        // in a run over real apps that points with it.
+        #[cfg(test)]
+        if !super::may_move_pointer() {
             return;
         }
         self.there(|hwnd| {

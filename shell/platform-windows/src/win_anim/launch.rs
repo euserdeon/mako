@@ -7,8 +7,14 @@
 //! draws its first frame while hidden and asks for the cover before showing. A copy of the work
 //! area goes on the overlay, the window shows *under* it, is captured, and grows in over it,
 //! exactly as an activation does. Other apps open as they always do.
+//!
+//! The same cover lets any minimized window pour out of its Dock icon when there is no picture
+//! of it to pour (Mako started after it was minimized, or it was minimized before Mako ever saw
+//! it): the window is restored under the copy, captured, and the genie plays from that frame.
 
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
@@ -112,12 +118,33 @@ const GPU_COVER_WAIT: Duration = Duration::from_millis(24);
 /// Puts a copy of the work area on the overlay, held until the window shows. Returns whether
 /// it is on screen.
 pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRenderer) -> bool {
+    let presented = match put_cover(raw, renderer) {
+        Ok(presented) => presented,
+        Err(why) => {
+            capture_log(&format!("launch: hwnd={raw:#x} not covered: {why}"));
+            return false;
+        }
+    };
+    // SAFETY: Read-only visibility query.
+    let late = unsafe { IsWindowVisible(HWND(raw as *mut c_void)) }.as_bool();
+    capture_log(&format!(
+        "launch: app={} hwnd={raw:#x} asked before showing, covered{}{}",
+        launch.app_id,
+        if presented { "" } else { " NOT (frame zero failed)" },
+        if late { " (it was already showing)" } else { "" },
+    ));
+    presented
+}
+
+/// Puts a copy of the work area of `raw`'s display (the one it shows on, minimized or not) on
+/// the overlay, held until the window is up under it. `Ok` says whether it reached the screen;
+/// `Err`, why there is none.
+pub(super) fn put_cover(raw: isize, renderer: &mut OverlayRenderer) -> Result<bool, &'static str> {
     let hwnd = HWND(raw as *mut c_void);
     let monitor = monitor_bounds_for_hwnd(hwnd);
     let work = work_area_for_hwnd(hwnd);
     if renderer.has_active() {
-        capture_log(&format!("launch: hwnd={raw:#x} not covered: another animation is on screen"));
-        return false;
+        return Err("another animation is on screen");
     }
     // Prefer a pure-GPU desktop snapshot from DWM's live capture (zero GDI `BitBlt` stall,
     // zero CPU pixel loop, and already excludes the Dock, menu bar, and overlay).
@@ -136,14 +163,10 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
     } else {
         // Fallback: a GDI screen copy would have the overlay in, so take it off screen first.
         if !renderer.ready_for_screen_copy() {
-            capture_log(&format!(
-                "launch: hwnd={raw:#x} not covered: another animation is on screen"
-            ));
-            return false;
+            return Err("another animation is on screen");
         }
         let Some(screen) = screen_crop_to_gpu(renderer.dcomp().device(), work) else {
-            capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
-            return false;
+            return Err("no screen copy");
         };
         // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
         // would see the window at its final size, shown under the cover: what the glass saw there
@@ -184,15 +207,7 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
             enabled: true,
         }),
     });
-    // SAFETY: Read-only visibility query.
-    let late = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    capture_log(&format!(
-        "launch: app={} hwnd={raw:#x} asked before showing, covered{}{}",
-        launch.app_id,
-        if presented.is_some() { "" } else { " NOT (frame zero failed)" },
-        if late { " (it was already showing)" } else { "" },
-    ));
-    presented.is_some()
+    Ok(presented.is_some())
 }
 
 /// What to do with a window of the awaited app that just showed, given the cover (if any).
@@ -262,6 +277,138 @@ pub(super) fn animate(
         .is_some()
 }
 
+/// How a minimized window clicked in the Dock comes back.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RestorePlan {
+    /// Out of its icon, in the picture taken of it as it minimized.
+    Genie,
+    /// There is no picture of it: a copy of the screen covers where it will be, it is restored
+    /// under the copy, and it pours out of its icon in its first frame.
+    Cover,
+    /// Brought back as it is.
+    Plain(&'static str),
+}
+
+/// Decides [`RestorePlan`]. A window with no picture of it still pours out of its icon: what it
+/// looks like is taken once it is back, under a copy of the screen.
+pub(super) const fn plan_restore(
+    has_picture: bool,
+    minimized: bool,
+    overlay_busy: bool,
+) -> RestorePlan {
+    if has_picture {
+        return RestorePlan::Genie;
+    }
+    if !minimized {
+        return RestorePlan::Plain("no picture of it, and it is back on screen already");
+    }
+    if overlay_busy {
+        return RestorePlan::Plain("no picture of it, and another animation is on screen");
+    }
+    RestorePlan::Cover
+}
+
+/// A minimized window being restored under the cover, awaited back on screen.
+pub(super) struct PendingRestore {
+    pub(super) hwnd: isize,
+    /// Its Dock icon (or tile), where it pours out of.
+    pub(super) icon_rect: ScreenRect,
+    /// Set once the restore and activation are done (`RESTORE_SIGNAL_*`).
+    pub(super) restore_signal: Arc<AtomicU8>,
+    pub(super) armed_at: Instant,
+    until: Instant,
+}
+
+impl PendingRestore {
+    pub(super) fn new(
+        hwnd: isize,
+        icon_rect: ScreenRect,
+        restore_signal: Arc<AtomicU8>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            hwnd,
+            icon_rect,
+            restore_signal,
+            armed_at: now,
+            // The cover is given up then anyway.
+            until: now + COVER_WAIT,
+        }
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
+}
+
+/// Where a window restored under the cover stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RestoreWait {
+    /// Not back on screen yet.
+    Wait,
+    /// Back on screen, under the cover: it pours out now.
+    Back,
+    /// It will not come back under this cover.
+    GiveUp(&'static str),
+}
+
+/// Decides [`RestoreWait`] from what the window and its restore did: `back`, it is on screen
+/// and not minimized; `aborted`, it could not be restored or activated.
+pub(super) const fn restore_wait(back: bool, aborted: bool, expired: bool) -> RestoreWait {
+    if back {
+        RestoreWait::Back
+    } else if aborted {
+        RestoreWait::GiveUp("it could not be restored")
+    } else if expired {
+        RestoreWait::GiveUp("it did not come back in time")
+    } else {
+        RestoreWait::Wait
+    }
+}
+
+/// Pours a window restored under the cover out of `icon`, in its first frame (`window_tex`),
+/// over the cover. The window is up under the overlay already: the handoff only waits for its
+/// activation to finish (`restore_signal`).
+pub(super) fn pour_out(
+    raw: isize,
+    window: ScreenRect,
+    window_tex: GpuTexture,
+    icon: ScreenRect,
+    cover: LaunchCover,
+    restore_signal: Arc<AtomicU8>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let (overlay_bounds, dst) = super::compute_genie_surface_and_target(window, icon);
+    renderer
+        .present_frame_zero_and_flush(ActiveAnimation {
+            hwnd: raw,
+            kind: AnimKind::GenieRestore,
+            started: false,
+            started_at: Instant::now(),
+            duration: AnimKind::GenieRestore.duration(),
+            monitor_bounds: overlay_bounds,
+            src_rect: window,
+            dst_rect: dst,
+            primary_tex: window_tex,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(cover.screen),
+            backdrop_rect: cover.rect,
+            glass_patch: cover.glass_patch,
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: Some(restore_signal),
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_ended_at: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        })
+        .is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +458,45 @@ mod tests {
         assert!(!is_mako_class("MakoWinAnimOverlay"));
         assert!(!is_mako_class("Chrome_WidgetWin_1"));
         assert!(!is_mako_class("makofinderwindow"));
+    }
+
+    #[test]
+    fn a_minimized_window_with_no_picture_still_pours_out_of_its_icon() {
+        assert_eq!(plan_restore(true, true, false), RestorePlan::Genie);
+        assert_eq!(
+            plan_restore(true, true, true),
+            RestorePlan::Genie,
+            "its genie waits its turn as before"
+        );
+        assert_eq!(
+            plan_restore(false, true, false),
+            RestorePlan::Cover,
+            "Mako started after it was minimized, or never saw it before"
+        );
+        assert!(matches!(plan_restore(false, true, true), RestorePlan::Plain(_)));
+        assert!(matches!(plan_restore(false, false, false), RestorePlan::Plain(_)));
+    }
+
+    #[test]
+    fn a_window_restored_under_the_cover_is_awaited_only_as_long_as_the_cover() {
+        let now = Instant::now();
+        let signal = Arc::new(AtomicU8::new(0));
+        let pending = PendingRestore::new(0x42, ScreenRect::new(900, 1000, 64, 64), signal, now);
+        assert!(!pending.expired(now + COVER_WAIT - Duration::from_millis(1)));
+        assert!(pending.expired(now + COVER_WAIT));
+    }
+
+    #[test]
+    fn a_window_restored_under_the_cover_pours_out_once_it_is_back() {
+        assert_eq!(restore_wait(false, false, false), RestoreWait::Wait);
+        assert_eq!(restore_wait(true, false, false), RestoreWait::Back);
+        assert_eq!(
+            restore_wait(true, false, true),
+            RestoreWait::Back,
+            "back just as the wait ran out"
+        );
+        assert!(matches!(restore_wait(false, true, false), RestoreWait::GiveUp(_)));
+        assert!(matches!(restore_wait(false, false, true), RestoreWait::GiveUp(_)));
     }
 
     #[test]

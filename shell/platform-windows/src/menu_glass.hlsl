@@ -1513,6 +1513,10 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float rim_much = dock_light.x * (1.0 + 0.3 * lift);
         if (tiles_info.x > 0.5) {
             color = piece_rim(color, normal, depth, rim_much);
+            // At their sides the glass itself goes darker along its very edge, as macOS 27's does:
+            // the shade outside is lost over something light, and this line still draws them there
+            // (30 to 42 darker than the glass over a light wallpaper, measured).
+            color *= 1.0 - 0.39 * side_x * side_x * saturate(1.0 - depth / 0.6);
         } else [branch] if (depth < 18.0) {
             // Deeper in no light of the rim is left.
             float3 rim = menu_rim(color, normal, depth, dark, rim_much);

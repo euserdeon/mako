@@ -860,7 +860,8 @@ fn end_of_bar(
     let half = (picture.width / 2).max(200).min(picture.width);
     let first = |to: i32| {
         (height..=(height + reach).min(tallest - 1)).find(|&y| {
-            (7..to).all(|x| difference(picture.at(x, y), picture.at(x - 1, y)) <= 6)
+            let from = past_fade(picture, y, 7, to);
+            (from..to).all(|x| difference(picture.at(x, y), picture.at(x - 1, y)) <= 6)
         })
     };
     // What is below has another colour, at both ends of the bar: that may be sooner too.
@@ -875,6 +876,23 @@ fn end_of_bar(
         (smooth, below) => smooth.or(below).unwrap_or(height),
     };
     panels_begin(picture, least, end, buttons).unwrap_or(end)
+}
+
+/// Where a row settles, from `x` on, past the fade that a round corner of what lies below the bar
+/// starts its first row with: from the bar's colour to its own a step at a time, every step the same
+/// way. Anything else drawn there is no fade, and the row settles where it is.
+fn past_fade(picture: &Picture, y: i32, x: i32, to: i32) -> i32 {
+    let light = |x: i32| {
+        let ink = picture.at(x, y);
+        [0, 8, 16].map(|shift| i64::from((ink >> shift) & 255)).iter().sum::<i64>()
+    };
+    let way = (light(x) - light(x - 1)).signum();
+    (x..to)
+        .find(|&x| {
+            difference(picture.at(x, y), picture.at(x - 1, y)) <= 6
+                || (light(x) - light(x - 1)).signum() != way
+        })
+        .unwrap_or(to)
 }
 
 /// Where the panels below the bar begin, before its `end`: most of the bar's own colour gives way to
@@ -1656,6 +1674,29 @@ mod tests {
         // Maximized, the buttons are lower in the same bar.
         let low = Draw::bar(1000, 40).words(30, 90, 24).buttons(22, 46, 10);
         assert_eq!(look(&low, told).height, 40);
+    }
+
+    #[test]
+    fn the_bar_ends_where_the_round_corner_of_what_is_below_fades_in() {
+        // As a browser's toolbar: its first row fades in from the bar a step at a time a few pixels
+        // in, and each row after starts further left.
+        let mut draw = Draw::bar(1000, 40);
+        for (x, ink) in [(5, 0x1E1E20), (6, 0x1A1A1C), (7, 0x161618), (8, 0x131314)] {
+            draw.fill(x, 40, x + 1, 41, ink);
+        }
+        draw.fill(0, 40, 5, 41, BAR);
+        draw.fill(0, 41, 3, 42, BAR);
+        draw.fill(3, 41, 4, 42, 0x181819);
+        let draw = draw.words(30, 90, 24).buttons(20, 46, 10);
+        let told = Told { buttons: Some((862, 40)), exact: true, standard: false, many: true };
+        assert_eq!(look(&draw, told).height, 40, "not a row of what is below more");
+        // What is drawn at the start of a row of the bar is not such a fade: the bar goes on.
+        let mut draw = Draw::bar(1000, 42);
+        for (x, ink) in [(7, 0xF0F0F0), (8, 0x202124), (9, 0xF0F0F0)] {
+            draw.fill(x, 40, x + 1, 41, ink);
+        }
+        let draw = draw.words(30, 90, 24).buttons(21, 46, 10);
+        assert_eq!(look(&draw, told).height, 42);
     }
 
     #[test]

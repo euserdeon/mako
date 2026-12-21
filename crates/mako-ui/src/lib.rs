@@ -41,4 +41,4 @@ pub use motion::{
 };
 pub use sdf::GlyphCache;
 pub use text::{FontFace, TextEngine};
-pub use tokens::{CornerRadius, ThemeTokens, Typography};
+pub use tokens::{CornerRadius, ThemeTokens, ToolbarTokens, Typography};
