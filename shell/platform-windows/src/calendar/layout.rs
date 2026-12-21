@@ -132,11 +132,18 @@ pub(super) enum Hit {
     World(WorldHit),
 }
 
+/// A pop-up choice list open over a chooser button inside the event or alarm editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CalendarPopup {
+    Repeat,
+    Alert,
+    Calendar,
+    Sound,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EditorHit {
     Field(EditorField),
-    /// The "previous" chevron of a chooser row.
-    Previous(EditorField),
     /// The card itself, between its controls.
     Card,
 }
@@ -273,16 +280,6 @@ impl EditorLayout {
             (rect.width - left - right).max(1.0),
             rect.height,
         )
-    }
-
-    /// The "previous" chevron's part of a chooser row.
-    pub fn previous_zone(rect: RectF) -> RectF {
-        RectF::new(rect.x, rect.y, rect.height, rect.height)
-    }
-
-    /// The "next" chevron's part of a chooser row.
-    pub fn next_zone(rect: RectF) -> RectF {
-        RectF::new(rect.right() - rect.height, rect.y, rect.height, rect.height)
     }
 }
 
@@ -926,14 +923,6 @@ impl Layout {
                 .iter()
                 .find(|(field, rect)| editor.active.contains(field) && rect.contains(x, y));
             return Some(Hit::Editor(match field {
-                Some(&(field, rect))
-                    if matches!(
-                        field,
-                        EditorField::Repeat | EditorField::Alert | EditorField::Calendar
-                    ) && EditorLayout::previous_zone(rect).contains(x, y) =>
-                {
-                    EditorHit::Previous(field)
-                }
                 Some(&(field, _)) => EditorHit::Field(field),
                 None => EditorHit::Card,
             }));
@@ -1630,7 +1619,7 @@ mod tests {
             let repeat = card.field(EditorField::Repeat).unwrap();
             assert_eq!(
                 layout.hit(repeat.x + 4.0, repeat.center_y()),
-                Some(Hit::Editor(EditorHit::Previous(EditorField::Repeat)))
+                Some(Hit::Editor(EditorHit::Field(EditorField::Repeat)))
             );
             assert_eq!(
                 layout.hit(repeat.right() - 4.0, repeat.center_y()),

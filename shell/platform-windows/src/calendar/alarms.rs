@@ -39,8 +39,6 @@ pub(super) enum AlarmHit {
     /// An alarm's switch.
     Switch(ItemId),
     Field(AlarmField),
-    /// The "previous" chevron of the sound chooser.
-    Previous(AlarmField),
     /// The editor's card, between its controls.
     Card,
 }
@@ -446,14 +444,6 @@ impl AlarmEditorLayout {
             rect.height,
         )
     }
-
-    pub fn previous_zone(rect: RectF) -> RectF {
-        RectF::new(rect.x, rect.y, rect.height, rect.height)
-    }
-
-    pub fn next_zone(rect: RectF) -> RectF {
-        RectF::new(rect.right() - rect.height, rect.y, rect.height, rect.height)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -540,11 +530,6 @@ impl AlarmsLayout {
                 return None;
             }
             return Some(match card.fields.iter().find(|(_, r)| r.contains(x, y)) {
-                Some(&(AlarmField::Sound, rect))
-                    if AlarmEditorLayout::previous_zone(rect).contains(x, y) =>
-                {
-                    AlarmHit::Previous(AlarmField::Sound)
-                }
                 Some(&(field, _)) => AlarmHit::Field(field),
                 None => AlarmHit::Card,
             });
@@ -566,9 +551,7 @@ impl AlarmsLayout {
         match hit {
             AlarmHit::Row(id) => self.rows.iter().find(|r| r.id == id).map(|r| r.rect),
             AlarmHit::Switch(id) => self.rows.iter().find(|r| r.id == id).map(|r| r.switch),
-            AlarmHit::Field(field) | AlarmHit::Previous(field) => {
-                self.editor.as_ref()?.field(field)
-            }
+            AlarmHit::Field(field) => self.editor.as_ref()?.field(field),
             AlarmHit::Card => self.editor.as_ref().map(|card| card.card),
         }
     }
@@ -852,7 +835,7 @@ mod tests {
             let sound = card.field(AlarmField::Sound).unwrap();
             assert_eq!(
                 layout.hit(sound.x + 2.0, sound.center_y()),
-                Some(AlarmHit::Previous(AlarmField::Sound))
+                Some(AlarmHit::Field(AlarmField::Sound))
             );
             assert_eq!(
                 layout.hit(sound.right() - 2.0, sound.center_y()),
