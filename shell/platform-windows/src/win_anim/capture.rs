@@ -20,7 +20,8 @@ use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
     D3D11_USAGE_STAGING, ID3D11Device,
     ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
@@ -1011,6 +1012,119 @@ fn picture_detail(
     unsafe { picture._texture.GetDesc(&mut desc) };
     let level = (0..desc.MipLevels)
         .find(|level| (desc.Width.max(desc.Height) >> level) <= DETAIL_SIZE)?;
+    let (pixels, w, _) = read_level(device, context, picture, &desc, level)?;
+    Some(detail_of(&pixels, w as usize))
+}
+
+/// How long a picture on its way back for a tile is waited for without stopping the thread;
+/// past it (a GPU that busy), it is waited for.
+const READBACK_PATIENCE: Duration = Duration::from_millis(250);
+
+/// A small copy of a window's picture on its way back from the GPU, for the Dock's tile of it
+/// once minimized: the smallest level of its mip chain at least `at_least` pixels across its
+/// longer side, a few dozen KB. Asked for without waiting, taken once the GPU has made it.
+pub(crate) struct PictureReadback {
+    staging: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    asked_at: Instant,
+}
+
+impl PictureReadback {
+    /// Asks the GPU for the copy (it is read when it is ready, by [`Self::take`]).
+    pub(crate) fn ask(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        picture: &GpuTexture,
+        at_least: u32,
+    ) -> Option<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Read-only D3D11 texture descriptor query.
+        unsafe { picture._texture.GetDesc(&mut desc) };
+        let longer = desc.Width.max(desc.Height);
+        let level = (0..desc.MipLevels.max(1))
+            .rev()
+            .find(|level| (longer >> level) >= at_least)
+            .unwrap_or(0);
+        let (width, height) = ((desc.Width >> level).max(1), (desc.Height >> level).max(1));
+        let small = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        // SAFETY: Makes a texture of the level's size and sends the GPU the copy of that one
+        // level (sent now: a copy left queued would not be made until something else is drawn).
+        unsafe {
+            device.CreateTexture2D(&small, None, Some(&mut staging)).ok()?;
+            let staging = staging?;
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &picture._texture, level, None);
+            context.Flush();
+            Some(Self {
+                staging,
+                width,
+                height,
+                asked_at: Instant::now(),
+            })
+        }
+    }
+
+    /// The copy as premultiplied BGRA (as DWM draws it, and as the Dock's icons are), once the
+    /// GPU has made it; `Err(self)` while it has not, for a later try.
+    pub(crate) fn take(
+        self,
+        context: &ID3D11DeviceContext,
+    ) -> Result<Option<shell_core::IconBitmap>, Self> {
+        let wait = self.asked_at.elapsed() >= READBACK_PATIENCE;
+        let flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Maps the copy for reading (without waiting but past the patience); a mapping
+        // taken is given back below.
+        let mapped_ok =
+            unsafe { context.Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) };
+        if mapped_ok.is_err() {
+            return if wait { Ok(None) } else { Err(self) };
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut bgra = Vec::with_capacity(w * h);
+        for row in 0..h {
+            // SAFETY: `h` rows of `w` BGRA points, each row `RowPitch` bytes long.
+            let line = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
+                    w * 4,
+                )
+            };
+            bgra.extend(line.as_chunks::<4>().0.iter().map(|px| u32::from_le_bytes(*px)));
+        }
+        // SAFETY: Mapped above.
+        unsafe { context.Unmap(&self.staging, 0) };
+        Ok(Some(shell_core::IconBitmap::new(self.width, self.height, bgra)))
+    }
+}
+
+/// Reads level `level` of `picture` back, as rows of BGRA points, with its width and height.
+fn read_level(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    picture: &GpuTexture,
+    desc: &D3D11_TEXTURE2D_DESC,
+    level: u32,
+) -> Option<(Vec<[u8; 4]>, u32, u32)> {
     let (w, h) = ((desc.Width >> level).max(1), (desc.Height >> level).max(1));
     let small = D3D11_TEXTURE2D_DESC {
         Width: w,
@@ -1020,7 +1134,7 @@ fn picture_detail(
         BindFlags: 0,
         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
         MiscFlags: 0,
-        ..desc
+        ..*desc
     };
     let mut staging = None;
     let mut pixels = Vec::with_capacity((w * h) as usize);
@@ -1040,7 +1154,7 @@ fn picture_detail(
         }
         context.Unmap(&staging, 0);
     }
-    Some(detail_of(&pixels, w as usize))
+    Some((pixels, w, h))
 }
 
 /// The share of points that differ from the one to their right or below, leaving out the rim,

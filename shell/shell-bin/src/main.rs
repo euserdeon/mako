@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 mod windows_app {
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -87,7 +87,7 @@ mod windows_app {
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{
         DOCK_SHADOW_PAD_BOTTOM, DockDragOutcome, DockRenderScene, DockUiState, HitResult,
-        menu_bar_strip_dip,
+        IconSlotLayout, RectF, menu_bar_strip_dip,
     };
 
     /// Quitting the shell never takes longer: what is still running then ends with the process.
@@ -323,6 +323,16 @@ mod windows_app {
         dock_moving || dock_was_moving || dock_frame_owed
     }
 
+    /// What a minimized window's tile was drawn from (`DockApp::ensure_tile_icon`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TileSource {
+        /// The generation of the window's picture, `0` with none.
+        picture: u64,
+        /// The generation of its app's icon, `0` with none.
+        badge: u64,
+        size: u32,
+    }
+
     struct DockApp {
         shell_pid: u32,
         config_path: PathBuf,
@@ -367,6 +377,13 @@ mod windows_app {
         utility_icon_hashes: Vec<u64>,
         /// Icons of apps that just closed, kept (by app id) while they shrink out of the row.
         leaving_icons: HashMap<String, (u64, IconBitmap, u64)>,
+        /// What each minimized window's tile was drawn from, to draw it again when that changes.
+        tile_sources: HashMap<WindowId, TileSource>,
+        /// The tiles of windows still going into the Dock (or whose pictures are on their way):
+        /// unseen until they land, then faded in.
+        tiles_unseen: HashSet<WindowId>,
+        /// Where the next minimized window's tile will be on screen, as of the Dock at rest.
+        next_tile: Option<ScreenRect>,
         stack_previews: AsyncStackPreviewBuilder,
         picked_stack_folder: Arc<Mutex<Option<PathBuf>>>,
         menu_app_id: Option<String>,
@@ -812,6 +829,9 @@ mod windows_app {
                 utility_icon_keys: Vec::with_capacity(4),
                 utility_icon_hashes: Vec::with_capacity(4),
                 leaving_icons: HashMap::new(),
+                tile_sources: HashMap::new(),
+                tiles_unseen: HashSet::new(),
+                next_tile: None,
                 stack_previews,
                 picked_stack_folder: Arc::new(Mutex::new(None)),
                 menu_app_id: None,
@@ -933,6 +953,13 @@ mod windows_app {
         /// animate it (the caller brings it up plainly); a Dock on another display hands it to
         /// the main Dock, which does that itself.
         fn try_restore(&mut self, win: WindowId, icon: ScreenRect, trace: DockLaunchTrace) -> bool {
+            // Out of its tile, when it has one in this Dock.
+            let icon = self.tile_screen_rect(win).unwrap_or(icon);
+            self.restore_from(win, icon, trace)
+        }
+
+        /// `try_restore` out of `icon`, as it is.
+        fn restore_from(&mut self, win: WindowId, icon: ScreenRect, trace: DockLaunchTrace) -> bool {
             match &mut self.role {
                 DockRole::Main(main) => main
                     .window_animator
@@ -944,8 +971,15 @@ mod windows_app {
             }
         }
 
-        /// The active window is sucked into its icon and minimized.
+        /// The active window is sucked into its icon and minimized: into the tile it is about to
+        /// have, unless windows minimize into their app's icon.
         fn minimize_into(&mut self, win: WindowId, icon: ScreenRect) {
+            let icon = self.minimize_target(win).unwrap_or(icon);
+            self.minimize_to(win, icon);
+        }
+
+        /// `minimize_into` `icon`, as it is.
+        fn minimize_to(&mut self, win: WindowId, icon: ScreenRect) {
             let tracker = self.tracker;
             match &mut self.role {
                 DockRole::Main(main) => {
@@ -956,6 +990,21 @@ mod windows_app {
                     );
                 }
                 DockRole::Other(link) => link.ask(DockRequest::Minimize { win, icon }),
+            }
+        }
+
+        /// A window in a tile comes back out of it (or simply comes forward, when it was
+        /// brought back some other way meanwhile).
+        fn restore_tile_window(&mut self, win: WindowId) {
+            let trace = DockLaunchTrace::begin();
+            let fallback = self.glass_screen_rect();
+            let animated = if self.tracker.is_window_minimized(win) {
+                self.try_restore(win, fallback, trace)
+            } else {
+                self.try_activate(win, trace)
+            };
+            if !animated {
+                self.tracker.activate_from_switcher(win, trace);
             }
         }
 
@@ -1283,11 +1332,11 @@ mod windows_app {
                         self.sync_glass_captures(window, true);
                     }
                     DockRequest::Restore { win, icon, trace } => {
-                        if !self.try_restore(win, icon, trace) {
+                        if !self.restore_from(win, icon, trace) {
                             tracker.focus_from_dock(win, trace);
                         }
                     }
-                    DockRequest::Minimize { win, icon } => self.minimize_into(win, icon),
+                    DockRequest::Minimize { win, icon } => self.minimize_to(win, icon),
                     DockRequest::Activate { win, trace } => {
                         if !self.try_activate(win, trace) {
                             tracker.focus_from_dock(win, trace);
@@ -1583,7 +1632,9 @@ mod windows_app {
                 self.icon_key_hashes.push(hash_icon_key(&key));
                 self.icon_keys.push(key);
             }
-            for util in self.model.utilities() {
+            let receiving = self.icon_targets.receiving(self.monitor.screen_rect);
+            let utilities = self.model.utilities().to_vec();
+            for util in &utilities {
                 let key = match &util.kind {
                     DockUtilityKind::Stack(stack) => self.icons.ensure_stack_icon(
                         &stack.id,
@@ -1592,6 +1643,9 @@ mod windows_app {
                     ),
                     DockUtilityKind::Trash { is_full, .. } => {
                         self.icons.ensure_trash_icon(*is_full, desired_icon_px)
+                    }
+                    DockUtilityKind::Minimized { window, app_id } => {
+                        self.ensure_tile_icon(*window, app_id, desired_icon_px, receiving)
                     }
                 };
                 self.utility_icon_hashes.push(hash_icon_key(&key));
@@ -1604,6 +1658,94 @@ mod windows_app {
                 .cloned()
                 .collect();
             self.icons.retain_keys(&retained);
+            let model = &self.model;
+            self.tile_sources
+                .retain(|win, _| model.minimized_tile_index(*win).is_some());
+            self.tiles_unseen
+                .retain(|win| model.minimized_tile_index(*win).is_some());
+            self.sync_tile_reveal(receiving);
+        }
+
+        /// Keeps unseen the tiles of windows still going into the Dock, and fades in those that
+        /// have landed with their pictures. Returns whether one starts to show.
+        fn sync_tile_reveal(&mut self, receiving: bool) -> bool {
+            let mut revealed = false;
+            let unseen: Vec<WindowId> = self.tiles_unseen.iter().copied().collect();
+            for window in unseen {
+                let id = shell_core::minimized_utility_id(window);
+                if receiving || self.icon_targets.picture_coming(window) {
+                    self.ui.hold_utility_unseen(&id);
+                } else {
+                    self.tiles_unseen.remove(&window);
+                    revealed |= self.ui.reveal_utility(&id);
+                }
+            }
+            revealed
+        }
+
+        /// The icon of a minimized window's tile: its picture with its app's icon in the
+        /// corner, drawn again only when either changes; its app's icon when there is none
+        /// (no picture of it was ever taken). A tile that shows up while its window is still
+        /// going into the Dock is kept unseen until it lands (`sync_tile_reveal`).
+        fn ensure_tile_icon(
+            &mut self,
+            window: WindowId,
+            app_id: &str,
+            size: u32,
+            receiving: bool,
+        ) -> String {
+            let key = shell_core::minimized_utility_id(window);
+            let thumbnail = self.icon_targets.thumbnail(window);
+            let badge = self.icons.get_cached_with_gen(&app_id.to_ascii_lowercase());
+            if !self.tile_sources.contains_key(&window)
+                && (receiving || self.icon_targets.picture_coming(window))
+            {
+                self.tiles_unseen.insert(window);
+            }
+            let source = TileSource {
+                picture: thumbnail.as_ref().map_or(0, |t| t.generation),
+                badge: badge.map_or(0, |(_, generation)| generation),
+                size,
+            };
+            if self.tile_sources.get(&window) == Some(&source)
+                && self.icons.get_cached(&key).is_some()
+            {
+                return key;
+            }
+            let tile = shell_render::compose_minimized_tile(
+                thumbnail.as_ref().map(|t| &*t.picture),
+                badge.map(|(icon, _)| icon),
+                size,
+            );
+            self.icons.set_icon_exact(key.clone(), tile);
+            self.tile_sources.insert(window, source);
+            key
+        }
+
+        /// A window's picture arrived for its tile (or its app's icon changed): draws the tiles
+        /// again; a window landed: fades its tile in. Returns whether any changed.
+        fn refresh_tile_icons(&mut self) -> bool {
+            let receiving = self.icon_targets.receiving(self.monitor.screen_rect);
+            let stale = self.model.utilities().iter().any(|util| {
+                let DockUtilityKind::Minimized { window, app_id } = &util.kind else {
+                    return false;
+                };
+                let picture = self
+                    .icon_targets
+                    .thumbnail(*window)
+                    .map_or(0, |t| t.generation);
+                let badge = self
+                    .icons
+                    .get_cached_with_gen(&app_id.to_ascii_lowercase())
+                    .map_or(0, |(_, generation)| generation);
+                self.tile_sources
+                    .get(window)
+                    .is_none_or(|known| known.picture != picture || known.badge != badge)
+            });
+            if stale {
+                self.ensure_all_icons(true);
+            }
+            self.sync_tile_reveal(receiving) || stale
         }
 
         /// Applies a live Recycle Bin fullness/count update and broadcasts it to secondary Docks.
@@ -1686,8 +1828,31 @@ mod windows_app {
                 .enumerate()
                 .map(|(i, item)| (item.app_id.clone(), i))
                 .collect();
+            let utilities_before: Vec<String> =
+                self.model.utilities().iter().map(|u| u.id.clone()).collect();
             let changed = change(&mut self.model);
             if changed {
+                // The same for a utility (a restored window's tile): it shrinks out with the
+                // picture it had.
+                let utilities_changed = utilities_before.len() != self.model.utilities().len()
+                    || utilities_before
+                        .iter()
+                        .zip(self.model.utilities())
+                        .any(|(id, u)| *id != u.id);
+                if utilities_changed {
+                    for (u, id) in utilities_before.into_iter().enumerate() {
+                        if self.model.utilities().iter().any(|util| util.id == id) {
+                            continue;
+                        }
+                        if let (Some(key), Some(&hash)) =
+                            (self.utility_icon_keys.get(u), self.utility_icon_hashes.get(u))
+                            && let Some((bitmap, generation)) = self.icons.get_cached_with_gen(key)
+                        {
+                            self.leaving_icons.insert(id, (hash, bitmap.clone(), generation));
+                        }
+                    }
+                    self.ui.set_utilities(self.model.utilities());
+                }
                 // Keep the icon of every app that just left, so it can shrink out of the row
                 // after the icon cache lets it go.
                 for (app_id, i) in before {
@@ -2324,7 +2489,7 @@ mod windows_app {
             });
         }
 
-        fn sync_icon_targets(&self, window: &LayeredDockWindow) {
+        fn sync_icon_targets(&mut self, window: &LayeredDockWindow) {
             self.place_dock(window);
             let mut by_window = HashMap::with_capacity(self.model.items().len() * 2);
             let mut by_app = HashMap::with_capacity(self.model.items().len());
@@ -2335,6 +2500,18 @@ mod windows_app {
                     by_window.insert(win_id, rect);
                 }
             }
+            // A window in a tile comes out of it, and goes back into it.
+            for win_id in self.model.minimized_windows() {
+                if let Some(rect) = self.tile_screen_rect(win_id) {
+                    by_window.insert(win_id, rect);
+                }
+            }
+            self.next_tile = if self.model.minimize_into_app_icon() {
+                None
+            } else {
+                self.predict_next_tile()
+            };
+            let display = (!self.is_main()).then_some(self.monitor.screen_rect);
             let pill = self.scene.pill_rect;
             let size = self.theme.base_icon_size.round().max(32.0) as i32;
             let pill_center = ScreenRect::new(
@@ -2355,6 +2532,96 @@ mod windows_app {
                     pill_center,
                 );
             }
+            self.icon_targets.set_next_tile(display, self.next_tile);
+        }
+
+        /// The Dock's screen rect of `slot`, wherever it is drawn now.
+        fn slot_screen_rect(&self, slot: &IconSlotLayout) -> ScreenRect {
+            let origin_x = self.window_rect.x as f32 - self.slide_offset.0;
+            let origin_y = self.window_rect.y as f32 - self.slide_offset.1;
+            ScreenRect::new(
+                (origin_x + slot.rect.x).round() as i32,
+                (origin_y + slot.rect.y).round() as i32,
+                slot.rect.width.round().max(1.0) as i32,
+                slot.rect.height.round().max(1.0) as i32,
+            )
+        }
+
+        /// Where minimized `win`'s tile is on screen, when it has one in this Dock.
+        fn tile_screen_rect(&self, win: WindowId) -> Option<ScreenRect> {
+            let u = self.model.minimized_tile_index(win)?;
+            let slot = self
+                .scene
+                .icons
+                .iter()
+                .find(|slot| slot.utility_index == Some(u) && !slot.is_dragged)?;
+            Some(self.slot_screen_rect(slot))
+        }
+
+        /// Where a window minimized now goes: the tile it is about to have, when this Dock
+        /// lists it and windows do not minimize into their app's icon.
+        fn minimize_target(&self, win: WindowId) -> Option<ScreenRect> {
+            if self.model.minimize_into_app_icon()
+                || !self.model.items().iter().any(|item| item.windows.contains(&win))
+            {
+                return None;
+            }
+            self.next_tile.or_else(|| self.predict_next_tile())
+        }
+
+        /// Where the tile of the next window minimized will be once the Dock has opened for
+        /// it, from the Dock as it is now: before Trash, after the other utilities, and every
+        /// other icon half a slot further out (the Dock stays centred).
+        fn predict_next_tile(&self) -> Option<ScreenRect> {
+            let vertical = self.dock_position().is_vertical();
+            let size = self.theme.base_icon_size;
+            let gap = self.theme.icon_gap;
+            let along = |r: &RectF| if vertical { (r.y, r.height) } else { (r.x, r.width) };
+            let slots = || {
+                self.scene
+                    .icons
+                    .iter()
+                    .filter(|slot| !slot.is_leaving() && !slot.is_dragged)
+            };
+            let trash = self
+                .model
+                .utilities()
+                .iter()
+                .position(|u| matches!(u.kind, DockUtilityKind::Trash { .. }));
+            let (start, grows) = if let Some(slot) =
+                trash.and_then(|t| slots().find(|slot| slot.utility_index == Some(t)))
+            {
+                (along(&slot.rect).0, size + gap)
+            } else if let Some(slot) = slots()
+                .filter(|slot| slot.utility_index.is_some())
+                .max_by(|a, b| along(&a.rect).0.total_cmp(&along(&b.rect).0))
+            {
+                let (at, len) = along(&slot.rect);
+                (at + len + gap, size + gap)
+            } else if let Some(slot) =
+                slots().max_by(|a, b| along(&a.rect).0.total_cmp(&along(&b.rect).0))
+            {
+                let (at, len) = along(&slot.rect);
+                let sep = self.theme.separator_width;
+                (at + len + gap + sep, gap + sep + size)
+            } else {
+                return None;
+            };
+            let reference = slots().next()?.rect;
+            let start = start - grows * 0.5;
+            let rect = if vertical {
+                RectF::new(reference.x + (reference.width - size) * 0.5, start, size, size)
+            } else {
+                RectF::new(start, reference.bottom() - size, size, size)
+            };
+            let origin_x = self.window_rect.x as f32 - self.slide_offset.0;
+            let origin_y = self.window_rect.y as f32 - self.slide_offset.1;
+            Some(ScreenRect::new(
+                (origin_x + rect.x).round() as i32,
+                (origin_y + rect.y).round() as i32,
+                size.round().max(1.0) as i32,
+                size.round().max(1.0) as i32,
+            ))
         }
 
         /// Where the top of the glass sits at rest, in canvas pixels (`0` before it was ever at
@@ -2944,6 +3211,17 @@ mod windows_app {
                 let shell_pid = self.shell_pid;
                 if self.update_model(|m| m.set_show_recents(dock.show_recents, &windows, shell_pid))
                 {
+                    self.show_row_change(window);
+                }
+            }
+            if previous_dock.minimize_into_app_icon != dock.minimize_into_app_icon {
+                // The windows already minimized leave their tiles for their apps' icons, or
+                // come out of them into tiles.
+                let windows = self.my_windows();
+                let shell_pid = self.shell_pid;
+                if self.update_model(|m| {
+                    m.set_minimize_into_app_icon(dock.minimize_into_app_icon, &windows, shell_pid)
+                }) {
                     self.show_row_change(window);
                 }
             }
@@ -3980,6 +4258,10 @@ mod windows_app {
                             Some(DockUtilityKind::Trash { .. }) => {
                                 spawn_open_recycle_bin();
                             }
+                            Some(DockUtilityKind::Minimized { window: win_id, .. }) => {
+                                // The window pours back out of its tile, whose slot closes.
+                                self.restore_tile_window(win_id);
+                            }
                             Some(DockUtilityKind::Stack(stack)) => {
                                 let slot_opt = self
                                     .scene
@@ -4109,8 +4391,10 @@ mod windows_app {
                     {
                         Some(DockUtilityKind::Trash { is_full, .. }) => (Some(*is_full), None),
                         Some(DockUtilityKind::Stack(stack)) => (None, Some(stack.clone())),
-                        None => (None, None),
+                        Some(DockUtilityKind::Minimized { .. }) | None => (None, None),
                     };
+                    let minimized_window =
+                        hit_util.and_then(|u| self.model.minimized_window_at(u));
 
                     // Anchor strictly at a FIXED constant height above the Dock pill's resting top
                     // (never jumping higher when an icon is zoomed!), and smoothly relax Dock hover
@@ -4176,6 +4460,7 @@ mod windows_app {
                         item_windows,
                         trash_state,
                         stack_state,
+                        minimized_window,
                         replace_taskbar: self.replace_taskbar,
                         autostart_enabled: is_autostart_enabled(),
                         lang: self.resolved_lang(),
@@ -4336,6 +4621,8 @@ mod windows_app {
                                 self.close_window(win_id);
                             }
                         }
+                        ContextMenuAction::RestoreWindow(win_id) => self.restore_tile_window(win_id),
+                        ContextMenuAction::CloseOneWindow(win_id) => self.close_window(win_id),
                         ContextMenuAction::OpenTrash => {
                             spawn_open_recycle_bin();
                         }
@@ -4766,12 +5053,25 @@ mod windows_app {
                 }
                 DockWindowEvent::IconsReady => {
                     if self.icons.drain_ready(&self.icon_keys) {
+                        // A tile's badge is its app's icon, now the real one.
+                        self.refresh_tile_icons();
                         self.render_and_present(window);
                     }
                 }
                 DockWindowEvent::IpcWake => {
                     // It may be a window on its way into the Dock, or done.
                     self.update_visibility(window);
+                    // Or a minimized window's picture for its tile, or the window landed in it
+                    // (its tile fades in, also when an earlier change already started it).
+                    let tiles_changed = self.refresh_tile_icons();
+                    if !window.is_hidden() {
+                        if self.ui.is_animating() {
+                            self.wake_animation(window);
+                        }
+                        if tiles_changed {
+                            self.render_and_present(window);
+                        }
+                    }
                     let DockRole::Main(main) = &self.role else {
                         self.handle_notes(window);
                         return;

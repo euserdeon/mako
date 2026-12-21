@@ -589,6 +589,10 @@ pub struct DockPreferences {
     /// The launcher's icon in the Dock: whether it is among the kept apps, which say where.
     #[serde(default = "default_true")]
     pub launcher_icon: bool,
+    /// `Minimize windows into application icon`: off (as on macOS) a minimized window gets a
+    /// tile of its own at the right of the Dock.
+    #[serde(default)]
+    pub minimize_into_app_icon: bool,
 }
 
 impl DockPreferences {
@@ -683,6 +687,7 @@ impl Default for DockPreferences {
             launcher_key: true,
             app_icons: true,
             launcher_icon: true,
+            minimize_into_app_icon: false,
         }
     }
 }

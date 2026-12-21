@@ -289,6 +289,10 @@ pub enum ContextMenuAction {
     UnpinItem,
     RemoveRecent,
     CloseWindow,
+    /// Brings a minimized window back out of its tile.
+    RestoreWindow(WindowId),
+    /// Closes the window in a tile.
+    CloseOneWindow(WindowId),
     OpenTrash,
     EmptyTrash,
     StackSort(StackSortBy),
@@ -316,6 +320,8 @@ pub struct ContextMenuState {
     pub trash_state: Option<bool>,
     /// `Some(stack)` when right-clicked on a pinned Stack utility icon.
     pub stack_state: Option<PinnedStack>,
+    /// `Some(window)` when right-clicked on a minimized window's tile.
+    pub minimized_window: Option<WindowId>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
     pub lang: Language,
@@ -1833,6 +1839,8 @@ impl PendingContextMenu {
         const CMD_OPEN_TRASH: u32 = 1011;
         const CMD_EMPTY_TRASH: u32 = 1012;
         const CMD_ADD_FOLDER: u32 = 1013;
+        const CMD_RESTORE_MINIMIZED: u32 = 1015;
+        const CMD_CLOSE_MINIMIZED: u32 = 1016;
         const CMD_STACK_SORT_NAME: u32 = 1020;
         const CMD_STACK_SORT_MODIFIED: u32 = 1021;
         const CMD_STACK_SORT_CREATED: u32 = 1022;
@@ -1853,6 +1861,7 @@ impl PendingContextMenu {
         const CMD_REMOVE_RECENT: u32 = 1065;
         const CMD_WINDOW_BASE: u32 = 2000;
         let s = ui_strings(state.lang);
+        let state_minimized = state.minimized_window;
 
         let listed_windows: Vec<ContextMenuWindowEntry> = state
             .item_windows
@@ -1972,6 +1981,25 @@ impl PendingContextMenu {
                 id: CMD_STACK_REMOVE,
                 label: s.stack_remove_from_dock.to_string(),
                 icon: GlassMenuIcon::Unpin,
+                shortcut_text: None,
+                checked: false,
+                destructive: true,
+            });
+            entries.push(GlassMenuEntry::Separator);
+        } else if state.minimized_window.is_some() {
+            // As macOS: the window comes back out of its tile, or closes.
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_RESTORE_MINIMIZED,
+                label: s.dock_menu_open.to_string(),
+                icon: GlassMenuIcon::Open,
+                shortcut_text: None,
+                checked: false,
+                destructive: false,
+            });
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_CLOSE_MINIMIZED,
+                label: s.dock_menu_close.to_string(),
+                icon: GlassMenuIcon::Close,
                 shortcut_text: None,
                 checked: false,
                 destructive: true,
@@ -2205,6 +2233,8 @@ impl PendingContextMenu {
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
             CMD_OPEN_TRASH => Some(ContextMenuAction::OpenTrash),
+            CMD_RESTORE_MINIMIZED => state_minimized.map(ContextMenuAction::RestoreWindow),
+            CMD_CLOSE_MINIMIZED => state_minimized.map(ContextMenuAction::CloseOneWindow),
             CMD_EMPTY_TRASH => Some(ContextMenuAction::EmptyTrash),
             CMD_ADD_FOLDER => Some(ContextMenuAction::AddFolderToDock),
             CMD_STACK_SORT_NAME => Some(ContextMenuAction::StackSort(StackSortBy::Name)),

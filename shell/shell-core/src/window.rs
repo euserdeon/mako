@@ -81,6 +81,47 @@ impl IconBitmap {
             && self.height > 0
             && self.bgra_premul.len() == (self.width as usize) * (self.height as usize)
     }
+
+    /// This picture made small enough for its longer side to be at most `max_side`, keeping its
+    /// shape: each point is the mean of the part of it that point covers, so it stays smooth.
+    /// A picture already that small is returned as it is.
+    pub fn fit_within(self, max_side: u32) -> Self {
+        let max_side = max_side.max(1);
+        let longer = self.width.max(self.height);
+        if !self.is_valid() || longer <= max_side {
+            return self;
+        }
+        let scale = max_side as f32 / longer as f32;
+        let dw = ((self.width as f32 * scale).round() as u32).clamp(1, max_side);
+        let dh = ((self.height as f32 * scale).round() as u32).clamp(1, max_side);
+        let (sx, sy) = (
+            self.width as f32 / dw as f32,
+            self.height as f32 / dh as f32,
+        );
+        let mut out = Vec::with_capacity((dw * dh) as usize);
+        for y in 0..dh {
+            let y0 = (y as f32 * sy) as u32;
+            let y1 = (((y + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, self.height);
+            for x in 0..dw {
+                let x0 = (x as f32 * sx) as u32;
+                let x1 = (((x + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, self.width);
+                let mut sum = [0u32; 4];
+                for row in y0..y1 {
+                    let line = (row * self.width) as usize;
+                    for px in &self.bgra_premul[line + x0 as usize..line + x1 as usize] {
+                        for (c, slot) in sum.iter_mut().enumerate() {
+                            *slot += (px >> (8 * c)) & 0xFF;
+                        }
+                    }
+                }
+                let n = (y1 - y0) * (x1 - x0);
+                out.push(sum.iter().enumerate().fold(0, |acc, (c, v)| {
+                    acc | (((v + n / 2) / n).min(255) << (8 * c))
+                }));
+            }
+        }
+        Self::new(dw, dh, out)
+    }
 }
 
 /// Snapshot of a top-level native window reported by a platform `WindowTracker`.
@@ -239,6 +280,30 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_fits_within_a_side_keeping_its_shape_and_its_colour() {
+        let wide = IconBitmap::new(1920, 1080, vec![0xFF_20_40_60; 1920 * 1080]);
+        let small = wide.fit_within(111);
+        assert_eq!((small.width, small.height), (111, 62));
+        assert!(small.bgra_premul.iter().all(|&px| px == 0xFF_20_40_60));
+        let tall = IconBitmap::new(90, 300, vec![0x80_40_40_40; 90 * 300]).fit_within(100);
+        assert_eq!((tall.width, tall.height), (30, 100));
+        assert!(tall.bgra_premul.iter().all(|&px| px == 0x80_40_40_40));
+    }
+
+    #[test]
+    fn a_picture_fitted_is_smooth_and_one_already_small_stays_as_it_was() {
+        // Black and white columns, one point each, average to grey.
+        let stripes: Vec<u32> = (0..400 * 10u32)
+            .map(|i| 0xFF_00_00_00 | (0x00_FF_FF_FF * ((i + 1) % 2)))
+            .collect();
+        let grey = IconBitmap::new(400, 10, stripes).fit_within(100);
+        assert_eq!((grey.width, grey.height), (100, 3));
+        assert!(grey.bgra_premul.iter().all(|&px| px == 0xFF_80_80_80), "{:x}", grey.bgra_premul[0]);
+        let tiny = IconBitmap::new(3, 2, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(tiny.clone().fit_within(64), tiny);
+    }
 
     #[test]
     fn an_installer_is_named_after_its_window_or_its_file() {

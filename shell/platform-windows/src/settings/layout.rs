@@ -223,18 +223,12 @@ pub(super) enum MinimizeEffect {
 pub(super) enum Unavailable {
     TitleBarZoom,
     TitleBarMinimize,
-    MinimizeIntoIcon,
 }
 
 impl Unavailable {
     /// What Mako does today, shown as the (fixed) choice.
     pub const fn is_on(self) -> bool {
         matches!(self, Self::TitleBarZoom)
-    }
-
-    /// Whether the option is drawn as a switch (the rest are choices in a list).
-    pub const fn is_switch(self) -> bool {
-        matches!(self, Self::MinimizeIntoIcon)
     }
 }
 
@@ -304,6 +298,8 @@ pub(super) enum Control {
     ToggleIndicators,
     /// Desktop & Dock → `Show suggested and recent apps in Dock`.
     ToggleRecents,
+    /// `Minimize windows into application icon`.
+    ToggleMinimizeIntoIcon,
     /// Desktop & Dock: Mako's own icons for other apps.
     ToggleAppIcons,
     Unavailable(Unavailable),
@@ -482,10 +478,10 @@ impl Control {
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::ToggleRecents => (dock.show_recents, false),
+            Self::ToggleMinimizeIntoIcon => (dock.minimize_into_app_icon, false),
             Self::ToggleAppIcons => (dock.app_icons, false),
             Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
             Self::Island(control) => return control.toggle_state(&appearance.island),
-            Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
         })
     }
@@ -1243,12 +1239,7 @@ impl Layout {
                 });
                 *y += height;
             };
-            add_toggle(
-                Control::Unavailable(Unavailable::MinimizeIntoIcon),
-                t.minimize_into_icon,
-                t.unavailable,
-                &mut y,
-            );
+            add_toggle(Control::ToggleMinimizeIntoIcon, t.minimize_into_icon, "", &mut y);
             // macOS has a switch; Mako also hides the Dock only while a window covers it.
             let (row, bottom) = popup_row(
                 Popup::DockHide,
@@ -2782,6 +2773,7 @@ mod tests {
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleRecents,
+                Control::ToggleMinimizeIntoIcon,
                 Control::ToggleAppIcons,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
@@ -2832,10 +2824,15 @@ mod tests {
             ] {
                 assert_eq!(listed(&dock, id), choices);
             }
-            assert_eq!(
-                dock.toggles.iter().filter(|row| !row.enabled).count(),
-                1,
-                "only minimize into icon remains unavailable"
+            assert!(
+                dock.toggles.iter().all(|row| row.enabled),
+                "every switch works, minimizing into the app's icon too"
+            );
+            assert!(
+                dock.toggles
+                    .iter()
+                    .any(|row| row.control == Control::ToggleMinimizeIntoIcon),
+                "minimizing into the app's icon is a switch"
             );
             // Auto-hide sits where macOS has it: after minimizing into the icon, before the
             // launch animation.

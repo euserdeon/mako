@@ -1214,6 +1214,9 @@ impl SettingsApp {
             Control::ToggleRecents => {
                 appearance.dock.show_recents = !appearance.dock.show_recents;
             }
+            Control::ToggleMinimizeIntoIcon => {
+                appearance.dock.minimize_into_app_icon = !appearance.dock.minimize_into_app_icon;
+            }
             Control::ToggleTopScale => {
                 appearance.animations.top_scale_transitions =
                     !appearance.animations.top_scale_transitions;
