@@ -387,6 +387,9 @@ catalog! {
         window_animations_hint,
         top_scale,
         top_scale_hint,
+        motion,
+        reduce_motion,
+        reduce_motion_hint,
         system_overlays,
         system_hud,
         system_hud_hint,
@@ -959,6 +962,7 @@ catalog! {
     /// What the desktop says: its menus, its stacks and what goes wrong there. The names are
     /// those of the macOS Finder.
     pub struct DesktopStrings {
+        title,
         new_folder,
         new_folder_with,
         new_folder_with_items,
@@ -1860,6 +1864,7 @@ catalog! {
         close_btn,
         cancel_btn,
         confirm_btn,
+        ok_btn,
         force_quit_title,
         force_quit_subtitle,
         force_quit_btn,

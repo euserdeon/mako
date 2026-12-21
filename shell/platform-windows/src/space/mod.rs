@@ -1018,6 +1018,8 @@ impl AppWindowHandler for SpaceApp {
         crate::app_window::standard_chrome_hit_test(
             self.width as f32,
             self.height as f32,
+            self.scale,
+            true,
             self.maximized,
             x,
             y,
@@ -1278,7 +1280,10 @@ impl AppWindowHandler for SpaceApp {
             }
             AppWindowEvent::SmokeTimeout => {}
             // Space keeps nothing dropped on it, and minimized it simply waits.
-            AppWindowEvent::Minimized | AppWindowEvent::ExternalDrop(_) => {}
+            AppWindowEvent::Minimized
+            | AppWindowEvent::ExternalDrop(_)
+            | AppWindowEvent::KeyUp { .. }
+            | AppWindowEvent::SystemMotionChanged(_) => {}
         }
 
         if self.damage.is_dirty() {

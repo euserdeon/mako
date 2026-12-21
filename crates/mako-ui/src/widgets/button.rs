@@ -7,8 +7,8 @@ use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
 use crate::color::{mix_argb as mix, with_alpha};
-use crate::geom::{RectF, inset_rect};
-use crate::glass_surface::{glass_capsule, glass_panel, glass_rim};
+use crate::geom::RectF;
+use crate::glass_surface::{glass_panel, glass_rim};
 use crate::motion::spring_step;
 use crate::text::{FontFace, TextEngine};
 use crate::tokens::{ThemeTokens, Typography};
@@ -18,12 +18,8 @@ use crate::tokens::{ThemeTokens, Typography};
 pub enum ButtonVariant {
     /// Standard capsule button on cards/sheets (e.g., Settings "Reset", "Cancel").
     Secondary,
-    /// Liquid Glass toolbar capsule (e.g., Calendar "+", "Today", Finder actions).
-    Glass,
     /// High-emphasis accent capsule (e.g., "Save", "Try Again").
     Primary,
-    /// Destructive red capsule (e.g., "Delete", "Force Quit").
-    Destructive,
 }
 
 /// Interactive state flags for a static button this frame.
@@ -388,10 +384,10 @@ impl<K: Copy + PartialEq> ButtonPhysics<K> {
     /// Current motion snapshot for `key`.
     pub fn motion(&self, key: K) -> ButtonMotion {
         if self.reduced_motion {
-            let (hover, _) = self.targets(key);
+            let (hover, press) = self.targets(key);
             return ButtonMotion {
                 hover,
-                press: 0.0,
+                press,
                 pop: 0.0,
             };
         }
@@ -475,32 +471,6 @@ impl<K: Copy + PartialEq> ButtonPhysics<K> {
     }
 }
 
-/// Draws the Liquid Glass capsule shell of a toolbar button (usable with an icon or text).
-pub fn draw_glass_button_shell(
-    canvas: &mut Canvas<'_>,
-    rect: RectF,
-    look: ButtonLook,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    let radius = (rect.height * 0.5).round();
-    canvas.draw_rounded_shadow(rect, radius, 5.0 * s, 1.0 * s, tokens.panel_shadow);
-    glass_capsule(canvas, rect, s, glass, tokens.glass_tint);
-    canvas.stroke_rounded_rect_specular(rect, radius, tokens.panel_rim, tokens.panel_rim_low);
-    if !look.disabled && (look.hovered || look.pressed) {
-        let well = inset_rect(rect, 3.0 * s);
-        canvas.fill_rounded_rect(
-            well,
-            (well.height * 0.5).round(),
-            with_alpha(tokens.primary, if look.pressed { 0.16 } else { 0.08 }),
-        );
-    }
-    if !look.disabled && look.focused {
-        canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.75), s);
-    }
-}
-
 /// Draws a complete Golden Gate capsule button with centered label across all interactive states.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_button(
@@ -510,7 +480,7 @@ pub fn draw_button(
     label: &str,
     variant: ButtonVariant,
     look: ButtonLook,
-    glass: GlassProfile,
+    _glass: GlassProfile,
     tokens: &ThemeTokens,
     s: f32,
 ) {
@@ -524,10 +494,6 @@ pub fn draw_button(
     };
 
     let (label_color, face) = match variant {
-        ButtonVariant::Glass => {
-            draw_glass_button_shell(canvas, rect, look, glass, tokens, s);
-            (fade(tokens.primary), FontFace::Regular)
-        }
         ButtonVariant::Secondary => {
             canvas.draw_rounded_shadow(rect, radius, 1.5 * s, 0.5 * s, tokens.button_shadow);
             let bg = if look.disabled {
@@ -560,25 +526,7 @@ pub fn draw_button(
             canvas.fill_rounded_rect(rect, radius, bg);
             canvas.stroke_rounded_rect_specular(rect, radius, 0x38_FFFFFF, 0x14_000000);
             if !look.disabled && look.focused {
-                canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.85), s);
-            }
-            (fade(0xFF_FFFFFF), FontFace::Semibold)
-        }
-        ButtonVariant::Destructive => {
-            canvas.draw_rounded_shadow(rect, radius, 2.0 * s, 0.5 * s, tokens.button_shadow);
-            let bg = if look.disabled {
-                fade(tokens.destructive)
-            } else if look.pressed {
-                with_alpha(tokens.destructive, 0.82)
-            } else if look.hovered {
-                tokens.destructive_hover
-            } else {
-                tokens.destructive
-            };
-            canvas.fill_rounded_rect(rect, radius, bg);
-            canvas.stroke_rounded_rect_specular(rect, radius, 0x38_FFFFFF, 0x14_000000);
-            if !look.disabled && look.focused {
-                canvas.focus_ring(rect, radius, with_alpha(tokens.destructive, 0.85), s);
+                canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.75), s);
             }
             (fade(0xFF_FFFFFF), FontFace::Semibold)
         }
@@ -722,5 +670,15 @@ mod tests {
             button_ink(ButtonTone::Tinted(green & 0x80FF_FFFF), &light, false),
             green
         );
+    }
+
+    #[test]
+    fn reduced_motion_preserves_instant_press_feedback() {
+        let mut phys = ButtonPhysics::default();
+        phys.set_reduced_motion(true);
+        phys.set_pressed(Some(1u8));
+        assert_eq!(phys.motion(1u8).press, 1.0);
+        assert_eq!(phys.motion(2u8).press, 0.0);
+        assert!(!phys.is_moving());
     }
 }

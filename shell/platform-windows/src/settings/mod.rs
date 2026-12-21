@@ -39,6 +39,7 @@ use shell_ui::RectF;
 use mako_ui::widgets::popup::Release;
 use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::finder_fonts::Win32FontSource;
@@ -353,81 +354,6 @@ pub fn run_settings_app() -> Result<(), PortError> {
     }
 }
 
-/// What of the window has to be drawn again: all of it, or a few rectangles.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Damage {
-    full: bool,
-    parts: Vec<RectF>,
-}
-
-impl Damage {
-    const CLEAN: Self = Self {
-        full: false,
-        parts: Vec::new(),
-    };
-    const FULL: Self = Self {
-        full: true,
-        parts: Vec::new(),
-    };
-
-    fn mark(&mut self, part: RectF) {
-        if !self.full && part.width > 0.0 && part.height > 0.0 && !self.parts.contains(&part) {
-            self.parts.push(part);
-        }
-    }
-
-    fn is_dirty(&self) -> bool {
-        *self != Self::CLEAN
-    }
-
-    /// The rectangles to draw in a window of `size`, none over another. `whole` are places to
-    /// draw all of or nothing: glass, which blurs what is around each of its pixels.
-    fn rects(&self, size: (i32, i32), whole: &[RectF]) -> Vec<ScreenRect> {
-        let window = ScreenRect::new(0, 0, size.0, size.1);
-        if self.full {
-            return vec![window];
-        }
-        let snap = |rect: &RectF| {
-            let x = (rect.x.floor() as i32).max(0);
-            let y = (rect.y.floor() as i32).max(0);
-            let right = (rect.right().ceil() as i32).min(window.width);
-            let bottom = (rect.bottom().ceil() as i32).min(window.height);
-            Some(ScreenRect::new(x, y, right - x, bottom - y)).filter(|rect| !rect.is_empty())
-        };
-        let meet = |a: ScreenRect, b: ScreenRect| {
-            a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
-        };
-        let join = |a: ScreenRect, b: ScreenRect| {
-            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-            let (right, bottom) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
-            ScreenRect::new(x, y, right - x, bottom - y)
-        };
-        let whole: Vec<_> = whole.iter().filter_map(snap).collect();
-        let mut rects: Vec<ScreenRect> = Vec::new();
-        for mut rect in self.parts.iter().filter_map(snap) {
-            // Taking in what it meets, it may come to meet more.
-            loop {
-                let before = rect;
-                for &glass in whole.iter().filter(|&&glass| meet(glass, before)) {
-                    rect = join(rect, glass);
-                }
-                rects.retain(|&other| {
-                    let apart = !meet(other, rect);
-                    if !apart {
-                        rect = join(rect, other);
-                    }
-                    apart
-                });
-                if rect == before {
-                    break;
-                }
-            }
-            rects.push(rect);
-        }
-        rects
-    }
-}
-
 /// Asynchronous wallpaper picker completion message delivered to `SettingsApp`.
 enum WallpaperPickResult {
     Current(PathBuf),
@@ -594,6 +520,10 @@ impl SettingsApp {
         self.scroller.set_reduced_motion(reduced);
         self.view.buttons.set_reduced_motion(reduced);
         self.preset_pill.set_reduced_motion(reduced);
+        self.sidebar.set_reduced_motion(reduced);
+        self.knob.set_reduced_motion(reduced);
+        self.switch.set_reduced_motion(reduced);
+        self.lights_anim.set_reduced_motion(reduced);
         if let Some(list) = &mut self.view.list {
             list.set_reduced_motion(reduced);
         }
@@ -1098,11 +1028,8 @@ impl SettingsApp {
             AppWindowEvent::KeyDown { vk, .. } => match vk {
                 vk::UP => changed = list.step_highlight(false),
                 vk::DOWN => changed = list.step_highlight(true),
-                vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
-                vk::END | vk::PAGE_DOWN => {
-                    let last = list.len().checked_sub(1);
-                    changed = list.highlight(last);
-                }
+                vk::HOME | vk::PAGE_UP => changed = list.step_to_edge(false),
+                vk::END | vk::PAGE_DOWN => changed = list.step_to_edge(true),
                 vk::ENTER | vk::SPACE => {
                     picked = list.highlighted().map_or(Release::Dismiss, Release::Choose);
                 }
@@ -1430,6 +1357,9 @@ impl SettingsApp {
             Control::Slider(_) | Control::Popup(_) | Control::Unavailable(_) => {}
             Control::ToggleAnimations => {
                 appearance.animations.enabled = !appearance.animations.enabled;
+            }
+            Control::ToggleReduceMotion => {
+                appearance.reduce_motion = !appearance.reduce_motion;
             }
             Control::Minimize(effect) => {
                 appearance.animations.genie_minimize = effect == MinimizeEffect::Genie;
@@ -1843,6 +1773,9 @@ impl SettingsApp {
 
     fn select_next_control(&mut self, reverse: bool) {
         let n = self.layout.controls.len();
+        if n == 0 {
+            return;
+        }
         let current = self.view.keyboard_focus.and_then(|id| {
             self.layout
                 .controls
@@ -2016,6 +1949,8 @@ impl AppWindowHandler for SettingsApp {
         standard_chrome_hit_test(
             self.size.0 as f32,
             self.size.1 as f32,
+            self.layout.scale,
+            true,
             self.maximized,
             x,
             y,
@@ -2262,7 +2197,7 @@ impl AppWindowHandler for SettingsApp {
                 self.scroll_by(-delta_y * 54.0);
             }
             AppWindowEvent::KeyDown { vk, mods } => {
-                if vk == VK_F && mods.ctrl {
+                if vk == VK_F && mods.ctrl && !self.layout.compact {
                     self.focus_search();
                     self.view.search.field.select_all();
                 } else if self.view.search.focused {
@@ -2365,6 +2300,10 @@ impl AppWindowHandler for SettingsApp {
                 self.view.os_dark = dark;
                 self.damage = Damage::FULL;
             }
+            AppWindowEvent::SystemMotionChanged(reduced) => {
+                self.system_reduce_motion = reduced;
+                self.sync_motion_preference();
+            }
             AppWindowEvent::MoveFinished => self.sample_wallpaper(window),
             AppWindowEvent::WallpaperChanged => {
                 self.wallpaper.load(window.window_rect(), window.wake_handle());
@@ -2395,6 +2334,10 @@ impl AppWindowHandler for SettingsApp {
                     self.pressed = None;
                     if let Some(prev) = self.view.pressed.take() {
                         self.mark_control(Some(prev));
+                    }
+                    self.view.buttons.set_pressed(None);
+                    if self.preset_pill.set_held(false) {
+                        self.mark_in_pane(self.layout.preset_track);
                     }
                     self.switch.cancel();
                     self.close_list();
@@ -4360,5 +4303,14 @@ mod tests {
         app.pointer_moved(reset_rect.center_x(), reset_rect.center_y(), false);
         app.view.buttons.kick(Control::Reset);
         assert!(!app.view.buttons.is_moving());
+    }
+
+    #[test]
+    fn tab_on_empty_control_list_does_not_panic() {
+        let mut app = offscreen_app(Page::WindowButtons);
+        app.layout.controls.clear();
+        app.select_next_control(false);
+        app.select_next_control(true);
+        assert!(app.view.keyboard_focus.is_none());
     }
 }

@@ -1309,12 +1309,15 @@ mod windows_finder {
                                         fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
                                     QuickLookContent::FolderSummary { item_count: count }
                                 } else if FileKind::is_previewable_image(&entry.extension) {
-                                    match fs.load_image_preview(&entry.path, max_w, max_h) {
-                                        Ok(bitmap) => QuickLookContent::Image {
-                                            natural_width: bitmap.width,
-                                            natural_height: bitmap.height,
-                                            bitmap,
-                                        },
+                                    match fs.load_image_preview_with_size(&entry.path, max_w, max_h)
+                                    {
+                                        Ok((bitmap, natural_width, natural_height)) => {
+                                            QuickLookContent::Image {
+                                                bitmap,
+                                                natural_width,
+                                                natural_height,
+                                            }
+                                        }
                                         Err(_) => QuickLookContent::MetadataOnly,
                                     }
                                 } else if FileKind::is_previewable_pdf(&entry.extension) {
@@ -1327,9 +1330,14 @@ mod windows_finder {
                                         Err(_) => QuickLookContent::MetadataOnly,
                                     }
                                 } else if entry.kind.is_previewable_text(&entry.extension)
-                                    && entry.size_bytes <= 2 * 1024 * 1024
+                                    && entry.size_bytes
+                                        <= finder_render::quick_look::MAX_PREVIEW_TEXT_BYTES
                                 {
-                                    match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
+                                    match fs.load_text_preview(
+                                        &entry.path,
+                                        finder_render::quick_look::PREVIEW_READ_LIMIT,
+                                        finder_render::quick_look::PREVIEW_MAX_LINES,
+                                    ) {
                                         Ok((lines, truncated)) => {
                                             QuickLookContent::Text { lines, truncated }
                                         }
@@ -1410,6 +1418,7 @@ mod windows_finder {
         height: usize,
         last_tick: Instant,
         animating: bool,
+        system_reduce_motion: bool,
         wallpaper: WallpaperProbe,
     }
 
@@ -1433,7 +1442,8 @@ mod windows_finder {
             window: &mut MakoAppWindow,
         ) {
             let dark_changed = self.controller.model.apply_appearance(appearance, os_dark);
-            self.controller.set_reduced_motion(appearance.reduce_motion);
+            self.controller
+                .set_reduced_motion(appearance.reduce_motion || self.system_reduce_motion);
             if dark_changed {
                 let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
                 window.set_dark_mode(dark);
@@ -2579,6 +2589,7 @@ mod windows_finder {
                             && ql.entry.path == path
                         {
                             ql.content = content;
+                            self.controller.recompute_layout();
                             self.controller.mark_dirty(DirtyRegion::FULL);
                         }
                     }
@@ -2713,10 +2724,7 @@ mod windows_finder {
                             "columns" => finder_core::ViewMode::Columns,
                             _ => finder_core::ViewMode::List,
                         };
-                        self.controller.model.config.view_mode = next_view;
-                        self.controller.recompute_layout();
-                        self.controller.mark_dirty(DirtyRegion::FULL);
-                        ipc_effects.push(FinderEffect::SaveConfig);
+                        self.controller.switch_view_mode(next_view, &mut ipc_effects);
                         window.focus_and_restore();
                     }
                     DockMessage::ToggleHiddenFiles => {
@@ -2890,6 +2898,13 @@ mod windows_finder {
                     self.apply_appearance(appearance, dark, window);
                     self.render_if_dirty(window);
                 }
+                FinderWindowEvent::SystemMotionChanged(reduced) => {
+                    self.system_reduce_motion = reduced;
+                    self.controller.set_reduced_motion(
+                        self.controller.model.appearance.reduce_motion || reduced,
+                    );
+                    self.render_if_dirty(window);
+                }
                 FinderWindowEvent::WallpaperChanged => {
                     let wake = self.wake;
                     self.wallpaper.load_with_wake(move || wake.wake());
@@ -2910,6 +2925,12 @@ mod windows_finder {
                 }
                 FinderWindowEvent::MouseLeave => {
                     let effects = self.controller.handle_input(UiInput::PointerLeave);
+                    self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::CaptureLost => {
+                    let effects = self.controller.handle_input(UiInput::CaptureLost);
                     self.dispatch_effects(window, effects);
                     self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
@@ -3185,7 +3206,11 @@ mod windows_finder {
         let (cw, ch, dpi_scale) = window.client_size_and_dpi();
         let fonts = Win32FontSource.load_ui_fonts();
         let renderer = FinderRenderer::new(&fonts);
+        let system_reduce_motion = platform_windows::system_prefers_reduced_motion();
         let mut controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+        controller.set_reduced_motion(
+            controller.model.appearance.reduce_motion || system_reduce_motion,
+        );
         controller.set_perf_trace(perf::is_enabled());
 
         let wake = window.wake_handle();
@@ -3264,6 +3289,7 @@ mod windows_finder {
             height: ch as usize,
             last_tick: Instant::now(),
             animating: false,
+            system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
         };
         {

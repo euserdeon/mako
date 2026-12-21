@@ -1,9 +1,9 @@
 //! Zero-dependency Tidal Glass optical SDF rasterizer for Mako traffic lights and chrome surfaces.
 //!
-//! Operates directly on premultiplied `0xAARRGGBB` (little-endian BGRA) framebuffers so both
-//! native Mako apps (`finder-render`, future `settings-render`) and the standalone third-party
-//! Win32 decorator DLL render pixel-identical Liquid Glass traffic lights with zero per-frame
-//! heap allocations:
+//! Operates directly on premultiplied `0xAARRGGBB` (little-endian BGRA) framebuffers so every
+//! native Mako app (`mako-finder`, `mako-settings`, `mako-calendar`, `mako-activity`, Desktop
+//! Quick Look) renders pixel-identical Liquid Glass traffic lights with zero per-frame heap
+//! allocations:
 //! - 3D convex lens shading + luminous lower-belly caustic bounce
 //! - Dual-opposite anisotropic Fresnel meniscus specular arcs (top & bottom curved glass glare)
 //! - Adaptive translucent colored outer halo on light surfaces & tight contact shadow on dark

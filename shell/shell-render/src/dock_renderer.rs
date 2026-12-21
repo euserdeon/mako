@@ -933,11 +933,25 @@ fn draw_tooltip(dst: &mut [u32], w: usize, h: usize, tip: &TooltipLayout, theme:
     if tip.alpha <= 0.01 || tip.label.is_empty() {
         return;
     }
+    thread_local! {
+        static TOOLTIP_TEXT: std::cell::RefCell<mako_ui::TextEngine> =
+            std::cell::RefCell::new(mako_ui::TextEngine::default());
+    }
     let scale = (tip.rect.height / 24.0).clamp(1.0, 2.5);
     let tokens = mako_ui::ThemeTokens::new(theme.mode.is_dark());
     let mut canvas = mako_ui::Canvas::new(dst, w, h);
-    let mut text = mako_ui::TextEngine::default();
-    mako_ui::widgets::tooltip::draw_tooltip(&mut canvas, &mut text, tip.rect, &tip.label, &tokens, scale);
+    TOOLTIP_TEXT.with(|engine| {
+        let mut text = engine.borrow_mut();
+        mako_ui::widgets::tooltip::draw_tooltip_with_alpha(
+            &mut canvas,
+            &mut text,
+            tip.rect,
+            &tip.label,
+            &tokens,
+            scale,
+            tip.alpha,
+        );
+    });
 }
 
 #[cfg(test)]

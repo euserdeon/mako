@@ -98,9 +98,12 @@ jobs:
             "shell/finder-bin/src/main.rs"
             "shell/settings-bin/src/main.rs"
             "shell/calendar-bin/src/main.rs"
+            "shell/activity-bin/src/main.rs"
             "shell/desktop-bin/src/main.rs"
             "shell/desktop-ui/src/lib.rs"
-            "decorator/decorator-policy/src/lib.rs"
+            "shell/space-core/src/lib.rs"
+            "shell/space-bin/src/main.rs"
+            "shell/sonari-bin/src/main.rs"
           )
 
           missing=0
@@ -131,7 +134,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Windows binaries
-        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p desktop-bin -p shell-recovery
+        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p shell-recovery
 
       - name: Check tidal-glass feature matrix
         run: |

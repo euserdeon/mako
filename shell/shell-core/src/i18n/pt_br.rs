@@ -231,6 +231,7 @@ pub const SHELL: UiStrings = UiStrings {
     close_btn: "Fechar",
     cancel_btn: "Cancelar",
     confirm_btn: "Confirmar",
+    ok_btn: "OK",
     force_quit_title: "Forçar Encerramento de Aplicativos",
     force_quit_subtitle: "Selecione um aplicativo que não esteja respondendo:",
     force_quit_btn: "Forçar Encerramento",
@@ -625,6 +626,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_animations_hint: "Transições aceleradas pela GPU enquanto o Mako Shell está aberto",
     top_scale: "Escala de cima para baixo",
     top_scale_hint: "Escala presa ao topo ao abrir, fechar e maximizar apps",
+    motion: "Movimento",
+    reduce_motion: "Reduzir movimento",
+    reduce_motion_hint: "Substitui molas e transições de Liquid Glass por mudanças instantâneas",
     system_overlays: "Sobreposições do Sistema",
     system_hud: "HUD de volume e brilho",
     system_hud_hint: "Indicador em Liquid Glass ao ajustar volume, mudo ou brilho",
@@ -1060,6 +1064,7 @@ pub const FINDER: FinderStrings = FinderStrings {
 
 /// The desktop: its menus, its stacks and what goes wrong there.
 pub const DESKTOP: DesktopStrings = DesktopStrings {
+    title: "Mesa",
     new_folder: "Nova Pasta",
     new_folder_with: "Nova Pasta com Seleção ({0} Itens)",
     new_folder_with_items: "Nova Pasta com Itens",

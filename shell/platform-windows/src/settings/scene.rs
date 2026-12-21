@@ -25,7 +25,7 @@ use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
 
-use mako_ui::widgets::popup::{self, ButtonLook, PopupList};
+use mako_ui::widgets::popup::{self, PopupButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
@@ -1276,7 +1276,7 @@ impl Scene {
             &mut self.text,
             row.button,
             choice.map_or("", |index| row.choices[index].1),
-            ButtonLook {
+            PopupButtonLook {
                 hovered: row.enabled && view.hovered == button,
                 open: list.is_some_and(|list| list.is_open()),
                 focused: view.focused && view.keyboard_focus == button,
@@ -1819,6 +1819,7 @@ impl Scene {
                 fraction,
                 morph,
                 stretch,
+                hovered: !dimmed && view.hovered == Some(Control::Slider(row.id)),
                 focused: view.focused && view.keyboard_focus == Some(Control::Slider(row.id)),
                 dimmed,
                 ticks: 8,

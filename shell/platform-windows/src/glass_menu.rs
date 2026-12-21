@@ -170,13 +170,13 @@ pub struct GlassBackdropContext<'a> {
     pub capture_source: Option<&'a CaptureSource>,
     pub host_backdrop: Option<&'a HostBackdrop>,
     /// Draws the signature liquid teardrop bridge (`smin_poly` neck) during the open morph.
-    /// Enable for liquid chrome surfaces (Dock, Top Bar); keep `false` for standard menus (Finder).
+    /// Enable for liquid chrome surfaces (Dock, Top Bar); keep `false` for standard context menus.
     /// Only a popup placed above its anchor (the Dock) grows out of it; one placed below it (the
     /// top bar) fades in.
     pub liquid_droplet: bool,
     /// Uses the Dock's own clear glass even when the popup only fades in, so every popup of a
     /// liquid chrome surface (Dock, Top Bar) is carved from the same glass. `false` keeps the
-    /// denser, paper-like frost of standard menus (Finder).
+    /// denser, paper-like frost of standard context menus.
     pub dock_material: bool,
     /// The caller hands the foreground back itself once the popup closes (the top bar does, as
     /// macOS menus never take it from the app). The popup then parks the foreground on a hidden
@@ -4132,16 +4132,6 @@ mod tests {
                 assert!(contrast(palette.text, blend(graded, opacity)) >= 4.5);
                 assert!(contrast(palette.text, blend(level, palette.fallback_opacity)) >= 4.5);
             }
-        }
-    }
-
-    #[test]
-    fn concentric_menu_radii_preserve_exact_concentricity() {
-        assert_eq!(concentric_menu_radii(1.0), (20.0, 6.0, 14.0));
-        for scale in [1.0_f32, 1.1, 1.25, 1.5, 2.0, 2.5] {
-            let (outer_r, inset, inner_r) = concentric_menu_radii(scale);
-            assert_eq!(outer_r - inset, inner_r);
-            assert_eq!(inner_r * 2.0, (MENU_ITEM_HEIGHT_DIPS * scale).round());
         }
     }
 

@@ -38,10 +38,11 @@ pub fn draw_swatch(
     }
     let radius = (6.8 * s).round();
     draw_color_dot(canvas, cx, cy, radius, accent);
-    if !selected && focused {
+    if focused {
+        let ring_r = if selected { (9.5 * s).round() } else { radius };
         canvas.focus_ring(
-            RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
-            radius,
+            RectF::new(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0),
+            ring_r,
             with_alpha(tokens.blue, 0.75),
             s,
         );
@@ -61,9 +62,22 @@ pub fn draw_thumbnail_ring(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    if !selected && focused {
-        canvas.focus_ring(tile, radius, with_alpha(tokens.blue, 0.75), s);
-        return;
+    if focused {
+        let focus_tile = if selected {
+            RectF::new(
+                tile.x - 3.0 * s,
+                tile.y - 3.0 * s,
+                tile.width + 6.0 * s,
+                tile.height + 6.0 * s,
+            )
+        } else {
+            tile
+        };
+        let focus_r = if selected { radius + 3.0 * s } else { radius };
+        canvas.focus_ring(focus_tile, focus_r, with_alpha(tokens.blue, 0.75), s);
+        if !selected {
+            return;
+        }
     }
     let (color, inner, outer) = if selected {
         (tokens.blue, 1.5 * s, 4.5 * s)

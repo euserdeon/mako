@@ -1,12 +1,47 @@
 //! Window-internal Liquid Glass capsules, popovers, and liquid lenses drawn over the window's
 //! own pixels (preserved verbatim from Mako Settings' Golden Gate glass optics).
 
+use std::cell::RefCell;
+
 use shell_core::{DockThemeMode, GlassProfile};
 
 use crate::canvas::{Canvas, ClipRect as RenderClip};
 use crate::color::{lerp_premul, straight_to_premul};
 use crate::geom::RectF;
 use crate::sdf::rounded_rect_sdf;
+
+#[derive(Default)]
+struct GlassScratch {
+    planes: Vec<[f32; 4]>,
+    row: Vec<[f32; 4]>,
+    source: Vec<[f32; 4]>,
+    sums: Vec<[f32; 4]>,
+}
+
+thread_local! {
+    static GLASS_SCRATCH: RefCell<GlassScratch> = RefCell::new(GlassScratch::default());
+}
+
+fn fill_planes(dst: &mut Vec<[f32; 4]>, pixels: &[u32], width: usize, window: RenderClip) -> (usize, usize) {
+    let sw = (window.x1 - window.x0).max(0) as usize;
+    let sh = (window.y1 - window.y0).max(0) as usize;
+    dst.clear();
+    dst.resize(sw * sh, [0f32; 4]);
+    for y in 0..sh {
+        let row = (window.y0 as usize + y) * width + window.x0 as usize;
+        for (plane, &px) in dst[y * sw..][..sw].iter_mut().zip(&pixels[row..row + sw]) {
+            *plane = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
+        }
+    }
+    (sw, sh)
+}
+
+fn blur_planes_in_place(planes: &mut [[f32; 4]], sw: usize, sh: usize, blur: usize, scratch: &mut GlassScratch) {
+    for _ in 0..2 {
+        box_blur_with_scratch(planes, sw, sh, blur, true, &mut scratch.row, &mut scratch.source, &mut scratch.sums);
+        box_blur_with_scratch(planes, sw, sh, blur, false, &mut scratch.row, &mut scratch.source, &mut scratch.sums);
+    }
+}
 
 /// Liquid Glass capsule drawn from the window's own pixels under it: a blur, a lens that pulls
 /// the surroundings in along the bevel, a tint and a light rim.
@@ -38,9 +73,21 @@ pub fn glass_panel(
         x1: bounds.x1 + margin,
         y1: bounds.y1 + margin,
     }
-    .intersect(canvas.clip);
-    let frost = Frost::of(canvas.pixels, canvas.width, canvas.height, window, blur);
-    frost.shade(canvas, rect, radius, s, glass, tint);
+    .intersect(canvas.clip)
+    .intersect(RenderClip::from_size(canvas.width, canvas.height));
+    GLASS_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut planes = std::mem::take(&mut scratch.planes);
+        let (sw, sh) = fill_planes(&mut planes, canvas.pixels, canvas.width, window);
+        blur_planes_in_place(&mut planes, sw, sh, blur as usize, &mut scratch);
+        let frost = Frost {
+            window,
+            blur,
+            planes,
+        };
+        frost.shade(canvas, rect, radius, s, glass, tint);
+        scratch.planes = frost.planes;
+    });
 }
 
 /// `v.round().clamp(0.0, 255.0) as u32` for every `v`, without the library call `round`
@@ -98,24 +145,12 @@ impl Frost {
     /// Blurs `window` of `pixels`, `width` by `height`, by `blur`.
     fn of(pixels: &[u32], width: usize, height: usize, window: RenderClip, blur: i32) -> Self {
         let window = window.intersect(RenderClip::from_size(width, height));
-        let (sw, sh) = (
-            (window.x1 - window.x0).max(0) as usize,
-            (window.y1 - window.y0).max(0) as usize,
-        );
-        let mut planes = vec![[0f32; 4]; sw * sh];
-        for y in 0..sh {
-            let row = (window.y0 as usize + y) * width + window.x0 as usize;
-            for (plane, &px) in planes[y * sw..][..sw]
-                .iter_mut()
-                .zip(&pixels[row..row + sw])
-            {
-                *plane = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
-            }
-        }
-        for _ in 0..2 {
-            box_blur(&mut planes, sw, sh, blur as usize, true);
-            box_blur(&mut planes, sw, sh, blur as usize, false);
-        }
+        let mut planes = Vec::new();
+        let (sw, sh) = fill_planes(&mut planes, pixels, width, window);
+        GLASS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            blur_planes_in_place(&mut planes, sw, sh, blur as usize, &mut scratch);
+        });
         Self {
             window,
             blur,
@@ -340,20 +375,21 @@ impl GlassKeep {
             }
             _ => glass_panel(canvas, rect, radius, s, glass, tint),
         }
+        let mut reused = self.kept.take().map_or_else(Vec::new, |k| k.pixels);
         self.kept = whole.then(|| {
-            let mut pixels = Vec::with_capacity(
-                (region.x1 - region.x0) as usize * (region.y1 - region.y0) as usize,
-            );
+            let need = (region.x1 - region.x0) as usize * (region.y1 - region.y0) as usize;
+            reused.clear();
+            reused.reserve(need.saturating_sub(reused.capacity()));
             for y in region.y0..region.y1 {
                 let row = y as usize * canvas.width;
-                pixels.extend_from_slice(
+                reused.extend_from_slice(
                     &canvas.pixels[row + region.x0 as usize..row + region.x1 as usize],
                 );
             }
             KeptPane {
                 key,
                 region,
-                pixels,
+                pixels: reused,
             }
         });
     }
@@ -447,8 +483,14 @@ pub fn liquid_lens(
     let frost = ((glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) - 1.5).max(0.0) * 0.5 * s)
         .round() as usize;
     if frost > 0 {
-        box_blur(&mut planes, sw, sh, frost, true);
-        box_blur(&mut planes, sw, sh, frost, false);
+        GLASS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let GlassScratch {
+                row, source, sums, ..
+            } = &mut *scratch;
+            box_blur_with_scratch(&mut planes, sw, sh, frost, true, row, source, sums);
+            box_blur_with_scratch(&mut planes, sw, sh, frost, false, row, source, sums);
+        });
     }
     let sample = |x: f32, y: f32| -> [f32; 4] {
         let fx = (x - sx0 as f32 - 0.5).clamp(0.0, sw as f32 - 1.001);
@@ -523,12 +565,33 @@ pub fn liquid_lens(
 
 /// One box-blur pass with clamped edges over interleaved premultiplied channels.
 pub fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizontal: bool) {
+    GLASS_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let GlassScratch {
+            row, source, sums, ..
+        } = &mut *scratch;
+        box_blur_with_scratch(planes, w, h, r, horizontal, row, source, sums);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_blur_with_scratch(
+    planes: &mut [[f32; 4]],
+    w: usize,
+    h: usize,
+    r: usize,
+    horizontal: bool,
+    row: &mut Vec<[f32; 4]>,
+    source: &mut Vec<[f32; 4]>,
+    sums: &mut Vec<[f32; 4]>,
+) {
     if w == 0 || h == 0 {
         return;
     }
     let norm = 1.0 / (2 * r + 1) as f32;
     if horizontal {
-        let mut row = vec![[0f32; 4]; w];
+        row.resize(w, [0f32; 4]);
+        let row = &mut row[..w];
         for line in planes.chunks_exact_mut(w).take(h) {
             row.copy_from_slice(line);
             let mut sum = [0f32; 4];
@@ -551,8 +614,11 @@ pub fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizonta
     }
     // Down every column at once, a row at a time, from a copy: each column's sums are the
     // same, in the same order, as going down it alone, and the rows are read in a line.
-    let source = planes[..w * h].to_vec();
-    let mut sums = vec![[0f32; 4]; w];
+    source.clear();
+    source.extend_from_slice(&planes[..w * h]);
+    sums.clear();
+    sums.resize(w, [0f32; 4]);
+    let sums = &mut sums[..w];
     for k in 0..=2 * r {
         let from = k.saturating_sub(r).min(h - 1) * w;
         for (sum, v) in sums.iter_mut().zip(&source[from..from + w]) {
@@ -564,7 +630,7 @@ pub fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizonta
     for (i, line) in planes.chunks_exact_mut(w).take(h).enumerate() {
         let add = &source[(i + r + 1).min(h - 1) * w..][..w];
         let sub = &source[i.saturating_sub(r) * w..][..w];
-        for (((out, sum), add), sub) in line.iter_mut().zip(&mut sums).zip(add).zip(sub) {
+        for (((out, sum), add), sub) in line.iter_mut().zip(&mut *sums).zip(add).zip(sub) {
             *out = sum.map(|v| v * norm);
             for c in 0..4 {
                 sum[c] += add[c] - sub[c];

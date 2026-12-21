@@ -44,22 +44,22 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
-    IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
-    LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
+    IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_SHARED,
+    LoadCursorW, LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
     RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXICON,
     SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -140,6 +140,7 @@ pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_m
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_WINDOW_WAKE: u32 = 0x8000 + 24;
 const WM_APP_WINDOW_VSYNC: u32 = 0x8000 + 25;
+const WM_APP_FOCUS_RESTORE: u32 = 0x8000 + 26;
 const SMOKE_TIMER_ID: usize = 2;
 
 /// A window button drawn by one of Mako's own apps.
@@ -360,28 +361,34 @@ pub(crate) fn min_track_size_for_dpi(min_size_dips: (i32, i32), dpi: u32) -> (i3
 
 /// Standard hit-test helper combining 8-edge resize borders (when not maximized), traffic lights,
 /// and titlebar drag area for Mako native apps.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn standard_chrome_hit_test(
     width: f32,
     height: f32,
+    scale: f32,
+    resizable: bool,
     maximized: bool,
     local_x: f32,
     local_y: f32,
     traffic_light: Option<TrafficLightKind>,
     is_drag: bool,
 ) -> ChromeHitTarget {
-    if let Some(light) = traffic_light {
-        return ChromeHitTarget::TrafficLight(light);
-    }
-    if !maximized
+    if resizable
+        && !maximized
         && let Some(edge) = ChromeLayout::hit_test_resize_edge_bounds(
             width,
             height,
-            TrafficLightMetrics::MACOS_STANDARD.resize_border,
+            (TrafficLightMetrics::MACOS_STANDARD.resize_border * scale)
+                .round()
+                .max(4.0),
             local_x,
             local_y,
         )
     {
         return ChromeHitTarget::Resize(edge);
+    }
+    if let Some(light) = traffic_light {
+        return ChromeHitTarget::TrafficLight(light);
     }
     if is_drag {
         ChromeHitTarget::DragArea
@@ -394,12 +401,15 @@ thread_local! {
     /// Minimum size in DIPs for the window currently being created (`WM_GETMINMAXINFO` can arrive
     /// during `CreateWindowExW` before `GWLP_USERDATA` is attached).
     static PENDING_MIN_SIZE: Cell<(i32, i32)> = const { Cell::new((480, 320)) };
+    /// Suppresses re-posting `WM_CAPTURECHANGED` when caused synchronously by `release_pointer`.
+    static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The executable's own application icon (resource id 1) at a system icon size, if it has
 /// one; otherwise Windows falls back to the generic application icon.
 fn app_icon(module: HMODULE, metric: SYSTEM_METRICS_INDEX) -> HICON {
-    // SAFETY: Reads a system metric and loads a shared icon from this module's resources.
+    // SAFETY: Reads a system metric and loads a shared icon from this module's resources
+    // (`LR_SHARED` avoids leaking handles if the class is already registered).
     unsafe {
         let size = GetSystemMetrics(metric);
         LoadImageW(
@@ -408,7 +418,7 @@ fn app_icon(module: HMODULE, metric: SYSTEM_METRICS_INDEX) -> HICON {
             IMAGE_ICON,
             size,
             size,
-            LR_DEFAULTCOLOR,
+            LR_DEFAULTCOLOR | LR_SHARED,
         )
     }
     .map(|handle| HICON(handle.0))
@@ -453,6 +463,10 @@ pub enum AppWindowEvent {
         vk: u16,
         mods: WinModifiers,
     },
+    KeyUp {
+        vk: u16,
+        mods: WinModifiers,
+    },
     Char(char),
     Resized {
         width: u32,
@@ -465,6 +479,8 @@ pub enum AppWindowEvent {
     FocusChanged(bool),
     /// Windows switched between light and dark app mode.
     SystemThemeChanged(bool),
+    /// Windows switched its client-area animation preference (`SPI_SETCLIENTAREAANIMATION`).
+    SystemMotionChanged(bool),
     /// The desktop wallpaper changed.
     WallpaperChanged,
     /// The user finished moving or resizing the window.
@@ -535,6 +551,7 @@ pub struct MakoAppWindow {
     min_size: (i32, i32),
     golden_gate_frame: bool,
     auto_capture_on_lbutton: bool,
+    resizable: bool,
     dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
     dcomp_ctx: Option<Arc<DCompContext>>,
@@ -543,6 +560,7 @@ pub struct MakoAppWindow {
     tracking_leave: bool,
     show_on_loop_start: bool,
     last_system_dark_mode: bool,
+    last_system_reduce_motion: bool,
     _ole: Option<OleInitGuard>,
 }
 
@@ -669,6 +687,7 @@ impl MakoAppWindow {
             min_size: (min_w, min_h),
             golden_gate_frame: config.golden_gate_frame,
             auto_capture_on_lbutton: config.auto_capture_on_lbutton,
+            resizable: config.capabilities.resizable,
             dib: None,
             host_backdrop,
             dcomp_ctx,
@@ -677,6 +696,7 @@ impl MakoAppWindow {
             tracking_leave: false,
             show_on_loop_start: show,
             last_system_dark_mode: windows_apps_use_dark_theme(),
+            last_system_reduce_motion: crate::app_kit::input::system_prefers_reduced_motion(),
             _ole: ole,
         };
         win.set_dark_mode(config.dark_mode);
@@ -899,14 +919,20 @@ impl MakoAppWindow {
     }
 
     pub fn focus_and_restore(&self) {
-        // SAFETY: Restores minimized window and brings it to foreground.
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+        // SAFETY: Posts focus/restore asynchronously so callers running inside `app_wnd_proc`
+        // (such as `WorkerWake`) never synchronously re-enter and drop `WM_ACTIVATE`.
+        let posted = unsafe {
+            PostMessageW(Some(self.hwnd), WM_APP_FOCUS_RESTORE, WPARAM(0), LPARAM(0))
+        };
+        if posted.is_err() {
+            unsafe {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
             }
-            let _ = SetForegroundWindow(self.hwnd);
         }
     }
 
@@ -938,13 +964,11 @@ impl MakoAppWindow {
         // SAFETY: Release only capture owned by this window on the current UI thread.
         unsafe {
             if GetCapture() == self.hwnd {
+                RELEASING_CAPTURE.set(true);
                 let _ = ReleaseCapture();
+                RELEASING_CAPTURE.set(false);
             }
         }
-    }
-
-    pub fn release_capture(&self) {
-        self.release_pointer();
     }
 
     pub fn request_close(&self) {
@@ -1085,7 +1109,7 @@ struct DynLoopContext<'a> {
     handler: &'a mut dyn AppWindowHandler,
 }
 
-fn current_modifiers() -> WinModifiers {
+pub(crate) fn current_modifiers() -> WinModifiers {
     // SAFETY: `GetKeyState` is a pure read-only Win32 keyboard query.
     unsafe {
         WinModifiers {
@@ -1211,14 +1235,28 @@ unsafe extern "system" fn app_wnd_proc(
         // theme, and close messages so they are NEVER silently lost.
         if matches!(
             msg,
-            WM_APP_WINDOW_WAKE | WM_APP_WINDOW_VSYNC | WM_SIZE | WM_DPICHANGED | WM_CLOSE
+            WM_APP_WINDOW_WAKE
+                | WM_APP_WINDOW_VSYNC
+                | WM_APP_FOCUS_RESTORE
+                | WM_SIZE
+                | WM_DPICHANGED
+                | WM_CLOSE
         ) {
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
-        if msg == WM_SETTINGCHANGE && is_immersive_color_or_null(lparam) {
-            // SAFETY: `lparam` pointer is transient; re-post `(0, 0)` safely.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+        if msg == WM_CAPTURECHANGED && !RELEASING_CAPTURE.get() {
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) };
+            return LRESULT(0);
+        }
+        if msg == WM_SETTINGCHANGE
+            && (is_immersive_color_or_null(lparam)
+                || wparam.0
+                    == windows::Win32::UI::WindowsAndMessaging::SPI_SETCLIENTAREAANIMATION.0
+                        as usize)
+        {
+            // SAFETY: `lparam` pointer is transient; re-post with `(wparam, 0)` safely.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, wparam, LPARAM(0)) };
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1263,6 +1301,13 @@ unsafe extern "system" fn app_wnd_proc(
             let mut pt = POINT { x: sx, y: sy };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
             let hit = ctx.handler.chrome_hit_test(pt.x as f32, pt.y as f32);
+            let hit = if !ctx.window.resizable
+                && matches!(hit, ChromeHitTarget::Resize(_))
+            {
+                ChromeHitTarget::Client
+            } else {
+                hit
+            };
             LRESULT(map_chrome_hit_to_ht(hit))
         }
         WM_SETCURSOR => {
@@ -1362,6 +1407,17 @@ unsafe extern "system" fn app_wnd_proc(
             {
                 ctx.handler
                     .on_event(ctx.window, AppWindowEvent::WallpaperChanged);
+            }
+            if wparam.0
+                == windows::Win32::UI::WindowsAndMessaging::SPI_SETCLIENTAREAANIMATION.0 as usize
+                || lparam.0 == 0
+            {
+                let reduced = crate::app_kit::input::system_prefers_reduced_motion();
+                if reduced != ctx.window.last_system_reduce_motion {
+                    ctx.window.last_system_reduce_motion = reduced;
+                    ctx.handler
+                        .on_event(ctx.window, AppWindowEvent::SystemMotionChanged(reduced));
+                }
             }
             if is_immersive_color_or_null(lparam) {
                 let dark = windows_apps_use_dark_theme();
@@ -1538,6 +1594,27 @@ unsafe extern "system" fn app_wnd_proc(
             );
             LRESULT(0)
         }
+        WM_KEYUP => {
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::KeyUp {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_SYSKEYUP => {
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::KeyUp {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            drop(context);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 ctx.handler.on_event(ctx.window, AppWindowEvent::Char(ch));
@@ -1586,8 +1663,20 @@ unsafe extern "system" fn app_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_FOCUS_RESTORE => {
+            drop(context);
+            // SAFETY: Runs outside any `RefCell` borrow so `WM_ACTIVATE`/`WM_SIZE` deliver cleanly.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let _ = unsafe { GetWindowPlacement(hwnd, &mut Default::default()) };
             ctx.handler
                 .on_event(ctx.window, AppWindowEvent::CloseRequested);
             LRESULT(0)
@@ -1792,11 +1881,28 @@ mod theme_tests {
     }
 
     #[test]
-    fn standard_chrome_hit_test_prioritizes_lights_then_resize_then_drag() {
+    fn standard_chrome_hit_test_scales_resize_border_and_prioritizes_resize() {
+        // Resize edge takes priority over traffic lights when resizable.
         assert_eq!(
             standard_chrome_hit_test(
                 800.0,
                 600.0,
+                1.0,
+                true,
+                false,
+                2.0,
+                2.0,
+                Some(TrafficLightKind::Close),
+                true,
+            ),
+            ChromeHitTarget::Resize(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            standard_chrome_hit_test(
+                800.0,
+                600.0,
+                1.0,
+                true,
                 false,
                 20.0,
                 20.0,
@@ -1805,17 +1911,22 @@ mod theme_tests {
             ),
             ChromeHitTarget::TrafficLight(TrafficLightKind::Close)
         );
+        // At 200% DPI the 6 DIP resize border scales to 12 px.
         assert_eq!(
-            standard_chrome_hit_test(800.0, 600.0, false, 1.0, 300.0, None, false),
+            standard_chrome_hit_test(800.0, 600.0, 2.0, true, false, 10.0, 300.0, None, false),
             ChromeHitTarget::Resize(ResizeEdge::Left)
         );
-        // When maximized, resize borders are disabled.
+        // When not resizable or maximized, resize borders are disabled.
         assert_eq!(
-            standard_chrome_hit_test(800.0, 600.0, true, 1.0, 300.0, None, false),
+            standard_chrome_hit_test(800.0, 600.0, 2.0, false, false, 1.0, 300.0, None, false),
             ChromeHitTarget::Client
         );
         assert_eq!(
-            standard_chrome_hit_test(800.0, 600.0, false, 300.0, 20.0, None, true),
+            standard_chrome_hit_test(800.0, 600.0, 1.0, true, true, 1.0, 300.0, None, false),
+            ChromeHitTarget::Client
+        );
+        assert_eq!(
+            standard_chrome_hit_test(800.0, 600.0, 1.0, true, false, 300.0, 20.0, None, true),
             ChromeHitTarget::DragArea
         );
     }

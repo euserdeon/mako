@@ -337,6 +337,29 @@ impl SystemHudState {
         }
     }
 
+    /// Snaps active morph and level springs immediately to their targets (for reduced motion).
+    pub fn snap_to_targets(&mut self) -> bool {
+        if self.phase == HudPhase::Hidden {
+            return false;
+        }
+        let prev_phase = self.phase;
+        let prev_morph = self.morph.value;
+        let prev_level = self.level.value;
+        self.morph.snap(self.morph.target);
+        self.level.snap(self.level.target);
+        match self.phase {
+            HudPhase::Opening => self.phase = HudPhase::Visible,
+            HudPhase::Closing => {
+                self.phase = HudPhase::Hidden;
+                self.morph = HudSpring::settled(0.0);
+            }
+            HudPhase::Visible | HudPhase::Hidden => {}
+        }
+        prev_phase != self.phase
+            || (self.morph.value - prev_morph).abs() > 1e-4
+            || (self.level.value - prev_level).abs() > 1e-4
+    }
+
     /// Advances active springs and hold countdown by `dt` seconds.
     /// Returns `true` if the visual state changed and needs a frame present.
     pub fn step(&mut self, dt: f32) -> bool {

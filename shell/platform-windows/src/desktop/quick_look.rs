@@ -72,7 +72,11 @@ pub(super) fn show(paths: &[PathBuf]) {
 /// What there is to see of a file.
 pub(super) enum Seen {
     Nothing,
-    Picture(IconBitmap),
+    Picture {
+        bitmap: IconBitmap,
+        natural_width: u32,
+        natural_height: u32,
+    },
     Page {
         picture: IconBitmap,
         page: u32,
@@ -328,12 +332,16 @@ impl Painter {
         let (s, t) = (self.scale, self.tokens);
         match &view.seen {
             Seen::Nothing => {}
-            Seen::Picture(picture) => {
+            Seen::Picture {
+                bitmap: picture,
+                natural_width,
+                natural_height,
+            } => {
                 let foot = (FOOT * s).round();
                 let media_room =
                     RectF::new(space.x, space.y, space.width, (space.height - foot).max(1.0));
                 draw_media_preview(canvas, picture, media_room, false, PAD * s, s);
-                let dims = format!("{} \u{d7} {}", picture.width, picture.height);
+                let dims = format!("{natural_width} \u{d7} {natural_height}");
                 let under = RectF::new(space.x, space.bottom() - foot, space.width, foot);
                 self.text.draw_text_centered(
                     canvas,
@@ -520,9 +528,14 @@ fn entry_of(path: &Path) -> FileEntry {
 fn look(entry: &FileEntry, page: u32, most: (u32, u32)) -> Seen {
     let files = Win32Filesystem;
     if FileKind::is_previewable_image(&entry.extension)
-        && let Ok(picture) = files.load_image_preview(&entry.path, most.0, most.1)
+        && let Ok((bitmap, natural_width, natural_height)) =
+            files.load_image_preview_with_size(&entry.path, most.0, most.1)
     {
-        return Seen::Picture(picture);
+        return Seen::Picture {
+            bitmap,
+            natural_width,
+            natural_height,
+        };
     }
     if FileKind::is_previewable_pdf(&entry.extension)
         && let Ok((picture, pages)) = files.load_pdf_page_preview(&entry.path, page, most.0, most.1)
@@ -583,6 +596,7 @@ struct QuickLook {
     /// Cached Open button bounds so `chrome_hit_test` only excludes the button, not half the bar.
     open_rect: Option<RectF>,
     appearance: Appearance,
+    system_reduce_motion: bool,
     last_tick: Instant,
     /// Counts the looks, so that a late answer is not shown.
     turn: u64,
@@ -636,7 +650,7 @@ impl QuickLook {
             self.at = (self.at as isize + by).rem_euclid(count) as usize;
             self.view = View::new(
                 entry_of(&self.paths[self.at]),
-                self.appearance.reduce_motion,
+                self.appearance.reduce_motion || self.system_reduce_motion,
             );
             self.look_at(0);
         }
@@ -648,11 +662,13 @@ impl QuickLook {
         {
             return Some(Button::Open);
         }
-        if let Some((prev, next)) = self.painter.page_buttons(&self.view, self.size) {
-            if prev.contains(x, y) {
+        if let Some((prev, next)) = self.painter.page_buttons(&self.view, self.size)
+            && let Seen::Page { page, pages, .. } = self.view.seen
+        {
+            if page > 0 && prev.contains(x, y) {
                 return Some(Button::PrevPage);
             }
-            if next.contains(x, y) {
+            if page + 1 < pages && next.contains(x, y) {
                 return Some(Button::NextPage);
             }
         }
@@ -767,7 +783,9 @@ impl AppWindowHandler for QuickLook {
         match event {
             AppWindowEvent::KeyDown { vk, mods } => match self.key(vk, mods.ctrl) {
                 Some(true) => return window.request_close(),
-                Some(false) => {}
+                Some(false) => {
+                    window.set_title(&self.view.entry.name);
+                }
                 None => return,
             },
             AppWindowEvent::Wheel { delta_y, .. } => {
@@ -879,6 +897,22 @@ impl AppWindowHandler for QuickLook {
                 self.painter.tokens = ThemeTokens::from_appearance(&self.appearance, dark);
                 window.set_dark_mode(self.appearance.interface.dark(dark));
             }
+            AppWindowEvent::SystemMotionChanged(reduced) => {
+                self.system_reduce_motion = reduced;
+                let effective = self.appearance.reduce_motion || reduced;
+                self.view.scroller.set_reduced_motion(effective);
+                self.chrome_anim.set_reduced_motion(effective);
+            }
+            AppWindowEvent::CaptureLost => {
+                let had_press = self.view.pressed.take().is_some();
+                let had_chrome = self.chrome_state.on_pointer_leave();
+                if had_chrome {
+                    self.chrome_anim.sync_targets(&self.chrome_state);
+                }
+                if !had_press && !had_chrome {
+                    return;
+                }
+            }
             AppWindowEvent::CloseRequested => return window.request_close(),
             AppWindowEvent::PaintRequested => {}
             _ => return,
@@ -909,7 +943,9 @@ pub(super) fn run(args: &[OsString]) -> bool {
         (work.width as f32 * 0.72) as u32,
         (work.height as f32 * 0.78) as u32,
     );
-    let mut view = View::new(entry_of(first), appearance.reduce_motion);
+    let system_reduce_motion = crate::app_kit::input::system_prefers_reduced_motion();
+    let effective_reduced = appearance.reduce_motion || system_reduce_motion;
+    let mut view = View::new(entry_of(first), effective_reduced);
     {
         // The window is as large as what it shows, so that is read first.
         let _com = ComStaGuard::init();
@@ -927,7 +963,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         ),
         min_size: (320, 200),
         dark_mode: appearance.interface.dark(os_dark),
-        enable_glass_backdrop: true,
+        enable_glass_backdrop: false,
         golden_gate_frame: true,
         accept_drops: false,
         auto_capture_on_lbutton: true,
@@ -943,7 +979,8 @@ pub(super) fn run(args: &[OsString]) -> bool {
     let (tell, found) = channel();
     let chrome_layout = compute_chrome_layout(width as f32, height as f32, scale);
     let chrome_state = WindowChromeState::new(QUICK_LOOK_CAPABILITIES);
-    let chrome_anim = ChromeAnimation::from_state(&chrome_state);
+    let mut chrome_anim = ChromeAnimation::from_state(&chrome_state);
+    chrome_anim.set_reduced_motion(effective_reduced);
     view.sync_scroll_bounds((width as usize, height as usize), scale);
     let mut app = QuickLook {
         at: 0,
@@ -960,6 +997,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         size: (width as usize, height as usize),
         open_rect: None,
         appearance,
+        system_reduce_motion,
         last_tick: Instant::now(),
         turn: 0,
         found,
@@ -983,7 +1021,10 @@ fn window_size(seen: &Seen, scale: f32, most: (u32, u32)) -> (i32, i32) {
     let dip = |points: f32| (points * scale) as u32;
     let (pad, bar, foot) = (dip(PAD * 2.0), dip(BAR), dip(FOOT));
     let (w, h) = match seen {
-        Seen::Picture(picture) | Seen::Page { picture, .. } => {
+        Seen::Picture {
+            bitmap: picture, ..
+        }
+        | Seen::Page { picture, .. } => {
             (picture.width + pad, picture.height + pad + bar + foot)
         }
         Seen::Text { .. } => (dip(760.0), dip(620.0)),
@@ -1013,10 +1054,18 @@ mod tests {
     #[test]
     fn the_window_fits_what_it_shows_on_the_display() {
         let most = (1400, 800);
-        let huge = Seen::Picture(IconBitmap::new(1400, 800, vec![0; 1400 * 800]));
+        let huge = Seen::Picture {
+            bitmap: IconBitmap::new(1400, 800, vec![0; 1400 * 800]),
+            natural_width: 1400,
+            natural_height: 800,
+        };
         let (w, h) = window_size(&huge, 1.0, most);
         assert!(w <= 1400 && h <= 800);
-        let tiny = Seen::Picture(IconBitmap::new(10, 10, vec![0; 100]));
+        let tiny = Seen::Picture {
+            bitmap: IconBitmap::new(10, 10, vec![0; 100]),
+            natural_width: 10,
+            natural_height: 10,
+        };
         assert_eq!(window_size(&tiny, 1.0, most), (420, 260));
     }
 

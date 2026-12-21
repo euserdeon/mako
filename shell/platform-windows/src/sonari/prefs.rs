@@ -1323,7 +1323,15 @@ impl Scene {
         }
         // The open list over everything else of the page.
         if let Some(list) = view.list {
-            mako_ui::widgets::popup::draw_list(&mut canvas, &mut self.text, list, view.glass, palette);
+            let mut scratch = Vec::new();
+            mako_ui::widgets::popup::draw_list_with_scratch(
+                &mut canvas,
+                &mut self.text,
+                list,
+                view.glass,
+                palette,
+                &mut scratch,
+            );
         }
     }
 }

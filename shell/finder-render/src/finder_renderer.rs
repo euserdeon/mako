@@ -183,7 +183,7 @@ impl FinderRenderer {
                 } else {
                     tokens.sidebar
                 };
-                let premul_bg = mako_chrome::straight_to_premul(sidebar_fill);
+                let premul_bg = mako_ui::straight_to_premul(sidebar_fill);
                 let sub = canvas.with_clip(clip);
                 for y in clip.y0..clip.y1 {
                     let row = (y as usize) * sub.width;
@@ -1684,12 +1684,11 @@ impl FinderRenderer {
             }
 
             // Mini folder / drive icon
-            let icon_kind = if seg.is_drive {
-                SidebarIconKind::Drive
+            let mask = if seg.is_drive {
+                self.icons.sidebar_mask(SidebarIconKind::Drive, icon_sz)
             } else {
-                SidebarIconKind::Documents
+                self.icons.folder_mask(icon_sz)
             };
-            let mask = self.icons.sidebar_mask(icon_kind, icon_sz);
             let mask_side = mask.len().isqrt();
             let ix = (seg.rect.x + 5.0 * s).round() as i32;
             let iy = (seg.rect.center_y() - mask_side as f32 * 0.5).round() as i32;
@@ -1858,7 +1857,7 @@ impl FinderRenderer {
                 canvas.fill_rounded_rect(*row_rect, row_r, theme.row_hover_bg);
             }
 
-            let mask = self.icons.sidebar_mask(SidebarIconKind::Documents, icon_sz);
+            let mask = self.icons.folder_mask(icon_sz);
             let mask_side = mask.len().isqrt();
             let ix = (row_rect.x + 8.0 * s).round() as i32;
             let iy = (row_rect.center_y() - mask_side as f32 * 0.5).round() as i32;
@@ -2402,10 +2401,16 @@ impl FinderRenderer {
         );
 
         // "Open" pill button
-        let open_bg = if ctrl.hovered == FinderHitTarget::QuickLookOpen {
+        let open_hovered = ctrl.hovered == FinderHitTarget::QuickLookOpen;
+        let open_bg = if open_hovered {
             theme.row_selected_focused_bg
         } else {
             theme.toolbar_pill_active_bg
+        };
+        let open_ink = if open_hovered {
+            0xFF_FFFFFF
+        } else {
+            theme.text_primary
         };
         canvas.fill_rounded_rect(ql_layout.open_btn, ql_layout.open_btn.height * 0.5, open_bg);
         canvas.stroke_rounded_rect_specular(
@@ -2414,7 +2419,14 @@ impl FinderRenderer {
             theme.toolbar_pill_border_top,
             theme.toolbar_pill_border_bottom,
         );
-        self.text.draw_text_centered(canvas, finder_strings().open_app, ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
+        self.text.draw_text_centered(
+            canvas,
+            finder_strings().open_app,
+            ql_layout.open_btn,
+            FontFace::Semibold,
+            (11.5 * s).round(),
+            open_ink,
+        );
 
         // Preview Body
         let tokens = Self::tokens_for(&ctrl.model);

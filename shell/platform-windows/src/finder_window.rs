@@ -37,6 +37,7 @@ pub type FinderWakeHandle = AppWakeHandle;
 pub enum FinderWindowEvent {
     MouseMove { x: f32, y: f32, mods: WinModifiers },
     MouseLeave,
+    CaptureLost,
     MouseDown { x: f32, y: f32, button: u8, mods: WinModifiers },
     MouseUp { x: f32, y: f32, button: u8, mods: WinModifiers },
     DoubleClick { x: f32, y: f32, mods: WinModifiers },
@@ -46,6 +47,7 @@ pub enum FinderWindowEvent {
     Resized { width: u32, height: u32, dpi_scale: f32, maximized: bool },
     FocusChanged(bool),
     SystemThemeChanged(bool),
+    SystemMotionChanged(bool),
     WallpaperChanged,
     MoveFinished,
     ExternalDrop(Vec<PathBuf>),
@@ -63,7 +65,8 @@ impl FinderWindowEvent {
         Some(match ev {
             AppWindowEvent::MouseMove { x, y, mods } => Self::MouseMove { x, y, mods },
             AppWindowEvent::MouseLeave => Self::MouseLeave,
-            AppWindowEvent::CaptureLost | AppWindowEvent::Minimized => return None,
+            AppWindowEvent::CaptureLost => Self::CaptureLost,
+            AppWindowEvent::Minimized | AppWindowEvent::KeyUp { .. } => return None,
             AppWindowEvent::MouseDown { x, y, button, mods } => {
                 Self::MouseDown { x, y, button, mods }
             }
@@ -97,6 +100,7 @@ impl FinderWindowEvent {
             },
             AppWindowEvent::FocusChanged(focused) => Self::FocusChanged(focused),
             AppWindowEvent::SystemThemeChanged(dark) => Self::SystemThemeChanged(dark),
+            AppWindowEvent::SystemMotionChanged(reduced) => Self::SystemMotionChanged(reduced),
             AppWindowEvent::WallpaperChanged => Self::WallpaperChanged,
             AppWindowEvent::MoveFinished => Self::MoveFinished,
             AppWindowEvent::ExternalDrop(paths) => Self::ExternalDrop(paths),
@@ -411,7 +415,7 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
 
         let pending_drag = self.ops.borrow_mut().pending_external_drag.take();
         if let Some((paths, copy_mode)) = pending_drag {
-            window.release_capture();
+            window.release_pointer();
             return Some(Box::new(move || {
                 let _ = start_ole_file_drag(&paths, copy_mode);
                 None
@@ -421,7 +425,7 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
         let pending_menu = self.ops.borrow_mut().pending_context_menu.take();
         if let Some(menu) = pending_menu {
             self.ops.borrow_mut().context_menu_open = true;
-            window.release_capture();
+            window.release_pointer();
             let ops_done = Rc::clone(&self.ops);
             return Some(Box::new(move || {
                 let action = menu.show();
@@ -595,10 +599,10 @@ impl PendingFinderMenu {
             if spec.undo_label.is_some() || spec.redo_label.is_some() {
                 entries.push(GlassMenuEntry::Separator);
                 if let Some(ref lbl) = spec.undo_label {
-                    entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Z"), false, false));
+                    entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Undo, Some("Ctrl+Z"), false, false));
                 }
                 if let Some(ref lbl) = spec.redo_label {
-                    entries.push(item(ID_REDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Y"), false, false));
+                    entries.push(item(ID_REDO, lbl, GlassMenuIcon::Redo, Some("Ctrl+Y"), false, false));
                 }
             }
             entries.push(GlassMenuEntry::Separator);
@@ -784,10 +788,10 @@ impl PendingFinderMenu {
                 entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
             }
             if let Some(ref lbl) = spec.undo_label {
-                entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Z"), false, false));
+                entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Undo, Some("Ctrl+Z"), false, false));
             }
             if let Some(ref lbl) = spec.redo_label {
-                entries.push(item(ID_REDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Y"), false, false));
+                entries.push(item(ID_REDO, lbl, GlassMenuIcon::Redo, Some("Ctrl+Y"), false, false));
             }
             if !entries.is_empty() {
                 entries.push(GlassMenuEntry::Separator);

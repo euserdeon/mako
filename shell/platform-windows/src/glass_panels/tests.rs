@@ -1057,6 +1057,8 @@ use super::tray::*;
                             },
                             lang,
                             close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+                            pressed: false,
+                            focused: false,
                         }),
                     ),
                     (
@@ -1918,4 +1920,55 @@ use super::tray::*;
             PanelAction::Close(PanelOutcome::Closed)
         ));
         assert!(!panel.is_animating());
+    }
+
+    #[test]
+    fn now_playing_release_activates_before_drag_end_clears_pressed() {
+        let mut media = sample_control_center().media;
+        media.active = true;
+        media.playing = false;
+        media.title = "Song".into();
+        media.artist = "Artist".into();
+        media.thumbnail = None;
+        let mut panel = NowPlayingPanel::new(media, Language::EnUs);
+        let _ = drawn_with_pointer(&mut panel, None);
+        let rect = panel.button_rect(NpButton::PlayPause);
+
+        // Mirrors `panel_wnd_proc` WM_LBUTTONUP order: `on_release` BEFORE `on_drag_end`.
+        assert!(matches!(panel.on_click(rect.cx(), rect.cy()), PanelAction::Redraw));
+        assert_eq!(panel.pressed, Some(NpButton::PlayPause));
+        assert!(matches!(
+            panel.on_release(rect.cx(), rect.cy()),
+            PanelAction::Redraw
+        ));
+        panel.on_drag_end();
+        assert!(panel.media.playing, "PlayPause click must toggle playback");
+        assert!(panel.pressed.is_none());
+
+        // Dragging off cancels cleanly without toggling again.
+        assert!(matches!(panel.on_click(rect.cx(), rect.cy()), PanelAction::Redraw));
+        assert!(matches!(panel.on_release(0.0, 0.0), PanelAction::Redraw));
+        panel.on_drag_end();
+        assert!(panel.media.playing);
+    }
+
+    #[test]
+    fn live_agenda_timer_panel_on_timer_refreshes_and_redraws() {
+        let mut calendar = CalendarData::default();
+        let runtime = Runtime::default();
+        let now = Date::new(2026, 6, 1).at(9, 0);
+        let now_ms = 1_000;
+        let _id = calendar.start_quick_timer(60_000, "Tea".into(), now_ms);
+
+        let mut panel = LiveAgendaTimerPanel::new(
+            calendar,
+            runtime,
+            now,
+            now_ms,
+            Language::EnUs,
+            true,
+            false,
+        );
+        assert!(panel.wants_timer_ms().is_some());
+        assert!(panel.on_timer());
     }

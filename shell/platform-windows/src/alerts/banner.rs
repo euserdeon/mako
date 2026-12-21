@@ -244,6 +244,11 @@ impl Glide {
     pub(crate) fn settled(&self) -> bool {
         (self.at - self.target).abs() < 0.3 && self.velocity.abs() < 2.0
     }
+
+    pub(crate) fn finish(&mut self) {
+        self.at = self.target;
+        self.velocity = 0.0;
+    }
 }
 
 /// Where the card `slot` places down the stack (0 is the newest, on top) sits, as the top of
@@ -253,12 +258,13 @@ pub(crate) fn slot_top(top: f32, slot: usize, scale: f32) -> f32 {
     top - margin + slot as f32 * ((CARD_HEIGHT * scale).round() + GAP * scale)
 }
 
-/// The colours a banner is painted in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The colours and glass material a banner is painted in.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BannerLook {
     pub dark: bool,
     /// Straight ARGB.
     pub accent: u32,
+    pub glass: shell_core::GlassProfile,
     /// The overlay paints the glass's shadow, a veil and its rim: the system's plain blur
     /// behind it has none of its own (the Dock's glass shader draws them).
     pub paints_glass: bool,
@@ -401,7 +407,7 @@ pub(crate) fn paint_overlay(
                 focused: false,
                 disabled: false,
             },
-            shell_core::GlassProfile::default(),
+            look.glass,
             &tokens,
             s,
         );
@@ -544,6 +550,7 @@ mod tests {
                 BannerLook {
                     dark,
                     accent: 0xFF_0A84FF,
+                    glass: shell_core::GlassProfile::default(),
                     paints_glass: true,
                 },
                 pointer,
@@ -717,6 +724,7 @@ mod tests {
             let look = BannerLook {
                 dark,
                 accent: 0xFF_0A84FF,
+                glass: shell_core::GlassProfile::default(),
                 paints_glass: true,
             };
             let mut canvas = Canvas::new(&mut overlay, w, h);
@@ -759,6 +767,7 @@ mod tests {
             BannerLook {
                 dark: false,
                 accent: 0xFF_0A84FF,
+                glass: shell_core::GlassProfile::default(),
                 paints_glass: false,
             },
             Pointer::default(),

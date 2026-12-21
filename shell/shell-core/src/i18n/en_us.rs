@@ -231,6 +231,7 @@ pub const SHELL: UiStrings = UiStrings {
     close_btn: "Close",
     cancel_btn: "Cancel",
     confirm_btn: "Confirm",
+    ok_btn: "OK",
     force_quit_title: "Force Quit Applications",
     force_quit_subtitle: "Select an unresponsive application to terminate:",
     force_quit_btn: "Force Quit",
@@ -625,6 +626,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_animations_hint: "Hardware-accelerated GPU transitions while Mako Shell is open",
     top_scale: "Top-to-bottom scale",
     top_scale_hint: "Top-anchored scale for opening, closing, and maximizing apps",
+    motion: "Motion",
+    reduce_motion: "Reduce motion",
+    reduce_motion_hint: "Replaces springs and Liquid Glass morphs with instant transitions",
     system_overlays: "System Overlays",
     system_hud: "Volume & brightness HUD",
     system_hud_hint: "Liquid Glass indicator when adjusting volume, mute, or brightness",
@@ -1060,6 +1064,7 @@ pub const FINDER: FinderStrings = FinderStrings {
 
 /// The desktop: its menus, its stacks and what goes wrong there.
 pub const DESKTOP: DesktopStrings = DesktopStrings {
+    title: "Desktop",
     new_folder: "New Folder",
     new_folder_with: "New Folder with Selection ({0} Items)",
     new_folder_with_items: "New Folder With Items",

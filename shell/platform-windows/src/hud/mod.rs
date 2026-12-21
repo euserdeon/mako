@@ -609,7 +609,7 @@ impl HudWindow {
                         }
                     }
                 }
-                let _ = plain.present(self.layout.win_rect, &self.overlay, &self.mask);
+                let _ = plain.present(self.layout.win_rect, &self.mask, &self.overlay);
             }
         }
     }
@@ -911,8 +911,20 @@ impl HudRuntime {
 
     fn tick(&mut self, dt: f32) {
         self.suppress_late_osd();
+        let reduced = self.look.appearance.reduce_motion
+            || crate::app_kit::input::system_prefers_reduced_motion();
         let stepped = if self.state.is_animating() {
-            self.state.step(dt)
+            if reduced {
+                let snapped = self.state.snap_to_targets();
+                let ticked = if self.state.phase() == HudPhase::Visible {
+                    self.state.step(dt)
+                } else {
+                    false
+                };
+                snapped || ticked
+            } else {
+                self.state.step(dt)
+            }
         } else {
             false
         };

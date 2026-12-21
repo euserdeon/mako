@@ -52,7 +52,7 @@ const SOURCES: [&str; 44] = [
 ];
 
 /// What reads the same in every language: names, formats and units.
-const NAMES: [&str; 32] = [
+const NAMES: [&str; 37] = [
     "Mako",
     "Mako Shell",
     "Mako Finder",
@@ -88,10 +88,15 @@ const NAMES: [&str; 32] = [
     "captura de ecr\u{e3}",
     // In a frame log.
     "fade out",
+    "applying the preferences",
+    "a look at a bar",
+    "zooming a window",
+    "the text cursor",
+    "what is in a bar",
 ];
 
 /// Calls whose text goes to a log, a panic or Windows, not to the screen.
-const NOT_SHOWN: [&str; 20] = [
+const NOT_SHOWN: [&str; 21] = [
     "eprintln!",
     "println!",
     "panic!",
@@ -101,6 +106,7 @@ const NOT_SHOWN: [&str; 20] = [
     "context(",
     "diag_log(",
     "log(",
+    "slow(",
     "win_err(",
     "PortError",
     "w!(",
