@@ -1,0 +1,458 @@
+{
+ "width": 640,
+ "height": 300,
+ "shapes": {
+  "dock": {
+   "x": 60,
+   "y": 170,
+   "w": 520,
+   "h": 66,
+   "radius": 31.02,
+   "lift": 0
+  },
+  "card": {
+   "x": 90,
+   "y": 50,
+   "w": 460,
+   "h": 190,
+   "radius": 28,
+   "lift": 0
+  },
+  "tiles": [
+   {
+    "x": 60,
+    "y": 40,
+    "w": 145,
+    "h": 62,
+    "radius": 31,
+    "lift": 0
+   },
+   {
+    "x": 215,
+    "y": 40,
+    "w": 145,
+    "h": 134,
+    "radius": 28,
+    "lift": 0.5
+   },
+   {
+    "x": 60,
+    "y": 184,
+    "w": 300,
+    "h": 70,
+    "radius": 26,
+    "lift": 0
+   }
+  ]
+ },
+ "cases": [
+  {
+   "name": "dock-light-tahoe",
+   "kind": "dock",
+   "mode": "light",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-light-tahoe",
+   "kind": "menu",
+   "mode": "light",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-light-tahoe",
+   "kind": "standard",
+   "mode": "light",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-light-tahoe",
+   "kind": "tiles",
+   "mode": "light",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-light-crystal",
+   "kind": "dock",
+   "mode": "light",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-light-crystal",
+   "kind": "menu",
+   "mode": "light",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-light-crystal",
+   "kind": "standard",
+   "mode": "light",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-light-crystal",
+   "kind": "tiles",
+   "mode": "light",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-light-frosted",
+   "kind": "dock",
+   "mode": "light",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-light-frosted",
+   "kind": "menu",
+   "mode": "light",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-light-frosted",
+   "kind": "standard",
+   "mode": "light",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-light-frosted",
+   "kind": "tiles",
+   "mode": "light",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-light-wetIce",
+   "kind": "dock",
+   "mode": "light",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-light-wetIce",
+   "kind": "menu",
+   "mode": "light",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-light-wetIce",
+   "kind": "standard",
+   "mode": "light",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-light-wetIce",
+   "kind": "tiles",
+   "mode": "light",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-dark-tahoe",
+   "kind": "dock",
+   "mode": "dark",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-dark-tahoe",
+   "kind": "menu",
+   "mode": "dark",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-dark-tahoe",
+   "kind": "standard",
+   "mode": "dark",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-dark-tahoe",
+   "kind": "tiles",
+   "mode": "dark",
+   "preset": "tahoe",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-dark-crystal",
+   "kind": "dock",
+   "mode": "dark",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-dark-crystal",
+   "kind": "menu",
+   "mode": "dark",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-dark-crystal",
+   "kind": "standard",
+   "mode": "dark",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-dark-crystal",
+   "kind": "tiles",
+   "mode": "dark",
+   "preset": "crystal",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-dark-frosted",
+   "kind": "dock",
+   "mode": "dark",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-dark-frosted",
+   "kind": "menu",
+   "mode": "dark",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-dark-frosted",
+   "kind": "standard",
+   "mode": "dark",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-dark-frosted",
+   "kind": "tiles",
+   "mode": "dark",
+   "preset": "frosted",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-dark-wetIce",
+   "kind": "dock",
+   "mode": "dark",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "menu-dark-wetIce",
+   "kind": "menu",
+   "mode": "dark",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "standard-dark-wetIce",
+   "kind": "standard",
+   "mode": "dark",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "tiles-dark-wetIce",
+   "kind": "tiles",
+   "mode": "dark",
+   "preset": "wetIce",
+   "hover": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "name": "dock-light-droplet",
+   "kind": "dock",
+   "mode": "light",
+   "preset": "tahoe",
+   "hover": [
+    0.35,
+    0.4,
+    1,
+    0.5
+   ]
+  },
+  {
+   "name": "dock-dark-droplet",
+   "kind": "dock",
+   "mode": "dark",
+   "preset": "tahoe",
+   "hover": [
+    0.35,
+    0.4,
+    1,
+    0.5
+   ]
+  }
+ ]
+}
