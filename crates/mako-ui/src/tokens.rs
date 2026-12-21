@@ -31,11 +31,76 @@ impl Typography {
     pub const MICRO: f32 = 10.0;
 }
 
+/// The glass of toolbar items (`widgets::toolbar`), measured on macOS 27 Finder captures in both
+/// themes: a flat frosted body, a fine light line along the top and a fainter one along the
+/// bottom, a dark hairline outside that is strongest at the sides, and a soft shadow in light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolbarTokens {
+    /// The body's tint over the blurred toolbar behind it.
+    pub tint: u32,
+    /// Shadow under the glass (none in dark: the toolbar shows no shade between items).
+    pub shadow: u32,
+    /// The light line one point wide along the top, and along the bottom.
+    pub top_line: u32,
+    pub bottom_line: u32,
+    /// The hairline just outside the glass: at the top and bottom, and at the sides.
+    pub edge: u32,
+    pub edge_side: u32,
+    /// A soft glow a few points in from the top, and from the bottom.
+    pub top_glow: u32,
+    pub bottom_glow: u32,
+    /// The pill under a selected item (and, fainter, under a hovered one).
+    pub selected: u32,
+    /// The line between two neighbouring items that are not selected.
+    pub divider: u32,
+    /// Glyph ink, and the share of it a disabled item keeps.
+    pub ink: u32,
+    pub disabled: f32,
+}
+
+impl ToolbarTokens {
+    pub const fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                tint: 0x12_FFFFFF,
+                shadow: 0x00_000000,
+                top_line: 0x47_FFFFFF,
+                bottom_line: 0x2E_FFFFFF,
+                edge: 0x21_000000,
+                edge_side: 0x2E_000000,
+                top_glow: 0x18_FFFFFF,
+                bottom_glow: 0x10_FFFFFF,
+                selected: 0x1C_FFFFFF,
+                divider: 0x4C_FFFFFF,
+                ink: 0xFF_FFFFFF,
+                disabled: 0.3,
+            }
+        } else {
+            Self {
+                tint: 0xEB_FFFFFF,
+                shadow: 0x09_000000,
+                top_line: 0x99_FFFFFF,
+                bottom_line: 0x00_FFFFFF,
+                edge: 0x03_000000,
+                edge_side: 0x04_000000,
+                top_glow: 0x00_FFFFFF,
+                bottom_glow: 0x00_FFFFFF,
+                selected: 0x1A_000000,
+                divider: 0x10_000000,
+                ink: 0xFF_1D1D22,
+                disabled: 0.3,
+            }
+        }
+    }
+}
+
 /// Complete semantic color palette for Mako's macOS 27 Golden Gate UI, light and dark, with
 /// live user `AccentColor` support.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeTokens {
     pub dark: bool,
+    /// Toolbar items' glass.
+    pub toolbar: ToolbarTokens,
 
     // Window & sidebar surfaces
     pub background: u32,
@@ -108,6 +173,7 @@ impl ThemeTokens {
         if dark {
             Self {
                 dark: true,
+                toolbar: ToolbarTokens::new(true),
                 background: 0xFF_1C1C1E,
                 sidebar: 0xFF_2A2A2C,
                 sidebar_edge: 0x48_000000,
@@ -157,6 +223,7 @@ impl ThemeTokens {
         } else {
             Self {
                 dark: false,
+                toolbar: ToolbarTokens::new(false),
                 background: 0xFF_FBFBFB,
                 sidebar: 0xFF_EEEEF0,
                 sidebar_edge: 0x14_000000,

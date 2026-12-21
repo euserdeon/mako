@@ -7,6 +7,7 @@ use shell_core::calendar::{
     Alarm, CalendarInfo, CalendarView, Date, DateTime, ItemId, MonthChip, MonthPage, Occurrence,
     Section, TimeGrid, Timer, Weekday, WorldClock, month_grid,
 };
+use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
 use super::alarms::{AlarmEditor, AlarmHit, AlarmsLayout};
@@ -553,13 +554,14 @@ impl Layout {
         let pane_x = frame.column_width;
         let pane = px(RectF::new(pane_x, 0.0, (w - pane_x).max(1.0), h));
         let center = (lights.close.center_y() / scale).round();
-        let add = px(RectF::new(pane_x + 10.0, center - 16.0, 36.0, 32.0));
-        let nav_pill = px(RectF::new(
-            w - CONTENT_MARGIN - 72.0,
-            center - 16.0,
-            72.0,
-            32.0,
-        ));
+        // macOS 27 toolbar items (`ToolbarMetrics`): 36 pt tall, cells 36 wide, 9 apart.
+        let item = ToolbarMetrics::ITEM;
+        let cell = ToolbarMetrics::CELL;
+        let gap = ToolbarMetrics::GAP;
+        let top = center - item * 0.5;
+        let add = px(RectF::new(pane_x + 10.0, top, cell, item));
+        let nav_w = cell * 2.0;
+        let nav_pill = px(RectF::new(w - CONTENT_MARGIN - nav_w, top, nav_w, item));
         let nav_half = (nav_pill.width * 0.5).round();
         let nav_back = RectF::new(nav_pill.x, nav_pill.y, nav_half, nav_pill.height);
         let nav_forward = RectF::new(
@@ -570,29 +572,25 @@ impl Layout {
         );
         let today_w = 66.0;
         let today = px(RectF::new(
-            w - CONTENT_MARGIN - 72.0 - 8.0 - today_w,
-            center - 16.0,
+            w - CONTENT_MARGIN - nav_w - gap - today_w,
+            top,
             today_w,
-            32.0,
+            item,
         ));
         let track_w = 248.0;
         let track_x = (pane_x + (w - pane_x - track_w) * 0.5)
-            .min(w - CONTENT_MARGIN - 72.0 - 8.0 - today_w - 12.0 - track_w)
-            .max(pane_x + 10.0 + 36.0 + 12.0);
-        let view_track = px(RectF::new(track_x, center - 15.0, track_w, 30.0));
-        let inset = (2.0 * scale).round();
+            .min(w - CONTENT_MARGIN - nav_w - gap - today_w - 12.0 - track_w)
+            .max(pane_x + 10.0 + cell + 12.0);
+        let view_track = px(RectF::new(track_x, top, track_w, item));
+        // Each segment is a cell the full height of the track; its pill is inset when drawn.
+        let inset = (ToolbarMetrics::SEGMENT_INSET * scale).round();
         let segment_w = (view_track.width - inset * 2.0) / VIEWS.len() as f32;
         let view_segments = std::array::from_fn(|index| {
             let x0 = (view_track.x + inset + index as f32 * segment_w).round();
             let x1 = (view_track.x + inset + (index + 1) as f32 * segment_w).round();
             (
                 VIEWS[index],
-                RectF::new(
-                    x0,
-                    view_track.y + inset,
-                    x1 - x0,
-                    view_track.height - inset * 2.0,
-                ),
+                RectF::new(x0, view_track.y, x1 - x0, view_track.height),
             )
         });
         let title = px(RectF::new(

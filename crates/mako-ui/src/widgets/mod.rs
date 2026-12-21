@@ -13,4 +13,5 @@ pub mod state;
 pub mod swatch;
 pub mod switch;
 pub mod text_field;
+pub mod toolbar;
 pub mod tooltip;
