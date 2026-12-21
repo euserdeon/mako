@@ -21,7 +21,6 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
-    ID3D11Query,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
@@ -170,26 +169,6 @@ impl Gpu {
         }
         status.ok()?;
         Ok(None)
-    }
-
-    /// Whether an event `query` has completed on the GPU: never waits or takes a turn.
-    pub(crate) fn event_done(&self, query: &ID3D11Query) -> Result<bool> {
-        let mut done = 0u32;
-        // SAFETY: An event query writes one four-byte BOOL. No image resource is mapped.
-        let status = unsafe {
-            (self.0.context.vtable().GetData)(
-                self.0.context.as_raw(),
-                query.as_raw(),
-                (&raw mut done).cast(),
-                size_of::<u32>() as u32,
-                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-            )
-        };
-        if status.0 == 0 {
-            return Ok(done != 0);
-        }
-        status.ok()?;
-        Ok(false)
     }
 
     /// Whether the driver still has it: one that was reset or updated takes its devices along.
