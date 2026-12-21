@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <radialGradient id="v3_1f4a5_bo1" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#FF7A14"/>
+      <stop offset="65%" stop-color="#F22C12"/>
+      <stop offset="100%" stop-color="#B80C08"/>
+    </radialGradient>
+    <radialGradient id="v3_1f4a5_bo2" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#FFF258"/>
+      <stop offset="100%" stop-color="#FF9608"/>
+    </radialGradient>
+    <filter id="v3_1f4a5_sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="0.7" stdDeviation="0.55" flood-color="#8C1004" flood-opacity="0.32"/>
+    </filter></defs>
+  <g filter="url(#v3_1f4a5_sh)">
+    <polygon points="18.0,2.2 21.4,11.6 30.2,4.4 25.0,14.4 34.4,15.6 25.6,19.8 33.4,29.6 22.8,24.4 21.6,34.4 17.6,25.2 10.6,33.6 12.6,23.2 2.4,26.6 10.2,18.8 2.2,13.6 11.8,14.0 8.6,4.2 15.8,11.4" fill="url(#v3_1f4a5_bo1)"/>
+    <polygon points="18.0,7.2 20.4,13.8 26.8,9.0 23.0,15.6 29.6,16.8 23.6,19.8 28.4,25.8 21.6,22.4 20.4,29.0 17.6,22.8 13.0,28.4 14.4,21.6 7.8,23.6 12.8,18.8 7.8,15.2 14.0,15.4 12.0,8.8 16.8,13.6" fill="url(#v3_1f4a5_bo2)"/>
+    <polygon points="18.0,12.2 19.6,16.0 23.2,14.0 21.0,17.4 24.4,19.0 20.6,20.0 21.8,23.8 18.2,21.0 15.0,23.8 16.0,19.8 12.2,18.8 15.6,17.2 14.2,13.6 17.2,16.0" fill="#FFFFFF"/>
+  </g>
+</svg>

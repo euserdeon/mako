@@ -8,8 +8,9 @@ use std::thread::JoinHandle;
 
 use shell_ipc::{
     ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, SettingsMessage,
-    decode_line, default_activity_pipe_name, default_calendar_pipe_name, default_desktop_pipe_name,
-    default_dock_pipe_name, default_pipe_name, default_settings_pipe_name, encode_line,
+    SpaceMessage, decode_line, default_activity_pipe_name, default_calendar_pipe_name,
+    default_desktop_pipe_name, default_dock_pipe_name, default_pipe_name, default_settings_pipe_name,
+    default_space_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, WAIT_OBJECT_0,
@@ -280,6 +281,27 @@ impl DesktopIpcServer {
                 hear(message);
             }
         })?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-space-<user>` for Mako Space.
+pub struct SpaceIpcServer {
+    _server: PipeServer,
+}
+
+impl SpaceIpcServer {
+    pub fn start(tx: Sender<SpaceMessage>, wake: AppWakeHandle) -> Option<Self> {
+        let server = PipeServer::start(
+            "mako-space-ipc",
+            default_space_pipe_name(),
+            move |line, _| {
+                if let Ok(msg) = decode_line::<SpaceMessage>(line) {
+                    let _ = tx.send(msg);
+                    wake.wake();
+                }
+            },
+        )?;
         Some(Self { _server: server })
     }
 }

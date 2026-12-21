@@ -316,6 +316,22 @@ impl AppWindowConfig {
         }
     }
 
+    /// Preset for Mako Space (`MakoSpaceWindow`).
+    pub(crate) fn space(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoSpaceWindow".to_string(),
+            title: "Mako Space".to_string(),
+            initial_rect: rect,
+            min_size: (820, 540),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: false,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+
     /// Preset for Activity Monitor (`MakoActivityWindow`).
     pub(crate) fn activity(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
         Self {

@@ -19,6 +19,7 @@ desktop-ui.workspace = true
 finder-core.workspace = true
 finder-render.workspace = true
 finder-ui.workspace = true
+space-core.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
 # Sonari's pages: the WebView2 runtime Windows keeps up to date. Its bindings are made with an

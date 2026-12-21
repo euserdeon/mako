@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="v2_197a_rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFBB0A"/>
+      <stop offset="40%" stop-color="#FFA000"/>
+      <stop offset="82%" stop-color="#EB7E00"/>
+      <stop offset="100%" stop-color="#C85D00"/>
+    </linearGradient>
+
+    <radialGradient id="v2_197a_body" cx="50%" cy="38%" r="64%" fx="50%" fy="20%">
+      <stop offset="0%" stop-color="#FFFDB8"/>
+      <stop offset="30%" stop-color="#FFEF6B"/>
+      <stop offset="64%" stop-color="#FFD428"/>
+      <stop offset="88%" stop-color="#FFA60C"/>
+      <stop offset="100%" stop-color="#EB8100"/>
+    </radialGradient>
+
+    <linearGradient id="v2_197a_dome" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFDC" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#FFF7A8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFF078" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="v2_197a_carve" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#703802"/>
+      <stop offset="48%" stop-color="#965205"/>
+      <stop offset="100%" stop-color="#B0680B"/>
+    </linearGradient>
+
+    <!-- Pearl-silver lower eye rim -->
+    <linearGradient id="v2_197a_rimEye" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#737B87"/>
+      <stop offset="48%" stop-color="#C8D0DC"/>
+      <stop offset="100%" stop-color="#F2F5FA"/>
+    </linearGradient>
+
+    <!-- Deep glossy jet-black orb iris -->
+    <radialGradient id="v2_197a_orb" cx="46%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#0A0C10"/>
+      <stop offset="65%" stop-color="#11141B"/>
+      <stop offset="100%" stop-color="#272D38"/>
+    </radialGradient>
+
+    <!-- Subtle silvery-glass lower reflection inside orb -->
+    <radialGradient id="v2_197a_orbRefl" cx="50%" cy="94%" r="54%">
+      <stop offset="0%" stop-color="#B8C4D4" stop-opacity="0.52"/>
+      <stop offset="58%" stop-color="#7C8799" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#7C8799" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="v2_197a_soft" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="0.55"/>
+    </filter>
+
+    <filter id="v2_197a_recess" x="-20%" y="-20%" width="140%" height="140%">
+      <feOffset dx="0" dy="0.82" in="SourceAlpha" result="off"/>
+      <feGaussianBlur stdDeviation="0.45" in="off" result="blur"/>
+      <feComposite operator="out" in="SourceAlpha" in2="blur" result="inv"/>
+      <feFlood flood-color="#3A1700" flood-opacity="0.88" result="col"/>
+      <feComposite operator="in" in="col" in2="inv" result="inShad"/>
+      <feMerge>
+        <feMergeNode in="SourceGraphic"/>
+        <feMergeNode in="inShad"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="v2_197a_clipFace">
+      <circle cx="18" cy="18" r="17.2"/>
+    </clipPath>
+    <clipPath id="v2_197a_clipEL"><circle cx="11.6" cy="17.85" r="4.55"/></clipPath>
+    <clipPath id="v2_197a_clipER"><circle cx="24.4" cy="17.85" r="4.55"/></clipPath>
+  </defs>
+
+  <circle cx="18" cy="18" r="17.2" fill="url(#v2_197a_rim)"/>
+  <g clip-path="url(#v2_197a_clipFace)">
+    <circle cx="18" cy="17.65" r="15.85" fill="url(#v2_197a_body)" filter="url(#v2_197a_soft)"/>
+    <ellipse cx="18" cy="10.4" rx="13.9" ry="8.8" fill="url(#v2_197a_dome)"/>
+  </g>
+  <circle cx="18" cy="18" r="17.0" fill="none" stroke="#BA5800" stroke-opacity="0.22" stroke-width="0.4"/>
+
+  <!-- Carved worried eyebrows -->
+  <path d="M6.4 13.5c2.2-.35 4.2-1.55 5.65-3.6" fill="none" stroke="#FFF6B0" stroke-opacity="0.62" stroke-width="1.05" stroke-linecap="round"/>
+  <path d="M29.6 13.5c-2.2-.35-4.2-1.55-5.65-3.6" fill="none" stroke="#FFF6B0" stroke-opacity="0.62" stroke-width="1.05" stroke-linecap="round"/>
+  <g filter="url(#v2_197a_recess)">
+    <path d="M6.15 13.1c-.38-.02-.48-.42-.18-.72 1.85-1.15 3.7-2.2 5.2-3.95.32-.36.85-.2.9.25.06.58-.35 1.55-1.45 2.55-1.25 1.15-2.85 1.92-4.47 1.87z" fill="url(#v2_197a_carve)"/>
+    <path d="M29.85 13.1c.38-.02.48-.42.18-.72-1.85-1.15-3.7-2.2-5.2-3.95-.32-.36-.85-.2-.9.25-.06.58.35 1.55 1.45 2.55 1.25 1.15 2.85 1.92 4.47 1.87z" fill="url(#v2_197a_carve)"/>
+  </g>
+
+  <!-- Left glossy puppy orb eye -->
+  <circle cx="11.6" cy="18.35" r="5.1" fill="#C26400" fill-opacity="0.28"/>
+  <circle cx="11.6" cy="18.2" r="5.02" fill="url(#v2_197a_rimEye)"/>
+  <circle cx="11.6" cy="17.85" r="4.55" fill="url(#v2_197a_orb)"/>
+  <g clip-path="url(#v2_197a_clipEL)">
+    <ellipse cx="11.6" cy="21.5" rx="4.4" ry="2.6" fill="url(#v2_197a_orbRefl)"/>
+    <!-- Big soft glossy upper-left reflection -->
+    <ellipse cx="10.2" cy="16.0" rx="2.65" ry="2.05" fill="#FFFFFF" fill-opacity="0.96" transform="rotate(-38 10.2 16.0)"/>
+    <!-- Crisp secondary lower-right sparkle -->
+    <ellipse cx="13.55" cy="19.4" rx="1.05" ry="0.82" fill="#FFFFFF" fill-opacity="0.95" transform="rotate(-30 13.55 19.4)"/>
+    <!-- Soft subtle upper dome glaze -->
+    <ellipse cx="12.4" cy="15.0" rx="3.4" ry="1.8" fill="#FFFFFF" fill-opacity="0.14"/>
+  </g>
+  <circle cx="11.6" cy="18.2" r="5.0" fill="none" stroke="#8C4A05" stroke-opacity="0.32" stroke-width="0.36"/>
+
+  <!-- Right glossy puppy orb eye -->
+  <circle cx="24.4" cy="18.35" r="5.1" fill="#C26400" fill-opacity="0.28"/>
+  <circle cx="24.4" cy="18.2" r="5.02" fill="url(#v2_197a_rimEye)"/>
+  <circle cx="24.4" cy="17.85" r="4.55" fill="url(#v2_197a_orb)"/>
+  <g clip-path="url(#v2_197a_clipER)">
+    <ellipse cx="24.4" cy="21.5" rx="4.4" ry="2.6" fill="url(#v2_197a_orbRefl)"/>
+    <ellipse cx="23.0" cy="16.0" rx="2.65" ry="2.05" fill="#FFFFFF" fill-opacity="0.96" transform="rotate(-38 23.0 16.0)"/>
+    <ellipse cx="26.35" cy="19.4" rx="1.05" ry="0.82" fill="#FFFFFF" fill-opacity="0.95" transform="rotate(-30 26.35 19.4)"/>
+    <ellipse cx="25.2" cy="15.0" rx="3.4" ry="1.8" fill="#FFFFFF" fill-opacity="0.14"/>
+  </g>
+  <circle cx="24.4" cy="18.2" r="5.0" fill="none" stroke="#8C4A05" stroke-opacity="0.32" stroke-width="0.36"/>
+
+  <!-- Carved small tender pout -->
+  <path d="M15.4 29.05c.85-.48 1.72-.72 2.6-.72s1.75.24 2.6.72" fill="none" stroke="#FFF4A6" stroke-opacity="0.65" stroke-width="0.95" stroke-linecap="round"/>
+  <g filter="url(#v2_197a_recess)">
+    <path d="M15.45 28.8c-.45.12-.78-.28-.62-.78.38-1.1 1.65-1.78 3.17-1.78s2.79.68 3.17 1.78c.16.5-.17.9-.62.78-.82-.22-1.65-.42-2.55-.42s-1.73.2-2.55.42z" fill="url(#v2_197a_carve)"/>
+  </g>
+</svg>

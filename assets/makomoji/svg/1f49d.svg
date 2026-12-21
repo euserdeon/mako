@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <radialGradient id="v3_1f49d_h_g" cx="46%" cy="32%" r="68%" fx="42%" fy="20%">
+      <stop offset="0%" stop-color="#FFA8E6"/>
+      <stop offset="36%" stop-color="#FF46B8"/>
+      <stop offset="76%" stop-color="#DC1288"/>
+      <stop offset="100%" stop-color="#9C065E"/>
+    </radialGradient>
+    <linearGradient id="v3_1f49d_h_hi" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFEBF8" stop-opacity="0.82"/>
+      <stop offset="65%" stop-color="#FFEBF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFEBF8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="v3_1f49d_h_sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="0.85" stdDeviation="0.75" flood-color="#9C065E" flood-opacity="0.34"/>
+    </filter>
+    <clipPath id="v3_1f49d_h_cl"><path d="M 18.0 32.4 C 17.2 31.8 3.2 22.8 3.2 12.6 C 3.2 6.8 7.6 3.6 12.2 3.6 C 15.2 3.6 17.2 5.4 18.0 7.4 C 18.8 5.4 20.8 3.6 23.8 3.6 C 28.4 3.6 32.8 6.8 32.8 12.6 C 32.8 22.8 18.8 31.8 18.0 32.4 Z"/></clipPath>
+    <linearGradient id="v3_1f49d_rib" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF58A"/>
+      <stop offset="48%" stop-color="#FFD018"/>
+      <stop offset="100%" stop-color="#D98200"/>
+    </linearGradient>
+    <filter id="v3_1f49d_rsh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="0.7" stdDeviation="0.55" flood-color="#7A1838" flood-opacity="0.38"/>
+    </filter></defs>
+  <g filter="url(#v3_1f49d_h_sh)">
+    <path d="M 18.0 32.4 C 17.2 31.8 3.2 22.8 3.2 12.6 C 3.2 6.8 7.6 3.6 12.2 3.6 C 15.2 3.6 17.2 5.4 18.0 7.4 C 18.8 5.4 20.8 3.6 23.8 3.6 C 28.4 3.6 32.8 6.8 32.8 12.6 C 32.8 22.8 18.8 31.8 18.0 32.4 Z" fill="url(#v3_1f49d_h_g)"/>
+    <ellipse cx="11.4" cy="9.4" rx="5.2" ry="3.4" fill="url(#v3_1f49d_h_hi)" transform="rotate(-18 11.4 9.4)"/>
+    <ellipse cx="24.6" cy="9.4" rx="5.2" ry="3.4" fill="url(#v3_1f49d_h_hi)" transform="rotate(18 24.6 9.4)"/>
+    <g clip-path="url(#v3_1f49d_h_cl)"><rect x="1" y="13.2" width="34" height="5.4" fill="url(#v3_1f49d_rib)"/><line x1="2" y1="14.2" x2="34" y2="14.2" stroke="#FFFFD4" stroke-opacity="0.75" stroke-width="0.65"/></g>
+    <path d="M 18.0 32.4 C 17.2 31.8 3.2 22.8 3.2 12.6 C 3.2 6.8 7.6 3.6 12.2 3.6 C 15.2 3.6 17.2 5.4 18.0 7.4 C 18.8 5.4 20.8 3.6 23.8 3.6 C 28.4 3.6 32.8 6.8 32.8 12.6 C 32.8 22.8 18.8 31.8 18.0 32.4 Z" fill="none" stroke="#9C065E" stroke-opacity="0.38" stroke-width="0.55"/>
+  </g>
+  <g filter="url(#v3_1f49d_rsh)">
+    <path d="M 10.6 16.0 L 4.4 24.6 L 8.2 24.2 L 12.2 17.6 Z" fill="url(#v3_1f49d_rib)" stroke="#B86B00" stroke-width="0.35"/>
+    <path d="M 12.4 16.0 L 17.6 25.0 L 13.8 24.6 L 10.8 17.6 Z" fill="url(#v3_1f49d_rib)" stroke="#B86B00" stroke-width="0.35"/>
+    <path d="M 11.4 15.6 C 6.2 10.0 2.0 13.4 3.2 17.6 C 4.2 21.0 9.0 18.8 11.4 16.6 Z" fill="url(#v3_1f49d_rib)" stroke="#B86B00" stroke-width="0.35"/>
+    <path d="M 11.8 15.6 C 17.0 10.0 21.2 13.4 20.0 17.6 C 19.0 21.0 14.2 18.8 11.8 16.6 Z" fill="url(#v3_1f49d_rib)" stroke="#B86B00" stroke-width="0.35"/>
+    <ellipse cx="11.6" cy="16.0" rx="2.3" ry="2.6" fill="url(#v3_1f49d_rib)" stroke="#B86B00" stroke-width="0.4"/>
+  </g>
+</svg>

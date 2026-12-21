@@ -115,6 +115,16 @@ pub enum SettingsMessage {
     AppearanceChanged { appearance: Appearance },
 }
 
+/// Messages sent to the Space app (`\\.\pipe\mako-space-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SpaceMessage {
+    /// Bring the existing Mako Space window forward (single instance).
+    Focus,
+    /// The shell's appearance changed (theme, accent, glass, language).
+    AppearanceChanged { appearance: Appearance },
+}
+
 /// Messages sent to the Calendar app (`\\.\pipe\mako-calendar-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -243,6 +253,12 @@ pub fn settings_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-settings-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-space-<user>`.
+pub fn space_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-space-{suffix}")
+}
+
 /// Builds the per-user Windows named pipe path `\\.\pipe\mako-calendar-<user>`.
 pub fn calendar_pipe_name_for_user(username: &str) -> String {
     let suffix = sanitize_username(username);
@@ -281,6 +297,11 @@ pub fn default_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-settings-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_settings_pipe_name() -> String {
     settings_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-space-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_space_pipe_name() -> String {
+    space_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-calendar-<current_user>` using `USERNAME` / `USER` env vars.
@@ -390,6 +411,26 @@ pub fn send_desktop_message(pipe_path: &str, msg: &DesktopMessage) -> Result<(),
 
 /// Writes one newline-delimited JSON message to a listening pipe.
 fn send_line<T: Serialize>(pipe_path: &str, msg: &T) -> Result<(), IpcError> {
+    let payload = encode_line(msg)?;
+    let mut stream = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_path)
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })?;
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })
+}
+
+/// Sends a one-way `SpaceMessage` to `mako-space.exe`.
+pub fn send_space_message(pipe_path: &str, msg: &SpaceMessage) -> Result<(), IpcError> {
     let payload = encode_line(msg)?;
     let mut stream = OpenOptions::new()
         .read(true)

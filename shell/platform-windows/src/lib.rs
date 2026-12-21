@@ -19,6 +19,8 @@ mod calendar;
 #[cfg(windows)]
 mod sonari;
 #[cfg(windows)]
+mod space;
+#[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -289,6 +291,8 @@ pub use switcher::{SwitcherAction, WindowSwitcherService};
 pub use system_shortcuts::{
     ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
 };
+#[cfg(windows)]
+pub use space::run_space_app;
 #[cfg(windows)]
 pub use system_status::{
     CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,

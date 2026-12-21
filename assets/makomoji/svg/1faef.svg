@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <radialGradient id="v3_1faef_fc" cx="44%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="56%" stop-color="#EDF2F7"/>
+      <stop offset="86%" stop-color="#BCC7D6"/>
+      <stop offset="100%" stop-color="#8A99AE"/>
+    </radialGradient>
+    <linearGradient id="v3_1faef_ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF5238"/>
+      <stop offset="55%" stop-color="#E61E14"/>
+      <stop offset="100%" stop-color="#9E0A06"/>
+    </linearGradient>
+    <radialGradient id="v3_1faef_star" cx="44%" cy="36%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="42%" stop-color="#FFF268"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </radialGradient>
+    <filter id="v3_1faef_sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="0.7" stdDeviation="0.6" flood-color="#475569" flood-opacity="0.36"/>
+    </filter></defs>
+  <g filter="url(#v3_1faef_sh)">
+    <!-- Back halves of two crisscrossing red elliptical brawl rings -->
+    <ellipse cx="18" cy="18" rx="15.8" ry="5.4" fill="none" stroke="url(#v3_1faef_ring)" stroke-width="1.55" transform="rotate(-28 18 18)"/>
+    <ellipse cx="18" cy="18" rx="15.8" ry="5.4" fill="none" stroke="url(#v3_1faef_ring)" stroke-width="1.55" transform="rotate(24 18 18)"/>
+    <!-- Jagged orange comic impact bursts peeking out of cloud -->
+    <polygon points="22.8,10.0 27.6,3.4 25.8,11.6 29.4,10.2 26.2,13.6" fill="#FF5A24"/>
+    <polygon points="20.4,24.8 25.0,30.6 22.8,24.4 20.6,33.6 19.2,26.0" fill="#FF5A24"/>
+    <!-- Fluffy 3D grey-white brawl dust cloud -->
+    <circle cx="11.4" cy="15.4" r="6.4" fill="url(#v3_1faef_fc)"/>
+    <circle cx="24.2" cy="15.4" r="6.4" fill="url(#v3_1faef_fc)"/>
+    <circle cx="18.2" cy="11.8" r="6.6" fill="url(#v3_1faef_fc)"/>
+    <circle cx="11.2" cy="22.4" r="6.0" fill="url(#v3_1faef_fc)"/>
+    <circle cx="23.8" cy="22.4" r="6.2" fill="url(#v3_1faef_fc)"/>
+    <circle cx="17.8" cy="24.4" r="6.4" fill="url(#v3_1faef_fc)"/>
+    <circle cx="17.8" cy="18.2" r="7.2" fill="#FFFFFF" opacity="0.82"/>
+    <!-- Front arcs of crisscrossing red brawl rings -->
+    <path d="M 3.6 24.4 C 9.4 26.8 25.6 18.8 32.0 10.8" fill="none" stroke="url(#v3_1faef_ring)" stroke-width="1.65" stroke-linecap="round"/>
+    <path d="M 3.6 12.0 C 10.6 10.6 26.2 17.8 32.4 24.4" fill="none" stroke="url(#v3_1faef_ring)" stroke-width="1.65" stroke-linecap="round"/>
+    <!-- Golden cartoon stars -->
+    <polygon points="8.2,2.6 9.5,5.6 12.8,5.8 10.2,7.8 11.1,11.0 8.2,9.2 5.4,11.0 6.2,7.8 3.6,5.8 6.9,5.6" fill="url(#v3_1faef_star)" stroke="#D97706" stroke-width="0.35"/>
+    <polygon points="21.4,10.6 22.3,12.6 24.5,12.8 22.8,14.2 23.4,16.4 21.4,15.2 19.4,16.4 20.0,14.2 18.3,12.8 20.5,12.6" fill="#FF4D1C"/>
+    <polygon points="14.2,22.8 15.1,24.8 17.3,25.0 15.6,26.4 16.2,28.6 14.2,27.4 12.2,28.6 12.8,26.4 11.1,25.0 13.3,24.8" fill="url(#v3_1faef_star)"/>
+    <polygon points="30.0,26.6 30.8,28.4 32.8,28.6 31.3,29.8 31.8,31.6 30.0,30.6 28.2,31.6 28.7,29.8 27.2,28.6 29.2,28.4" fill="url(#v3_1faef_star)"/>
+  </g>
+</svg>

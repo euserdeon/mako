@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="v3_1f49f_sq" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C87CFF"/>
+      <stop offset="48%" stop-color="#983CE8"/>
+      <stop offset="100%" stop-color="#6B18B8"/>
+    </linearGradient>
+    <linearGradient id="v3_1f49f_gl" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="v3_1f49f_sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="0.8" stdDeviation="0.65" flood-color="#4A0A82" flood-opacity="0.34"/>
+    </filter></defs>
+  <g filter="url(#v3_1f49f_sh)">
+    <rect x="2.6" y="2.6" width="30.8" height="30.8" rx="6.8" fill="url(#v3_1f49f_sq)" stroke="#5A129E" stroke-opacity="0.42" stroke-width="0.6"/>
+    <rect x="4.0" y="3.8" width="28.0" height="12.5" rx="5.2" fill="url(#v3_1f49f_gl)"/>
+    <path d="M 18.0 32.4 C 17.2 31.8 3.2 22.8 3.2 12.6 C 3.2 6.8 7.6 3.6 12.2 3.6 C 15.2 3.6 17.2 5.4 18.0 7.4 C 18.8 5.4 20.8 3.6 23.8 3.6 C 28.4 3.6 32.8 6.8 32.8 12.6 C 32.8 22.8 18.8 31.8 18.0 32.4 Z" fill="#FFFFFF" transform="translate(6.6, 7.6) scale(0.63)"/>
+  </g>
+</svg>

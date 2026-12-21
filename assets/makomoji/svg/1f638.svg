@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+<defs>
+    
+    <filter id="v3_1f638_rc" x="-20%" y="-20%" width="140%" height="140%">
+      <feOffset dx="0" dy="0.7" in="SourceAlpha" result="o"/>
+      <feGaussianBlur stdDeviation="0.4" in="o" result="bl"/>
+      <feComposite operator="out" in="SourceAlpha" in2="bl" result="i"/>
+      <feFlood flood-color="#2A1100" flood-opacity="0.75" result="cl"/>
+      <feComposite operator="in" in="cl" in2="i" result="is"/>
+      <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="is"/></feMerge>
+    </filter>
+    
+    <filter id="v3_1f638_sh" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="0.5" stdDeviation="0.8" flood-color="#3A1A00" flood-opacity="0.22"/>
+    </filter>
+    <radialGradient id="v3_1f638_fur" cx="50%" cy="32%" r="64%" fx="50%" fy="26%">
+      <stop offset="0%" stop-color="#FFF5A6"/>
+      <stop offset="32%" stop-color="#FFE258"/>
+      <stop offset="68%" stop-color="#F7BC2E"/>
+      <stop offset="88%" stop-color="#DE9516"/>
+      <stop offset="100%" stop-color="#B87108"/>
+    </radialGradient>
+    <radialGradient id="v3_1f638_hi" cx="50%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#FFFFE8" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#FFF5B0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFF5B0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="v3_1f638_chin" cx="50%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#FFF2B8" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#FFF2B8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v3_1f638_ear" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8C438"/>
+      <stop offset="100%" stop-color="#BD7912"/>
+    </linearGradient>
+    <linearGradient id="v3_1f638_ear_in" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#B9781A"/>
+      <stop offset="65%" stop-color="#8C530A"/>
+      <stop offset="100%" stop-color="#6B3D06"/>
+    </linearGradient>
+    <radialGradient id="v3_1f638_nose" cx="42%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#9B7562"/>
+      <stop offset="55%" stop-color="#6E4E3D"/>
+      <stop offset="100%" stop-color="#3E281C"/>
+    </radialGradient>
+    <radialGradient id="v3_1f638_blush" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF5E3A" stop-opacity="0.52"/>
+      <stop offset="60%" stop-color="#FF784E" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FF784E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v3_1f638_tooth" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="78%" stop-color="#EFECE4"/>
+      <stop offset="100%" stop-color="#CFC8BA"/>
+    </linearGradient>
+    <radialGradient id="v3_1f638_eye_gl" cx="38%" cy="28%" r="68%">
+      <stop offset="0%" stop-color="#4A3F38"/>
+      <stop offset="48%" stop-color="#1A130F"/>
+      <stop offset="100%" stop-color="#0A0705"/>
+    </radialGradient>
+    <linearGradient id="v3_1f638_paw" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFE169"/>
+      <stop offset="58%" stop-color="#E8A925"/>
+      <stop offset="100%" stop-color="#BA7810"/>
+    </linearGradient>
+    </defs>
+
+    <!-- Sculpted pointed cat ears -->
+    <g filter="url(#v3_1f638_sh)">
+      <path d="M 6.0 16.5 C 5.2 10.5 5.4 5.2 6.8 4.4 C 8.2 3.6 13.0 6.8 15.8 9.2 Z" fill="url(#v3_1f638_ear)"/>
+      <path d="M 7.1 14.5 C 6.6 10.5 6.8 6.9 7.6 6.4 C 8.4 5.9 11.4 7.9 13.3 9.7 Z" fill="url(#v3_1f638_ear_in)" opacity="0.88"/>
+      <path d="M 30.0 16.5 C 30.8 10.5 30.6 5.2 29.2 4.4 C 27.8 3.6 23.0 6.8 20.2 9.2 Z" fill="url(#v3_1f638_ear)"/>
+      <path d="M 28.9 14.5 C 29.4 10.5 29.2 6.9 28.4 6.4 C 27.6 5.9 24.6 7.9 22.7 9.7 Z" fill="url(#v3_1f638_ear_in)" opacity="0.88"/>
+    </g>
+    <!-- Soft rounded cat head with characteristic tapered chin -->
+    <path d="M 18.0 7.6
+             C 26.8 7.6 32.0 13.4 32.0 20.8
+             C 32.0 27.2 26.2 31.8 18.0 34.4
+             C 9.8 31.8 4.0 27.2 4.0 20.8
+             C 4.0 13.4 9.2 7.6 18.0 7.6 Z"
+          fill="url(#v3_1f638_fur)"/>
+    <!-- Soft forehead satin sheen & lower chin bounce -->
+    <ellipse cx="18" cy="14.5" rx="10.8" ry="6.2" fill="url(#v3_1f638_hi)"/>
+    <ellipse cx="18" cy="30.2" rx="7.2" ry="3.2" fill="url(#v3_1f638_chin)"/>
+    
+    <g filter="url(#v3_1f638_rc)">
+      <path d="M 9.6 17.6 C 10.2 13.2 14.6 13.2 15.2 17.6 C 14.0 16.2 10.8 16.2 9.6 17.6 Z" fill="#18120E"/>
+      <path d="M 20.8 17.6 C 21.4 13.2 25.8 13.2 26.4 17.6 C 25.2 16.2 22.0 16.2 20.8 17.6 Z" fill="#18120E"/>
+    </g>
+    
+    <path d="M 8.8 24.20 Q 18 26.60 27.2 24.20
+             C 25.8 30.50 22.3 31.80 18 31.80
+             C 13.7 31.80 10.2 30.50 8.8 24.20 Z"
+          fill="#201611"/>
+    <path d="M 10.0 25.00 Q 18 27.10 26.0 25.00
+             C 24.6 29.70 21.6 30.80 18 30.80
+             C 14.4 30.80 11.4 29.70 10.0 25.00 Z"
+          fill="#3B271E"/>
+    
+        <path d="M 10.6 24.80 Q 18 26.50 25.4 24.80
+                 L 24.4 27.90 L 23.1 26.30
+                 Q 18 27.30 12.9 26.30
+                 L 11.6 27.90 Z" fill="url(#v3_1f638_tooth)"/>
+        
+    <path d="M 11.5 31.00 Q 18 32.60 24.5 31.00" fill="none" stroke="#FFF2A8" stroke-width="0.65" stroke-linecap="round" opacity="0.55"/>
+    
+    <g fill="none" stroke="#362619" stroke-linecap="round">
+      <path d="M 11.2 20.9 Q 6.4 19.6 2.1 21.0" stroke-width="0.62" opacity="0.72"/>
+      <path d="M 11.0 21.8 Q 6.2 21.0 1.4 22.8" stroke-width="0.68" opacity="0.82"/>
+      <path d="M 11.1 22.8 Q 6.4 22.5 2.0 24.7" stroke-width="0.58" opacity="0.68"/>
+      <path d="M 24.8 20.9 Q 29.6 19.6 33.9 21.0" stroke-width="0.62" opacity="0.72"/>
+      <path d="M 25.0 21.8 Q 29.8 21.0 34.6 22.8" stroke-width="0.68" opacity="0.82"/>
+      <path d="M 24.9 22.8 Q 29.6 22.5 34.0 24.7" stroke-width="0.58" opacity="0.68"/>
+    </g>
+    
+    <g filter="url(#v3_1f638_sh)">
+      <path d="M 15.8 19.9 C 15.8 18.8 20.2 18.8 20.2 19.9 C 20.2 21.1 18.8 22.3 18.0 22.3 C 17.2 22.3 15.8 21.1 15.8 19.9 Z" fill="url(#v3_1f638_nose)"/>
+      <ellipse cx="17.5" cy="19.65" rx="1.25" ry="0.55" fill="#D4B8A8" opacity="0.45"/>
+    </g>
+    
+</svg>
