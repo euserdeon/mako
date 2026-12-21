@@ -50,8 +50,7 @@ fn open_external_url(url: &str) {
 }
 
 fn ctrl_held() -> bool {
-    // SAFETY: Reads this thread's keyboard state.
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 }
+    crate::app_window::current_modifiers().ctrl
 }
 
 impl SonariApp {
@@ -979,6 +978,8 @@ impl AppWindowHandler for SonariApp {
         standard_chrome_hit_test(
             self.width as f32,
             self.height as f32,
+            self.scale,
+            true,
             self.maximized,
             x,
             y,
@@ -1217,7 +1218,10 @@ impl AppWindowHandler for SonariApp {
                 window.request_close();
                 return;
             }
-            AppWindowEvent::WallpaperChanged | AppWindowEvent::ExternalDrop(_) => {}
+            AppWindowEvent::WallpaperChanged
+            | AppWindowEvent::ExternalDrop(_)
+            | AppWindowEvent::KeyUp { .. }
+            | AppWindowEvent::SystemMotionChanged(_) => {}
         }
         self.paint(window);
     }

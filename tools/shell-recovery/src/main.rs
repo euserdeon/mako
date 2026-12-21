@@ -48,7 +48,7 @@ fn main() {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetPropW, GetWindowRect,
-        HWND_MESSAGE, LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
+        LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
         SetWindowLongPtrW,
         SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,

@@ -35,7 +35,7 @@ use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::PillMotion;
 use mako_ui::widgets::toolbar::{
     SegmentFace, ToolbarSegment, draw_toolbar_button, draw_toolbar_glyph, draw_toolbar_segmented,
-    toolbar_ink, well_of,
+    toolbar_ink,
 };
 use shell_core::calendar::alerts::ALARM_SOUNDS;
 

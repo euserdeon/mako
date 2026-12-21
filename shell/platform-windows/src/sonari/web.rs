@@ -38,7 +38,6 @@ use shell_core::sonari::settings::{
 };
 use windows::UI::Composition::ContainerVisual;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_core_wv::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use windows_wv::Win32::Foundation::{HWND as WvHwnd, POINT as WvPoint, RECT as WvRect};
 
@@ -652,13 +651,7 @@ fn read_bool(get: impl FnOnce(&mut BOOL) -> windows_core_wv::Result<()>) -> bool
 }
 
 fn modifiers_now() -> WinModifiers {
-    // SAFETY: Reads this thread's keyboard state.
-    let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
-    WinModifiers {
-        ctrl: down(VK_CONTROL.0),
-        shift: down(VK_SHIFT.0),
-        alt: down(VK_MENU.0),
-    }
+    crate::app_window::current_modifiers()
 }
 
 impl Web {

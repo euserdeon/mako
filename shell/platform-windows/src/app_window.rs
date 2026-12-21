@@ -1109,7 +1109,7 @@ struct DynLoopContext<'a> {
     handler: &'a mut dyn AppWindowHandler,
 }
 
-fn current_modifiers() -> WinModifiers {
+pub(crate) fn current_modifiers() -> WinModifiers {
     // SAFETY: `GetKeyState` is a pure read-only Win32 keyboard query.
     unsafe {
         WinModifiers {

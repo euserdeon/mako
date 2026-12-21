@@ -1604,7 +1604,7 @@ impl Strips {
                 return;
             }
             // SAFETY: Ensure the final move lands before removing alpha=0.
-            let _ = unsafe { DwmFlush() };
+            let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
             final_rect = Some(ScreenRect::new(target_x, rect.y, rect.width, rect.height));
         }
         let cloaked = self.cloaked_popups.swap_remove(pos);

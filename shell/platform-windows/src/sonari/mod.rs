@@ -2114,19 +2114,13 @@ impl SonariApp {
                     }
                 }
                 Note::Popup(popup) => {
-                    let held = |key: u16| {
-                        // SAFETY: Reads this thread's keyboard state.
-                        let state = unsafe {
-                            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key as i32)
-                        };
-                        state < 0
-                    };
+                    let mods = crate::app_window::current_modifiers();
                     // A Ctrl-click opens behind, unless asked otherwise; other new windows
                     // come forward.
                     let behind = popup.user
-                        && held(0x11)
+                        && mods.ctrl
                         && self.settings().ctrl_click_opens_tab
-                        && !held(0x10)
+                        && !mods.shift
                         && !self.settings().new_tab_comes_forward;
                     let id = self.tabs.open(&popup.url, !behind);
                     self.web.open_popup(id, popup);
