@@ -568,18 +568,15 @@ impl LauncherPanel {
 
     /// The scroll bar beside a page longer than its view.
     pub(super) fn draw_scroll_bar(&self, c: &mut PanelCanvas<'_>) {
-        let s = self.scale;
         let end = self.scroll_end();
         if end <= 0.0 {
             return;
         }
         let view = self.view_rect();
-        let track = view.h - 8.0 * s;
-        let size = (view.h / (view.h + end) * track).max(28.0 * s);
-        let gone = (self.scroll.value / end).clamp(0.0, 1.0);
-        let y = view.y + 4.0 * s + (track - size) * gone;
-        let bar = UiRect::new(view.right() + 8.0 * s, y, 4.0 * s, size);
-        c.fill_rounded_rect(bar, 2.0 * s, c.text_rgb(), 0.28);
+        // `overlay_scrollbar_thumb` hugs `viewport.right() - 4dp - 3dp`, so widening `view` by
+        // 15dp places the 4dp thumb at `view.right() + 8dp` inside the page gutter.
+        let gutter = UiRect::new(view.x, view.y, view.w + 15.0 * self.scale, view.h);
+        c.draw_overlay_scrollbar(gutter, self.scroll.value, end, 0.72);
     }
 
     /// Draws the cells of `grid` in view, scrolled, cut where the view ends.

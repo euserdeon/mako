@@ -68,6 +68,25 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
+/// Opens Windows Explorer with `path` selected.
+pub(crate) fn reveal_path_in_explorer(path: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    let args = to_wide_null(&format!("/select,\"{}\"", path.to_string_lossy()));
+    // SAFETY: `args` stays alive across synchronous `ShellExecuteW`.
+    let _ = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
 use crate::icons::{downscale_area_premul, hicon_to_bitmap, trim_jumbo_padding_if_needed};
 use crate::tracker::to_wide_null;
 
@@ -633,18 +652,7 @@ impl FilesystemPort for Win32Filesystem {
     }
 
     fn reveal_in_os_explorer(&self, path: &Path) -> Result<(), PortError> {
-        let args = to_wide_null(&format!("/select,\"{}\"", path.to_string_lossy()));
-        // SAFETY: `args` stays alive across synchronous `ShellExecuteW`.
-        let _ = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
+        reveal_path_in_explorer(path);
         Ok(())
     }
 

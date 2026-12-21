@@ -1991,3 +1991,52 @@ fn plan_meeting(panel: &mut LauncherPanel, today: Date) {
     let (calendar, runtime) = (panel.calendar.clone(), panel.runtime.clone());
     panel.side.look_ahead(&calendar, &runtime, panel.now);
 }
+
+#[test]
+fn right_click_on_app_and_file_opens_localized_context_menu() {
+    let mut p = panel();
+    let app_r = p.rect_of(Control::App(0)).expect("app tile exists");
+    match p.on_right_click(app_r.cx(), app_r.cy()) {
+        PanelAction::ContextMenu { entries, .. } => {
+            let ids: Vec<u32> = entries
+                .iter()
+                .filter_map(|e| match e {
+                    GlassMenuEntry::Item { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                vec![
+                    LAUNCHER_CTX_OPEN,
+                    LAUNCHER_CTX_OPEN_IN_FINDER,
+                    LAUNCHER_CTX_COPY_PATH,
+                    LAUNCHER_CTX_REVEAL_EXPLORER,
+                ]
+            );
+        }
+        _ => panic!("right-clicking an app tile must open a context menu"),
+    }
+    assert!(matches!(
+        p.on_context_menu(LAUNCHER_CTX_OPEN_IN_FINDER),
+        PanelAction::Close(PanelOutcome::OpenFinderFolder(ref dir)) if dir == r"C:\Apps"
+    ));
+
+    // Copy Path keeps the launcher open.
+    assert!(matches!(
+        p.on_right_click(app_r.cx(), app_r.cy()),
+        PanelAction::ContextMenu { .. }
+    ));
+    assert!(matches!(p.on_context_menu(LAUNCHER_CTX_COPY_PATH), PanelAction::None));
+
+    // Recent file context menu launches the file on Open.
+    let file_r = p.rect_of(Control::File(0)).expect("recent file exists");
+    assert!(matches!(
+        p.on_right_click(file_r.cx(), file_r.cy()),
+        PanelAction::ContextMenu { .. }
+    ));
+    assert!(matches!(
+        p.on_context_menu(LAUNCHER_CTX_OPEN),
+        PanelAction::Close(PanelOutcome::LaunchApp(ref target)) if target.starts_with(r"C:\Docs\")
+    ));
+}
