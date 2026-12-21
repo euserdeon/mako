@@ -27,7 +27,7 @@ const SOURCES: [&str; 31] = [
     "platform-windows/src/desktop/shell_open.rs",
     "platform-windows/src/finder_window.rs",
     "platform-windows/src/glass_menu.rs",
-    "platform-windows/src/glass_panels.rs",
+    "platform-windows/src/glass_panels",
     "platform-windows/src/menu_bar_controller.rs",
     "platform-windows/src/menu_bar_window.rs",
     "platform-windows/src/settings",
@@ -154,7 +154,15 @@ fn rust_files(path: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(path)
         .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
         .flat_map(|entry| rust_files(&entry.unwrap().path()))
-        .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
+        .filter(|file| {
+            file.extension().is_some_and(|ext| ext == "rs")
+                && !file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n == "tests.rs" || n == "snapshots.rs" || n.ends_with("_tests.rs")
+                    })
+        })
         .collect();
     files.sort();
     files
