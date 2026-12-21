@@ -29,7 +29,7 @@ webview2-com = "0.39"
 rusqlite = { version = "0.41", features = ["bundled"] }
 # Unpacks Chrome extension packages for Sonari, and tells which key signed one.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
+sha2 = "0.11"
 serde_json.workspace = true
 windows-wv = { package = "windows", version = "0.62", features = [
     "Win32_Foundation",
