@@ -339,17 +339,17 @@ fn spawn_open_settings_message(message: SettingsMessage) {
         });
 }
 
-/// Tells an open Settings window that the Dock changed the appearance itself. Fire and forget:
-/// with no Settings running there is nobody to tell.
+static SETTINGS_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+/// Tells an open Settings window that the Dock changed the appearance itself. Coalesces rapid
+/// changes onto a single latest-value worker (like Activity, Calendar, and Finder).
 pub fn spawn_notify_settings(appearance: Appearance) {
-    let _ = std::thread::Builder::new()
-        .name("mako-dock-settings".into())
-        .spawn(move || {
-            let _ = send_settings_message(
-                &default_settings_pipe_name(),
-                &SettingsMessage::AppearanceChanged { appearance },
-            );
-        });
+    tell_appearance(&SETTINGS_NOTE, "mako-dock-settings", appearance, |appearance| {
+        send_settings_message(
+            &default_settings_pipe_name(),
+            &SettingsMessage::AppearanceChanged { appearance },
+        )
+    });
 }
 
 /// Opens Mako Calendar: hands `message` to the running instance over its pipe (which brings

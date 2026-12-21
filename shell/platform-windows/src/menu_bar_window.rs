@@ -2111,6 +2111,21 @@ impl TopMenuBarHost {
         }
     }
 
+    /// Empty placeholder for secondary Docks that do not host the top menu bar (skips disk I/O).
+    pub fn empty() -> Self {
+        Self {
+            bars: Vec::new(),
+            clock_text: String::new(),
+            live_pill: None,
+            now_playing: None,
+            pinned_tray: Vec::new(),
+            calendar: CalendarData::default(),
+            runtime: Runtime::default(),
+            last_minute: (255, 255),
+            desktop_on: None,
+        }
+    }
+
     /// Reloads the cached Calendar + Runtime snapshot from disk (called on startup and when
     /// `FinderMessage::CalendarChanged` arrives, never on clock ticks).
     pub fn reload_calendar(&mut self) {

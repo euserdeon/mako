@@ -825,7 +825,11 @@ mod windows_app {
                 system_lang: Language::default(),
                 system_24h: false,
                 monitors: Vec::new(),
-                top_bar: TopMenuBarHost::new(),
+                top_bar: if matches!(role, DockRole::Main(_)) {
+                    TopMenuBarHost::new()
+                } else {
+                    TopMenuBarHost::empty()
+                },
                 battery: BatteryStatus::default(),
                 network: NetworkStatus::default(),
                 now_playing_media: MediaPlaybackState::default(),

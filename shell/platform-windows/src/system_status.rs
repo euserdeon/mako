@@ -3384,7 +3384,7 @@ pub struct SystemStatusWorker {
 impl SystemStatusWorker {
     pub fn spawn(
         notify_hwnd: HWND,
-        initial_hmon: isize,
+        _initial_hmon: isize,
         initial_lang: Language,
         initial_pinned: Vec<PinnedApp>,
     ) -> Self {
@@ -3394,7 +3394,8 @@ impl SystemStatusWorker {
                 stop: false,
                 refresh_basic: true,
                 refresh_network_scan: true,
-                refresh_control_center: Some((initial_hmon, initial_lang)),
+                // Deferred until Control Center actually opens (avoids eager WLAN/BT/DDC/CI/CoreAudio/SMTC load at boot).
+                refresh_control_center: None,
                 refresh_spotlight: Some((initial_pinned, initial_lang, None)),
             }),
             cv: Condvar::new(),
