@@ -64,7 +64,7 @@ impl Dress {
             let row = y * self.shift;
             self.lights[(row + x.min(self.shift - 1)) as usize] | 0xFF00_0000
         };
-        let own = self.buttons.min(width - wide);
+        let own = self.buttons.min((width - wide).max(0));
         let start = width - own;
         for (from, to, inset) in [(top, corner, corner), (corner, self.height, rim)] {
             if from >= to {
@@ -119,7 +119,13 @@ pub(crate) fn dress(
         dress.clone()
     };
     let (width, height) = ((crop.right - crop.left) as i32, (crop.bottom - crop.top) as i32);
-    if dress.height > height || dress.shift * 2 > width {
+    if dress.height > height
+        || dress.shift <= 0
+        || dress.shift * 2 > width
+        || dress.edge < 0
+        || dress.outline.rim < 0
+        || dress.outline.rim >= dress.height
+    {
         return;
     }
     let target: &ID3D11Resource = picture;
@@ -184,5 +190,21 @@ mod tests {
         let full = Dress { outline: Outline::new(0, false, 1.0), cut: 0, ..dress };
         let places: Vec<_> = full.patches(800).iter().map(|p| (p.x, p.y, p.width)).collect();
         assert_eq!(places, [(0, 0, 70), (662, 0, 138)]);
+    }
+
+    #[test]
+    fn narrow_window_never_produces_negative_button_patch() {
+        let dress = Dress {
+            height: 30,
+            shift: 70,
+            cut: 100,
+            edge: 4,
+            buttons: 138,
+            outline: Outline::new(1, true, 1.0),
+            lights: vec![0x11; 70 * 30],
+            ink: vec![0xFF00_0022; 30],
+        };
+        let patches = dress.patches(50);
+        assert!(patches.iter().all(|p| p.width > 0 && p.x >= 0 && p.x + p.width <= 50));
     }
 }
