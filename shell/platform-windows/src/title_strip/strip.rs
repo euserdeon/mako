@@ -1068,6 +1068,8 @@ impl Strip {
         if show && outdated {
             self.repaint();
             self.reflect(false);
+        } else if came_back && self.mirrors.is_empty() {
+            self.reflect(false);
         }
         let Some(Shape {
             height,
@@ -1084,6 +1086,8 @@ impl Strip {
         let moved_only = SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_NOSENDCHANGING;
         if !show {
             self.under = None;
+            self.mirrors.clear();
+            self.mirrored.clear();
         }
         let inside = self.is_covered_inside();
         // With no buttons there is nothing to cover.
@@ -1489,6 +1493,8 @@ impl Strip {
     pub fn hide(&mut self) {
         self.hidden = true;
         dress::take_off(self.target.0 as isize);
+        self.mirrors.clear();
+        self.mirrored.clear();
         self.hide_all();
     }
 

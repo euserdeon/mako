@@ -32,9 +32,10 @@ mod surface;
 mod under;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -525,6 +526,8 @@ struct Strips {
     known: Vec<Known>,
     /// Apps whose bar is left as it is, with the class of the window.
     alone: Vec<(AppExe, String)>,
+    /// Lazily started fixed pool that reads apps' title bars off this thread.
+    readers: Option<ReadPool>,
     /// To the thread that asks apps where their text cursor is, once one was asked.
     carets: Option<Sender<CaretOf>>,
     /// To the thread that asks them what is in their bar, and where the last press was.
@@ -583,6 +586,7 @@ impl Strips {
             lights: TrafficLightRasterCache::new(),
             known: known::load(MOST_KNOWN),
             alone: Vec::new(),
+            readers: None,
             carets: None,
             asks: None,
             cloaked_popups: Vec::new(),
@@ -758,7 +762,11 @@ impl Strips {
     }
 
     fn consider(&mut self, hwnd: HWND) {
-        if self.index(hwnd).is_some() || is_own_window(hwnd) || !is_app_window(hwnd) {
+        if self.index(hwnd).is_some()
+            || is_own_window(hwnd)
+            || !is_app_window(hwnd)
+            || is_cloaked(hwnd)
+        {
             return;
         }
         if !app_of(hwnd).is_some_and(|app| wants(&self.preferences, app)) {
@@ -1030,14 +1038,15 @@ impl Strips {
         let undress = !app_of(strip.target)
             .is_some_and(|app| self.draw_their_own.contains(&(app, class_name(strip.target))));
         let line = self.line.clone();
-        let spawned = std::thread::Builder::new()
-            .name("mako-title-read".into())
-            .spawn(move || {
-                let seen = wait_for(window(raw))
-                    .map(|busy| (look(window(raw), shift, scale, shown, undress), busy));
-                line.say(Word::Looked(raw, seen));
-            });
-        if spawned.is_err() {
+        let job = ReadJob {
+            raw,
+            shift,
+            scale,
+            shown,
+            undress,
+            line,
+        };
+        if !self.readers.get_or_insert_with(ReadPool::start).submit(job) {
             self.strips[index].reading = false;
         }
     }
@@ -1305,18 +1314,25 @@ impl Strips {
         let mut turned = Vec::new();
         for strip in &mut self.strips {
             let front = strip.in_front();
-            strip.keep_catching();
-            if strip.chrome.on_focus_changed(front) {
-                if strip.back() {
-                    strip.place();
-                    strip.reflect(false);
-                }
-                strip.show_kept_look();
-                strip.retarget();
-                turned.push(strip.target);
+            if !strip.hidden {
+                strip.keep_catching();
             }
-            strip.keep_reflected();
-            strip.stack(false);
+            if strip.chrome.on_focus_changed(front) {
+                let back_changed = strip.back();
+                if !strip.hidden {
+                    if back_changed {
+                        strip.place();
+                        strip.reflect(false);
+                    }
+                    strip.show_kept_look();
+                    strip.retarget();
+                    turned.push(strip.target);
+                }
+            }
+            if !strip.hidden {
+                strip.keep_reflected();
+                strip.stack(false);
+            }
             if strip.is_bare() && bare::came_back(strip.target) {
                 turned.push(strip.target);
             }
@@ -1736,10 +1752,129 @@ fn look_under_cover(looks: u32) -> Option<Duration> {
     (looks < MOST_COVERED_LOOKS).then(|| longer.min(COVERED_LOOK_LATE))
 }
 
+/// Fixed number of background title-bar reader threads (avoids spawning one OS thread per read).
+const READ_WORKERS: usize = 2;
+
+struct ReadJob {
+    raw: isize,
+    shift: i32,
+    scale: f32,
+    shown: Option<Shown>,
+    undress: bool,
+    line: Line,
+}
+
+#[derive(Default)]
+struct ReadQueue {
+    jobs: VecDeque<ReadJob>,
+    stop: bool,
+}
+
+impl ReadQueue {
+    /// Queues `job`, replacing any already-queued read for the same window so bursts coalesce.
+    fn push(&mut self, job: ReadJob) -> bool {
+        if self.stop {
+            return false;
+        }
+        if let Some(existing) = self.jobs.iter_mut().find(|queued| queued.raw == job.raw) {
+            *existing = job;
+        } else {
+            self.jobs.push_back(job);
+        }
+        true
+    }
+}
+
+struct ReadPool {
+    shared: Arc<(Mutex<ReadQueue>, Condvar)>,
+    alive: usize,
+}
+
+impl ReadPool {
+    fn start() -> Self {
+        let shared = Arc::new((Mutex::new(ReadQueue::default()), Condvar::new()));
+        let mut alive = 0;
+        for id in 0..READ_WORKERS {
+            let shared_bg = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("mako-title-read-{id}"))
+                .spawn(move || {
+                    let (lock, wake) = &*shared_bg;
+                    loop {
+                        let job = {
+                            let mut queue = match lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            while queue.jobs.is_empty() && !queue.stop {
+                                queue = match wake.wait(queue) {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                            }
+                            if queue.stop {
+                                break;
+                            }
+                            queue.jobs.pop_front()
+                        };
+                        let Some(job) = job else {
+                            continue;
+                        };
+                        let hwnd = window(job.raw);
+                        if !alive_or_wait_needed(hwnd) {
+                            job.line.say(Word::Looked(job.raw, None));
+                            continue;
+                        }
+                        let seen = wait_for(hwnd).map(|busy| {
+                            (look(hwnd, job.shift, job.scale, job.shown, job.undress), busy)
+                        });
+                        job.line.say(Word::Looked(job.raw, seen));
+                    }
+                });
+            if spawned.is_ok() {
+                alive += 1;
+            }
+        }
+        Self { shared, alive }
+    }
+
+    fn submit(&self, job: ReadJob) -> bool {
+        if self.alive == 0 {
+            return false;
+        }
+        let (lock, wake) = &*self.shared;
+        let Ok(mut queue) = lock.lock() else {
+            return false;
+        };
+        if !queue.push(job) {
+            return false;
+        }
+        wake.notify_one();
+        true
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut queue) = lock.lock() {
+            queue.stop = true;
+            queue.jobs.clear();
+            wake.notify_all();
+        }
+        // Workers are intentionally not joined so a hung target app cannot stall shutdown.
+    }
+}
+
+/// Whether `hwnd` is still live and on screen when a reader worker picks up its queued job.
+fn alive_or_wait_needed(hwnd: HWND) -> bool {
+    alive(hwnd) && !is_away(hwnd)
+}
+
 /// Whether nothing of the window is on the screen: there is nothing to look at.
 fn is_away(hwnd: HWND) -> bool {
     // SAFETY: Plain reads.
-    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) }
 }
 
 /// Whether the windows of `app` get the lights.
@@ -2248,5 +2383,29 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn read_queue_coalesces_duplicate_windows_and_respects_stop() {
+        let (tx, _rx) = channel();
+        let line = Line { thread: 0, tx };
+        let make = |raw: isize, shift: i32| ReadJob {
+            raw,
+            shift,
+            scale: 1.0,
+            shown: None,
+            undress: false,
+            line: line.clone(),
+        };
+        let mut queue = ReadQueue::default();
+        assert!(queue.push(make(10, 40)));
+        assert!(queue.push(make(20, 40)));
+        assert!(queue.push(make(10, 64)));
+        assert_eq!(queue.jobs.len(), 2, "duplicate HWND must be coalesced");
+        assert_eq!(queue.jobs[0].raw, 10);
+        assert_eq!(queue.jobs[0].shift, 64, "latest job replaces older queued read");
+        assert_eq!(queue.jobs[1].raw, 20);
+        queue.stop = true;
+        assert!(!queue.push(make(30, 40)), "stopped queue rejects new reads");
     }
 }
