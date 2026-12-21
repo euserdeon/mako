@@ -5,24 +5,24 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, TRUE, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_F4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW, LoadCursorW,
+    GetCursorPos, GetWindowLongPtrW, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_IBEAM, LoadCursorW,
     MA_ACTIVATE, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WINDOWPOS,
-    WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
+    SWP_NOZORDER, SetCursor, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
+    WINDOWPOS, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
     WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -250,6 +250,26 @@ unsafe extern "system" fn desktop_proc(
             return LRESULT(0);
         },
         WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT::default();
+            // SAFETY: Read-only cursor query & client conversion on this thread's desktop window.
+            let over_rename = unsafe {
+                GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                    && app::is_over_rename_field(place, (pt.x, pt.y))
+            };
+            if over_rename {
+                // SAFETY: Standard system I-beam cursor handle.
+                if let Ok(ibeam) = unsafe { LoadCursorW(None, IDC_IBEAM) } {
+                    unsafe {
+                        SetCursor(Some(ibeam));
+                    }
+                    return LRESULT(1);
+                }
+            }
+            // SAFETY: Standard default cursor handling outside rename field.
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             // SAFETY: Nothing is painted here: what it shows is composed by Windows.

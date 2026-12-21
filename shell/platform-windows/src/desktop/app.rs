@@ -187,6 +187,21 @@ pub(super) fn dropped(hwnd: HWND, at: (i32, i32), own: bool, names: &[String]) {
     });
 }
 
+/// Whether `(x, y)` (in client pixels of `display`) lies inside the active inline rename field.
+pub(super) fn is_over_rename_field(display: usize, at: (i32, i32)) -> bool {
+    with_app(|app| {
+        let Some((rename_display, rect)) = app.ui.rename_field() else {
+            return false;
+        };
+        if rename_display != display {
+            return false;
+        }
+        let scale = app.ui.displays.get(display).map_or(1.0, |d| d.scale).max(0.5);
+        rect.contains(at.0 as f32 / scale, at.1 as f32 / scale)
+    })
+    .unwrap_or(false)
+}
+
 /// Runs the menus and drags that were asked for.
 pub(super) fn run_jobs() {
     if BUSY.replace(true) {
@@ -610,9 +625,44 @@ impl App {
                     self.heard(message);
                     Vec::new()
                 }
+                News::Error(message) => {
+                    self.show_error_dialog(&message);
+                    Vec::new()
+                }
             };
             self.follow(effects);
         }
+    }
+
+    fn show_error_dialog(&self, message: &str) {
+        let (Some(window), Some(display)) = (self.windows.first(), self.ui.displays.first()) else {
+            return;
+        };
+        let theme = DockTheme::from_appearance(self.appearance, self.os_dark);
+        let backdrop = GlassBackdropContext {
+            dcomp_ctx: self.gpu.as_deref(),
+            capture_source: self
+                .menu_capture
+                .as_ref()
+                .and_then(|made| made.get())
+                .and_then(Option::as_ref),
+            host_backdrop: None,
+            liquid_droplet: false,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
+        };
+        let _ = crate::glass_panels::show_confirm_dialog(
+            window.rect,
+            &theme,
+            display.scale,
+            shell_core::i18n::finder_strings().window_title,
+            message,
+            "OK",
+            "",
+            false,
+            backdrop,
+        );
     }
 
     fn heard(&mut self, message: DesktopMessage) {

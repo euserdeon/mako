@@ -132,6 +132,14 @@ impl DesktopMenu {
         self.entries.push(item);
     }
 
+    fn add_destructive(&mut self, action: MenuAction, label: &str, icon: GlassMenuIcon) {
+        let mut item = self.item(action, label, icon);
+        if let GlassMenuEntry::Item { destructive, .. } = &mut item {
+            *destructive = true;
+        }
+        self.entries.push(item);
+    }
+
     fn ticked(&mut self, action: MenuAction, label: &str, ticked: bool) -> GlassMenuEntry {
         let mut item = self.item(action, label, GlassMenuIcon::None);
         if let GlassMenuEntry::Item { checked, .. } = &mut item {
@@ -243,7 +251,7 @@ impl DesktopMenu {
             self.open_with(&facts.open_with, t);
         }
         self.line();
-        self.add(MenuAction::Trash, t.move_to_trash, GlassMenuIcon::Trash);
+        self.add_destructive(MenuAction::Trash, t.move_to_trash, GlassMenuIcon::Trash);
         self.line();
         self.add(MenuAction::GetInfo, t.get_info, GlassMenuIcon::Info);
         if !several {

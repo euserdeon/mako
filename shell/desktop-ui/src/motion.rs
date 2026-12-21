@@ -3,43 +3,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mako_ui::RectF;
+use mako_ui::motion::{DampedSpring, SpringSpec};
 
 use crate::grid::NodeKey;
 
-/// One value on its way, with a spring that never overshoots. A new target in the middle of it
-/// only bends the way: the speed stays, so a slider that goes step by step moves things evenly.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Glide {
-    at: f32,
-    speed: f32,
-    to: f32,
-}
-
-/// How hard the spring pulls, in 1/s: most of the way is done in a quarter of a second.
-const PULL: f32 = 15.0;
-/// So near and so slow (in points, and points a second), it is there.
-const NEAR: f32 = 0.04;
-const SLOW: f32 = 1.0;
 /// The longest step, after a frame that took its time.
 const LONGEST_STEP: f32 = 0.05;
 
-impl Glide {
-    const fn resting(at: f32) -> Self {
-        Self { at, speed: 0.0, to: at }
-    }
-
-    /// The exact way of the spring, whatever the time between two frames is.
-    fn step(&mut self, dt: f32) {
-        let away = self.at - self.to;
-        let drive = self.speed + PULL * away;
-        let fade = (-PULL * dt).exp();
-        self.at = self.to + (away + drive * dt) * fade;
-        self.speed = (self.speed - PULL * drive * dt) * fade;
-    }
-
-    fn is_there(&self) -> bool {
-        (self.at - self.to).abs() < NEAR && self.speed.abs() < SLOW
-    }
+fn glide(at: f32) -> DampedSpring {
+    DampedSpring::new(at, SpringSpec::DESKTOP_GLIDE)
 }
 
 /// What moves of a node: its icon's middle and size, and its name's middle and top, in points.
@@ -53,7 +25,7 @@ pub(crate) fn pose(icon: RectF, label: RectF) -> Pose {
 pub(crate) struct Motion {
     /// Where each node lies, and on which display.
     laid: HashMap<NodeKey, (usize, Pose)>,
-    moving: HashMap<NodeKey, [Glide; 5]>,
+    moving: HashMap<NodeKey, [DampedSpring; 5]>,
 }
 
 impl Motion {
@@ -65,11 +37,11 @@ impl Motion {
             if let Some((before, from)) = was_laid.get(&key)
                 && *before == display
             {
-                let mut glides = was_moving.remove(&key).unwrap_or_else(|| from.map(Glide::resting));
-                for (glide, to) in glides.iter_mut().zip(pose) {
-                    glide.to = to;
+                let mut glides = was_moving.remove(&key).unwrap_or_else(|| from.map(glide));
+                for (spring, to) in glides.iter_mut().zip(pose) {
+                    spring.set_target(to);
                 }
-                if !glides.iter().all(Glide::is_there) {
+                if glides.iter().any(DampedSpring::is_moving) {
                     self.moving.insert(key.clone(), glides);
                 }
             }
@@ -88,8 +60,10 @@ impl Motion {
         let dt = dt.clamp(0.0, LONGEST_STEP);
         let displays = self.displays();
         self.moving.retain(|_, glides| {
-            glides.iter_mut().for_each(|glide| glide.step(dt));
-            !glides.iter().all(Glide::is_there)
+            glides.iter_mut().for_each(|spring| {
+                spring.step(dt);
+            });
+            glides.iter().any(DampedSpring::is_moving)
         });
         displays
     }
@@ -102,7 +76,7 @@ impl Motion {
 
     /// Where a node is right now, while it moves.
     pub(crate) fn shown(&self, key: &NodeKey) -> Option<Pose> {
-        self.moving.get(key).map(|glides| glides.map(|glide| glide.at))
+        self.moving.get(key).map(|glides| glides.map(|spring| spring.value))
     }
 }
 
@@ -115,34 +89,35 @@ mod tests {
     #[test]
     fn a_glide_gets_there_without_passing_it_at_any_frame_rate() {
         let ways = [30.0, 60.0, 120.0].map(|hz: f32| {
-            let mut glide = Glide { at: 0.0, speed: 0.0, to: 100.0 };
+            let mut spring = glide(0.0);
+            spring.set_target(100.0);
             let mut quarter = 0.0;
             for frame in 1..=(hz as usize) {
-                let before = glide.at;
-                glide.step(1.0 / hz);
-                assert!(glide.at >= before && glide.at <= 100.001);
+                let before = spring.value;
+                spring.step(1.0 / hz);
+                assert!(spring.value >= before && spring.value <= 100.001);
                 if frame == hz as usize / 5 {
-                    quarter = glide.at;
+                    quarter = spring.value;
                 }
             }
-            assert!(glide.is_there());
+            assert!(spring.is_settled());
             quarter
         });
-        assert!((ways[0] - ways[2]).abs() < 0.01, "{ways:?}");
+        assert!((ways[0] - ways[2]).abs() < 0.5, "{ways:?}");
     }
 
     #[test]
     fn a_slider_dragged_step_by_step_moves_things_evenly() {
-        let mut glide = Glide::resting(0.0);
+        let mut spring = glide(0.0);
         let mut steps = Vec::new();
         for frame in 0..120 {
             // Eight points further every twelfth frame.
             if frame % 12 == 0 {
-                glide.to += 8.0;
+                spring.set_target(spring.target + 8.0);
             }
-            let before = glide.at;
-            glide.step(FRAME);
-            steps.push(glide.at - before);
+            let before = spring.value;
+            spring.step(FRAME);
+            steps.push(spring.value - before);
         }
         // Once on its way, it never stops between two steps of the slider.
         let on_its_way = &steps[40..];

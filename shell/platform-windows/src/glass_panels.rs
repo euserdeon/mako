@@ -6520,18 +6520,21 @@ impl GlassPanelController for ConfirmPanel {
 
         let btn_y = 168.0 * s - 50.0 * s;
         self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
-        self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
-
-        let cancel_hov = c.over(hover_pt, self.cancel_btn);
-        c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
-        c.draw_text(
-            &self.cancel_label,
-            self.cancel_btn,
-            FontRole::Regular,
-            TextAlign::Center,
-            c.text_rgb(),
-            0.94,
-        );
+        if self.cancel_label.is_empty() {
+            self.cancel_btn = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        } else {
+            self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
+            let cancel_hov = c.over(hover_pt, self.cancel_btn);
+            c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
+            c.draw_text(
+                &self.cancel_label,
+                self.cancel_btn,
+                FontRole::Regular,
+                TextAlign::Center,
+                c.text_rgb(),
+                0.94,
+            );
+        }
 
         let ok_rgb = if self.destructive {
             c.destructive_rgb()

@@ -19,7 +19,7 @@ use finder_render::{frame_image_thumbnail, frame_pdf_thumbnail};
 use shell_core::IconBitmap;
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
 use shell_ports::{DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HWND};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MoveFileExW,
 };
@@ -27,9 +27,6 @@ use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, SHFILEINFOW, SHFILEOPSTRUCTW,
     SHFileOperationW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -53,6 +50,8 @@ pub(super) enum News {
     FolderChanged,
     /// Another Mako process has something to say.
     Heard(shell_ipc::DesktopMessage),
+    /// A file operation failed; the UI thread shows a Liquid Glass alert.
+    Error(String),
 }
 
 /// Hands `News` to the desktop's thread, from any other.
@@ -166,7 +165,7 @@ impl Files {
             if let Err(what) = deed(&doer)
                 && !what.is_empty()
             {
-                say(&what);
+                doer.teller.tell(News::Error(what));
             }
         });
     }
@@ -273,20 +272,6 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
 
 fn could_not(why: impl std::fmt::Display) -> String {
     fill(desktop_strings().could_not, &[&why])
-}
-
-/// Says something went wrong. On the worker's thread, which waits for the answer.
-fn say(what: &str) {
-    let (text, title) = (HSTRING::from(what), HSTRING::from("Finder"));
-    // SAFETY: Both strings outlive the call, and the box belongs to no window.
-    unsafe {
-        MessageBoxW(
-            None::<HWND>,
-            &text,
-            &title,
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
-        );
-    }
 }
 
 // Reading.

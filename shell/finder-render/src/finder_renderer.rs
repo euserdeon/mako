@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use finder_core::{
     BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
-    FileEntry, FinderLocation, FinderThemeMode, LocalDateTime, QuickLookContent, SidebarIconKind,
+    FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind,
     SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
     format_macos_date, format_status_bar,
 };
@@ -34,7 +34,7 @@ use shell_ui::RectF;
 use crate::chrome::draw_sidebar;
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
-use crate::syntax::{SyntaxPalette, supports_highlighting, tokenize_line};
+use crate::quick_look::{draw_media_preview, draw_text_preview};
 use crate::text::{FontFace, TextEngine};
 
 /// Read-only external data passed into `FinderRenderer::render` on each paint.
@@ -2417,89 +2417,31 @@ impl FinderRenderer {
         self.text.draw_text_centered(canvas, finder_strings().open_app, ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
 
         // Preview Body
+        let tokens = Self::tokens_for(&ctrl.model);
         let mut body = canvas.with_clip(ClipRect::from_rect_f(ql_layout.body_rect));
         match &ql.content {
             QuickLookContent::Loading => {
                 self.text.draw_text_centered(&mut body, finder_strings().loading_preview, ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             }
-            QuickLookContent::Image { bitmap, .. } | QuickLookContent::PdfPage { bitmap, .. } => {
-                let scale = (ql_layout.body_rect.width / bitmap.width.max(1) as f32)
-                    .min(ql_layout.body_rect.height / bitmap.height.max(1) as f32)
-                    .min(1.0);
-                let dw = (bitmap.width as f32 * scale).round();
-                let dh = (bitmap.height as f32 * scale).round();
-                let dst = RectF::new(
-                    (ql_layout.body_rect.center_x() - dw * 0.5).round(),
-                    (ql_layout.body_rect.center_y() - dh * 0.5).round(),
-                    dw,
-                    dh,
-                );
-                body.blit_bitmap(bitmap, dst, 1.0);
+            QuickLookContent::Image { bitmap, .. } => {
+                draw_media_preview(&mut body, bitmap, ql_layout.body_rect, false, 0.0, s);
+            }
+            QuickLookContent::PdfPage { bitmap, .. } => {
+                draw_media_preview(&mut body, bitmap, ql_layout.body_rect, true, 0.0, s);
             }
             QuickLookContent::Text { lines, truncated } => {
-                let line_h = (17.5 * s).round();
-                let font_px = (12.0 * s).round();
-                let first = (ql.scroll_y / line_h).floor().max(0.0) as usize;
-                let visible = (ql_layout.body_rect.height / line_h).ceil() as usize + 2;
-                let end = (first + visible).min(lines.len());
-                let dark = theme.mode == FinderThemeMode::Dark;
-                let palette = SyntaxPalette::for_theme(dark, theme.text_primary, theme.text_muted);
-                let highlight = supports_highlighting(&ql.entry.extension);
-                let gutter_w = (42.0 * s).round();
-                let code_x = ql_layout.body_rect.x + gutter_w + (8.0 * s).round();
-                let code_w = (ql_layout.body_rect.right() - code_x - 8.0 * s).max(20.0);
-
-                // Subtle vertical gutter hairline
-                body.fill_rect(
-                    RectF::new(
-                        ql_layout.body_rect.x + gutter_w,
-                        ql_layout.body_rect.y,
-                        1.0,
-                        ql_layout.body_rect.height,
-                    ),
-                    theme.divider_hairline,
+                draw_text_preview(
+                    &mut body,
+                    &mut self.text,
+                    ql_layout.body_rect,
+                    lines,
+                    &ql.entry.extension,
+                    *truncated,
+                    ql.scroll_y,
+                    0.85,
+                    &tokens,
+                    s,
                 );
-
-                for (i, line) in lines.iter().enumerate().take(end).skip(first) {
-                    let y = ql_layout.body_rect.y + (i as f32) * line_h - ql.scroll_y;
-                    let num_str = format!("{}", i + 1);
-                    let num_r = RectF::new(ql_layout.body_rect.x, y, gutter_w - 8.0 * s, line_h);
-                    self.text.draw_text_right(
-                        &mut body,
-                        &num_str,
-                        num_r,
-                        FontFace::Mono,
-                        (10.5 * s).round(),
-                        palette.line_number,
-                    );
-                    if highlight {
-                        let mut x = code_x;
-                        let max_x = code_x + code_w;
-                        for (tok, kind) in tokenize_line(line, &ql.entry.extension) {
-                            if x >= max_x {
-                                break;
-                            }
-                            let tw = self.text.measure_width(tok, FontFace::Mono, font_px);
-                            let lr = RectF::new(x, y, (max_x - x).max(1.0), line_h);
-                            self.text.draw_text_in_rect(
-                                &mut body,
-                                tok,
-                                lr,
-                                FontFace::Mono,
-                                font_px,
-                                palette.color(kind),
-                            );
-                            x += tw;
-                        }
-                    } else {
-                        let lr = RectF::new(code_x, y, code_w, line_h);
-                        self.text.draw_text_in_rect(&mut body, line, lr, FontFace::Mono, font_px, theme.text_primary);
-                    }
-                }
-                if *truncated {
-                    let note_r = RectF::new(ql_layout.body_rect.x, ql_layout.body_rect.bottom() - 20.0 * s, ql_layout.body_rect.width, 18.0 * s);
-                    self.text.draw_text_centered(&mut body, finder_strings().preview_truncated, note_r, FontFace::Regular, (11.0 * s).round(), theme.text_muted);
-                }
             }
             QuickLookContent::FolderSummary { item_count } => {
                 let sz = (96.0 * s).round() as u32;
@@ -2746,6 +2688,7 @@ fn push_clip_rect(out: &mut Vec<ScreenRect>, clip: ClipRect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use finder_core::FinderThemeMode;
     use finder_core::{FinderConfig, FinderModel, SortOrder, TagStore};
     use shell_ports::FsEntryRaw;
     use std::path::PathBuf;
