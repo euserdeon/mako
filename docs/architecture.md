@@ -101,6 +101,9 @@ flowchart TB
 | `shell/activity-bin` | `#![forbid(unsafe_code)]` | `mako-activity.exe` single-instance native Activity Monitor application. |
 | `shell/desktop-bin` | `#![forbid(unsafe_code)]` | `mako-desktop.exe`, started by the Dock while *Settings → Desktop* is on; it also starts itself again for Quick Look, properties and Windows' own menu. |
 | `shell/desktop-ui` | `#![forbid(unsafe_code)]` | The desktop in place of Explorer's: grid and places, Stacks, selection, rename, menus, and a CPU scene that draws only what changed. |
+| `shell/space-core` | `#![forbid(unsafe_code)]` | Pure domain model, Launch Library 2 parser, countdown formatting, filtering, navigation history, and disk cache store for Mako Space. |
+| `shell/space-bin` | `#![forbid(unsafe_code)]` | `mako-space.exe` single-instance native Mako Space application. |
+| `shell/sonari-bin` | `#![forbid(unsafe_code)]` | `mako-sonari.exe` entry point for Sonari, Mako's WebView2 web browser. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
 
 ## Rendering & Backdrop Pipelines
@@ -158,4 +161,4 @@ flowchart TB
 - **Single Native Window Host (`MakoAppWindow`):** Settings, Calendar, Activity Monitor, and Desktop Quick Look all run on `platform-windows::MakoAppWindow` with `mako-chrome` traffic lights, DPI awareness, and live theme updates.
 - **Semantic Popover Split:** Context and action menus use the native DirectComposition `glass_menu` popup, while in-sheet value pickers use `mako_ui::widgets::popup::PopupList`.
 - **Modular Shell Panels (`glass_panels/`):** Top-bar popovers and modal dialogs are split by SRP into `glass_panels/{mod, host, canvas, motion, battery, network, clock, agenda, now_playing, spotlight, dialogs, tray, tests}.rs`, sharing `platform-windows::app_kit::damage::Damage` with Settings/Activity for dirty-rect painting.
-- **Automated Guardrails (`shell-core/tests/`):** `no_loose_text.rs` scans 43 UI files/directories to fail CI if user-facing text bypasses `shell_core::i18n`. `architecture_gates.rs` enforces non-injection (no removed decorator symbols), zero raw `MessageBoxW` dialogs, centralized `GetKeyState`, full `#![forbid(unsafe_code)]` classification, and CI binary build coverage.
+- **Automated Guardrails (`shell-core/tests/`):** `no_loose_text.rs` scans 44 UI files/directories (including `sonari` and `glass_panels/`) to fail CI if user-facing text bypasses `shell_core::i18n`. `architecture_gates.rs` enforces non-injection (no removed decorator symbols), zero raw `MessageBoxW` dialogs, centralized `GetKeyState`, full `#![forbid(unsafe_code)]` classification, and CI binary build coverage.
