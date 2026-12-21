@@ -115,7 +115,7 @@ use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
 use crate::probe_dwm_visual::capture_log;
 use crate::system_tray::ScopedComGuard;
-use crate::tracker::{ComStaGuard, to_wide_null};
+use crate::tracker::to_wide_null;
 
 mod devices;
 pub use devices::{
@@ -699,7 +699,7 @@ fn take_com_string(made: PWSTR) -> String {
 }
 
 pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
-    let _com = ComStaGuard::init();
+    let _com = ScopedComGuard::init();
     // SAFETY: Standard Core Audio `MMDeviceEnumerator` COM activation.
     let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
@@ -754,7 +754,7 @@ pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
 }
 
 pub fn set_master_volume(percent: u8) {
-    let _com = ComStaGuard::init();
+    let _com = ScopedComGuard::init();
     let scalar = (f32::from(percent.min(100)) / 100.0).clamp(0.0, 1.0);
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -769,7 +769,7 @@ pub fn set_master_volume(percent: u8) {
 }
 
 pub fn set_master_mute(muted: bool) {
-    let _com = ComStaGuard::init();
+    let _com = ScopedComGuard::init();
     if let Ok(enumerator) =
         unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
         && let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }

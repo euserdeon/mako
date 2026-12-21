@@ -1146,6 +1146,14 @@ fn create_uia() -> Option<IUIAutomation> {
 /// 1. Live `WM_COPYDATA` captured icons (both visible and overflow, with real `HICON` + callbacks);
 /// 2. Explorer XAML bridge UIA supplement for any packaged app that ignored `TaskbarCreated`.
 pub fn query_tray_icons(pinned_keys: &[String]) -> Vec<TrayIconEntry> {
+    let mut uia = None;
+    query_tray_icons_with_uia(pinned_keys, &mut uia)
+}
+
+fn query_tray_icons_with_uia(
+    pinned_keys: &[String],
+    uia_slot: &mut Option<IUIAutomation>,
+) -> Vec<TrayIconEntry> {
     let mut items: Vec<TrayIconEntry> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_tips: HashSet<String> = HashSet::new();
@@ -1201,13 +1209,22 @@ pub fn query_tray_icons(pinned_keys: &[String]) -> Vec<TrayIconEntry> {
 
     // 2. Secondary UIA supplement (catches any Win11 XAML icon that ignored `TaskbarCreated`).
     let _com = ScopedComGuard::init();
-    if let Some(uia) = create_uia()
-        && let Ok(button_cond) = unsafe {
+    if uia_slot.is_none() {
+        *uia_slot = create_uia();
+    }
+    let button_cond = uia_slot.as_ref().and_then(|uia| {
+        unsafe {
             uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &VARIANT::from(UIA_ButtonControlTypeId.0),
             )
         }
+        .ok()
+    });
+    if button_cond.is_none() {
+        *uia_slot = None;
+    }
+    if let (Some(uia), Some(button_cond)) = (uia_slot.as_ref(), button_cond)
     {
         let reg_entries = read_notify_icon_settings();
         let running_exes = collect_running_window_exes();
@@ -1640,6 +1657,8 @@ impl AsyncTrayRefresher {
             .name("mako-tray-sync".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                let _com = ScopedComGuard::init();
+                let mut uia_cache: Option<IUIAutomation> = None;
                 let (lock, wake) = &*bg;
                 loop {
                     let pins = {
@@ -1658,7 +1677,7 @@ impl AsyncTrayRefresher {
                         }
                         guard.pending_pins.take().unwrap_or_default()
                     };
-                    let snapshot = query_tray_icons(&pins);
+                    let snapshot = query_tray_icons_with_uia(&pins, &mut uia_cache);
                     if let Ok(mut guard) = lock.lock() {
                         guard.latest_items = Some(snapshot);
                     }
@@ -1669,6 +1688,8 @@ impl AsyncTrayRefresher {
                         };
                     }
                 }
+                // Release the cached UIA COM proxy before `_com` calls `CoUninitialize`.
+                drop(uia_cache);
             })
             .ok();
         Self {
