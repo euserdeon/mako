@@ -284,6 +284,20 @@ fn keep_frame(
     Some(srv)
 }
 
+/// Explicitly returns a parked WGC frame to its pool instead of relying on COM drop alone.
+fn close_parked(parked: &mut Option<Direct3D11CaptureFrame>) {
+    if let Some(frame) = parked.take() {
+        let _ = frame.Close();
+    }
+}
+
+/// Clears deferred D3D11 destruction queues outside of WGC teardown (never while closing frames).
+fn flush_gpu_releases(gpu: &crate::gpu::Gpu) {
+    let turn = gpu.turn();
+    // SAFETY: Valid D3D11 device context held exclusively for this turn.
+    unsafe { turn.Flush() };
+}
+
 /// The frames of a capture's pool: the last complete one, and one for Windows to draw the next into,
 /// which is parked, or held while the visual is rebuilt. With all three out of it, as a slow crop may
 /// have them for a moment, the next frame waits; a fourth would stay there for good, 8 MB.
@@ -1556,18 +1570,23 @@ pub(crate) fn dwm_capture_loop(
             if let Some(snap) = pending_snapshot {
                 snap.reply.complete(None);
             }
+            close_parked(&mut parked);
+            drop((last_desktop, held_desktop, wgc));
+            flush_gpu_releases(&gpu);
             break;
         }
 
         if rests_unused && wgc.is_some() && requests.iter().all(Option::is_none) {
             // Nobody looks: no capture, and none of its frames kept. The next crop starts it anew.
+            close_parked(&mut parked);
             (last_desktop, held_desktop) = (None, None);
-            (parked, wgc) = (None, None);
+            wgc = None;
             (held, settle_until) = (None, None);
             (lifted, front) = (None, None);
             lanes = std::array::from_fn(|_| CropLane::default());
             clocks = Default::default();
             quiet_since = None;
+            flush_gpu_releases(&gpu);
             if host_since.take().is_some() {
                 // SAFETY: Hides this thread's own 1x1 window.
                 let _ = unsafe { ShowWindow(host_hwnd.0, SW_HIDE) };
@@ -1865,8 +1884,8 @@ pub(crate) fn dwm_capture_loop(
             }
 
             if need_new_session {
-                // The frames before the pool they are of.
-                parked = None;
+                // The frames before the pool they are of; close before flushing outside any turn.
+                close_parked(&mut parked);
                 last_desktop = None;
                 held = None;
                 held_desktop = None;
@@ -1875,6 +1894,7 @@ pub(crate) fn dwm_capture_loop(
                 for lane in &mut lanes {
                     lane.clear_copied();
                 }
+                flush_gpu_releases(&gpu);
                 if let Ok(item) = GraphicsCaptureItem::CreateFromVisual(&capture_root)
                     && let Ok(item_size) = item.Size()
                     && item_size.Width > 0
