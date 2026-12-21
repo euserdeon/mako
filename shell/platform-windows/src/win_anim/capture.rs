@@ -1,8 +1,8 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -388,22 +388,85 @@ impl Drop for PendingWgcSession {
 /// How long after a window is gone its capture is closed.
 const GONE_WINDOW_SETTLE: Duration = Duration::from_millis(400);
 
-/// Closes a window's capture on a thread of its own. Windows may take seconds over it, and when
-/// the window was destroyed a moment before it may never come back from it: the animations, and
-/// every click in the Dock that goes through them, must not wait for that.
+/// Fixed number of background threads closing WGC sessions/pools without spawning one OS thread
+/// per capture drop. Two workers let one proceed even if a destroyed window stalls the other.
+const CLOSE_WORKERS: usize = 2;
+
+struct CloseJob {
+    window: isize,
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+}
+
+struct ClosePool {
+    queue: Arc<(Mutex<VecDeque<CloseJob>>, Condvar)>,
+}
+
+impl ClosePool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ClosePool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue = Arc::new((Mutex::new(VecDeque::<CloseJob>::new()), Condvar::new()));
+            for id in 0..CLOSE_WORKERS {
+                let queue_bg = Arc::clone(&queue);
+                let _ = std::thread::Builder::new()
+                    .name(format!("mako-capture-close-{id}"))
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let (lock, wake) = &*queue_bg;
+                        loop {
+                            let job = {
+                                let mut pending = match lock.lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                while pending.is_empty() {
+                                    pending = match wake.wait(pending) {
+                                        Ok(g) => g,
+                                        Err(p) => p.into_inner(),
+                                    };
+                                }
+                                pending.pop_front()
+                            };
+                            let Some(job) = job else {
+                                continue;
+                            };
+                            // No apartment of its own: these belong to none, and the process always
+                            // has one to use.
+                            // SAFETY: Read-only window state query.
+                            if !unsafe { IsWindow(Some(HWND(job.window as *mut c_void))) }.as_bool()
+                            {
+                                std::thread::sleep(GONE_WINDOW_SETTLE);
+                            }
+                            let _ = job.session.Close();
+                            let _ = job.pool.Close();
+                        }
+                    });
+            }
+            Self { queue }
+        })
+    }
+
+    fn enqueue(&self, job: CloseJob) {
+        let (lock, wake) = &*self.queue;
+        let mut pending = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        pending.push_back(job);
+        wake.notify_one();
+    }
+}
+
+/// Closes a window's capture off the animation thread via a bounded worker pool. Windows may take
+/// seconds over it, and when the window was destroyed a moment before it may never come back from
+/// it: the animations, and every click in the Dock that goes through them, must not wait for that.
 fn close_apart(window: isize, session: &GraphicsCaptureSession, pool: &Direct3D11CaptureFramePool) {
-    let (session, pool) = (session.clone(), pool.clone());
-    let close = move || {
-        // No apartment of its own: these belong to none, and the process always has one to use.
-        // SAFETY: Read-only window state query.
-        if !unsafe { IsWindow(Some(HWND(window as *mut c_void))) }.as_bool() {
-            std::thread::sleep(GONE_WINDOW_SETTLE);
-        }
-        let _ = session.Close();
-        let _ = pool.Close();
-    };
-    // With no thread to be had they are let go of as they are, which ends them as well.
-    let _ = std::thread::Builder::new().name("mako-capture-close".into()).spawn(close);
+    ClosePool::global().enqueue(CloseJob {
+        window,
+        session: session.clone(),
+        pool: pool.clone(),
+    });
 }
 
 /// What a live capture last saw of its window, and where the window was then (its rect and its
@@ -557,6 +620,7 @@ pub(crate) struct LiveWindowCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
+    closed: Arc<AtomicBool>,
     state: Arc<std::sync::Mutex<LiveState<Direct3D11CaptureFrame>>>,
 }
 
@@ -593,25 +657,44 @@ impl LiveWindowCapture {
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsBorderRequired(false)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
-        let _ = session.SetMinUpdateInterval(TimeSpan {
+        if let Err(err) = session.SetMinUpdateInterval(TimeSpan {
             duration: (LIVE_FRAME_INTERVAL.as_nanos() / 100) as i64,
-        });
+        }) {
+            crate::probe_dwm_visual::capture_log(&format!(
+                "win_anim: SetMinUpdateInterval failed for hwnd={:#x}: {err}",
+                hwnd.0 as isize
+            ));
+        }
 
         let raw = hwnd.0 as isize;
+        let closed = Arc::new(AtomicBool::new(false));
         let state = Arc::new(std::sync::Mutex::new(LiveState::new(size)));
-        let (state_cb, wake_cb) = (Arc::clone(&state), Arc::clone(wake));
+        let (state_cb, wake_cb, closed_cb) =
+            (Arc::clone(&state), Arc::clone(wake), Arc::clone(&closed));
         let token = pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
             move |pool, _| {
+                if closed_cb.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let Some(pool) = pool.as_ref() else {
                     return Ok(());
                 };
-                // Keep only the newest frame; the one it replaces goes back to the pool.
-                let mut newest = None;
+                // Keep only the newest frame; close every superseded frame immediately.
+                let mut newest: Option<Direct3D11CaptureFrame> = None;
                 while let Ok(frame) = pool.TryGetNextFrame() {
-                    newest = Some(frame);
+                    if let Some(prev) = newest.replace(frame) {
+                        let _ = prev.Close();
+                    }
                 }
                 if let Some(frame) = newest {
-                    let content = frame.ContentSize()?;
+                    if closed_cb.load(Ordering::Acquire) {
+                        let _ = frame.Close();
+                        return Ok(());
+                    }
+                    let Ok(content) = frame.ContentSize() else {
+                        let _ = frame.Close();
+                        return Ok(());
+                    };
                     let rects = rects_on_screen(HWND(raw as *mut c_void));
                     // Never call into WinRT while holding the lock: the worker takes it too, and
                     // the pool's own lock is held around this callback.
@@ -621,7 +704,7 @@ impl LiveWindowCapture {
                     if let Some(spare) = spare {
                         let _ = spare.Close();
                     }
-                    if wake {
+                    if wake && !closed_cb.load(Ordering::Acquire) {
                         wake_cb.signal();
                     }
                 }
@@ -634,6 +717,7 @@ impl LiveWindowCapture {
             pool,
             session,
             token,
+            closed,
             state,
         })
     }
@@ -761,6 +845,7 @@ impl LiveWindowCapture {
 
 impl Drop for LiveWindowCapture {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         let _ = self.pool.RemoveFrameArrived(self.token);
         self.let_go();
         close_apart(self.hwnd, &self.session, &self.pool);
