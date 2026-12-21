@@ -25,7 +25,9 @@ use windows::core::Interface;
 
 use super::bare;
 use super::paint::Pressed;
-use super::read::{Picture, Reading, Room, Told, across, glyphs_middle, has_own_lights, left_ink, read};
+use super::read::{
+    Picture, Reading, Room, Told, Unread, across, glyphs_middle, has_own_lights, left_ink, read_bar,
+};
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
 use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
@@ -87,6 +89,9 @@ pub(super) enum Look {
     Nothing,
     /// The app has its buttons on the left already: it is left alone.
     Own,
+    /// The start of its bar goes on below it: no room for the marbles. Only this window keeps
+    /// its own buttons, others of the app need not.
+    NoRoom,
     Bar(Box<Probe>),
     /// Something of the app's came over the bar, from here to the right: a palette, a search.
     /// With the colours the bar has at its left end by then.
@@ -414,7 +419,11 @@ fn look_at(
         hit(hwnd, frame.x + x, row).map(drags)
     };
     let kept = shown.map(|shown| shown.cut);
-    let mut reading = read(&picture, told, shift, scale, kept, dragged)?;
+    let mut reading = match read_bar(&picture, told, shift, scale, kept, dragged) {
+        Ok(reading) => reading,
+        Err(Unread::NoRoom) => return Some(Look::NoRoom),
+        Err(Unread::Nothing) => return None,
+    };
     // Another title in a tab has its middle a pixel off: the lights do not hop for that.
     if let Some(shown) = shown
         && shown.height == reading.height
@@ -487,13 +496,39 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
     let look = look(hwnd, shift, scale, None, false);
     let other = format!("{look:?}").chars().take(20).collect::<String>();
     let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
+    // Looked at again as the strips do once it is shown, the reading of the first look kept.
+    let again = probe.as_ref().map(|probe| {
+        let r = &probe.reading;
+        let shown = Shown {
+            cut: r.cut(),
+            middle: r.middle,
+            height: r.height,
+            across: r.across,
+            tabs: r.tabs,
+            guessed: false,
+            exact: probe.told && !probe.standard,
+        };
+        let next = self::look(hwnd, shift, scale, Some(shown), false);
+        match next {
+            Look::Bar(next) => format!("again Bar, left ink {:08x?}", &next.reading.left_ink[..4]),
+            other => format!("again {:?}", format!("{other:?}").chars().take(30).collect::<String>()),
+        }
+    });
     let words = probe.as_ref().map_or_else(
         || format!("nothing: {other}, told {told:?}"),
         |probe| {
             let r = &probe.reading;
             format!(
-                "{}x{} middle {} buttons {} room {:?} across {:?} told {told:?}",
-                r.width, r.height, r.middle, r.buttons, r.room, r.across
+                "{}x{} middle {} buttons {} room {:?} across {:?} edge {:?} left ink {:08x?} {} told {told:?}",
+                r.width,
+                r.height,
+                r.middle,
+                r.buttons,
+                r.room,
+                r.across,
+                r.edge,
+                &r.left_ink[..4],
+                again.unwrap_or_default()
             )
         },
     );

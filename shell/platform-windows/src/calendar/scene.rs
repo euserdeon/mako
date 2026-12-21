@@ -11,7 +11,7 @@ use mako_ui::geom::{RectF, inflate, inset_rect, pill_overlap};
 use mako_ui::glass_surface::{Frost, GlassKeep, glass_rim};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
-use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState, draw_nav_pill, draw_traffic_lights};
 use mako_ui::widgets::sidebar::{
     SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
@@ -32,7 +32,11 @@ use shell_ports::SystemFonts;
 use mako_ui::widgets::button::{
     ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
-use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+use mako_ui::widgets::segmented::PillMotion;
+use mako_ui::widgets::toolbar::{
+    SegmentFace, ToolbarSegment, draw_toolbar_button, draw_toolbar_glyph, draw_toolbar_segmented,
+    toolbar_ink, well_of,
+};
 
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
@@ -940,6 +944,32 @@ impl Scene {
         )
     }
 
+    /// A toolbar button as macOS 27 draws one: the toolbar's glass, with a pill showing under
+    /// it as the pointer comes over it or holds it down.
+    fn toolbar_button(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        hit: Hit,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) -> RectF {
+        draw_toolbar_button(
+            canvas,
+            rect,
+            GlassButtonLook {
+                tone: ButtonTone::Plain,
+                motion: view.motion(hit),
+                focused: view.focused(hit),
+                dimmed: false,
+            },
+            view.state.appearance.glass,
+            palette,
+            s,
+        )
+    }
+
     fn draw_toolbar(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -949,26 +979,15 @@ impl Scene {
         s: f32,
     ) {
         if has_add(layout.section) {
-            let add = self.glass_button(
-                canvas,
-                layout.add,
-                layout.add.height * 0.5,
-                Hit::Add,
-                ButtonTone::Plain,
-                view.focused(Hit::Add),
-                false,
-                view,
-                palette,
-                s,
-            );
-            blit_toolbar_icon(
+            let add = self.toolbar_button(canvas, layout.add, Hit::Add, view, palette, s);
+            draw_toolbar_glyph(
                 canvas,
                 &mut self.icons,
                 ToolbarIconKind::PlusSmall,
-                (13.0 * s).round() as u32,
                 add.center_x(),
                 add.center_y(),
-                with_alpha(palette.primary, 0.82),
+                toolbar_ink(palette, true),
+                s,
             );
         }
         // The other sections have no views and no periods: "+" and their name.
@@ -985,18 +1004,22 @@ impl Scene {
         }
 
         // The view switcher: a capsule of glass whose pill glides, liquid, to the view chosen.
-        let segments: [GlassSegment<'_>; 4] = std::array::from_fn(|index| {
+        let segments: [ToolbarSegment<'_>; 4] = std::array::from_fn(|index| {
             let (kind, rect) = layout.view_segments[index];
             let motion = view.motion(Hit::View(kind));
-            GlassSegment {
+            ToolbarSegment {
                 rect,
-                label: view.strings.views[index],
+                face: SegmentFace::Label(view.strings.views[index]),
                 hover: (motion.hover + motion.press.max(0.0) * 0.6)
                     * f32::from(kind != view.state.view),
                 focused: view.focused(Hit::View(kind)),
                 dimmed: false,
             }
         });
+        let selected = layout
+            .view_segments
+            .iter()
+            .position(|(kind, _)| *kind == view.state.view);
         let pill = view.pill.or_else(|| {
             let (_, rect) = *layout
                 .view_segments
@@ -1009,36 +1032,27 @@ impl Scene {
                 stretch: 0.0,
             })
         });
-        draw_glass_segmented(
+        draw_toolbar_segmented(
             canvas,
-            &mut self.text,
+            &mut self.icons,
+            Some(&mut self.text),
             layout.view_track,
             &segments,
+            selected,
             pill,
             view.state.appearance.glass,
             palette,
             s,
         );
 
-        let today = self.glass_button(
-            canvas,
-            layout.today,
-            layout.today.height * 0.5,
-            Hit::Today,
-            ButtonTone::Plain,
-            view.focused(Hit::Today),
-            false,
-            view,
-            palette,
-            s,
-        );
+        let today = self.toolbar_button(canvas, layout.today, Hit::Today, view, palette, s);
         self.text.draw_text_centered(
             canvas,
             view.strings.today,
             today,
             FontFace::Regular,
-            (12.5 * s).round(),
-            with_alpha(palette.primary, 0.9),
+            (Typography::BODY * s).round(),
+            toolbar_ink(palette, true),
         );
 
         draw_nav_pill(
@@ -1057,7 +1071,7 @@ impl Scene {
             (NavButton::Forward, layout.nav_forward),
         ] {
             if view.focused(Hit::Nav(button)) {
-                let well = inset_rect(half, 3.0 * s);
+                let well = well_of(half, s);
                 focus_ring(
                     canvas,
                     well,

@@ -29,7 +29,7 @@ fn main() {
     use std::process::Command;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -47,11 +47,13 @@ fn main() {
         ABM_SETSTATE, APPBARDATA, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
+        ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetPropW, GetWindowRect,
+        HWND_MESSAGE, LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW,
         SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{BOOL, PCWSTR, w};
 
     struct OwnedHandle(HANDLE);
     impl Drop for OwnedHandle {
@@ -393,6 +395,26 @@ fn main() {
         }
     }
 
+    /// Shows again the windows of other apps Mako Shell had made clear while one was dragged by its
+    /// bar, with the extended style each had, kept with it plus one. The same as `bring_back_all` of
+    /// `platform-windows`.
+    fn restore_clear_windows() {
+        unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
+            // SAFETY: Reads, and the style kept with the window given back to it.
+            unsafe {
+                let kept = GetPropW(window, w!("MakoStandInClear")).0 as usize;
+                if kept != 0 {
+                    let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+                    SetWindowLongPtrW(window, GWL_EXSTYLE, (kept - 1) as isize);
+                    let _ = RemovePropW(window, w!("MakoStandInClear"));
+                }
+            }
+            true.into()
+        }
+        // SAFETY: A callback that only touches the window it is given.
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
+    }
+
     /// Turns Windows' window shadows back on for this session (Mako Shell turns them off).
     fn restore_window_shadows() {
         // SAFETY: `SPI_SETDROPSHADOW` takes the BOOL itself in `pvParam`; nothing is read.
@@ -540,6 +562,7 @@ fn main() {
             }
         }
         restore_pointers();
+        restore_clear_windows();
         if let Some(state) = taskbar_state {
             restore_taskbar_state(state);
         }

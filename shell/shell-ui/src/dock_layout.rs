@@ -385,6 +385,15 @@ const APPEAR_SPRING: SpringParams = SpringParams {
     damping: 27.0,
 };
 
+/// A minimized window's picture showing in its tile once the genie has landed: a soft fade
+/// and settle, critically damped (no overshoot of the opacity), about a fifth of a second.
+const REVEAL_SPRING: SpringParams = SpringParams {
+    stiffness: 300.0,
+    damping: 35.0,
+};
+/// How small a picture starts as it shows in its tile, of the tile.
+const REVEAL_FROM_SCALE: f32 = 0.9;
+
 const PILL_SPRING: SpringParams = SpringParams {
     stiffness: 520.0,
     damping: 30.0,
@@ -450,6 +459,9 @@ struct UtilitySpringState {
     offset_x: Spring1D,
     offset_y: Spring1D,
     appear: Spring1D,
+    /// How far its picture shows (a minimized window's tile, while the window is still
+    /// going in, is held at `0`).
+    reveal: Spring1D,
     pressed: bool,
     press: f32,
     drop_highlight: Spring1D,
@@ -467,6 +479,7 @@ impl UtilitySpringState {
             offset_x: Spring1D::new(0.0),
             offset_y: Spring1D::new(0.0),
             appear: Spring1D::new(1.0),
+            reveal: Spring1D::new(1.0),
             pressed: false,
             press: 0.0,
             drop_highlight: Spring1D::new(0.0),
@@ -479,6 +492,7 @@ impl UtilitySpringState {
             || !self.offset_x.is_settled()
             || !self.offset_y.is_settled()
             || !self.appear.is_settled()
+            || !self.reveal.is_settled()
             || !self.drop_highlight.is_settled()
             || (self.pressed && self.press < 1.0)
             || (!self.pressed && self.press > 0.0)
@@ -490,6 +504,7 @@ impl UtilitySpringState {
         self.offset_x.step(dt, DRAG_SLIDE_SPRING);
         self.offset_y.step(dt, DRAG_SLIDE_SPRING);
         self.appear.step(dt, APPEAR_SPRING);
+        self.reveal.step(dt, REVEAL_SPRING);
         self.drop_highlight.step(dt, DRAG_ICON_SPRING);
         if self.pressed {
             self.press = (self.press + dt / PRESS_IN).min(1.0);
@@ -664,6 +679,30 @@ impl DockUiState {
             .ceil() as u32;
 
         (canvas_w, canvas_h.max(176))
+    }
+
+    /// Holds the picture of utility `id` unseen (a minimized window's tile, its window still
+    /// on its way in): its slot opens, empty. Returns whether there is such a utility.
+    pub fn hold_utility_unseen(&mut self, id: &str) -> bool {
+        let Some(st) = self.utilities.iter_mut().find(|st| st.id == id) else {
+            return false;
+        };
+        if st.reveal.value != 0.0 || st.reveal.target != 0.0 {
+            st.reveal = Spring1D::new(0.0);
+        }
+        true
+    }
+
+    /// Shows the picture of utility `id`, fading and settling in (the window has landed in its
+    /// tile). Returns whether it starts to show now.
+    pub fn reveal_utility(&mut self, id: &str) -> bool {
+        match self.utilities.iter_mut().find(|st| st.id == id) {
+            Some(st) if st.reveal.target != 1.0 => {
+                st.reveal.set_target(1.0);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Synchronizes right-hand utility slots (Stacks, minimized windows, Trash) by stable `id`.
@@ -2325,8 +2364,11 @@ impl DockUiState {
             } else {
                 appear
             };
-            let icon = theme.base_icon_size * st.scale.value * presence;
-            let icon_y = baseline_y - icon - st.lift_y.value;
+            // A picture showing in its tile grows the last bit about its middle as it fades in.
+            let reveal = st.reveal.value.clamp(0.0, 1.0);
+            let whole = theme.base_icon_size * st.scale.value * presence;
+            let icon = whole * (REVEAL_FROM_SCALE + (1.0 - REVEAL_FROM_SCALE) * reveal);
+            let icon_y = baseline_y - whole - st.lift_y.value + (whole - icon) * 0.5;
             let full = RectF::new(cur_x + (slot_w - icon) * 0.5, icon_y, icon, icon);
             let pk = st.press.clamp(0.0, 1.0);
             let pressed = icon * (1.0 - PRESS_SHRINK * pk * pk * (3.0 - 2.0 * pk));
@@ -2347,7 +2389,7 @@ impl DockUiState {
                 dot_center: (rect.center_x(), dot_y),
                 leaving: live.is_none().then(|| st.id.clone()),
                 press_inset: (icon - pressed) * 0.5,
-                opacity: 1.0,
+                opacity: reveal,
                 is_dragged: false,
                 drop_highlight: st.drop_highlight.value.clamp(0.0, 1.0),
             });
@@ -3206,6 +3248,79 @@ mod tests {
         let end = scene(&ui, &model, &theme, size);
         assert!(end.icons.iter().all(|s| !s.is_leaving()), "gone at the end");
         assert!((end.pill_rect.width - before.pill_rect.width).abs() < 0.5);
+        assert!(!ui.is_animating(), "idle again");
+    }
+
+    #[test]
+    fn a_tiles_picture_waits_unseen_for_its_window_then_fades_and_settles_in() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size_with_utilities(
+            model.items().len() + 1,
+            2,
+            2,
+            &theme,
+            1920,
+        );
+        let mut ui = DockUiState::new();
+        let mut window = notes_window();
+        model.sync_windows(std::slice::from_ref(&window), 0);
+        ui.set_utilities(model.utilities());
+        settle(&mut ui, &model, &theme, size, 120);
+        window.is_minimized = true;
+        model.sync_windows(std::slice::from_ref(&window), 0);
+        ui.set_utilities(model.utilities());
+        let id = shell_core::minimized_utility_id(window.id);
+        assert!(ui.hold_utility_unseen(&id));
+        assert!(!ui.hold_utility_unseen("no such tile"));
+        let tile = |ui: &DockUiState| {
+            scene(ui, &model, &theme, size)
+                .icons
+                .into_iter()
+                .find(|s| s.utility_index == Some(0))
+                .expect("the tile")
+        };
+
+        // The window is still flying in: its slot opens, its picture is not drawn.
+        settle(&mut ui, &model, &theme, size, 120);
+        assert_eq!(tile(&ui).opacity, 0.0);
+        assert!(!ui.is_animating(), "nothing moves while it waits");
+        let rest = tile(&ui);
+
+        // Landed: the picture fades in about its middle, smoothly, and the Dock goes idle.
+        assert!(ui.reveal_utility(&id));
+        assert!(!ui.reveal_utility(&id), "once");
+        assert!(ui.is_animating());
+        let mut last = tile(&ui);
+        let mut at_a_fifth = 0.0;
+        for frame in 1..=60 {
+            ui.step(
+                1.0 / 120.0,
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                size,
+            );
+            let now = tile(&ui);
+            assert!(now.opacity >= last.opacity - 1e-4, "never fades back");
+            assert!(now.opacity - last.opacity < 0.12, "a fade, not a cut");
+            assert!((now.rect.center_x() - rest.rect.center_x()).abs() < 0.01);
+            assert!((now.rect.center_y() - rest.rect.center_y()).abs() < 0.01);
+            assert!(now.rect.width >= last.rect.width - 1e-3, "grows into place");
+            if frame == 24 {
+                at_a_fifth = now.opacity;
+            }
+            last = now;
+        }
+        assert!(
+            at_a_fifth > 0.8,
+            "mostly in by a fifth of a second: {at_a_fifth}"
+        );
+        settle(&mut ui, &model, &theme, size, 120);
+        let end = tile(&ui);
+        assert!((end.opacity - 1.0).abs() < 1e-3);
+        assert!((end.rect.width - theme.base_icon_size).abs() < 0.5);
         assert!(!ui.is_animating(), "idle again");
     }
 

@@ -26,6 +26,8 @@ pub enum ToolbarIconKind {
 /// Cached rasterizer for `ToolbarIconKind` monochrome alpha masks.
 pub struct ToolbarIconAtlas {
     cache: GlyphCache<ToolbarIconKind>,
+    /// Masks whose ink, not their square, has the size asked for (toolbar items).
+    fitted: GlyphCache<ToolbarIconKind>,
 }
 
 impl Default for ToolbarIconAtlas {
@@ -38,6 +40,7 @@ impl ToolbarIconAtlas {
     pub fn new() -> Self {
         Self {
             cache: GlyphCache::new(256),
+            fitted: GlyphCache::new(64),
         }
     }
 
@@ -46,8 +49,15 @@ impl ToolbarIconAtlas {
         self.cache.get_or_insert_with(kind, size, render_toolbar_glyph)
     }
 
+    /// A square mask whose ink is `ink` pixels across its longer side.
+    pub fn fitted_mask(&mut self, kind: ToolbarIconKind, ink: u32) -> &[u8] {
+        let side = ink.clamp(6, 96) + 1;
+        self.fitted.get_or_insert_with(kind, side, render_fitted_glyph)
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.fitted.clear();
     }
 }
 
@@ -111,8 +121,46 @@ pub fn blit_symbol(
 
 /// The alpha mask of a toolbar or chrome icon, `size` pixels square.
 pub fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
+    crate::cupertino::mask_at(toolbar_symbol(kind), size, size as f32)
+}
+
+/// The alpha mask of a toolbar icon, `side` pixels square, whose ink spans `side - 1` pixels
+/// along its longer side. More is the plain ellipsis macOS toolbars show: three dots.
+pub fn render_fitted_glyph(kind: ToolbarIconKind, side: u32) -> Vec<u8> {
+    if kind == ToolbarIconKind::More {
+        return ellipsis_mask(side);
+    }
+    // An em well past the square: `mask_at` shrinks it until the ink fills the room.
+    crate::cupertino::mask_at(toolbar_symbol(kind), side, side as f32 * 4.0)
+}
+
+/// Three dots in a row across `side - 1` pixels, each about a quarter of that wide (macOS 27's
+/// toolbar "…": 14.8 pt across, dots 3.5 pt).
+fn ellipsis_mask(side: u32) -> Vec<u8> {
+    let n = side as usize;
+    let span = side as f32 - 1.0;
+    let radius = span * 0.118;
+    let y = side as f32 * 0.5;
+    let left = 0.5 + radius;
+    let centers = [left, left + (span - radius * 2.0) * 0.5, side as f32 - 0.5 - radius];
+    let mut mask = vec![0u8; n * n];
+    for (row, line) in mask.chunks_exact_mut(n).enumerate() {
+        let py = row as f32 + 0.5;
+        for (col, px) in line.iter_mut().enumerate() {
+            let x = col as f32 + 0.5;
+            let d = centers
+                .iter()
+                .map(|&cx| crate::sdf::circle(x - cx, py - y, radius))
+                .fold(f32::MAX, f32::min);
+            *px = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+    mask
+}
+
+fn toolbar_symbol(kind: ToolbarIconKind) -> char {
     use crate::cupertino as icon;
-    let symbol = match kind {
+    match kind {
         ToolbarIconKind::Back => icon::CHEVRON_LEFT,
         ToolbarIconKind::Forward | ToolbarIconKind::ChevronRight => icon::CHEVRON_RIGHT,
         ToolbarIconKind::ChevronUp => icon::CHEVRON_UP,
@@ -127,8 +175,7 @@ pub fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
         ToolbarIconKind::CloseSmall => icon::XMARK,
         ToolbarIconKind::PlusSmall => icon::PLUS,
         ToolbarIconKind::Appearance => icon::CIRCLE_LEFTHALF_FILL,
-    };
-    icon::mask_at(symbol, size, size as f32)
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,8 @@ pub(super) struct Shape {
 pub(super) struct Under {
     up: Arc<AtomicBool>,
     over: Arc<AtomicBool>,
+    /// The app put a window of its own over it.
+    overrun: Arc<AtomicBool>,
     thread: Arc<AtomicU32>,
 }
 
@@ -55,9 +57,11 @@ impl Under {
         let this = Self {
             up: Arc::default(),
             over: Arc::default(),
+            overrun: Arc::default(),
             thread: Arc::default(),
         };
         let (up, over) = (Arc::clone(&this.up), Arc::clone(&this.over));
+        let overrun = Arc::clone(&this.overrun);
         let (id, raw) = (Arc::clone(&this.thread), target.0 as isize);
         std::thread::Builder::new()
             .name("mako-title-under".into())
@@ -65,7 +69,7 @@ impl Under {
             .spawn(move || {
                 // SAFETY: Plain read.
                 id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-                cover(super::window(raw), &shape, &up, &over);
+                cover(super::window(raw), &shape, &up, &over, &overrun);
                 up.store(false, Ordering::Release);
             })
             .ok()?;
@@ -74,6 +78,12 @@ impl Under {
 
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::Acquire)
+    }
+
+    /// Whether the app put a window of its own over it: it is put back on top at once, but what the
+    /// app draws there may be seen for a frame meanwhile, every time.
+    pub fn is_overrun(&self) -> bool {
+        self.overrun.load(Ordering::Acquire)
     }
 }
 
@@ -89,7 +99,7 @@ impl Drop for Under {
 }
 
 /// All of the life of one, on its thread.
-fn cover(target: HWND, shape: &Shape, up: &AtomicBool, over: &AtomicBool) {
+fn cover(target: HWND, shape: &Shape, up: &AtomicBool, over: &AtomicBool, overrun: &AtomicBool) {
     let Some(width) = inside(target) else {
         return;
     };
@@ -146,6 +156,7 @@ fn cover(target: HWND, shape: &Shape, up: &AtomicBool, over: &AtomicBool) {
             // An app may have its buttons in a window of their own, which it puts over all others in
             // it as its size changes.
             if GetWindow(window, GW_HWNDPREV).is_ok_and(|over| !over.is_invalid()) {
+                overrun.store(true, Ordering::Release);
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
                 let _ = SetWindowPos(window, Some(HWND_TOP), 0, 0, 0, 0, flags);
             }
@@ -252,4 +263,105 @@ unsafe extern "system" fn procedure(
 ) -> windows::Win32::Foundation::LRESULT {
     // SAFETY: Nothing of it is ours to answer.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GW_HWNDNEXT, SET_WINDOW_POS_FLAGS, SWP_NOZORDER,
+    };
+
+    use super::*;
+
+    /// Puts a red one over the buttons of the window `MAKO_UNDER_TARGET` names, which is to be on
+    /// the display left of the main one, nudges that window as a drag does, and tells how long the
+    /// cover was under what the app keeps over its buttons each time.
+    #[test]
+    #[ignore = "puts a window inside of an app's; run by hand on the second display"]
+    fn under_live() {
+        let Some(raw) = std::env::var("MAKO_UNDER_TARGET")
+            .ok()
+            .and_then(|hex| isize::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+        else {
+            return;
+        };
+        let target = super::super::window(raw);
+        let mut origin = POINT::default();
+        let mut client = RECT::default();
+        // SAFETY: Plain reads.
+        unsafe {
+            assert!(ClientToScreen(target, &mut origin).as_bool());
+            GetClientRect(target, &mut client).unwrap();
+        }
+        let (width, height) = (client.right + 40, 32);
+        let shape = Shape {
+            pixels: vec![0xffff_0000; (width * height) as usize],
+            width,
+            height,
+            corner: origin,
+            from: client.right - 160,
+        };
+        let under = Under::put(target, shape).expect("a thread");
+        let until = Instant::now() + Duration::from_secs(2);
+        while !under.is_up() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(under.is_up(), "the cover was not put up");
+        // SAFETY: Reads, and moves of the app's window by a pixel, as a drag does.
+        let ours = unsafe { FindWindowExW(Some(target), None, w!("MakoTitleUnder"), None) }.unwrap();
+        // Nothing before it among the windows in the app's.
+        let on_top = || unsafe { GetWindow(ours, GW_HWNDPREV) }.is_err();
+        let mut rect = RECT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(target, &mut rect) };
+        let (mut under_for, mut times) = (Vec::new(), 0);
+        // As its top edge is dragged, by a pixel: or, with `MAKO_UNDER_MOVE`, as it is moved.
+        let moves = std::env::var_os("MAKO_UNDER_MOVE").is_some();
+        let raises = std::env::var_os("MAKO_UNDER_RAISE").is_some();
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        for i in 0..30 {
+            let flags: SET_WINDOW_POS_FLAGS = SWP_NOZORDER | SWP_NOACTIVATE;
+            let (x, y, high) = if moves {
+                (rect.left + (i % 2), rect.top, h)
+            } else {
+                (rect.left, rect.top + (i % 2), h - (i % 2))
+            };
+            let _ = unsafe { SetWindowPos(target, None, x, y, w, high, flags) };
+            if raises {
+                // As an app that puts its own windows over all others in it does.
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if let Ok(next) = unsafe { GetWindow(ours, GW_HWNDNEXT) } {
+                    let _ = unsafe { SetWindowPos(next, Some(HWND_TOP), 0, 0, 0, 0, flags) };
+                }
+            }
+            // Watched until the next move: the app may put its own over a moment later.
+            let moved = Instant::now();
+            let (mut since, mut under_now) = (None, 0u128);
+            while moved.elapsed() < Duration::from_millis(33) {
+                match (on_top(), since) {
+                    (false, None) => since = Some(Instant::now()),
+                    (true, Some(then)) => {
+                        under_now += then.elapsed().as_micros();
+                        since = None;
+                    }
+                    _ => {}
+                }
+                std::thread::yield_now();
+            }
+            if let Some(then) = since {
+                under_now += then.elapsed().as_micros();
+            }
+            if under_now > 0 {
+                times += 1;
+                under_for.push(under_now);
+            }
+        }
+        let flags: SET_WINDOW_POS_FLAGS = SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(target, None, rect.left, rect.top, w, h, flags) };
+        drop(under);
+        let worst = under_for.iter().max().copied().unwrap_or(0);
+        let mean = under_for.iter().sum::<u128>() / under_for.len().max(1) as u128;
+        println!("under the app's own after {times} of 30 moves: mean {mean} us, worst {worst} us");
+    }
 }

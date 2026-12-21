@@ -8,11 +8,10 @@ use mako_chrome::{
 use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
-use crate::color::with_alpha;
 use crate::geom::RectF;
-use crate::glass_surface::glass_capsule;
-use crate::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use crate::icons::{ToolbarIconAtlas, ToolbarIconKind};
 use crate::tokens::ThemeTokens;
+use crate::widgets::toolbar::{ToolbarCell, draw_toolbar_group};
 
 /// The halves of the toolbar's `< >` history pill.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,8 +84,9 @@ pub fn draw_traffic_lights(
     );
 }
 
-/// Draws the Golden Gate toolbar `< >` Liquid Glass pill whose active half lights up as an inset
-/// capsule under pointer hover/press and shows a focus ring on keyboard focus.
+/// Draws the toolbar's `< >` capsule as macOS 27 does: its glass, a line between the halves
+/// while neither is lit, a pill under the half that is hovered or held, a focus ring on
+/// keyboard focus, and each chevron full or faint as there is history to go to.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_nav_pill(
     canvas: &mut Canvas<'_>,
@@ -99,54 +99,20 @@ pub fn draw_nav_pill(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    let radius = (pill.height * 0.5).round();
-    canvas.draw_rounded_shadow(pill, radius, 5.0 * s, 1.0 * s, tokens.panel_shadow);
-    glass_capsule(canvas, pill, s, glass, tokens.glass_tint);
-    canvas.stroke_rounded_rect_specular(pill, radius, tokens.panel_rim, tokens.panel_rim_low);
-    canvas.fill_rect(
-        RectF::new(
-            pill.center_x().round(),
-            pill.y + 8.0 * s,
-            1.0,
-            pill.height - 16.0 * s,
-        ),
-        with_alpha(tokens.secondary, 0.15),
-    );
-    for (button, half, kind) in [
-        (NavButton::Back, back, ToolbarIconKind::Back),
-        (NavButton::Forward, forward, ToolbarIconKind::Forward),
-    ] {
-        let enabled = nav.enabled(button);
-        let inset = 3.0 * s;
-        let well = RectF::new(
-            half.x + inset,
-            half.y + inset,
-            (half.width - inset * 2.0).max(1.0),
-            (half.height - inset * 2.0).max(1.0),
-        );
-        if enabled && (nav.hovered == Some(button) || nav.pressed == Some(button)) {
-            let pressed = nav.pressed == Some(button) && nav.hovered == Some(button);
-            canvas.fill_rounded_rect(
-                well,
-                (well.height * 0.5).round(),
-                with_alpha(tokens.primary, if pressed { 0.16 } else { 0.08 }),
-            );
+    let cell = |button: NavButton, rect: RectF, icon: ToolbarIconKind| {
+        let held = nav.pressed == Some(button);
+        let over = nav.hovered == Some(button);
+        ToolbarCell {
+            enabled: nav.enabled(button),
+            hover: f32::from(u8::from(over)),
+            press: f32::from(u8::from(held && over)),
+            focused: nav.focused == Some(button),
+            ..ToolbarCell::new(rect, icon)
         }
-        if enabled && nav.focused == Some(button) {
-            canvas.focus_ring(well, (well.height * 0.5).round(), with_alpha(tokens.blue, 0.75), s);
-        }
-        blit_toolbar_icon(
-            canvas,
-            icons,
-            kind,
-            (13.0 * s).round() as u32,
-            half.center_x(),
-            pill.center_y(),
-            if enabled {
-                with_alpha(tokens.primary, 0.82)
-            } else {
-                with_alpha(tokens.secondary, 0.32)
-            },
-        );
-    }
+    };
+    let cells = [
+        cell(NavButton::Back, back, ToolbarIconKind::Back),
+        cell(NavButton::Forward, forward, ToolbarIconKind::Forward),
+    ];
+    draw_toolbar_group(canvas, icons, pill, &cells, true, glass, tokens, s);
 }

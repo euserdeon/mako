@@ -6,18 +6,18 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-    IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationTreeWalker,
-    TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    TreeScope_Children, UIA_BoundingRectanglePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_InvokePatternId, UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
     UIA_IsInvokePatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID,
     UIA_ScrollVerticallyScrollablePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
@@ -181,20 +181,121 @@ fn overlap(a: ScreenRect, b: ScreenRect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
-/// What can be pressed, selected, opened or switched.
-fn pressable(uia: &IUIAutomation) -> Option<IUIAutomationCondition> {
-    let conditions: Vec<Option<IUIAutomationCondition>> = [
-        UIA_IsInvokePatternAvailablePropertyId,
-        UIA_IsSelectionItemPatternAvailablePropertyId,
-        UIA_IsExpandCollapsePatternAvailablePropertyId,
-        UIA_IsTogglePatternAvailablePropertyId,
-    ]
-    .into_iter()
-    // SAFETY: Creates a condition.
-    .map(|property| unsafe { uia.CreatePropertyCondition(property, &VARIANT::from(true)) }.ok())
-    .collect();
-    // SAFETY: The array is only read.
-    unsafe { uia.CreateOrConditionFromNativeArray(&conditions) }.ok()
+/// How many parts of a window are looked through at most for what is in its bar.
+const MOST_LOOKED_AT: usize = 3000;
+
+/// What the parts of a window are asked for as they are gone through.
+fn walk_cache(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+    // SAFETY: COM calls on a live interface.
+    unsafe {
+        let cache = uia.CreateCacheRequest().ok()?;
+        for property in [
+            UIA_BoundingRectanglePropertyId,
+            UIA_NamePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsControlElementPropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_ScrollVerticallyScrollablePropertyId,
+        ] {
+            cache.AddProperty(property).ok()?;
+        }
+        // What scrolls may be there for layout alone, which the usual view leaves out.
+        cache.SetTreeFilter(&uia.RawViewCondition().ok()?).ok()?;
+        Some(cache)
+    }
+}
+
+/// Whether something of a window at `at` may hold what is in `bar`: what reaches its rows. Not only
+/// what reaches its columns: what holds the bar of a window may say it starts after the icon in it.
+/// One that says it is nowhere may hold anything.
+fn may_hold(at: RECT, bar: ScreenRect) -> bool {
+    let nowhere = at.right <= at.left || at.bottom <= at.top;
+    nowhere || (at.top < bar.bottom() && at.bottom > bar.y)
+}
+
+/// Whether an element the cache has is one thing that can be pressed, selected, opened or switched.
+///
+/// # Safety
+///
+/// Reads what the cache holds of a live element.
+unsafe fn is_pressable(element: &IUIAutomationElement) -> bool {
+    let has = |property| {
+        // SAFETY: As the caller says.
+        unsafe { element.GetCachedPropertyValue(property) }
+            .is_ok_and(|value| bool::try_from(&value).unwrap_or(false))
+    };
+    has(UIA_IsControlElementPropertyId)
+        && [
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+        ]
+        .into_iter()
+        .any(has)
+}
+
+/// What can be pressed in `bar` under `root`, and where the parts that scroll are. Only what may
+/// hold some of the bar is gone into: a browser has all of its page in its window, many times what
+/// is in its bar, and the app answers for each bit of it with nothing else done meanwhile. Asked
+/// for all of it, one was held up for seconds.
+///
+/// # Safety
+///
+/// COM calls on live interfaces, bounded by their timeouts.
+unsafe fn in_bar(
+    uia: &IUIAutomation,
+    root: IUIAutomationElement,
+    bar: ScreenRect,
+    cache: &IUIAutomationCacheRequest,
+) -> (Vec<IUIAutomationElement>, Vec<RECT>) {
+    let (mut pressable, mut parts) = (Vec::new(), Vec::new());
+    // SAFETY: As the caller says.
+    let Ok(all) = (unsafe { uia.CreateTrueCondition() }) else {
+        return (pressable, parts);
+    };
+    let (mut left, mut looked) = (vec![root], 0);
+    while let Some(element) = left.pop() {
+        looked += 1;
+        if looked > MOST_LOOKED_AT {
+            break;
+        }
+        // SAFETY: As the caller says.
+        let Ok(inside) = (unsafe { element.FindAllBuildCache(TreeScope_Children, &all, cache) })
+        else {
+            continue;
+        };
+        // SAFETY: As above.
+        for n in 0..unsafe { inside.Length() }.unwrap_or(0) {
+            // SAFETY: As above.
+            let Ok(part) = (unsafe { inside.GetElement(n) }) else {
+                continue;
+            };
+            // SAFETY: As above.
+            let Ok(at) = (unsafe { part.CachedBoundingRectangle() }) else {
+                continue;
+            };
+            if !may_hold(at, bar) {
+                continue;
+            }
+            let scrolling = UIA_ScrollVerticallyScrollablePropertyId;
+            // SAFETY: As above.
+            let scrolls = unsafe { part.GetCachedPropertyValue(scrolling) }
+                .is_ok_and(|value| bool::try_from(&value).unwrap_or(false));
+            if scrolls {
+                parts.push(at);
+            }
+            // SAFETY: As above.
+            if unsafe { is_pressable(&part) } {
+                pressable.push(part.clone());
+            }
+            left.push(part);
+        }
+    }
+    (pressable, parts)
 }
 
 /// The windows inside `hwnd` that reach `area`, the smallest first, then itself.
@@ -239,44 +340,27 @@ fn find(
     scale: f32,
 ) -> Vec<(Item, IUIAutomationElement)> {
     let search = || -> Option<Vec<(Item, IUIAutomationElement)>> {
-        let condition = pressable(uia)?;
+        let cache = walk_cache(uia)?;
         // SAFETY: COM calls on live interfaces; every one is bounded by the timeouts.
         unsafe {
-            let cache = uia.CreateCacheRequest().ok()?;
-            cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
-            cache.AddProperty(UIA_NamePropertyId).ok()?;
-            cache
-                .AddProperty(UIA_IsSelectionItemPatternAvailablePropertyId)
-                .ok()?;
-            cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
             let around = uia.CreateCacheRequest().ok()?;
             around.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
             around.AddProperty(UIA_ScrollVerticallyScrollablePropertyId).ok()?;
-            // What scrolls may be there for layout alone, which the usual view leaves out.
             let walker = uia.RawViewWalker().ok()?;
             around.SetTreeFilter(&uia.RawViewCondition().ok()?).ok()?;
-            let moves = uia
-                .CreatePropertyCondition(
-                    UIA_ScrollVerticallyScrollablePropertyId,
-                    &VARIANT::from(true),
-                )
-                .ok()?;
             let wide = window_rect(hwnd)?.width;
             let of_the_page = |area: ScreenRect| {
                 let area = ScreenRect::new(area.x - bar.x, area.y - bar.y, area.width, area.height);
                 is_of_the_page(area, bar, wide, scale)
             };
             for window in windows_at(hwnd, bar) {
-                let Ok(root) = uia.ElementFromHandle(window) else {
+                let Ok(root) = uia.ElementFromHandleBuildCache(window, &cache) else {
                     continue;
                 };
-                let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
-                else {
-                    continue;
-                };
-                let mut found: Vec<_> = (0..all.Length().unwrap_or(0))
-                    .filter_map(|n| {
-                        let element = all.GetElement(n).ok()?;
+                let (all, parts) = in_bar(uia, root, bar, &cache);
+                let mut found: Vec<_> = all
+                    .into_iter()
+                    .filter_map(|element| {
                         let at = element.CachedBoundingRectangle().ok()?;
                         let rect = ScreenRect::new(
                             at.left - bar.x,
@@ -288,9 +372,12 @@ fn find(
                             .CachedName()
                             .map(|n| String::from_utf16_lossy(&n))
                             .unwrap_or_default();
-                        let tab = element
-                            .GetCachedPropertyValue(UIA_IsSelectionItemPatternAvailablePropertyId)
-                            .is_ok_and(|value| bool::try_from(&value).unwrap_or(false));
+                        let has = |property| {
+                            element
+                                .GetCachedPropertyValue(property)
+                                .is_ok_and(|value| bool::try_from(&value).unwrap_or(false))
+                        };
+                        let tab = has(UIA_IsSelectionItemPatternAvailablePropertyId);
                         (rect.x < bar.width && is_one_thing(rect, bar.height, scale))
                             .then_some((Item { rect, name, tab }, element))
                     })
@@ -304,18 +391,13 @@ fn find(
                     found.retain(|(_, element)| seen(element));
                 }
                 // Asked of the app at once, and one by one only for what lies over such a part.
-                let parts: Vec<ScreenRect> = root
-                    .FindAllBuildCache(TreeScope_Descendants, &moves, &around)
-                    .map(|parts| {
-                        (0..parts.Length().unwrap_or(0))
-                            .filter_map(|n| parts.GetElement(n).ok()?.CachedBoundingRectangle().ok())
-                            .map(|at| {
-                                let (w, h) = (at.right - at.left, at.bottom - at.top);
-                                ScreenRect::new(at.left - bar.x, at.top - bar.y, w, h)
-                            })
-                            .collect()
+                let parts: Vec<ScreenRect> = parts
+                    .into_iter()
+                    .map(|at| {
+                        let (w, h) = (at.right - at.left, at.bottom - at.top);
+                        ScreenRect::new(at.left - bar.x, at.top - bar.y, w, h)
                     })
-                    .unwrap_or_default();
+                    .collect();
                 found.retain(|(item, element)| {
                     !parts.iter().any(|part| overlap(*part, item.rect))
                         || !scrolls(&walker, &around, element, of_the_page)
@@ -465,6 +547,19 @@ mod tests {
             name: name.to_string(),
             tab: name == "tab",
         }
+    }
+
+    #[test]
+    fn only_what_reaches_the_rows_of_the_bar_is_gone_into() {
+        let bar = ScreenRect::new(100, 50, 600, 40);
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        // The page of a browser, under its bar: all of it is left out at once.
+        assert!(!may_hold(rect(100, 130, 900, 1000), bar));
+        assert!(!may_hold(rect(100, 0, 900, 50), bar), "what ends where the bar starts");
+        assert!(may_hold(rect(100, 50, 900, 1000), bar), "the window, which holds the bar");
+        // What holds the bar of a window may say it starts right of its icon.
+        assert!(may_hold(rect(800, 52, 900, 80), bar));
+        assert!(may_hold(rect(0, 0, 0, 0), bar), "one that says it is nowhere");
     }
 
     #[test]

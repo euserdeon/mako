@@ -1254,6 +1254,7 @@ impl MonitorMenuBar {
             self.cpu = CpuLayeredBar::new(self.rect.width as u32, self.rect.height as u32);
         }
         self.reassert_appbar();
+        self.sync_kept_clear();
         true
     }
 
@@ -1324,6 +1325,7 @@ impl MonitorMenuBar {
             self.own_capture = false;
         }
         self.sync_capture_pace();
+        self.sync_kept_clear();
     }
 
     /// Draws the bar's glass from a capture of its own, started now unless it has one already.
@@ -1338,6 +1340,7 @@ impl MonitorMenuBar {
             self.own_capture = true;
         }
         self.sync_capture_pace();
+        self.sync_kept_clear();
     }
 
     /// The wallpaper changed. A Dock tells its own capture.
@@ -1910,6 +1913,7 @@ impl MonitorMenuBar {
         has_open_menu: bool,
     ) {
         self.fullscreen_active = ctx.fullscreen_active;
+        self.sync_kept_clear();
         self.window_under = ctx.top_window_touching;
         self.ui.set_window_touching_top(ctx.top_window_touching);
         let cursor = if self.is_to_hide(cfg) && !has_open_menu {
@@ -1933,6 +1937,18 @@ impl MonitorMenuBar {
             self.appbar = Some(TopBarAppBarGuard::register(self.hwnd, screen, self.rect.height));
         } else if !keep {
             self.appbar = None;
+        }
+        self.sync_kept_clear();
+    }
+
+    /// While it keeps its strip, windows have no place under it: its glass shows none, only the
+    /// wallpaper. Some reach in all the same, and it would blink with their colour: the edge of a
+    /// maximized window, and an app being maximized, which draws its bar there for a frame or two.
+    /// An app in full screen is over the strip too, and is seen.
+    fn sync_kept_clear(&self) {
+        if let Some(capture) = self.gpu.as_ref().and_then(|gpu| gpu.capture.as_ref()) {
+            let kept = kept_clear(self.rect, self.appbar.is_some(), self.fullscreen_active);
+            capture.keep_clear(kept);
         }
     }
 
@@ -2048,6 +2064,13 @@ fn pane_shape(shape: MenuBarShape, plate: RectF, scale: f32) -> GlassShape {
 }
 
 /// How soon the bar needs the desktop's changes, as it looks now.
+/// What of the desktop behind a bar at `rect` its glass shows no window in: all of it while it
+/// keeps its strip, which windows are kept out of; none while it gives the strip back, or an app
+/// in `full_screen` is over it, and they may be under it.
+fn kept_clear(rect: ScreenRect, keeps_its_strip: bool, full_screen: bool) -> Option<ScreenRect> {
+    (keeps_its_strip && !full_screen).then_some(rect)
+}
+
 fn capture_pace(ui: &MenuBarUiState) -> CapturePace {
     if ui.hide_fraction.target >= 1.0 && ui.hide_fraction.is_settled() {
         CapturePace::Asleep
@@ -2359,6 +2382,17 @@ mod tests {
         assert_eq!(capture_pace(&ui), CapturePace::Asleep);
         ui.set_hidden(false);
         assert_eq!(capture_pace(&ui), CapturePace::Live, "as it starts to come back");
+    }
+
+    /// No window is seen in the glass of a bar that keeps its strip, which windows are kept out
+    /// of, however they reach in; one that gives it back, or has an app in full screen over it,
+    /// may have them under it, and shows them.
+    #[test]
+    fn the_glass_shows_no_window_under_a_bar_that_keeps_its_strip() {
+        let rect = ScreenRect::new(-1366, 0, 1366, 28);
+        assert_eq!(kept_clear(rect, true, false), Some(rect));
+        assert_eq!(kept_clear(rect, false, false), None, "it gave the strip back");
+        assert_eq!(kept_clear(rect, true, true), None, "an app in full screen is over it");
     }
 
     /// The text reads over the bar's frost in either theme, at any tint, whatever is behind.
