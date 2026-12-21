@@ -41,6 +41,20 @@ pub(crate) enum PanelGlyph {
     Stopwatch,
     Calendar,
     Sliders,
+    /// Sharing with what is near: rings open below, round a dot, as AirDrop draws it.
+    Nearby,
+    /// Windows side by side: a large one, three small ones beside it (Stage Manager's place).
+    Stage,
+    /// One screen in front of another: sending the picture to another display.
+    Mirror,
+    /// A circle half filled: the light or dark look.
+    Contrast,
+    /// A picture's corners: taking a screenshot.
+    Capture,
+    /// A tick: the one picked in a list.
+    Check,
+    /// Headphones over the ears.
+    Headphones,
 }
 
 /// The most glyph masks kept: a panel draws a dozen glyphs at a size or two each, and a few
@@ -65,8 +79,8 @@ thread_local! {
     static APPEARANCE: RefCell<AppearanceMasks> = RefCell::new(HashMap::new());
 }
 
-/// `kind` among the Cupertino icons, which every panel but Control Center draws; `None` where the set
-/// has none like it.
+/// `kind` among the Cupertino icons, which every panel draws; `None` where the set has none like it
+/// and Mako's own is drawn.
 fn symbol(kind: PanelGlyph) -> Option<char> {
     use mako_ui::cupertino as set;
     Some(match kind {
@@ -91,7 +105,16 @@ fn symbol(kind: PanelGlyph) -> Option<char> {
         PanelGlyph::Stopwatch => set::STOPWATCH,
         PanelGlyph::Calendar => set::CALENDAR,
         PanelGlyph::Sliders => set::SLIDER_HORIZONTAL_3,
-        PanelGlyph::Output | PanelGlyph::Ethernet | PanelGlyph::Leave => return None,
+        PanelGlyph::Stage => set::RECTANGLE_STACK,
+        PanelGlyph::Mirror => set::RECTANGLE_ON_RECTANGLE,
+        PanelGlyph::Capture => set::CAMERA_VIEWFINDER,
+        PanelGlyph::Headphones => set::HEADPHONES,
+        PanelGlyph::Output
+        | PanelGlyph::Ethernet
+        | PanelGlyph::Leave
+        | PanelGlyph::Nearby
+        | PanelGlyph::Contrast
+        | PanelGlyph::Check => return None,
     })
 }
 
@@ -112,7 +135,7 @@ pub(crate) fn symbol_mask(icon: char, side: u32) -> Mask {
     })
 }
 
-/// `kind` as every panel but Control Center has it: from the Cupertino icons, where they have it.
+/// `kind` as every panel has it: from the Cupertino icons, where they have it.
 pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Mask {
     symbol(kind).map_or_else(|| own_mask(kind, side), |icon| symbol_mask(icon, side.clamp(6, 128)))
 }
@@ -304,7 +327,66 @@ fn distance(kind: PanelGlyph, x: f32, y: f32, stroke: f32) -> f32 {
                 .min(circle(x, y - cy, 0.11))
                 .min(triangle)
         }
+        PanelGlyph::Nearby => {
+            // A dot, and three bold arcs round it, open below with round ends.
+            let y = y + 0.05;
+            open_arc(x, y, 0.34, 0.068, 0.70)
+                .min(open_arc(x, y, 0.56, 0.068, 0.70))
+                .min(open_arc(x, y, 0.78, 0.068, 0.70))
+                .min(circle(x, y, 0.135))
+        }
+        PanelGlyph::Stage => {
+            let large = rounded_box(x - 0.22, y, 0.56, 0.50, 0.12).abs() - stroke * 0.62;
+            let small = |cy: f32| rounded_box(x + 0.72, y - cy, 0.13, 0.12, 0.04);
+            large.min(small(-0.36)).min(small(0.0)).min(small(0.36))
+        }
+        PanelGlyph::Mirror => {
+            let back = rounded_box(x + 0.14, y + 0.14, 0.62, 0.46, 0.12).abs() - stroke * 0.62;
+            let front_box = rounded_box(x - 0.16, y - 0.18, 0.62, 0.46, 0.12);
+            // The one behind is hidden where the front one lies over it.
+            back.max(-front_box).min(front_box.abs() - stroke * 0.62)
+        }
+        PanelGlyph::Contrast => {
+            // A bold ring, and in it a disc's right half filled and a small disc's left half:
+            // where the one is filled the other is not.
+            let len = x.hypot(y);
+            let rim = (len - 0.75).abs() - 0.11;
+            let half = -x;
+            let middle = len - 0.30;
+            let either = half.min(middle).max(-half.max(middle));
+            rim.min(either.max(len - 0.66))
+        }
+        PanelGlyph::Capture => {
+            // Four corners of a frame, and a dot in the middle.
+            let (ax, ay) = (x.abs(), y.abs());
+            let corner = segment(ax, ay, 0.40, 0.66, 0.74, 0.66)
+                .min(segment(ax, ay, 0.74, 0.30, 0.74, 0.66))
+                - stroke * 0.62;
+            corner.min(circle(x, y, 0.16))
+        }
+        PanelGlyph::Check => segment(x, y, -0.58, 0.02, -0.18, 0.44)
+            .min(segment(x, y, -0.18, 0.44, 0.62, -0.50))
+            - stroke * 0.78,
+        PanelGlyph::Headphones => {
+            let band = ring(x, y + 0.04, 0.66, stroke * 0.66).max(y + 0.04);
+            let cup = |side: f32| rounded_box(x - side * 0.56, y - 0.30, 0.15, 0.30, 0.10);
+            band.min(segment(x.abs(), y, 0.66, -0.04, 0.66, 0.20) - stroke * 0.66)
+                .min(cup(1.0))
+                .min(cup(-1.0))
+        }
     }
+}
+
+/// An arc of `radius` (half `thick`), open below over `gap` radians either side of straight down,
+/// with round ends.
+fn open_arc(x: f32, y: f32, radius: f32, thick: f32, gap: f32) -> f32 {
+    // From straight down, either way.
+    let from_down = x.abs().atan2(y);
+    if from_down > gap {
+        return (x.hypot(y) - radius).abs() - thick;
+    }
+    let (s, c) = gap.sin_cos();
+    (x.abs() - radius * s).hypot(y - radius * c) - thick
 }
 
 /// The Appearance glyph between its looks (see `appearance_mask`). Turning to night, the sun's
@@ -389,7 +471,14 @@ fn waves(x: f32, y: f32, stroke: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [PanelGlyph; 24] = [
+    const ALL: [PanelGlyph; 31] = [
+        PanelGlyph::Nearby,
+        PanelGlyph::Stage,
+        PanelGlyph::Mirror,
+        PanelGlyph::Contrast,
+        PanelGlyph::Capture,
+        PanelGlyph::Check,
+        PanelGlyph::Headphones,
         PanelGlyph::Wifi,
         PanelGlyph::Bluetooth,
         PanelGlyph::Moon,
@@ -528,9 +617,10 @@ mod tests {
         }
     }
 
-    /// Control Center keeps Mako's own drawings; everything else has the Cupertino icons, each once.
+    /// The panels have the Cupertino icons where the set has them, each drawn once, and Mako's own
+    /// where it does not.
     #[test]
-    fn the_panels_have_the_cupertino_icons_and_control_center_its_own() {
+    fn the_panels_have_the_cupertino_icons_where_the_set_has_them() {
         for glyph in ALL {
             let shown = mask(glyph, 20);
             assert!(shown.iter().filter(|&&a| a > 128).count() > 8, "{glyph:?}");

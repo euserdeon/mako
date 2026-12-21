@@ -660,6 +660,42 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
+/// What a paired Bluetooth device is, read from its class of device (classic) or its
+/// appearance (Low Energy). It only chooses the device's symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BluetoothKind {
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    Phone,
+    Computer,
+    Gamepad,
+    #[default]
+    Other,
+}
+
+/// A Bluetooth device paired with this PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothDevice {
+    /// The device's Windows id (`Bluetooth#…` or `BluetoothLE#…`), given back to connect it.
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub kind: BluetoothKind,
+}
+
+/// Who may send to this PC with Windows' Nearby sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NearbySharing {
+    /// The PC cannot share nearby (no Bluetooth, or a policy turns it off).
+    #[default]
+    Unavailable,
+    Off,
+    MyDevices,
+    Everyone,
+}
+
 /// Live media session metadata (SMTC / Now Playing).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MediaPlaybackState {
@@ -724,6 +760,9 @@ pub struct ControlCenterState {
     pub muted: bool,
     pub audio_devices: Vec<AudioDevice>,
     pub media: MediaPlaybackState,
+    /// Paired Bluetooth devices, connected ones first.
+    pub bluetooth_devices: Vec<BluetoothDevice>,
+    pub nearby_sharing: NearbySharing,
 }
 
 impl Default for ControlCenterState {
@@ -741,6 +780,8 @@ impl Default for ControlCenterState {
             muted: false,
             audio_devices: Vec::new(),
             media: MediaPlaybackState::default(),
+            bluetooth_devices: Vec::new(),
+            nearby_sharing: NearbySharing::default(),
         }
     }
 }

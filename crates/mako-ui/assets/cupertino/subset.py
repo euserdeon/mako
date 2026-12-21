@@ -15,13 +15,13 @@ from fontTools import subset
 NAMES = """
 alarm arrow_clockwise arrow_down_circle arrow_right_arrow_left equal arrow_up_left_arrow_down_right
 arrow_up_right_square arrow_uturn_left arrow_uturn_right backward_fill battery_empty battery_full
-bell_fill bell_slash_fill bluetooth bolt bolt_fill calendar checkmark checkmark_square chevron_down
+bell_fill bell_slash_fill bluetooth bolt bolt_fill calendar camera_viewfinder checkmark checkmark_square chevron_down
 chevron_left chevron_left_slash_chevron_right chevron_right chevron_up circle_lefthalf_fill clock cloud
 desktopcomputer doc doc_fill doc_on_clipboard doc_on_clipboard_fill doc_on_doc ellipsis_circle eye
-eye_slash film folder folder_badge_plus forward_fill gear_alt gear_alt_fill globe hourglass house
+eye_slash film folder folder_badge_plus forward_fill gear_alt gear_alt_fill globe headphones hourglass house
 house_fill info_circle list_bullet lock lock_fill lock_shield macwindow minus_circle moon moon_fill
 music_note pause_fill pencil person_fill photo pin pin_slash play_fill plus plus_square_on_square power
-question_circle rectangle_dock rectangle_split_3x1 rocket_fill scissors search share
+question_circle rectangle_dock rectangle_on_rectangle rectangle_split_3x1 rectangle_stack rocket_fill scissors search share
 slider_horizontal_3 speaker_2_fill speaker_slash_fill square_arrow_right square_grid_2x2
 square_grid_2x2_fill square_lefthalf_fill square_righthalf_fill square_split_2x1 square_stack_3d_up
 stopwatch sun_max_fill tag timer trash trash_slash tray tv uiwindow_split_2x1 viewfinder wifi

@@ -456,11 +456,24 @@ impl MenuMaterial {
             (MENU, 0.55)
         };
         self.dock_light[3] = reach.kept(theme);
+        if in_pieces {
+            // macOS 27's pieces blur what is behind by about 3.75 pt (a deviation, measured), a
+            // little more over something busy, and all of it from the wide blur, read once.
+            let blur = Self::PIECE_BLUR + Self::PIECE_BUSY_BLUR * text.busy.clamp(0.0, 1.0);
+            self.material[2] = 1.0;
+            self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
+            return self;
+        }
         let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
         self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
         self
     }
+
+    /// The blur of Control Center's pieces in DIPs (a Gaussian's deviation), and how much more
+    /// over something busy.
+    pub(crate) const PIECE_BLUR: f32 = 3.75;
+    pub(crate) const PIECE_BUSY_BLUR: f32 = 2.25;
 
     /// Its text is this light, `0..=1`: between the two of `with_text` and `with_fuse` while the
     /// one turns into the other. Goes after them.
