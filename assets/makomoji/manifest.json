@@ -1,0 +1,1230 @@
+{
+  "name": "Makomoji",
+  "version": "3.0.0",
+  "phase": 1,
+  "category": "Smileys & Emotion",
+  "count": 171,
+  "nano_banana_3d_count": 10,
+  "nano_banana_3d_codes": [
+    "1f479",
+    "1f47a",
+    "1f47b",
+    "1f47d",
+    "1f480",
+    "1f4a9",
+    "1f648",
+    "1f916",
+    "1f921",
+    "2620-fe0f"
+  ],
+  "license": "Original Makomoji v3 artwork (with select hand-pose base paths adapted from Twemoji under CC-BY 4.0). Zero proprietary Apple assets.",
+  "emojis": [
+    {
+      "idx": 1,
+      "code": "1f600",
+      "name": "grinning",
+      "svg": "svg/1f600.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 2,
+      "code": "1f603",
+      "name": "smiley",
+      "svg": "svg/1f603.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 3,
+      "code": "1f604",
+      "name": "smile",
+      "svg": "svg/1f604.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 4,
+      "code": "1f601",
+      "name": "grin",
+      "svg": "svg/1f601.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 5,
+      "code": "1f606",
+      "name": "laughing",
+      "svg": "svg/1f606.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 6,
+      "code": "1f605",
+      "name": "sweat_smile",
+      "svg": "svg/1f605.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 7,
+      "code": "1f923",
+      "name": "rolling_on_the_floor_laughing",
+      "svg": "svg/1f923.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 8,
+      "code": "1f602",
+      "name": "joy",
+      "svg": "svg/1f602.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 9,
+      "code": "1f642",
+      "name": "slightly_smiling_face",
+      "svg": "svg/1f642.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 10,
+      "code": "1f643",
+      "name": "upside_down_face",
+      "svg": "svg/1f643.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 11,
+      "code": "1fae0",
+      "name": "melting_face",
+      "svg": "svg/1fae0.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 12,
+      "code": "1f609",
+      "name": "wink",
+      "svg": "svg/1f609.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 13,
+      "code": "1f60a",
+      "name": "blush",
+      "svg": "svg/1f60a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 14,
+      "code": "1f607",
+      "name": "innocent",
+      "svg": "svg/1f607.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 15,
+      "code": "1f970",
+      "name": "smiling_face_with_3_hearts",
+      "svg": "svg/1f970.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 16,
+      "code": "1f60d",
+      "name": "heart_eyes",
+      "svg": "svg/1f60d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 17,
+      "code": "1f929",
+      "name": "star-struck",
+      "svg": "svg/1f929.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 18,
+      "code": "1f618",
+      "name": "kissing_heart",
+      "svg": "svg/1f618.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 19,
+      "code": "1f617",
+      "name": "kissing",
+      "svg": "svg/1f617.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 20,
+      "code": "263a-fe0f",
+      "name": "relaxed",
+      "svg": "svg/263a-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 21,
+      "code": "1f61a",
+      "name": "kissing_closed_eyes",
+      "svg": "svg/1f61a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 22,
+      "code": "1f619",
+      "name": "kissing_smiling_eyes",
+      "svg": "svg/1f619.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 23,
+      "code": "1f972",
+      "name": "smiling_face_with_tear",
+      "svg": "svg/1f972.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 24,
+      "code": "1f60b",
+      "name": "yum",
+      "svg": "svg/1f60b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 25,
+      "code": "1f61b",
+      "name": "stuck_out_tongue",
+      "svg": "svg/1f61b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 26,
+      "code": "1f61c",
+      "name": "stuck_out_tongue_winking_eye",
+      "svg": "svg/1f61c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 27,
+      "code": "1f92a",
+      "name": "zany_face",
+      "svg": "svg/1f92a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 28,
+      "code": "1f61d",
+      "name": "stuck_out_tongue_closed_eyes",
+      "svg": "svg/1f61d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 29,
+      "code": "1f911",
+      "name": "money_mouth_face",
+      "svg": "svg/1f911.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 30,
+      "code": "1f917",
+      "name": "hugging_face",
+      "svg": "svg/1f917.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 31,
+      "code": "1f92d",
+      "name": "face_with_hand_over_mouth",
+      "svg": "svg/1f92d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 32,
+      "code": "1fae2",
+      "name": "face_with_open_eyes_and_hand_over_mouth",
+      "svg": "svg/1fae2.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 33,
+      "code": "1fae3",
+      "name": "face_with_peeking_eye",
+      "svg": "svg/1fae3.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 34,
+      "code": "1f92b",
+      "name": "shushing_face",
+      "svg": "svg/1f92b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 35,
+      "code": "1f914",
+      "name": "thinking_face",
+      "svg": "svg/1f914.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 36,
+      "code": "1fae1",
+      "name": "saluting_face",
+      "svg": "svg/1fae1.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 37,
+      "code": "1f910",
+      "name": "zipper_mouth_face",
+      "svg": "svg/1f910.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 38,
+      "code": "1f928",
+      "name": "face_with_raised_eyebrow",
+      "svg": "svg/1f928.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 39,
+      "code": "1f610",
+      "name": "neutral_face",
+      "svg": "svg/1f610.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 40,
+      "code": "1f611",
+      "name": "expressionless",
+      "svg": "svg/1f611.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 41,
+      "code": "1f636",
+      "name": "no_mouth",
+      "svg": "svg/1f636.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 42,
+      "code": "1fae5",
+      "name": "dotted_line_face",
+      "svg": "svg/1fae5.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 43,
+      "code": "1f636-200d-1f32b-fe0f",
+      "name": "face_in_clouds",
+      "svg": "svg/1f636-200d-1f32b-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 44,
+      "code": "1f60f",
+      "name": "smirk",
+      "svg": "svg/1f60f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 45,
+      "code": "1f612",
+      "name": "unamused",
+      "svg": "svg/1f612.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 46,
+      "code": "1f644",
+      "name": "face_with_rolling_eyes",
+      "svg": "svg/1f644.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 47,
+      "code": "1f62c",
+      "name": "grimacing",
+      "svg": "svg/1f62c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 48,
+      "code": "1f62e-200d-1f4a8",
+      "name": "face_exhaling",
+      "svg": "svg/1f62e-200d-1f4a8.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 49,
+      "code": "1f925",
+      "name": "lying_face",
+      "svg": "svg/1f925.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 50,
+      "code": "1fae8",
+      "name": "shaking_face",
+      "svg": "svg/1fae8.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 51,
+      "code": "1f642-200d-2194-fe0f",
+      "name": "head_shaking_horizontally",
+      "svg": "svg/1f642-200d-2194-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 52,
+      "code": "1f642-200d-2195-fe0f",
+      "name": "head_shaking_vertically",
+      "svg": "svg/1f642-200d-2195-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 53,
+      "code": "1f60c",
+      "name": "relieved",
+      "svg": "svg/1f60c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 54,
+      "code": "1f614",
+      "name": "pensive",
+      "svg": "svg/1f614.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 55,
+      "code": "1f62a",
+      "name": "sleepy",
+      "svg": "svg/1f62a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 56,
+      "code": "1f924",
+      "name": "drooling_face",
+      "svg": "svg/1f924.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 57,
+      "code": "1f634",
+      "name": "sleeping",
+      "svg": "svg/1f634.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 58,
+      "code": "1fae9",
+      "name": "face_with_bags_under_eyes",
+      "svg": "svg/1fae9.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 59,
+      "code": "1f637",
+      "name": "mask",
+      "svg": "svg/1f637.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 60,
+      "code": "1f912",
+      "name": "face_with_thermometer",
+      "svg": "svg/1f912.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 61,
+      "code": "1f915",
+      "name": "face_with_head_bandage",
+      "svg": "svg/1f915.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 62,
+      "code": "1f922",
+      "name": "nauseated_face",
+      "svg": "svg/1f922.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 63,
+      "code": "1f92e",
+      "name": "face_vomiting",
+      "svg": "svg/1f92e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 64,
+      "code": "1f927",
+      "name": "sneezing_face",
+      "svg": "svg/1f927.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 65,
+      "code": "1f975",
+      "name": "hot_face",
+      "svg": "svg/1f975.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 66,
+      "code": "1f976",
+      "name": "cold_face",
+      "svg": "svg/1f976.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 67,
+      "code": "1f974",
+      "name": "woozy_face",
+      "svg": "svg/1f974.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 68,
+      "code": "1f635",
+      "name": "dizzy_face",
+      "svg": "svg/1f635.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 69,
+      "code": "1f635-200d-1f4ab",
+      "name": "face_with_spiral_eyes",
+      "svg": "svg/1f635-200d-1f4ab.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 70,
+      "code": "1f92f",
+      "name": "exploding_head",
+      "svg": "svg/1f92f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 71,
+      "code": "1f920",
+      "name": "face_with_cowboy_hat",
+      "svg": "svg/1f920.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 72,
+      "code": "1f973",
+      "name": "partying_face",
+      "svg": "svg/1f973.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 73,
+      "code": "1f978",
+      "name": "disguised_face",
+      "svg": "svg/1f978.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 74,
+      "code": "1f60e",
+      "name": "sunglasses",
+      "svg": "svg/1f60e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 75,
+      "code": "1f913",
+      "name": "nerd_face",
+      "svg": "svg/1f913.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 76,
+      "code": "1f9d0",
+      "name": "face_with_monocle",
+      "svg": "svg/1f9d0.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 77,
+      "code": "1f615",
+      "name": "confused",
+      "svg": "svg/1f615.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 78,
+      "code": "1fae4",
+      "name": "face_with_diagonal_mouth",
+      "svg": "svg/1fae4.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 79,
+      "code": "1f61f",
+      "name": "worried",
+      "svg": "svg/1f61f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 80,
+      "code": "1f641",
+      "name": "slightly_frowning_face",
+      "svg": "svg/1f641.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 81,
+      "code": "2639-fe0f",
+      "name": "white_frowning_face",
+      "svg": "svg/2639-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 82,
+      "code": "1f62e",
+      "name": "open_mouth",
+      "svg": "svg/1f62e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 83,
+      "code": "1f62f",
+      "name": "hushed",
+      "svg": "svg/1f62f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 84,
+      "code": "1f632",
+      "name": "astonished",
+      "svg": "svg/1f632.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 85,
+      "code": "1f633",
+      "name": "flushed",
+      "svg": "svg/1f633.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 86,
+      "code": "1faea",
+      "name": "distorted_face",
+      "svg": "svg/1faea.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 87,
+      "code": "1f97a",
+      "name": "pleading_face",
+      "svg": "svg/1f97a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 88,
+      "code": "1f979",
+      "name": "face_holding_back_tears",
+      "svg": "svg/1f979.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 89,
+      "code": "1f626",
+      "name": "frowning",
+      "svg": "svg/1f626.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 90,
+      "code": "1f627",
+      "name": "anguished",
+      "svg": "svg/1f627.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 91,
+      "code": "1f628",
+      "name": "fearful",
+      "svg": "svg/1f628.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 92,
+      "code": "1f630",
+      "name": "cold_sweat",
+      "svg": "svg/1f630.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 93,
+      "code": "1f625",
+      "name": "disappointed_relieved",
+      "svg": "svg/1f625.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 94,
+      "code": "1f622",
+      "name": "cry",
+      "svg": "svg/1f622.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 95,
+      "code": "1f62d",
+      "name": "sob",
+      "svg": "svg/1f62d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 96,
+      "code": "1f631",
+      "name": "scream",
+      "svg": "svg/1f631.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 97,
+      "code": "1f616",
+      "name": "confounded",
+      "svg": "svg/1f616.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 98,
+      "code": "1f623",
+      "name": "persevere",
+      "svg": "svg/1f623.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 99,
+      "code": "1f61e",
+      "name": "disappointed",
+      "svg": "svg/1f61e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 100,
+      "code": "1f613",
+      "name": "sweat",
+      "svg": "svg/1f613.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 101,
+      "code": "1f629",
+      "name": "weary",
+      "svg": "svg/1f629.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 102,
+      "code": "1f62b",
+      "name": "tired_face",
+      "svg": "svg/1f62b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 103,
+      "code": "1f971",
+      "name": "yawning_face",
+      "svg": "svg/1f971.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 104,
+      "code": "1f624",
+      "name": "triumph",
+      "svg": "svg/1f624.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 105,
+      "code": "1f621",
+      "name": "rage",
+      "svg": "svg/1f621.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 106,
+      "code": "1f620",
+      "name": "angry",
+      "svg": "svg/1f620.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 107,
+      "code": "1f92c",
+      "name": "face_with_symbols_on_mouth",
+      "svg": "svg/1f92c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 108,
+      "code": "1f608",
+      "name": "smiling_imp",
+      "svg": "svg/1f608.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 109,
+      "code": "1f47f",
+      "name": "imp",
+      "svg": "svg/1f47f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 110,
+      "code": "1f480",
+      "name": "skull",
+      "svg": "svg/1f480.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f480.png"
+    },
+    {
+      "idx": 111,
+      "code": "2620-fe0f",
+      "name": "skull_and_crossbones",
+      "svg": "svg/2620-fe0f.svg",
+      "source": "nano_banana_3d",
+      "png": "png/2620-fe0f.png"
+    },
+    {
+      "idx": 112,
+      "code": "1f4a9",
+      "name": "hankey",
+      "svg": "svg/1f4a9.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f4a9.png"
+    },
+    {
+      "idx": 113,
+      "code": "1f921",
+      "name": "clown_face",
+      "svg": "svg/1f921.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f921.png"
+    },
+    {
+      "idx": 114,
+      "code": "1f479",
+      "name": "japanese_ogre",
+      "svg": "svg/1f479.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f479.png"
+    },
+    {
+      "idx": 115,
+      "code": "1f47a",
+      "name": "japanese_goblin",
+      "svg": "svg/1f47a.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f47a.png"
+    },
+    {
+      "idx": 116,
+      "code": "1f47b",
+      "name": "ghost",
+      "svg": "svg/1f47b.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f47b.png"
+    },
+    {
+      "idx": 117,
+      "code": "1f47d",
+      "name": "alien",
+      "svg": "svg/1f47d.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f47d.png"
+    },
+    {
+      "idx": 118,
+      "code": "1f47e",
+      "name": "space_invader",
+      "svg": "svg/1f47e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 119,
+      "code": "1f916",
+      "name": "robot_face",
+      "svg": "svg/1f916.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f916.png"
+    },
+    {
+      "idx": 120,
+      "code": "1f63a",
+      "name": "smiley_cat",
+      "svg": "svg/1f63a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 121,
+      "code": "1f638",
+      "name": "smile_cat",
+      "svg": "svg/1f638.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 122,
+      "code": "1f639",
+      "name": "joy_cat",
+      "svg": "svg/1f639.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 123,
+      "code": "1f63b",
+      "name": "heart_eyes_cat",
+      "svg": "svg/1f63b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 124,
+      "code": "1f63c",
+      "name": "smirk_cat",
+      "svg": "svg/1f63c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 125,
+      "code": "1f63d",
+      "name": "kissing_cat",
+      "svg": "svg/1f63d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 126,
+      "code": "1f640",
+      "name": "scream_cat",
+      "svg": "svg/1f640.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 127,
+      "code": "1f63f",
+      "name": "crying_cat_face",
+      "svg": "svg/1f63f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 128,
+      "code": "1f63e",
+      "name": "pouting_cat",
+      "svg": "svg/1f63e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 129,
+      "code": "1f648",
+      "name": "see_no_evil",
+      "svg": "svg/1f648.svg",
+      "source": "nano_banana_3d",
+      "png": "png/1f648.png"
+    },
+    {
+      "idx": 130,
+      "code": "1f649",
+      "name": "hear_no_evil",
+      "svg": "svg/1f649.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 131,
+      "code": "1f64a",
+      "name": "speak_no_evil",
+      "svg": "svg/1f64a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 132,
+      "code": "1f48c",
+      "name": "love_letter",
+      "svg": "svg/1f48c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 133,
+      "code": "1f498",
+      "name": "cupid",
+      "svg": "svg/1f498.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 134,
+      "code": "1f49d",
+      "name": "gift_heart",
+      "svg": "svg/1f49d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 135,
+      "code": "1f496",
+      "name": "sparkling_heart",
+      "svg": "svg/1f496.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 136,
+      "code": "1f497",
+      "name": "heartpulse",
+      "svg": "svg/1f497.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 137,
+      "code": "1f493",
+      "name": "heartbeat",
+      "svg": "svg/1f493.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 138,
+      "code": "1f49e",
+      "name": "revolving_hearts",
+      "svg": "svg/1f49e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 139,
+      "code": "1f495",
+      "name": "two_hearts",
+      "svg": "svg/1f495.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 140,
+      "code": "1f49f",
+      "name": "heart_decoration",
+      "svg": "svg/1f49f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 141,
+      "code": "2763-fe0f",
+      "name": "heavy_heart_exclamation_mark_ornament",
+      "svg": "svg/2763-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 142,
+      "code": "1f494",
+      "name": "broken_heart",
+      "svg": "svg/1f494.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 143,
+      "code": "2764-fe0f-200d-1f525",
+      "name": "heart_on_fire",
+      "svg": "svg/2764-fe0f-200d-1f525.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 144,
+      "code": "2764-fe0f-200d-1fa79",
+      "name": "mending_heart",
+      "svg": "svg/2764-fe0f-200d-1fa79.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 145,
+      "code": "2764-fe0f",
+      "name": "heart",
+      "svg": "svg/2764-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 146,
+      "code": "1fa77",
+      "name": "pink_heart",
+      "svg": "svg/1fa77.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 147,
+      "code": "1f9e1",
+      "name": "orange_heart",
+      "svg": "svg/1f9e1.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 148,
+      "code": "1f49b",
+      "name": "yellow_heart",
+      "svg": "svg/1f49b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 149,
+      "code": "1f49a",
+      "name": "green_heart",
+      "svg": "svg/1f49a.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 150,
+      "code": "1f499",
+      "name": "blue_heart",
+      "svg": "svg/1f499.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 151,
+      "code": "1fa75",
+      "name": "light_blue_heart",
+      "svg": "svg/1fa75.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 152,
+      "code": "1f49c",
+      "name": "purple_heart",
+      "svg": "svg/1f49c.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 153,
+      "code": "1f90e",
+      "name": "brown_heart",
+      "svg": "svg/1f90e.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 154,
+      "code": "1f5a4",
+      "name": "black_heart",
+      "svg": "svg/1f5a4.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 155,
+      "code": "1fa76",
+      "name": "grey_heart",
+      "svg": "svg/1fa76.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 156,
+      "code": "1f90d",
+      "name": "white_heart",
+      "svg": "svg/1f90d.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 157,
+      "code": "1f48b",
+      "name": "kiss",
+      "svg": "svg/1f48b.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 158,
+      "code": "1f4af",
+      "name": "100",
+      "svg": "svg/1f4af.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 159,
+      "code": "1f4a2",
+      "name": "anger",
+      "svg": "svg/1f4a2.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 160,
+      "code": "1faef",
+      "name": "fight_cloud",
+      "svg": "svg/1faef.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 161,
+      "code": "1f4a5",
+      "name": "boom",
+      "svg": "svg/1f4a5.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 162,
+      "code": "1f4ab",
+      "name": "dizzy",
+      "svg": "svg/1f4ab.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 163,
+      "code": "1f4a6",
+      "name": "sweat_drops",
+      "svg": "svg/1f4a6.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 164,
+      "code": "1f4a8",
+      "name": "dash",
+      "svg": "svg/1f4a8.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 165,
+      "code": "1f573-fe0f",
+      "name": "hole",
+      "svg": "svg/1f573-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 166,
+      "code": "1f4ac",
+      "name": "speech_balloon",
+      "svg": "svg/1f4ac.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 167,
+      "code": "1f441-fe0f-200d-1f5e8-fe0f",
+      "name": "eye-in-speech-bubble",
+      "svg": "svg/1f441-fe0f-200d-1f5e8-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 168,
+      "code": "1f5e8-fe0f",
+      "name": "left_speech_bubble",
+      "svg": "svg/1f5e8-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 169,
+      "code": "1f5ef-fe0f",
+      "name": "right_anger_bubble",
+      "svg": "svg/1f5ef-fe0f.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 170,
+      "code": "1f4ad",
+      "name": "thought_balloon",
+      "svg": "svg/1f4ad.svg",
+      "source": "makomoji_v3_svg"
+    },
+    {
+      "idx": 171,
+      "code": "1f4a4",
+      "name": "zzz",
+      "svg": "svg/1f4a4.svg",
+      "source": "makomoji_v3_svg"
+    }
+  ]
+}

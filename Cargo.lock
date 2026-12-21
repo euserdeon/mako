@@ -1221,6 +1221,7 @@ dependencies = [
  "shell-ipc",
  "shell-ports",
  "shell-ui",
+ "space-core",
  "tidal-glass",
  "windows",
  "windows-core",
@@ -1568,6 +1569,25 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "space-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
+name = "space-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

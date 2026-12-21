@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="v2_160e_rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFBB0A"/>
+      <stop offset="40%" stop-color="#FFA000"/>
+      <stop offset="82%" stop-color="#EB7E00"/>
+      <stop offset="100%" stop-color="#C85D00"/>
+    </linearGradient>
+
+    <radialGradient id="v2_160e_body" cx="50%" cy="38%" r="64%" fx="50%" fy="20%">
+      <stop offset="0%" stop-color="#FFFDB8"/>
+      <stop offset="30%" stop-color="#FFEF6B"/>
+      <stop offset="64%" stop-color="#FFD428"/>
+      <stop offset="88%" stop-color="#FFA60C"/>
+      <stop offset="100%" stop-color="#EB8100"/>
+    </radialGradient>
+
+    <linearGradient id="v2_160e_dome" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFDC" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#FFF7A8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFF078" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="v2_160e_carve" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#703802"/>
+      <stop offset="48%" stop-color="#965205"/>
+      <stop offset="100%" stop-color="#B0680B"/>
+    </linearGradient>
+
+    <!-- Sleek matte-gloss black acetate frame -->
+    <linearGradient id="v2_160e_frame" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#353A44"/>
+      <stop offset="18%" stop-color="#1A1D24"/>
+      <stop offset="75%" stop-color="#0D0F14"/>
+      <stop offset="100%" stop-color="#050608"/>
+    </linearGradient>
+
+    <!-- Smoked deep glass lens -->
+    <linearGradient id="v2_160e_lens" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#222730"/>
+      <stop offset="52%" stop-color="#11141B"/>
+      <stop offset="100%" stop-color="#090B0F"/>
+    </linearGradient>
+
+    <!-- Smooth realistic curved top-horizon glass reflection -->
+    <linearGradient id="v2_160e_skyRefl" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.74"/>
+      <stop offset="55%" stop-color="#D4DCE8" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#98A4B5" stop-opacity="0.06"/>
+    </linearGradient>
+
+    <filter id="v2_160e_soft" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="0.55"/>
+    </filter>
+
+    <filter id="v2_160e_drop" x="-20%" y="-30%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="0.7"/>
+    </filter>
+
+    <filter id="v2_160e_recess" x="-20%" y="-20%" width="140%" height="140%">
+      <feOffset dx="0" dy="0.85" in="SourceAlpha" result="off"/>
+      <feGaussianBlur stdDeviation="0.48" in="off" result="blur"/>
+      <feComposite operator="out" in="SourceAlpha" in2="blur" result="inv"/>
+      <feFlood flood-color="#3A1700" flood-opacity="0.88" result="col"/>
+      <feComposite operator="in" in="col" in2="inv" result="inShad"/>
+      <feMerge>
+        <feMergeNode in="SourceGraphic"/>
+        <feMergeNode in="inShad"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="v2_160e_clipFace">
+      <circle cx="18" cy="18" r="17.2"/>
+    </clipPath>
+
+    <!-- Sleek contoured sunglasses frame -->
+    <path id="v2_160e_frameP" d="M 3.45 12.1 C 3.45 11.4 4.1 10.95 5.45 10.9 C 8.4 10.8 11.8 11.0 14.3 11.6 C 15.85 11.98 16.95 12.35 18.0 12.35 C 19.05 12.35 20.15 11.98 21.7 11.6 C 24.2 11.0 27.6 10.8 30.55 10.9 C 31.9 10.95 32.55 11.4 32.55 12.1 C 32.55 12.65 32.15 13.15 31.8 13.85 C 31.2 15.1 30.5 18.45 28.65 19.85 C 26.85 21.2 23.15 21.1 21.45 19.6 C 19.85 18.2 19.35 15.75 18.88 14.75 C 18.62 14.2 18.35 14.08 18.0 14.08 C 17.65 14.08 17.38 14.2 17.12 14.75 C 16.65 15.75 16.15 18.2 14.55 19.6 C 12.85 21.1 9.15 21.2 7.35 19.85 C 5.5 18.45 4.8 15.1 4.2 13.85 C 3.85 13.15 3.45 12.65 3.45 12.1 Z"/>
+
+    <!-- Contoured inner lenses -->
+    <path id="v2_160e_lensL" d="M 6.05 12.35 C 8.45 12.15 12.2 12.45 14.35 13.1 C 15.45 13.45 15.8 14.25 15.45 15.7 C 14.95 17.75 13.65 19.35 11.35 19.6 C 8.75 19.9 6.95 18.75 6.2 16.9 C 5.65 15.55 5.45 13.8 5.48 13.05 C 5.5 12.6 5.7 12.38 6.05 12.35 Z"/>
+    <path id="v2_160e_lensR" d="M 29.95 12.35 C 27.55 12.15 23.8 12.45 21.65 13.1 C 20.55 13.45 20.2 14.25 20.55 15.7 C 21.05 17.75 22.35 19.35 24.65 19.6 C 27.25 19.9 29.05 18.75 29.8 16.9 C 30.35 15.55 30.55 13.8 30.52 13.05 C 30.5 12.6 30.3 12.38 29.95 12.35 Z"/>
+
+    <clipPath id="v2_160e_cL"><use href="#v2_160e_lensL"/></clipPath>
+    <clipPath id="v2_160e_cR"><use href="#v2_160e_lensR"/></clipPath>
+  </defs>
+
+  <circle cx="18" cy="18" r="17.2" fill="url(#v2_160e_rim)"/>
+  <g clip-path="url(#v2_160e_clipFace)">
+    <circle cx="18" cy="17.65" r="15.85" fill="url(#v2_160e_body)" filter="url(#v2_160e_soft)"/>
+    <ellipse cx="18" cy="10.4" rx="13.9" ry="8.8" fill="url(#v2_160e_dome)"/>
+  </g>
+  <circle cx="18" cy="18" r="17.0" fill="none" stroke="#BA5800" stroke-opacity="0.22" stroke-width="0.4"/>
+
+  <!-- Carved confident cozy smile -->
+  <path d="M10.4 24.85c1.9 2.9 4.65 4.4 7.6 4.4s5.7-1.5 7.6-4.4" fill="none" stroke="#FFF6AE" stroke-opacity="0.68" stroke-width="1.0" stroke-linecap="round"/>
+  <g filter="url(#v2_160e_recess)">
+    <path d="M26.25 23.5c-.22-.22-.55-.22-.82-.02-2.2 1.72-4.65 2.65-7.43 2.65s-5.23-.93-7.43-2.65c-.27-.2-.6-.2-.82.02-.22.22-.22.58-.02.88 1.75 2.6 4.6 4.38 8.27 4.38s6.52-1.78 8.27-4.38c.2-.3.2-.66-.02-.88z" fill="url(#v2_160e_carve)"/>
+  </g>
+
+  <!-- Soft blurred shadow cast by sunglasses onto cheeks -->
+  <g filter="url(#v2_160e_drop)" opacity="0.34">
+    <use href="#v2_160e_frameP" fill="#8C3E00" transform="translate(0, 1.15)"/>
+  </g>
+
+  <!-- Sculpted matte-gloss black sunglasses frame -->
+  <use href="#v2_160e_frameP" fill="url(#v2_160e_frame)"/>
+  <!-- Subtle top glossy brow bevel -->
+  <path d="M 4.4 11.4 C 7.8 11.15 11.6 11.35 14.3 12.0 C 15.85 12.38 16.95 12.7 18.0 12.7 C 19.05 12.7 20.15 12.38 21.7 12.0 C 24.4 11.35 28.2 11.15 31.6 11.4" fill="none" stroke="#8591A3" stroke-opacity="0.45" stroke-width="0.48" stroke-linecap="round"/>
+  <use href="#v2_160e_frameP" fill="none" stroke="#4D5563" stroke-opacity="0.32" stroke-width="0.35"/>
+
+  <!-- Left glossy dark lens with smooth horizon sky reflection -->
+  <use href="#v2_160e_lensL" fill="url(#v2_160e_lens)"/>
+  <g clip-path="url(#v2_160e_cL)">
+    <path d="M 4.5 11.5 L 16.5 11.5 L 16.5 15.4 C 13.0 16.25 8.5 16.3 4.5 15.7 Z" fill="url(#v2_160e_skyRefl)"/>
+    <ellipse cx="10.4" cy="19.4" rx="4.2" ry="1.4" fill="#A0AEC0" fill-opacity="0.16"/>
+  </g>
+  <use href="#v2_160e_lensL" fill="none" stroke="#050608" stroke-opacity="0.7" stroke-width="0.38"/>
+
+  <!-- Right glossy dark lens with smooth horizon sky reflection -->
+  <use href="#v2_160e_lensR" fill="url(#v2_160e_lens)"/>
+  <g clip-path="url(#v2_160e_cR)">
+    <path d="M 19.5 11.5 L 31.5 11.5 L 31.5 15.7 C 27.5 16.3 23.0 16.25 19.5 15.4 Z" fill="url(#v2_160e_skyRefl)"/>
+    <ellipse cx="25.6" cy="19.4" rx="4.2" ry="1.4" fill="#A0AEC0" fill-opacity="0.16"/>
+  </g>
+  <use href="#v2_160e_lensR" fill="none" stroke="#050608" stroke-opacity="0.7" stroke-width="0.38"/>
+</svg>

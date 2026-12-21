@@ -19,6 +19,7 @@ desktop-ui.workspace = true
 finder-core.workspace = true
 finder-render.workspace = true
 finder-ui.workspace = true
+space-core.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
 windows = { version = "0.101", features = [
@@ -54,6 +55,7 @@ windows = { version = "0.101", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",

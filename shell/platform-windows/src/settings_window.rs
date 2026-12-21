@@ -160,6 +160,12 @@ impl AppWindowSpec {
         min_size: (880, 560),
         min_in_dips: true,
     };
+    pub(crate) const SPACE: Self = Self {
+        class: "MakoSpaceWindow",
+        title: "Mako Space",
+        min_size: (820, 540),
+        min_in_dips: true,
+    };
 
     /// The smallest window size in pixels at `dpi`.
     fn min_track_size(self, dpi: u32) -> (i32, i32) {

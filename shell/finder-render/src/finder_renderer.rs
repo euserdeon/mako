@@ -1176,27 +1176,31 @@ impl FinderRenderer {
             && let Some(entry) = tab.active_entry_for_view(ViewMode::Columns)
         {
             let mut ic = vp.with_clip(ClipRect::from_rect_f(insp.rect));
-            let preview_sz = (96.0 * s).round() as u32;
-            let icon_r = RectF::new(
-                (insp.preview_rect.center_x() - preview_sz as f32 * 0.5).round(),
-                insp.preview_rect.y + 8.0 * s,
-                preview_sz as f32,
-                preview_sz as f32,
+            let raw_sz = insp.preview_rect.width.round().max(1.0) as u32;
+            let preview_sz = (raw_sz.div_ceil(16) * 16).clamp(48, 256);
+            self.draw_entry_icon(
+                &mut ic,
+                entry,
+                insp.preview_rect,
+                preview_sz,
+                ctx.os_icons,
+                theme,
             );
-            self.draw_entry_icon(&mut ic, entry, icon_r, preview_sz, ctx.os_icons, theme);
 
-            let mut y = icon_r.bottom() + 18.0 * s;
-            let pad = 16.0 * s;
-            let rw = (insp.rect.width - pad * 2.0).max(40.0);
+            let cx = insp.content_rect.x;
+            let rw = insp.content_rect.width.max(40.0);
+            let mut y = insp.content_rect.y;
+            let title_h = (22.0 * s).round();
+            let sub_h = (18.0 * s).round();
             self.text.draw_text_centered(
                 &mut ic,
                 &entry.name,
-                RectF::new(insp.rect.x + pad, y, rw, 22.0 * s),
+                RectF::new(cx, y, rw, title_h),
                 FontFace::Semibold,
                 (14.0 * s).round(),
                 theme.text_primary,
             );
-            y += 22.0 * s;
+            y += title_h;
             let sub_info = format!(
                 "{} - {}",
                 entry.kind_label,
@@ -1205,14 +1209,14 @@ impl FinderRenderer {
             self.text.draw_text_centered(
                 &mut ic,
                 &sub_info,
-                RectF::new(insp.rect.x + pad, y, rw, 18.0 * s),
+                RectF::new(cx, y, rw, sub_h),
                 FontFace::Regular,
                 (12.0 * s).round(),
                 theme.text_secondary,
             );
-            y += 28.0 * s;
-            ic.fill_rect(RectF::new(insp.rect.x + pad, y, rw, 1.0), theme.divider_hairline);
-            y += 12.0 * s;
+            y += sub_h + (10.0 * s).round();
+            ic.fill_rect(RectF::new(cx, y, rw, 1.0), theme.divider_hairline);
+            y += (12.0 * s).round();
 
             let rows = [
                 (finder_strings().kind, entry.kind_label.clone()),
@@ -1220,11 +1224,18 @@ impl FinderRenderer {
                 (finder_strings().modified, format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local)),
                 (finder_strings().created, format_macos_date(entry.created_unix_secs, model.utc_offset_secs, ctx.now_local)),
             ];
+            let row_h = (20.0 * s).round();
+            let row_step = (22.0 * s).round();
+            let label_w = (rw * 0.34).round();
+            let gap = (8.0 * s).round();
+            let val_x = cx + label_w + gap;
+            let val_w = (rw - label_w - gap).max(20.0);
             for (k, v) in rows {
-                let row_r = RectF::new(insp.rect.x + pad, y, rw, 20.0 * s);
-                self.text.draw_text_in_rect(&mut ic, k, row_r, FontFace::Regular, (11.5 * s).round(), theme.text_muted);
-                self.text.draw_text_right(&mut ic, &v, row_r, FontFace::Regular, (11.5 * s).round(), theme.text_secondary);
-                y += 22.0 * s;
+                let label_r = RectF::new(cx, y, label_w, row_h);
+                let val_r = RectF::new(val_x, y, val_w, row_h);
+                self.text.draw_text_in_rect(&mut ic, k, label_r, FontFace::Regular, (11.5 * s).round(), theme.text_muted);
+                self.text.draw_text_right(&mut ic, &v, val_r, FontFace::Regular, (11.5 * s).round(), theme.text_secondary);
+                y += row_step;
             }
         }
     }
@@ -1267,7 +1278,8 @@ impl FinderRenderer {
 
         if selected.len() == 1 {
             let entry = selected[0];
-            let preview_sz = (insp.preview_rect.width.round() as u32).clamp(48, 160);
+            let raw_sz = insp.preview_rect.width.round().max(1.0) as u32;
+            let preview_sz = (raw_sz.div_ceil(16) * 16).clamp(48, 256);
             self.draw_entry_icon(&mut ic, entry, insp.preview_rect, preview_sz, ctx.os_icons, theme);
 
             let mut y = insp.preview_rect.bottom() + (12.0 * s).round();
@@ -2794,5 +2806,134 @@ mod tests {
         let cx = (ctrl.layout.content_viewport.center_x()) as usize;
         let cy = (ctrl.layout.content_viewport.center_y()) as usize;
         assert_eq!(buf[cy * w + cx] >> 24, 255);
+    }
+
+    #[test]
+    fn miller_inspector_renders_across_themes_sizes_and_2x_dpi() {
+        let cfg = FinderConfig {
+            view_mode: ViewMode::Columns,
+            ..Default::default()
+        };
+        let mut model = FinderModel::new(
+            cfg,
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Videos")),
+            0,
+        );
+        model.active_tab_mut().set_entries(
+            vec![
+                FileEntry::from_raw(
+                    FsEntryRaw {
+                        name: "Captures".to_string(),
+                        path: PathBuf::from(r"C:\Users\Deon\Videos\Captures"),
+                        is_dir: true,
+                        is_hidden: false,
+                        is_system: false,
+                        is_symlink: false,
+                        size_bytes: 0,
+                        modified_unix_secs: 1_765_831_740,
+                        created_unix_secs: 1_765_831_740,
+                        extension: String::new(),
+                    },
+                    Vec::new(),
+                ),
+                FileEntry::from_raw(
+                    FsEntryRaw {
+                        name: "2026-12-15 17-49-28.mp4".to_string(),
+                        path: PathBuf::from(r"C:\Users\Deon\Videos\2026-12-15 17-49-28.mp4"),
+                        is_dir: false,
+                        is_hidden: false,
+                        is_system: false,
+                        is_symlink: false,
+                        size_bytes: 15_900_000,
+                        modified_unix_secs: 1_765_831_740,
+                        created_unix_secs: 1_765_831_740,
+                        extension: "mp4".to_string(),
+                    },
+                    Vec::new(),
+                ),
+            ],
+            SortColumn::Name,
+            SortOrder::Asc,
+            true,
+            Some(58_800_000_000),
+        );
+        model.active_tab_mut().select_miller_entry(0, 1);
+
+        let icons = HashMap::new();
+        let now = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 17,
+            hour: 17,
+            minute: 49,
+            second: 0,
+        };
+        let mut renderer = FinderRenderer::default();
+        let snap_dir = std::env::var_os("MAKO_FINDER_SNAPSHOT_DIR").map(PathBuf::from);
+        if let Some(dir) = &snap_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let cases = [
+            ("dark_wide", FinderThemeMode::Dark, 1180usize, 620usize, 1.0f32),
+            ("light_wide", FinderThemeMode::Light, 1180, 620, 1.0),
+            ("dark_short", FinderThemeMode::Dark, 1020, 360, 1.0),
+            ("dark_2x", FinderThemeMode::Dark, 2200, 1200, 2.0),
+        ];
+
+        for (label, theme_mode, w, h, dpi) in cases {
+            let mut m = model.clone();
+            m.theme = finder_core::FinderTheme::from_mode(theme_mode);
+            let ctrl = FinderController::new(m, w as f32, h as f32, dpi);
+            let insp = ctrl
+                .layout
+                .miller_inspector
+                .expect("miller inspector present");
+            assert!((insp.rect.right() - ctrl.layout.content_viewport.right()).abs() <= 1.0);
+
+            let mut buf = vec![0u32; w * h];
+            let ctx = FinderRenderContext {
+                controller: &ctrl,
+                os_icons: &icons,
+                now_local: now,
+                glass_backdrop: false,
+            };
+            let rects = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+            assert_eq!(rects.len(), 1);
+            // Verify pixels were actually drawn inside the centered preview icon rect
+            let px_x = insp.preview_rect.center_x() as usize;
+            let px_y = insp.preview_rect.center_y() as usize;
+            assert_ne!(buf[px_y * w + px_x], buf[insp.rect.y as usize * w + insp.rect.x as usize]);
+
+            if let Some(dir) = &snap_dir {
+                write_bgra_bmp(&dir.join(format!("finder_miller_{label}.bmp")), w, h, &buf);
+            }
+        }
+    }
+
+    fn write_bgra_bmp(path: &std::path::Path, w: usize, h: usize, pixels: &[u32]) {
+        let img_bytes = (w * h * 4) as u32;
+        let file_size = 54 + img_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&img_bytes.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        for &argb in pixels {
+            let b = (argb & 0xFF) as u8;
+            let g = ((argb >> 8) & 0xFF) as u8;
+            let r = ((argb >> 16) & 0xFF) as u8;
+            out.extend_from_slice(&[b, g, r, 255]);
+        }
+        let _ = std::fs::write(path, out);
     }
 }

@@ -13,6 +13,8 @@ pub mod appbar;
 #[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
+mod space;
+#[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -241,6 +243,8 @@ pub use stack_fs::{
 pub use started_app::started_app;
 #[cfg(windows)]
 pub use switcher::{SwitcherAction, WindowSwitcherService};
+#[cfg(windows)]
+pub use space::run_space_app;
 #[cfg(windows)]
 pub use system_status::{
     CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,

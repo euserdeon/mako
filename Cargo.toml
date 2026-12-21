@@ -18,7 +18,9 @@ members = [
     "shell/finder-bin",
     "shell/desktop-bin",
     "shell/desktop-ui",
+    "shell/space-core",
     "shell/calendar-bin",
+    "shell/space-bin",
     "shell/settings-bin",
     "tools/shell-recovery",
     "decorator/decorator-policy",
@@ -47,6 +49,7 @@ shell-ports = { path = "shell/shell-ports" }
 shell-ui = { path = "shell/shell-ui" }
 shell-render = { path = "shell/shell-render" }
 desktop-ui = { path = "shell/desktop-ui" }
+space-core = { path = "shell/space-core" }
 finder-core = { path = "shell/finder-core" }
 finder-ui = { path = "shell/finder-ui" }
 finder-render = { path = "shell/finder-render" }

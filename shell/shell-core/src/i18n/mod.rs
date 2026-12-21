@@ -706,6 +706,136 @@ catalog! {
     }
 }
 
+catalog! {
+    /// Complete localized copy for Mako Space (`mako-space.exe`).
+    pub struct SpaceStrings {
+        app_name,
+        nav_launches,
+        sidebar_providers,
+        sidebar_all_providers,
+        search_placeholder,
+        filter_all,
+        filter_confirmed,
+        filter_reusable,
+        refresh,
+        refreshing,
+        next_launch,
+        upcoming_launches,
+        launches_count,
+        launches_loading_progress,
+        updated_just_now,
+        updated_minutes_ago,
+        updated_hours_ago,
+        next_sync_in_hm,
+        next_sync_in_m,
+        offline_cache_notice,
+        rate_limited_notice,
+        empty_loading,
+        empty_no_results,
+        empty_offline,
+        retry,
+        status_go,
+        status_tbc,
+        status_tbd,
+        status_in_flight,
+        status_success,
+        status_failure,
+        status_hold,
+        status_partial_failure,
+        status_deployed,
+        status_live,
+        btn_watch_live,
+        btn_open_webcast,
+        btn_open_map,
+        btn_open_wiki,
+        btn_open_link,
+        section_mission,
+        section_schedule,
+        section_rocket,
+        section_booster,
+        section_spacecraft,
+        section_provider,
+        section_pad,
+        section_timeline,
+        section_updates,
+        section_links,
+        section_programs,
+        field_mission_name,
+        field_mission_type,
+        field_orbit,
+        field_customers,
+        field_description,
+        field_net_local,
+        field_net_utc,
+        field_window,
+        field_precision,
+        field_probability,
+        field_weather,
+        field_hold_reason,
+        field_fail_reason,
+        field_pad_turnaround,
+        field_vehicle,
+        field_family,
+        field_variant,
+        field_manufacturer,
+        field_reusable,
+        field_stages,
+        field_height,
+        field_diameter,
+        field_launch_mass,
+        field_leo_capacity,
+        field_gto_capacity,
+        field_thrust,
+        field_maiden_flight,
+        field_launch_cost,
+        field_flight_record,
+        field_landings_record,
+        field_booster_serial,
+        field_booster_flight,
+        field_booster_reused,
+        field_landing_attempt,
+        field_landing_location,
+        field_landing_type,
+        field_spacecraft_name,
+        field_spacecraft_serial,
+        field_spacecraft_destination,
+        field_spacecraft_crew,
+        field_agency_name,
+        field_agency_type,
+        field_country,
+        field_administrator,
+        field_founded,
+        field_pad_name,
+        field_location,
+        field_coordinates,
+        field_timezone,
+        field_pad_launches,
+        field_year_attempts,
+        yes,
+        no,
+        value_record_summary,
+        value_record_streak,
+        value_flight_number,
+        value_reusable_badge,
+        value_crew_count,
+        cd_days,
+        cd_hours,
+        cd_minutes,
+        cd_seconds,
+        bento_orbit,
+        bento_weather,
+        bento_window,
+        bento_vehicle,
+        bento_success_rate,
+        bento_tbd,
+        map_loading,
+        map_launches_from_pad,
+        map_style_standard,
+        map_style_satellite,
+        map_style_hybrid,
+    }
+}
+
 /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
 #[derive(Debug, Clone, Copy)]
 pub struct UiStrings {
@@ -1086,6 +1216,14 @@ pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
     }
 }
 
+/// Mako Space's texts in the chosen language.
+pub const fn space_strings(lang: Language) -> &'static SpaceStrings {
+    match lang {
+        Language::PtBr => &pt_br::SPACE,
+        Language::EnUs => &en_us::SPACE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,6 +1286,7 @@ mod tests {
             let mut all = settings_strings(lang).entries();
             all.extend(with_language(lang, || finder_strings().entries()));
             all.extend(with_language(lang, || desktop_strings().entries()));
+            all.extend(space_strings(lang).entries());
             all
         };
         let english = texts(Language::EnUs);

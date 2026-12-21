@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="v3_1f4a2_ang" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF3D38"/>
+      <stop offset="55%" stop-color="#E01414"/>
+      <stop offset="100%" stop-color="#9E0408"/>
+    </linearGradient>
+    <filter id="v3_1f4a2_sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="0.7" stdDeviation="0.55" flood-color="#6B0408" flood-opacity="0.32"/>
+    </filter></defs>
+  <g filter="url(#v3_1f4a2_sh)" fill="url(#v3_1f4a2_ang)">
+    <!-- Top bracket -->
+    <path d="M 9.6 3.6 C 12.6 8.2 23.4 8.2 26.4 3.6 C 27.6 4.4 26.2 7.2 24.2 8.8 C 21.0 11.4 15.0 11.4 11.8 8.8 C 9.8 7.2 8.4 4.4 9.6 3.6 Z"/>
+    <!-- Bottom bracket -->
+    <path d="M 9.6 32.4 C 12.6 27.8 23.4 27.8 26.4 32.4 C 27.6 31.6 26.2 28.8 24.2 27.2 C 21.0 24.6 15.0 24.6 11.8 27.2 C 9.8 28.8 8.4 31.6 9.6 32.4 Z"/>
+    <!-- Left bracket -->
+    <path d="M 3.6 9.6 C 8.2 12.6 8.2 23.4 3.6 26.4 C 4.4 27.6 7.2 26.2 8.8 24.2 C 11.4 21.0 11.4 15.0 8.8 11.8 C 7.2 9.8 4.4 8.4 3.6 9.6 Z"/>
+    <!-- Right bracket -->
+    <path d="M 32.4 9.6 C 27.8 12.6 27.8 23.4 32.4 26.4 C 31.6 27.6 28.8 26.2 27.2 24.2 C 24.6 21.0 24.6 15.0 27.2 11.8 C 28.8 9.8 31.6 8.4 32.4 9.6 Z"/>
+  </g>
+</svg>

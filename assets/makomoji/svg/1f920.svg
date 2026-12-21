@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="v3_1f920_rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFBB0A"/>
+      <stop offset="40%" stop-color="#FFA000"/>
+      <stop offset="82%" stop-color="#EB7E00"/>
+      <stop offset="100%" stop-color="#C85D00"/>
+    </linearGradient>
+
+    <radialGradient id="v3_1f920_body" cx="50%" cy="38%" r="64%" fx="50%" fy="20%">
+      <stop offset="0%" stop-color="#FFFDB8"/>
+      <stop offset="30%" stop-color="#FFEF6B"/>
+      <stop offset="64%" stop-color="#FFD428"/>
+      <stop offset="88%" stop-color="#FFA60C"/>
+      <stop offset="100%" stop-color="#EB8100"/>
+    </radialGradient>
+    <linearGradient id="v3_1f920_dome" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFDC" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#FFF7A8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFF078" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="v3_1f920_carve" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#753C03"/>
+      <stop offset="48%" stop-color="#995506"/>
+      <stop offset="100%" stop-color="#B56D0C"/>
+    </linearGradient>
+    <radialGradient id="v3_1f920_blush" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF5500" stop-opacity="0.56"/>
+      <stop offset="48%" stop-color="#FF6D14" stop-opacity="0.32"/>
+      <stop offset="82%" stop-color="#FF8C24" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FF8C24" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="v3_1f920_blush_rose" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF4766" stop-opacity="0.56"/>
+      <stop offset="50%" stop-color="#FF7082" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FF9480" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v3_1f920_fearMist" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2E8BFF" stop-opacity="0.88"/>
+      <stop offset="54%" stop-color="#69B8FF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#9CD4FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="v3_1f920_teethV" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C8CCD4"/>
+      <stop offset="28%" stop-color="#F7F8FA"/>
+      <stop offset="76%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DFE3EA"/>
+    </linearGradient>
+    <linearGradient id="v3_1f920_teethH" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8A8F99" stop-opacity="0.48"/>
+      <stop offset="16%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="84%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#8A8F99" stop-opacity="0.48"/>
+    </linearGradient>
+    <radialGradient id="v3_1f920_tongue" cx="48%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FF94A8"/>
+      <stop offset="46%" stop-color="#F5486A"/>
+      <stop offset="86%" stop-color="#C91B40"/>
+      <stop offset="100%" stop-color="#960E2B"/>
+    </radialGradient>
+    <!-- Unified luminous sky-ice tear/sweat/drool gradients (matching 008 joy!) -->
+    <linearGradient id="v3_1f920_tear" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#5CD6FF"/>
+      <stop offset="45%" stop-color="#22B8FF"/>
+      <stop offset="82%" stop-color="#0A98F5"/>
+      <stop offset="100%" stop-color="#24C8FF"/>
+    </linearGradient>
+    <radialGradient id="v3_1f920_tearCore" cx="48%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="52%" stop-color="#D4F6FF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#38C4FF" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Plush ruby heart gradients -->
+    <radialGradient id="v3_1f920_heart" cx="46%" cy="34%" r="68%" fx="44%" fy="22%">
+      <stop offset="0%" stop-color="#FF6B6B"/>
+      <stop offset="36%" stop-color="#FF2E2E"/>
+      <stop offset="76%" stop-color="#DC0D14"/>
+      <stop offset="100%" stop-color="#A6040A"/>
+    </radialGradient>
+    <linearGradient id="v3_1f920_hGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+      <stop offset="58%" stop-color="#FFD4D4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FF5252" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Crisp golden hand gradient with rich warm depth -->
+    <linearGradient id="v3_1f920_hand" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFF294"/>
+      <stop offset="38%" stop-color="#FFD024"/>
+      <stop offset="78%" stop-color="#F5960A"/>
+      <stop offset="100%" stop-color="#CE6600"/>
+    </linearGradient>
+    <radialGradient id="v3_1f920_sclera" cx="48%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="76%" stop-color="#F0F3F8"/>
+      <stop offset="100%" stop-color="#C6CFD9"/>
+    </radialGradient>
+    <radialGradient id="v3_1f920_pupil" cx="42%" cy="36%" r="60%">
+      <stop offset="0%" stop-color="#3D2006"/>
+      <stop offset="55%" stop-color="#1E0E02"/>
+      <stop offset="100%" stop-color="#0C0500"/>
+    </radialGradient>
+    <filter id="v3_1f920_soft" x="-12%" y="-12%" width="124%" height="124%">
+      <feGaussianBlur stdDeviation="0.55"/>
+    </filter>
+    <filter id="v3_1f920_drop" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="0.62"/>
+    </filter>
+    <filter id="v3_1f920_mist" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="1.35"/>
+    </filter>
+    <filter id="v3_1f920_recess" x="-20%" y="-20%" width="140%" height="140%">
+      <feOffset dx="0" dy="0.82" in="SourceAlpha" result="o"/>
+      <feGaussianBlur stdDeviation="0.44" in="o" result="bl"/>
+      <feComposite operator="out" in="SourceAlpha" in2="bl" result="i"/>
+      <feFlood flood-color="#3A1700" flood-opacity="0.88" result="cl"/>
+      <feComposite operator="in" in="cl" in2="i" result="is"/>
+      <feMerge>
+        <feMergeNode in="SourceGraphic"/>
+        <feMergeNode in="is"/>
+      </feMerge>
+    </filter>
+    <clipPath id="v3_1f920_cf"><circle cx="18" cy="18" r="17.2"/></clipPath>
+    <clipPath id="v3_1f920_cm"><path d="M18 23.40c-3.29 0 -5.73 -0.48 -8.27 -1.20c-0.70 -0.18 -1.42 0.28 -1.32 1.46c0.35 3.67 3.85 7.80 9.40 7.80s9.12 -3.90 9.40 -7.80c0.10 -1.18 -0.62 -1.64 -1.32 -1.46c-2.54 0.72 -4.98 1.20 -8.27 1.20z"/></clipPath>
+    <linearGradient id="v3_1f920_hatC" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#A66D42"/>
+      <stop offset="48%" stop-color="#7A4824"/>
+      <stop offset="100%" stop-color="#4A2710"/>
+    </linearGradient>
+    <linearGradient id="v3_1f920_hatB" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#8C542C"/>
+      <stop offset="55%" stop-color="#5E3417"/>
+      <stop offset="100%" stop-color="#381C0A"/>
+    </linearGradient>
+    <filter id="v3_1f920_hsh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="1.05" stdDeviation="0.85" flood-color="#4A2200" flood-opacity="0.48"/>
+    </filter>
+  </defs>
+  <circle cx="18.0" cy="20.6" r="14.4" fill="url(#v3_1f920_rim)"/>
+  <g clip-path="url(#v3_1f920_cf)">
+    <circle cx="18.0" cy="20.31" r="13.27" fill="url(#v3_1f920_body)" filter="url(#v3_1f920_soft)"/>
+    <ellipse cx="18.0" cy="14.24" rx="11.64" ry="7.37" fill="url(#v3_1f920_dome)"/>
+    
+    
+    
+  </g>
+  <circle cx="18.0" cy="20.6" r="14.20" fill="none" stroke="#BA5800" stroke-opacity="0.22" stroke-width="0.4"/>
+  <ellipse cx="13.40" cy="18.68" rx="1.80" ry="2.75" fill="#FFF6AE" fill-opacity="0.68"/>
+  <ellipse cx="22.60" cy="18.68" rx="1.80" ry="2.75" fill="#FFF6AE" fill-opacity="0.68"/>
+  <g filter="url(#v3_1f920_recess)" fill="url(#v3_1f920_carve)">
+    <ellipse cx="13.40" cy="18.20" rx="1.65" ry="2.65"/>
+    <ellipse cx="22.60" cy="18.20" rx="1.65" ry="2.65"/>
+  </g>
+  <path d="M9.20 25.30c1.45 4.4 5.2 6.35 8.80 6.35s7.35-3.65 8.80-6.35" fill="none" stroke="#FFF6AE" stroke-opacity="0.65" stroke-width="0.92" stroke-linecap="round"/>
+  <g filter="url(#v3_1f920_recess)"><path d="M18 23.40c-3.29 0 -5.73 -0.48 -8.27 -1.20c-0.70 -0.18 -1.42 0.28 -1.32 1.46c0.35 3.67 3.85 7.80 9.40 7.80s9.12 -3.90 9.40 -7.80c0.10 -1.18 -0.62 -1.64 -1.32 -1.46c-2.54 0.72 -4.98 1.20 -8.27 1.20z" fill="url(#v3_1f920_carve)"/></g>
+  <g clip-path="url(#v3_1f920_cm)">
+    <path d="M8.60 25.50c3.4 1.15 7.0 1.65 9.40 1.65s7.4-.5 9.40-1.65v1.55c-3.4 1.1-7.0 1.55-9.40 1.55s-7.4-.45-9.40-1.55z" fill="#421C00" fill-opacity="0.45"/>
+    <path d="M8.60 22.40c3.5.95 7.1 1.38 9.40 1.38s7.3-.43 9.40-1.38l-.45 2.80c-2.95 1.22-6.5 1.78-8.95 1.78s-7.4-.56-8.95-1.78z" fill="url(#v3_1f920_teethV)"/>
+    <path d="M8.60 22.40c3.5.95 7.1 1.38 9.40 1.38s7.3-.43 9.40-1.38l-.45 2.80c-2.95 1.22-6.5 1.78-8.95 1.78s-7.4-.56-8.95-1.78z" fill="url(#v3_1f920_teethH)"/>
+    <path d="M18 23.40c-3.29 0 -5.73 -0.48 -8.27 -1.20c-0.70 -0.18 -1.42 0.28 -1.32 1.46c0.35 3.67 3.85 7.80 9.40 7.80s9.12 -3.90 9.40 -7.80c0.10 -1.18 -0.62 -1.64 -1.32 -1.46c-2.54 0.72 -4.98 1.20 -8.27 1.20z" fill="none" stroke="#4D2200" stroke-opacity="0.72" stroke-width="0.92"/>
+  </g>
+  <g filter="url(#v3_1f920_hsh)">
+    <!-- Curled cowboy brim -->
+    <path d="M 1.4 10.6 C 1.2 8.2 3.8 7.4 6.2 9.2 C 9.4 11.4 13.8 12.2 18.0 12.2 C 22.2 12.2 26.6 11.4 29.8 9.2 C 32.2 7.4 34.8 8.2 34.6 10.6 C 34.2 14.8 27.6 16.4 18.0 16.4 C 8.4 16.4 1.8 14.8 1.4 10.6 Z" fill="url(#v3_1f920_hatB)"/>
+    <!-- Pinched cowboy crown -->
+    <path d="M 8.4 12.2 C 8.8 7.6 10.6 3.0 13.6 2.8 C 15.4 2.7 16.5 4.2 18.0 4.2 C 19.5 4.2 20.6 2.7 22.4 2.8 C 25.4 3.0 27.2 7.6 27.6 12.2 C 24.4 13.4 11.6 13.4 8.4 12.2 Z" fill="url(#v3_1f920_hatC)"/>
+    <!-- Crown pinch shadow & leather highlight -->
+    <ellipse cx="18.0" cy="5.6" rx="2.2" ry="1.8" fill="#3B1D0A" opacity="0.55"/>
+    <path d="M 10.4 8.5 Q 11.8 4.4 14.2 4.2" fill="none" stroke="#CFA076" stroke-opacity="0.48" stroke-width="0.9" stroke-linecap="round"/>
+    <!-- Dark leather hatband -->
+    <path d="M 8.5 10.4 Q 18.0 12.2 27.5 10.4 L 27.6 12.2 Q 18.0 14.0 8.4 12.2 Z" fill="#2E1608"/>
+    <path d="M 3.2 11.4 Q 18.0 15.8 32.8 11.4" fill="none" stroke="#B57B4E" stroke-opacity="0.45" stroke-width="0.65" stroke-linecap="round"/>
+  </g>
+</svg>
