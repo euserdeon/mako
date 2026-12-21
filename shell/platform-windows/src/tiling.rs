@@ -9,18 +9,19 @@
 //!   0% GPU/CPU usage at idle.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use shell_core::{
     DockTheme, ScreenRect, TileAction, TileHistory, WindowId, compute_cross_monitor_rect,
     compute_tile_rect,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
     UnregisterHotKey, VK_BACK, VK_C, VK_D, VK_DOWN, VK_E, VK_F, VK_G, VK_I, VK_J, VK_K, VK_LEFT,
@@ -29,16 +30,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE,
     GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::w;
 
-use crate::dpi::MonitorEntry;
+use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::gdi_dib::DibSurface;
+use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::menu_bar_icons::sd_rounded_box;
 
 /// Base Win32 hotkey ID for Mako's global window-tiling shortcuts (`0x4D60..0x4D72`).
@@ -360,11 +363,20 @@ pub fn show_tile_preview(target: ScreenRect, theme: &DockTheme) {
     }
     let generation = PREVIEW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let is_dark = theme.mode.is_dark();
-    let accent = theme.glass.tint_color;
+    let accent = theme.accent;
+    let cx = target.x + target.width / 2;
+    let cy = target.y + target.height / 2;
+    let dpi_scale = all_monitors_metrics()
+        .into_iter()
+        .find(|m| {
+            let r = m.metrics.screen_rect;
+            cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height
+        })
+        .map_or(1.0, |m| m.metrics.dpi_scale.clamp(1.0, 3.0));
     let _ = std::thread::Builder::new()
         .name("mako-tile-preview".to_string())
         .spawn(move || {
-            run_preview_overlay(target, is_dark, accent, generation);
+            run_preview_overlay(target, dpi_scale, is_dark, accent, generation);
         });
 }
 
@@ -397,18 +409,20 @@ pub(crate) fn draw_tile_preview_frame(
     pixels: &mut [u32],
     w: usize,
     h: usize,
+    dpi_scale: f32,
     is_dark: bool,
     accent: shell_core::AccentColor,
 ) {
+    let s = dpi_scale.clamp(1.0, 3.0);
     let wf = w as f32;
     let hf = h as f32;
     let cx = wf * 0.5;
     let cy = hf * 0.5;
-    let inset = 2.0f32;
+    let inset = (2.0 * s).round();
     let hw = (wf * 0.5 - inset).max(1.0);
     let hh = (hf * 0.5 - inset).max(1.0);
-    let radius = 14.0f32.min(hw).min(hh);
-    let border_w = 2.0f32;
+    let radius = (14.0 * s).min(hw).min(hh);
+    let border_w = (2.0 * s).max(1.5);
 
     let accent_rgb = if accent == shell_core::AccentColor::Multicolor {
         if is_dark {
@@ -510,6 +524,7 @@ pub(crate) fn draw_tile_preview_frame(
 
 fn run_preview_overlay(
     target: ScreenRect,
+    dpi_scale: f32,
     is_dark: bool,
     accent: shell_core::AccentColor,
     generation: u64,
@@ -522,7 +537,14 @@ fn run_preview_overlay(
     let Ok(mut dib) = DibSurface::new(w, h) else {
         return;
     };
-    draw_tile_preview_frame(dib.pixels_mut(), w as usize, h as usize, is_dark, accent);
+    draw_tile_preview_frame(
+        dib.pixels_mut(),
+        w as usize,
+        h as usize,
+        dpi_scale,
+        is_dark,
+        accent,
+    );
 
     let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
     let ex_style =
@@ -577,6 +599,9 @@ fn run_preview_overlay(
         )
     };
 
+    let frames = HighResTimer::new();
+    let period = primary_refresh_period();
+
     loop {
         if PREVIEW_GEN.load(Ordering::Acquire) != generation {
             break;
@@ -622,7 +647,17 @@ fn run_preview_overlay(
             let _ = unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageW(&msg) };
         }
-        std::thread::sleep(Duration::from_millis(8));
+        let wait_handle = frames.as_ref().and_then(|timer| timer.arm(period));
+        let handles: Vec<HANDLE> = wait_handle.into_iter().collect();
+        let timeout = if handles.is_empty() {
+            period.as_millis().max(1) as u32
+        } else {
+            INFINITE
+        };
+        // SAFETY: Paces the snap preview to the display refresh period without busy-sleeping.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
     }
 
     // SAFETY: Destroys the temporary preview window before exiting the worker thread (0% idle).

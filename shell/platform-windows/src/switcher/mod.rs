@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_NONE, WM_APP,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -46,8 +46,6 @@ use crate::glass_menu::gpu::MenuShader;
 use crate::glass_menu::HighResTimer;
 use crate::icons::{WM_APP_ICON_READY, Win32IconProvider, downscale_area_premul};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::menu_styler::MenuPalette;
-use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::tracker::ComStaGuard;
 use crate::window::DockWakeHandle;
 use crate::display_clock::{DisplayClock, display_period};
@@ -188,7 +186,8 @@ impl Drop for WindowSwitcherService {
 #[derive(Debug, Clone, Copy)]
 enum PointerEvent {
     Move(f32, f32),
-    LeftClick(f32, f32),
+    LeftDown(f32, f32),
+    LeftUp(f32, f32),
     RightClick,
     Wheel(i32),
 }
@@ -321,7 +320,13 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            POINTER_QUEUE.with(|q| q.borrow_mut().push(PointerEvent::LeftClick(x, y)));
+            POINTER_QUEUE.with(|q| q.borrow_mut().push(PointerEvent::LeftDown(x, y)));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            POINTER_QUEUE.with(|q| q.borrow_mut().push(PointerEvent::LeftUp(x, y)));
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
@@ -453,24 +458,11 @@ impl SwitcherWindow {
             )
             .ok()?
         };
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        crate::glass_popup::configure_capture_visible(hwnd);
 
-        let shader_glass = dcomp
-            .zip(capture)
-            .filter(|(_, cap)| cap.uses_dwm_visual() && set_excluded_from_live_preview(hwnd, true))
-            .and_then(|(ctx, cap)| match MenuShader::new(ctx, hwnd, r, Some(cap)) {
-                Ok(shader) => {
-                    if let Some(ready) = shader.waitable_handle() {
-                        let _ = unsafe { WaitForSingleObject(ready, 100) };
-                    }
-                    Some(SwitcherGlass::Shader(Box::new(shader)))
-                }
-                Err(err) => {
-                    crate::shell_diag(&format!("switcher: glass shader: {err}"));
-                    set_excluded_from_live_preview(hwnd, false);
-                    None
-                }
-            });
+        let shader_glass =
+            crate::glass_popup::try_create_dwm_shader(dcomp, hwnd, r, capture, "switcher")
+                .map(SwitcherGlass::Shader);
         crate::shell_diag(&format!(
             "switcher: glass at {r:?}: shader={} dcomp={} capture={} dwm_visual={}",
             shader_glass.is_some(),
@@ -480,26 +472,21 @@ impl SwitcherWindow {
         ));
 
         let glass = shader_glass.or_else(|| {
-            let ctx = dcomp?;
-            let dxgi = ctx.dxgi_device().ok()?;
             let theme = &look.theme;
             let tint = if theme.mode.is_dark() {
                 [0.105, 0.112, 0.132, 0.56]
             } else {
                 [0.97, 0.982, 0.996, 0.68]
             };
-            let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, tint);
-            HostBackdrop::new_menu(
+            crate::glass_popup::create_plain_glass_backdrop(
+                dcomp,
                 hwnd,
                 r,
-                &dxgi,
-                theme.mode,
+                theme,
                 tint,
-                theme.glass.blurred(theme.mode, SWITCHER_PLAIN_BLUR),
-                theme.glass.saturation_boost,
-                tone_curve,
+                SWITCHER_PLAIN_BLUR,
+                "switcher",
             )
-            .ok()
             .map(|backdrop| SwitcherGlass::Plain(Box::new(backdrop)))
         });
 
@@ -695,6 +682,8 @@ struct SwitcherRuntime {
     dock_wake: DockWakeHandle,
     dirty: bool,
     pointer: PointerRest,
+    /// Slot pressed on `WM_LBUTTONDOWN` so clicks confirm only on matching `WM_LBUTTONUP`.
+    pressed_slot: Option<usize>,
     /// The last `tick` put the window on screen: its motion starts counting from there.
     opened: bool,
 }
@@ -739,6 +728,7 @@ impl SwitcherRuntime {
             dock_wake,
             dirty: false,
             pointer: PointerRest::default(),
+            pressed_slot: None,
             opened: false,
         };
         rt.update_windows(&initial_windows);
@@ -835,6 +825,7 @@ impl SwitcherRuntime {
                 self.state.set_visible_slots(layout.visible_slots);
                 if self.state.open(self.cached_entries.clone(), reverse) {
                     self.pointer = PointerRest::opened(pointer_at());
+                    self.pressed_slot = None;
                     set_hook_active(true);
                     self.dirty = true;
                 } else {
@@ -919,17 +910,34 @@ impl SwitcherRuntime {
                     self.dirty = true;
                 }
             }
-            PointerEvent::LeftClick(lx, ly) => {
+            PointerEvent::LeftDown(lx, ly) => {
                 if let Some(idx) = layout.hit_test_slot(
                     lx,
                     ly,
                     self.state.entries().len(),
                     self.state.scroll_slot(),
                 ) {
+                    self.pressed_slot = Some(idx);
                     self.state.select_index(idx);
-                    self.handle_key(SwitcherKeyAction::Commit);
+                    self.dirty = true;
                 } else {
+                    self.pressed_slot = None;
                     self.handle_key(SwitcherKeyAction::Cancel);
+                }
+            }
+            PointerEvent::LeftUp(lx, ly) => {
+                let Some(pressed) = self.pressed_slot.take() else {
+                    return;
+                };
+                if layout.hit_test_slot(
+                    lx,
+                    ly,
+                    self.state.entries().len(),
+                    self.state.scroll_slot(),
+                ) == Some(pressed)
+                {
+                    self.state.select_index(pressed);
+                    self.handle_key(SwitcherKeyAction::Commit);
                 }
             }
             PointerEvent::RightClick => {
@@ -1296,7 +1304,7 @@ mod tests {
     #[test]
     fn the_pointer_does_nothing_until_it_is_moved_and_leaves_the_keys_choice_alone() {
         let moved = PointerEvent::Move(0.0, 0.0);
-        let click = PointerEvent::LeftClick(0.0, 0.0);
+        let click = PointerEvent::LeftDown(0.0, 0.0);
         let wheel = PointerEvent::Wheel(1);
         let mut pointer = PointerRest::opened((500, 400));
         // Opened under it: reported as moving without moving, or only nudged.

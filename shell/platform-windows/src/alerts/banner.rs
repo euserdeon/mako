@@ -3,9 +3,9 @@
 //! system's plain blur, a shadow and a rim) and the mask (where that blur shows). The Dock's own
 //! glass shader shades, lights and shadows the glass itself. No window in here.
 
-use mako_ui::color::with_alpha;
 use mako_ui::motion::spring_step as spring;
 use mako_ui::sdf::rounded_rect_sdf;
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::{Canvas, ClipRect, FontFace, TextEngine, ThemeTokens};
 use shell_core::calendar::{Alert, AlertAction, AlertKind, CalendarStrings};
 use shell_ui::RectF;
@@ -381,36 +381,29 @@ pub(crate) fn paint_overlay(
         let hovered = pointer.hover == Some(Part::Button(i));
         let pressed = hovered && pointer.pressed == Some(Part::Button(i));
         let r = rect.height * 0.5;
-        let (fill, label) = if main {
-            let fill = match (pressed, hovered) {
-                (true, _) => with_alpha(tokens.blue, 0.78),
-                (false, true) => with_alpha(tokens.blue, 0.92),
-                _ => tokens.blue,
-            };
-            (fill, 0xFF_FFFFFF)
-        } else {
-            let fill = match (dark, pressed, hovered) {
-                (true, true, _) => 0x14_FFFFFF,
-                (true, false, true) => 0x30_FFFFFF,
-                (true, false, false) => 0x22_FFFFFF,
-                (false, true, _) => 0x78_E5E5EA,
-                (false, false, true) => 0xE4_FFFFFF,
-                (false, false, false) => 0xBC_FFFFFF,
-            };
-            (fill, primary)
-        };
         // A soft halo lifts each button off the glass, which may be as white as it is.
         let halo = if dark { 0x40_000000 } else { 0x22_000000 };
         canvas.draw_rounded_shadow(rect, r, 5.0 * s, 0.0, halo);
-        canvas.fill_rounded_rect(rect, r, fill);
-        canvas.stroke_rounded_rect_specular(rect, r, tokens.panel_rim, tokens.panel_rim_low);
-        text.draw_text_centered(
+        let variant = if main {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        };
+        draw_button(
             canvas,
-            action.label(strings),
+            text,
             rect,
-            FontFace::Semibold,
-            13.0 * s,
-            label,
+            action.label(strings),
+            variant,
+            ButtonLook {
+                hovered,
+                pressed,
+                focused: false,
+                disabled: false,
+            },
+            shell_core::GlassProfile::default(),
+            &tokens,
+            s,
         );
     }
 }

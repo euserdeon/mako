@@ -1,9 +1,11 @@
 //! The island's small pictures: strokes on a 24-unit square, drawn at any size.
 
-use mako_ui::canvas::Canvas;
-use mako_ui::geom::RectF;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+use mako_ui::canvas::Canvas;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Glyph {
     Home,
     Note,
@@ -207,14 +209,57 @@ impl Part {
     }
 }
 
-/// Draws `glyph` in the middle of `(cx, cy)`, `size` pixels large.
-pub(super) fn draw(canvas: &mut Canvas<'_>, glyph: Glyph, cx: f32, cy: f32, size: f32, argb: u32) {
+const GLYPH_CACHE_CAP: usize = 128;
+
+type GlyphMaskCache = HashMap<(Glyph, u16), (usize, Vec<u8>)>;
+
+thread_local! {
+    static GLYPH_MASK_CACHE: RefCell<GlyphMaskCache> = RefCell::new(HashMap::new());
+}
+
+fn rasterize_mask(glyph: Glyph, size: f32) -> (usize, Vec<u8>) {
+    let side = size.ceil().max(1.0) as usize;
     let unit = size / 24.0;
-    let (left, top) = (cx - size * 0.5, cy - size * 0.5);
+    let offset = (side as f32 - size) * 0.5;
     let parts = parts(glyph);
-    canvas.fill_sdf(RectF::new(left, top, size, size), argb, |x, y| {
-        let (x, y) = ((x - left) / unit, (y - top) / unit);
-        parts.iter().map(|part| part.distance(x, y)).fold(f32::MAX, f32::min) * unit
+    let mut mask = vec![0u8; side * side];
+    for py in 0..side {
+        let y = (py as f32 + 0.5 - offset) / unit;
+        for px in 0..side {
+            let x = (px as f32 + 0.5 - offset) / unit;
+            let d = parts
+                .iter()
+                .map(|part| part.distance(x, y))
+                .fold(f32::MAX, f32::min)
+                * unit;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                mask[py * side + px] = (cov * 255.0).round() as u8;
+            }
+        }
+    }
+    (side, mask)
+}
+
+/// Draws `glyph` in the middle of `(cx, cy)`, `size` pixels large, backed by a bounded alpha cache.
+pub(super) fn draw(canvas: &mut Canvas<'_>, glyph: Glyph, cx: f32, cy: f32, size: f32, argb: u32) {
+    if size <= 0.5 {
+        return;
+    }
+    let size_q = (size * 4.0).round().clamp(4.0, 2048.0) as u16;
+    let key = (glyph, size_q);
+    GLYPH_MASK_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if !map.contains_key(&key) {
+            if map.len() >= GLYPH_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(key, rasterize_mask(glyph, size_q as f32 * 0.25));
+        }
+        let (side, mask) = &map[&key];
+        let ox = (cx - *side as f32 * 0.5).round() as i32;
+        let oy = (cy - *side as f32 * 0.5).round() as i32;
+        canvas.blit_alpha_mask(mask, *side, *side, ox, oy, argb);
     });
 }
 

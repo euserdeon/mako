@@ -1,15 +1,20 @@
 //! What Mako draws on another app's title bar.
 
+use std::cell::RefCell;
+
 use mako_chrome::{
     ChromeAnimSnapshot, ChromeClipRect, TrafficLightMetrics, TrafficLightPalette,
     TrafficLightRasterCache, TrafficLightSide, TrafficLightsLayout, WindowChromeState,
     render_traffic_lights_animated,
 };
+use mako_ui::widgets::tooltip::{draw_tooltip, measure_tooltip};
+use mako_ui::{Canvas, TextEngine, ThemeTokens};
 use shell_core::ScreenRect;
 use shell_core::tiling::TileAction;
+use shell_ports::FontSourcePort;
 use shell_ui::RectF;
 
-use crate::ui_text::{self, Align, TextStyle};
+use crate::finder_fonts::Win32FontSource;
 
 /// The room the traffic lights take, in points: the Finder's circles with the same space
 /// before them as after.
@@ -287,38 +292,27 @@ pub(super) fn glow(width: i32, height: i32, dark: bool, scale: f32) -> Vec<u32> 
     pixels
 }
 
-/// A name under what the pointer rests on.
+/// A name under what the pointer rests on, rendered via the canonical Golden Gate tooltip widget.
 pub(super) fn tip(text: &str, dark: bool, scale: f32) -> (Vec<u32>, i32, i32) {
-    let px = |dip: f32| (dip * scale).round();
-    let style = TextStyle::new(false, 12.0, scale);
-    let width = (ui_text::measure(text, style) + px(16.0))
-        .min(px(360.0))
-        .ceil() as i32;
-    let height = px(24.0) as i32;
-    let (back, rim, ink) = if dark {
-        (0xFF2C_2C2E, 0xFF4A_4A4D, (235, 235, 240))
-    } else {
-        (0xFFF7_F7F8, 0xFFCF_CFD3, (28, 28, 30))
-    };
-    let mut pixels = vec![back; (width * height) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            if x == 0 || y == 0 || x == width - 1 || y == height - 1 {
-                pixels[(y * width + x) as usize] = rim;
-            }
-        }
+    thread_local! {
+        static TEXT: RefCell<TextEngine> = RefCell::new(TextEngine::from_system_fonts(
+            &Win32FontSource.load_ui_fonts(),
+        ));
     }
-    let pad = px(8.0);
-    ui_text::draw_line(
-        &mut pixels,
-        (width as usize, height as usize),
-        text,
-        RectF::new(pad, 0.0, width as f32 - pad * 2.0, height as f32),
-        style,
-        Align::Left,
-        ui_text::argb(ink, 1.0),
-    );
-    (pixels, width, height)
+    let pad = (8.0 * scale).round();
+    TEXT.with(|engine| {
+        let mut engine = engine.borrow_mut();
+        let (pill_w, pill_h) = measure_tooltip(&mut engine, text, scale);
+        let pill_w = pill_w.min((360.0 * scale).round());
+        let width = (pill_w + pad * 2.0).ceil() as i32;
+        let height = (pill_h + pad * 2.0).ceil() as i32;
+        let mut pixels = vec![0u32; (width * height) as usize];
+        let mut canvas = Canvas::new(&mut pixels, width as usize, height as usize);
+        let tokens = ThemeTokens::new(dark);
+        let rect = RectF::new(pad, pad, pill_w, pill_h);
+        draw_tooltip(&mut canvas, &mut engine, rect, text, &tokens, scale);
+        (pixels, width, height)
+    })
 }
 
 /// Where a window dropped at `(x, y)` of `screen` goes: the sides halve it, their ends quarter
@@ -478,5 +472,18 @@ mod tests {
     #[test]
     fn the_bar_is_dark_or_light_by_its_ink() {
         assert!(is_dark(&[0xFF20_2124; 30]) && !is_dark(&[0xFFF3_F3F3; 30]));
+    }
+
+    #[test]
+    fn tooltip_renders_golden_gate_pill_in_light_and_dark() {
+        for dark in [false, true] {
+            let (pixels, w, h) = tip("Close", dark, 1.5);
+            assert!(w > 30 && h > 30);
+            // Outer shadow margin corner stays transparent (rounded pill, not a harsh square).
+            assert_eq!(pixels[0] >> 24, 0);
+            // Center of the pill is opaque.
+            let center = pixels[(h / 2) as usize * w as usize + (w / 2) as usize];
+            assert!(center >> 24 > 200);
+        }
     }
 }
