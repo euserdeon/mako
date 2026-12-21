@@ -5,6 +5,7 @@ use finder_core::{
 };
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
+use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
@@ -338,19 +339,22 @@ impl FinderLayout {
         // 2. Main right-side area & Top Golden Gate Toolbar
         let main_x = sidebar_rect.right();
         let main_w = (w - main_x).max(200.0);
-        let toolbar_h = (52.0 * s).round();
+        // macOS 27 toolbar metrics (`mako_ui::widgets::toolbar::ToolbarMetrics`).
+        let px = |dip: f32| ToolbarMetrics::px(dip, s);
+        let toolbar_h = px(ToolbarMetrics::HEIGHT);
         let toolbar_rect = RectF::new(main_x, 0.0, main_w, toolbar_h);
 
-        let pill_h = (30.0 * s).round();
+        let pill_h = px(ToolbarMetrics::ITEM);
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
-        let nav_w = (68.0 * s).round();
-        let nav_pill = RectF::new(main_x + 12.0 * s, pill_y, nav_w, pill_h);
-        let back_btn = RectF::new(nav_pill.x, nav_pill.y, nav_w * 0.5, pill_h);
-        let forward_btn = RectF::new(nav_pill.x + nav_w * 0.5, nav_pill.y, nav_w * 0.5, pill_h);
+        let cell_w = px(ToolbarMetrics::CELL);
+        let nav_w = cell_w * 2.0;
+        let nav_pill = RectF::new((main_x + 12.0 * s).round(), pill_y, nav_w, pill_h);
+        let back_btn = RectF::new(nav_pill.x, nav_pill.y, cell_w, pill_h);
+        let forward_btn = RectF::new(nav_pill.x + cell_w, nav_pill.y, cell_w, pill_h);
 
         // Right-aligned Golden Gate controls (right-to-left placement)
-        let right_margin = (14.0 * s).round();
-        let btn_gap = (8.0 * s).round();
+        let right_margin = px(ToolbarMetrics::EDGE);
+        let btn_gap = px(ToolbarMetrics::GAP);
         let active_tab = model.active_tab();
         let search_w = if active_tab.search_active || !active_tab.search_query.is_empty() {
             (204.0 * s).min((main_w * 0.34).max(110.0 * s)).round()
@@ -358,14 +362,15 @@ impl FinderLayout {
             pill_h
         };
         let search_pill = RectF::new(w - right_margin - search_w, pill_y, search_w, pill_h);
+        let clear_h = (20.0 * s).round();
         let search_clear_btn = RectF::new(
-            search_pill.right() - (22.0 * s).round(),
-            search_pill.y + (5.0 * s).round(),
+            search_pill.right() - (24.0 * s).round(),
+            (search_pill.center_y() - clear_h * 0.5).round(),
             (18.0 * s).round(),
-            (20.0 * s).round(),
+            clear_h,
         );
 
-        let action_btn_w = (30.0 * s).round();
+        let action_btn_w = cell_w;
         let action_pill_w = action_btn_w * 3.0;
         let action_pill = RectF::new(
             search_pill.x - btn_gap - action_pill_w,
@@ -379,8 +384,8 @@ impl FinderLayout {
             RectF::new(action_pill.x + action_btn_w * 2.0, pill_y, action_btn_w, pill_h);
 
         // Golden Gate segmented View Switcher track (Icons | List | Columns)
-        let seg_pad = (2.0 * s).round();
-        let view_seg_w = (32.0 * s).round();
+        let seg_pad = px(ToolbarMetrics::SEGMENT_INSET);
+        let view_seg_w = px(ToolbarMetrics::SEGMENT);
         let view_track_w = view_seg_w * 3.0 + seg_pad * 2.0;
         let view_track = RectF::new(
             action_pill.x - btn_gap - view_track_w,
@@ -388,13 +393,12 @@ impl FinderLayout {
             view_track_w,
             pill_h,
         );
-        let seg_h = (pill_h - seg_pad * 2.0).max(12.0);
-        let view_icons_btn = RectF::new(view_track.x + seg_pad, pill_y + seg_pad, view_seg_w, seg_h);
-        let view_list_btn = RectF::new(view_icons_btn.right(), pill_y + seg_pad, view_seg_w, seg_h);
-        let view_columns_btn =
-            RectF::new(view_list_btn.right(), pill_y + seg_pad, view_seg_w, seg_h);
+        // Each segment is a cell the full height of the track; its pill is inset when drawn.
+        let view_icons_btn = RectF::new(view_track.x + seg_pad, pill_y, view_seg_w, pill_h);
+        let view_list_btn = RectF::new(view_icons_btn.right(), pill_y, view_seg_w, pill_h);
+        let view_columns_btn = RectF::new(view_list_btn.right(), pill_y, view_seg_w, pill_h);
 
-        let title_x = nav_pill.right() + (14.0 * s).round();
+        let title_x = nav_pill.right() + px(ToolbarMetrics::TITLE_GAP);
         let title_w = (view_track.x - title_x - 10.0 * s).max(40.0);
         let title_rect = RectF::new(title_x, pill_y, title_w, pill_h);
 

@@ -184,6 +184,13 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_kept_for_a_tile_fills_the_largest_tile_point_for_point() {
+        // The room in a 128-pixel tile is what the shell keeps of a window: drawn one to one.
+        let room = (128.0 * (1.0 - 2.0 * MARGIN)).ceil() as u32;
+        assert_eq!(room, shell_core::MINIMIZED_PICTURE_SIDE);
+    }
+
+    #[test]
     fn a_tall_window_is_as_high_as_the_room() {
         let window = solid(100, 400, 0xFF_80_80_80);
         let tile = compose_minimized_tile(Some(&window), None, 100);

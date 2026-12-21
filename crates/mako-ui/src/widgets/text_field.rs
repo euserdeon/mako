@@ -435,7 +435,24 @@ pub fn draw_search_field(
     if !look.dimmed && look.focused {
         canvas.focus_ring(rect, radius, with_alpha(tokens.blue, 0.75), s);
     }
+    search_field_contents(canvas, text, icons, rect, field, placeholder, look, tokens, s)
+}
 
+/// What a search capsule holds, over whatever surface it has: the leading search glyph, the
+/// editable [`TextField`] and, when it holds text, the trailing clear button, whose rectangle
+/// it returns.
+#[allow(clippy::too_many_arguments)]
+pub fn search_field_contents(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    icons: &mut ToolbarIconAtlas,
+    rect: RectF,
+    field: &TextField,
+    placeholder: &str,
+    look: SearchFieldLook,
+    tokens: &ThemeTokens,
+    s: f32,
+) -> Option<RectF> {
     let icon_px = (12.0 * s).round().max(10.0) as u32;
     let icon_cx = rect.x + (14.0 * s).round();
     blit_toolbar_icon(

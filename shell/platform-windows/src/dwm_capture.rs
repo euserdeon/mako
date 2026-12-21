@@ -393,6 +393,26 @@ struct CompositeParams {
     params: [u32; 4],
     overlay_rect: [i32; 4],
     overlay_origin: [i32; 4],
+    clear_rect: [i32; 4],
+}
+
+/// Where no window is seen in a crop at `region` (`CaptureRequest::clear`), in desktop texels: x0,
+/// y0, x1, y1, all zero for nowhere.
+fn clear_texels(region: &CaptureRegion) -> [i32; 4] {
+    let bounds = region.output.bounds;
+    region
+        .request
+        .clear
+        .map(|clear| intersection(clear, bounds))
+        .filter(|clear| !clear.is_empty())
+        .map_or([0; 4], |clear| {
+            [
+                clear.x - bounds.x,
+                clear.y - bounds.y,
+                clear.right() - bounds.x,
+                clear.bottom() - bounds.y,
+            ]
+        })
 }
 
 /// The window-animation overlay's frame (`OverlayFeed`) as `WallpaperCompositor::composite` draws
@@ -461,6 +481,29 @@ impl WallpaperCompositor {
         crop_size: (u32, u32),
         overlay: Option<OverlayLayer<'_>>,
     ) -> windows::core::Result<()> {
+        self.composite_clear(
+            context,
+            target_rtv,
+            desktop_srv,
+            wallpaper,
+            (source_origin, crop_size),
+            overlay,
+            [0; 4],
+        )
+    }
+
+    /// The same, with no window seen in `clear` (desktop texels, `clear_texels`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_clear(
+        &self,
+        context: &ID3D11DeviceContext,
+        target_rtv: &ID3D11RenderTargetView,
+        desktop_srv: &ID3D11ShaderResourceView,
+        wallpaper: &WallpaperGpuTexture,
+        (source_origin, crop_size): ((u32, u32), (u32, u32)),
+        overlay: Option<OverlayLayer<'_>>,
+        clear: [i32; 4],
+    ) -> windows::core::Result<()> {
         let cb_data = CompositeParams {
             params: [
                 source_origin.0,
@@ -471,6 +514,7 @@ impl WallpaperCompositor {
             overlay_rect: overlay.map_or([0; 4], |layer| layer.rect),
             overlay_origin: overlay
                 .map_or([0; 4], |layer| [layer.origin[0], layer.origin[1], 0, 0]),
+            clear_rect: clear,
         };
         // SAFETY: Worker owns `context` and holds the target crop's keyed mutex.
         // Unbinds SRVs, CB, and RTV unconditionally so `CropComparison` never hits a RTV/SRV hazard.
@@ -2087,19 +2131,20 @@ pub(crate) fn dwm_capture_loop(
                     feed_retry = true;
                     continue;
                 }
+                let clear = clear_texels(&region);
                 let updated = lanes[slot].update_composited(
                     &gpu,
                     region,
                     &mut comparison,
                     |context, rtv, origin, size| {
-                        wallpaper_compositor.composite(
+                        wallpaper_compositor.composite_clear(
                             context,
                             rtv,
                             &desktop_srv,
                             &wallpaper_tex,
-                            origin,
-                            size,
+                            (origin, size),
                             overlay,
+                            clear,
                         )
                     },
                 );
@@ -2141,19 +2186,20 @@ pub(crate) fn dwm_capture_loop(
                     feed_retry = true;
                     continue;
                 }
+                let clear = clear_texels(&region);
                 let updated = lanes[slot].update_composited(
                     &gpu,
                     region,
                     &mut comparison,
                     |context, rtv, origin, size| {
-                        wallpaper_compositor.composite(
+                        wallpaper_compositor.composite_clear(
                             context,
                             rtv,
                             desktop,
                             &wallpaper_tex,
-                            origin,
-                            size,
+                            (origin, size),
                             overlay,
+                            clear,
                         )
                     },
                 );
@@ -4181,6 +4227,90 @@ mod tests {
         assert!(snapshot_wallpaper_ready(Some(mon_a), mon_a));
     }
 
+    /// A strip windows are kept out of (the menu bar's) has the wallpaper behind it in its crop, and
+    /// no window that reaches into it: the rest of the crop has them as ever.
+    #[test]
+    fn a_strip_kept_clear_has_the_wallpaper_behind_it_and_no_window() {
+        let Some(gpu) = Gpu::shared(None) else {
+            return;
+        };
+        let device = gpu.device().clone();
+        let compositor = WallpaperCompositor::new(&device).expect("WallpaperCompositor");
+        let mut comparison = CropComparison::new(&device).expect("CropComparison");
+        let mut lane = CropLane::default();
+        let bgra = |r: u32, g: u32, b: u32| (255 << 24) | (r << 16) | (g << 8) | b;
+        let wallpaper = create_immutable_bgra_srv(&device, 64, 64, &vec![bgra(40, 120, 220); 64 * 64])
+            .expect("wallpaper");
+        // A window all over the display, as a maximized one whose edge goes under the bar.
+        let window = create_immutable_bgra_srv(&device, 64, 64, &vec![bgra(128, 128, 128); 64 * 64])
+            .expect("window");
+        let region = |clear| {
+            CaptureRegion::new(
+                crate::dock_capture::CaptureRequest {
+                    hwnd: 0,
+                    generation: 1,
+                    requested: ScreenRect::new(-64, 0, 32, 32),
+                    capacity: (32, 32),
+                    watched: None,
+                    clear,
+                },
+                CaptureOutput {
+                    bounds: ScreenRect::new(-64, 0, 64, 64),
+                    rotation: 0,
+                },
+            )
+            .expect("region")
+        };
+        // The bar's strip is the crop's top half.
+        let kept = region(Some(ScreenRect::new(-64, 0, 64, 16)));
+        assert_eq!(clear_texels(&kept), [0, 0, 64, 16]);
+        let frame = lane
+            .update_composited(&gpu, kept, &mut comparison, |context, rtv, origin, size| {
+                compositor.composite_clear(
+                    context,
+                    rtv,
+                    &window.srv,
+                    &wallpaper,
+                    (origin, size),
+                    None,
+                    clear_texels(&kept),
+                )
+            })
+            .expect("update_composited")
+            .expect("a first frame");
+        let turn = gpu.turn();
+        // (16, 8) is in the strip, (16, 24) below it.
+        assert_eq!(read_center_rgba(&device, &turn, &frame.crop, 32, 16), (40, 120, 220, 255));
+        assert_eq!(read_center_rgba(&device, &turn, &frame.crop, 32, 48), (128, 128, 128, 255));
+        drop(turn);
+        // Kept clear or not any more, the crop is looked at again.
+        assert!(!lane.needs_seed(kept));
+        assert!(lane.needs_seed(region(None)));
+    }
+
+    /// The strip kept clear of windows is in the texels of the display the crop is on, and only
+    /// where it is on it.
+    #[test]
+    fn a_strip_kept_clear_is_where_it_is_on_its_display() {
+        let on = |clear, bounds| {
+            let request = crate::dock_capture::CaptureRequest {
+                hwnd: 0,
+                generation: 1,
+                requested: ScreenRect::new(-1366, 0, 1366, 28),
+                capacity: (1366, 28),
+                watched: None,
+                clear,
+            };
+            CaptureRegion::new(request, CaptureOutput { bounds, rotation: 0 }).map(|r| clear_texels(&r))
+        };
+        let second = ScreenRect::new(-1366, 0, 1366, 768);
+        assert_eq!(on(None, second), Some([0; 4]), "nothing kept clear");
+        assert_eq!(on(Some(ScreenRect::new(-1366, 0, 1366, 28)), second), Some([0, 0, 1366, 28]));
+        // Past the display's edge it is cut there.
+        assert_eq!(on(Some(ScreenRect::new(-1400, -4, 1500, 32)), second), Some([0, 0, 1366, 28]));
+        assert_eq!(on(Some(ScreenRect::new(0, 0, 1920, 28)), second), Some([0; 4]), "elsewhere");
+    }
+
     #[test]
     fn wallpaper_compositor_blends_alpha_clamps_1x1_and_has_no_rtv_srv_hazard() {
         let Some(gpu) = Gpu::shared(None) else {
@@ -4202,6 +4332,7 @@ mod tests {
                 requested: ScreenRect::new(12, 8, 32, 32),
                 capacity: (32, 32),
                 watched: None,
+                clear: None,
             },
             CaptureOutput {
                 bounds,
@@ -4318,6 +4449,7 @@ mod tests {
                 requested: ScreenRect::new(12, 8, 32, 32),
                 capacity: (32, 32),
                 watched: None,
+                clear: None,
             },
             CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),

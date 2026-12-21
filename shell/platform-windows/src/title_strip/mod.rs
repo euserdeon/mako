@@ -18,6 +18,7 @@
 mod along;
 mod bare;
 mod dress;
+mod ghost;
 mod home;
 mod items;
 mod known;
@@ -110,6 +111,22 @@ pub struct TitleStripLook {
     pub accent: AccentColor,
 }
 
+/// How long the thread of the strips may be held by one thing before it is written down: the pointer
+/// over every bar waits for it meanwhile.
+const SLOW: Duration = Duration::from_millis(250);
+
+/// Writes down what held the thread of the strips for long, to be looked into.
+fn slow(since: Instant, what: impl FnOnce() -> String) {
+    let took = since.elapsed();
+    if took >= SLOW {
+        let what = what();
+        crate::probe_dwm_visual::capture_log(&format!(
+            "title strips: {what} held the thread for {} ms",
+            took.as_millis()
+        ));
+    }
+}
+
 enum Word {
     Apply(WindowButtonsPreferences, TitleStripLook),
     /// And whether the app was busy before it could be looked at; with no look, it still is.
@@ -121,6 +138,19 @@ enum Word {
     /// What came of something asked through UI Automation.
     Items(Answer),
     Stop,
+}
+
+impl Word {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Apply(..) => "applying the preferences",
+            Self::Looked(..) => "a look at a bar",
+            Self::ZoomNow(_) => "zooming a window",
+            Self::Caret(..) => "the text cursor",
+            Self::Items(_) => "what is in a bar",
+            Self::Stop => "stopping",
+        }
+    }
 }
 
 /// To the thread of the strips, while there is one.
@@ -404,6 +434,13 @@ struct Strips {
     captured: Option<HWND>,
     /// The app that was last told where the pointer is, over the piece that moved.
     given: Option<HWND>,
+    /// A press on it not passed on yet: it goes with its release, or once it is a drag.
+    kept: Option<pointer::Kept>,
+    /// The pointer drawn over a tab that is dragged, with the window and how far it is from the
+    /// real one.
+    ghost: Option<(HWND, i32, ghost::Ghost)>,
+    /// A maximized window that is dragged, asked to come off the edge.
+    coming_off: Option<pointer::ComingOff>,
     tip: Option<Surface>,
     preview: Option<Surface>,
     displays: Vec<MonitorEntry>,
@@ -446,6 +483,9 @@ impl Strips {
             sink: Sink::new(),
             captured: None,
             given: None,
+            kept: None,
+            ghost: None,
+            coming_off: None,
             tip: None,
             preview: None,
             displays: all_monitors_metrics(),
@@ -517,20 +557,26 @@ impl Strips {
                 }
             }
             for word in words.try_iter() {
+                let (since, what) = (Instant::now(), word.name());
                 if !self.hear(word) {
                     return;
                 }
+                slow(since, || what.to_string());
             }
             for event in EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut())) {
+                let since = Instant::now();
                 self.notice(event);
+                slow(since, || format!("{event:?}"));
             }
             let went = moved.lock().map(|mut moved| std::mem::take(&mut *moved));
             for (raw, did) in went.unwrap_or_default() {
+                let since = Instant::now();
                 match did {
                     Did::Move => self.follow(window(raw)),
                     Did::Caret => self.caret_moved(window(raw)),
                     Did::Grab => self.grabbed(window(raw)),
                 }
+                slow(since, || format!("{did:?} {raw:#x}"));
             }
             for index in 0..self.strips.len() {
                 let strip = &self.strips[index];
@@ -539,14 +585,18 @@ impl Strips {
                 }
             }
             for seen in self.sink.take() {
+                let since = Instant::now();
                 match seen {
                     Seen::Pointer(pointer) => self.pointer(pointer),
                     Seen::Look => self.look_changed(),
                 }
+                slow(since, || format!("{seen:?}"));
             }
+            let since = Instant::now();
             self.check_front();
             self.run_due();
             self.animate();
+            slow(since, || "tasks due".to_string());
         }
     }
 
@@ -714,6 +764,10 @@ impl Strips {
         self.due.retain(|(_, other, _)| *other != hwnd);
         if self.over.is_some_and(|(of, _)| of == hwnd) {
             self.over = None;
+        }
+        self.kept.take_if(|kept| kept.hwnd == hwnd);
+        if self.ghost.as_ref().is_some_and(|(of, ..)| *of == hwnd) {
+            self.let_the_pointer_be();
         }
     }
 
@@ -1144,6 +1198,8 @@ impl Strips {
 
     /// The user took hold of a window, which did not move yet.
     fn grabbed(&mut self, hwnd: HWND) {
+        // A tab dragged out of the app is a window of its own, which goes with the real pointer.
+        self.let_the_pointer_be();
         if let Some(index) = self.index(hwnd) {
             self.strips[index].lift();
             self.later(hwnd, Task::Still, 400);
@@ -1280,32 +1336,36 @@ impl Strips {
         let (ready, rest): (Vec<_>, Vec<_>) = self.due.drain(..).partition(|(at, ..)| *at <= now);
         self.due = rest;
         for (_, hwnd, task) in ready {
-            if matches!(task, Task::OrderSoon | Task::Order | Task::OrderLate) {
-                self.in_order();
-                continue;
-            }
-            let Some(index) = self.index(hwnd) else {
-                continue;
-            };
-            match task {
-                Task::Read | Task::ReadLate => self.read(index),
-                Task::OrderSoon | Task::Order | Task::OrderLate => {}
-                Task::Renew => self.strips[index].reflect(true),
-                Task::Still => {
-                    let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
-                    if held || !self.strips[index].came_to_rest() {
-                        self.later(hwnd, Task::Still, 120);
-                        continue;
-                    }
-                    self.follow(hwnd);
-                    // By then nothing of ours is inside of it.
-                    self.later(hwnd, Task::Read, 80);
-                    self.later(hwnd, Task::ReadLate, 600);
+            let since = Instant::now();
+            self.do_task(hwnd, task);
+            slow(since, || format!("{task:?} {:#x}", hwnd.0 as isize));
+        }
+    }
+
+    fn do_task(&mut self, hwnd: HWND, task: Task) {
+        if matches!(task, Task::OrderSoon | Task::Order | Task::OrderLate) {
+            return self.in_order();
+        }
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        match task {
+            Task::Read | Task::ReadLate => self.read(index),
+            Task::OrderSoon | Task::Order | Task::OrderLate => {}
+            Task::Renew => self.strips[index].reflect(true),
+            Task::Still => {
+                let held = matches!(self.held, Held::Window { strip, .. } if strip == hwnd);
+                if held || !self.strips[index].came_to_rest() {
+                    return self.later(hwnd, Task::Still, 120);
                 }
-                Task::TakeBack => self.take_back(hwnd),
-                Task::Tip => self.show_tip(),
-                Task::Caret => self.ask_caret(index),
+                self.follow(hwnd);
+                // By then nothing of ours is inside of it.
+                self.later(hwnd, Task::Read, 80);
+                self.later(hwnd, Task::ReadLate, 600);
             }
+            Task::TakeBack => self.take_back(hwnd),
+            Task::Tip => self.show_tip(),
+            Task::Caret => self.ask_caret(index),
         }
     }
 
@@ -1451,8 +1511,20 @@ fn id_of(hwnd: HWND) -> WindowId {
     WindowId(hwnd.0 as usize as _)
 }
 
+/// Whether the pointer may be moved: never by a test, but by one run over real apps when asked.
+fn may_move_pointer() -> bool {
+    #[cfg(test)]
+    return tests::MOVES_POINTER.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    /// Set by a run over real apps that is told it may move the pointer, with `MAKO_STRIP_POINTER`.
+    pub(super) static MOVES_POINTER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     use super::*;
 
     #[test]
@@ -1542,6 +1614,8 @@ mod tests {
         };
 
         crate::dpi::enable_per_monitor_v2();
+        let moves = std::env::var_os("MAKO_STRIP_POINTER").is_some();
+        MOVES_POINTER.store(moves, std::sync::atomic::Ordering::Relaxed);
         let chosen: Vec<AppExe> = std::env::var("MAKO_STRIP_APPS")
             .unwrap_or_default()
             .split(',')

@@ -13,10 +13,11 @@ use mako_chrome::{ChromeRect, TrafficLightMetrics, TrafficLightSide, TrafficLigh
 use shell_core::activity::{
     ActivityPreferences, ActivityTab, ColumnId, DisplayRow, ProcessFilter, RefreshInterval,
 };
+use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
 // Canonical DIP constants.
-pub(super) const TOOLBAR_H: f32 = 52.0;
+pub(super) const TOOLBAR_H: f32 = ToolbarMetrics::HEIGHT;
 pub(super) const TABLE_HEADER_H: f32 = 26.0;
 pub(super) const ROW_H: f32 = 24.0;
 pub(super) const FOOTER_H: f32 = 98.0;
@@ -189,7 +190,8 @@ impl Layout {
 
         // Right-aligned search pill (scales down gracefully on narrower windows).
         let search_w = (206.0 * s).min((w * 0.22).max(136.0 * s)).round();
-        let pill_h = (28.0 * s).round();
+        // macOS 27 toolbar items (`ToolbarMetrics`).
+        let pill_h = ToolbarMetrics::px(ToolbarMetrics::ITEM, s);
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
         let search_pill = RectF::new(w - 14.0 * s - search_w, pill_y, search_w, pill_h);
         let search_clear = input.search_non_empty.then(|| {
@@ -212,15 +214,16 @@ impl Layout {
 
         // Centered 5-tab segmented control.
         let tab_w = (62.0 * s).min(((w - 460.0 * s) / 5.0).max(46.0 * s)).round();
-        let tabs_pad = (2.0 * s).round();
+        let tabs_pad = ToolbarMetrics::px(ToolbarMetrics::SEGMENT_INSET, s);
         let tabs_track_w = tab_w * 5.0 + tabs_pad * 2.0;
         let ideal_tabs_x = ((w - tabs_track_w) * 0.5).round();
 
-        // Action pills immediately left of the segmented control (matching macOS Activity Monitor).
-        let act_btn_w = (30.0 * s).round();
-        let more_w = (38.0 * s).round();
-        let act_gap = (6.0 * s).round();
-        let action_capsule_w = act_btn_w * 2.0 + (2.0 * s).round();
+        // Action items immediately left of the segmented control (matching macOS Activity
+        // Monitor): Quit and Inspect in one capsule, then More with its chevron.
+        let act_btn_w = ToolbarMetrics::px(ToolbarMetrics::CELL, s);
+        let more_w = (46.0 * s).round();
+        let act_gap = ToolbarMetrics::px(ToolbarMetrics::GAP, s);
+        let action_capsule_w = act_btn_w * 2.0;
         let actions_total_w = action_capsule_w + act_gap + more_w;
 
         // Title + subtitle area between traffic lights and action buttons.
@@ -234,16 +237,12 @@ impl Layout {
         for (i, tab) in ActivityTab::ALL.into_iter().enumerate() {
             tabs[i] = (
                 tab,
-                RectF::new(
-                    tabs_track.x + tabs_pad + i as f32 * tab_w,
-                    tabs_track.y + tabs_pad,
-                    tab_w,
-                    (pill_h - tabs_pad * 2.0).max(12.0),
-                ),
+                // Each tab is a cell the full height of the track; its pill is inset when drawn.
+                RectF::new(tabs_track.x + tabs_pad + i as f32 * tab_w, tabs_track.y, tab_w, pill_h),
             );
         }
 
-        let more_btn = RectF::new(tabs_track.x - 10.0 * s - more_w, pill_y, more_w, pill_h);
+        let more_btn = RectF::new(tabs_track.x - act_gap - more_w, pill_y, more_w, pill_h);
         let action_capsule = RectF::new(
             more_btn.x - act_gap - action_capsule_w,
             pill_y,
@@ -252,7 +251,7 @@ impl Layout {
         );
         let quit_btn = RectF::new(action_capsule.x, action_capsule.y, act_btn_w, pill_h);
         let inspect_btn = RectF::new(
-            action_capsule.x + act_btn_w + (2.0 * s).round(),
+            action_capsule.x + act_btn_w,
             action_capsule.y,
             act_btn_w,
             pill_h,

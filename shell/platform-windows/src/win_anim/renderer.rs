@@ -610,10 +610,17 @@ fn activate_frame(progress: f32, start: ScreenRect, end: ScreenRect) -> ([f32; 4
             lerp(start.width, end.width),
             lerp(start.height, end.height),
         ],
-        // Fades in over the whole animation, as a close fades out (shader mode 3).
-        1.0 - (1.0 - p) * (1.0 - p),
+        // Turns solid early, easing out by `ACTIVATE_SOLID_AT` of the way.
+        {
+            let solid = 1.0 - (p / ACTIVATE_SOLID_AT).min(1.0);
+            1.0 - solid * solid
+        },
     )
 }
+
+/// Mirror of `ACTIVATE_SOLID_AT` in `shader.hlsl`.
+#[cfg(test)]
+const ACTIVATE_SOLID_AT: f32 = 0.35;
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -2389,8 +2396,15 @@ mod tests {
             rect1,
             [window.x as f32, window.y as f32, window.width as f32, window.height as f32]
         );
-        // The fade runs the whole animation, as a close's does: 3/4 opaque at halfway.
-        assert_eq!(activate_frame(0.5, start, window).1, 0.75);
+        // The window turns solid in the first third and stays so: its glass is not left
+        // showing the screen through it for half the animation. At 60 Hz (200 ms, 12 frames)
+        // the second frame is past two thirds opaque and the fourth all but solid.
+        let alpha = |frame: f32| activate_frame(frame / 12.0, start, window).1;
+        assert!(alpha(2.0) > 0.65, "{}", alpha(2.0));
+        assert!(alpha(4.0) > 0.97, "{}", alpha(4.0));
+        assert_eq!(activate_frame(0.5, start, window).1, 1.0);
+        let steps: Vec<f32> = (0..=12).map(|f| alpha(f as f32)).collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]), "never fades back: {steps:?}");
         // Most of the growth happens early (ease-out).
         let (mid, _) = activate_frame(0.3, start, window);
         let grown = (mid[2] - start.width as f32) / (window.width - start.width) as f32;
