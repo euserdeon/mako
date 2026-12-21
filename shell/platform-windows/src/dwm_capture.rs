@@ -299,7 +299,7 @@ unsafe extern "system" fn host_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn create_host_window(api: &DwmPrivateApi) -> Result<OwnedHwnd, String> {
+fn create_host_window(api: &DwmPrivateApi, show_initially: bool) -> Result<OwnedHwnd, String> {
     // SAFETY: Creates a 1x1 click-through, non-activating, disabled toolwindow host on the
     // capture worker thread so `DwmpUpdateSharedMultiWindowVisual` has a visible destination
     // with zero focus, Alt+Tab, click, or visual interference. It leaves the screen once the
@@ -334,7 +334,9 @@ fn create_host_window(api: &DwmPrivateApi) -> Result<OwnedHwnd, String> {
 
         let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         let _ = api.set_excluded_from_live_preview(hwnd, true);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if show_initially {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         Ok(OwnedHwnd(hwnd))
     }
 }
@@ -1319,6 +1321,7 @@ pub(crate) fn dwm_capture_loop(
     extra_excluded: &[isize],
     startup: &Arc<StartupLatch>,
 ) {
+    let starts_resting = shared.state.lock().is_ok_and(|state| state.rests_unused);
     let init = (|| -> Result<_, String> {
         let ro = RoGuard::new().map_err(|e| format!("RoInitialize: {e}"))?;
         let dq = DispatcherGuard::new().map_err(|e| format!("DispatcherQueue: {e}"))?;
@@ -1346,7 +1349,7 @@ pub(crate) fn dwm_capture_loop(
         let (compositor, dcomp_dev2) = create_interop_compositor(&dxgi_dev)?;
         let dcomp_dev_ptr = dcomp_device_ptr(&compositor, &dcomp_dev2);
 
-        let host_hwnd = create_host_window(&api)?;
+        let host_hwnd = create_host_window(&api, !starts_resting)?;
         let (thumb, dcomp_visual2) = shared_visual(&api, host_hwnd.0, dcomp_dev_ptr)?;
         let direct_visual: Visual = dcomp_visual2
             .cast()
@@ -1476,7 +1479,7 @@ pub(crate) fn dwm_capture_loop(
     // When what is not used any more goes (`SPARE_FOR`).
     let mut spare_until: Option<Instant> = None;
     // Since when the host is on screen for the visual's last build; `None` while it is not.
-    let mut host_since: Option<Instant> = Some(Instant::now());
+    let mut host_since: Option<Instant> = (!starts_resting).then(Instant::now);
     let mut msg = MSG::default();
     // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
     // received inside it. Held frames are kept apart, so `last_desktop`
