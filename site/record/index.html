@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>{{highlights}}</title>
+    <script type="module" src="./main.ts"></script>
+  </head>
+  <body>
+    <svg width="0" height="0" class="symbols" aria-hidden="true">
+      <defs>
+        <symbol id="g-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /></symbol>
+        <symbol id="g-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></symbol>
+        <symbol id="g-calendar" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14.5" rx="3" /><path d="M4 10.5h16M8.5 3.5V7M15.5 3.5V7" /></symbol>
+        <symbol id="g-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></symbol>
+        <symbol id="g-sliders" viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9" /><circle cx="15" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></symbol>
+        <symbol id="g-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3" /><circle cx="9" cy="10" r="1.6" /><path d="m4.5 17 5-4.5 3.5 3 3-2.5 4 3.5" /></symbol>
+        <symbol id="g-trash" viewBox="0 0 24 24"><path d="M5 7h14M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6" /></symbol>
+        <symbol id="g-doc" viewBox="0 0 24 24"><path d="M6.5 3.5h7L18 8v12.5H6.5zM13.5 3.5V8H18" /></symbol>
+        <symbol id="g-music" viewBox="0 0 24 24"><path d="M9 17.5V6l10-2v11.5" /><circle cx="6.8" cy="17.5" r="2.2" /><circle cx="16.8" cy="15.5" r="2.2" /></symbol>
+        <symbol id="g-film" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="M8 5.5v13M16 5.5v13M3.5 12H8M16 12h4.5" /></symbol>
+        <symbol id="g-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M3.5 12h17M12 3.5c5 5 5 12 0 17M12 3.5c-5 5-5 12 0 17" /></symbol>
+        <symbol id="g-wifi" viewBox="0 0 24 24"><path d="M4 10a12 12 0 0 1 16 0M7 13.3a7.5 7.5 0 0 1 10 0M10 16.5a3 3 0 0 1 4 0" /></symbol>
+        <symbol id="g-bluetooth" viewBox="0 0 24 24"><path d="m7 8 10 8-5 4V4l5 4-10 8" /></symbol>
+        <symbol id="g-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.6" /><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6 18 18M6 18l1.4-1.4M16.6 7.4 18 6" /></symbol>
+        <symbol id="g-sound" viewBox="0 0 24 24"><path d="M4 10v4h3.5l4.5 4V6L7.5 10zM15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10" /></symbol>
+        <symbol id="g-icons" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="4.5" y="13.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="13.5" width="6" height="6" rx="1.5" /></symbol>
+        <symbol id="g-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.1M4.5 12h.1M4.5 17.5h.1" /></symbol>
+        <symbol id="g-columns" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2.5" /><path d="M9.3 5v14M14.7 5v14" /></symbol>
+        <symbol id="g-skip" viewBox="0 0 24 24"><path d="M5 7v10l7-5zM12.5 7v10l7-5z" /></symbol>
+        <symbol id="g-mako" viewBox="0 0 24 24"><rect x="5" y="4" width="5" height="16" rx="2.5" /><rect x="14" y="4" width="5" height="16" rx="2.5" /></symbol>
+      </defs>
+    </svg>
+    <template id="dock">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="dock" data-glass="dock"><i data-glass="tile"></i><i data-glass="tile"></i><i data-glass="tile"></i><i data-glass="tile"></i><i data-glass="tile"></i><i data-glass="tile"></i><i data-glass="tile"></i></div>
+          <div class="glyphs"><svg><use href="#g-folder" /></svg><svg><use href="#g-search" /></svg><svg><use href="#g-calendar" /></svg><svg><use href="#g-image" /></svg><svg><use href="#g-sliders" /></svg><svg><use href="#g-music" /></svg><svg><use href="#g-trash" /></svg></div>
+          <svg class="arrow" viewBox="0 0 24 24"><path d="M5 2v17l4.6-4.2 3 6.7 3-1.3-3-6.6H19z" /></svg>
+        </div>
+      </mako-glass>
+    </template>
+    <template id="spotlight">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="search">
+            <div class="field" data-glass="clear"><span><svg><use href="#g-search" /></svg><b class="query" data-text="{{query}}"></b></span></div>
+            <div class="results" data-glass="clear">
+              <div class="row"><svg><use href="#g-calendar" /></svg><b>{{found1}}</b><small>{{app}}</small></div>
+              <div class="row"><svg><use href="#g-icons" /></svg><b>{{found2}}</b><small>{{app}}</small></div>
+              <div class="row"><svg><use href="#g-doc" /></svg><b>{{found3}}</b><small>{{file}}</small></div>
+            </div>
+            <i class="drop" data-glass="dock"></i>
+          </div>
+        </div>
+      </mako-glass>
+    </template>
+    <template id="finder">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="window" data-glass="clear">
+            <div class="side"><span><svg><use href="#g-clock" /></svg>{{place1}}</span><span><svg><use href="#g-folder" /></svg>{{place2}}</span><span><svg><use href="#g-doc" /></svg>{{place3}}</span><span><svg><use href="#g-image" /></svg>{{place4}}</span></div>
+            <div class="tools"><b>{{place2}}</b><div class="views"><span class="view"><svg><use href="#g-icons" /></svg></span><span class="view"><svg><use href="#g-list" /></svg></span><span class="view"><svg><use href="#g-columns" /></svg></span></div></div>
+            <div class="files"></div>
+          </div>
+          <i class="drop" data-glass="dock"></i>
+          <i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i><i class="file" data-glass="tile"></i>
+          <div class="glyphs"><svg><use href="#g-image" /></svg><svg><use href="#g-doc" /></svg><svg><use href="#g-music" /></svg><svg><use href="#g-folder" /></svg><svg><use href="#g-film" /></svg><svg><use href="#g-image" /></svg><svg><use href="#g-doc" /></svg><svg><use href="#g-folder" /></svg></div>
+          <div class="names"><span class="name">{{file1}}</span><span class="name">{{file2}}</span><span class="name">{{file3}}</span><span class="name">{{file4}}</span><span class="name">{{file5}}</span><span class="name">{{file6}}</span><span class="name">{{file7}}</span><span class="name">{{file8}}</span></div>
+        </div>
+      </mako-glass>
+    </template>
+    <template id="menubar">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="strip" data-glass="dock"><svg class="face"><use href="#g-mako" /></svg><b>{{place0}}</b><span>{{menu1}}</span><span>{{menu2}}</span><span>{{menu3}}</span><span>{{menu4}}</span><svg class="end"><use href="#g-wifi" /></svg><svg><use href="#g-sound" /></svg><svg class="center"><use href="#g-sliders" /></svg></div>
+          <div class="modules">
+            <div class="module net" data-glass="tile"><span><svg><use href="#g-wifi" /></svg>{{wifi}}</span><span><svg><use href="#g-bluetooth" /></svg>{{bluetooth}}</span></div>
+            <div class="module song" data-glass="tile"><b>{{song}}</b><small>{{artist}}</small><svg><use href="#g-skip" /></svg></div>
+            <div class="module" data-glass="tile"><b>{{display}}</b><div class="track"><svg><use href="#g-sun" /></svg></div></div>
+            <div class="module" data-glass="tile"><b>{{sound}}</b><div class="track"><svg><use href="#g-sound" /></svg></div></div>
+            <i class="knob" data-glass="dock"></i><i class="knob" data-glass="dock"></i>
+          </div>
+        </div>
+      </mako-glass>
+    </template>
+    <template id="switcher">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="panel" data-glass="clear"><i class="drop" data-glass="dock"></i>
+            <div class="app"><div class="thumb" data-glass="tile"><svg><use href="#g-folder" /></svg></div><b>{{place0}}</b></div>
+            <div class="app"><div class="thumb" data-glass="tile"><svg><use href="#g-calendar" /></svg></div><b>{{found1}}</b></div>
+            <div class="app"><div class="thumb" data-glass="tile"><svg><use href="#g-globe" /></svg></div><b>{{app1}}</b></div>
+            <div class="app"><div class="thumb" data-glass="tile"><svg><use href="#g-music" /></svg></div><b>{{app2}}</b></div>
+            <div class="app"><div class="thumb" data-glass="tile"><svg><use href="#g-sliders" /></svg></div><b>{{app3}}</b></div>
+          </div>
+          <div class="keys"><kbd class="key" data-glass="dock">{{alt}}</kbd><kbd class="key" data-glass="dock">{{tab}}</kbd></div>
+        </div>
+      </mako-glass>
+    </template>
+    <template id="calendar">
+      <mako-glass class="scene" aria-hidden="true">
+        <div class="ui">
+          <div class="page" data-glass="clear"><b class="month-name"></b><div class="days"></div></div>
+          <i class="drop" data-glass="dock"></i>
+          <div class="aside">
+            <div class="clock" data-glass="clear"><svg viewBox="0 0 100 100"><path class="marks" d="M50 8v6M92 50h-6M50 92v-6M8 50h6" /><path class="hour" d="M50 50V29" /><path class="minute" d="M50 50V17" /><circle cx="50" cy="50" r="3" /></svg></div>
+            <div class="timer" data-glass="dock"><svg><use href="#g-clock" /></svg><b class="left"></b></div>
+          </div>
+        </div>
+      </mako-glass>
+    </template>
+  </body>
+</html>

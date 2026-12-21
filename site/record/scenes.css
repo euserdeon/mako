@@ -1,0 +1,572 @@
+@import '../src/styles.css';
+
+/* The scene fills the film: no room for a scroll bar, no line for the symbols. */
+html {
+  scrollbar-gutter: auto;
+}
+
+body {
+  overflow: hidden;
+}
+
+.symbols {
+  position: absolute;
+}
+
+/* A card's scene. One em is the same part of every card, so a scene keeps its proportions. */
+
+.scene {
+  width: 100vw;
+  height: 100vh;
+  container-type: size;
+}
+
+.ui {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  padding: 7.5em 0 3.4em;
+  font-size: 1.66cqw;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: default;
+  user-select: none;
+}
+
+.ui svg {
+  width: 1.5em;
+  height: 1.5em;
+  flex: none;
+  fill: none;
+  stroke: currentcolor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.7;
+}
+
+.ui b {
+  font-weight: 600;
+}
+
+.ui small {
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.ui .drop,
+.ui .file,
+.ui .knob {
+  position: absolute;
+  width: 1em;
+  height: 1em;
+  border-radius: 1.1em;
+}
+
+.glyphs svg,
+.name,
+.arrow {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.glyphs,
+.names {
+  pointer-events: none;
+}
+
+.dock {
+  position: absolute;
+  bottom: 5.5em;
+  left: 50%;
+  display: flex;
+  gap: 0.8em;
+  padding: 0.8em;
+  border-radius: 1.9em;
+  translate: -50%;
+}
+
+.dock i {
+  width: 4.6em;
+  height: 4.6em;
+  border-radius: 1.2em;
+}
+
+[data-show='dock'] .glyphs svg {
+  width: 2.5em;
+  height: 2.5em;
+}
+
+.ui .arrow {
+  width: 2em;
+  height: 2em;
+  margin: 0.9em 0 0 0.6em;
+  fill: #fff;
+  stroke: #10151c;
+  stroke-width: 1.2;
+}
+
+.search {
+  width: 34em;
+}
+
+.field,
+.results {
+  border-radius: 2.1em;
+}
+
+.field span,
+.row {
+  display: flex;
+  gap: 0.8em;
+  align-items: center;
+}
+
+.field span {
+  height: 4.2em;
+  padding: 0 1.4em;
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.query {
+  font-size: 1.5em;
+}
+
+.query::after {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  background: currentcolor;
+  content: '';
+  vertical-align: -0.15em;
+}
+
+.results {
+  margin-top: 0.8em;
+  padding: 0.6em;
+}
+
+.row {
+  height: 3.5em;
+  padding: 0 1.1em;
+  border-radius: 1.5em;
+  opacity: 0;
+  translate: 0 -0.8em;
+  transition:
+    opacity 0.3s,
+    translate 0.5s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+
+.row:nth-child(2) {
+  transition-delay: 0.07s;
+}
+
+.row:nth-child(3) {
+  transition-delay: 0.14s;
+}
+
+.row small {
+  margin-left: auto;
+}
+
+.open .field span,
+.found .row {
+  opacity: 1;
+  translate: none;
+}
+
+.window {
+  display: grid;
+  grid-template: 3.6em 1fr / 10.5em 1fr;
+  width: 46em;
+  height: 20.5em;
+  border-radius: 2em;
+}
+
+.side {
+  display: grid;
+  grid-row: span 2;
+  gap: 1.1em;
+  align-content: start;
+  padding: 1.6em 0 0 1.5em;
+}
+
+.side span {
+  display: flex;
+  gap: 0.6em;
+  align-items: center;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.6em 1em 0 1.2em;
+}
+
+.views {
+  display: flex;
+}
+
+.view {
+  display: grid;
+  place-items: center;
+  width: 3.2em;
+  height: 2.4em;
+  border-radius: 1.2em;
+}
+
+.side,
+.tools,
+.names,
+[data-show='finder'] .glyphs {
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+
+.open .side,
+.open .tools,
+.open .names,
+[data-show='finder'] .open .glyphs {
+  opacity: 1;
+}
+
+.files {
+  margin: 0.3em 1em 0.8em 0.4em;
+}
+
+[data-show='finder'] .glyphs svg {
+  width: 2.3em;
+  height: 2.3em;
+}
+
+.name {
+  font-size: 0.95em;
+  white-space: nowrap;
+}
+
+.strip {
+  display: flex;
+  gap: 1.4em;
+  align-items: center;
+  width: 54em;
+  height: 2.8em;
+  padding: 0 1.3em;
+  border-radius: 1.4em;
+}
+
+.ui .strip .face {
+  fill: currentcolor;
+  stroke: none;
+}
+
+.ui .end {
+  margin-left: auto;
+}
+
+.modules {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.7em;
+  justify-self: end;
+  width: 18.5em;
+  margin-top: 0.8em;
+}
+
+.module {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.35em;
+  height: 4.3em;
+  padding: 0 1.2em;
+  border-radius: 1.7em;
+}
+
+.module:nth-child(n + 3) {
+  grid-column: span 2;
+}
+
+.net,
+.song {
+  height: 7em;
+}
+
+.net {
+  gap: 1em;
+}
+
+.net span {
+  display: flex;
+  gap: 0.5em;
+  align-items: center;
+}
+
+.ui .module > * {
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+
+.open .ui .module > * {
+  opacity: 1;
+}
+
+/* The glass is under the page, so the track leaves a gap where its knob is. */
+.track {
+  --from: 0px;
+  --to: 0px;
+
+  position: relative;
+  height: 1.3em;
+  border-radius: 0.65em;
+  background:
+    linear-gradient(#fff, #fff) no-repeat left / var(--from) 100%,
+    linear-gradient(rgb(255 255 255 / 0.22), rgb(255 255 255 / 0.22)) no-repeat right /
+      calc(100% - var(--to)) 100%;
+}
+
+.ui .track svg {
+  position: absolute;
+  top: 0.15em;
+  left: 0.4em;
+  width: 1em;
+  height: 1em;
+  color: #26303c;
+}
+
+.ui .knob {
+  width: 2.5em;
+  height: 1.75em;
+  border-radius: 0.9em;
+  pointer-events: none;
+}
+
+.panel {
+  display: flex;
+  gap: 1.3em;
+  padding: 1.5em 1.5em 1.1em;
+  border-radius: 2.4em;
+}
+
+.app {
+  display: grid;
+  gap: 0.9em;
+  justify-items: center;
+}
+
+.app b,
+.thumb svg {
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+
+.open .app b {
+  opacity: 0.75;
+}
+
+.open .thumb svg {
+  opacity: 1;
+}
+
+.thumb {
+  display: grid;
+  place-items: center;
+  width: 8.4em;
+  height: 6em;
+  border-radius: 1.3em;
+}
+
+.ui .thumb svg {
+  width: 2.8em;
+  height: 2.8em;
+}
+
+.keys {
+  display: flex;
+  gap: 0.8em;
+  margin-top: 1.4em;
+}
+
+.key {
+  display: grid;
+  place-items: center;
+  min-width: 4.4em;
+  height: 3em;
+  border-radius: 1em;
+  font: inherit;
+  font-weight: 600;
+}
+
+[data-show='calendar'] .ui {
+  grid-auto-flow: column;
+  gap: 2.2em;
+  align-items: center;
+}
+
+.page {
+  padding: 1.3em 1.4em 1.2em;
+  border-radius: 2.2em;
+}
+
+.month-name {
+  display: block;
+  margin: 0 0 0.6em 0.7em;
+  font-size: 1.15em;
+}
+
+.days {
+  display: grid;
+  grid-template-columns: repeat(7, 2.75em);
+  grid-auto-rows: 2.6em;
+}
+
+.days span {
+  display: grid;
+  place-items: center;
+  border-radius: 1.3em;
+}
+
+.month-name,
+.days {
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+
+.open .month-name,
+.open .days {
+  opacity: 1;
+}
+
+.aside {
+  display: grid;
+  gap: 1.4em;
+  justify-items: center;
+}
+
+.clock {
+  width: 12.5em;
+  height: 12.5em;
+  border-radius: 6.25em;
+}
+
+.ui .clock svg {
+  width: 100%;
+  height: 100%;
+  stroke-width: 4;
+}
+
+.clock circle {
+  fill: #fff;
+  stroke: none;
+}
+
+.clock .marks {
+  stroke-width: 2.5;
+  opacity: 0.7;
+}
+
+.hour,
+.minute {
+  transform-origin: 50px 50px;
+}
+
+.timer {
+  display: flex;
+  gap: 0.6em;
+  align-items: center;
+  height: 3.4em;
+  padding: 0 1.4em;
+  border-radius: 1.7em;
+  font-size: 1.1em;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock svg,
+.timer > * {
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+
+.open .clock svg,
+.open .timer > * {
+  opacity: 1;
+}
+
+@media (max-width: 52rem) {
+  .ui {
+    font-size: 3.6cqw;
+  }
+
+  .dock {
+    bottom: 7em;
+    gap: 0.45em;
+    padding: 0.5em;
+    border-radius: 1.4em;
+  }
+
+  .dock i {
+    width: 2.5em;
+    height: 2.5em;
+    border-radius: 0.7em;
+  }
+
+  [data-show='dock'] .glyphs svg {
+    width: 1.6em;
+    height: 1.6em;
+  }
+
+  .search {
+    width: 24em;
+  }
+
+  .window {
+    grid-template-columns: 1fr;
+    width: 25em;
+    height: 21em;
+  }
+
+  .side,
+  .app:nth-of-type(n + 4) {
+    display: none;
+  }
+
+  .strip {
+    gap: 0.9em;
+    width: 25.5em;
+  }
+
+  .strip span {
+    display: none;
+  }
+
+  .thumb {
+    width: 6.6em;
+    height: 5.4em;
+  }
+
+  [data-show='calendar'] .ui {
+    gap: 0.9em;
+  }
+
+  .page {
+    padding: 1.1em 0.7em;
+  }
+
+  .days {
+    grid-template-columns: repeat(7, 2.15em);
+    grid-auto-rows: 2.3em;
+  }
+
+  .clock {
+    width: 8.5em;
+    height: 8.5em;
+  }
+
+  .timer {
+    padding: 0 1em;
+  }
+}

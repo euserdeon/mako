@@ -1,0 +1,21 @@
+# Runs the app's own HLSL on the cases in `cases.json`, to check the site's GLSL against.
+# Not part of the Mako workspace.
+[package]
+name = "glass-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shell-core = { path = "../../shell/shell-core" }
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi_Common",
+] }

@@ -1,0 +1,840 @@
+@font-face {
+  font-family: 'Gabarito Variable';
+  font-weight: 400 900;
+  font-display: swap;
+  src: url('@fontsource-variable/gabarito/files/gabarito-latin-wght-normal.woff2') format('woff2');
+}
+
+:root {
+  --ground: #030508;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  /* The page keeps its width while the viewer stops it from scrolling. */
+  scrollbar-gutter: stable;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: #fff;
+  font: 400 1.125rem/1.4 'Gabarito Variable', system-ui, sans-serif;
+  overflow-x: clip;
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 3px solid #fff;
+  outline-offset: 3px;
+}
+
+/* Scenes */
+
+mako-glass {
+  position: relative;
+  display: block;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.mako-glass-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+}
+
+/* Without WebGL2 the glass is a plain blur. */
+mako-glass[data-flat] [data-glass]:not([data-glass='text']) {
+  background: rgb(40 48 60 / 0.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  backdrop-filter: blur(14px) saturate(1.3);
+  box-shadow: 0 10px 34px rgb(0 0 0 / 0.4), inset 0 0 0 1px rgb(255 255 255 / 0.22);
+}
+
+/* A blur cannot be cut to the face's outline, so the logo stands in for it. */
+mako-glass[data-flat] .face {
+  background: url('/brand/mako-icon-dark.svg') center / contain no-repeat;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+mako-glass[data-flat] .face button {
+  display: none;
+}
+
+/* Header */
+
+.bar {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 1rem clamp(1rem, 2.2vw, 2rem);
+  font-weight: 500;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-right: auto;
+  font-size: 1.2rem;
+  font-weight: 650;
+}
+
+.control {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  height: 2.9rem;
+  padding: 0 1.1rem 0 0.9rem;
+  border-radius: 1.45rem;
+  text-decoration: none;
+  text-shadow: 0 1px 4px rgb(0 0 0 / 0.6);
+}
+
+.bar svg {
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.5));
+}
+
+.unavailable {
+  color: rgb(255 255 255 / 0.62);
+}
+
+.unavailable svg {
+  opacity: 0.7;
+}
+
+.unavailable small {
+  font-size: 0.85em;
+}
+
+@media (max-width: 26rem) {
+  .brand > span {
+    display: none;
+  }
+
+  .bar {
+    gap: 0.5rem;
+  }
+
+  .control {
+    gap: 0.4rem;
+    padding: 0 0.8rem 0 0.65rem;
+  }
+}
+
+/* Hero */
+
+.hero {
+  height: 100svh;
+  min-height: 35rem;
+}
+
+.hero-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 5.5rem 1.25rem 2rem;
+  text-align: center;
+}
+
+/* As wide for its height as `MARK` in params.ts. */
+.face {
+  flex: none;
+  width: min(36rem, 78vw, 72svh);
+  aspect-ratio: 43.1 / 16.8;
+  position: relative;
+}
+
+.face button {
+  position: absolute;
+  top: 0;
+  left: -5%;
+  width: 49%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  cursor: grab;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.face button:active {
+  cursor: grabbing;
+}
+
+.face button + button {
+  left: 50.7%;
+}
+
+h1 {
+  margin: clamp(2.5rem, 8svh, 5rem) 0 0;
+  font-size: clamp(2.5rem, 5.6vw, 5rem);
+  font-weight: 600;
+  line-height: 1.02;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0.9rem 0 0;
+  color: #b4c0cc;
+  font-size: clamp(1.15rem, 1.6vw, 1.4rem);
+  text-wrap: balance;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem 1.75rem;
+  margin-top: clamp(1.6rem, 4svh, 2.5rem);
+  font-size: 1.2rem;
+}
+
+.cta {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.85rem 1.7rem 0.85rem 1.3rem;
+  border-radius: 1.4rem;
+  font-weight: 600;
+  line-height: 1.3;
+  text-decoration: none;
+  text-shadow: 0 1px 4px rgb(0 0 0 / 0.6);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cta svg {
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.5));
+}
+
+.releases {
+  padding: 0.5rem 0;
+  color: #d5dfe8;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.releases:hover {
+  color: #fff;
+  text-decoration: underline;
+  text-underline-offset: 0.3em;
+}
+
+/* From macOS to Mako */
+
+.switch {
+  display: grid;
+  grid-template-columns: 1fr max-content;
+  align-items: center;
+  max-width: 112rem;
+  min-height: 100svh;
+  margin: 0 auto;
+  padding: 4rem 9.5vw;
+  column-gap: 4vw;
+}
+
+.stage {
+  position: relative;
+  aspect-ratio: 6 / 5;
+}
+
+.stage canvas {
+  position: absolute;
+  inset: 0 -15%;
+  width: 130%;
+  height: 100%;
+}
+
+/* Without 3D, a framed picture. */
+.stage img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: auto;
+  margin: auto;
+  border: 0.6rem solid #0b0c0e;
+  border-radius: 1.1rem;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.22);
+}
+
+.switch[data-live] img {
+  display: none;
+}
+
+h2 {
+  margin: 0;
+  font-size: clamp(2rem, 4.4vw, 5rem);
+  font-weight: 600;
+  line-height: 1.02;
+  letter-spacing: -0.028em;
+}
+
+h2 span {
+  display: block;
+  text-wrap: balance;
+}
+
+/* Two lines in one place: the words for the Mac leave as the glass ones arrive with the PC. */
+.turns {
+  display: grid;
+  justify-items: start;
+}
+
+.before,
+.runs {
+  grid-area: 1 / 1;
+}
+
+.before {
+  display: none;
+  white-space: nowrap;
+  mask: linear-gradient(90deg, transparent 33.3%, #000 50%) 100% 0 / 300% 100%;
+  transition: mask-position 0.55s cubic-bezier(0.3, 0, 0.5, 1);
+}
+
+[data-live] .before {
+  display: block;
+}
+
+[data-there] .before {
+  mask-position: 0 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .before {
+    transition: none;
+  }
+}
+
+/* Cut from glass where there is any; the page's own letters stay for selecting and reading. */
+.runs {
+  width: fit-content;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+mako-glass:not([data-flat]) [data-glass='text'] {
+  color: transparent;
+}
+
+/* Above the canvas, which reaches past its column. */
+.switch > div:last-child {
+  z-index: 1;
+  /* Level with the laptop's screen. */
+  margin-bottom: 3vw;
+}
+
+.switch p {
+  /* As wide as the headline, so the laptop gets the rest. */
+  width: 0;
+  min-width: 100%;
+  margin-top: 1.5rem;
+  font-size: clamp(1.05rem, 1.2vw, 1.35rem);
+  color: #dbe6f0;
+  text-wrap: pretty;
+}
+
+@media (max-width: 52rem) {
+  .switch {
+    grid-template-columns: 1fr;
+    align-content: center;
+    padding-inline: 0.75rem;
+    text-align: center;
+  }
+
+  .stage {
+    margin-inline: 1.5rem;
+  }
+
+  h2 {
+    font-size: min((100vw - 1.5rem) / 10.8, 4rem);
+  }
+
+  .switch > div:last-child {
+    margin-bottom: 0;
+  }
+
+  .turns {
+    justify-items: center;
+  }
+
+  .switch p {
+    margin-inline: auto;
+  }
+}
+
+/* Media, and where to get it */
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.9rem 1.6rem;
+  margin-top: 1.9rem;
+}
+
+.media {
+  padding: 0.75rem 1.6rem 0.75rem 1.25rem;
+  border-radius: 99rem;
+  font-size: 1.1rem;
+}
+
+.try {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.5rem 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  text-decoration: none;
+  text-shadow: 0 1px 6px rgb(0 0 0 / 0.6);
+  white-space: nowrap;
+}
+
+.try svg {
+  filter: drop-shadow(0 1px 3px rgb(0 0 0 / 0.6));
+  transition: translate 0.4s cubic-bezier(0.3, 1.7, 0.45, 1);
+}
+
+.media > span {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  white-space: nowrap;
+}
+
+/* A third of a turn, and it is the same triangle again. */
+.media svg {
+  transform-origin: 37% 50%;
+  transition: rotate 0.7s cubic-bezier(0.3, 1.7, 0.45, 1);
+}
+
+@media (hover: hover) {
+  .try:hover svg {
+    translate: 0.3rem;
+  }
+
+  .media:hover svg {
+    rotate: 120deg;
+  }
+}
+
+.viewer {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: #fff;
+}
+
+.viewer::backdrop {
+  background: none;
+}
+
+.scrim {
+  position: absolute;
+  inset: 0;
+  background: rgb(3 5 8 / 0.88);
+  opacity: 0;
+}
+
+.viewer figure {
+  --ratio: 1.778;
+
+  position: absolute;
+  inset: 0;
+  width: min(92vw, 84svh * var(--ratio));
+  aspect-ratio: var(--ratio);
+  margin: auto;
+  background: #0b0c0e;
+  will-change: transform, clip-path;
+}
+
+.viewer figure > * {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.viewer [hidden] {
+  display: none;
+}
+
+.viewer button {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 3rem;
+  height: 3rem;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 0.22);
+  border-radius: 50%;
+  background: rgb(24 32 44 / 0.72);
+  color: inherit;
+  cursor: pointer;
+  opacity: 0;
+  scale: 0.6;
+  transition:
+    opacity 0.2s,
+    scale 0.45s cubic-bezier(0.3, 1.7, 0.45, 1),
+    background-color 0.2s;
+}
+
+.viewer[data-open] button {
+  opacity: 1;
+  scale: 1;
+  transition-delay: 0.25s, 0.25s, 0s;
+}
+
+.viewer button:hover {
+  background: rgb(58 72 92 / 0.9);
+}
+
+.viewer button[hidden] {
+  display: none;
+}
+
+.viewer svg {
+  fill: none;
+  stroke: currentcolor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2.2;
+}
+
+.close {
+  top: 1rem;
+  right: 1rem;
+}
+
+.previous,
+.next {
+  top: calc(50% - 1.5rem);
+  left: 1rem;
+}
+
+.next {
+  right: 1rem;
+  left: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .try svg,
+  .media svg,
+  .viewer button {
+    transition: none;
+  }
+}
+
+@media (max-width: 52rem) {
+  .actions {
+    justify-content: center;
+  }
+}
+
+/* Highlights */
+
+.highlights {
+  --card: min(67vw, 78rem);
+  --edge: calc((100% - var(--card)) / 2);
+
+  padding: clamp(3rem, 7vw, 7rem) 0 clamp(3rem, 5vw, 5rem);
+}
+
+.highlights h2 {
+  margin: 0 var(--edge) clamp(1.5rem, 3vw, 3rem);
+  font-size: clamp(1.9rem, 3.1vw, 3.5rem);
+}
+
+.cards {
+  position: relative;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+
+/* The cards move as one layer. */
+.reel {
+  position: relative;
+  display: flex;
+  gap: clamp(0.75rem, 1.4vw, 1.25rem);
+  width: max-content;
+  margin: 0;
+  padding: 0 var(--edge);
+  list-style: none;
+}
+
+.cards:focus-visible {
+  outline-offset: -3px;
+}
+
+.card {
+  position: relative;
+  flex: none;
+  width: var(--card);
+  aspect-ratio: 1260 / 680;
+  overflow: hidden;
+  border-radius: clamp(1.4rem, 2.2vw, 2rem);
+  background: #0b131d;
+  scroll-snap-align: center;
+}
+
+/* The picture is the video's last moment, for while there is no video to show. */
+.card img,
+.card video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* The video waits under the picture, never hidden: Firefox does not decode a hidden one, and it
+   stays frozen once shown. */
+.card img {
+  z-index: 1;
+}
+
+.card[data-ready] img {
+  visibility: hidden;
+}
+
+/* The ones that wait are dimmer. A veil over the film would cost more than fading the card. */
+[data-live] .card {
+  opacity: 0.45;
+  transition: opacity 0.6s;
+}
+
+[data-live] .card[data-on] {
+  opacity: 1;
+}
+
+.card h3 {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  max-width: 21em;
+  margin: 0 auto;
+  padding: clamp(1.75rem, 3.2vw, 3.25rem) 1.25rem 0;
+  font-size: clamp(1.25rem, 1.75vw, 1.9rem);
+  font-weight: 600;
+  line-height: 1.18;
+  text-align: center;
+  text-shadow: 0 1px 14px rgb(0 0 0 / 0.5);
+  text-wrap: balance;
+  pointer-events: none;
+}
+
+
+.controls {
+  position: relative;
+  display: none;
+  justify-content: center;
+  gap: 1rem;
+  /* Half on the cards, half off. */
+  margin-top: -1.75rem;
+  pointer-events: none;
+}
+
+[data-live] > .controls {
+  display: flex;
+}
+
+.dots,
+.toggle {
+  position: relative;
+  height: 3.5rem;
+  border: 0;
+  border-radius: 1.75rem;
+  /* No backdrop blur: over a film that moves, Firefox drops frames for it. */
+  background: linear-gradient(rgb(96 84 74 / 0.8), rgb(34 33 38 / 0.86));
+  box-shadow:
+    0 8px 28px rgb(0 0 0 / 0.4),
+    inset 0 -8px 14px -8px rgb(255 170 90 / 0.28),
+    inset 0 8px 14px -8px rgb(150 200 255 / 0.34);
+  color: #fff;
+  pointer-events: auto;
+}
+
+/* The light around the edge, split a little at two corners as glass does. */
+.dots::before,
+.toggle::before {
+  position: absolute;
+  inset: 0;
+  padding: 1.25px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from 300deg,
+    rgb(255 255 255 / 0.95),
+    rgb(160 210 255 / 0.6) 12%,
+    rgb(255 255 255 / 0.18) 30%,
+    rgb(255 190 130 / 0.6) 46%,
+    rgb(255 255 255 / 0.85) 54%,
+    rgb(190 160 255 / 0.5) 62%,
+    rgb(255 255 255 / 0.18) 80%,
+    rgb(255 255 255 / 0.95)
+  );
+  content: '';
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  pointer-events: none;
+}
+
+.dots {
+  display: flex;
+  align-items: center;
+  padding: 0 0.9rem;
+}
+
+.dots button {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 0 0.5rem;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.dots button:focus-visible {
+  outline-offset: -6px;
+  border-radius: 1rem;
+}
+
+.dots span {
+  display: block;
+  width: 0.5rem;
+  height: 0.5rem;
+  overflow: hidden;
+  border-radius: 0.25rem;
+  /* No transition: a width that changes while the cards move halves Firefox's frame rate. */
+  background: rgb(255 255 255 / 0.62);
+}
+
+.dots button:hover span {
+  background: #fff;
+}
+
+.dots [aria-current] span {
+  width: 3rem;
+  background: rgb(255 255 255 / 0.36);
+}
+
+.dots i {
+  display: none;
+  height: 100%;
+  border-radius: inherit;
+  background: #fff;
+}
+
+.dots [aria-current] i {
+  display: block;
+  animation: filling 5s linear both paused;
+}
+
+[data-playing][data-seen] .dots [aria-current] i {
+  animation-play-state: running;
+}
+
+@keyframes filling {
+  from {
+    transform: translateX(-100%);
+  }
+}
+
+.toggle {
+  display: grid;
+  place-items: center;
+  width: 3.5rem;
+  padding: 0;
+  cursor: pointer;
+  transition: scale 0.45s cubic-bezier(0.2, 1.8, 0.4, 1);
+}
+
+@media (hover: hover) {
+  .toggle:hover {
+    scale: 1.07;
+  }
+}
+
+.toggle:active {
+  scale: 0.92;
+}
+
+.toggle svg {
+  fill: currentcolor;
+  stroke: currentcolor;
+  stroke-linejoin: round;
+  stroke-width: 1.2;
+}
+
+[data-playing] .playing,
+.highlights:not([data-playing]) .pausing {
+  display: none;
+}
+
+@media (max-width: 52rem) {
+  .highlights {
+    --card: 84vw;
+  }
+
+  .card {
+    aspect-ratio: 4 / 5;
+  }
+
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-live] .card,
+  .toggle {
+    transition: none;
+  }
+}
+
+footer {
+  padding: 2rem 1.25rem 2.5rem;
+  text-align: center;
+}
+
+footer p {
+  margin: 0 0 0.4rem;
+  color: #8794a1;
+  font-size: 0.95rem;
+}
+
+footer a {
+  text-underline-offset: 0.2em;
+}
+
+footer a:hover {
+  color: #fff;
+}
