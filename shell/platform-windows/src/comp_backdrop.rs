@@ -181,6 +181,7 @@ pub struct HostBackdrop {
     mask_brush: CompositionMaskBrush,
     host_brush: CompositionBackdropBrush,
     settings: TransparencySettings,
+    graphics: CompositionGraphicsDevice,
     compositor: Compositor,
     _queue: DispatcherGuard,
     _apartment: RoInitGuard,
@@ -463,6 +464,7 @@ impl HostBackdrop {
             mask_brush,
             host_brush,
             settings,
+            graphics,
             compositor,
             _queue: queue,
             _apartment: apartment,
@@ -600,6 +602,48 @@ impl HostBackdrop {
             self.material = material;
         }
         Ok(())
+    }
+
+    /// A picture of the app's own above everything else the window shows (above a page another
+    /// engine renders too), for popovers such as Sonari's suggestions. Hidden until shown.
+    pub(crate) fn add_top_layer(&self) -> Result<TopLayer> {
+        let visual = self.compositor.CreateSpriteVisual()?;
+        let size = SizeInt32 {
+            Width: 1,
+            Height: 1,
+        };
+        let surface = DrawingSurface::new(&self.graphics, size)?;
+        visual.SetBrush(&surface.brush(&self.compositor)?)?;
+        visual.SetIsVisible(false)?;
+        // The glass: what is behind the panel, blurred and a little richer.
+        let glass = (|| -> Result<SpriteVisual> {
+            let sprite = self.compositor.CreateSpriteVisual()?;
+            let behind = self.compositor.CreateBackdropBrush()?;
+            let brush = create_glass_brush(&self.compositor, &behind, [0.0, 0.0, 0.0, 0.0], 5.0, 1.4, None)?;
+            sprite.SetBrush(&brush)?;
+            sprite.SetIsVisible(false)?;
+            self.root.Children()?.InsertAtTop(&sprite)?;
+            Ok(sprite)
+        })()
+        .ok();
+        self.root.Children()?.InsertAtTop(&visual)?;
+        Ok(TopLayer {
+            visual,
+            surface,
+            size,
+            glass,
+            compositor: self.compositor.clone(),
+            shown: false,
+            animated: true,
+        })
+    }
+
+    /// A new visual above the window's glass and its drawn content, clipped with them to the
+    /// window's corners, for what another engine renders into it.
+    pub(crate) fn add_top_container(&self) -> Result<ContainerVisual> {
+        let visual = self.compositor.CreateContainerVisual()?;
+        self.root.Children()?.InsertAtTop(&visual)?;
+        Ok(visual)
     }
 
     pub(crate) fn set_opacity(&self, opacity: f32) -> Result<()> {
@@ -748,6 +792,159 @@ fn surface_size(rect: ScreenRect) -> SizeInt32 {
     SizeInt32 {
         Width: rect.width.max(1),
         Height: rect.height.max(1),
+    }
+}
+
+/// See [`HostBackdrop::add_top_layer`]. Drop it before the window.
+pub(crate) struct TopLayer {
+    visual: SpriteVisual,
+    surface: DrawingSurface,
+    size: SizeInt32,
+    /// Real glass under the drawn panel: what is behind it (the page, the toolbar) blurred by the
+    /// compositor.
+    glass: Option<SpriteVisual>,
+    compositor: Compositor,
+    shown: bool,
+    animated: bool,
+}
+
+/// Where the glass goes within a layer: the panel, its corners' radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PanelGlass {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+}
+
+impl TopLayer {
+    /// Opening and closing move (off for reduced motion).
+    pub(crate) fn set_animated(&mut self, animated: bool) {
+        self.animated = animated;
+    }
+
+    /// Shows premultiplied-BGRA `pixels` (`width` × `height`) at `(x, y)` of the window.
+    pub(crate) fn show(&mut self, x: i32, y: i32, width: u32, height: u32, pixels: &[u32]) -> Result<()> {
+        self.show_panel(x, y, width, height, pixels, None)
+    }
+
+    /// Shows `pixels` as [`show`](Self::show) does, with real glass under `panel`; a layer that
+    /// was hidden comes in growing from its top and fading in.
+    pub(crate) fn show_panel(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: &[u32],
+        panel: Option<PanelGlass>,
+    ) -> Result<()> {
+        self.put(x, y, width, height, pixels)?;
+        if let Some(glass) = &self.glass {
+            match panel {
+                Some(p) => {
+                    glass.SetOffset(windows_numerics::Vector3::new(x as f32 + p.x, y as f32 + p.y, 0.0))?;
+                    glass.SetSize(Vector2::new(p.width, p.height))?;
+                    let shape = self.compositor.CreateRoundedRectangleGeometry()?;
+                    shape.SetSize(Vector2::new(p.width, p.height))?;
+                    shape.SetCornerRadius(Vector2::new(p.radius, p.radius))?;
+                    glass.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&shape)?)?;
+                    glass.SetCenterPoint(windows_numerics::Vector3::new(p.width * 0.5, 0.0, 0.0))?;
+                    glass.SetIsVisible(true)?;
+                }
+                None => glass.SetIsVisible(false)?,
+            }
+        }
+        let center = panel.map_or((width as f32 * 0.5, 0.0), |p| (p.x + p.width * 0.5, p.y));
+        self.visual.SetCenterPoint(windows_numerics::Vector3::new(center.0, center.1, 0.0))?;
+        if !self.shown {
+            self.shown = true;
+            self.entrance()?;
+        }
+        Ok(())
+    }
+
+    /// Grows from 96% and fades in, a spring's settle in the compositor: nothing to draw after.
+    fn entrance(&self) -> Result<()> {
+        let visuals: Vec<&SpriteVisual> = std::iter::once(&self.visual)
+            .chain(self.glass.iter().filter(|g| g.IsVisible().unwrap_or(false)))
+            .collect();
+        if !self.animated {
+            for v in visuals {
+                v.StopAnimation(&HSTRING::from("Opacity"))?;
+                v.StopAnimation(&HSTRING::from("Scale"))?;
+                v.SetOpacity(1.0)?;
+                v.SetScale(windows_numerics::Vector3::new(1.0, 1.0, 1.0))?;
+            }
+            return Ok(());
+        }
+        let ease = self
+            .compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.2, 0.9), Vector2::new(0.25, 1.0))?;
+        let time = windows::Foundation::TimeSpan { duration: 1_800_000 };
+        let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrame(0.0, 0.0)?;
+        fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+        fade.SetDuration(time)?;
+        let grow = self.compositor.CreateVector3KeyFrameAnimation()?;
+        grow.InsertKeyFrame(0.0, windows_numerics::Vector3::new(0.96, 0.96, 1.0))?;
+        grow.InsertKeyFrameWithEasingFunction(1.0, windows_numerics::Vector3::new(1.0, 1.0, 1.0), &ease)?;
+        grow.SetDuration(time)?;
+        for v in visuals {
+            v.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            v.StartAnimation(&HSTRING::from("Scale"), &grow)?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, x: i32, y: i32, width: u32, height: u32, pixels: &[u32]) -> Result<()> {
+        let size = SizeInt32 {
+            Width: width.max(1) as i32,
+            Height: height.max(1) as i32,
+        };
+        if pixels.len() < (size.Width * size.Height) as usize {
+            return Err(E_INVALIDARG.into());
+        }
+        if size != self.size {
+            self.surface.surface.Resize(size)?;
+            self.visual
+                .SetSize(Vector2::new(size.Width as f32, size.Height as f32))?;
+            self.size = size;
+        }
+        self.surface.upload(size, pixels)?;
+        self.visual
+            .SetOffset(windows_numerics::Vector3::new(x as f32, y as f32, 0.0))?;
+        self.visual.SetIsVisible(true)
+    }
+
+    /// Hides the layer: it fades out (and its glass with it), then shows nothing.
+    pub(crate) fn hide(&mut self) {
+        if !self.shown {
+            return;
+        }
+        self.shown = false;
+        let faded = (|| -> Result<()> {
+            if !self.animated {
+                return Err(E_INVALIDARG.into());
+            }
+            let ease = self
+                .compositor
+                .CreateCubicBezierEasingFunction(Vector2::new(0.4, 0.0), Vector2::new(1.0, 1.0))?;
+            let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+            fade.SetDuration(windows::Foundation::TimeSpan { duration: 1_100_000 })?;
+            for v in std::iter::once(&self.visual).chain(self.glass.iter()) {
+                v.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            }
+            Ok(())
+        })();
+        if faded.is_err() {
+            let _ = self.visual.SetIsVisible(false);
+            if let Some(glass) = &self.glass {
+                let _ = glass.SetIsVisible(false);
+            }
+        }
     }
 }
 

@@ -47,10 +47,29 @@ impl Drop for Handle {
 }
 
 pub(crate) fn get(host: &str, path: &str) -> Answer {
-    ask(host, path).unwrap_or(Answer::Unreachable)
+    ask(host, path, MOST).map_or(Answer::Unreachable, |answer| match answer {
+        Raw::Body(bytes) => String::from_utf8(bytes).map_or(Answer::Nothing, Answer::Text),
+        Raw::Nothing => Answer::Nothing,
+        Raw::Later(wait) => Answer::Later(wait),
+    })
 }
 
-fn ask(host: &str, path: &str) -> Option<Answer> {
+/// A whole file over HTTPS, following redirects, when it is no larger than `most` bytes. Waits
+/// for it, as [`get`] does.
+pub(crate) fn download(host: &str, path: &str, most: usize) -> Option<Vec<u8>> {
+    match ask(host, path, most)? {
+        Raw::Body(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+enum Raw {
+    Body(Vec<u8>),
+    Nothing,
+    Later(Duration),
+}
+
+fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
     // SAFETY: Each handle is closed with its `Handle`, the last opened first; the buffers outlive
     // the calls that fill them.
     unsafe {
@@ -86,9 +105,9 @@ fn ask(host: &str, path: &str) -> Option<Answer> {
             429 | 503 => {
                 let seconds = number(WINHTTP_QUERY_RETRY_AFTER).unwrap_or(60).clamp(1, 3600);
                 // And a little more, so that not everybody is back at once.
-                return Some(Answer::Later(Duration::from_secs(u64::from(seconds) * 13 / 10 + 1)));
+                return Some(Raw::Later(Duration::from_secs(u64::from(seconds) * 13 / 10 + 1)));
             }
-            _ => return Some(Answer::Nothing),
+            _ => return Some(Raw::Nothing),
         }
         let mut text = Vec::new();
         let mut part = vec![0u8; 32 << 10];
@@ -99,11 +118,11 @@ fn ask(host: &str, path: &str) -> Option<Answer> {
                 break;
             }
             text.extend_from_slice(&part[..read as usize]);
-            if text.len() > MOST {
-                return Some(Answer::Nothing);
+            if text.len() > most {
+                return Some(Raw::Nothing);
             }
         }
-        Some(String::from_utf8(text).map_or(Answer::Nothing, Answer::Text))
+        Some(Raw::Body(text))
     }
 }
 

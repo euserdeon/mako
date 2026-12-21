@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What draws text, under `shell/`. A folder stands for every file in it.
-const SOURCES: [&str; 30] = [
+const SOURCES: [&str; 31] = [
     "desktop-ui/src/labels.rs",
     "desktop-ui/src/menu.rs",
     "desktop-ui/src/scene.rs",
@@ -31,6 +31,7 @@ const SOURCES: [&str; 30] = [
     "platform-windows/src/menu_bar_controller.rs",
     "platform-windows/src/menu_bar_window.rs",
     "platform-windows/src/settings",
+    "platform-windows/src/sonari",
     "shell-core/src/appearance.rs",
     "shell-core/src/display.rs",
     "shell-core/src/dock_visibility.rs",
@@ -74,7 +75,7 @@ const NAMES: [&str; 29] = [
 ];
 
 /// Calls whose text goes to a log, a panic or Windows, not to the screen.
-const NOT_SHOWN: [&str; 16] = [
+const NOT_SHOWN: [&str; 19] = [
     "eprintln!",
     "println!",
     "panic!",
@@ -92,6 +93,12 @@ const NOT_SHOWN: [&str; 16] = [
     "to_wide_null(",
     // A folder on disk.
     "user_folder(",
+    // A file or folder within a path.
+    ".join(",
+    // A DevTools protocol method's name.
+    "devtools(",
+    // What the Chrome Web Store's page reads back, in Chrome's own words.
+    "store_words(",
 ];
 
 #[test]

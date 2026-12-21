@@ -242,6 +242,8 @@ pub enum WinCursor {
     /// Up and down: the lower edge of an event among the hours.
     ResizeNs,
     Text,
+    /// A system cursor by its `IDC_*` number, as a web page asks for one.
+    System(u16),
 }
 
 /// Configuration for creating a standardized borderless `MakoAppWindow`.
@@ -472,6 +474,18 @@ pub trait AppWindowHandler {
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent);
     /// Optional hook to dequeue modal operations (context menus, OLE drag-out) outside `DispatchMessageW`.
     fn take_deferred_modal(&mut self, _window: &mut MakoAppWindow) -> Option<ModalTask> {
+        None
+    }
+    /// Sees every window message before the window does, for an app that hands some of them on
+    /// as they are (Sonari gives a page its mouse). `Some` is the message's answer and the
+    /// window does nothing more with it.
+    fn raw_message(
+        &mut self,
+        _window: &mut MakoAppWindow,
+        _msg: u32,
+        _wparam: usize,
+        _lparam: isize,
+    ) -> Option<isize> {
         None
     }
 }
@@ -729,6 +743,24 @@ impl MakoAppWindow {
                 windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
             )
         };
+    }
+
+    /// A visual of the app's own above everything the window draws, for content another engine
+    /// renders (Sonari's pages). `None` while the window has no compositor backdrop.
+    pub(crate) fn content_visual(&self) -> Option<windows::UI::Composition::ContainerVisual> {
+        self.host_backdrop.as_ref()?.add_top_container().ok()
+    }
+
+    /// A layer above everything the window shows, for popovers over a page. `None` while the
+    /// window has no compositor backdrop.
+    pub(crate) fn top_layer(&self) -> Option<crate::comp_backdrop::TopLayer> {
+        self.host_backdrop.as_ref()?.add_top_layer().ok()
+    }
+
+    /// Gives this window the keyboard back from a child that holds it (a web page).
+    pub(crate) fn take_keyboard_focus(&self) {
+        // SAFETY: Focuses this thread's own window.
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd)) };
     }
 
     /// Only the left `width` pixels of the window, its sidebar, let what is behind it through.
@@ -1177,6 +1209,13 @@ unsafe extern "system" fn app_wnd_proc(
     };
     let ctx = &mut *context;
 
+    if let Some(answer) = ctx
+        .handler
+        .raw_message(ctx.window, msg, wparam.0, lparam.0)
+    {
+        return LRESULT(answer);
+    }
+
     if msg != 0 && msg == window_button_query_message() {
         let mut client = POINT {
             x: signed_lo_word(lparam.0),
@@ -1217,6 +1256,8 @@ unsafe extern "system" fn app_wnd_proc(
                     WinCursor::ResizeEw => IDC_SIZEWE,
                     WinCursor::ResizeNs => IDC_SIZENS,
                     WinCursor::Text => IDC_IBEAM,
+                    // MAKEINTRESOURCE of the cursor's number.
+                    WinCursor::System(id) => PCWSTR(std::ptr::without_provenance(id as usize)),
                 };
                 if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
                     unsafe { SetCursor(Some(cur)) };

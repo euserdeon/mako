@@ -21,6 +21,21 @@ finder-render.workspace = true
 finder-ui.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
+# Sonari's pages: the WebView2 runtime Windows keeps up to date. Its bindings are made with an
+# older `windows`, kept apart under another name; COM pointers cross between the two raw.
+webview2-com = "0.39"
+# Reads other browsers' history and bookmarks for Sonari's import; SQLite built in.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# Unpacks Chrome extension packages for Sonari, and tells which key signed one.
+zip = { version = "4", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+serde_json.workspace = true
+windows-wv = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core-wv = { package = "windows-core", version = "0.62" }
 windows = { version = "0.101", features = [
     "ApplicationModel",
     "Data_Pdf",
@@ -69,6 +84,7 @@ windows = { version = "0.101", features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_Storage_Xps",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_IO",
@@ -79,6 +95,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Pipes",
     "Win32_System_Performance",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",

@@ -21,6 +21,7 @@ members = [
     "shell/calendar-bin",
     "shell/activity-bin",
     "shell/settings-bin",
+    "shell/sonari-bin",
     "tools/shell-recovery",
     "decorator/decorator-policy",
     "decorator/mako-decorator-hook",

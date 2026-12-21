@@ -17,6 +17,8 @@ pub mod appbar;
 #[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
+mod sonari;
+#[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -156,6 +158,8 @@ mod z_order;
 
 #[cfg(windows)]
 pub use activity::{default_activity_prefs_path, run_activity_app};
+#[cfg(windows)]
+pub use sonari::{default_sonari_prefs_path, run_sonari_app};
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 
