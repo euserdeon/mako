@@ -526,11 +526,6 @@ struct LeavingUtility {
 /// Subtle swell scale applied to a utility drop target (e.g. Trash) while files hover over it.
 const DROP_HOVER_SCALE: f32 = 1.18;
 
-const TOOLTIP_SPRING: SpringParams = SpringParams {
-    stiffness: 620.0,
-    damping: 36.0,
-};
-
 /// Stateful Dock UI animator and layout solver with zero steady-state idle CPU cost.
 #[derive(Debug, Clone)]
 pub struct DockUiState {
@@ -540,11 +535,8 @@ pub struct DockUiState {
     leaving: Vec<LeavingItem>,
     leaving_utilities: Vec<LeavingUtility>,
     pill_width: Spring1D,
-    tooltip_alpha: Spring1D,
-    tooltip_x: Spring1D,
     hover_pos: Option<(f32, f32)>,
     hovered_index: Option<usize>,
-    last_tooltip_label: String,
     initialized_width: bool,
     drag: Option<DragState>,
     stack_drag: Option<StackDragState>,
@@ -575,11 +567,8 @@ impl DockUiState {
             leaving: Vec::new(),
             leaving_utilities: Vec::new(),
             pill_width: Spring1D::new(200.0),
-            tooltip_alpha: Spring1D::new(0.0),
-            tooltip_x: Spring1D::new(100.0),
             hover_pos: None,
             hovered_index: None,
-            last_tooltip_label: String::new(),
             initialized_width: false,
             drag: None,
             stack_drag: None,
@@ -810,9 +799,8 @@ impl DockUiState {
         self.hover_pos = pos;
     }
 
-    pub fn dismiss_tooltip_immediately(&mut self) {
-        self.tooltip_alpha = Spring1D::new(0.0);
-    }
+    /// Retained for API compatibility; the Dock tooltip is rendered by its own native window.
+    pub fn dismiss_tooltip_immediately(&mut self) {}
 
     /// Marks item `index` as held down (it shrinks), or releases all presses with `None`.
     pub fn set_pressed(&mut self, index: Option<usize>) {
@@ -850,8 +838,6 @@ impl DockUiState {
     /// Returns `true` while any spring is still moving; `false` when fully settled (idle = 0% CPU).
     pub fn is_animating(&self) -> bool {
         !self.pill_width.is_settled()
-            || !self.tooltip_alpha.is_settled()
-            || !self.tooltip_x.is_settled()
             || !self.drag_sep_scale.is_settled()
             || !self.sep_offset_x.is_settled()
             || !self.leaving.is_empty()
@@ -925,7 +911,6 @@ impl DockUiState {
             st.press = 0.0;
         }
         self.hovered_index = None;
-        self.tooltip_alpha.set_target(0.0);
         let origin_pinned = index < pinned_count;
         let initial_target = if origin_pinned {
             DragTarget::Pinned(index)
@@ -992,7 +977,6 @@ impl DockUiState {
             st.press = 0.0;
         }
         self.hovered_index = None;
-        self.tooltip_alpha.set_target(0.0);
         let mut scale = Spring1D::new(initial_scale);
         scale.set_target(DRAG_LIFT_SCALE);
         self.drag = None;
@@ -1252,8 +1236,6 @@ impl DockUiState {
         self.drag_sep_scale.step(dt, APPEAR_SPRING);
         self.sep_offset_x.step(dt, DRAG_SLIDE_SPRING);
         self.pill_width.step(dt, PILL_SPRING);
-        self.tooltip_alpha.step(dt, TOOLTIP_SPRING);
-        self.tooltip_x.step(dt, TOOLTIP_SPRING);
 
         self.is_animating()
     }
@@ -1452,7 +1434,7 @@ impl DockUiState {
 
         let mut cur_x = rest_start_x;
         let mut target_content_w = 0.0_f32;
-        let mut best_hover: Option<(Option<usize>, f32, f32, &str)> = None;
+        let mut best_hover: Option<(Option<usize>, f32)> = None;
 
         for (i, st) in self.springs.iter_mut().enumerate() {
             if has_separator && i == pinned_count {
@@ -1481,9 +1463,8 @@ impl DockUiState {
             if let Some(hx) = active_hover_x {
                 let dist = (hx - rest_cx).abs();
                 let hit_half = (slot_w * 0.5) + theme.icon_gap * 0.5;
-                if dist <= hit_half && best_hover.is_none_or(|(_, d, _, _)| dist < d) {
-                    let label = items.get(i).map_or("", |it| it.display_name.as_str());
-                    best_hover = Some((Some(i), dist, rest_cx, label));
+                if dist <= hit_half && best_hover.is_none_or(|(_, d)| dist < d) {
+                    best_hover = Some((Some(i), dist));
                 }
             }
 
@@ -1522,8 +1503,8 @@ impl DockUiState {
             if let Some(hx) = active_hover_x {
                 let dist = (hx - rest_cx).abs();
                 let hit_half = (slot_w * 0.5) + theme.icon_gap * 0.5;
-                if dist <= hit_half && best_hover.is_none_or(|(_, d, _, _)| dist < d) {
-                    best_hover = Some((None, dist, rest_cx, st.display_name.as_str()));
+                if dist <= hit_half && best_hover.is_none_or(|(_, d)| dist < d) {
+                    best_hover = Some((None, dist));
                 }
             }
 
@@ -1539,20 +1520,7 @@ impl DockUiState {
             self.pill_width.set_target(target_pill_w);
         }
 
-        if let Some((item_idx, _, anchor_x, label)) = best_hover {
-            let was_none = self.hovered_index.is_none();
-            self.hovered_index = item_idx;
-            self.last_tooltip_label = label.to_string();
-            self.tooltip_alpha.set_target(1.0);
-            if was_none && self.tooltip_alpha.value < 0.05 {
-                self.tooltip_x = Spring1D::new(anchor_x);
-            } else {
-                self.tooltip_x.set_target(anchor_x);
-            }
-        } else {
-            self.hovered_index = None;
-            self.tooltip_alpha.set_target(0.0);
-        }
+        self.hovered_index = best_hover.and_then(|(item_idx, _)| item_idx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1659,7 +1627,6 @@ impl DockUiState {
 
         // Relax normal hover/magnification while aiming a dragged icon; swell Trash if targeted.
         self.hovered_index = None;
-        self.tooltip_alpha.set_target(0.0);
         for st in &mut self.springs {
             st.scale.set_target(1.0);
             st.lift_y.set_target(0.0);
@@ -1891,7 +1858,6 @@ impl DockUiState {
         };
 
         self.hovered_index = None;
-        self.tooltip_alpha.set_target(0.0);
         self.drag_sep_scale.set_target(1.0);
         self.sep_offset_x.set_target(0.0);
         for st in &mut self.springs {
@@ -3950,6 +3916,52 @@ mod motion_dump {
                 assert!(dx > 0.0 && gone.pill_rect.x >= canvas.0 as f32 - 0.5);
             }
         }
+    }
+
+    #[test]
+    fn hover_without_magnification_stays_zero_gpu_idle() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let mut theme = DockTheme::light();
+        theme.max_magnification = 1.0;
+        let size = DockUiState::required_canvas_size(
+            model.items().len(),
+            model.has_separator(),
+            &theme,
+            1920,
+        );
+        let mut ui = DockUiState::new();
+        for _ in 0..120 {
+            ui.step(
+                1.0 / 60.0,
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                size,
+            );
+        }
+        assert!(!ui.is_animating(), "dock must settle at rest");
+        let scene = ui.build_scene(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        let icon = scene.icons[1].rect;
+        ui.set_hover(Some((icon.center_x(), icon.center_y())));
+        ui.update_targets(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        assert_eq!(ui.hovered_index, Some(1));
+        assert!(
+            !ui.is_animating(),
+            "dead tooltip springs must not wake GPU animation when magnification is off"
+        );
     }
 
     /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints a launching

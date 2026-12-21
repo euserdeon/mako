@@ -1189,7 +1189,7 @@ impl DesktopUi {
     /// Where the name being edited is: its display and its field.
     pub fn rename_field(&mut self) -> Option<(usize, RectF)> {
         let renaming = self.renaming.as_ref()?;
-        let text = renaming.state.buffer.clone();
+        let text = renaming.state.field.text().to_string();
         let node = self.node(&renaming.key)?.clone();
         let metrics = self.metrics();
         let shown = self.displays.get(node.display)?;
@@ -1226,21 +1226,20 @@ impl DesktopUi {
             self.draw_all();
             return true;
         }
-        let letters: Vec<char> = renaming.state.buffer.chars().collect();
+        let letters: Vec<char> = renaming.state.field.text().chars().collect();
         // A name longer than its field is shown from where its caret is.
         let size = self.prefs.text_size;
         let mut width_of = |count: usize| {
             let text: String = letters[..count].iter().collect();
             self.labels.width(&text, size, scale)
         };
-        let shown_to = width_of(renaming.state.cursor_char.min(letters.len()));
+        let shown_to = width_of(renaming.state.field.cursor().min(letters.len()));
         let hidden = (shown_to - (field.width - FIELD_PAD * 2.0)).max(0.0);
         let x = at.0 - field.x - FIELD_PAD * 0.7 + hidden;
         let place = (0..=letters.len())
             .min_by(|&a, &b| (width_of(a) - x).abs().total_cmp(&(width_of(b) - x).abs()))
             .unwrap_or_default();
-        renaming.state.cursor_char = place;
-        renaming.state.selection_chars = None;
+        renaming.state.field.move_to(place, false);
         self.draw_all();
         true
     }
@@ -1263,7 +1262,7 @@ impl DesktopUi {
             .items
             .iter()
             .find(|item| NodeKey::Item(item.key.clone()) == renaming.key);
-        let name = renaming.state.buffer.trim();
+        let name = renaming.state.field.text().trim().to_string();
         let Some(item) = item.filter(|item| keep && !name.is_empty() && name != item.label) else {
             return Vec::new();
         };
@@ -1415,13 +1414,19 @@ impl DesktopUi {
             Key::Letter('a') if mods.ctrl => state.select_all(),
             Key::Letter('v') if mods.ctrl => return vec![Effect::PasteText],
             Key::Letter(letter @ ('c' | 'x')) if mods.ctrl => {
-                let Some((a, b)) = state.selection_chars else {
+                let Some((a, b)) = state.field.selection() else {
                     return Vec::new();
                 };
                 let (from, to) = (a.min(b), a.max(b));
-                let text = state.buffer.chars().skip(from).take(to - from).collect();
+                let text = state
+                    .field
+                    .text()
+                    .chars()
+                    .skip(from)
+                    .take(to.saturating_sub(from))
+                    .collect();
                 if letter == 'x' {
-                    state.backspace();
+                    state.field.delete_back(false);
                     self.draw_all();
                 }
                 return vec![Effect::CopyText(text)];

@@ -1433,6 +1433,7 @@ mod windows_finder {
             window: &mut MakoAppWindow,
         ) {
             let dark_changed = self.controller.model.apply_appearance(appearance, os_dark);
+            self.controller.set_reduced_motion(appearance.reduce_motion);
             if dark_changed {
                 let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
                 window.set_dark_mode(dark);
@@ -1842,22 +1843,24 @@ mod windows_finder {
                             self.controller.mark_dirty(DirtyRegion::FULL);
                         }
                     }
-                    FinderEffect::PasteIntoGoToFolder => {
+                    FinderEffect::PasteClipboardText => {
                         if let Ok(Some(text)) = self.fs.clipboard_get_text() {
-                            let first_line = text.lines().next().unwrap_or(&text).trim();
-                            if let Some(ref mut gtf) = self.controller.model.go_to_folder {
-                                gtf.insert_str(first_line);
-                                let next_input = gtf.buffer.clone();
+                            let needs_completions = self.controller.paste_into_focused_field(&text);
+                            if needs_completions
+                                && let Some(gtf) = self.controller.model.go_to_folder.as_ref()
+                            {
+                                let next_input = gtf.text().to_string();
                                 self.path_comp_gen = self.path_comp_gen.wrapping_add(1).max(1);
                                 let _ = self.fs_tx.send(FsJob::PathCompletions {
                                     input: next_input,
                                     home_dir: Some(self.home_dir.clone()),
                                     generation: self.path_comp_gen,
                                 });
-                                self.controller.recompute_layout();
-                                self.controller.mark_dirty(DirtyRegion::FULL);
                             }
                         }
+                    }
+                    FinderEffect::SetClipboardText(text) => {
+                        let _ = self.fs.clipboard_set_text(&text);
                     }
                     FinderEffect::CopyTextToClipboard { text, notice } => {
                         if self.fs.clipboard_set_text(&text).is_ok() {

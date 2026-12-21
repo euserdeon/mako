@@ -410,6 +410,7 @@ fn quick_look_and_drag_snapshot() {
             let mut painter = Painter::new(
                 TextEngine::from_system_fonts(&fonts),
                 ThemeTokens::new(dark),
+                shell_core::GlassProfile::default(),
                 scale,
             );
             let text = "fn main() {\n    println!(\"Olá\");\n}".lines();
@@ -429,7 +430,10 @@ fn quick_look_and_drag_snapshot() {
                     "text",
                     "main.rs",
                     false,
-                    Seen::Text(text.map(str::to_string).collect()),
+                    Seen::Text {
+                        lines: text.map(str::to_string).collect(),
+                        truncated: false,
+                    },
                 ),
                 (
                     "about",
@@ -442,13 +446,29 @@ fn quick_look_and_drag_snapshot() {
                 ),
             ];
             for (name, file, dir, seen) in shots {
-                let mut view = View::new(item(file, dir, &[]).entry);
+                let mut view = View::new(item(file, dir, &[]).entry, true);
                 view.seen = seen;
                 view.program = Some("Fotos".into());
                 view.hovered = Some(Button::Open);
                 let size = ((760.0 * scale) as usize, (480.0 * scale) as usize);
+                let chrome_layout = super::quick_look::compute_chrome_layout(
+                    size.0 as f32,
+                    size.1 as f32,
+                    scale,
+                );
+                let chrome_state = mako_chrome::WindowChromeState::new(
+                    chrome_layout.capabilities,
+                );
+                let chrome_anim = mako_chrome::ChromeAnimation::from_state(&chrome_state);
                 let mut pixels = vec![0u32; size.0 * size.1];
-                painter.paint(&mut pixels, size, &view);
+                painter.paint(
+                    &mut pixels,
+                    size,
+                    &view,
+                    &chrome_layout,
+                    &chrome_state,
+                    &chrome_anim,
+                );
                 let theme = if dark { "dark-150" } else { "light" };
                 save(&format!("quick-{name}-{theme}"), size, &pixels);
             }

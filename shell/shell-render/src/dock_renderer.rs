@@ -930,72 +930,14 @@ fn draw_aa_circle(dst: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, radius:
 }
 
 fn draw_tooltip(dst: &mut [u32], w: usize, h: usize, tip: &TooltipLayout, theme: &DockTheme) {
-    if tip.alpha <= 0.01 {
+    if tip.alpha <= 0.01 || tip.label.is_empty() {
         return;
     }
-    let rect = tip.rect;
-    let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
-    let corner_r = (rect.height * 0.48).min(12.0);
-    let cx = rect.center_x();
-    let cy = rect.center_y();
-
-    let bg_col = ColorRgb::from_xrgb(theme.tooltip_bg_argb & 0x00FF_FFFF);
-    let bg_a = (((theme.tooltip_bg_argb >> 24) & 0xFF) as f32 / 255.0) * tip.alpha;
-    let border_col = ColorRgb::from_xrgb(theme.tooltip_border_argb & 0x00FF_FFFF);
-    let border_a = (((theme.tooltip_border_argb >> 24) & 0xFF) as f32 / 255.0) * tip.alpha;
-
-    let pad = 8.0;
-    let x0 = (rect.x - pad).floor().max(0.0) as usize;
-    let x1 = (rect.right() + pad).ceil().min(w as f32) as usize;
-    let y0 = (rect.y - pad).floor().max(0.0) as usize;
-    let y1 = (rect.bottom() + pad).ceil().min(h as f32) as usize;
-
-    for y in y0..y1 {
-        let fy = y as f32 + 0.5;
-        for x in x0..x1 {
-            let fx = x as f32 + 0.5;
-            let (d, _) =
-                sdf_rounded_squircle_with_grad(Vec2::new(fx - cx, fy - cy), half, corner_r, 4.0);
-            let idx = y * w + x;
-            if d > 0.5 {
-                let sh_t = (1.0 - (d / 7.0)).clamp(0.0, 1.0);
-                let sh_a = sh_t * sh_t * 0.22 * tip.alpha;
-                if sh_a > 1e-3 {
-                    dst[idx] = blend_premul_over(dst[idx], pack_premul_argb(ColorRgb::BLACK, sh_a));
-                }
-            } else {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let body = pack_premul_argb(bg_col, bg_a * cov);
-                    let mut out = blend_premul_over(dst[idx], body);
-                    // Crisp 1px frosted border rim.
-                    if d > -1.35 {
-                        let rim_cov = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0) * cov;
-                        if rim_cov > 1e-3 {
-                            out = blend_premul_over(
-                                out,
-                                pack_premul_argb(border_col, border_a * rim_cov),
-                            );
-                        }
-                    }
-                    dst[idx] = out;
-                }
-            }
-        }
-    }
-
-    let text_w = measure_text_width(&tip.label, 1) as f32;
-    let text_x = (rect.center_x() - text_w * 0.5).round() as i32;
-    let text_y = (rect.center_y() - 3.5).round() as i32;
-    draw_text_premul(
-        dst,
-        (w, h),
-        &tip.label,
-        (text_x, text_y),
-        theme.tooltip_text_argb,
-        tip.alpha,
-        1,
-    );
+    let scale = (tip.rect.height / 24.0).clamp(1.0, 2.5);
+    let tokens = mako_ui::ThemeTokens::new(theme.mode.is_dark());
+    let mut canvas = mako_ui::Canvas::new(dst, w, h);
+    let mut text = mako_ui::TextEngine::default();
+    mako_ui::widgets::tooltip::draw_tooltip(&mut canvas, &mut text, tip.rect, &tip.label, &tokens, scale);
 }
 
 #[cfg(test)]

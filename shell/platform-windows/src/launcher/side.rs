@@ -26,7 +26,6 @@ use crate::system_status::query_control_center_state;
 /// Even with the panel's own corner, which it lies `INSET` in from.
 pub(super) const CARD_RADIUS: f32 = super::CORNER - super::INSET;
 
-const BLUE: Rgb = (10, 132, 255);
 const INDIGO: Rgb = (94, 92, 230);
 const RED: Rgb = (255, 69, 58);
 const ORANGE: Rgb = (255, 159, 10);
@@ -668,16 +667,17 @@ impl Side {
     fn draw_controls(&self, c: &mut PanelCanvas<'_>, card: UiRect, active: Option<Part>) {
         let s = c.scale;
         let t = ui_strings(self.lang);
+        let accent = c.accent_rgb();
         for (i, quick) in Quick::ALL.into_iter().enumerate() {
             let r = Self::quick_rect(card, i, s);
             let motion = self.quick[quick as usize];
             let on = motion.on.value.clamp(0.0, 1.0);
             let (glyph, name, tint) = match quick {
                 Quick::Network if !self.state.wifi_supported => {
-                    (PanelGlyph::Ethernet, t.ethernet_title, BLUE)
+                    (PanelGlyph::Ethernet, t.ethernet_title, accent)
                 }
-                Quick::Network => (PanelGlyph::Wifi, t.wifi_title, BLUE),
-                Quick::Bluetooth => (PanelGlyph::Bluetooth, t.bluetooth, BLUE),
+                Quick::Network => (PanelGlyph::Wifi, t.wifi_title, accent),
+                Quick::Bluetooth => (PanelGlyph::Bluetooth, t.bluetooth, accent),
                 Quick::Focus => (PanelGlyph::BellSlash, t.focus_dnd, INDIGO),
                 Quick::Look => (PanelGlyph::Sun, t.appearance, ORANGE),
             };

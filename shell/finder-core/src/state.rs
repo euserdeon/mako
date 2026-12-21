@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use mako_ui::widgets::text_field::TextField;
 use shell_core::IconBitmap;
 use shell_core::i18n::finder_strings;
 use shell_ports::DriveVolume;
@@ -128,7 +129,8 @@ pub struct MillerColumn {
     pub path: PathBuf,
     pub entries: Vec<FileEntry>,
     pub selected_index: Option<usize>,
-    pub scroll_offset: f32,
+    /// Per-column smooth vertical scroll (spring + overlay scrollbar fade).
+    pub scroll: mako_ui::motion::SmoothScroller,
     pub is_loading: bool,
 }
 
@@ -138,7 +140,7 @@ impl MillerColumn {
             path,
             entries: Vec::new(),
             selected_index: None,
-            scroll_offset: 0.0,
+            scroll: mako_ui::motion::SmoothScroller::new(),
             is_loading: true,
         }
     }
@@ -148,16 +150,18 @@ impl MillerColumn {
     }
 }
 
+/// Hidden or illegal Windows filename characters rejected while editing a name.
+pub fn is_invalid_filename_char(ch: char) -> bool {
+    matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
 /// Active inline rename editor attached to a visible row/cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameState {
     pub target_path: PathBuf,
     pub entry_index: usize,
-    pub buffer: String,
-    /// Character index (not byte index) of the text caret.
-    pub cursor_char: usize,
-    /// Optional character selection range `[start, end)` (e.g. stem before extension).
-    pub selection_chars: Option<(usize, usize)>,
+    /// Shared single-line text field state (caret, selection, clipboard-aware editing).
+    pub field: TextField,
 }
 
 impl RenameState {
@@ -174,89 +178,62 @@ impl RenameState {
         } else {
             char_len
         };
+        let mut field = TextField::new(&entry.name, 0);
+        if sel_end > 0 {
+            field.select_range(0, sel_end);
+        } else {
+            field.move_to(0, false);
+        }
         Self {
             target_path: entry.path.clone(),
             entry_index,
-            buffer: entry.name.clone(),
-            cursor_char: sel_end,
-            selection_chars: (sel_end > 0).then_some((0, sel_end)),
+            field,
         }
     }
 
-    fn delete_selection(&mut self) -> bool {
-        if let Some((a, b)) = self.selection_chars.take() {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let mut chars: Vec<char> = self.buffer.chars().collect();
-            let hi = hi.min(chars.len());
-            let lo = lo.min(hi);
-            chars.drain(lo..hi);
-            self.buffer = chars.into_iter().collect();
-            self.cursor_char = lo;
-            return true;
-        }
-        false
+    pub fn text(&self) -> &str {
+        self.field.text()
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        self.delete_selection();
-        let mut chars: Vec<char> = self.buffer.chars().collect();
-        let pos = self.cursor_char.min(chars.len());
-        chars.insert(pos, ch);
-        self.buffer = chars.into_iter().collect();
-        self.cursor_char = pos + 1;
+        if !is_invalid_filename_char(ch) {
+            self.field.char(ch);
+        }
+    }
+
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        let clean: String = text.chars().filter(|&c| !is_invalid_filename_char(c)).collect();
+        self.field.insert(&clean)
     }
 
     pub fn backspace(&mut self) {
-        if self.delete_selection() {
-            return;
-        }
-        if self.cursor_char > 0 {
-            let mut chars: Vec<char> = self.buffer.chars().collect();
-            let idx = (self.cursor_char - 1).min(chars.len().saturating_sub(1));
-            if idx < chars.len() {
-                chars.remove(idx);
-                self.buffer = chars.into_iter().collect();
-                self.cursor_char = idx;
-            }
-        }
+        self.field.delete_back(false);
     }
 
     pub fn delete_forward(&mut self) {
-        if self.delete_selection() {
-            return;
-        }
-        let mut chars: Vec<char> = self.buffer.chars().collect();
-        if self.cursor_char < chars.len() {
-            chars.remove(self.cursor_char);
-            self.buffer = chars.into_iter().collect();
-        }
+        self.field.delete_forward(false);
     }
 
     pub fn move_left(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = self.cursor_char.saturating_sub(1);
+        let cursor = self.field.cursor().saturating_sub(1);
+        self.field.move_to(cursor, false);
     }
 
     pub fn move_right(&mut self) {
-        self.selection_chars = None;
-        let len = self.buffer.chars().count();
-        self.cursor_char = (self.cursor_char + 1).min(len);
+        let cursor = (self.field.cursor() + 1).min(self.field.len());
+        self.field.move_to(cursor, false);
     }
 
     pub fn move_home(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = 0;
+        self.field.move_to(0, false);
     }
 
     pub fn move_end(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = self.buffer.chars().count();
+        self.field.move_to(self.field.len(), false);
     }
 
     pub fn select_all(&mut self) {
-        let len = self.buffer.chars().count();
-        self.selection_chars = (len > 0).then_some((0, len));
-        self.cursor_char = len;
+        self.field.select_all();
     }
 }
 
@@ -498,9 +475,8 @@ pub fn expand_folder_input(
 /// Floating macOS "Go to Folder" (`Ctrl+Shift+G` / `Ctrl+L`) modal state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoToFolderState {
-    pub buffer: String,
-    pub cursor_char: usize,
-    pub selection_chars: Option<(usize, usize)>,
+    /// Shared single-line text field state (caret, selection, clipboard-aware editing).
+    pub field: TextField,
     pub suggestions: Vec<PathBuf>,
     pub selected_suggestion: Option<usize>,
     pub error: Option<String>,
@@ -508,118 +484,77 @@ pub struct GoToFolderState {
 
 impl GoToFolderState {
     pub fn new(initial_path: &str) -> Self {
-        let len = initial_path.chars().count();
+        let mut field = TextField::new(initial_path, 0);
+        let len = field.len();
+        if len > 0 {
+            field.select_range(0, len);
+        }
         Self {
-            buffer: initial_path.to_string(),
-            cursor_char: len,
-            selection_chars: (len > 0).then_some((0, len)),
+            field,
             suggestions: Vec::new(),
             selected_suggestion: None,
             error: None,
         }
     }
 
-    fn delete_selection(&mut self) -> bool {
-        if let Some((a, b)) = self.selection_chars.take() {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let mut chars: Vec<char> = self.buffer.chars().collect();
-            let hi = hi.min(chars.len());
-            let lo = lo.min(hi);
-            chars.drain(lo..hi);
-            self.buffer = chars.into_iter().collect();
-            self.cursor_char = lo;
-            return true;
-        }
-        false
+    pub fn text(&self) -> &str {
+        self.field.text()
+    }
+
+    fn clear_feedback(&mut self) {
+        self.error = None;
+        self.selected_suggestion = None;
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        self.delete_selection();
-        let mut chars: Vec<char> = self.buffer.chars().collect();
-        let pos = self.cursor_char.min(chars.len());
-        chars.insert(pos, ch);
-        self.buffer = chars.into_iter().collect();
-        self.cursor_char = pos + 1;
-        self.error = None;
-        self.selected_suggestion = None;
+        if self.field.char(ch) != mako_ui::widgets::text_field::FieldEvent::Ignored {
+            self.clear_feedback();
+        }
     }
 
     pub fn insert_str(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
-            return;
-        }
-        self.delete_selection();
-        let mut chars: Vec<char> = self.buffer.chars().collect();
-        let pos = self.cursor_char.min(chars.len());
-        let ins: Vec<char> = clean.chars().collect();
-        let ins_len = ins.len();
-        chars.splice(pos..pos, ins);
-        self.buffer = chars.into_iter().collect();
-        self.cursor_char = pos + ins_len;
-        self.error = None;
-        self.selected_suggestion = None;
-    }
-
-    pub fn backspace(&mut self) {
-        if self.delete_selection() {
-            self.error = None;
-            self.selected_suggestion = None;
-            return;
-        }
-        if self.cursor_char > 0 {
-            let mut chars: Vec<char> = self.buffer.chars().collect();
-            let idx = (self.cursor_char - 1).min(chars.len().saturating_sub(1));
-            if idx < chars.len() {
-                chars.remove(idx);
-                self.buffer = chars.into_iter().collect();
-                self.cursor_char = idx;
-                self.error = None;
-                self.selected_suggestion = None;
-            }
+        if !clean.is_empty() && self.field.insert(&clean) {
+            self.clear_feedback();
         }
     }
 
-    pub fn delete_forward(&mut self) {
-        if self.delete_selection() {
-            self.error = None;
-            self.selected_suggestion = None;
-            return;
+    pub fn backspace(&mut self) -> bool {
+        let edited = self.field.delete_back(false);
+        if edited {
+            self.clear_feedback();
         }
-        let mut chars: Vec<char> = self.buffer.chars().collect();
-        if self.cursor_char < chars.len() {
-            chars.remove(self.cursor_char);
-            self.buffer = chars.into_iter().collect();
-            self.error = None;
-            self.selected_suggestion = None;
+        edited
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        let edited = self.field.delete_forward(false);
+        if edited {
+            self.clear_feedback();
         }
+        edited
     }
 
     pub fn move_left(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = self.cursor_char.saturating_sub(1);
+        let cursor = self.field.cursor().saturating_sub(1);
+        self.field.move_to(cursor, false);
     }
 
     pub fn move_right(&mut self) {
-        self.selection_chars = None;
-        let len = self.buffer.chars().count();
-        self.cursor_char = (self.cursor_char + 1).min(len);
+        let cursor = (self.field.cursor() + 1).min(self.field.len());
+        self.field.move_to(cursor, false);
     }
 
     pub fn move_home(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = 0;
+        self.field.move_to(0, false);
     }
 
     pub fn move_end(&mut self) {
-        self.selection_chars = None;
-        self.cursor_char = self.buffer.chars().count();
+        self.field.move_to(self.field.len(), false);
     }
 
     pub fn select_all(&mut self) {
-        let len = self.buffer.chars().count();
-        self.selection_chars = (len > 0).then_some((0, len));
-        self.cursor_char = len;
+        self.field.select_all();
     }
 
     pub fn set_suggestions(&mut self, suggestions: Vec<PathBuf>) {
@@ -661,10 +596,7 @@ impl GoToFolderState {
         if !s.ends_with('\\') && !s.ends_with('/') {
             s.push('\\');
         }
-        let len = s.chars().count();
-        self.buffer = s;
-        self.cursor_char = len;
-        self.selection_chars = None;
+        self.field.set_text(&s);
         self.selected_suggestion = None;
         self.error = None;
         true
@@ -746,7 +678,7 @@ pub struct FinderTab {
     /// Indices into `entries` matching the active quick filter (empty filter = all indices).
     pub visible_indices: Vec<usize>,
     pub selection: SelectionState,
-    pub search_query: String,
+    pub search_query: TextField,
     pub search_active: bool,
     pub free_bytes: Option<u64>,
     pub is_loading: bool,
@@ -772,7 +704,7 @@ impl FinderTab {
             entries: Vec::new(),
             visible_indices: Vec::new(),
             selection: SelectionState::default(),
-            search_query: String::new(),
+            search_query: TextField::new("", 0),
             search_active: false,
             free_bytes: None,
             is_loading: true,
@@ -985,7 +917,7 @@ impl FinderTab {
     /// Recomputes `visible_indices` from the inline quick-filter query (case-insensitive substring).
     pub fn rebuild_visible_indices(&mut self) {
         self.visible_indices.clear();
-        let query = self.search_query.trim().to_ascii_lowercase();
+        let query = self.search_query.text().trim().to_ascii_lowercase();
         let filter_inline = !query.is_empty() && !matches!(self.location, FinderLocation::Search { .. });
         if !filter_inline {
             self.visible_indices.extend(0..self.entries.len());
@@ -1551,13 +1483,15 @@ mod tests {
             Vec::new(),
         );
         let mut r = RenameState::for_entry(0, &file);
-        assert_eq!(r.selection_chars, Some((0, 12))); // "report.final"
+        assert_eq!(r.field.selection(), Some((0, 12))); // "report.final"
         r.insert_char('X');
-        assert_eq!(r.buffer, "X.pdf");
+        assert_eq!(r.text(), "X.pdf");
+        r.insert_char(':');
+        assert_eq!(r.text(), "X.pdf", "illegal filename characters are rejected");
 
         let dir = raw_dir("Projects", r"C:\Projects");
         let rd = RenameState::for_entry(0, &dir);
-        assert_eq!(rd.selection_chars, Some((0, 8)));
+        assert_eq!(rd.field.selection(), Some((0, 8)));
     }
 
     #[test]
@@ -1649,11 +1583,11 @@ mod tests {
     #[test]
     fn go_to_folder_state_edits_and_completes_suggestions() {
         let mut g = GoToFolderState::new(r"C:\Users");
-        assert_eq!(g.selection_chars, Some((0, 8)));
+        assert_eq!(g.field.selection(), Some((0, 8)));
         g.insert_char('D');
-        assert_eq!(g.buffer, "D");
+        assert_eq!(g.text(), "D");
         g.insert_str(r":\Proj");
-        assert_eq!(g.buffer, r"D:\Proj");
+        assert_eq!(g.text(), r"D:\Proj");
         g.set_suggestions(vec![
             PathBuf::from(r"D:\Projects"),
             PathBuf::from(r"D:\Projects2"),
@@ -1663,7 +1597,7 @@ mod tests {
         g.move_suggestion(1);
         assert_eq!(g.selected_suggestion, Some(1));
         assert!(g.accept_suggestion());
-        assert_eq!(g.buffer, r"D:\Projects2\");
+        assert_eq!(g.text(), r"D:\Projects2\");
     }
 
     #[test]

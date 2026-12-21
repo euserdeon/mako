@@ -36,7 +36,7 @@ use shell_ui::{MENU_BAR_HEIGHT_DIP, RectF};
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_LOOP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, TranslateMessage, WDA_NONE, WM_APP, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE,
     WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -64,7 +64,6 @@ use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, compute_fade_morph_frame, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
-use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{LocalClockNow, query_dnd_enabled};
 use crate::{
     default_calendar_data_path, default_dock_config_path, primary_monitor_metrics,
@@ -952,7 +951,7 @@ impl Service {
         .ok()?;
         // Seen by screen capture like any window (never excluded).
         // SAFETY: This thread's own window.
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        crate::glass_popup::configure_capture_visible(hwnd);
         if self.dcomp.is_none() {
             crate::shell_diag("alerts: no DirectComposition device");
         }
@@ -1021,49 +1020,28 @@ impl Service {
     /// which leaves the banner out of what the glass refracts while screen capture still sees
     /// it (the older capture would need the banner hidden from screen capture).
     fn shader_glass(&self, hwnd: HWND, rect: ScreenRect) -> Option<Glass> {
-        let capture = self.capture.as_ref()?;
-        let dcomp = self.dcomp.as_ref()?;
-        if !capture.uses_dwm_visual() || !set_excluded_from_live_preview(hwnd, true) {
-            return None;
-        }
-        match MenuShader::new(dcomp, hwnd, rect, Some(capture)) {
-            Ok(shader) => {
-                if let Some(ready) = shader.waitable_handle() {
-                    // SAFETY: The new swap chain's own frame-latency event.
-                    let _ = unsafe { WaitForSingleObject(ready, 100) };
-                }
-                Some(Glass::Shader(Box::new(shader)))
-            }
-            Err(err) => {
-                crate::shell_diag(&format!("alerts: banner shader: {err}"));
-                set_excluded_from_live_preview(hwnd, false);
-                None
-            }
-        }
+        crate::glass_popup::try_create_dwm_shader(
+            self.dcomp.as_ref(),
+            hwnd,
+            rect,
+            self.capture.as_ref(),
+            "alerts",
+        )
+        .map(Glass::Shader)
     }
 
     /// The system's blur behind the banner `hwnd` at `rect`, frosted as the menus are.
     fn plain_glass(&self, hwnd: HWND, rect: ScreenRect) -> Option<Glass> {
         let theme = &self.look.theme;
-        let dxgi = self
-            .dcomp
-            .as_ref()?
-            .dxgi_device()
-            .inspect_err(|err| crate::shell_diag(&format!("alerts: DXGI device: {err}")))
-            .ok()?;
-        let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, glass_tint(theme));
-        HostBackdrop::new_menu(
+        crate::glass_popup::create_plain_glass_backdrop(
+            self.dcomp.as_ref(),
             hwnd,
             rect,
-            &dxgi,
-            theme.mode,
-            tint,
-            theme.glass.blurred(theme.mode, BANNER_BLUR),
-            theme.glass.saturation_boost,
-            tone_curve,
+            theme,
+            glass_tint(theme),
+            BANNER_BLUR,
+            "alerts",
         )
-        .inspect_err(|err| crate::shell_diag(&format!("alerts: banner glass: {err}")))
-        .ok()
         .map(|backdrop| Glass::Plain(Box::new(backdrop)))
     }
 

@@ -2,14 +2,12 @@
 //! month, the hours of a week or a day, a year) with its events, the selected day's agenda and
 //! the event editor's glass card.
 
-use std::collections::HashMap;
-
 use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::geom::{RectF, inflate, inset_rect, pill_overlap};
 use mako_ui::glass_surface::{Frost, GlassKeep, glass_rim};
-use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState, draw_nav_pill, draw_traffic_lights};
@@ -32,16 +30,19 @@ use shell_ports::SystemFonts;
 use mako_ui::widgets::button::{
     ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
 };
+use mako_ui::widgets::popup::{self, PopupButtonLook, PopupItem, PopupList};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::PillMotion;
 use mako_ui::widgets::toolbar::{
     SegmentFace, ToolbarSegment, draw_toolbar_button, draw_toolbar_glyph, draw_toolbar_segmented,
     toolbar_ink, well_of,
 };
+use shell_core::calendar::alerts::ALARM_SOUNDS;
 
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
-use super::editor::{Editor, EditorField};
+use super::editor::{Editor, EditorField, REPEAT_UNITS, alert_choices};
 use super::glyphs::{self, Glyph};
-use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth, has_add};
+use super::layout::{CalendarPopup, EditorHit, EditorLayout, Hit, Layout, MiniMonth, has_add};
 use super::stopwatch::StopwatchHit;
 use super::timeline::Timeline;
 use super::timers::{ComposerField, TimerComposer, TimerHit};
@@ -206,6 +207,27 @@ pub(super) struct View<'a> {
     pub clocks: ClockView<'a>,
     /// Whether the pane lies under the veil of a card opened like a sheet (`card_veil`).
     pub veil: bool,
+    /// Open pop-up list anchored over a chooser button inside the event or alarm editor.
+    pub popup: Option<&'a PopupList<CalendarPopup>>,
+    /// Current scroll offsets (DIPs) and overlay scrollbar opacities for all 7 scrollable lists.
+    pub scroll: ScrollView,
+}
+
+/// Scroll positions (DIPs) and overlay scrollbar opacities for every scrollable Calendar/Clock list.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ScrollView {
+    pub agenda: f32,
+    pub alarms: f32,
+    pub timers: f32,
+    pub laps: f32,
+    pub world: f32,
+    pub hours_alpha: f32,
+    pub agenda_alpha: f32,
+    pub alarms_alpha: f32,
+    pub timers_alpha: f32,
+    pub laps_alpha: f32,
+    pub world_alpha: f32,
+    pub picker_alpha: f32,
 }
 
 /// What lies over the pane under the alarm editor and the city picker, as under a sheet: what
@@ -243,23 +265,26 @@ impl View<'_> {
     }
 }
 
-/// The button a hit belongs to: a chooser's "previous" half is the chooser.
+/// The button a hit belongs to.
 pub(super) fn button_key(hit: Hit) -> Hit {
-    match hit {
-        Hit::Editor(EditorHit::Previous(field)) => Hit::Editor(EditorHit::Field(field)),
-        Hit::Alarm(AlarmHit::Previous(field)) => Hit::Alarm(AlarmHit::Field(field)),
-        other => other,
-    }
+    hit
 }
 
 /// Whether `hit` is drawn as a button whose light and swell follow springs.
 pub(super) fn animates(hit: Hit) -> bool {
     match button_key(hit) {
         Hit::Add | Hit::Today | Hit::View(_) | Hit::MiniPrev | Hit::MiniNext => true,
-        Hit::Editor(EditorHit::Field(field)) => {
-            !matches!(field, EditorField::Title | EditorField::AllDay)
+        Hit::Editor(EditorHit::Field(field)) => !matches!(
+            field,
+            EditorField::Title
+                | EditorField::AllDay
+                | EditorField::Repeat
+                | EditorField::Alert
+                | EditorField::Calendar
+        ),
+        Hit::Alarm(AlarmHit::Field(field)) => {
+            !matches!(field, AlarmField::Snooze | AlarmField::Sound)
         }
-        Hit::Alarm(AlarmHit::Field(field)) => field != AlarmField::Snooze,
         Hit::Alarm(AlarmHit::Row(_)) | Hit::CalendarToggle(_) | Hit::Agenda { .. } => true,
         Hit::Timer(TimerHit::Composer(field)) => {
             matches!(field, ComposerField::Start | ComposerField::Preset(_))
@@ -271,9 +296,9 @@ pub(super) fn animates(hit: Hit) -> bool {
     }
 }
 
-/// Today's marker, as on every calendar: red, whatever the accent colour.
-const fn today_red(dark: bool) -> u32 {
-    if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
+/// Frosted glass tint shared by all three floating cards (event editor, alarm editor, city picker).
+fn card_tint(palette: &Palette) -> u32 {
+    with_alpha(palette.popup_tint, if palette.dark { 0.84 } else { 0.87 })
 }
 
 /// A sidebar section's tile: its glyph and colour.
@@ -345,10 +370,12 @@ pub(super) struct Scene {
     text: TextEngine,
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
-    glyphs: HashMap<(Glyph, u32), Vec<u8>>,
+    glyphs: SymbolAtlas,
     /// The open card's pane of glass (an editor's, or the city picker's), kept while the
     /// card's buttons move on it.
     card_glass: GlassKeep,
+    /// Scratch buffer reused across `PopupList` fade frames (zero per-frame allocations).
+    popup_scratch: Vec<u32>,
 }
 
 impl Scene {
@@ -357,8 +384,9 @@ impl Scene {
             text: TextEngine::from_system_fonts(fonts),
             icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
-            glyphs: HashMap::new(),
+            glyphs: SymbolAtlas::default(),
             card_glass: GlassKeep::default(),
+            popup_scratch: Vec::new(),
         }
     }
 
@@ -481,6 +509,48 @@ impl Scene {
             self.draw_pane(&mut pane, layout, view, &palette);
         }
         self.draw_open_card(&mut canvas, layout, view, &palette);
+        self.draw_popup(&mut canvas, layout, view, &palette);
+    }
+
+    /// Opens a [`PopupList`] anchored over `id`'s chooser button inside the event or alarm editor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_popup(
+        &mut self,
+        id: CalendarPopup,
+        button: RectF,
+        layout: &Layout,
+        data: &CalendarData,
+        editor: Option<&Editor>,
+        alarm_editor: Option<&AlarmEditor>,
+        strings: &'static CalendarStrings,
+        now: std::time::Instant,
+    ) -> Option<PopupList<CalendarPopup>> {
+        let (items, checked) = popup_items(id, data, editor, alarm_editor, strings)?;
+        let s = layout.scale;
+        let widest = items.iter().fold(0.0, |acc: f32, item| {
+            acc.max(popup::label_width(&mut self.text, &item.label, s))
+        });
+        let bounds = RectF::new(0.0, 0.0, layout.pane.right(), layout.pane.bottom());
+        Some(PopupList::open(id, button, items, checked, widest, bounds, s, now))
+    }
+
+    fn draw_popup(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        _layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+    ) {
+        if let Some(list) = view.popup {
+            popup::draw_list_with_scratch(
+                canvas,
+                &mut self.text,
+                list,
+                view.state.appearance.glass,
+                palette,
+                &mut self.popup_scratch,
+            );
+        }
     }
 
     /// The card open over the window, whichever it is: over the sidebar as over the pane.
@@ -538,6 +608,7 @@ impl Scene {
             return;
         }
         self.draw_open_card(&mut canvas, layout, view, &palette);
+        self.draw_popup(&mut canvas, layout, view, &palette);
     }
 
     fn draw_sidebar(
@@ -748,7 +819,6 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        let dark = view.state.dark();
         for &(date, cell) in &mini.days {
             let rect = shifted(cell, dx);
             let in_month = date.month == mini.month.month && date.year == mini.month.year;
@@ -758,9 +828,14 @@ impl Scene {
             let radius = (rect.width.min(rect.height) * 0.5 - s).floor();
             if today {
                 if selected {
-                    canvas.fill_circle(cx, cy, radius + 2.0 * s, with_alpha(today_red(dark), 0.3));
+                    canvas.fill_circle(
+                        cx,
+                        cy,
+                        radius + 2.0 * s,
+                        with_alpha(palette.destructive, 0.3),
+                    );
                 }
-                canvas.fill_circle(cx, cy, radius, today_red(dark));
+                canvas.fill_circle(cx, cy, radius, palette.destructive);
             } else if selected {
                 if !(live && view.mini_selection.is_some()) {
                     canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
@@ -1294,7 +1369,7 @@ impl Scene {
                     number.center_x(),
                     number.center_y(),
                     badge * 0.5,
-                    today_red(dark),
+                    palette.destructive,
                 );
             }
             self.text.draw_text_centered(
@@ -1596,6 +1671,18 @@ impl Scene {
                 RectF::new(timeline.strip.x, card.y, hairline, card.height),
                 palette.separator,
             );
+            if timeline.max_scroll > 0.5 && view.scroll.hours_alpha > 0.01 {
+                draw_overlay_scrollbar(
+                    &mut inner,
+                    timeline.view,
+                    timeline.scroll,
+                    timeline.max_scroll * s,
+                    view.scroll.hours_alpha,
+                    false,
+                    palette,
+                    s,
+                );
+            }
         }
         canvas.round_corners(card, radius, straight_to_premul(palette.background));
         canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
@@ -1665,7 +1752,7 @@ impl Scene {
                 FontFace::Regular,
                 size,
                 if today {
-                    today_red(dark)
+                    palette.destructive
                 } else {
                     with_alpha(palette.secondary, if weekend { 0.6 } else { 0.9 })
                 },
@@ -1673,7 +1760,7 @@ impl Scene {
             let center = (x + name_w + gap + number_w * 0.5).round();
             let cy = rect.center_y().round();
             if today {
-                canvas.fill_circle(center, cy, badge * 0.5, today_red(dark));
+                canvas.fill_circle(center, cy, badge * 0.5, palette.destructive);
             } else if selected {
                 canvas.fill_circle(
                     center,
@@ -1774,7 +1861,7 @@ impl Scene {
                 text_rect(y),
                 FontFace::Semibold,
                 size,
-                today_red(state.dark()),
+                palette.destructive,
             );
         }
     }
@@ -1994,7 +2081,7 @@ impl Scene {
             .iter()
             .find(|&&(date, _)| date == state.today)
         {
-            let red = today_red(dark);
+            let red = palette.destructive;
             let y = timeline.y_of(state.now.minutes() as f32).round();
             let thick = (1.5 * s).round().max(1.0);
             if week {
@@ -2274,7 +2361,7 @@ impl Scene {
                 FontFace::Semibold,
                 title_size,
                 if current {
-                    today_red(dark)
+                    palette.destructive
                 } else if hovered {
                     palette.blue
                 } else {
@@ -2306,10 +2393,10 @@ impl Scene {
                             cx,
                             cy,
                             radius + 2.0 * s,
-                            with_alpha(today_red(dark), 0.3),
+                            with_alpha(palette.destructive, 0.3),
                         );
                     }
-                    canvas.fill_circle(cx, cy, radius, today_red(dark));
+                    canvas.fill_circle(cx, cy, radius, palette.destructive);
                 } else if selected {
                     canvas.fill_circle(
                         cx,
@@ -2379,7 +2466,7 @@ impl Scene {
             FontFace::Semibold,
             (15.0 * s).round(),
             if day == state.today {
-                today_red(state.dark())
+                palette.destructive
             } else {
                 palette.primary
             },
@@ -2510,6 +2597,18 @@ impl Scene {
                 with_alpha(palette.secondary, 0.9),
             );
         }
+        if layout.agenda_max_scroll > 0.5 && view.scroll.agenda_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                &mut list,
+                layout.agenda_view,
+                view.scroll.agenda * s,
+                layout.agenda_max_scroll * s,
+                view.scroll.agenda_alpha,
+                false,
+                palette,
+                s,
+            );
+        }
     }
 
     /// The copy of a dragged event that follows the pointer.
@@ -2565,7 +2664,7 @@ impl Scene {
         let radius = (16.0 * s).round();
         card_shadow(canvas, card.card, radius, s, dark, false, 1.0);
         // A thick pane of glass: the month shows through as blurred colour, never as text.
-        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        let tint = card_tint(palette);
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         glass_rim(
@@ -2632,7 +2731,7 @@ impl Scene {
             let hovered = active
                 && matches!(
                     state.hovered,
-                    Some(Hit::Editor(EditorHit::Field(id) | EditorHit::Previous(id))) if id == field
+                    Some(Hit::Editor(EditorHit::Field(id))) if id == field
                 );
             let box_radius = (7.0 * s).round();
             match field {
@@ -2706,59 +2805,28 @@ impl Scene {
                     }
                 }
                 EditorField::Repeat | EditorField::Alert | EditorField::Calendar => {
-                    self.glass_button(
+                    let (value, dot) = chooser_value(editor, field, view);
+                    let popup_id = match field {
+                        EditorField::Repeat => CalendarPopup::Repeat,
+                        EditorField::Alert => CalendarPopup::Alert,
+                        _ => CalendarPopup::Calendar,
+                    };
+                    let list = view.popup.filter(|list| list.id == popup_id);
+                    popup::draw_button(
                         canvas,
+                        &mut self.text,
                         rect,
-                        box_radius,
-                        Hit::Editor(EditorHit::Field(field)),
-                        ButtonTone::Plain,
-                        focused,
-                        !active,
-                        view,
+                        &value,
+                        PopupButtonLook {
+                            hovered,
+                            open: list.is_some_and(PopupList::is_open),
+                            focused,
+                            dimmed: !active,
+                            covered: list.map_or(0.0, PopupList::shown),
+                            dot,
+                        },
                         palette,
                         s,
-                    );
-                    let previous = EditorLayout::previous_zone(rect);
-                    let next = EditorLayout::next_zone(rect);
-                    let on_previous =
-                        state.hovered == Some(Hit::Editor(EditorHit::Previous(field)));
-                    let on_next = state.hovered == Some(Hit::Editor(EditorHit::Field(field)));
-                    for (zone, icon, lit) in [
-                        (previous, ToolbarIconKind::Back, on_previous),
-                        (next, ToolbarIconKind::Forward, on_next),
-                    ] {
-                        blit_toolbar_icon(
-                            canvas,
-                            &mut self.icons,
-                            icon,
-                            (9.0 * s).round() as u32,
-                            zone.center_x(),
-                            zone.center_y(),
-                            with_alpha(palette.primary, if lit && active { 0.9 } else { 0.5 }),
-                        );
-                    }
-                    let (value, dot) = chooser_value(editor, field, view);
-                    let size = (12.5 * s).round();
-                    let room = (next.x - previous.right()).max(1.0);
-                    let dot_room = if dot.is_some() { 14.0 * s } else { 0.0 };
-                    let shown = self.text.ellipsize(
-                        &value,
-                        FontFace::Regular,
-                        size,
-                        (room - dot_room).max(1.0),
-                    );
-                    let width = self.text.measure_width(&shown, FontFace::Regular, size);
-                    let start = (previous.right() + (room - width - dot_room) * 0.5).round();
-                    if let Some(color) = dot {
-                        canvas.fill_circle(start + 4.0 * s, rect.center_y(), 4.0 * s, color);
-                    }
-                    self.text.draw_text_in_rect(
-                        canvas,
-                        &shown,
-                        RectF::new(start + dot_room, rect.y, width + 2.0 * s, rect.height),
-                        FontFace::Regular,
-                        size,
-                        palette.primary,
                     );
                 }
                 EditorField::Delete
@@ -2867,6 +2935,18 @@ impl Scene {
                 }
             }
         }
+        if list.max_scroll > 0.5 && view.scroll.alarms_alpha > 0.01 {
+            draw_overlay_scrollbar(
+                canvas,
+                list.area,
+                view.scroll.alarms * s,
+                list.max_scroll * s,
+                view.scroll.alarms_alpha,
+                false,
+                palette,
+                s,
+            );
+        }
         if view.veil {
             canvas.fill_rect(layout.pane, card_veil(dark));
         }
@@ -2888,32 +2968,7 @@ impl Scene {
         let active = alarm.is_active(view.runtime);
         let hit = Hit::Alarm(AlarmHit::Row(row.id));
         let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
-        let radius = (14.0 * s).round();
-        // Under the pointer the card rises a little (its shadow grows); pressed, it settles.
-        let motion = view.motion(hit);
-        let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
-        drop_shadow(
-            canvas,
-            row.rect,
-            radius,
-            (6.0 + 6.0 * lift) * s,
-            (1.0 + 2.0 * lift) * s,
-            with_alpha(palette.panel_shadow, 0.85 + 0.15 * lift),
-        );
-        canvas.fill_rounded_rect(row.rect, radius, palette.card);
-        let lit = 0.035 * motion.hover.clamp(0.0, 1.0) + 0.035 * motion.press.max(0.0);
-        if lit > 0.001 {
-            canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
-        }
-        canvas.stroke_rounded_rect_specular(
-            row.rect,
-            radius,
-            palette.card_rim,
-            palette.card_rim_low,
-        );
-        if view.focused(hit) {
-            focus_ring(canvas, row.rect, radius, with_alpha(palette.blue, 0.75), s);
-        }
+        self.draw_card(canvas, row.rect, Some(hit), view, palette, s);
 
         // An alarm that is off keeps its time, faded.
         let ink = if active {
@@ -3038,7 +3093,7 @@ impl Scene {
         let strings = view.strings;
         let radius = (18.0 * s).round();
         card_shadow(canvas, card.card, radius, s, dark, true, 1.0);
-        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        let tint = card_tint(palette);
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         glass_rim(
@@ -3097,7 +3152,7 @@ impl Scene {
             let focused = state.focused && editor.focus == field;
             let hovered = matches!(
                 state.hovered,
-                Some(Hit::Alarm(AlarmHit::Field(id) | AlarmHit::Previous(id))) if id == field
+                Some(Hit::Alarm(AlarmHit::Field(id))) if id == field
             );
             match field {
                 AlarmField::Time | AlarmField::Label => {
@@ -3164,50 +3219,23 @@ impl Scene {
                     );
                 }
                 AlarmField::Sound => {
-                    let box_radius = (7.0 * s).round();
-                    self.glass_button(
+                    let list = view.popup.filter(|list| list.id == CalendarPopup::Sound);
+                    let label = alarm_sound_name(editor.sound, strings);
+                    popup::draw_button(
                         canvas,
+                        &mut self.text,
                         rect,
-                        box_radius,
-                        Hit::Alarm(AlarmHit::Field(field)),
-                        ButtonTone::Plain,
-                        focused,
-                        false,
-                        view,
+                        &label,
+                        PopupButtonLook {
+                            hovered,
+                            open: list.is_some_and(PopupList::is_open),
+                            focused,
+                            dimmed: false,
+                            covered: list.map_or(0.0, PopupList::shown),
+                            dot: None,
+                        },
                         palette,
                         s,
-                    );
-                    let previous = AlarmEditorLayout::previous_zone(rect);
-                    let next = AlarmEditorLayout::next_zone(rect);
-                    let on_previous = state.hovered == Some(Hit::Alarm(AlarmHit::Previous(field)));
-                    let on_next = state.hovered == Some(Hit::Alarm(AlarmHit::Field(field)));
-                    for (zone, icon, lit) in [
-                        (previous, ToolbarIconKind::Back, on_previous),
-                        (next, ToolbarIconKind::Forward, on_next),
-                    ] {
-                        blit_toolbar_icon(
-                            canvas,
-                            &mut self.icons,
-                            icon,
-                            (9.0 * s).round() as u32,
-                            zone.center_x(),
-                            zone.center_y(),
-                            with_alpha(palette.primary, if lit { 0.9 } else { 0.5 }),
-                        );
-                    }
-                    let between = RectF::new(
-                        previous.right(),
-                        rect.y,
-                        (next.x - previous.right()).max(1.0),
-                        rect.height,
-                    );
-                    self.text.draw_text_centered(
-                        canvas,
-                        &alarm_sound_name(editor.sound, strings),
-                        between,
-                        FontFace::Regular,
-                        (12.5 * s).round(),
-                        palette.primary,
                     );
                 }
                 AlarmField::Snooze => {
@@ -3278,14 +3306,71 @@ impl Scene {
         cy: f32,
         color: u32,
     ) {
-        let mask = self
-            .glyphs
-            .entry((glyph, size))
-            .or_insert_with(|| glyphs::mask(glyph, size));
-        let side = size as i32;
-        let x = (cx - side as f32 * 0.5).round() as i32;
-        let y = (cy - side as f32 * 0.5).round() as i32;
-        canvas.blit_alpha_mask(mask, size as usize, size as usize, x, y, color);
+        let mask = self.glyphs.mask(glyphs::symbol(glyph), size);
+        canvas.blit_centered_mask(mask, cx, cy, color);
+    }
+}
+
+/// Builds the dynamic `PopupItem` rows and currently checked index for `id`.
+pub(super) fn popup_items(
+    id: CalendarPopup,
+    data: &CalendarData,
+    editor: Option<&Editor>,
+    alarm_editor: Option<&AlarmEditor>,
+    strings: &'static CalendarStrings,
+) -> Option<(Vec<PopupItem>, Option<usize>)> {
+    match id {
+        CalendarPopup::Repeat => {
+            let editor = editor?;
+            let items = strings
+                .repeat_units
+                .iter()
+                .map(|&label| PopupItem::label(label))
+                .collect();
+            let checked = REPEAT_UNITS.iter().position(|&unit| unit == editor.repeat);
+            Some((items, checked))
+        }
+        CalendarPopup::Alert => {
+            let editor = editor?;
+            let choices = alert_choices(editor.alert);
+            let items = choices
+                .iter()
+                .map(|&choice| match ALERT_CHOICES.iter().position(|c| *c == choice) {
+                    Some(index) => PopupItem::label(strings.alerts[index]),
+                    None => PopupItem::label(format!("{} min", choice.unwrap_or(0))),
+                })
+                .collect();
+            let checked = choices.iter().position(|&c| c == editor.alert);
+            Some((items, checked))
+        }
+        CalendarPopup::Calendar => {
+            let editor = editor?;
+            let items = editor
+                .calendars()
+                .iter()
+                .map(|&cal_id| {
+                    let name = data
+                        .calendar(cal_id)
+                        .map(|cal| cal.name.clone())
+                        .unwrap_or_default();
+                    let color = data.calendar_color(cal_id);
+                    PopupItem::with_dot(name, color)
+                })
+                .collect();
+            let checked = editor
+                .calendars()
+                .iter()
+                .position(|&cal_id| cal_id == editor.calendar);
+            Some((items, checked))
+        }
+        CalendarPopup::Sound => {
+            let editor = alarm_editor?;
+            let items = (1..=ALARM_SOUNDS)
+                .map(|sound| PopupItem::label(alarm_sound_name(sound, strings)))
+                .collect();
+            let checked = Some(usize::from(editor.sound.clamp(1, ALARM_SOUNDS) - 1));
+            Some((items, checked))
+        }
     }
 }
 
@@ -3457,6 +3542,8 @@ mod tests {
                 mini_selection: None,
                 mini_slide: None,
                 clocks: ClockView::default(),
+                popup: None,
+                scroll: ScrollView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3622,6 +3709,8 @@ mod tests {
                 mini_selection: None,
                 mini_slide: None,
                 clocks: ClockView::default(),
+                popup: None,
+                scroll: ScrollView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3632,7 +3721,7 @@ mod tests {
                 ScreenRect::new(0, 0, w as i32, h as i32),
             );
             let at = |x: f32, y: f32| frame[y as usize * w as usize + x as usize];
-            let red = today_red(dark) & 0xFF_FFFF;
+            let red = Palette::new(dark).destructive & 0xFF_FFFF;
             let reddish = |px: u32| {
                 let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
                 r > 0xC0 && g < 0x70 && b < 0x70

@@ -5,6 +5,7 @@ use mako_ui::canvas::{Canvas, ClipRect};
 use mako_ui::color::with_alpha;
 use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::ThemeTokens;
 use shell_core::calendar::{AgendaKind, AgendaLine, MenuBarLiveKind, MenuBarLivePill};
 use shell_core::UiStrings;
 use shell_core::{
@@ -279,18 +280,48 @@ pub(super) fn targets(
     targets
 }
 
-/// The colour of what is written: light, or dark on light glass.
+/// The pointer's current hover and active press targets on the island.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct PointerState {
+    pub hovered: Option<Target>,
+    pub pressed: Option<Target>,
+}
+
+impl PointerState {
+    #[inline]
+    fn is_hovered(self, target: Target) -> bool {
+        self.hovered == Some(target)
+    }
+
+    #[inline]
+    fn is_pressed(self, target: Target) -> bool {
+        self.pressed == Some(target) && self.hovered == Some(target)
+    }
+}
+
+/// The colour of what is written: light (on dark glass) or dark (on light glass),
+/// carrying `ThemeTokens` including the user's live `AccentColor`.
 #[derive(Clone, Copy)]
-pub(super) struct Ink(pub bool);
+pub(super) struct Ink {
+    pub light: bool,
+    pub tokens: ThemeTokens,
+}
 
 impl Ink {
+    pub fn new(light: bool, accent: u32) -> Self {
+        Self {
+            light,
+            tokens: ThemeTokens::new(light).with_accent(accent),
+        }
+    }
+
     fn at(self, much: f32) -> u32 {
-        with_alpha(if self.0 { 0xFF_FFFFFF } else { 0xFF_15171E }, much)
+        with_alpha(self.tokens.primary, much)
     }
 
     /// A colour made to be seen on black: on light glass it is darker.
     fn tint(self, argb: u32) -> u32 {
-        if self.0 {
+        if self.light {
             return argb;
         }
         let part = |shift: u32| ((((argb >> shift) & 0xFF) * 5 / 8) << shift) & (0xFF << shift);
@@ -408,7 +439,7 @@ impl Painter {
         facts: &Facts,
         ink: Ink,
         t: &UiStrings,
-        open: (&[IslandTab], &IslandPreferences, Option<Target>),
+        open: (&[IslandTab], &IslandPreferences, PointerState),
         page: Page,
     ) {
         let text = &mut self.text;
@@ -436,18 +467,18 @@ impl Painter {
             IslandView::News(IslandNews::Notice) => sheet.notice(open.2),
             IslandView::News(news) => sheet.news(news, w, h),
             IslandView::Open(tab) => {
-                let (tabs, prefs, hovered) = open;
+                let (tabs, prefs, pointer) = open;
                 match tab {
-                    IslandTab::Home => sheet.home(prefs, hovered),
-                    IslandTab::Music => sheet.player(hovered),
-                    IslandTab::Clipboard => sheet.clips(hovered),
+                    IslandTab::Home => sheet.home(prefs, pointer),
+                    IslandTab::Music => sheet.player(pointer),
+                    IslandTab::Clipboard => sheet.clips(pointer),
                     IslandTab::System => sheet.system(),
-                    IslandTab::Files => sheet.files(hovered),
+                    IslandTab::Files => sheet.files(pointer),
                     IslandTab::Agenda => sheet.agenda(),
                 }
                 sheet.at = page.over(at);
                 if let Some(mark) = page.mark {
-                    sheet.tabs(tabs, hovered, mark);
+                    sheet.tabs(tabs, pointer, mark);
                     sheet.corner();
                 }
             }
@@ -704,7 +735,7 @@ impl Sheet<'_, '_> {
     }
 
     /// What another app notifies of, and the two things to do about it.
-    fn notice(&mut self, hovered: Option<Target>) {
+    fn notice(&mut self, pointer: PointerState) {
         let Some(notice) = self.facts.notice.clone() else {
             return;
         };
@@ -723,31 +754,43 @@ impl Sheet<'_, '_> {
         self.right(&notice.app, app, false, 11.5, 0.55);
         self.words(&notice.title, RectF::new(x, 14.0, wide * 0.53, 20.0), true, 14.0, 1.0);
         self.words(&notice.body, RectF::new(x, 35.0, wide, 19.0), false, 13.0, 0.8);
+        let tokens = self.ink.tokens;
         for (target, rect) in notice_buttons(size) {
-            let over = hovered == Some(target);
+            let over = pointer.is_hovered(target);
+            let down = pointer.is_pressed(target);
             if target == Target::DismissNotice {
-                self.card(rect, 16.0, if over { 0.24 } else { 0.15 });
+                let fill = if down { 0.30 } else if over { 0.24 } else { 0.15 };
+                self.card(rect, 16.0, fill);
                 self.centered(self.t.island_dismiss, rect, true, 13.5, 1.0);
                 continue;
             }
-            let blue = if over { 0xFF_3D8BFF } else { 0xFF_1F75FE };
+            let accent = if down {
+                tokens.blue_row
+            } else if over {
+                tokens.blue_hover
+            } else {
+                tokens.blue
+            };
             let whole = self.at.rect(rect);
-            self.canvas.fill_rounded_rect(whole, 16.0 * self.at.scale, blue);
-            let ink = std::mem::replace(&mut self.ink, Ink(true));
+            self.canvas.fill_rounded_rect(whole, 16.0 * self.at.scale, accent);
+            let ink = std::mem::replace(&mut self.ink, Ink::new(true, tokens.blue));
             self.centered(self.t.island_open, rect, true, 13.5, 1.0);
             self.ink = ink;
         }
     }
 
-    fn files(&mut self, hovered: Option<Target>) {
+    fn files(&mut self, pointer: PointerState) {
         let (w, _) = self.at.size;
         let files = self.facts.files.all().to_vec();
         for (index, kept) in files.iter().enumerate() {
             let tile = file_tile(index, w);
             self.with(tile);
-            let off = hovered == Some(Target::Discard(index));
-            let over = off || hovered == Some(Target::File(index));
-            self.card(tile, 18.0, if over { 0.18 } else { 0.1 });
+            let off = pointer.is_hovered(Target::Discard(index));
+            let off_down = pointer.is_pressed(Target::Discard(index));
+            let over = off || pointer.is_hovered(Target::File(index));
+            let down = pointer.is_pressed(Target::File(index));
+            let card_a = if down { 0.26 } else if over { 0.18 } else { 0.1 };
+            self.card(tile, 18.0, card_a);
             let side = 36.0;
             let icon = RectF::new(tile.center_x() - side * 0.5, tile.y + 11.0, side, side);
             self.kept(kept, icon);
@@ -755,7 +798,8 @@ impl Sheet<'_, '_> {
             self.centered(&kept.name, name, false, 11.5, 0.9);
             if over {
                 let button = discard_button(tile);
-                self.card(button, 10.0, if off { 0.3 } else { 0.16 });
+                let btn_a = if off_down { 0.42 } else if off { 0.3 } else { 0.16 };
+                self.card(button, 10.0, btn_a);
                 self.glyph(Glyph::Cross, button.center_x(), button.center_y(), 11.0, self.ink.at(1.0));
             }
         }
@@ -855,7 +899,7 @@ impl Sheet<'_, '_> {
     }
 
     /// The tabs, and the mark under the open one, which runs from one to the next.
-    fn tabs(&mut self, tabs: &[IslandTab], hovered: Option<Target>, (mark, speed): (f32, f32)) {
+    fn tabs(&mut self, tabs: &[IslandTab], pointer: PointerState, (mark, speed): (f32, f32)) {
         let first = tab_place(0);
         // Longer as it runs, as a drop is.
         let longer = (speed.abs() * 0.016).min(16.0);
@@ -864,7 +908,8 @@ impl Sheet<'_, '_> {
         for (i, tab) in tabs.iter().enumerate() {
             let rect = tab_place(i);
             let near = 1.0 - ((i as f32 * ISLAND_TAB_PITCH - mark).abs() / ISLAND_TAB_PITCH).min(1.0);
-            let over = hovered == Some(Target::Tab(*tab));
+            let over = pointer.is_hovered(Target::Tab(*tab));
+            let down = pointer.is_pressed(Target::Tab(*tab));
             let glyph = match tab {
                 IslandTab::Home => Glyph::Home,
                 IslandTab::Music => Glyph::Note,
@@ -873,12 +918,15 @@ impl Sheet<'_, '_> {
                 IslandTab::Files => Glyph::File,
                 IslandTab::Agenda => Glyph::Calendar,
             };
-            let much = (0.5 + 0.5 * near).max(if over { 0.85 } else { 0.0 });
+            if down {
+                self.card(rect, TAB.1 * 0.5, 0.24);
+            }
+            let much = (0.5 + 0.5 * near).max(if down { 1.0 } else if over { 0.85 } else { 0.0 });
             self.glyph(glyph, rect.center_x(), rect.center_y(), 18.0, self.ink.at(much));
         }
     }
 
-    fn home(&mut self, prefs: &IslandPreferences, hovered: Option<Target>) {
+    fn home(&mut self, prefs: &IslandPreferences, pointer: PointerState) {
         for (module, r) in cards(prefs, self.at.size) {
             self.with(r);
             let opens = match module {
@@ -888,12 +936,13 @@ impl Sheet<'_, '_> {
                 IslandModule::Files => IslandTab::Files,
                 _ => IslandTab::Agenda,
             };
-            let over = hovered == Some(Target::Card(opens));
+            let over = pointer.is_hovered(Target::Card(opens));
+            let down = pointer.is_pressed(Target::Card(opens));
             if module == IslandModule::Music {
-                self.record(r, over);
+                self.record(r, over, down);
                 continue;
             }
-            self.card(r, CARD, if over { 0.17 } else { 0.1 });
+            self.card(r, CARD, if down { 0.24 } else if over { 0.17 } else { 0.1 });
             let inside = RectF::new(r.x + 13.0, r.y + 11.0, r.width - 26.0, r.height - 22.0);
             match module {
                 IslandModule::System => self.rings(inside),
@@ -905,11 +954,11 @@ impl Sheet<'_, '_> {
     }
 
     /// What plays, its cover the whole card.
-    fn record(&mut self, r: RectF, over: bool) {
+    fn record(&mut self, r: RectF, over: bool, down: bool) {
         let media = &self.facts.media;
         let playing = media.active && !media.title.is_empty();
         if !playing || r.width > r.height * 1.3 {
-            self.card(r, CARD, if over { 0.17 } else { 0.1 });
+            self.card(r, CARD, if down { 0.24 } else if over { 0.17 } else { 0.1 });
             let side = (r.height - 26.0).min(64.0);
             if playing || r.width > r.height * 1.3 {
                 self.cover(RectF::new(r.x + 13.0, r.center_y() - side * 0.5, side, side), 14.0);
@@ -926,7 +975,7 @@ impl Sheet<'_, '_> {
         let (title, artist) = (media.title.clone(), media.artist.clone());
         let none = self.facts.cover.unwrap_or(PINK);
         let rect = self.at.rect(r);
-        let bright = if over { 1.12 } else { 1.0 };
+        let bright = if down { 0.88 } else if over { 1.12 } else { 1.0 };
         // Darker towards its foot, for what is written there.
         let shade = move |down: f32| {
             let foot = ((down - 0.38) / 0.62).clamp(0.0, 1.0);
@@ -934,7 +983,8 @@ impl Sheet<'_, '_> {
         };
         picture(self.canvas, self.facts.media.cover().ok_or(none), rect, CARD * self.at.scale, shade);
         // On a picture it is always light.
-        let ink = std::mem::replace(&mut self.ink, Ink(true));
+        let accent = self.ink.tokens.blue;
+        let ink = std::mem::replace(&mut self.ink, Ink::new(true, accent));
         if self.facts.media.cover().is_none() {
             self.glyph(Glyph::Note, r.center_x(), r.y + r.height * 0.4, 58.0, self.ink.at(0.92));
         }
@@ -1035,7 +1085,7 @@ impl Sheet<'_, '_> {
             return;
         }
         let (color, glyph) = match kept.link() {
-            Some(_) => (0xFF_2F7BFF, Glyph::Link),
+            Some(_) => (self.ink.tokens.blue, Glyph::Link),
             None => (0xFF_77787E, Glyph::Words),
         };
         let inside = RectF::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
@@ -1067,14 +1117,14 @@ impl Sheet<'_, '_> {
         }
     }
 
-    fn player(&mut self, hovered: Option<Target>) {
+    fn player(&mut self, pointer: PointerState) {
         let (w, _) = self.at.size;
         let art = RectF::new(EDGE, PAGE_TOP + 2.0, 92.0, 92.0);
         self.with(art);
         if self.facts.media.active {
             // Its colour is in the air around it.
             let color = self.facts.cover.unwrap_or(PINK);
-            let much = if self.ink.0 { 0.42 } else { 0.5 };
+            let much = if self.ink.light { 0.42 } else { 0.5 };
             self.glow(art.center_x(), art.center_y(), 250.0, color, much);
         }
         self.cover(art, 20.0);
@@ -1093,24 +1143,28 @@ impl Sheet<'_, '_> {
             self.now_playing(x, art.center_y(), words.width);
         }
         self.with(time_line(self.at.size));
-        self.time_line(hovered == Some(Target::Seek));
+        self.time_line(pointer.is_hovered(Target::Seek));
         let active = self.facts.media.active;
-        self.lyrics_page(hovered == Some(Target::Lyrics));
+        self.lyrics_page(pointer.is_hovered(Target::Lyrics), pointer.is_pressed(Target::Lyrics));
+        let accent = self.ink.tokens.blue;
         for (target, rect) in player_buttons(self.at.size) {
             self.with(rect);
-            let over = hovered == Some(target);
+            let over = pointer.is_hovered(target);
+            let down = pointer.is_pressed(target);
             if target == Target::PlayPause {
                 // The one that matters is a button of its own.
-                let much = if !active { 0.25 } else if over { 1.0 } else { 0.94 };
+                let much = if !active { 0.25 } else if down { 0.76 } else if over { 1.0 } else { 0.94 };
                 self.card(rect, 23.0, much);
                 let glyph = if self.facts.media.playing { Glyph::Pause } else { Glyph::Play };
                 // A triangle's weight is left of its middle.
                 let nudge = if self.facts.media.playing { 0.0 } else { 1.0 };
-                let inverse = Ink(!self.ink.0).at(1.0);
+                let inverse = Ink::new(!self.ink.light, accent).at(1.0);
                 self.glyph(glyph, rect.center_x() + nudge, rect.center_y(), 25.0, inverse);
                 continue;
             }
-            if over {
+            if down {
+                self.card(rect, 23.0, 0.24);
+            } else if over {
                 self.card(rect, 23.0, 0.14);
             }
             let glyph = if target == Target::Previous { Glyph::Previous } else { Glyph::Next };
@@ -1121,12 +1175,13 @@ impl Sheet<'_, '_> {
 
     /// How far what plays is, when the player tells.
     /// The button for the words of the song, and the words under the player.
-    fn lyrics_page(&mut self, over: bool) {
+    fn lyrics_page(&mut self, over: bool, down: bool) {
         let button = lyrics_button(self.at.size);
         self.with(button);
         let on = self.facts.lyrics.is_some();
-        if on || over {
-            self.card(button, 13.0, if on { 0.2 } else { 0.12 });
+        if on || over || down {
+            let a = if down { 0.28 } else if on { 0.2 } else { 0.12 };
+            self.card(button, 13.0, a);
         }
         let much = if on { 1.0 } else if over { 0.85 } else { 0.55 };
         self.glyph(Glyph::Words, button.center_x(), button.center_y(), 20.0, self.ink.at(much));
@@ -1260,21 +1315,29 @@ impl Sheet<'_, '_> {
         self.right(&minutes(timeline.length), right, true, 11.5, 0.62);
     }
 
-    fn clips(&mut self, hovered: Option<Target>) {
+    fn clips(&mut self, pointer: PointerState) {
         let (w, h) = self.at.size;
         let none = RectF::new(EDGE, PAGE_TOP, w - 2.0 * EDGE, h - PAGE_TOP - EDGE);
         self.with(none);
         if self.facts.clips.is_empty() {
             self.centered(self.t.island_nothing_copied, none, false, 13.5, 0.6);
         }
+        let link_accent = self.ink.tokens.blue;
         for (i, clip) in self.facts.clips.iter().take(CLIPS).enumerate() {
             let row = clip_row(i, w);
             self.with(row);
-            self.card(row, 14.0, if hovered == Some(Target::Clip(i)) { 0.2 } else { 0.1 });
+            let card_a = if pointer.is_pressed(Target::Clip(i)) {
+                0.28
+            } else if pointer.is_hovered(Target::Clip(i)) {
+                0.2
+            } else {
+                0.1
+            };
+            self.card(row, 14.0, card_a);
             // What kind of thing it is, at a glance: a colour is itself.
             let badge = RectF::new(row.x + 7.0, row.y + 7.0, 26.0, 26.0);
             let link = clip.starts_with("http://") || clip.starts_with("https://");
-            let color = swatch(clip).unwrap_or(if link { 0xFF_2F7BFF } else { 0xFF_77787E });
+            let color = swatch(clip).unwrap_or(if link { link_accent } else { 0xFF_77787E });
             let rect = self.at.rect(badge);
             self.canvas.fill_rounded_rect(rect, 8.0 * self.at.scale, color);
             if swatch(clip).is_none() {
@@ -1552,9 +1615,9 @@ mod tests {
                     view,
                     at,
                     &facts,
-                    Ink(light),
+                    Ink::new(light, 0xFF_007AFF),
                     ui_strings(Language::PtBr),
-                    (&tabs, island.prefs(), None),
+                    (&tabs, island.prefs(), PointerState::default()),
                     Page::rests((0.0, 0.0)),
                 );
                 assert!(pixels.iter().filter(|px| **px != 0).count() > 60, "{view:?} is empty");
@@ -1589,9 +1652,9 @@ mod tests {
                 let mut paint = |pixels: &mut Vec<u32>, facts: &Facts, on: ClipRect| {
                     let mut whole = Canvas::new(pixels, w, h);
                     let t = ui_strings(Language::EnUs);
-                    let open = (&tabs[..], island.prefs(), None);
+                    let open = (&tabs[..], island.prefs(), PointerState::default());
                     let page = Page::rests((0.0, 0.0));
-                    painter.paint(&mut whole.with_clip(on), view, at, facts, Ink(true), t, open, page);
+                    painter.paint(&mut whole.with_clip(on), view, at, facts, Ink::new(true, 0xFF_007AFF), t, open, page);
                 };
                 let all = ClipRect::from_size(w, h);
                 let (mut whole, mut parts) = (vec![0; w * h], vec![0; w * h]);
@@ -1693,5 +1756,46 @@ mod tests {
     fn a_colour_that_was_copied_is_known_as_one() {
         assert_eq!(swatch("#3D7BFF"), Some(0xFF_3D7BFF));
         assert_eq!((swatch("#3D7BF"), swatch("3D7BFF"), swatch("#zzzzzz")), (None, None, None));
+    }
+
+    #[test]
+    fn notice_buttons_reflect_accent_color_and_pressed_state() {
+        let mut painter = Painter {
+            text: TextEngine::from_system_fonts(&crate::Win32FontSource.load_ui_fonts()),
+        };
+        let island = island();
+        let facts = facts();
+        let view = IslandView::News(IslandNews::Notice);
+        let size = island.size_of(view);
+        let (w, h) = (size.0 as usize + 20, size.1 as usize + 20);
+        let at = Place { x: 10.0, y: 10.0, scale: 1.0, size };
+        let tabs: Vec<_> = island.tabs().collect();
+        let t = ui_strings(Language::EnUs);
+        let paint_with = |painter: &mut Painter, accent: u32, pointer: PointerState| {
+            let mut pixels = vec![0u32; w * h];
+            painter.paint(
+                &mut Canvas::new(&mut pixels, w, h),
+                view,
+                at,
+                &facts,
+                Ink::new(true, accent),
+                t,
+                (&tabs, island.prefs(), pointer),
+                Page::rests((0.0, 0.0)),
+            );
+            pixels
+        };
+        let blue_rest = paint_with(&mut painter, 0xFF_007AFF, PointerState::default());
+        let purple_rest = paint_with(&mut painter, 0xFF_AF52DE, PointerState::default());
+        let purple_pressed = paint_with(
+            &mut painter,
+            0xFF_AF52DE,
+            PointerState {
+                hovered: Some(Target::OpenNotice),
+                pressed: Some(Target::OpenNotice),
+            },
+        );
+        assert_ne!(blue_rest, purple_rest, "notice accent button must respect AccentColor");
+        assert_ne!(purple_rest, purple_pressed, "pressed notice button must render distinct state");
     }
 }

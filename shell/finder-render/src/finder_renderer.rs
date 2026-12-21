@@ -4,11 +4,11 @@ use std::collections::HashMap;
 
 use finder_core::{
     BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
-    FileEntry, FinderLocation, FinderThemeMode, LocalDateTime, QuickLookContent, SidebarIconKind,
+    FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind,
     SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
     format_macos_date, format_status_bar,
 };
-use finder_ui::{DirtyRegion, FinderController, FinderHitTarget, InspectorActionKind};
+use finder_ui::{DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::pill_overlap;
@@ -16,7 +16,12 @@ use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
+use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
+use mako_ui::widgets::segmented::{
+    Segment, draw_segmented,
+};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
+use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use mako_ui::widgets::toolbar::{
     SegmentFace, ToolbarCell, ToolbarMetrics, ToolbarSegment, draw_toolbar_glass, draw_toolbar_group,
     draw_toolbar_segmented,
@@ -29,7 +34,7 @@ use shell_ui::RectF;
 use crate::chrome::draw_sidebar;
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
-use crate::syntax::{SyntaxPalette, supports_highlighting, tokenize_line};
+use crate::quick_look::{draw_media_preview, draw_text_preview};
 use crate::text::{FontFace, TextEngine};
 
 /// Read-only external data passed into `FinderRenderer::render` on each paint.
@@ -353,6 +358,11 @@ impl FinderRenderer {
                     )
                 });
 
+                let focused_sidebar =
+                    model.window_focused && ctrl.focused_sidebar_item() == Some((item_layout.section_idx, item_layout.item_idx));
+                if focused_sidebar {
+                    sb_canvas.focus_ring(item_layout.rect, 7.0 * s, with_alpha(tokens.blue, 0.78), s);
+                }
                 if is_drop {
                     sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.drop_target_fill);
                     sb_canvas.stroke_rounded_rect_specular(
@@ -434,6 +444,17 @@ impl FinderRenderer {
                 }
             }
         }
+
+        draw_overlay_scrollbar(
+            &mut sb_canvas,
+            layout.sidebar_scroll_viewport,
+            ctrl.sidebar_scroll.offset(),
+            ctrl.sidebar_scroll.max_offset,
+            ctrl.sidebar_scroll.scrollbar_alpha,
+            false,
+            &tokens,
+            s,
+        );
     }
 
     fn render_toolbar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -460,7 +481,15 @@ impl FinderRenderer {
                 FinderHitTarget::ToolbarForward => Some(NavButton::Forward),
                 _ => None,
             },
-            focused: None,
+            focused: if model.window_focused {
+                match ctrl.focus {
+                    FinderFocus::ToolbarBack => Some(NavButton::Back),
+                    FinderFocus::ToolbarForward => Some(NavButton::Forward),
+                    _ => None,
+                }
+            } else {
+                None
+            },
         };
         draw_nav_pill(
             canvas,
@@ -486,20 +515,33 @@ impl FinderRenderer {
         );
 
         // 3. View switcher (Icons | List | Columns): the toolbar's segmented control.
-        let segment = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget| ToolbarSegment {
-            rect,
-            face: SegmentFace::Icon(icon),
-            hover: f32::from(u8::from(ctrl.hovered == hit)),
-            focused: false,
-            dimmed: false,
+        let segment = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget, focus: FinderFocus| {
+            ToolbarSegment {
+                rect,
+                face: SegmentFace::Icon(icon),
+                hover: f32::from(u8::from(ctrl.hovered == hit)),
+                focused: model.window_focused && ctrl.focus == focus,
+                dimmed: false,
+            }
         };
         let view_segments = [
-            segment(tb.view_icons_btn, ToolbarIconKind::ViewIcons, FinderHitTarget::ToolbarViewIcons),
-            segment(tb.view_list_btn, ToolbarIconKind::ViewList, FinderHitTarget::ToolbarViewList),
+            segment(
+                tb.view_icons_btn,
+                ToolbarIconKind::ViewIcons,
+                FinderHitTarget::ToolbarViewIcons,
+                FinderFocus::ToolbarViewIcons,
+            ),
+            segment(
+                tb.view_list_btn,
+                ToolbarIconKind::ViewList,
+                FinderHitTarget::ToolbarViewList,
+                FinderFocus::ToolbarViewList,
+            ),
             segment(
                 tb.view_columns_btn,
                 ToolbarIconKind::ViewColumns,
                 FinderHitTarget::ToolbarViewColumns,
+                FinderFocus::ToolbarViewColumns,
             ),
         ];
         let selected_view = match model.config.view_mode {
@@ -514,25 +556,41 @@ impl FinderRenderer {
             tb.view_track,
             &view_segments,
             Some(selected_view),
-            None,
+            ctrl.view_glide.motion(),
             model.appearance.glass,
             &tokens,
             s,
         );
 
         // 4. Share, Tag and More in one capsule.
-        let cell = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget| {
+        let cell = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget, focus: FinderFocus| {
             let over = ctrl.hovered == hit;
             ToolbarCell {
                 hover: f32::from(u8::from(over)),
                 press: f32::from(u8::from(over && ctrl.pressed == hit)),
+                focused: model.window_focused && ctrl.focus == focus,
                 ..ToolbarCell::new(rect, icon)
             }
         };
         let actions = [
-            cell(tb.action_share_btn, ToolbarIconKind::Share, FinderHitTarget::ToolbarActionShare),
-            cell(tb.action_tag_btn, ToolbarIconKind::Tag, FinderHitTarget::ToolbarActionTag),
-            cell(tb.action_more_btn, ToolbarIconKind::More, FinderHitTarget::ToolbarActionMore),
+            cell(
+                tb.action_share_btn,
+                ToolbarIconKind::Share,
+                FinderHitTarget::ToolbarActionShare,
+                FinderFocus::ToolbarActionShare,
+            ),
+            cell(
+                tb.action_tag_btn,
+                ToolbarIconKind::Tag,
+                FinderHitTarget::ToolbarActionTag,
+                FinderFocus::ToolbarActionTag,
+            ),
+            cell(
+                tb.action_more_btn,
+                ToolbarIconKind::More,
+                FinderHitTarget::ToolbarActionMore,
+                FinderFocus::ToolbarActionMore,
+            ),
         ];
         draw_toolbar_group(
             canvas,
@@ -550,11 +608,16 @@ impl FinderRenderer {
         if expanded {
             let search_r = tb.search_pill.height * 0.5;
             draw_toolbar_glass(canvas, tb.search_pill, search_r, model.appearance.glass, &tokens, s);
-            if tab.search_active {
+            if tab.search_active || (model.window_focused && ctrl.focus == FinderFocus::ToolbarSearch) {
                 canvas.focus_ring(tb.search_pill, search_r, with_alpha(tokens.blue, 0.75), s);
             }
         } else {
-            let search = [cell(tb.search_pill, ToolbarIconKind::Search, FinderHitTarget::ToolbarSearch)];
+            let search = [cell(
+                tb.search_pill,
+                ToolbarIconKind::Search,
+                FinderHitTarget::ToolbarSearch,
+                FinderFocus::ToolbarSearch,
+            )];
             draw_toolbar_group(
                 canvas,
                 &mut self.toolbar_icons,
@@ -576,39 +639,22 @@ impl FinderRenderer {
                 (tb.search_clear_btn.x - mag_rect.right() - 2.0 * s).max(20.0),
                 tb.search_pill.height,
             );
-            if tab.search_query.is_empty() && !tab.search_active {
-                self.text.draw_text_in_rect(
-                    canvas,
-                    finder_strings().search,
-                    input_rect,
-                    FontFace::Regular,
-                    (12.5 * s).round(),
-                    theme.text_muted,
-                );
-            } else if tab.search_active {
-                let cursor_char = tab.search_query.chars().count();
-                self.text.draw_editable_text(
-                    canvas,
-                    &tab.search_query,
-                    input_rect,
-                    FontFace::Regular,
-                    (12.5 * s).round(),
-                    theme.text_primary,
-                    None,
-                    theme.input_selection_bg,
-                    cursor_char,
-                    theme.text_primary,
-                );
-            } else {
-                self.text.draw_text_in_rect(
-                    canvas,
-                    &tab.search_query,
-                    input_rect,
-                    FontFace::Regular,
-                    (12.5 * s).round(),
-                    theme.text_primary,
-                );
-            }
+            let style = FieldStyle {
+                face: FontFace::Regular,
+                size_px: (12.5 * s).round(),
+                text: theme.text_primary,
+                placeholder: theme.text_muted,
+                selection: theme.input_selection_bg,
+                caret: theme.text_primary,
+            };
+            tab.search_query.draw(
+                &mut self.text,
+                canvas,
+                input_rect,
+                &style,
+                tab.search_active && model.window_focused,
+                finder_strings().search,
+            );
             if !tab.search_query.is_empty() || tab.search_active {
                 self.draw_toolbar_icon(
                     canvas,
@@ -881,25 +927,7 @@ impl FinderRenderer {
                     (name_rect.width + 4.0).max(80.0),
                     (row_l.pill_rect.height - 2.0).max(16.0),
                 );
-                vp.fill_rounded_rect(edit_r, 4.0 * s, theme.input_bg);
-                vp.stroke_rounded_rect_specular(
-                    edit_r,
-                    4.0 * s,
-                    theme.input_border_focus,
-                    theme.input_border_focus,
-                );
-                self.text.draw_editable_text(
-                    &mut vp,
-                    &rename.buffer,
-                    edit_r,
-                    FontFace::Regular,
-                    font_px,
-                    theme.text_primary,
-                    rename.selection_chars,
-                    theme.input_selection_bg,
-                    rename.cursor_char,
-                    theme.text_primary,
-                );
+                self.draw_inline_rename_field(&mut vp, edit_r, &rename.field, font_px, theme, s);
             } else {
                 self.text.draw_text_in_rect(
                     &mut vp,
@@ -961,7 +989,7 @@ impl FinderRenderer {
         }
 
         // Overlay Scrollbar
-        self.render_overlay_scrollbar(&mut vp, layout.scrollbar_thumb, ctrl.content_scroll.scrollbar_alpha, ctrl.hovered == FinderHitTarget::ScrollbarThumb, theme);
+        Self::draw_content_scrollbar(&mut vp, ctrl);
     }
 
     fn render_icon_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1025,18 +1053,33 @@ impl FinderRenderer {
             } else {
                 theme.text_primary
             };
-            self.text.draw_text_two_lines_centered(
-                &mut vp,
-                &entry.name,
-                cell.label_rect,
-                FontFace::Regular,
-                font_px,
-                txt_col,
-                pill_bg,
-            );
+            if let Some(rename) = model
+                .rename
+                .as_ref()
+                .filter(|r| r.target_path == entry.path)
+            {
+                let edit_h = (22.0 * s).round().max(font_px * 1.5);
+                let edit_r = RectF::new(
+                    cell.label_rect.x,
+                    cell.label_rect.y,
+                    cell.label_rect.width.max(72.0 * s),
+                    edit_h,
+                );
+                self.draw_inline_rename_field(&mut vp, edit_r, &rename.field, font_px, theme, s);
+            } else {
+                self.text.draw_text_two_lines_centered(
+                    &mut vp,
+                    &entry.name,
+                    cell.label_rect,
+                    FontFace::Regular,
+                    font_px,
+                    txt_col,
+                    pill_bg,
+                );
+            }
         }
 
-        self.render_overlay_scrollbar(&mut vp, layout.scrollbar_thumb, ctrl.content_scroll.scrollbar_alpha, ctrl.hovered == FinderHitTarget::ScrollbarThumb, theme);
+        Self::draw_content_scrollbar(&mut vp, ctrl);
     }
 
     fn render_miller_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1044,6 +1087,7 @@ impl FinderRenderer {
         let layout = &ctrl.layout;
         let model = &ctrl.model;
         let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
         let s = layout.scale;
         let tab = model.active_tab();
 
@@ -1127,7 +1171,28 @@ impl FinderRenderer {
                     } else {
                         theme.text_primary
                     };
-                    self.text.draw_text_in_rect(&mut col_canvas, &entry.name, text_rect, FontFace::Regular, font_px, txt_col);
+                    if let Some(rename) = model
+                        .rename
+                        .as_ref()
+                        .filter(|r| r.target_path == entry.path)
+                    {
+                        let edit_r = RectF::new(
+                            row_l.pill_rect.x + 3.0 * s,
+                            row_l.pill_rect.y + 1.0 * s,
+                            row_l.pill_rect.width - 6.0 * s,
+                            row_l.pill_rect.height - 2.0 * s,
+                        );
+                        self.draw_inline_rename_field(
+                            &mut col_canvas,
+                            edit_r,
+                            &rename.field,
+                            font_px,
+                            theme,
+                            s,
+                        );
+                    } else {
+                        self.text.draw_text_in_rect(&mut col_canvas, &entry.name, text_rect, FontFace::Regular, font_px, txt_col);
+                    }
 
                     if entry.is_dir {
                         let chev_rect = RectF::new(
@@ -1146,6 +1211,18 @@ impl FinderRenderer {
                     }
                 }
             }
+
+            // Overlay vertical scrollbar for this column
+            draw_overlay_scrollbar(
+                &mut col_canvas,
+                col_l.rect,
+                col.scroll.offset(),
+                (col_l.content_height - col_l.rect.height).max(0.0),
+                col.scroll.scrollbar_alpha,
+                ctrl.hovered == FinderHitTarget::MillerScrollbarThumb(col_l.col_idx),
+                &tokens,
+                s,
+            );
 
             // Right hairline separating Miller columns
             vp.fill_rect(
@@ -1221,6 +1298,18 @@ impl FinderRenderer {
                 y += row_step;
             }
         }
+
+        // Horizontal overlay scrollbar across all columns
+        draw_overlay_scrollbar_horizontal(
+            &mut vp,
+            layout.content_viewport,
+            ctrl.miller_scroll_x.offset(),
+            ctrl.miller_scroll_x.max_offset,
+            ctrl.miller_scroll_x.scrollbar_alpha,
+            false,
+            &tokens,
+            s,
+        );
     }
 
     fn render_preview_inspector(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1698,34 +1787,28 @@ impl FinderRenderer {
             tokens.search_rim,
             tokens.search_rim_low,
         );
-        let text_pad = (10.0 * s).round();
+        let text_pad = (4.0 * s).round();
         let inner_input = RectF::new(
             gtf_layout.input_rect.x + text_pad,
             gtf_layout.input_rect.y,
             (gtf_layout.input_rect.width - text_pad * 2.0).max(20.0),
             gtf_layout.input_rect.height,
         );
-        if gtf.buffer.is_empty() {
-            self.text.draw_text_in_rect(
-                canvas,
-                finder_strings().go_to_folder_placeholder,
-                inner_input,
-                FontFace::Regular,
-                (12.5 * s).round(),
-                theme.text_muted,
-            );
-        }
-        self.text.draw_editable_text(
+        let gtf_style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: (12.5 * s).round(),
+            text: theme.text_primary,
+            placeholder: theme.text_muted,
+            selection: theme.input_selection_bg,
+            caret: tokens.blue,
+        };
+        gtf.field.draw(
+            &mut self.text,
             canvas,
-            &gtf.buffer,
             inner_input,
-            FontFace::Regular,
-            (12.5 * s).round(),
-            theme.text_primary,
-            gtf.selection_chars,
-            theme.input_selection_bg,
-            gtf.cursor_char,
-            theme.text_primary,
+            &gtf_style,
+            true,
+            finder_strings().go_to_folder_placeholder,
         );
 
         // Primary "Go" button
@@ -1741,7 +1824,7 @@ impl FinderRenderer {
                 hovered: go_hovered,
                 pressed: go_pressed,
                 focused: false,
-                disabled: gtf.buffer.trim().is_empty(),
+                disabled: gtf.text().trim().is_empty(),
             },
             ctrl.model.appearance.glass,
             &tokens,
@@ -1852,37 +1935,33 @@ impl FinderRenderer {
         );
 
         // Mode segmented control (Replace Text | Add Text | Format)
-        let track_r = (8.0 * s).round();
-        canvas.fill_rounded_rect(br_layout.mode_track, track_r, tokens.search);
-        canvas.stroke_rounded_rect_specular(
-            br_layout.mode_track,
-            track_r,
-            tokens.search_rim,
-            tokens.search_rim_low,
-        );
-        for (mode, rect, label) in [
-            (BatchRenameMode::ReplaceText, br_layout.mode_replace_btn, t.batch_mode_replace),
-            (BatchRenameMode::AddText, br_layout.mode_add_btn, t.batch_mode_add),
-            (BatchRenameMode::Format, br_layout.mode_format_btn, t.batch_mode_format),
-        ] {
-            let active = br.mode == mode;
-            let hovered = ctrl.hovered == FinderHitTarget::BatchRenameMode(mode);
-            let seg_r = (6.0 * s).round();
-            if active {
-                canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
-                canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
-            } else if hovered {
-                canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
-            }
-            self.text.draw_text_centered(
-                canvas,
-                label,
-                rect,
-                if active { FontFace::Semibold } else { FontFace::Regular },
-                (12.0 * s).round(),
-                if active { theme.text_primary } else { theme.text_secondary },
-            );
-        }
+        let mode_segments = [
+            Segment {
+                rect: br_layout.mode_replace_btn,
+                label: t.batch_mode_replace,
+                selected: br.mode == BatchRenameMode::ReplaceText,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::ReplaceText),
+                focused: false,
+                dimmed: false,
+            },
+            Segment {
+                rect: br_layout.mode_add_btn,
+                label: t.batch_mode_add,
+                selected: br.mode == BatchRenameMode::AddText,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::AddText),
+                focused: false,
+                dimmed: false,
+            },
+            Segment {
+                rect: br_layout.mode_format_btn,
+                label: t.batch_mode_format,
+                selected: br.mode == BatchRenameMode::Format,
+                hovered: ctrl.hovered == FinderHitTarget::BatchRenameMode(BatchRenameMode::Format),
+                focused: false,
+                dimmed: false,
+            },
+        ];
+        draw_segmented(canvas, &mut self.text, br_layout.mode_track, &mode_segments, &tokens, s);
 
         // Primary label & input
         let primary_label = match br.mode {
@@ -1901,9 +1980,8 @@ impl FinderRenderer {
         self.draw_batch_text_input(
             canvas,
             br_layout.primary_input_rect,
-            &br.primary,
+            &br.primary_field,
             br.active_field == BatchRenameField::Primary,
-            br.cursor_char,
             theme,
             &tokens,
             s,
@@ -1928,9 +2006,8 @@ impl FinderRenderer {
             self.draw_batch_text_input(
                 canvas,
                 inp_r,
-                &br.secondary,
+                &br.secondary_field,
                 br.active_field == BatchRenameField::Secondary,
-                br.cursor_char,
                 theme,
                 &tokens,
                 s,
@@ -1940,30 +2017,25 @@ impl FinderRenderer {
             br_layout.pos_before_btn,
             br_layout.pos_after_btn,
         ) {
-            canvas.fill_rounded_rect(pt, track_r, tokens.search);
-            canvas.stroke_rounded_rect_specular(pt, track_r, tokens.search_rim, tokens.search_rim_low);
-            for (pos, rect, label) in [
-                (BatchRenamePosition::BeforeName, before_r, t.batch_before_name),
-                (BatchRenamePosition::AfterName, after_r, t.batch_after_name),
-            ] {
-                let active = br.position == pos;
-                let hovered = ctrl.hovered == FinderHitTarget::BatchRenamePosition(pos);
-                let seg_r = (6.0 * s).round();
-                if active {
-                    canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
-                    canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
-                } else if hovered {
-                    canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
-                }
-                self.text.draw_text_centered(
-                    canvas,
-                    label,
-                    rect,
-                    if active { FontFace::Semibold } else { FontFace::Regular },
-                    (12.0 * s).round(),
-                    if active { theme.text_primary } else { theme.text_secondary },
-                );
-            }
+            let pos_segments = [
+                Segment {
+                    rect: before_r,
+                    label: t.batch_before_name,
+                    selected: br.position == BatchRenamePosition::BeforeName,
+                    hovered: ctrl.hovered == FinderHitTarget::BatchRenamePosition(BatchRenamePosition::BeforeName),
+                    focused: false,
+                    dimmed: false,
+                },
+                Segment {
+                    rect: after_r,
+                    label: t.batch_after_name,
+                    selected: br.position == BatchRenamePosition::AfterName,
+                    hovered: ctrl.hovered == FinderHitTarget::BatchRenamePosition(BatchRenamePosition::AfterName),
+                    focused: false,
+                    dimmed: false,
+                },
+            ];
+            draw_segmented(canvas, &mut self.text, pt, &pos_segments, &tokens, s);
         }
 
         // Live Example Preview or validation warning
@@ -2037,9 +2109,8 @@ impl FinderRenderer {
         &mut self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
-        value: &str,
+        field: &TextField,
         focused: bool,
-        cursor_char: usize,
         theme: &finder_core::FinderTheme,
         tokens: &ThemeTokens,
         s: f32,
@@ -2050,31 +2121,46 @@ impl FinderRenderer {
             canvas.focus_ring(rect, r, with_alpha(tokens.blue, 0.78), s);
         }
         canvas.stroke_rounded_rect_specular(rect, r, tokens.search_rim, tokens.search_rim_low);
-        let pad = (9.0 * s).round();
+        let pad = (5.0 * s).round();
         let inner = RectF::new(rect.x + pad, rect.y, (rect.width - pad * 2.0).max(20.0), rect.height);
-        if focused {
-            self.text.draw_editable_text(
-                canvas,
-                value,
-                inner,
-                FontFace::Regular,
-                (12.5 * s).round(),
-                theme.text_primary,
-                None,
-                theme.input_selection_bg,
-                cursor_char,
-                theme.text_primary,
-            );
-        } else {
-            self.text.draw_text_in_rect(
-                canvas,
-                value,
-                inner,
-                FontFace::Regular,
-                (12.5 * s).round(),
-                theme.text_primary,
-            );
-        }
+        let style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: (12.5 * s).round(),
+            text: theme.text_primary,
+            placeholder: theme.text_muted,
+            selection: theme.input_selection_bg,
+            caret: tokens.blue,
+        };
+        field.draw(&mut self.text, canvas, inner, &style, focused, "");
+    }
+
+    /// Draws an inline rename editor backed by the shared `mako-ui` [`TextField`].
+    fn draw_inline_rename_field(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        field: &TextField,
+        font_px: f32,
+        theme: &finder_core::FinderTheme,
+        s: f32,
+    ) {
+        let r = (4.0 * s).round();
+        canvas.fill_rounded_rect(rect, r, theme.input_bg);
+        canvas.stroke_rounded_rect_specular(
+            rect,
+            r,
+            theme.input_border_focus,
+            theme.input_border_focus,
+        );
+        let style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: font_px,
+            text: theme.text_primary,
+            placeholder: theme.text_muted,
+            selection: theme.input_selection_bg,
+            caret: theme.input_border_focus,
+        };
+        field.draw(&mut self.text, canvas, rect, &style, true, "");
     }
 
     fn render_status_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -2331,89 +2417,31 @@ impl FinderRenderer {
         self.text.draw_text_centered(canvas, finder_strings().open_app, ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
 
         // Preview Body
+        let tokens = Self::tokens_for(&ctrl.model);
         let mut body = canvas.with_clip(ClipRect::from_rect_f(ql_layout.body_rect));
         match &ql.content {
             QuickLookContent::Loading => {
                 self.text.draw_text_centered(&mut body, finder_strings().loading_preview, ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             }
-            QuickLookContent::Image { bitmap, .. } | QuickLookContent::PdfPage { bitmap, .. } => {
-                let scale = (ql_layout.body_rect.width / bitmap.width.max(1) as f32)
-                    .min(ql_layout.body_rect.height / bitmap.height.max(1) as f32)
-                    .min(1.0);
-                let dw = (bitmap.width as f32 * scale).round();
-                let dh = (bitmap.height as f32 * scale).round();
-                let dst = RectF::new(
-                    (ql_layout.body_rect.center_x() - dw * 0.5).round(),
-                    (ql_layout.body_rect.center_y() - dh * 0.5).round(),
-                    dw,
-                    dh,
-                );
-                body.blit_bitmap(bitmap, dst, 1.0);
+            QuickLookContent::Image { bitmap, .. } => {
+                draw_media_preview(&mut body, bitmap, ql_layout.body_rect, false, 0.0, s);
+            }
+            QuickLookContent::PdfPage { bitmap, .. } => {
+                draw_media_preview(&mut body, bitmap, ql_layout.body_rect, true, 0.0, s);
             }
             QuickLookContent::Text { lines, truncated } => {
-                let line_h = (17.5 * s).round();
-                let font_px = (12.0 * s).round();
-                let first = (ql.scroll_y / line_h).floor().max(0.0) as usize;
-                let visible = (ql_layout.body_rect.height / line_h).ceil() as usize + 2;
-                let end = (first + visible).min(lines.len());
-                let dark = theme.mode == FinderThemeMode::Dark;
-                let palette = SyntaxPalette::for_theme(dark, theme.text_primary, theme.text_muted);
-                let highlight = supports_highlighting(&ql.entry.extension);
-                let gutter_w = (42.0 * s).round();
-                let code_x = ql_layout.body_rect.x + gutter_w + (8.0 * s).round();
-                let code_w = (ql_layout.body_rect.right() - code_x - 8.0 * s).max(20.0);
-
-                // Subtle vertical gutter hairline
-                body.fill_rect(
-                    RectF::new(
-                        ql_layout.body_rect.x + gutter_w,
-                        ql_layout.body_rect.y,
-                        1.0,
-                        ql_layout.body_rect.height,
-                    ),
-                    theme.divider_hairline,
+                draw_text_preview(
+                    &mut body,
+                    &mut self.text,
+                    ql_layout.body_rect,
+                    lines,
+                    &ql.entry.extension,
+                    *truncated,
+                    ql.scroll_y,
+                    0.85,
+                    &tokens,
+                    s,
                 );
-
-                for (i, line) in lines.iter().enumerate().take(end).skip(first) {
-                    let y = ql_layout.body_rect.y + (i as f32) * line_h - ql.scroll_y;
-                    let num_str = format!("{}", i + 1);
-                    let num_r = RectF::new(ql_layout.body_rect.x, y, gutter_w - 8.0 * s, line_h);
-                    self.text.draw_text_right(
-                        &mut body,
-                        &num_str,
-                        num_r,
-                        FontFace::Mono,
-                        (10.5 * s).round(),
-                        palette.line_number,
-                    );
-                    if highlight {
-                        let mut x = code_x;
-                        let max_x = code_x + code_w;
-                        for (tok, kind) in tokenize_line(line, &ql.entry.extension) {
-                            if x >= max_x {
-                                break;
-                            }
-                            let tw = self.text.measure_width(tok, FontFace::Mono, font_px);
-                            let lr = RectF::new(x, y, (max_x - x).max(1.0), line_h);
-                            self.text.draw_text_in_rect(
-                                &mut body,
-                                tok,
-                                lr,
-                                FontFace::Mono,
-                                font_px,
-                                palette.color(kind),
-                            );
-                            x += tw;
-                        }
-                    } else {
-                        let lr = RectF::new(code_x, y, code_w, line_h);
-                        self.text.draw_text_in_rect(&mut body, line, lr, FontFace::Mono, font_px, theme.text_primary);
-                    }
-                }
-                if *truncated {
-                    let note_r = RectF::new(ql_layout.body_rect.x, ql_layout.body_rect.bottom() - 20.0 * s, ql_layout.body_rect.width, 18.0 * s);
-                    self.text.draw_text_centered(&mut body, finder_strings().preview_truncated, note_r, FontFace::Regular, (11.0 * s).round(), theme.text_muted);
-                }
             }
             QuickLookContent::FolderSummary { item_count } => {
                 let sz = (96.0 * s).round() as u32;
@@ -2577,27 +2605,19 @@ impl FinderRenderer {
         self.text.draw_text_centered(canvas, &label, rect, FontFace::Semibold, (12.0 * s).round(), theme.text_primary);
     }
 
-    fn render_overlay_scrollbar(
-        &self,
-        canvas: &mut Canvas<'_>,
-        thumb: Option<RectF>,
-        alpha: f32,
-        hovered: bool,
-        theme: &finder_core::FinderTheme,
-    ) {
-        let Some(rect) = thumb else {
-            return;
-        };
-        let eff_alpha = if hovered { 1.0 } else { alpha.max(0.28) };
-        let base = if hovered {
-            theme.scrollbar_thumb_hover
-        } else {
-            theme.scrollbar_thumb
-        };
-        let base_a = ((base >> 24) & 0xFF) as f32;
-        let a = ((base_a * eff_alpha).round() as u32).min(255);
-        let col = (a << 24) | (base & 0x00FF_FFFF);
-        canvas.fill_rounded_rect(rect, rect.width * 0.5, col);
+    /// List / Icon view vertical overlay scrollbar (same geometry the layout hit-tests).
+    fn draw_content_scrollbar(canvas: &mut Canvas<'_>, ctrl: &FinderController) {
+        let layout = &ctrl.layout;
+        draw_overlay_scrollbar(
+            canvas,
+            layout.content_viewport,
+            ctrl.content_scroll.offset(),
+            ctrl.content_scroll.max_offset,
+            ctrl.content_scroll.scrollbar_alpha,
+            ctrl.hovered == FinderHitTarget::ScrollbarThumb,
+            &Self::tokens_for(&ctrl.model),
+            layout.scale,
+        );
     }
 
     fn draw_toolbar_icon(
@@ -2608,7 +2628,7 @@ impl FinderRenderer {
         size: u32,
         argb: u32,
     ) {
-        let mask = self.icons.toolbar_mask(kind, size);
+        let mask = self.toolbar_icons.mask(kind, size);
         let mask_side = mask.len().isqrt();
         let x = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
         let y = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
@@ -2668,6 +2688,7 @@ fn push_clip_rect(out: &mut Vec<ScreenRect>, clip: ClipRect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use finder_core::FinderThemeMode;
     use finder_core::{FinderConfig, FinderModel, SortOrder, TagStore};
     use shell_ports::FsEntryRaw;
     use std::path::PathBuf;

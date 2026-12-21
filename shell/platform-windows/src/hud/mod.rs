@@ -31,14 +31,14 @@ use windows::Win32::System::Power::{
     HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
     UnregisterPowerSettingNotification,
 };
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW,
     REGISTER_NOTIFICATION_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
-    WDA_NONE, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
+    SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
     WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -54,7 +54,6 @@ use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
-use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::MediaWatcher;
 use crate::tracker::ComStaGuard;
 use crate::{primary_monitor_metrics, system_ui_language};
@@ -429,45 +428,28 @@ impl HudWindow {
             .ok()?
         };
         // Keep WDA_NONE so screen capture sees the HUD and `dwm_capture` never regresses.
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        crate::glass_popup::configure_capture_visible(hwnd);
 
-        let shader_glass = dcomp
-            .zip(capture)
-            .filter(|(_, cap)| cap.uses_dwm_visual() && set_excluded_from_live_preview(hwnd, true))
-            .and_then(|(ctx, cap)| match MenuShader::new(ctx, hwnd, r, Some(cap)) {
-                Ok(shader) => {
-                    if let Some(ready) = shader.waitable_handle() {
-                        let _ = unsafe { WaitForSingleObject(ready, 100) };
-                    }
-                    Some(HudGlass::Shader(Box::new(shader)))
-                }
-                Err(_) => {
-                    set_excluded_from_live_preview(hwnd, false);
-                    None
-                }
-            });
+        let shader_glass =
+            crate::glass_popup::try_create_dwm_shader(dcomp, hwnd, r, capture, "hud")
+                .map(HudGlass::Shader);
 
         let glass = shader_glass.or_else(|| {
-            let ctx = dcomp?;
-            let dxgi = ctx.dxgi_device().ok()?;
             let theme = &look.theme;
             let tint = if theme.mode.is_dark() {
                 [0.105, 0.112, 0.132, 0.52]
             } else {
                 [0.97, 0.982, 0.996, 0.62]
             };
-            let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, tint);
-            HostBackdrop::new_menu(
+            crate::glass_popup::create_plain_glass_backdrop(
+                dcomp,
                 hwnd,
                 r,
-                &dxgi,
-                theme.mode,
+                theme,
                 tint,
-                theme.glass.blurred(theme.mode, HUD_PLAIN_BLUR),
-                theme.glass.saturation_boost,
-                tone_curve,
+                HUD_PLAIN_BLUR,
+                "hud",
             )
-            .ok()
             .map(|backdrop| HudGlass::Plain(Box::new(backdrop)))
         });
 
@@ -547,7 +529,12 @@ impl HudWindow {
             HudGlass::Plain(_) => GlassText::of_theme(&look.theme),
         };
         let dark = text.light;
-        let accent = xrgb_to_rgb(look.appearance.accent.rgb());
+        let accent_argb = if look.appearance.accent == shell_core::AccentColor::Multicolor {
+            if dark { 0xFF_0A84FF } else { 0xFF_007AFF }
+        } else {
+            look.appearance.accent.rgb()
+        };
+        let accent = xrgb_to_rgb(accent_argb);
         match state.kind() {
             SystemHudKind::MediaTrack => paint_media_hud_overlay(
                 &mut self.overlay,

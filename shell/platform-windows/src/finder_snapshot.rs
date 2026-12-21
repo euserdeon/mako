@@ -90,7 +90,7 @@ fn finder_snapshot() {
             // Go to Folder sheet with live suggestions
             let mut m_go = model(ViewMode::List, files(), mode);
             let mut gtf = GoToFolderState::new(r"C:\Users\Someone\Do");
-            gtf.selection_chars = None;
+            gtf.field.move_to(gtf.field.len(), false);
             gtf.set_suggestions(vec![
                 PathBuf::from(r"C:\Users\Someone\Documents"),
                 PathBuf::from(r"C:\Users\Someone\Downloads"),
@@ -106,8 +106,8 @@ fn finder_snapshot() {
             let sel = m_br.active_tab().selected_entries();
             let mut br = BatchRenameState::from_entries(&sel).unwrap();
             br.set_mode(BatchRenameMode::Format);
-            br.primary = "Projeto Mako".to_string();
-            br.secondary = "1".to_string();
+            br.primary_field.set_text("Projeto Mako");
+            br.secondary_field.set_text("1");
             m_br.batch_rename = Some(br);
             let ctrl_br = FinderController::new(m_br, w2 as f32, h2 as f32, 2.0);
             write_snap(&mut renderer, &ctrl_br, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-batch-rename-{theme_name}-2x.png")));

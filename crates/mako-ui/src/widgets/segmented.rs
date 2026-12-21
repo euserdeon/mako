@@ -204,7 +204,17 @@ impl<K: Copy + PartialEq> PillGlide<K> {
             now.duration_since(last).as_secs_f32().min(0.05)
         });
         self.last_step = Some(now);
-        let mut left = dt;
+        self.step_dt(dt)
+    }
+
+    /// Advances springs by an explicit `dt` seconds; returns `true` while moving and settles to 0% idle.
+    pub fn step_dt(&mut self, dt: f32) -> bool {
+        if self.reduced_motion || !self.moving {
+            self.moving = false;
+            self.last_step = None;
+            return false;
+        }
+        let mut left = dt.clamp(0.0, 0.05);
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
             let (center, width) = self.target;

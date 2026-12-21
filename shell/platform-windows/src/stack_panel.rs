@@ -6,17 +6,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use shell_core::i18n::fill;
+use shell_core::i18n::{fill, finder_strings, with_language};
 use shell_core::{
     EffectiveStackView, IconBitmap, Language, PinnedStack, ScreenRect, StackEntry, StackNavState,
     StackViewMode, format_stack_file_size, ui_strings,
 };
+use shell_ui::{GlassMenuEntry, GlassMenuIcon};
 use tidal_glass::math::{Spring1D, SpringParams};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
+use crate::finder_fs::reveal_path_in_explorer;
 use crate::icons::{extract_path_icon_bitmap, generate_mako_folder_icon};
 use crate::stack_fs::list_stack_directory;
 use crate::tracker::ComStaGuard;
@@ -24,7 +26,7 @@ use crate::tracker::ComStaGuard;
 use super::{
     AnchorPlacement, ContentDirty, DockTheme, FontRole, GlassBackdropContext,
     GlassPanelController, GlassTile, PanelAction, PanelCanvas, PanelOutcome, PanelWake, TextAlign,
-    UiRect, run_glass_panel,
+    UiRect, copy_text_to_clipboard, menu_item, run_glass_panel,
 };
 
 /// Viscous Liquid Glass open/close spring (`ζ ≈ 0.86`, crisp settle with zero Jell-O bounce).
@@ -56,6 +58,21 @@ const LIST_ROW_H_DIP: f32 = 34.0;
 const LIST_MAX_VISIBLE_ROWS: usize = 9;
 
 const FAN_ROW_H_DIP: f32 = 42.0;
+
+const CTX_OPEN: u32 = 1;
+const CTX_OPEN_IN_FINDER: u32 = 2;
+const CTX_COPY_PATH: u32 = 3;
+const CTX_REVEAL_EXPLORER: u32 = 4;
+const CTX_REMOVE_STACK: u32 = 5;
+
+enum StackContextTarget {
+    Item {
+        idx: usize,
+        path: String,
+        is_dir: bool,
+    },
+    Background,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackControl {
@@ -142,6 +159,7 @@ pub(crate) struct StackPanel<'a> {
     pressed: Option<StackControl>,
     focused: Option<StackControl>,
     keyboard_focus_visible: bool,
+    context_target: Option<StackContextTarget>,
 
     // Liquid Glass morph & gliding lens springs.
     morph: Spring1D,
@@ -199,6 +217,7 @@ impl<'a> StackPanel<'a> {
             pressed: None,
             focused: None,
             keyboard_focus_visible: false,
+            context_target: None,
             morph: Spring1D::new(1.0),
             closing: false,
             lens_x: Spring1D::new(0.0),
@@ -796,24 +815,7 @@ impl<'a> StackPanel<'a> {
     }
 
     fn draw_scrollbar(&self, c: &mut PanelCanvas<'_>, area: UiRect) {
-        let max_scroll = self.max_scroll_px();
-        if max_scroll <= 1.0 {
-            return;
-        }
-        let s = self.scale;
-        let track_h = (area.h - 8.0 * s).max(20.0);
-        let total_h = area.h + max_scroll;
-        let thumb_h = ((area.h / total_h) * track_h).clamp(24.0 * s, track_h);
-        let t = (self.scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = area.y + 4.0 * s + t * (track_h - thumb_h);
-        let thumb_w = 3.5 * s;
-        let thumb_x = area.right() - thumb_w - 1.0 * s;
-        c.fill_rounded_rect(
-            UiRect::new(thumb_x, thumb_y, thumb_w, thumb_h),
-            thumb_w * 0.5,
-            c.hover_rgb(),
-            if c.dark { 0.34 } else { 0.24 },
-        );
+        c.draw_overlay_scrollbar(area, self.scroll_y, self.max_scroll_px(), 0.90);
     }
 
     fn draw_gliding_lens(&self, c: &mut PanelCanvas<'_>) {
@@ -1239,12 +1241,91 @@ impl GlassPanelController for StackPanel<'_> {
     }
 
     fn on_right_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        if let Some(StackControl::Item(_)) = self.hit_control(lx, ly) {
-            return PanelAction::Close(PanelOutcome::OpenFinderFolder(
-                self.nav.current_path().to_string(),
-            ));
+        let f = with_language(self.lang, finder_strings);
+        let u = ui_strings(self.lang);
+        if let Some(StackControl::Item(idx)) = self.hit_control(lx, ly)
+            && let Some(entry) = self.entries.get(idx)
+        {
+            self.context_target = Some(StackContextTarget::Item {
+                idx,
+                path: entry.path.clone(),
+                is_dir: entry.is_dir,
+            });
+            return PanelAction::ContextMenu {
+                x: lx,
+                y: ly,
+                entries: vec![
+                    menu_item(CTX_OPEN, f.open, GlassMenuIcon::Open, false),
+                    menu_item(
+                        CTX_OPEN_IN_FINDER,
+                        u.stack_open_in_finder,
+                        GlassMenuIcon::Folder,
+                        false,
+                    ),
+                    GlassMenuEntry::Separator,
+                    menu_item(CTX_COPY_PATH, f.copy_path, GlassMenuIcon::Copy, false),
+                    menu_item(
+                        CTX_REVEAL_EXPLORER,
+                        f.reveal_in_explorer,
+                        GlassMenuIcon::Reveal,
+                        false,
+                    ),
+                ],
+            };
         }
-        PanelAction::None
+        self.context_target = Some(StackContextTarget::Background);
+        PanelAction::ContextMenu {
+            x: lx,
+            y: ly,
+            entries: vec![
+                menu_item(
+                    CTX_OPEN_IN_FINDER,
+                    u.stack_open_in_finder,
+                    GlassMenuIcon::Folder,
+                    false,
+                ),
+                GlassMenuEntry::Separator,
+                menu_item(
+                    CTX_REMOVE_STACK,
+                    u.stack_remove_from_dock,
+                    GlassMenuIcon::Unpin,
+                    true,
+                ),
+            ],
+        }
+    }
+
+    fn on_context_menu(&mut self, id: u32) -> PanelAction {
+        let Some(target) = self.context_target.take() else {
+            return PanelAction::None;
+        };
+        match (target, id) {
+            (StackContextTarget::Item { idx, .. }, CTX_OPEN) => {
+                self.activate_control(StackControl::Item(idx))
+            }
+            (StackContextTarget::Item { path, is_dir: true, .. }, CTX_OPEN_IN_FINDER) => {
+                PanelAction::Close(PanelOutcome::OpenFinderFolder(path))
+            }
+            (StackContextTarget::Item { is_dir: false, .. } | StackContextTarget::Background, CTX_OPEN_IN_FINDER) => {
+                PanelAction::Close(PanelOutcome::OpenFinderFolder(
+                    self.nav.current_path().to_string(),
+                ))
+            }
+            (StackContextTarget::Item { path, .. }, CTX_COPY_PATH) => {
+                if !cfg!(test) {
+                    copy_text_to_clipboard(&path);
+                }
+                PanelAction::None
+            }
+            (StackContextTarget::Item { path, .. }, CTX_REVEAL_EXPLORER) => {
+                reveal_path_in_explorer(Path::new(&path));
+                PanelAction::Close(PanelOutcome::Closed)
+            }
+            (StackContextTarget::Background, CTX_REMOVE_STACK) => {
+                PanelAction::Close(PanelOutcome::RemoveStack(self.stack.id.clone()))
+            }
+            _ => PanelAction::None,
+        }
     }
 
     fn on_wheel(&mut self, delta_lines: f32) -> bool {
@@ -1646,5 +1727,75 @@ mod tests {
         let (back, fwd, _, _, _) = panel.header_controls_px();
         assert!(matches!(panel.on_click(back.cx(), back.cy()), PanelAction::None));
         assert!(matches!(panel.on_click(fwd.cx(), fwd.cy()), PanelAction::None));
+    }
+
+    #[test]
+    fn stack_panel_right_click_opens_context_menu_and_dispatches_actions() {
+        let mut stack = PinnedStack::from_folder_path(r"C:\Dl").unwrap();
+        stack.view_mode = StackViewMode::Grid;
+        let mut panel = StackPanel::from_listing(
+            stack,
+            true,
+            sample_entries(6),
+            Language::EnUs,
+            1.0,
+            None,
+        );
+
+        let file_r = panel.item_rect_px(1).unwrap();
+        match panel.on_right_click(file_r.cx(), file_r.cy()) {
+            PanelAction::ContextMenu { entries, .. } => {
+                let ids: Vec<u32> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        GlassMenuEntry::Item { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ids, vec![CTX_OPEN, CTX_OPEN_IN_FINDER, CTX_COPY_PATH, CTX_REVEAL_EXPLORER]);
+            }
+            _ => panic!("right-clicking a stack item must open a context menu"),
+        }
+        assert!(matches!(
+            panel.on_context_menu(CTX_OPEN),
+            PanelAction::Close(PanelOutcome::LaunchApp(ref p)) if p.ends_with("Document_1.pdf")
+        ));
+
+        // Copy Path keeps the stack popover open.
+        assert!(matches!(
+            panel.on_right_click(file_r.cx(), file_r.cy()),
+            PanelAction::ContextMenu { .. }
+        ));
+        assert!(matches!(panel.on_context_menu(CTX_COPY_PATH), PanelAction::None));
+
+        // Right-clicking a folder item and choosing Open in Finder targets that subfolder.
+        let dir_r = panel.item_rect_px(0).unwrap();
+        assert!(matches!(
+            panel.on_right_click(dir_r.cx(), dir_r.cy()),
+            PanelAction::ContextMenu { .. }
+        ));
+        assert!(matches!(
+            panel.on_context_menu(CTX_OPEN_IN_FINDER),
+            PanelAction::Close(PanelOutcome::OpenFinderFolder(ref p)) if p.ends_with("Subfolder")
+        ));
+
+        // Right-clicking empty background offers Open in Finder & Remove from Dock.
+        match panel.on_right_click(2.0, 2.0) {
+            PanelAction::ContextMenu { entries, .. } => {
+                let ids: Vec<u32> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        GlassMenuEntry::Item { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ids, vec![CTX_OPEN_IN_FINDER, CTX_REMOVE_STACK]);
+            }
+            _ => panic!("right-clicking background must offer stack actions"),
+        }
+        assert!(matches!(
+            panel.on_context_menu(CTX_REMOVE_STACK),
+            PanelAction::Close(PanelOutcome::RemoveStack(_))
+        ));
     }
 }
