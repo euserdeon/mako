@@ -2558,7 +2558,10 @@ fn finish_cache_refresh_now(
     };
     let device = renderer.dcomp().device().clone();
     let context = renderer.dcomp().immediate_context().clone();
-    if let Ok(tex) = copy_window_frame_to_gpu(&device, &context, raw, &frame, win_rc, ext_rc) {
+    let copied = copy_window_frame_to_gpu(&device, &context, raw, &frame, win_rc, ext_rc);
+    // Close the WGC frame before `swap_remove` tears down its session/pool.
+    let _ = frame.Close();
+    if let Ok(tex) = copied {
         let now = Instant::now();
         cache.insert(
             raw,
@@ -3825,9 +3828,10 @@ fn poll_in_flight_captures(
             } => {
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
-                        if let Ok(tex) =
-                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
-                        {
+                        let copied =
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc);
+                        let _ = frame.Close();
+                        if let Ok(tex) = copied {
                             cache.insert(
                                 *hwnd,
                                 CachedSnapshot {
@@ -3853,8 +3857,10 @@ fn poll_in_flight_captures(
             }
             CapturePurpose::ActivateLive { hwnd, win_rc, ext_rc } => {
                 // Only the newest frame counts, and only once the window is in front.
-                if let Some(session) = &cap.win_session {
-                    let _ = session.take_settled_frame(Duration::MAX);
+                if let Some(session) = &cap.win_session
+                    && let Some(frame) = session.take_settled_frame(Duration::MAX)
+                {
+                    let _ = frame.Close();
                 }
                 match renderer.activation_confirmed(*hwnd) {
                     None => done = true,
@@ -3939,6 +3945,7 @@ fn poll_in_flight_captures(
                         let fresh =
                             copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                                 .ok();
+                        let _ = frame.Close();
                         let (tex_opt, is_fresh) = match fresh {
                             Some(t) => (Some(t), true),
                             None => (cache.peek(*hwnd).map(|s| s.texture.clone()), false),
@@ -4011,9 +4018,10 @@ fn poll_in_flight_captures(
             } => {
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
-                        if let Ok(tex) =
-                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
-                        {
+                        let copied =
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc);
+                        let _ = frame.Close();
+                        if let Ok(tex) = copied {
                             cache.insert(
                                 *hwnd,
                                 CachedSnapshot {
@@ -4057,10 +4065,11 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session
                     && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
-                    if let Some(bc) = backdrop_cap.as_mut()
-                        && let Some(btex) =
-                            bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
-                    {
+                    let btex = backdrop_cap.as_mut().and_then(|bc| {
+                        bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
+                    });
+                    let _ = frame.Close();
+                    if let Some(btex) = btex {
                         deferred_open.push((*hwnd, *ext_rc, *monitor_bounds, btex, *shown_at));
                         becomes = Some(CapturePurpose::OpenLiveBackdrop {
                             hwnd: *hwnd,
@@ -4085,11 +4094,14 @@ fn poll_in_flight_captures(
                     done = true;
                 } else if let Some(session) = &cap.win_session
                     && let Some(frame) = session.try_take_frame()
-                    && let Some(bc) = backdrop_cap.as_mut()
-                    && let Some(btex) =
-                        bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
                 {
-                    renderer.set_backdrop_for(*hwnd, AnimKind::ScaleOpen, btex);
+                    let btex = backdrop_cap.as_mut().and_then(|bc| {
+                        bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
+                    });
+                    let _ = frame.Close();
+                    if let Some(btex) = btex {
+                        renderer.set_backdrop_for(*hwnd, AnimKind::ScaleOpen, btex);
+                    }
                 }
             }
         }
