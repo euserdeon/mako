@@ -10,6 +10,7 @@
 mod attachments;
 mod browser;
 mod db;
+mod drawing_canvas;
 mod format_popover;
 mod glyphs;
 mod layout;
@@ -33,10 +34,11 @@ use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
 use notes_core::{
-    BlockKind, DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget,
-    MatchMode, MathLineResult, MathMode, Note, NoteId, NotesPreferences, PageHistory,
-    ParagraphKind, SearchQuery, SearchQuickFilter, SidebarSelection, SmartFolder, SmartFolderId,
-    SortBy, SortDirection, SystemView, ViewMode, doc_to_markdown, evaluate_note_math, find_in_doc,
+    BlockKind, DateBucket, DocPos, DocSelection, DrawingShape, DrawingTool, EditorState, Folder,
+    FolderId, LinkTarget, MatchMode, MathLineResult, MathMode, Note, NoteId, NotesPreferences,
+    PageHistory, ParagraphKind, STROKE_WIDTH_PRESETS, SearchQuery, SearchQuickFilter, ShapeKind,
+    SidebarSelection, SmartFolder, SmartFolderId, SortBy, SortDirection, Stroke, StrokeId,
+    StrokePoint, SystemView, ViewMode, doc_to_markdown, evaluate_note_math, find_in_doc,
     find_note_link_trigger, group_notes, matches_smart_folder, replace_tag_in_note, search_notes,
 };
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
@@ -68,6 +70,10 @@ use crate::system_ui_language;
 use self::attachments::ATTACHMENTS_DIR;
 use self::browser::{AttachmentTab, BrowserEntry, BrowserLayout, collect_browser_entries};
 use self::db::{DB_FILE, NotesDb};
+use self::drawing_canvas::{
+    ColorPopoverLayout, MARKUP_COLORS, MarkupBarHit, MarkupBarLayout, MarkupMode,
+    MarkupPopoverLayout, default_signature_strokes, rasterize_drawing, rasterize_thumbnail,
+};
 use self::format_popover::{FormatAction, FormatPopoverLayout};
 use self::layout::{
     Hit, LIST_MAX_DIP, LIST_MIN_DIP, Layout, LayoutInput, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP,
@@ -356,6 +362,9 @@ enum MenuAction {
     TableDeleteCol(usize, usize),
     TableConvertToText(usize),
     SetMathMode(MathMode),
+    ShapePick(ShapeKind),
+    MarkupClear,
+    MarkupSaveSignature,
 }
 
 #[derive(Clone, Debug)]
@@ -429,6 +438,36 @@ pub(super) struct NotesApp {
     browser_layout: Option<BrowserLayout>,
     pending_attach_dialog: bool,
     completed_attach_path: Rc<Cell<Option<Option<PathBuf>>>>,
+    // Bloco 8 Markup / Drawing state.
+    pub(in crate::notes) markup_active: bool,
+    pub(in crate::notes) markup_block_idx: Option<usize>,
+    pub(in crate::notes) markup_mode: MarkupMode,
+    pub(in crate::notes) markup_color: u32,
+    pub(in crate::notes) markup_width_idx: usize,
+    pub(in crate::notes) markup_popover_open: bool,
+    pub(in crate::notes) markup_popover_spring: DampedSpring,
+    pub(in crate::notes) markup_bar_layout: Option<MarkupBarLayout>,
+    markup_bar_hover: Option<MarkupBarHit>,
+    markup_bar_press: Option<MarkupBarHit>,
+    pub(in crate::notes) markup_popover_layout: Option<MarkupPopoverLayout>,
+    markup_popover_hover_tool: Option<DrawingTool>,
+    markup_popover_hover_width: Option<usize>,
+    markup_color_popover_open: bool,
+    markup_color_popover_layout: Option<ColorPopoverLayout>,
+    drawing_bitmaps: HashMap<u64, IconBitmap>,
+    drawing_bitmap_meta: HashMap<u64, (u64, bool)>,
+    drawing_rev: u64,
+    note_thumbs: HashMap<NoteId, IconBitmap>,
+    note_thumb_meta: HashMap<NoteId, (usize, u64, bool)>,
+    active_stroke: Option<Stroke>,
+    stroke_started_at: Option<Instant>,
+    active_shape: Option<DrawingShape>,
+    lasso_poly: Vec<(f32, f32)>,
+    lasso_dragging: bool,
+    lasso_move_last: Option<(f32, f32)>,
+    selected_stroke_ids: Vec<StrokeId>,
+    saved_signature: Vec<Stroke>,
+    markup_pointer_active: bool,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -590,6 +629,35 @@ impl NotesApp {
             browser_layout: None,
             pending_attach_dialog: false,
             completed_attach_path: Rc::new(Cell::new(None)),
+            markup_active: false,
+            markup_block_idx: None,
+            markup_mode: MarkupMode::Tool(DrawingTool::Monoline),
+            markup_color: MARKUP_COLORS[0],
+            markup_width_idx: 1,
+            markup_popover_open: false,
+            markup_popover_spring: DampedSpring::new(0.0, SpringSpec::CONTROL_POP),
+            markup_bar_layout: None,
+            markup_bar_hover: None,
+            markup_bar_press: None,
+            markup_popover_layout: None,
+            markup_popover_hover_tool: None,
+            markup_popover_hover_width: None,
+            markup_color_popover_open: false,
+            markup_color_popover_layout: None,
+            drawing_bitmaps: HashMap::new(),
+            drawing_bitmap_meta: HashMap::new(),
+            drawing_rev: 1,
+            note_thumbs: HashMap::new(),
+            note_thumb_meta: HashMap::new(),
+            active_stroke: None,
+            stroke_started_at: None,
+            active_shape: None,
+            lasso_poly: Vec::new(),
+            lasso_dragging: false,
+            lasso_move_last: None,
+            selected_stroke_ids: Vec::new(),
+            saved_signature: Vec::new(),
+            markup_pointer_active: false,
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -678,6 +746,8 @@ impl NotesApp {
         app.editor_scroller.set_reduced_motion(appearance.reduce_motion);
         app.sidebar_scroller.set_reduced_motion(appearance.reduce_motion);
         app.sidebar_phys.set_reduced_motion(appearance.reduce_motion);
+        app.format_popover_spring.set_target(0.0);
+        app.markup_popover_spring.snap(0.0);
         app
     }
 
@@ -1118,7 +1188,242 @@ impl NotesApp {
             self.browser_layout = None;
         }
         self.ensure_thumbs_loaded();
+        self.ensure_drawing_caches();
         self.rebuild_doc_layout();
+        self.rebuild_markup_layouts();
+    }
+
+    fn rebuild_markup_layouts(&mut self) {
+        if self.markup_active
+            && self.selected_note.is_some()
+            && self.active_sidebar != SidebarSelection::System(SystemView::AttachmentsBrowser)
+        {
+            let pane = RectF::new(
+                self.layout.editor_rect.x,
+                0.0,
+                self.layout.editor_rect.width,
+                self.height as f32,
+            );
+            let bar = MarkupBarLayout::compute(pane, self.scale);
+            self.markup_popover_layout = Some(MarkupPopoverLayout::compute(bar.tool_btn, self.scale));
+            self.markup_color_popover_layout = self
+                .markup_color_popover_open
+                .then(|| ColorPopoverLayout::compute(bar.color_btn, self.scale));
+            self.markup_bar_layout = Some(bar);
+        } else {
+            self.markup_bar_layout = None;
+            self.markup_popover_layout = None;
+            self.markup_color_popover_layout = None;
+        }
+    }
+
+    fn ensure_drawing_caches(&mut self) {
+        let dark = self.is_dark();
+        let rev = self.drawing_rev;
+        if self.selected_note.is_some() {
+            for block in &self.editor.doc.blocks {
+                if let BlockKind::Drawing(d) = &block.kind {
+                    let fresh = self
+                        .drawing_bitmap_meta
+                        .get(&block.id)
+                        .is_some_and(|&(r, dk)| r == rev && dk == dark);
+                    if !fresh {
+                        let out_w = (d.width * self.scale).round().clamp(64.0, 1400.0) as u32;
+                        let out_h = (d.height * self.scale).round().clamp(48.0, 900.0) as u32;
+                        let bmp = rasterize_drawing(d, out_w, out_h, dark);
+                        self.drawing_bitmaps.insert(block.id, bmp);
+                        self.drawing_bitmap_meta.insert(block.id, (rev, dark));
+                    }
+                }
+            }
+        }
+        // Cache list-card thumbnails for non-locked notes containing drawings (ref. 4).
+        let side = (44.0 * self.scale).round().clamp(32.0, 128.0) as u32;
+        for note in &self.notes {
+            if note.locked || note.is_deleted() {
+                continue;
+            }
+            let Some(d) = note.doc.blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Drawing(d) if !d.is_empty() => Some(d),
+                _ => None,
+            }) else {
+                self.note_thumbs.remove(&note.id);
+                self.note_thumb_meta.remove(&note.id);
+                continue;
+            };
+            let count = d.strokes.len() + d.shapes.len() + d.text_boxes.len();
+            let fresh = self
+                .note_thumb_meta
+                .get(&note.id)
+                .is_some_and(|&(c, r, dk)| c == count && r == rev && dk == dark);
+            if !fresh {
+                let bmp = rasterize_thumbnail(d, side, dark);
+                self.note_thumbs.insert(note.id, bmp);
+                self.note_thumb_meta.insert(note.id, (count, rev, dark));
+            }
+        }
+    }
+
+    fn toggle_markup_mode(&mut self) {
+        if self.selected_note.is_none() {
+            return;
+        }
+        if self.markup_active {
+            self.exit_markup_mode();
+            return;
+        }
+        let existing_idx = self
+            .editor
+            .doc
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b.kind, BlockKind::Drawing(_)));
+        let idx = if let Some(bi) = existing_idx {
+            bi
+        } else {
+            self.editor.insert_drawing(560.0, 260.0);
+            self.drawing_rev = self.drawing_rev.wrapping_add(1);
+            self.schedule_autosave();
+            self.editor
+                .doc
+                .blocks
+                .iter()
+                .rposition(|b| matches!(b.kind, BlockKind::Drawing(_)))
+                .unwrap_or(0)
+        };
+        self.markup_active = true;
+        self.markup_block_idx = Some(idx);
+        self.markup_color_popover_open = false;
+        self.active_table_cell = None;
+        self.set_format_popover_open(false);
+        self.selected_stroke_ids.clear();
+        self.rebuild_markup_layouts();
+        self.damage = Damage::FULL;
+    }
+
+    fn exit_markup_mode(&mut self) {
+        self.markup_active = false;
+        self.markup_block_idx = None;
+        self.set_markup_popover_open(false);
+        self.markup_color_popover_open = false;
+        self.active_stroke = None;
+        self.active_shape = None;
+        self.lasso_poly.clear();
+        self.selected_stroke_ids.clear();
+        self.markup_pointer_active = false;
+        self.rebuild_markup_layouts();
+        self.damage = Damage::FULL;
+    }
+
+    pub(super) fn set_markup_popover_open(&mut self, open: bool) {
+        self.markup_popover_open = open;
+        self.markup_popover_hover_tool = None;
+        self.markup_popover_hover_width = None;
+        if open {
+            self.markup_color_popover_open = false;
+        }
+        let target = if open { 1.0 } else { 0.0 };
+        if self.appearance.reduce_motion || system_prefers_reduced_motion() {
+            self.markup_popover_spring.snap(target);
+        } else {
+            self.markup_popover_spring.set_target(target);
+            self.last_motion_at = Some(Instant::now());
+        }
+        self.rebuild_markup_layouts();
+        self.damage = Damage::FULL;
+    }
+
+    fn drawing_block_rect(&self, block_idx: usize) -> Option<(RectF, f32, f32)> {
+        let bv = self
+            .doc_layout
+            .blocks
+            .iter()
+            .find(|b| b.block_idx == block_idx)?;
+        let BlockKind::Drawing(d) = &self.editor.doc.blocks.get(block_idx)?.kind else {
+            return None;
+        };
+        let sy = self.editor_scroller.offset();
+        let card = RectF::new(
+            bv.rect.x,
+            bv.rect.y - sy + (4.0 * self.scale).round(),
+            bv.rect.width,
+            (bv.rect.height - (8.0 * self.scale).round()).max(80.0),
+        );
+        Some((card, d.width, d.height))
+    }
+
+    fn bump_drawing_dirty(&mut self) {
+        self.drawing_rev = self.drawing_rev.wrapping_add(1);
+        self.editor.dirty = true;
+        self.schedule_autosave();
+    }
+
+    fn queue_shapes_menu(&mut self, anchor: RectF) {
+        let s = self.strings();
+        self.pending_menu = Some(PendingMenu {
+            client_anchor: (anchor.center_x(), anchor.y),
+            placement: AnchorPlacement::Above,
+            entries: vec![
+                menu_item(1, s.shape_line, matches!(self.markup_mode, MarkupMode::Shape(ShapeKind::Line)), false),
+                menu_item(2, s.shape_arrow, matches!(self.markup_mode, MarkupMode::Shape(ShapeKind::Arrow)), false),
+                menu_item(3, s.shape_rect, matches!(self.markup_mode, MarkupMode::Shape(ShapeKind::Rect)), false),
+                menu_item(4, s.shape_ellipse, matches!(self.markup_mode, MarkupMode::Shape(ShapeKind::Ellipse)), false),
+                GlassMenuEntry::Separator,
+                menu_item(5, s.markup_save_signature, false, false),
+                menu_item(6, s.markup_clear, false, true),
+            ],
+            actions: vec![
+                (1, MenuAction::ShapePick(ShapeKind::Line)),
+                (2, MenuAction::ShapePick(ShapeKind::Arrow)),
+                (3, MenuAction::ShapePick(ShapeKind::Rect)),
+                (4, MenuAction::ShapePick(ShapeKind::Ellipse)),
+                (5, MenuAction::MarkupSaveSignature),
+                (6, MenuAction::MarkupClear),
+            ],
+        });
+    }
+
+    fn apply_markup_bar_hit(&mut self, hit: MarkupBarHit, anchor: RectF) {
+        match hit {
+            MarkupBarHit::Lasso => {
+                self.markup_mode = MarkupMode::Lasso;
+                self.set_markup_popover_open(false);
+                self.markup_color_popover_open = false;
+            }
+            MarkupBarHit::ToolPicker => {
+                if matches!(self.markup_mode, MarkupMode::Tool(_)) {
+                    let open = !self.markup_popover_open;
+                    self.set_markup_popover_open(open);
+                } else {
+                    self.markup_mode = MarkupMode::Tool(DrawingTool::Monoline);
+                    self.set_markup_popover_open(true);
+                }
+            }
+            MarkupBarHit::ColorSwatch => {
+                self.markup_color_popover_open = !self.markup_color_popover_open;
+                if self.markup_color_popover_open {
+                    self.set_markup_popover_open(false);
+                }
+                self.rebuild_markup_layouts();
+            }
+            MarkupBarHit::Shapes => {
+                self.set_markup_popover_open(false);
+                self.markup_color_popover_open = false;
+                self.queue_shapes_menu(anchor);
+            }
+            MarkupBarHit::TextBox => {
+                self.markup_mode = MarkupMode::TextBox;
+                self.set_markup_popover_open(false);
+                self.markup_color_popover_open = false;
+            }
+            MarkupBarHit::Signature => {
+                self.markup_mode = MarkupMode::Signature;
+                self.set_markup_popover_open(false);
+                self.markup_color_popover_open = false;
+            }
+            MarkupBarHit::Done => self.exit_markup_mode(),
+        }
+        self.damage = Damage::FULL;
     }
 
     fn ensure_thumbs_loaded(&mut self) {
@@ -2109,6 +2414,38 @@ impl NotesApp {
                 self.rebuild_doc_layout();
                 self.damage = Damage::FULL;
             }
+            MenuAction::ShapePick(kind) => {
+                self.markup_mode = MarkupMode::Shape(kind);
+                self.damage = Damage::FULL;
+            }
+            MenuAction::MarkupClear => {
+                if let Some(bi) = self.markup_block_idx
+                    && let Some(BlockKind::Drawing(d)) =
+                        self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                {
+                    d.strokes.clear();
+                    d.shapes.clear();
+                    d.text_boxes.clear();
+                    self.selected_stroke_ids.clear();
+                    self.bump_drawing_dirty();
+                }
+            }
+            MenuAction::MarkupSaveSignature => {
+                if let Some(bi) = self.markup_block_idx
+                    && let Some(BlockKind::Drawing(d)) =
+                        self.editor.doc.blocks.get(bi).map(|b| &b.kind)
+                {
+                    let picked: Vec<Stroke> = d
+                        .strokes
+                        .iter()
+                        .filter(|s| self.selected_stroke_ids.contains(&s.id))
+                        .cloned()
+                        .collect();
+                    if !picked.is_empty() {
+                        self.saved_signature = picked;
+                    }
+                }
+            }
         }
     }
 
@@ -2154,6 +2491,7 @@ impl NotesApp {
             || self.sidebar_scroller.is_animating()
             || self.sidebar_phys.is_moving(&adapter)
             || self.format_popover_spring.is_moving()
+            || self.markup_popover_spring.is_moving()
             || self
                 .pending_save_at
                 .is_some_and(|due| Instant::now() >= due)
@@ -2180,7 +2518,8 @@ impl NotesApp {
         let motion_pref =
             MotionPreference::from_reduced(self.appearance.reduce_motion || system_prefers_reduced_motion());
         let pop = self.format_popover_spring.step_with_motion(dt, motion_pref);
-        if s1 || s2 || s3 || sp || pop {
+        let mpop = self.markup_popover_spring.step_with_motion(dt, motion_pref);
+        if s1 || s2 || s3 || sp || pop || mpop {
             self.last_motion_at = Some(now);
             self.rebuild_layout();
             moved = true;
@@ -2327,6 +2666,30 @@ impl NotesApp {
             browser_tab: self.browser_tab,
             browser_entries: &self.browser_entries,
             browser_layout: self.browser_layout.as_ref(),
+            drawing_bitmaps: &self.drawing_bitmaps,
+            note_thumbs: &self.note_thumbs,
+            markup_active: self.markup_active,
+            markup_block_idx: self.markup_block_idx,
+            markup_mode: self.markup_mode,
+            markup_color: self.markup_color,
+            markup_width_idx: self.markup_width_idx,
+            markup_bar: self.markup_bar_layout.as_ref(),
+            markup_bar_hover: self.markup_bar_hover,
+            markup_bar_press: self.markup_bar_press,
+            markup_popover: (self.markup_popover_open || self.markup_popover_spring.value > 0.01)
+                .then_some(self.markup_popover_layout.as_ref())
+                .flatten(),
+            markup_popover_progress: self.markup_popover_spring.value,
+            markup_popover_hover_tool: self.markup_popover_hover_tool,
+            markup_popover_hover_width: self.markup_popover_hover_width,
+            markup_color_popover: self
+                .markup_color_popover_open
+                .then_some(self.markup_color_popover_layout.as_ref())
+                .flatten(),
+            active_stroke: self.active_stroke.as_ref(),
+            active_shape: self.active_shape.as_ref(),
+            lasso_poly: &self.lasso_poly,
+            selected_stroke_ids: &self.selected_stroke_ids,
         };
         self.scene.render_rect(
             pixels,
@@ -2462,6 +2825,7 @@ impl NotesApp {
                     self.pending_attach_dialog = true;
                 }
             }
+            Hit::Markup => self.toggle_markup_mode(),
             Hit::FormatAa => {
                 if self.selected_note.is_some() {
                     let next = !self.format_popover_open;
@@ -2613,6 +2977,22 @@ impl NotesApp {
                         && self.editor.toggle_attachment_display_size(bv.block_idx)
                     {
                         self.schedule_autosave();
+                        return;
+                    }
+                }
+                // 3c. Clicking a Drawing block enters Markup mode on it.
+                for bv in &self.doc_layout.blocks {
+                    if bv.rect.contains(x, doc_y)
+                        && matches!(
+                            self.editor.doc.blocks.get(bv.block_idx).map(|b| &b.kind),
+                            Some(BlockKind::Drawing(_))
+                        )
+                    {
+                        self.markup_active = true;
+                        self.markup_block_idx = Some(bv.block_idx);
+                        self.active_table_cell = None;
+                        self.rebuild_markup_layouts();
+                        self.damage = Damage::FULL;
                         return;
                     }
                 }
@@ -2811,7 +3191,15 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.active_table_cell.is_some() {
+            if self.markup_color_popover_open {
+                self.markup_color_popover_open = false;
+                self.rebuild_markup_layouts();
+                self.damage = Damage::FULL;
+            } else if self.markup_popover_open {
+                self.set_markup_popover_open(false);
+            } else if self.markup_active {
+                self.exit_markup_mode();
+            } else if self.active_table_cell.is_some() {
                 self.active_table_cell = None;
                 self.damage = Damage::FULL;
             } else if self.smart_folder_modal.is_some() {
@@ -2841,6 +3229,19 @@ impl NotesApp {
                 self.rebuild_layout();
                 self.damage = Damage::FULL;
             }
+            return;
+        }
+
+        if self.markup_active
+            && !self.selected_stroke_ids.is_empty()
+            && matches!(key, vk::DELETE | vk::BACKSPACE)
+            && let Some(bi) = self.markup_block_idx
+            && let Some(BlockKind::Drawing(d)) =
+                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+        {
+            let ids = std::mem::take(&mut self.selected_stroke_ids);
+            d.remove_by_ids(&ids);
+            self.bump_drawing_dirty();
             return;
         }
 
@@ -3366,6 +3767,85 @@ impl AppWindowHandler for NotesApp {
                     }
                     return;
                 }
+                if self.markup_pointer_active
+                    && let Some(bi) = self.markup_block_idx
+                    && let Some((card, dw, dh)) = self.drawing_block_rect(bi)
+                {
+                    let lx = ((x - card.x) / card.width.max(1.0) * dw).clamp(0.0, dw);
+                    let ly = ((y - card.y) / card.height.max(1.0) * dh).clamp(0.0, dh);
+                    match self.markup_mode {
+                        MarkupMode::Tool(DrawingTool::Eraser) => {
+                            let radius = STROKE_WIDTH_PRESETS[self.markup_width_idx.min(4)].max(4.0);
+                            if let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                                && !d.erase_at(lx, ly, radius).is_empty()
+                            {
+                                self.bump_drawing_dirty();
+                            }
+                        }
+                        MarkupMode::Tool(_) => {
+                            if let Some(ref mut st) = self.active_stroke {
+                                let t_ms = self
+                                    .stroke_started_at
+                                    .map_or(0, |st0| st0.elapsed().as_millis() as u32);
+                                st.points.push(StrokePoint::new(lx, ly, 0.55, t_ms));
+                            }
+                        }
+                        MarkupMode::Shape(_) => {
+                            if let Some(ref mut sh) = self.active_shape {
+                                sh.x1 = lx;
+                                sh.y1 = ly;
+                            }
+                        }
+                        MarkupMode::Lasso => {
+                            if let Some((px, py)) = self.lasso_move_last {
+                                let dx = lx - px;
+                                let dy = ly - py;
+                                if let Some(BlockKind::Drawing(d)) =
+                                    self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                                {
+                                    d.translate_by_ids(&self.selected_stroke_ids, dx, dy);
+                                }
+                                self.lasso_move_last = Some((lx, ly));
+                                self.drawing_rev = self.drawing_rev.wrapping_add(1);
+                                self.ensure_drawing_caches();
+                            } else if self.lasso_dragging {
+                                self.lasso_poly.push((lx, ly));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.damage = Damage::FULL;
+                    self.paint(window);
+                    return;
+                }
+                if self.markup_active {
+                    let bar_hit = self
+                        .markup_bar_layout
+                        .as_ref()
+                        .and_then(|b| b.hit(x, y));
+                    let mut changed = false;
+                    if self.markup_bar_hover != bar_hit {
+                        self.markup_bar_hover = bar_hit;
+                        changed = true;
+                    }
+                    if self.markup_popover_open
+                        && let Some(ref mp) = self.markup_popover_layout
+                    {
+                        let ht = mp.tools.iter().find(|(_, r)| r.contains(x, y)).map(|(t, _)| *t);
+                        let hw = mp.widths.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i);
+                        if self.markup_popover_hover_tool != ht
+                            || self.markup_popover_hover_width != hw
+                        {
+                            self.markup_popover_hover_tool = ht;
+                            self.markup_popover_hover_width = hw;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.damage = Damage::FULL;
+                    }
+                }
                 let l_changed = self
                     .lights
                     .state
@@ -3419,6 +3899,13 @@ impl AppWindowHandler for NotesApp {
                 self.note_drag = None;
                 self.table_col_drag = None;
                 self.drag_target_folder = None;
+                self.markup_pointer_active = false;
+                self.active_stroke = None;
+                self.active_shape = None;
+                self.lasso_poly.clear();
+                self.lasso_dragging = false;
+                self.lasso_move_last = None;
+                self.markup_bar_press = None;
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
@@ -3477,6 +3964,159 @@ impl AppWindowHandler for NotesApp {
                         self.rename_modal = None;
                         self.damage = Damage::FULL;
                     }
+                    return;
+                }
+                if self.markup_active
+                    && self.markup_color_popover_open
+                    && let Some(ref cp) = self.markup_color_popover_layout
+                {
+                    if let Some((col, _)) = cp.swatches.iter().find(|(_, r)| r.contains(x, y)) {
+                        self.markup_color = *col;
+                        self.markup_color_popover_open = false;
+                        self.rebuild_markup_layouts();
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    if !cp.rect.contains(x, y) {
+                        self.markup_color_popover_open = false;
+                        self.rebuild_markup_layouts();
+                        self.damage = Damage::FULL;
+                    }
+                }
+                if self.markup_active
+                    && self.markup_popover_open
+                    && let Some(ref mp) = self.markup_popover_layout
+                {
+                    if let Some((wi, _)) = mp.widths.iter().find(|(_, r)| r.contains(x, y)) {
+                        self.markup_width_idx = *wi;
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    if let Some((tool, _)) = mp.tools.iter().find(|(_, r)| r.contains(x, y)) {
+                        self.markup_mode = MarkupMode::Tool(*tool);
+                        self.set_markup_popover_open(false);
+                        return;
+                    }
+                    if !mp.rect.contains(x, y)
+                        && !self
+                            .markup_bar_layout
+                            .as_ref()
+                            .is_some_and(|b| b.tool_btn.contains(x, y))
+                    {
+                        self.set_markup_popover_open(false);
+                    }
+                }
+                if self.markup_active
+                    && let Some(ref bar) = self.markup_bar_layout
+                    && let Some(hit) = bar.hit(x, y)
+                {
+                    let anchor = match hit {
+                        MarkupBarHit::Shapes => bar.shapes_btn,
+                        MarkupBarHit::ToolPicker => bar.tool_btn,
+                        _ => bar.bar_rect,
+                    };
+                    self.markup_bar_press = Some(hit);
+                    self.apply_markup_bar_hit(hit, anchor);
+                    return;
+                }
+                if self.markup_active
+                    && let Some(bi) = self.markup_block_idx
+                    && let Some((card, dw, dh)) = self.drawing_block_rect(bi)
+                    && card.contains(x, y)
+                {
+                    let lx = ((x - card.x) / card.width.max(1.0) * dw).clamp(0.0, dw);
+                    let ly = ((y - card.y) / card.height.max(1.0) * dh).clamp(0.0, dh);
+                    let width = STROKE_WIDTH_PRESETS[self.markup_width_idx.min(4)];
+                    match self.markup_mode {
+                        MarkupMode::Tool(DrawingTool::Eraser) => {
+                            if let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                                && !d.erase_at(lx, ly, width.max(4.0)).is_empty()
+                            {
+                                self.bump_drawing_dirty();
+                            }
+                            self.markup_pointer_active = true;
+                            window.capture_pointer();
+                        }
+                        MarkupMode::Tool(tool) => {
+                            self.stroke_started_at = Some(Instant::now());
+                            self.active_stroke = Some(Stroke {
+                                id: 0,
+                                tool,
+                                color: self.markup_color,
+                                width,
+                                opacity: tool.default_opacity(),
+                                points: vec![StrokePoint::new(lx, ly, 0.55, 0)],
+                            });
+                            self.markup_pointer_active = true;
+                            window.capture_pointer();
+                        }
+                        MarkupMode::Shape(kind) => {
+                            self.active_shape = Some(DrawingShape {
+                                id: 0,
+                                kind,
+                                color: self.markup_color,
+                                width,
+                                fill: None,
+                                x0: lx,
+                                y0: ly,
+                                x1: lx,
+                                y1: ly,
+                            });
+                            self.markup_pointer_active = true;
+                            window.capture_pointer();
+                        }
+                        MarkupMode::Lasso => {
+                            let hit_sel = if !self.selected_stroke_ids.is_empty() {
+                                self.editor.doc.blocks.get(bi).and_then(|b| match &b.kind {
+                                    BlockKind::Drawing(d) => Some(d.strokes.iter().any(|s| {
+                                        self.selected_stroke_ids.contains(&s.id)
+                                            && s.bounding_box()
+                                                .is_some_and(|bb| bb.contains_point(lx, ly))
+                                    })),
+                                    _ => None,
+                                })
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            if hit_sel {
+                                self.lasso_move_last = Some((lx, ly));
+                            } else {
+                                self.selected_stroke_ids.clear();
+                                self.lasso_poly.clear();
+                                self.lasso_poly.push((lx, ly));
+                                self.lasso_dragging = true;
+                            }
+                            self.markup_pointer_active = true;
+                            window.capture_pointer();
+                        }
+                        MarkupMode::TextBox => {
+                            let label = self.strings().tool_text_box.to_string();
+                            if let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                            {
+                                d.add_text_box(label, lx, ly, 160.0, self.markup_color, 14.0);
+                                self.bump_drawing_dirty();
+                            }
+                        }
+                        MarkupMode::Signature => {
+                            let strokes = if self.saved_signature.is_empty() {
+                                default_signature_strokes(lx, ly, self.markup_color)
+                            } else {
+                                self.saved_signature.clone()
+                            };
+                            if let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                            {
+                                for s in strokes {
+                                    d.add_stroke(s.tool, s.color, s.width, s.opacity, s.points);
+                                }
+                                self.bump_drawing_dirty();
+                            }
+                        }
+                    }
+                    self.damage = Damage::FULL;
                     return;
                 }
                 if self.format_popover_open {
@@ -3633,6 +4273,43 @@ impl AppWindowHandler for NotesApp {
             AppWindowEvent::MouseDown { button: 3, .. } => self.go_history(false),
             AppWindowEvent::MouseDown { button: 4, .. } => self.go_history(true),
             AppWindowEvent::MouseUp { x, y, button: 0, .. } => {
+                if self.markup_pointer_active {
+                    self.markup_pointer_active = false;
+                    self.markup_bar_press = None;
+                    window.release_pointer();
+                    if let Some(bi) = self.markup_block_idx {
+                        if let Some(st) = self.active_stroke.take()
+                            && let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                        {
+                            d.add_stroke(st.tool, st.color, st.width, st.opacity, st.points);
+                            self.bump_drawing_dirty();
+                        }
+                        if let Some(sh) = self.active_shape.take()
+                            && let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+                        {
+                            d.add_shape(sh);
+                            self.bump_drawing_dirty();
+                        }
+                        if self.lasso_dragging {
+                            self.lasso_dragging = false;
+                            let poly = std::mem::take(&mut self.lasso_poly);
+                            if let Some(BlockKind::Drawing(d)) =
+                                self.editor.doc.blocks.get(bi).map(|b| &b.kind)
+                            {
+                                self.selected_stroke_ids = d.select_in_lasso(&poly);
+                            }
+                        }
+                        if self.lasso_move_last.take().is_some() {
+                            self.bump_drawing_dirty();
+                        }
+                    }
+                    self.stroke_started_at = None;
+                    self.damage = Damage::FULL;
+                    return;
+                }
+                self.markup_bar_press = None;
                 if let Some(drag) = self.splitter_drag.take() {
                     let _ = drag;
                     window.release_pointer();
@@ -4154,5 +4831,49 @@ mod tests {
         app.rebuild_layout();
         assert_eq!(app.browser_entries.len(), 1);
         assert_eq!(app.browser_entries[0].title, "Example");
+    }
+
+    #[test]
+    fn markup_mode_draw_lasso_erase_and_settle_idle() {
+        let mut app = test_app(false);
+        app.create_note(false);
+        app.toggle_markup_mode();
+        assert!(app.markup_active);
+        let bi = app.markup_block_idx.unwrap();
+
+        // Draw a calligraphic Reed stroke and confirm cache + thumbnail build.
+        if let Some(BlockKind::Drawing(d)) =
+            app.editor.doc.blocks.get_mut(bi).map(|b| &mut b.kind)
+        {
+            d.add_stroke(
+                DrawingTool::Reed,
+                0xD4_9B00,
+                5.5,
+                1.0,
+                vec![
+                    StrokePoint::new(40.0, 40.0, 0.7, 0),
+                    StrokePoint::new(140.0, 90.0, 0.8, 32),
+                ],
+            );
+        }
+        app.bump_drawing_dirty();
+        assert!(!app.drawing_bitmaps.is_empty());
+        assert!(!app.note_thumbs.is_empty());
+        assert_eq!(drawing_canvas::closest_width_idx(5.5), 2);
+
+        // Open tool popover, step spring until settled -> 0% idle.
+        app.set_markup_popover_open(true);
+        let t0 = Instant::now();
+        for i in 1..=120 {
+            app.step_motion(t0 + Duration::from_millis(i * 16));
+        }
+        assert!(!app.markup_popover_spring.is_moving());
+        assert!(app.markup_popover_spring.value > 0.99);
+
+        // Close with Escape steps: popover first, then Markup mode.
+        app.handle_key(vk::ESCAPE, WinModifiers::default());
+        assert!(!app.markup_popover_open);
+        app.handle_key(vk::ESCAPE, WinModifiers::default());
+        assert!(!app.markup_active);
     }
 }

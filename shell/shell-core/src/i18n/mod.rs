@@ -982,6 +982,13 @@ catalog! {
         tool_shapes,
         tool_text_box,
         tool_signature,
+        shape_line,
+        shape_arrow,
+        shape_rect,
+        shape_ellipse,
+        markup_clear,
+        markup_done,
+        markup_save_signature,
         // Attachments Browser tabs
         att_photos,
         att_documents,

@@ -273,7 +273,7 @@ pub(super) fn draw_attachments_browser(
     for (entry, (_, rect)) in entries.iter().zip(layout.cards.iter()) {
         let r = px(10.0);
         let card_bg = if tokens.dark { 0xFF_26262A } else { 0xFF_F7F6F3 };
-        sub.drop_shadow(*rect, r, 8.0 * s, 3.0 * s, with_alpha(0x00_000000, 0.08));
+        sub.drop_shadow(*rect, r, 8.0 * s, 3.0 * s, with_alpha(0xFF_000000, 0.08));
         sub.fill_rounded_rect(*rect, r, card_bg);
         sub.stroke_rounded_rect_specular(
             *rect,

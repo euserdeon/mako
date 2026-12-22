@@ -15,14 +15,19 @@ use mako_ui::widgets::toolbar::{
     ToolbarCell, draw_toolbar_cells, draw_toolbar_glass, toolbar_ink,
 };
 use notes_core::{
-    DocPos, DocSelection, Folder, FolderId, MathLineResult, MathMode, Note, NoteDoc, NoteId,
-    NotesAccentMode, SidebarSelection, SmartFolder, SortBy, SystemView, ViewMode,
+    DocPos, DocSelection, DrawingShape, DrawingTool, Folder, FolderId, MathLineResult, MathMode,
+    Note, NoteDoc, NoteId, NotesAccentMode, SidebarSelection, SmartFolder, SortBy, Stroke,
+    StrokeId, SystemView, ViewMode,
 };
 use shell_core::i18n::{NotesStrings, fill};
 use shell_core::{Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
 use super::browser::{AttachmentTab, BrowserEntry, BrowserLayout, draw_attachments_browser};
+use super::drawing_canvas::{
+    ColorPopoverLayout, MarkupBarHit, MarkupBarLayout, MarkupMode, MarkupPopoverLayout,
+    draw_color_popover, draw_markup_bar, draw_markup_popover,
+};
 use super::format_popover::{FormatAction, FormatPopoverLayout, draw_format_popover};
 use super::glyphs::{self, NoteGlyph};
 use super::layout::{Hit, Layout, ListEntryLayout};
@@ -31,7 +36,7 @@ use super::org_views::{
     draw_rename_modal, draw_smart_folder_modal,
 };
 use super::overlays::{LinkSuggestState, draw_find_bar, draw_link_modal, draw_link_suggest_popup};
-use super::rich_view::{DocLayout, NotesPalette, draw_doc};
+use super::rich_view::{DocLayout, DrawingOverlayCtx, NotesPalette, draw_doc};
 
 /// Read-only frame view passed into [`Scene::render_rect`].
 pub(super) struct NotesView<'a> {
@@ -107,6 +112,26 @@ pub(super) struct NotesView<'a> {
     pub browser_tab: AttachmentTab,
     pub browser_entries: &'a [BrowserEntry],
     pub browser_layout: Option<&'a BrowserLayout>,
+    // Bloco 8 Markup / Drawing state.
+    pub drawing_bitmaps: &'a std::collections::HashMap<u64, IconBitmap>,
+    pub note_thumbs: &'a std::collections::HashMap<NoteId, IconBitmap>,
+    pub markup_active: bool,
+    pub markup_block_idx: Option<usize>,
+    pub markup_mode: MarkupMode,
+    pub markup_color: u32,
+    pub markup_width_idx: usize,
+    pub markup_bar: Option<&'a MarkupBarLayout>,
+    pub markup_bar_hover: Option<MarkupBarHit>,
+    pub markup_bar_press: Option<MarkupBarHit>,
+    pub markup_popover: Option<&'a MarkupPopoverLayout>,
+    pub markup_popover_progress: f32,
+    pub markup_popover_hover_tool: Option<DrawingTool>,
+    pub markup_popover_hover_width: Option<usize>,
+    pub markup_color_popover: Option<&'a ColorPopoverLayout>,
+    pub active_stroke: Option<&'a Stroke>,
+    pub active_shape: Option<&'a DrawingShape>,
+    pub lasso_poly: &'a [(f32, f32)],
+    pub selected_stroke_ids: &'a [StrokeId],
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -352,6 +377,47 @@ impl Scene {
         }
         if let Some((title, dx, dy)) = view.dragging_note {
             draw_drag_ghost(&mut canvas, &mut self.text, title, dx, dy, palette, s);
+        }
+        if view.markup_active
+            && !view.browser_active
+            && let Some(bar) = view.markup_bar
+        {
+            draw_markup_bar(
+                &mut canvas,
+                bar,
+                view.markup_mode,
+                view.markup_color,
+                view.markup_popover.is_some() && view.markup_popover_progress > 0.05,
+                view.markup_bar_hover,
+                view.markup_bar_press,
+                palette,
+                &tokens,
+                s,
+            );
+            if let Some(cp) = view.markup_color_popover {
+                draw_color_popover(&mut canvas, cp, view.markup_color, &tokens, s);
+            }
+            if let Some(mp) = view.markup_popover
+                && view.markup_popover_progress > 0.01
+            {
+                let active_tool = match view.markup_mode {
+                    MarkupMode::Tool(t) => t,
+                    _ => DrawingTool::Monoline,
+                };
+                draw_markup_popover(
+                    &mut canvas,
+                    &mut self.text,
+                    mp,
+                    active_tool,
+                    view.markup_width_idx,
+                    view.markup_popover_hover_tool,
+                    view.markup_popover_hover_width,
+                    view.markup_popover_progress,
+                    view.strings,
+                    &tokens,
+                    s,
+                );
+            }
         }
         if let Some((ml, draft)) = view.smart_folder_modal {
             draw_smart_folder_modal(
@@ -861,6 +927,32 @@ impl Scene {
                     };
 
                     let pad_x = (14.0 * s).round();
+                    let thumb_bmp = if !note.locked {
+                        view.note_thumbs.get(&note.id)
+                    } else {
+                        None
+                    };
+                    let right_reserve = if thumb_bmp.is_some() {
+                        (54.0 * s).round()
+                    } else {
+                        0.0
+                    };
+                    if let Some(bmp) = thumb_bmp {
+                        let side = (44.0 * s).round();
+                        let tr = RectF::new(
+                            rect.right() - pad_x - side,
+                            rect.y + ((rect.height - side) * 0.5).round(),
+                            side,
+                            side,
+                        );
+                        clip.blit_bitmap_rounded(bmp, tr, (7.0 * s).round(), 1.0);
+                        clip.stroke_rounded_rect_specular(
+                            tr,
+                            (7.0 * s).round(),
+                            if tokens.dark { 0x26_FFFFFF } else { 0x1A_000000 },
+                            if tokens.dark { 0x26_FFFFFF } else { 0x1A_000000 },
+                        );
+                    }
                     let title = if note.title.trim().is_empty() {
                         view.strings.untitled_note
                     } else {
@@ -893,7 +985,7 @@ impl Scene {
                     self.text.draw_text_in_rect(
                         &mut clip,
                         title,
-                        RectF::new(tx, rect.y + (10.0 * s).round(), (rect.right() - pad_x - tx).max(20.0), (19.0 * s).round()),
+                        RectF::new(tx, rect.y + (10.0 * s).round(), (rect.right() - pad_x - right_reserve - tx).max(20.0), (19.0 * s).round()),
                         FontFace::Bold,
                         (13.0 * s).round(),
                         active_ink,
@@ -923,7 +1015,7 @@ impl Scene {
                         RectF::new(
                             rect.x + pad_x + dw + (8.0 * s).round(),
                             rect.y + (30.0 * s).round(),
-                            (rect.width - pad_x * 2.0 - dw - (8.0 * s).round()).max(16.0),
+                            (rect.width - pad_x * 2.0 - right_reserve - dw - (8.0 * s).round()).max(16.0),
                             (17.0 * s).round(),
                         ),
                         FontFace::Regular,
@@ -1021,7 +1113,7 @@ impl Scene {
                 (layout.checklist_btn, Hit::Checklist, NoteGlyph::Checklist, has_note),
                 (layout.table_btn, Hit::Table, NoteGlyph::Table, has_note),
                 (layout.attach_btn, Hit::Attach, NoteGlyph::Paperclip, has_note),
-                (layout.markup_btn, Hit::Markup, NoteGlyph::Markup, false),
+                (layout.markup_btn, Hit::Markup, NoteGlyph::Markup, has_note),
             ];
             let mut cells = Vec::new();
             let mut glyph_list = Vec::new();
@@ -1033,7 +1125,8 @@ impl Scene {
                         enabled,
                         hover: f32::from(u8::from(over)),
                         press: f32::from(u8::from(held && over)),
-                        selected: hit == Hit::FormatAa && view.format_popover.is_some(),
+                        selected: (hit == Hit::FormatAa && view.format_popover.is_some())
+                            || (hit == Hit::Markup && view.markup_active),
                         focused: view.keyboard_focus == Some(&hit),
                         ..ToolbarCell::new(rect, ToolbarIconKind::More)
                     });
@@ -1184,6 +1277,14 @@ impl Scene {
                 view.math_mode,
                 view.math_results,
                 view.thumbs,
+                view.drawing_bitmaps,
+                DrawingOverlayCtx {
+                    active_block_idx: view.markup_block_idx,
+                    active_stroke: view.active_stroke,
+                    active_shape: view.active_shape,
+                    lasso_poly: view.lasso_poly,
+                    selected_ids: view.selected_stroke_ids,
+                },
                 view.note_title_fn,
                 palette,
                 tokens,
