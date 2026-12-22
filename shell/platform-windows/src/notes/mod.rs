@@ -10,8 +10,10 @@
 mod attachments;
 mod audio;
 mod browser;
+mod crypto;
 mod db;
 mod drawing_canvas;
+mod export;
 mod format_popover;
 mod glyphs;
 mod layout;
@@ -71,6 +73,7 @@ use crate::system_ui_language;
 use self::attachments::ATTACHMENTS_DIR;
 use self::audio::{AudioPlayer, AudioRecorder, PLAYBACK_SPEEDS};
 use self::browser::{AttachmentTab, BrowserEntry, BrowserLayout, collect_browser_entries};
+use self::crypto::VaultConfig;
 use self::db::{DB_FILE, NotesDb};
 use self::drawing_canvas::{
     ColorPopoverLayout, MARKUP_COLORS, MarkupBarHit, MarkupBarLayout, MarkupMode,
@@ -83,7 +86,7 @@ use self::layout::{
 use self::org_views::{RenameTarget, SfRuleKey, SmartFolderDraft, SmartFolderModalLayout};
 use self::overlays::LinkSuggestState;
 use self::rich_view::{DocLayout, caret_rect, hit_test_pos, layout_doc, link_at};
-use self::scene::{NotesView, Scene};
+use self::scene::{LockModalView, NotesView, Scene};
 
 const DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
 const PRESENT_ATTEMPTS: u8 = 3;
@@ -368,6 +371,22 @@ enum MenuAction {
     MarkupClear,
     MarkupSaveSignature,
     RecordAudio,
+    LockToggle,
+    ExportNote,
+    ImportNote,
+    ToggleKeepOnTop,
+}
+
+type CompletedImport = Rc<Cell<Option<Option<(String, notes_core::NoteDoc)>>>>;
+
+#[derive(Clone, Debug)]
+pub(in crate::notes) struct LockModalState {
+    note_id: NoteId,
+    creating: bool,
+    password: String,
+    hint: String,
+    hint_focused: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -479,6 +498,15 @@ pub(super) struct NotesApp {
     pending_export_wav: Option<(String, String)>,
     audio_rec_peaks_cache: Vec<u8>,
     audio_last_poll: Option<Instant>,
+    // Bloco 10 Security, IO & Window state.
+    vault: Option<VaultConfig>,
+    vault_key: Option<[u8; 32]>,
+    pub(in crate::notes) lock_modal: Option<LockModalState>,
+    pub(in crate::notes) keep_on_top: bool,
+    pending_keep_on_top: Option<bool>,
+    pending_export_note: Option<Note>,
+    pending_import_dialog: bool,
+    completed_import: CompletedImport,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -551,6 +579,9 @@ impl NotesApp {
         set_active_language(lang);
 
         let loaded = db.load_all().unwrap_or_default();
+        let vault = db
+            .load_vault()
+            .and_then(|raw| VaultConfig::from_json(&raw));
         let first_note = loaded
             .notes
             .iter()
@@ -676,6 +707,14 @@ impl NotesApp {
             pending_export_wav: None,
             audio_rec_peaks_cache: Vec::new(),
             audio_last_poll: None,
+            vault,
+            vault_key: None,
+            lock_modal: None,
+            keep_on_top: false,
+            pending_keep_on_top: None,
+            pending_export_note: None,
+            pending_import_dialog: false,
+            completed_import: Rc::new(Cell::new(None)),
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -1368,6 +1407,168 @@ impl NotesApp {
             (bv.rect.height - (8.0 * self.scale).round()).max(80.0),
         );
         Some((card, d.width, d.height))
+    }
+
+    fn trigger_lock_toggle(&mut self) {
+        let Some(note_id) = self.selected_note else {
+            return;
+        };
+        let Some(is_locked) = self.notes.iter().find(|n| n.id == note_id).map(|n| n.locked) else {
+            return;
+        };
+        if is_locked {
+            if let Some(key) = self.vault_key
+                && self.unlock_note_with_key(note_id, &key)
+            {
+                return;
+            }
+            self.lock_modal = Some(LockModalState {
+                note_id,
+                creating: false,
+                password: String::new(),
+                hint: String::new(),
+                hint_focused: false,
+                error: None,
+            });
+            self.editor_focused = false;
+            self.show_caret = false;
+            self.damage = Damage::FULL;
+        } else if let Some(key) = self.vault_key {
+            self.lock_note_with_key(note_id, &key);
+        } else if self.vault.is_none() {
+            self.lock_modal = Some(LockModalState {
+                note_id,
+                creating: true,
+                password: String::new(),
+                hint: String::new(),
+                hint_focused: false,
+                error: None,
+            });
+            self.editor_focused = false;
+            self.show_caret = false;
+            self.damage = Damage::FULL;
+        } else {
+            self.lock_modal = Some(LockModalState {
+                note_id,
+                creating: false,
+                password: String::new(),
+                hint: String::new(),
+                hint_focused: false,
+                error: None,
+            });
+            self.editor_focused = false;
+            self.show_caret = false;
+            self.damage = Damage::FULL;
+        }
+    }
+
+    fn lock_note_with_key(&mut self, note_id: NoteId, key: &[u8; 32]) -> bool {
+        let Some(idx) = self.notes.iter().position(|n| n.id == note_id) else {
+            return false;
+        };
+        if self.selected_note == Some(note_id) && !self.notes[idx].locked {
+            self.notes[idx].doc = self.editor.doc.clone();
+            self.notes[idx].sync_derived_metadata();
+        }
+        let Ok(plain_json) = serde_json::to_vec(&self.notes[idx].doc) else {
+            return false;
+        };
+        let Ok(env) = crypto::encrypt_bytes(key, &plain_json) else {
+            return false;
+        };
+        let packed = crypto::encode_envelope(&env);
+        self.notes[idx].locked = true;
+        self.notes[idx].doc = notes_core::NoteDoc::default();
+        self.notes[idx].tags.clear();
+        self.notes[idx].modified_at = unix_secs_now();
+        let snapshot = self.notes[idx].clone();
+        let _ = self.db.save_note(&snapshot);
+        let _ = self.db.save_encrypted_note(&snapshot, &packed);
+        if self.selected_note == Some(note_id) {
+            self.editor = EditorState::default();
+        }
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+        true
+    }
+
+    fn unlock_note_with_key(&mut self, note_id: NoteId, key: &[u8; 32]) -> bool {
+        let Some(raw) = self.db.load_raw_doc_json(note_id) else {
+            return false;
+        };
+        let Some(env) = crypto::decode_envelope(&raw) else {
+            return false;
+        };
+        let Ok(plain) = crypto::decrypt_bytes(key, &env) else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_slice::<notes_core::NoteDoc>(&plain) else {
+            return false;
+        };
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id) {
+            note.locked = false;
+            note.doc = doc.clone();
+            note.sync_derived_metadata();
+            let cloned = note.clone();
+            let _ = self.db.save_note(&cloned);
+        }
+        if self.selected_note == Some(note_id) {
+            self.editor.set_doc(doc);
+            self.editor_focused = true;
+        }
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+        true
+    }
+
+    fn apply_lock_modal(&mut self) {
+        let Some(mut lm) = self.lock_modal.take() else {
+            return;
+        };
+        if lm.password.is_empty() {
+            lm.error = Some(self.strings().locked_wrong_password.to_string());
+            self.lock_modal = Some(lm);
+            self.damage = Damage::FULL;
+            return;
+        }
+        if lm.creating {
+            match crypto::create_vault(&lm.password, lm.hint.clone()) {
+                Ok((vault, key)) => {
+                    let _ = self.db.save_vault(&vault.to_json());
+                    self.vault = Some(vault);
+                    self.vault_key = Some(key);
+                    self.lock_note_with_key(lm.note_id, &key);
+                }
+                Err(_) => {
+                    lm.error = Some(self.strings().locked_wrong_password.to_string());
+                    self.lock_modal = Some(lm);
+                }
+            }
+        } else if let Some(ref vault) = self.vault {
+            match crypto::unlock_vault(vault, &lm.password) {
+                Ok(key) => {
+                    self.vault_key = Some(key);
+                    let is_locked = self
+                        .notes
+                        .iter()
+                        .find(|n| n.id == lm.note_id)
+                        .is_some_and(|n| n.locked);
+                    if is_locked {
+                        if !self.unlock_note_with_key(lm.note_id, &key) {
+                            lm.error = Some(self.strings().locked_wrong_password.to_string());
+                            self.lock_modal = Some(lm);
+                        }
+                    } else {
+                        self.lock_note_with_key(lm.note_id, &key);
+                    }
+                }
+                Err(_) => {
+                    lm.error = Some(self.strings().locked_wrong_password.to_string());
+                    self.lock_modal = Some(lm);
+                }
+            }
+        }
+        self.damage = Damage::FULL;
     }
 
     fn start_audio_recording(&mut self) {
@@ -2311,7 +2512,24 @@ impl NotesApp {
                 actions.push((5, MenuAction::CopyAsMarkdown));
                 entries.push(menu_item(14, s.audio_record, false, false));
                 actions.push((14, MenuAction::RecordAudio));
+                entries.push(menu_item(16, s.action_export, false, false));
+                actions.push((16, MenuAction::ExportNote));
             }
+            entries.push(menu_item(17, s.action_import, false, false));
+            actions.push((17, MenuAction::ImportNote));
+            entries.push(menu_item(
+                15,
+                if note.locked {
+                    s.action_unlock_note
+                } else {
+                    s.action_lock_note
+                },
+                false,
+                false,
+            ));
+            actions.push((15, MenuAction::LockToggle));
+            entries.push(menu_item(18, s.action_keep_on_top, self.keep_on_top, false));
+            actions.push((18, MenuAction::ToggleKeepOnTop));
             entries.push(GlassMenuEntry::Separator);
             entries.push(menu_item(11, s.settings_math_suggest, self.prefs.math_mode == MathMode::Suggest, false));
             actions.push((11, MenuAction::SetMathMode(MathMode::Suggest)));
@@ -2536,6 +2754,21 @@ impl NotesApp {
                 }
             }
             MenuAction::RecordAudio => self.start_audio_recording(),
+            MenuAction::LockToggle => self.trigger_lock_toggle(),
+            MenuAction::ExportNote => {
+                if let Some(id) = self.selected_note
+                    && let Some(n) = self.notes.iter().find(|n| n.id == id && !n.locked)
+                {
+                    self.pending_export_note = Some(n.clone());
+                }
+            }
+            MenuAction::ImportNote => {
+                self.pending_import_dialog = true;
+            }
+            MenuAction::ToggleKeepOnTop => {
+                self.keep_on_top = !self.keep_on_top;
+                self.pending_keep_on_top = Some(self.keep_on_top);
+            }
         }
     }
 
@@ -2816,6 +3049,13 @@ impl NotesApp {
             audio_rec_elapsed_ms: self.audio_recorder.as_ref().map_or(0, AudioRecorder::elapsed_ms),
             audio_rec_peaks: &self.audio_rec_peaks_cache,
             audio_status_msg: self.audio_status_msg.as_deref(),
+            lock_modal: self.lock_modal.as_ref().map(|lm| LockModalView {
+                creating: lm.creating,
+                password_len: lm.password.chars().count(),
+                hint: &lm.hint,
+                hint_focused: lm.hint_focused,
+                error: lm.error.as_deref(),
+            }),
         };
         self.scene.render_rect(
             pixels,
@@ -3344,8 +3584,12 @@ impl NotesApp {
             self.damage = Damage::FULL;
             return;
         }
-        if mods.ctrl && key == VK_K && self.selected_note.is_some() {
+        if mods.ctrl && key == VK_K && !mods.shift && self.selected_note.is_some() {
             self.open_link_modal();
+            return;
+        }
+        if mods.ctrl && mods.shift && key == VK_K && self.selected_note.is_some() {
+            self.trigger_lock_toggle();
             return;
         }
         if mods.ctrl && key == b'3' as u16 {
@@ -3361,7 +3605,7 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.audio_status_msg.take().is_some() {
+            if self.lock_modal.take().is_some() || self.audio_status_msg.take().is_some() {
                 self.damage = Damage::FULL;
             } else if self.markup_color_popover_open {
                 self.markup_color_popover_open = false;
@@ -3414,6 +3658,27 @@ impl NotesApp {
             let ids = std::mem::take(&mut self.selected_stroke_ids);
             d.remove_by_ids(&ids);
             self.bump_drawing_dirty();
+            return;
+        }
+
+        if let Some(ref mut lm) = self.lock_modal {
+            match key {
+                vk::ENTER => self.apply_lock_modal(),
+                vk::TAB if lm.creating => {
+                    lm.hint_focused = !lm.hint_focused;
+                    self.damage = Damage::FULL;
+                }
+                vk::BACKSPACE => {
+                    if lm.hint_focused {
+                        lm.hint.pop();
+                    } else {
+                        lm.password.pop();
+                    }
+                    lm.error = None;
+                    self.damage = Damage::FULL;
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -4081,6 +4346,39 @@ impl AppWindowHandler for NotesApp {
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
+                if let Some(ref lm) = self.lock_modal {
+                    let px = |d: f32| (d * self.scale).round();
+                    let w = self.width as f32;
+                    let h = self.height as f32;
+                    let pw = px(360.0);
+                    let ph = px(if lm.creating { 214.0 } else { 172.0 });
+                    let panel = RectF::new(((w - pw) * 0.5).round(), ((h - ph) * 0.5).round(), pw, ph);
+                    let ok_w = px(104.0);
+                    let btn_h = px(28.0);
+                    let ok_r = RectF::new(panel.right() - px(20.0) - ok_w, panel.bottom() - px(44.0), ok_w, btn_h);
+                    let cancel_r = RectF::new(ok_r.x - px(8.0) - px(78.0), ok_r.y, px(78.0), btn_h);
+                    let pass_r = RectF::new(panel.x + px(20.0), panel.y + px(68.0), panel.width - px(40.0), px(32.0));
+                    if ok_r.contains(x, y) {
+                        self.apply_lock_modal();
+                    } else if cancel_r.contains(x, y) {
+                        self.lock_modal = None;
+                        self.damage = Damage::FULL;
+                    } else if pass_r.contains(x, y) {
+                        if let Some(ref mut lm_mut) = self.lock_modal {
+                            lm_mut.hint_focused = false;
+                        }
+                        self.damage = Damage::FULL;
+                    } else if lm.creating {
+                        let hint_r = RectF::new(panel.x + px(20.0), pass_r.bottom() + px(10.0), panel.width - px(40.0), px(30.0));
+                        if hint_r.contains(x, y) {
+                            if let Some(ref mut lm_mut) = self.lock_modal {
+                                lm_mut.hint_focused = true;
+                            }
+                            self.damage = Damage::FULL;
+                        }
+                    }
+                    return;
+                }
                 if let Some((ref ml, ref mut draft)) = self.smart_folder_modal {
                     if ml.cancel_btn.contains(x, y) {
                         self.smart_folder_modal = None;
@@ -4585,6 +4883,18 @@ impl AppWindowHandler for NotesApp {
                 if ch.is_control() {
                     return;
                 }
+                if let Some(ref mut lm) = self.lock_modal {
+                    if lm.hint_focused {
+                        if lm.hint.chars().count() < 64 {
+                            lm.hint.push(ch);
+                        }
+                    } else if lm.password.chars().count() < 64 {
+                        lm.password.push(ch);
+                    }
+                    lm.error = None;
+                    self.damage = Damage::FULL;
+                    return;
+                }
                 if let Some((_, ref mut draft)) = self.smart_folder_modal {
                     let f = if draft.name_focused {
                         &mut draft.name
@@ -4700,6 +5010,28 @@ impl AppWindowHandler for NotesApp {
             _ => {}
         }
 
+        if let Some(topmost) = self.pending_keep_on_top.take() {
+            let hwnd = window.hwnd();
+            let after = if topmost {
+                windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
+            };
+            // SAFETY: Standard Win32 z-order toggle for our own top-level window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    hwnd,
+                    Some(after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
+        }
         let animating = self.needs_frame(false);
         window.set_animating(animating);
         if self.damage.is_dirty() {
@@ -4708,6 +5040,72 @@ impl AppWindowHandler for NotesApp {
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        if let Some(note) = self.pending_export_note.take() {
+            let default_name = format!(
+                "{}.md",
+                if note.title.trim().is_empty() { "note" } else { note.title.trim() }
+            );
+            return Some(Box::new(move || {
+                let filters = [
+                    ("Markdown", "*.md"),
+                    ("PDF", "*.pdf"),
+                    ("HTML", "*.html"),
+                    ("Text", "*.txt"),
+                ];
+                if let Some(dest) = crate::app_kit::file_dialog::pick_save_path(
+                    &filters,
+                    Some("md"),
+                    Some(&default_name),
+                ) {
+                    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("md");
+                    if let Ok(bytes) = export::export_note(&note, ext) {
+                        let _ = std::fs::write(dest, bytes);
+                    }
+                }
+                None
+            }));
+        }
+        if let Some(imported) = self.completed_import.take() {
+            if let Some((title, doc)) = imported {
+                self.create_note(false);
+                if let Some(id) = self.selected_note {
+                    self.editor.set_doc(doc);
+                    if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+                        n.title = title;
+                    }
+                    self.schedule_autosave();
+                }
+            }
+            self.paint(window);
+            window.set_animating(self.needs_frame(false));
+        }
+        if self.pending_import_dialog {
+            self.pending_import_dialog = false;
+            let completed = Rc::clone(&self.completed_import);
+            return Some(Box::new(move || {
+                let filters = [
+                    ("Markdown", "*.md"),
+                    ("HTML", "*.html"),
+                    ("ENEX", "*.enex"),
+                    ("Text", "*.txt"),
+                ];
+                let result = crate::app_kit::file_dialog::pick_open_path(&filters).and_then(|path| {
+                    let raw = std::fs::read_to_string(&path).ok()?;
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+                    let doc = export::import_document(ext, &raw);
+                    let title = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Imported")
+                        .to_string();
+                    Some((title, doc))
+                });
+                completed.set(Some(result));
+                Some(Box::new(|win, handler| {
+                    let _ = handler.take_deferred_modal(win);
+                }))
+            }));
+        }
         if let Some((src_name, default_name)) = self.pending_export_wav.take() {
             let src_path = self.attachments_dir.join(src_name);
             let label = self.strings().audio_export_wav;
@@ -5120,5 +5518,46 @@ mod tests {
         app.audio_status_msg = Some(app.strings().audio_mic_unavailable.to_string());
         app.handle_key(vk::ESCAPE, WinModifiers::default());
         assert!(app.audio_status_msg.is_none());
+    }
+
+    #[test]
+    fn locked_note_encrypts_at_rest_and_excludes_fts() {
+        let mut app = test_app(true);
+        app.create_note(false);
+        let id = app.selected_note.unwrap();
+        app.editor.insert_text("Tax Return\nConfidential SSN 123-45-6789");
+        app.schedule_autosave();
+        app.flush_dirty_note();
+
+        // Create vault and encrypt note using real Windows CNG BCrypt AES-256-GCM.
+        app.trigger_lock_toggle();
+        assert!(app.lock_modal.as_ref().is_some_and(|m| m.creating));
+        if let Some(ref mut lm) = app.lock_modal {
+            lm.password = "hunter2".into();
+        }
+        app.apply_lock_modal();
+        assert!(app.notes.iter().find(|n| n.id == id).unwrap().locked);
+        assert!(app.db.search_fts("Confidential").is_empty());
+        let raw = app.db.load_raw_doc_json(id).unwrap();
+        assert!(raw.starts_with(crypto::ENVELOPE_PREFIX));
+        assert!(!raw.contains("Confidential"));
+
+        // Wrong password keeps note locked.
+        app.vault_key = None;
+        app.trigger_lock_toggle();
+        if let Some(ref mut lm) = app.lock_modal {
+            lm.password = "wrong".into();
+        }
+        app.apply_lock_modal();
+        assert!(app.lock_modal.as_ref().is_some_and(|m| m.error.is_some()));
+        assert!(app.notes.iter().find(|n| n.id == id).unwrap().locked);
+
+        // Right password decrypts and restores content.
+        if let Some(ref mut lm) = app.lock_modal {
+            lm.password = "hunter2".into();
+        }
+        app.apply_lock_modal();
+        assert!(!app.notes.iter().find(|n| n.id == id).unwrap().locked);
+        assert!(app.editor.doc.plain_text().contains("Confidential"));
     }
 }

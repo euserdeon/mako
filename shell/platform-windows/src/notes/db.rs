@@ -181,8 +181,17 @@ impl NotesDb {
                 .query_map([], |row| {
                     let doc_json: String = row.get(3)?;
                     let tags_json: String = row.get(4)?;
-                    let doc: NoteDoc = serde_json::from_str(&doc_json).unwrap_or_default();
-                    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                    let is_enc = doc_json.starts_with(super::crypto::ENVELOPE_PREFIX);
+                    let doc: NoteDoc = if is_enc {
+                        NoteDoc::default()
+                    } else {
+                        serde_json::from_str(&doc_json).unwrap_or_default()
+                    };
+                    let tags: Vec<String> = if is_enc {
+                        Vec::new()
+                    } else {
+                        serde_json::from_str(&tags_json).unwrap_or_default()
+                    };
                     Ok(Note {
                         id: row.get::<_, i64>(0)? as u64,
                         folder_id: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
@@ -194,7 +203,7 @@ impl NotesDb {
                         deleted_at: row.get(7)?,
                         pinned: row.get::<_, i64>(8)? != 0,
                         is_quick_note: row.get::<_, i64>(9)? != 0,
-                        locked: row.get::<_, i64>(10)? != 0,
+                        locked: row.get::<_, i64>(10)? != 0 || is_enc,
                         preview_attachment: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                     })
                 })
@@ -311,6 +320,56 @@ impl NotesDb {
 
         tx.commit().map_err(|e| format!("commit note tx: {e}"))?;
         Ok(())
+    }
+
+    /// Reads the vault JSON verifier from `meta` (`'lock_vault'`), if configured.
+    pub(crate) fn load_vault(&self) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = 'lock_vault'", [], |r| r.get(0))
+            .ok()
+    }
+
+    /// Persists the vault JSON verifier into `meta` (`'lock_vault'`).
+    pub(crate) fn save_vault(&mut self, json: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('lock_vault', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .map_err(|e| format!("save vault: {e}"))?;
+        Ok(())
+    }
+
+    /// Writes an encrypted `MAKOENC1:` envelope into `notes.doc_json` with empty `plain_text`/tags
+    /// and removes the note from FTS5 so zero sensitive text leaks on disk.
+    pub(crate) fn save_encrypted_note(
+        &mut self,
+        note: &Note,
+        encrypted_doc_json: &str,
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| format!("begin tx: {e}"))?;
+        tx.execute(
+            "UPDATE notes SET doc_json = ?1, plain_text = '', tags_json = '[]', locked = 1, modified_at = ?2
+             WHERE id = ?3",
+            params![encrypted_doc_json, note.modified_at, note.id as i64],
+        )
+        .map_err(|e| format!("update encrypted note: {e}"))?;
+        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note.id as i64])
+            .map_err(|e| format!("delete fts: {e}"))?;
+        tx.commit().map_err(|e| format!("commit encrypted note: {e}"))?;
+        Ok(())
+    }
+
+    /// Reads raw `doc_json` directly from SQLite (used when decrypting a locked note).
+    pub(crate) fn load_raw_doc_json(&self, note_id: NoteId) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT doc_json FROM notes WHERE id = ?1",
+                params![note_id as i64],
+                |r| r.get(0),
+            )
+            .ok()
     }
 
     pub(crate) fn delete_note_permanently(&mut self, note_id: NoteId) -> Result<(), String> {

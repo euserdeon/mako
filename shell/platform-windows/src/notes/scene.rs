@@ -142,6 +142,17 @@ pub(super) struct NotesView<'a> {
     pub audio_rec_elapsed_ms: u64,
     pub audio_rec_peaks: &'a [u8],
     pub audio_status_msg: Option<&'a str>,
+    // Bloco 10 Locked Notes modal.
+    pub lock_modal: Option<LockModalView<'a>>,
+}
+
+/// Read-only view model for the centered password Lock / Unlock modal.
+pub(super) struct LockModalView<'a> {
+    pub creating: bool,
+    pub password_len: usize,
+    pub hint: &'a str,
+    pub hint_focused: bool,
+    pub error: Option<&'a str>,
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -463,6 +474,124 @@ impl Scene {
                     tokens.primary,
                 );
             }
+        }
+        if let Some(ref lm) = view.lock_modal {
+            let px = |d: f32| (d * s).round();
+            canvas.fill_rect(
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                with_alpha(0xFF_000000, if tokens.dark { 0.45 } else { 0.25 }),
+            );
+            let pw = px(360.0);
+            let ph = px(if lm.creating { 214.0 } else { 172.0 });
+            let panel = RectF::new(
+                ((width as f32 - pw) * 0.5).round(),
+                ((height as f32 - ph) * 0.5).round(),
+                pw,
+                ph,
+            );
+            let pr = px(16.0);
+            let bg = if tokens.dark { 0xFF_2A2A2E } else { 0xFF_FFFFFF };
+            canvas.drop_shadow(panel, pr, 28.0 * s, 10.0 * s, with_alpha(0xFF_000000, 0.30));
+            canvas.fill_rounded_rect(panel, pr, bg);
+            canvas.stroke_rounded_rect_specular(
+                panel,
+                pr,
+                if tokens.dark { 0x38_FFFFFF } else { 0xFF_FFFFFF },
+                if tokens.dark { 0x1E_FFFFFF } else { 0x22_000000 },
+            );
+
+            let title = if lm.creating {
+                view.strings.lock_create_password
+            } else {
+                view.strings.locked_note_title
+            };
+            self.text.draw_text_in_rect(
+                &mut canvas,
+                title,
+                RectF::new(panel.x + px(20.0), panel.y + px(18.0), panel.width - px(40.0), px(24.0)),
+                FontFace::Bold,
+                px(15.0),
+                tokens.primary,
+            );
+            self.text.draw_text_in_rect(
+                &mut canvas,
+                view.strings.locked_note_prompt,
+                RectF::new(panel.x + px(20.0), panel.y + px(42.0), panel.width - px(40.0), px(18.0)),
+                FontFace::Regular,
+                px(11.5),
+                tokens.muted,
+            );
+
+            let field_bg = if tokens.dark { 0xFF_1E1E22 } else { 0xFF_F3F3F5 };
+            let pass_r = RectF::new(panel.x + px(20.0), panel.y + px(68.0), panel.width - px(40.0), px(32.0));
+            canvas.fill_rounded_rect(pass_r, px(8.0), field_bg);
+            if !lm.hint_focused {
+                canvas.focus_ring(pass_r, px(8.0), palette.accent, s);
+            }
+            let masked: String = "•".repeat(lm.password_len.min(32));
+            self.text.draw_text_in_rect(
+                &mut canvas,
+                &masked,
+                RectF::new(pass_r.x + px(10.0), pass_r.y, pass_r.width - px(20.0), pass_r.height),
+                FontFace::Semibold,
+                px(14.0),
+                tokens.primary,
+            );
+
+            let mut cur_y = pass_r.bottom() + px(10.0);
+            if lm.creating {
+                let hint_r = RectF::new(panel.x + px(20.0), cur_y, panel.width - px(40.0), px(30.0));
+                canvas.fill_rounded_rect(hint_r, px(8.0), field_bg);
+                if lm.hint_focused {
+                    canvas.focus_ring(hint_r, px(8.0), palette.accent, s);
+                }
+                let shown = if lm.hint.is_empty() {
+                    view.strings.lock_hint_placeholder
+                } else {
+                    lm.hint
+                };
+                self.text.draw_text_in_rect(
+                    &mut canvas,
+                    shown,
+                    RectF::new(hint_r.x + px(10.0), hint_r.y, hint_r.width - px(20.0), hint_r.height),
+                    FontFace::Regular,
+                    px(12.0),
+                    if lm.hint.is_empty() { tokens.muted } else { tokens.primary },
+                );
+                cur_y = hint_r.bottom() + px(8.0);
+            }
+
+            if let Some(err) = lm.error {
+                self.text.draw_text_in_rect(
+                    &mut canvas,
+                    err,
+                    RectF::new(panel.x + px(20.0), cur_y, panel.width - px(40.0), px(18.0)),
+                    FontFace::Semibold,
+                    px(11.0),
+                    0xFF_FF3B30,
+                );
+            }
+
+            let ok_w = px(104.0);
+            let btn_h = px(28.0);
+            let ok_r = RectF::new(panel.right() - px(20.0) - ok_w, panel.bottom() - px(44.0), ok_w, btn_h);
+            let cancel_r = RectF::new(ok_r.x - px(8.0) - px(78.0), ok_r.y, px(78.0), btn_h);
+            canvas.fill_rounded_rect(cancel_r, px(8.0), with_alpha(tokens.primary, 0.08));
+            self.text.draw_text_centered(&mut canvas, view.strings.cancel, cancel_r, FontFace::Semibold, px(12.0), tokens.primary);
+            canvas.fill_rounded_rect(ok_r, px(8.0), palette.accent);
+            let ok_lbl = if lm.creating {
+                view.strings.lock_set_password_btn
+            } else {
+                view.strings.lock_unlock_btn
+            };
+            self.text.draw_text_centered(
+                &mut canvas,
+                ok_lbl,
+                ok_r,
+                FontFace::Semibold,
+                px(12.0),
+                if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF },
+            );
         }
         if view.markup_active
             && !view.browser_active
