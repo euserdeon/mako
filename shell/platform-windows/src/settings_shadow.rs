@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WM_ACTIVATE, WM_DESTROY, WM_SHOWWINDOW,
-    WM_WINDOWPOSCHANGED,
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WM_ACTIVATE, WM_DESTROY, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGED,
 };
 use windows::core::w;
 
@@ -40,6 +40,9 @@ struct Attached {
     radius: f32,
     active: bool,
     dark: bool,
+    /// True while the user is actively dragging/resizing (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`).
+    /// Keeps the staging DIB allocated across resize steps, then releases it back to 0 bytes idle.
+    resizing: bool,
 }
 
 /// Gives `owner` (a Settings window on this thread) a macOS shadow. Returns `false` when the
@@ -57,6 +60,7 @@ pub(crate) fn attach(owner: HWND, radius_dip: f32, dark: bool) -> bool {
             radius: radius_dip,
             active: false,
             dark,
+            resizing: false,
         });
     });
     true
@@ -73,6 +77,11 @@ pub(crate) fn observe(owner: HWND, msg: u32, wparam: usize) {
     match msg {
         WM_ACTIVATE => with_owner(owner, |a| a.active = (wparam & 0xFFFF) != 0),
         WM_WINDOWPOSCHANGED | WM_SHOWWINDOW => with_owner(owner, |_| {}),
+        WM_ENTERSIZEMOVE => update_attached(owner, |a| a.resizing = true),
+        WM_EXITSIZEMOVE => update_attached(owner, |a| {
+            a.resizing = false;
+            a.shadow.release_surface();
+        }),
         WM_DESTROY => {
             ATTACHED.with(|cell| {
                 cell.borrow_mut().retain(|a| a.owner != owner);
@@ -80,6 +89,17 @@ pub(crate) fn observe(owner: HWND, msg: u32, wparam: usize) {
         }
         _ => {}
     }
+}
+
+fn update_attached(owner: HWND, update: impl FnOnce(&mut Attached)) {
+    ATTACHED.with(|cell| {
+        let Ok(mut list) = cell.try_borrow_mut() else {
+            return;
+        };
+        if let Some(a) = list.iter_mut().find(|a| a.owner == owner) {
+            update(a);
+        }
+    });
 }
 
 fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
@@ -105,8 +125,9 @@ fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
             0 => 1.0,
             d => d as f32 / 96.0,
         };
-        let (radius, active, dark) = ((a.radius * dpi).round(), a.active, a.dark);
-        a.shadow.follow(owner, frame, radius, dpi, active, dark);
+        let (radius, active, dark, resizing) =
+            ((a.radius * dpi).round(), a.active, a.dark, a.resizing);
+        a.shadow.follow(owner, frame, radius, dpi, active, dark, resizing);
     });
 }
 
@@ -171,6 +192,10 @@ impl SettingsShadow {
 
     /// Places the shadow under `owner`'s `frame` (physical screen pixels), repainting only
     /// when its size or look changed. `None` hides it (minimized, maximized, hidden).
+    ///
+    /// When `keep_surface` is `false` (idle outside an active drag-resize), the GDI DIB staging
+    /// bitmap is released immediately after `UpdateLayeredWindow` hands the shadow pixels to DWM.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn follow(
         &mut self,
         owner: HWND,
@@ -179,6 +204,7 @@ impl SettingsShadow {
         dpi: f32,
         active: bool,
         dark: bool,
+        keep_surface: bool,
     ) {
         let Some(frame) = frame.filter(|f| f.width > 0 && f.height > 0) else {
             if self.visible {
@@ -202,7 +228,7 @@ impl SettingsShadow {
         };
         let (x, y) = (frame.x - margin, frame.y - margin);
         let (w, h) = (frame.width + margin * 2, frame.height + margin * 2);
-        if self.painted != Some(look) && self.paint(look, margin, x, y, w, h) {
+        if self.painted != Some(look) && self.paint(look, margin, x, y, w, h, keep_surface) {
             self.painted = Some(look);
         }
         // SAFETY: Moves our own shadow directly beneath the Settings window without
@@ -221,18 +247,40 @@ impl SettingsShadow {
         self.visible = true;
     }
 
-    fn paint(&mut self, look: Look, margin: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    /// Drops the GDI DIB staging surface so an idle window holds 0 bytes of shadow staging RAM.
+    pub(crate) fn release_surface(&mut self) {
+        self.surface = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        look: Look,
+        margin: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        keep_surface: bool,
+    ) -> bool {
         if !self.surface.as_ref().is_some_and(|s| s.holds(w, h)) {
             // Dropped first, so the old bitmap is gone before the new one is made.
             self.surface = None;
-            self.surface = Surface::new(w, h);
+            let (sw, sh) = surface_alloc_size(w, h, keep_surface);
+            self.surface = Surface::new(sw, sh);
         }
         let Some(surface) = self.surface.as_mut() else {
             return false;
         };
         let stride = surface.width as usize;
         render_into(surface.pixels(), stride, look, margin, w, h);
-        surface.present(self.hwnd, x, y, w, h)
+        let ok = surface.present(self.hwnd, x, y, w, h);
+        // `UpdateLayeredWindow` already copied the layered bitmap into DWM synchronously.
+        // Outside an interactive resize drag, drop our CPU DIB section immediately to free 8–15 MiB.
+        if !keep_surface {
+            self.surface = None;
+        }
+        ok
     }
 }
 
@@ -444,8 +492,18 @@ fn fits(have: i32, need: i32) -> bool {
     need <= have && have <= roomy(need) + 256
 }
 
+/// Allocates exact dimensions for one-shot idle paints and `roomy` padded dimensions while
+/// interactively resizing so drag-resize frames avoid reallocating the DIB section.
+fn surface_alloc_size(w: i32, h: i32, keep_surface: bool) -> (i32, i32) {
+    if keep_surface {
+        (roomy(w), roomy(h))
+    } else {
+        (w.max(1), h.max(1))
+    }
+}
+
 /// The bitmap the shadow is painted into and shown from: a 32bpp top-down DIB section selected
-/// into a memory DC, kept while the shadow fits in it.
+/// into a memory DC, kept while actively resizing and released once idle.
 struct Surface {
     memory: HDC,
     bitmap: HBITMAP,
@@ -457,9 +515,9 @@ struct Surface {
 }
 
 impl Surface {
-    /// A surface with room for `w` by `h` pixels, or `None` if GDI would not make one.
-    fn new(w: i32, h: i32) -> Option<Self> {
-        let (width, height) = (roomy(w), roomy(h));
+    /// A surface with exact room for `width` by `height` pixels, or `None` if GDI would not make one.
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let (width, height) = (width.max(1), height.max(1));
         // SAFETY: A memory DC and a standard 32bpp top-down DIB section selected into it. Both
         // are released in `Drop`, or right here if the section could not be made.
         unsafe {
@@ -649,6 +707,8 @@ mod tests {
         assert!(fits(roomy(700), 500), "a little smaller keeps it");
         assert!(!fits(roomy(700), 769), "too small");
         assert!(!fits(roomy(1400), 300), "far too large");
+        assert_eq!(surface_alloc_size(700, 500, false), (700, 500));
+        assert_eq!(surface_alloc_size(700, 500, true), (roomy(700), roomy(500)));
     }
 
     #[test]
