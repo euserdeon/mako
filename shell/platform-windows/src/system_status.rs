@@ -2959,6 +2959,8 @@ fn localized_pinned_title(pin: &PinnedApp, lang: Language) -> String {
     let lower_exec = pin.exec.to_ascii_lowercase();
     if lower_exec.ends_with("mako-calendar.exe") {
         calendar_strings(lang).calendar.to_string()
+    } else if lower_exec.ends_with("mako-notes.exe") {
+        shell_core::i18n::notes_strings_in(lang).app_name.to_string()
     } else if lower_exec.ends_with("mako-activity.exe") {
         shell_core::activity_strings_in(lang).app_title.to_string()
     } else if lower_exec.ends_with("mako-settings.exe") {

@@ -475,6 +475,7 @@ pub fn spawn_notify_activity(appearance: Appearance) {
 
 /// The appearance the Calendar has not been told yet, and whether a worker is telling it.
 static CALENDAR_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+static NOTES_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 
 /// The same for Finder.
 static FINDER_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
@@ -514,6 +515,19 @@ pub fn spawn_notify_calendar(appearance: Appearance) {
         |appearance| {
             let message = CalendarMessage::AppearanceChanged { appearance };
             send_calendar_message(&default_calendar_pipe_name(), &message)
+        },
+    );
+}
+
+/// Tells an open Mako Notes window that the appearance (theme, accent, glass, language) changed.
+pub fn spawn_notify_notes(appearance: Appearance) {
+    tell_appearance(
+        &NOTES_NOTE,
+        "mako-dock-notes",
+        appearance,
+        |appearance| {
+            let message = shell_ipc::NotesMessage::AppearanceChanged { appearance };
+            shell_ipc::send_notes_message(&shell_ipc::default_notes_pipe_name(), &message)
         },
     );
 }
