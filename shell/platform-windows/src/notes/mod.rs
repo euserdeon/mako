@@ -3477,7 +3477,7 @@ impl NotesApp {
         }
     }
 
-    fn drain_ipc(&mut self, window: &mut MakoAppWindow) {
+    fn drain_ipc<W: NotesWindowHost>(&mut self, window: &mut W) {
         let mut msgs = Vec::new();
         if let Some(rx) = &self.ipc_rx {
             while let Ok(msg) = rx.try_recv() {
@@ -4123,35 +4123,112 @@ impl NotesApp {
     }
 }
 
-impl AppWindowHandler for NotesApp {
-    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
-        let light = self.layout.traffic_lights.hit_button(local_x, local_y);
-        standard_chrome_hit_test(
-            self.width as f32,
-            self.height as f32,
-            self.scale,
-            true,
-            self.maximized,
-            local_x,
-            local_y,
-            light,
-            self.layout.is_drag_area(local_x, local_y),
-        )
+trait NotesWindowHost {
+    fn capture_pointer(&self);
+    fn release_pointer(&self);
+    fn request_close(&self);
+    fn minimize(&self);
+    fn toggle_maximize(&self);
+    fn window_rect(&self) -> ScreenRect;
+    fn wake_handle(&self) -> crate::app_window::AppWakeHandle;
+    fn set_dark_mode(&mut self, dark: bool);
+    fn set_glass(&mut self, glass: shell_core::GlassProfile, dark: bool);
+    fn focus_and_restore(&self);
+    fn set_topmost(&mut self, topmost: bool);
+    fn set_animating(&mut self, active: bool);
+    fn paint_notes(&mut self, app: &mut NotesApp);
+}
+
+impl NotesWindowHost for MakoAppWindow {
+    fn capture_pointer(&self) {
+        MakoAppWindow::capture_pointer(self);
     }
 
-    fn cursor_shape(&self) -> WinCursor {
-        if self.splitter_drag.is_some() {
-            return WinCursor::ResizeEw;
-        }
-        match self.hovered {
-            Some(Hit::SplitterSidebar | Hit::SplitterList) => WinCursor::ResizeEw,
-            Some(Hit::EditorBody) => WinCursor::Text,
-            Some(Hit::Search) if self.search_expanded => WinCursor::Text,
-            _ => WinCursor::Arrow,
+    fn release_pointer(&self) {
+        MakoAppWindow::release_pointer(self);
+    }
+
+    fn request_close(&self) {
+        MakoAppWindow::request_close(self);
+    }
+
+    fn minimize(&self) {
+        MakoAppWindow::minimize(self);
+    }
+
+    fn toggle_maximize(&self) {
+        MakoAppWindow::toggle_maximize(self);
+    }
+
+    fn window_rect(&self) -> ScreenRect {
+        MakoAppWindow::window_rect(self)
+    }
+
+    fn wake_handle(&self) -> crate::app_window::AppWakeHandle {
+        MakoAppWindow::wake_handle(self)
+    }
+
+    fn set_dark_mode(&mut self, dark: bool) {
+        MakoAppWindow::set_dark_mode(self, dark);
+    }
+
+    fn set_glass(&mut self, glass: shell_core::GlassProfile, dark: bool) {
+        MakoAppWindow::set_glass(self, glass, dark);
+    }
+
+    fn focus_and_restore(&self) {
+        MakoAppWindow::focus_and_restore(self);
+    }
+
+    fn set_topmost(&mut self, topmost: bool) {
+        let hwnd = self.hwnd();
+        let after = if topmost {
+            windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
+        } else {
+            windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
+        };
+        // SAFETY: Standard Win32 z-order toggle for our own top-level window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
         }
     }
 
-    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+    fn set_animating(&mut self, active: bool) {
+        MakoAppWindow::set_animating(self, active);
+    }
+
+    fn paint_notes(&mut self, app: &mut NotesApp) {
+        app.paint(self);
+    }
+}
+
+impl NotesApp {
+    /// Processes a single window event and always runs the post-event epilogue (keep-on-top,
+    /// animation pacer update, and dirty repaint) so early returns inside event handlers can
+    /// never freeze the displayed frame.
+    fn handle_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
+        self.dispatch_event(window, event);
+        if let Some(topmost) = self.pending_keep_on_top.take() {
+            window.set_topmost(topmost);
+        }
+        let animating = self.needs_frame(false);
+        window.set_animating(animating);
+        if self.damage.is_dirty() {
+            window.paint_notes(self);
+        }
+    }
+
+    fn dispatch_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
         match event {
             AppWindowEvent::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.splitter_drag {
@@ -4169,7 +4246,6 @@ impl AppWindowHandler for NotesApp {
                     }
                     self.rebuild_layout();
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if self.text_dragging && self.selected_note.is_some() {
@@ -4181,7 +4257,6 @@ impl AppWindowHandler for NotesApp {
                     );
                     self.editor.selection.cursor = pos;
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if let Some((bi, ci, last_x, tbl_w)) = self.table_col_drag {
@@ -4191,7 +4266,6 @@ impl AppWindowHandler for NotesApp {
                         self.editor.table_mutate(bi, |t| t.resize_col(ci, dw));
                         self.table_col_drag = Some((bi, ci, x, tbl_w));
                         self.schedule_autosave();
-                        self.paint(window);
                     }
                     return;
                 }
@@ -4217,7 +4291,6 @@ impl AppWindowHandler for NotesApp {
                         };
                         self.drag_target_folder = target;
                         self.damage = Damage::FULL;
-                        self.paint(window);
                     }
                     return;
                 }
@@ -4270,7 +4343,6 @@ impl AppWindowHandler for NotesApp {
                         _ => {}
                     }
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if self.markup_active {
@@ -4344,6 +4416,7 @@ impl AppWindowHandler for NotesApp {
                 let l_changed = self.lights.state.on_pointer_leave();
                 self.lights_changed(l_changed);
                 self.hovered = None;
+                self.format_popover_hover = None;
                 self.sidebar_phys.set_hovered(None);
                 self.damage = Damage::FULL;
             }
@@ -4360,6 +4433,7 @@ impl AppWindowHandler for NotesApp {
                 self.lasso_dragging = false;
                 self.lasso_move_last = None;
                 self.markup_bar_press = None;
+                self.format_popover_press = None;
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
@@ -5063,34 +5137,39 @@ impl AppWindowHandler for NotesApp {
             }
             _ => {}
         }
+    }
+}
 
-        if let Some(topmost) = self.pending_keep_on_top.take() {
-            let hwnd = window.hwnd();
-            let after = if topmost {
-                windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
-            } else {
-                windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
-            };
-            // SAFETY: Standard Win32 z-order toggle for our own top-level window.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                    hwnd,
-                    Some(after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-                );
-            }
+impl AppWindowHandler for NotesApp {
+    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
+        let light = self.layout.traffic_lights.hit_button(local_x, local_y);
+        standard_chrome_hit_test(
+            self.width as f32,
+            self.height as f32,
+            self.scale,
+            true,
+            self.maximized,
+            local_x,
+            local_y,
+            light,
+            self.layout.is_drag_area(local_x, local_y),
+        )
+    }
+
+    fn cursor_shape(&self) -> WinCursor {
+        if self.splitter_drag.is_some() {
+            return WinCursor::ResizeEw;
         }
-        let animating = self.needs_frame(false);
-        window.set_animating(animating);
-        if self.damage.is_dirty() {
-            self.paint(window);
+        match self.hovered {
+            Some(Hit::SplitterSidebar | Hit::SplitterList) => WinCursor::ResizeEw,
+            Some(Hit::EditorBody) => WinCursor::Text,
+            Some(Hit::Search) if self.search_expanded => WinCursor::Text,
+            _ => WinCursor::Arrow,
         }
+    }
+
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        self.handle_event(window, event);
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
