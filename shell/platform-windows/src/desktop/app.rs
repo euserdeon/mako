@@ -1173,6 +1173,8 @@ impl App {
 
     fn start_menu_capture(&mut self) -> Option<MenuCapture> {
         if self.menu_capture.is_none() {
+            static PREWARMED: std::sync::Once = std::sync::Once::new();
+            PREWARMED.call_once(crate::glass_menu::prewarm_shader);
             self.menu_capture = self.gpu.as_deref().map(start_menu_capture);
         }
         self.menu_capture.clone()
@@ -1383,8 +1385,6 @@ pub fn run_desktop_app() -> Result<(), PortError> {
     let os_dark = windows_apps_use_dark_theme();
     let fonts = Win32FontSource.load_ui_fonts();
     let gpu = DCompContext::new().map(std::sync::Arc::new);
-    // What the driver makes of the glass it keeps, and the first menu would wait for that.
-    crate::glass_menu::prewarm_shader();
     let mut ui = DesktopUi::new(
         TextEngine::from_system_fonts(&fonts),
         appearance.desktop,

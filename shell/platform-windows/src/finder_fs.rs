@@ -1416,6 +1416,9 @@ impl FileIconPort for Win32FileIconProvider {
             format!("file.{key}")
         };
         let icon = Self::extract_shell_icon(&dummy, true, desired_size);
+        if self.ext_cache.len() > 512 {
+            self.ext_cache.clear();
+        }
         self.ext_cache.insert(key, icon.clone());
         icon
     }
