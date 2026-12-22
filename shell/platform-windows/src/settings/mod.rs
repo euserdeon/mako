@@ -2347,6 +2347,11 @@ impl AppWindowHandler for SettingsApp {
                 self.set_focused(focused);
                 self.mark_control(self.view.keyboard_focus);
             }
+            AppWindowEvent::Minimized => {
+                // Release the CPU framebuffer while minimized; reallocated cleanly on restore.
+                self.frame = Vec::new();
+                self.damage = Damage::FULL;
+            }
             AppWindowEvent::PaintRequested => {
                 self.damage = Damage::FULL;
             }

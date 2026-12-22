@@ -859,7 +859,7 @@ impl SpaceApp {
     }
 
     fn paint(&mut self, window: &mut MakoAppWindow) {
-        if !self.damage.is_dirty() {
+        if self.closing || window.is_minimized() || !self.damage.is_dirty() {
             return;
         }
         let w = self.width as usize;
@@ -1279,9 +1279,13 @@ impl AppWindowHandler for SpaceApp {
                 return;
             }
             AppWindowEvent::SmokeTimeout => {}
-            // Space keeps nothing dropped on it, and minimized it simply waits.
-            AppWindowEvent::Minimized
-            | AppWindowEvent::ExternalDrop(_)
+            AppWindowEvent::Minimized => {
+                // Release the CPU framebuffer while minimized; reallocated cleanly on restore.
+                self.pixels = Vec::new();
+                self.damage = Damage::Clean;
+            }
+            // Space keeps nothing dropped on it.
+            AppWindowEvent::ExternalDrop(_)
             | AppWindowEvent::KeyUp { .. }
             | AppWindowEvent::SystemMotionChanged(_) => {}
         }

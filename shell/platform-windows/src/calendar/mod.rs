@@ -5554,6 +5554,12 @@ impl AppWindowHandler for CalendarApp {
                     self.damage = Damage::Full;
                 }
             }
+            AppWindowEvent::Minimized => {
+                // Release both CPU framebuffers while minimized; reallocated cleanly on restore.
+                self.frame = Vec::new();
+                self.base = Vec::new();
+                self.damage = Damage::Full;
+            }
             AppWindowEvent::PaintRequested => {
                 self.refresh_today();
                 self.damage = Damage::Full;

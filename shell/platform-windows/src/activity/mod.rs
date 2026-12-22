@@ -2002,6 +2002,9 @@ impl AppWindowHandler for ActivityApp {
                         sampler.set_paused(true);
                     }
                 }
+                // Release the CPU framebuffer while minimized; reallocated on restore.
+                self.frame = Vec::new();
+                self.mark_full();
             }
             AppWindowEvent::Resized {
                 width,

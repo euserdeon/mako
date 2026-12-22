@@ -3162,7 +3162,7 @@ impl NotesApp {
     }
 
     fn paint(&mut self, window: &mut MakoAppWindow) {
-        if !self.damage.is_dirty() {
+        if self.closing || window.is_minimized() || !self.damage.is_dirty() {
             return;
         }
         let needed = (self.width as usize) * (self.height as usize);
@@ -5247,6 +5247,11 @@ impl NotesApp {
                     self.damage = Damage::FULL;
                 }
             }
+            AppWindowEvent::Minimized => {
+                // Release the CPU framebuffer while minimized; restored cleanly on Resized/PaintRequested.
+                self.frame_buf = Vec::new();
+                self.damage = Damage::default();
+            }
             AppWindowEvent::PaintRequested => {
                 self.damage = Damage::FULL;
             }
@@ -6168,5 +6173,17 @@ mod tests {
             .find(|n| Some(n.id) == app.selected_note)
             .expect("saved note in SQLite");
         assert!(saved.doc.plain_text().contains('A'));
+    }
+
+    #[test]
+    fn minimizing_releases_cpu_framebuffer_without_painting() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.frame_buf = vec![0xFF_112233; 256 * 256];
+        app.damage = Damage::FULL;
+
+        app.handle_event(&mut host, AppWindowEvent::Minimized);
+        assert_eq!(app.frame_buf.capacity(), 0);
+        assert_eq!(host.take_paints(), 0);
     }
 }
