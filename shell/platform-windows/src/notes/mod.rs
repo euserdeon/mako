@@ -65,7 +65,9 @@ use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_fs::local_utc_offset_secs;
 use crate::finder_ipc::NotesIpcServer;
-use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
+use crate::finder_window::{
+    MenuCapture, refresh_menu_capture_wallpaper, start_menu_capture, wait_for_menu_capture,
+};
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::system_ui_language;
@@ -305,7 +307,6 @@ pub fn run_notes_app() -> Result<(), PortError> {
         let wake = window.wake_handle();
         let _ipc = NotesIpcServer::start(ipc_tx.clone(), wake);
         app.wallpaper.load(window.window_rect(), wake);
-        app.menu_capture = window.ensure_dcomp_ctx().map(|ctx| start_menu_capture(&ctx));
         let (cw, ch, cs) = window.client_size_and_dpi();
         app.set_size_and_scale(cw, ch, cs);
         let opening = !window.is_visible();
@@ -5232,6 +5233,9 @@ impl NotesApp {
             }
             AppWindowEvent::WallpaperChanged => {
                 self.wallpaper.load(window.window_rect(), window.wake_handle());
+                if let Some(ref capture) = self.menu_capture {
+                    refresh_menu_capture_wallpaper(capture);
+                }
                 self.damage = Damage::FULL;
             }
             AppWindowEvent::WorkerWake => {
@@ -5436,6 +5440,9 @@ impl AppWindowHandler for NotesApp {
         let scale = self.scale;
         let dcomp_ctx = window.ensure_dcomp_ctx();
         let completed = Rc::clone(&self.completed_menu_action);
+        if self.menu_capture.is_none() {
+            self.menu_capture = dcomp_ctx.as_deref().map(start_menu_capture);
+        }
         let capture = self.menu_capture.clone();
         Some(Box::new(move || {
             let capture = capture.as_ref().and_then(wait_for_menu_capture);
