@@ -1,17 +1,13 @@
 //! Loads native Windows UI TrueType fonts (`Segoe UI Variable` / `Segoe UI` + `Consolas`)
-//! for macOS-style grayscale antialiasing in `finder-render`.
+//! on demand for `mako_ui::TextEngine`.
+//!
+//! Raw `.ttf` bytes are never pinned in static `Vec<u8>` caches: each face is read once when
+//! first requested, parsed into a process-shared `Arc<fontdue::Font>` inside `mako_ui`, and the
+//! temporary file buffer is immediately dropped.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
-use shell_ports::{FontSourcePort, SystemFonts};
-
-static REGULAR_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static SEMIBOLD_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static BOLD_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static ITALIC_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static BOLD_ITALIC_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static MONO_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+use shell_ports::{FontFaceSlot, FontSourcePort, SystemFonts};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32FontSource;
@@ -35,71 +31,76 @@ impl Win32FontSource {
         }
         Vec::new()
     }
+
+    /// Reads the raw TrueType bytes for a single [`FontFaceSlot`] on demand without retaining
+    /// the raw file bytes in process memory after `fontdue` parses them.
+    pub fn load_face_bytes(slot: FontFaceSlot) -> Vec<u8> {
+        let dir = Self::fonts_dir();
+        let candidates: &[&str] = match slot {
+            FontFaceSlot::Regular => &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"],
+            FontFaceSlot::Semibold => &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"],
+            FontFaceSlot::Bold => &["segoeuib.ttf", "arialbd.ttf"],
+            FontFaceSlot::Italic => &["segoeuii.ttf", "ariali.ttf"],
+            FontFaceSlot::BoldItalic => &["segoeuiz.ttf", "arialbi.ttf"],
+            FontFaceSlot::Mono => &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
+        };
+        Self::read_first_available(&dir, candidates)
+    }
 }
 
 impl FontSourcePort for Win32FontSource {
     fn load_ui_fonts(&self) -> SystemFonts {
-        let regular = REGULAR_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(
-                    &Self::fonts_dir(),
-                    &["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"],
-                )
-            })
-            .clone();
-        let semibold = SEMIBOLD_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(
-                    &Self::fonts_dir(),
-                    &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"],
-                )
-            })
-            .clone();
-        // Defer monospace and rich-text faces until an app actually requests them.
+        // Every face (Regular, Semibold, Bold, Italic, BoldItalic, Mono) resolves lazily on
+        // first draw and shares one parsed `Arc<fontdue::Font>` across all `TextEngine`s in the
+        // process, dropping raw `.ttf` bytes immediately after parsing.
         SystemFonts {
-            regular,
-            semibold,
-            bold: Vec::new(),
-            italic: Vec::new(),
-            bold_italic: Vec::new(),
-            mono: Vec::new(),
-            load_face: None,
+            load_face: Some(Self::load_face_bytes),
             fallback: Some(crate::glyph_fallback::SystemGlyphs::boxed),
+            ..SystemFonts::default()
         }
     }
 
     fn load_bold_font(&self) -> Vec<u8> {
-        BOLD_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(&Self::fonts_dir(), &["segoeuib.ttf", "arialbd.ttf"])
-            })
-            .clone()
+        Self::load_face_bytes(FontFaceSlot::Bold)
     }
 
     fn load_italic_font(&self) -> Vec<u8> {
-        ITALIC_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(&Self::fonts_dir(), &["segoeuii.ttf", "ariali.ttf"])
-            })
-            .clone()
+        Self::load_face_bytes(FontFaceSlot::Italic)
     }
 
     fn load_bold_italic_font(&self) -> Vec<u8> {
-        BOLD_ITALIC_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(&Self::fonts_dir(), &["segoeuiz.ttf", "arialbi.ttf"])
-            })
-            .clone()
+        Self::load_face_bytes(FontFaceSlot::BoldItalic)
     }
 
     fn load_mono_font(&self) -> Vec<u8> {
-        MONO_BYTES
-            .get_or_init(|| {
-                Self::read_first_available(
-                    &Self::fonts_dir(),
-                    &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
-                )
-            })
-            .clone()
+        Self::load_face_bytes(FontFaceSlot::Mono)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mako_ui::text::{FontFace, TextEngine};
+
+    #[test]
+    fn load_ui_fonts_uses_lazy_loader_with_zero_upfront_bytes() {
+        let fonts = Win32FontSource.load_ui_fonts();
+        assert!(fonts.regular.is_empty());
+        assert!(fonts.semibold.is_empty());
+        assert!(fonts.bold.is_empty());
+        assert!(fonts.italic.is_empty());
+        assert!(fonts.bold_italic.is_empty());
+        assert!(fonts.mono.is_empty());
+        assert!(fonts.load_face.is_some());
+
+        // Two TextEngines resolve TrueType lazily and share the parsed Arc<Font> without errors.
+        let mut a = TextEngine::from_system_fonts(&fonts);
+        let mut b = TextEngine::from_system_fonts(&fonts);
+        assert!(a.has_truetype());
+        assert!(b.has_truetype());
+        let wa = a.measure_width("Mako Notes", FontFace::Bold, 16.0);
+        let wb = b.measure_width("Mako Notes", FontFace::Bold, 16.0);
+        assert!(wa > 0.0);
+        assert!((wa - wb).abs() < 0.01);
     }
 }
