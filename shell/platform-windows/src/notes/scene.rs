@@ -144,6 +144,10 @@ pub(super) struct NotesView<'a> {
     pub audio_status_msg: Option<&'a str>,
     // Bloco 10 Locked Notes modal.
     pub lock_modal: Option<LockModalView<'a>>,
+    // Bloco 11 Notes Settings sheet.
+    pub settings_open: bool,
+    pub auto_sort_checklists: bool,
+    pub fetch_link_previews: bool,
 }
 
 /// Read-only view model for the centered password Lock / Unlock modal.
@@ -588,6 +592,115 @@ impl Scene {
                 &mut canvas,
                 ok_lbl,
                 ok_r,
+                FontFace::Semibold,
+                px(12.0),
+                if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF },
+            );
+        }
+        if view.settings_open {
+            let px = |d: f32| (d * s).round();
+            canvas.fill_rect(
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                with_alpha(0xFF_000000, if tokens.dark { 0.45 } else { 0.25 }),
+            );
+            let pw = px(420.0);
+            let ph = px(256.0);
+            let panel = RectF::new(
+                ((width as f32 - pw) * 0.5).round(),
+                ((height as f32 - ph) * 0.5).round(),
+                pw,
+                ph,
+            );
+            let pr = px(16.0);
+            let bg = if tokens.dark { 0xFF_2A2A2E } else { 0xFF_FFFFFF };
+            canvas.drop_shadow(panel, pr, 28.0 * s, 10.0 * s, with_alpha(0xFF_000000, 0.30));
+            canvas.fill_rounded_rect(panel, pr, bg);
+            canvas.stroke_rounded_rect_specular(
+                panel,
+                pr,
+                if tokens.dark { 0x38_FFFFFF } else { 0xFF_FFFFFF },
+                if tokens.dark { 0x1E_FFFFFF } else { 0x22_000000 },
+            );
+            self.text.draw_text_in_rect(
+                &mut canvas,
+                view.strings.settings_title,
+                RectF::new(panel.x + px(22.0), panel.y + px(18.0), panel.width - px(44.0), px(24.0)),
+                FontFace::Bold,
+                px(15.5),
+                tokens.primary,
+            );
+            let draw_toggle_row = |c: &mut Canvas<'_>, t: &mut TextEngine, row_y: f32, label: &str, on: bool| {
+                let row_r = RectF::new(panel.x + px(22.0), row_y, panel.width - px(44.0), px(34.0));
+                t.draw_text_in_rect(
+                    c,
+                    label,
+                    RectF::new(row_r.x, row_r.y, row_r.width - px(52.0), row_r.height),
+                    FontFace::Regular,
+                    px(12.5),
+                    tokens.primary,
+                );
+                let sw = RectF::new(row_r.right() - px(40.0), row_r.center_y() - px(11.0), px(40.0), px(22.0));
+                c.fill_rounded_rect(
+                    sw,
+                    sw.height * 0.5,
+                    if on { palette.accent } else { with_alpha(tokens.primary, 0.16) },
+                );
+                let knob_x = if on { sw.right() - px(19.0) } else { sw.x + px(3.0) };
+                c.fill_circle(knob_x + px(8.0), sw.center_y(), px(8.0), 0xFF_FFFFFF);
+            };
+            let y0 = panel.y + px(54.0);
+            let is_yellow = view.accent_mode == NotesAccentMode::NotesYellow;
+            draw_toggle_row(&mut canvas, &mut self.text, y0, view.strings.settings_use_notes_yellow, is_yellow);
+            draw_toggle_row(&mut canvas, &mut self.text, y0 + px(38.0), view.strings.settings_auto_sort_checklists, view.auto_sort_checklists);
+            draw_toggle_row(&mut canvas, &mut self.text, y0 + px(76.0), view.strings.settings_fetch_link_previews, view.fetch_link_previews);
+
+            // Math mode row pill switcher.
+            let my = y0 + px(116.0);
+            self.text.draw_text_in_rect(
+                &mut canvas,
+                view.strings.settings_math_results,
+                RectF::new(panel.x + px(22.0), my, px(160.0), px(30.0)),
+                FontFace::Regular,
+                px(12.5),
+                tokens.primary,
+            );
+            let m_labels = [
+                (MathMode::Suggest, view.strings.settings_math_suggest),
+                (MathMode::Insert, view.strings.settings_math_insert),
+                (MathMode::Off, view.strings.settings_math_off),
+            ];
+            let mut mx = panel.right() - px(22.0);
+            for (mode, lbl) in m_labels.iter().rev() {
+                let lw = (lbl.chars().count() as f32 * 5.8 + 18.0).round() * s;
+                mx -= lw;
+                let pill = RectF::new(mx, my + px(3.0), lw, px(24.0));
+                let active = view.math_mode == *mode;
+                canvas.fill_rounded_rect(
+                    pill,
+                    pill.height * 0.5,
+                    if active { palette.accent } else { with_alpha(tokens.primary, 0.08) },
+                );
+                self.text.draw_text_centered(
+                    &mut canvas,
+                    lbl,
+                    pill,
+                    FontFace::Semibold,
+                    px(10.0),
+                    if active {
+                        if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF }
+                    } else {
+                        tokens.primary
+                    },
+                );
+                mx -= px(6.0);
+            }
+
+            let done_r = RectF::new(panel.right() - px(22.0) - px(82.0), panel.bottom() - px(44.0), px(82.0), px(28.0));
+            canvas.fill_rounded_rect(done_r, px(8.0), palette.accent);
+            self.text.draw_text_centered(
+                &mut canvas,
+                view.strings.markup_done,
+                done_r,
                 FontFace::Semibold,
                 px(12.0),
                 if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF },

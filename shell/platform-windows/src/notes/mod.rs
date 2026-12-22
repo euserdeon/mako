@@ -375,6 +375,7 @@ enum MenuAction {
     ExportNote,
     ImportNote,
     ToggleKeepOnTop,
+    OpenSettings,
 }
 
 type CompletedImport = Rc<Cell<Option<Option<(String, notes_core::NoteDoc)>>>>;
@@ -507,6 +508,8 @@ pub(super) struct NotesApp {
     pending_export_note: Option<Note>,
     pending_import_dialog: bool,
     completed_import: CompletedImport,
+    // Bloco 11 Notes Settings sheet.
+    pub(in crate::notes) settings_open: bool,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -715,6 +718,7 @@ impl NotesApp {
             pending_export_note: None,
             pending_import_dialog: false,
             completed_import: Rc::new(Cell::new(None)),
+            settings_open: false,
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -2531,6 +2535,9 @@ impl NotesApp {
             entries.push(menu_item(18, s.action_keep_on_top, self.keep_on_top, false));
             actions.push((18, MenuAction::ToggleKeepOnTop));
             entries.push(GlassMenuEntry::Separator);
+            entries.push(menu_item(19, s.settings_title, false, false));
+            actions.push((19, MenuAction::OpenSettings));
+            entries.push(GlassMenuEntry::Separator);
             entries.push(menu_item(11, s.settings_math_suggest, self.prefs.math_mode == MathMode::Suggest, false));
             actions.push((11, MenuAction::SetMathMode(MathMode::Suggest)));
             entries.push(menu_item(12, s.settings_math_insert, self.prefs.math_mode == MathMode::Insert, false));
@@ -2768,6 +2775,10 @@ impl NotesApp {
             MenuAction::ToggleKeepOnTop => {
                 self.keep_on_top = !self.keep_on_top;
                 self.pending_keep_on_top = Some(self.keep_on_top);
+            }
+            MenuAction::OpenSettings => {
+                self.settings_open = true;
+                self.damage = Damage::FULL;
             }
         }
     }
@@ -3056,6 +3067,9 @@ impl NotesApp {
                 hint_focused: lm.hint_focused,
                 error: lm.error.as_deref(),
             }),
+            settings_open: self.settings_open,
+            auto_sort_checklists: self.prefs.auto_sort_checklists,
+            fetch_link_previews: self.prefs.fetch_link_previews,
         };
         self.scene.render_rect(
             pixels,
@@ -3605,7 +3619,10 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.lock_modal.take().is_some() || self.audio_status_msg.take().is_some() {
+            if self.settings_open {
+                self.settings_open = false;
+                self.damage = Damage::FULL;
+            } else if self.lock_modal.take().is_some() || self.audio_status_msg.take().is_some() {
                 self.damage = Damage::FULL;
             } else if self.markup_color_popover_open {
                 self.markup_color_popover_open = false;
@@ -4346,6 +4363,43 @@ impl AppWindowHandler for NotesApp {
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
+                if self.settings_open {
+                    let px = |d: f32| (d * self.scale).round();
+                    let w = self.width as f32;
+                    let h = self.height as f32;
+                    let pw = px(420.0);
+                    let ph = px(256.0);
+                    let panel = RectF::new(((w - pw) * 0.5).round(), ((h - ph) * 0.5).round(), pw, ph);
+                    let y0 = panel.y + px(54.0);
+                    let row_hit = |ry: f32| RectF::new(panel.x + px(22.0), ry, panel.width - px(44.0), px(34.0)).contains(x, y);
+                    let done_r = RectF::new(panel.right() - px(22.0) - px(82.0), panel.bottom() - px(44.0), px(82.0), px(28.0));
+                    if done_r.contains(x, y) || !panel.contains(x, y) {
+                        self.settings_open = false;
+                    } else if row_hit(y0) {
+                        self.prefs.accent_mode = if self.prefs.accent_mode == notes_core::NotesAccentMode::NotesYellow {
+                            notes_core::NotesAccentMode::SystemAccent
+                        } else {
+                            notes_core::NotesAccentMode::NotesYellow
+                        };
+                        self.persist_prefs();
+                    } else if row_hit(y0 + px(38.0)) {
+                        self.prefs.auto_sort_checklists = !self.prefs.auto_sort_checklists;
+                        self.persist_prefs();
+                    } else if row_hit(y0 + px(76.0)) {
+                        self.prefs.fetch_link_previews = !self.prefs.fetch_link_previews;
+                        self.persist_prefs();
+                    } else if row_hit(y0 + px(116.0)) {
+                        self.prefs.math_mode = match self.prefs.math_mode {
+                            MathMode::Suggest => MathMode::Insert,
+                            MathMode::Insert => MathMode::Off,
+                            MathMode::Off => MathMode::Suggest,
+                        };
+                        self.persist_prefs();
+                        self.rebuild_doc_layout();
+                    }
+                    self.damage = Damage::FULL;
+                    return;
+                }
                 if let Some(ref lm) = self.lock_modal {
                     let px = |d: f32| (d * self.scale).round();
                     let w = self.width as f32;
