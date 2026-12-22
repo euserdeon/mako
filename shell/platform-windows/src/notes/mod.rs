@@ -5831,4 +5831,335 @@ mod tests {
         assert!(!app.notes.iter().find(|n| n.id == id).unwrap().locked);
         assert!(app.editor.doc.plain_text().contains("Confidential"));
     }
+
+    #[derive(Default)]
+    struct FakeWindowHost {
+        paints: usize,
+        animating: bool,
+        autosave_timer_armed: bool,
+        autosave_delay_ms: Option<u32>,
+        topmost: Option<bool>,
+    }
+
+    impl FakeWindowHost {
+        fn take_paints(&mut self) -> usize {
+            std::mem::take(&mut self.paints)
+        }
+    }
+
+    impl NotesWindowHost for FakeWindowHost {
+        fn capture_pointer(&self) {}
+        fn release_pointer(&self) {}
+        fn request_close(&self) {}
+        fn minimize(&self) {}
+        fn toggle_maximize(&self) {}
+        fn window_rect(&self) -> ScreenRect {
+            ScreenRect::new(0, 0, 1180, 760)
+        }
+        fn wake_handle(&self) -> crate::app_window::AppWakeHandle {
+            crate::app_window::AppWakeHandle::noop_for_test()
+        }
+        fn set_dark_mode(&mut self, _dark: bool) {}
+        fn set_glass(&mut self, _glass: shell_core::GlassProfile, _dark: bool) {}
+        fn focus_and_restore(&self) {}
+        fn set_topmost(&mut self, topmost: bool) {
+            self.topmost = Some(topmost);
+        }
+        fn arm_autosave_timer(&mut self, delay_ms: u32) {
+            self.autosave_timer_armed = true;
+            self.autosave_delay_ms = Some(delay_ms);
+        }
+        fn cancel_autosave_timer(&mut self) {
+            self.autosave_timer_armed = false;
+            self.autosave_delay_ms = None;
+        }
+        fn set_animating(&mut self, active: bool) {
+            self.animating = active;
+        }
+        fn paint_notes(&mut self, app: &mut NotesApp) {
+            self.paints += 1;
+            app.damage = Damage::CLEAN;
+        }
+    }
+
+    #[test]
+    fn format_popover_pointer_flow_paints_hover_press_and_style_change_immediately() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.editor.insert_text("Meeting Notes");
+        app.schedule_autosave();
+        app.flush_dirty_note();
+        app.step_motion(Instant::now());
+        assert!(!app.needs_frame(false), "app starts settled at 0% GPU");
+        app.damage = Damage::CLEAN;
+        host.autosave_timer_armed = false;
+
+        let title_font_px = app.doc_layout.lines[0].font_px;
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Title);
+
+        // Open `Aa` popover via real pointer events through handle_event.
+        let aa = app.layout.format_aa_btn.expect("format Aa button rect");
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: aa.center_x(),
+                y: aa.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: aa.center_x(),
+                y: aa.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_open);
+        assert_eq!(host.take_paints(), 1);
+        assert!(!host.animating, "reduced motion popover settles at 0% GPU");
+
+        let heading_rect = app
+            .format_popover_layout
+            .items
+            .iter()
+            .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Heading))
+            .expect("Heading button in Aa popover")
+            .rect;
+        let body_rect = app
+            .format_popover_layout
+            .items
+            .iter()
+            .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Body))
+            .expect("Body button in Aa popover")
+            .rect;
+
+        // Hover over Heading -> 1 immediate paint; moving within same button -> 0 extra paints.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(
+            app.format_popover_hover,
+            Some(FormatAction::Paragraph(ParagraphKind::Heading))
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: heading_rect.center_x() + 1.0,
+                y: heading_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 0);
+
+        // MouseDown on Heading -> immediate pressed feedback paint.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(
+            app.format_popover_press,
+            Some(FormatAction::Paragraph(ParagraphKind::Heading))
+        );
+        assert_eq!(host.take_paints(), 1);
+
+        // MouseUp on Heading -> applies style, re-lays out doc, repaints immediately, arms autosave.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Heading);
+        assert!(app.doc_layout.lines[0].font_px < title_font_px);
+        assert!(
+            app.format_popover_layout
+                .items
+                .iter()
+                .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Heading))
+                .is_some_and(|it| it.selected)
+        );
+        assert!(host.autosave_timer_armed);
+        assert!(!host.animating);
+
+        // Press on Body, drag out and release outside -> cancels without applying Body.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: 4.0,
+                y: 4.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Heading);
+        assert!(app.format_popover_press.is_none());
+        assert_eq!(host.take_paints(), 1);
+
+        // MouseLeave clears popover hover; CaptureLost clears popover press.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_hover.is_some());
+        let _ = host.take_paints();
+        app.handle_event(&mut host, AppWindowEvent::MouseLeave);
+        assert!(app.format_popover_hover.is_none());
+        assert_eq!(host.take_paints(), 1);
+
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_press.is_some());
+        app.handle_event(&mut host, AppWindowEvent::CaptureLost);
+        assert!(app.format_popover_press.is_none());
+    }
+
+    #[test]
+    fn modal_and_settings_clicks_paint_immediately_via_handle_event() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.damage = Damage::CLEAN;
+
+        // Settings sheet click toggles preference and paints immediately.
+        app.settings_open = true;
+        let initial_accent = app.prefs.accent_mode;
+        let pw = 420.0_f32;
+        let ph = 256.0_f32;
+        let px = ((app.width as f32 - pw) * 0.5).round();
+        let py = ((app.height as f32 - ph) * 0.5).round();
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: px + 40.0,
+                y: py + 64.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_ne!(app.prefs.accent_mode, initial_accent);
+        assert_eq!(host.take_paints(), 1);
+
+        // Clicking outside settings closes the sheet and paints immediately.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: 8.0,
+                y: 8.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(!app.settings_open);
+        assert_eq!(host.take_paints(), 1);
+
+        // Lock modal typing and cancel button both repaint immediately.
+        app.trigger_lock_toggle();
+        app.damage = Damage::CLEAN;
+        app.handle_event(&mut host, AppWindowEvent::Char('s'));
+        assert_eq!(
+            app.lock_modal.as_ref().map(|m| m.password.as_str()),
+            Some("s")
+        );
+        assert_eq!(host.take_paints(), 1);
+
+        let lpw = 360.0_f32;
+        let lph = 214.0_f32;
+        let lx = ((app.width as f32 - lpw) * 0.5).round();
+        let ly = ((app.height as f32 - lph) * 0.5).round();
+        let ok_x = lx + lpw - 20.0 - 104.0;
+        let cancel_x = ok_x - 8.0 - 78.0;
+        let cancel_y = ly + lph - 44.0;
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: cancel_x + 20.0,
+                y: cancel_y + 12.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.lock_modal.is_none());
+        assert_eq!(host.take_paints(), 1);
+    }
+
+    #[test]
+    fn autosave_timer_arms_without_waking_gpu_and_flushes_cleanly() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.editor_focused = true;
+        app.flush_dirty_note();
+        app.sync_autosave_timer(&mut host);
+        app.step_motion(Instant::now());
+        assert!(!app.needs_frame(false), "app starts settled at 0% GPU");
+        app.damage = Damage::CLEAN;
+
+        app.handle_event(&mut host, AppWindowEvent::Char('A'));
+        assert_eq!(host.take_paints(), 1);
+        assert!(app.editor.dirty);
+        assert!(host.autosave_timer_armed);
+        assert_eq!(
+            host.autosave_delay_ms,
+            Some(AUTOSAVE_DELAY.as_millis() as u32)
+        );
+        assert!(
+            !host.animating,
+            "autosave debounce must keep 0% GPU at idle"
+        );
+        assert!(!app.needs_frame(false));
+
+        // Simulate one-shot WM_TIMER firing.
+        app.flush_dirty_note();
+        app.sync_autosave_timer(&mut host);
+        assert!(!app.editor.dirty);
+        assert!(!host.autosave_timer_armed);
+        let persisted = app.db.load_all().expect("load persisted notes");
+        let saved = persisted
+            .notes
+            .iter()
+            .find(|n| Some(n.id) == app.selected_note)
+            .expect("saved note in SQLite");
+        assert!(saved.doc.plain_text().contains('A'));
+    }
 }
