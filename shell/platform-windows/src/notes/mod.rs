@@ -30,11 +30,11 @@ use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
 use notes_core::{
-    DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget, MatchMode, Note,
-    NoteId, NotesPreferences, PageHistory, ParagraphKind, SearchQuery, SearchQuickFilter,
-    SidebarSelection, SmartFolder, SmartFolderId, SortBy, SortDirection, SystemView, ViewMode,
-    doc_to_markdown, find_in_doc, find_note_link_trigger, group_notes, matches_smart_folder,
-    replace_tag_in_note, search_notes,
+    BlockKind, DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget,
+    MatchMode, MathLineResult, MathMode, Note, NoteId, NotesPreferences, PageHistory,
+    ParagraphKind, SearchQuery, SearchQuickFilter, SidebarSelection, SmartFolder, SmartFolderId,
+    SortBy, SortDirection, SystemView, ViewMode, doc_to_markdown, evaluate_note_math, find_in_doc,
+    find_note_link_trigger, group_notes, matches_smart_folder, replace_tag_in_note, search_notes,
 };
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
 use shell_core::{
@@ -340,6 +340,12 @@ enum MenuAction {
     DeleteTag(String),
     ToggleViewMode,
     EmptyTrash,
+    TableAddRow(usize, usize),
+    TableDeleteRow(usize, usize),
+    TableAddCol(usize, usize),
+    TableDeleteCol(usize, usize),
+    TableConvertToText(usize),
+    SetMathMode(MathMode),
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +406,10 @@ pub(super) struct NotesApp {
     drag_target_folder: Option<Option<FolderId>>,
     pub(in crate::notes) smart_folder_modal: Option<(SmartFolderModalLayout, SmartFolderDraft)>,
     rename_modal: Option<(RenameTarget, TextField)>,
+    // Bloco 6 tables & math state.
+    pub(in crate::notes) active_table_cell: Option<(usize, usize, usize)>,
+    table_col_drag: Option<(usize, usize, f32, f32)>, // (block_idx, col_idx, last_x, table_w)
+    math_results: Vec<MathLineResult>,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -550,6 +560,9 @@ impl NotesApp {
             drag_target_folder: None,
             smart_folder_modal: None,
             rename_modal: None,
+            active_table_cell: None,
+            table_col_drag: None,
+            math_results: Vec::new(),
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -1049,8 +1062,14 @@ impl NotesApp {
                 self.doc_layout.content_height + (48.0 * self.scale).round(),
                 self.layout.editor_viewport.height,
             );
+            self.math_results = if self.prefs.math_mode == MathMode::Off {
+                Vec::new()
+            } else {
+                evaluate_note_math(&self.editor.doc)
+            };
         } else {
             self.doc_layout = DocLayout::default();
+            self.math_results.clear();
             self.editor_scroller.set_bounds(0.0, self.layout.editor_viewport.height);
         }
         if (self.format_popover_open || self.format_popover_spring.value > 0.01)
@@ -1687,6 +1706,60 @@ impl NotesApp {
         });
     }
 
+    fn accept_math_on_active_block(&mut self) -> bool {
+        if self.prefs.math_mode == MathMode::Off {
+            return false;
+        }
+        let b_idx = self.editor.selection.cursor.block_idx;
+        let Some(res) = self
+            .math_results
+            .iter()
+            .find(|m| m.block_idx == b_idx)
+            .cloned()
+        else {
+            return false;
+        };
+        let plain = self
+            .editor
+            .doc
+            .blocks
+            .get(b_idx)
+            .map_or_else(String::new, notes_core::Block::plain_text);
+        if !plain.trim_end().ends_with('=') {
+            return false;
+        }
+        let insert = format!(" {}", res.formatted);
+        let len = plain.chars().count();
+        self.editor.selection = DocSelection::collapsed(DocPos::new(b_idx, len));
+        self.editor.insert_text(&insert);
+        self.schedule_autosave();
+        true
+    }
+
+    fn queue_table_menu(&mut self, block_idx: usize, row: usize, col: usize, x: f32, y: f32) {
+        let s = self.strings();
+        self.pending_menu = Some(PendingMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries: vec![
+                menu_item(1, s.table_add_row, false, false),
+                menu_item(2, s.table_delete_row, false, true),
+                GlassMenuEntry::Separator,
+                menu_item(3, s.table_add_col, false, false),
+                menu_item(4, s.table_delete_col, false, true),
+                GlassMenuEntry::Separator,
+                menu_item(5, s.table_convert_to_text, false, false),
+            ],
+            actions: vec![
+                (1, MenuAction::TableAddRow(block_idx, row + 1)),
+                (2, MenuAction::TableDeleteRow(block_idx, row)),
+                (3, MenuAction::TableAddCol(block_idx, col + 1)),
+                (4, MenuAction::TableDeleteCol(block_idx, col)),
+                (5, MenuAction::TableConvertToText(block_idx)),
+            ],
+        });
+    }
+
     fn queue_more_menu(&mut self, anchor: RectF, placement: AnchorPlacement) {
         let s = self.strings();
         let mut entries = vec![
@@ -1740,6 +1813,13 @@ impl NotesApp {
                 entries.push(menu_item(5, s.action_copy_as_markdown, false, false));
                 actions.push((5, MenuAction::CopyAsMarkdown));
             }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(menu_item(11, s.settings_math_suggest, self.prefs.math_mode == MathMode::Suggest, false));
+            actions.push((11, MenuAction::SetMathMode(MathMode::Suggest)));
+            entries.push(menu_item(12, s.settings_math_insert, self.prefs.math_mode == MathMode::Insert, false));
+            actions.push((12, MenuAction::SetMathMode(MathMode::Insert)));
+            entries.push(menu_item(13, s.settings_math_off, self.prefs.math_mode == MathMode::Off, false));
+            actions.push((13, MenuAction::SetMathMode(MathMode::Off)));
             entries.push(GlassMenuEntry::Separator);
             if note.is_deleted() {
                 entries.push(menu_item(6, s.action_restore, false, false));
@@ -1884,6 +1964,46 @@ impl NotesApp {
                 self.damage = Damage::FULL;
             }
             MenuAction::EmptyTrash => self.empty_trash(),
+            MenuAction::TableAddRow(bi, at) => {
+                if self.editor.table_mutate(bi, |t| {
+                    t.add_row(at);
+                    true
+                }) {
+                    self.schedule_autosave();
+                }
+            }
+            MenuAction::TableDeleteRow(bi, row) => {
+                if self.editor.table_mutate(bi, |t| t.remove_row(row)) {
+                    self.active_table_cell = None;
+                    self.schedule_autosave();
+                }
+            }
+            MenuAction::TableAddCol(bi, at) => {
+                if self.editor.table_mutate(bi, |t| {
+                    t.add_col(at);
+                    true
+                }) {
+                    self.schedule_autosave();
+                }
+            }
+            MenuAction::TableDeleteCol(bi, col) => {
+                if self.editor.table_mutate(bi, |t| t.remove_col(col)) {
+                    self.active_table_cell = None;
+                    self.schedule_autosave();
+                }
+            }
+            MenuAction::TableConvertToText(bi) => {
+                if self.editor.convert_table_to_text(bi) {
+                    self.active_table_cell = None;
+                    self.schedule_autosave();
+                }
+            }
+            MenuAction::SetMathMode(mode) => {
+                self.prefs.math_mode = mode;
+                self.persist_prefs();
+                self.rebuild_doc_layout();
+                self.damage = Damage::FULL;
+            }
         }
     }
 
@@ -2093,6 +2213,9 @@ impl NotesApp {
             rename_modal: self.rename_modal.as_ref().map(|(t, f)| (t, f)),
             now_secs: now_unix,
             smart_folders: &self.smart_folders,
+            active_table_cell: self.active_table_cell,
+            math_mode: self.prefs.math_mode,
+            math_results: &self.math_results,
         };
         self.scene.render_rect(
             pixels,
@@ -2363,6 +2486,45 @@ impl NotesApp {
                     }
                     return;
                 }
+                // 3. Native table cell or +row/+col handle click.
+                let doc_y = y + sy;
+                for bv in &self.doc_layout.blocks {
+                    if let Some(ref tv) = bv.table {
+                        if tv.add_row_btn.contains(x, doc_y)
+                            && self.active_table_cell.is_some_and(|(bi, _, _)| bi == tv.block_idx)
+                        {
+                            self.editor.table_mutate(tv.block_idx, |t| {
+                                t.add_row(t.row_count());
+                                true
+                            });
+                            self.schedule_autosave();
+                            return;
+                        }
+                        if tv.add_col_btn.contains(x, doc_y)
+                            && self.active_table_cell.is_some_and(|(bi, _, _)| bi == tv.block_idx)
+                        {
+                            self.editor.table_mutate(tv.block_idx, |t| {
+                                t.add_col(t.col_count());
+                                true
+                            });
+                            self.schedule_autosave();
+                            return;
+                        }
+                        for r in 0..tv.rows {
+                            for c in 0..tv.cols {
+                                if tv.cell_rect(r, c).is_some_and(|cr| cr.contains(x, doc_y)) {
+                                    self.active_table_cell = Some((tv.block_idx, r, c));
+                                    self.editor_focused = true;
+                                    self.list_focused = false;
+                                    self.show_caret = true;
+                                    self.damage = Damage::FULL;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.active_table_cell = None;
                 let pos = hit_test_pos(
                     &self.doc_layout,
                     &mut self.scene.text,
@@ -2509,7 +2671,10 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.smart_folder_modal.is_some() {
+            if self.active_table_cell.is_some() {
+                self.active_table_cell = None;
+                self.damage = Damage::FULL;
+            } else if self.smart_folder_modal.is_some() {
                 self.smart_folder_modal = None;
                 self.damage = Damage::FULL;
             } else if self.rename_modal.is_some() {
@@ -2774,14 +2939,83 @@ impl NotesApp {
                     _ => {}
                 }
             }
+            if let Some((bi, r, c)) = self.active_table_cell {
+                let dims = match self.editor.doc.blocks.get(bi).map(|b| &b.kind) {
+                    Some(BlockKind::Table(t)) => Some((t.row_count(), t.col_count())),
+                    _ => None,
+                };
+                if let Some((rows, cols)) = dims {
+                    match key {
+                        vk::TAB => {
+                            let (mut nr, mut nc) = (r, c);
+                            if mods.shift {
+                                if nc > 0 {
+                                    nc -= 1;
+                                } else if nr > 0 {
+                                    nr -= 1;
+                                    nc = cols - 1;
+                                }
+                            } else if nc + 1 < cols {
+                                nc += 1;
+                            } else if nr + 1 < rows {
+                                nr += 1;
+                                nc = 0;
+                            } else {
+                                self.editor.table_mutate(bi, |t| {
+                                    t.add_row(rows);
+                                    true
+                                });
+                                nr += 1;
+                                nc = 0;
+                                self.schedule_autosave();
+                            }
+                            self.active_table_cell = Some((bi, nr, nc));
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                        vk::UP if r > 0 => {
+                            self.active_table_cell = Some((bi, r - 1, c));
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                        vk::DOWN if r + 1 < rows => {
+                            self.active_table_cell = Some((bi, r + 1, c));
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                        vk::BACKSPACE => {
+                            let cur = match self.editor.doc.blocks.get(bi).map(|b| &b.kind) {
+                                Some(BlockKind::Table(t)) => {
+                                    t.rows.get(r).and_then(|row| row.get(c)).map(notes_core::TableCell::plain_text).unwrap_or_default()
+                                }
+                                _ => String::new(),
+                            };
+                            let mut chars: Vec<char> = cur.chars().collect();
+                            if chars.pop().is_some() {
+                                let next: String = chars.into_iter().collect();
+                                self.editor.table_set_cell(bi, r, c, &next);
+                                self.schedule_autosave();
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             match key {
                 vk::TAB => {
+                    if self.accept_math_on_active_block() {
+                        return;
+                    }
                     let delta = if mods.shift { -1 } else { 1 };
                     if self.editor.indent_blocks(delta) {
                         self.schedule_autosave();
                     }
                 }
                 vk::ENTER => {
+                    if self.prefs.math_mode == MathMode::Suggest && self.accept_math_on_active_block() {
+                        return;
+                    }
                     self.editor.insert_newline();
                     self.link_suggest = None;
                     self.schedule_autosave();
@@ -2955,6 +3189,17 @@ impl AppWindowHandler for NotesApp {
                     self.paint(window);
                     return;
                 }
+                if let Some((bi, ci, last_x, tbl_w)) = self.table_col_drag {
+                    let dx = x - last_x;
+                    if dx.abs() > 0.5 {
+                        let dw = dx / tbl_w.max(60.0);
+                        self.editor.table_mutate(bi, |t| t.resize_col(ci, dw));
+                        self.table_col_drag = Some((bi, ci, x, tbl_w));
+                        self.schedule_autosave();
+                        self.paint(window);
+                    }
+                    return;
+                }
                 if let Some((nid, sx, sy, _, _, mut active)) = self.note_drag {
                     if !active && ((x - sx).abs() > 6.0 * self.scale || (y - sy).abs() > 6.0 * self.scale) {
                         active = true;
@@ -3032,6 +3277,7 @@ impl AppWindowHandler for NotesApp {
                 self.splitter_drag = None;
                 self.text_dragging = false;
                 self.note_drag = None;
+                self.table_col_drag = None;
                 self.drag_target_folder = None;
                 self.pressed = None;
             }
@@ -3139,8 +3385,22 @@ impl AppWindowHandler for NotesApp {
                                 }
                                 return;
                             }
+                            let doc_y = y + self.editor_scroller.offset();
+                            let divider_hit = self.doc_layout.blocks.iter().find_map(|bv| {
+                                let tv = bv.table.as_ref()?;
+                                tv.col_dividers
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, dr)| dr.contains(x, doc_y))
+                                    .map(|(ci, _)| (tv.block_idx, ci, x, tv.rect.width))
+                            });
+                            if let Some(drag) = divider_hit {
+                                self.table_col_drag = Some(drag);
+                                window.capture_pointer();
+                                return;
+                            }
                             self.activate_hit(hit, x, y);
-                            self.text_dragging = self.selected_note.is_some();
+                            self.text_dragging = self.selected_note.is_some() && self.active_table_cell.is_none();
                             if self.text_dragging {
                                 window.capture_pointer();
                             }
@@ -3160,6 +3420,24 @@ impl AppWindowHandler for NotesApp {
             }
             AppWindowEvent::MouseDown { x, y, button: 1, .. } => {
                 match self.layout.hit_test(x, y) {
+                    Some(Hit::EditorBody) => {
+                        let doc_y = y + self.editor_scroller.offset();
+                        let cell_hit = self.doc_layout.blocks.iter().find_map(|bv| {
+                            let tv = bv.table.as_ref()?;
+                            for r in 0..tv.rows {
+                                for c in 0..tv.cols {
+                                    if tv.cell_rect(r, c).is_some_and(|cr| cr.contains(x, doc_y)) {
+                                        return Some((tv.block_idx, r, c));
+                                    }
+                                }
+                            }
+                            None
+                        });
+                        if let Some((bi, r, c)) = cell_hit {
+                            self.active_table_cell = Some((bi, r, c));
+                            self.queue_table_menu(bi, r, c, x, y);
+                        }
+                    }
                     Some(Hit::NoteRow(id)) => {
                         self.select_note(Some(id));
                         self.queue_more_menu(RectF::new(x, y, 1.0, 1.0), AnchorPlacement::Cursor);
@@ -3203,6 +3481,11 @@ impl AppWindowHandler for NotesApp {
                         ChromeAction::Minimize => window.minimize(),
                         ChromeAction::ToggleMaximize => window.toggle_maximize(),
                     }
+                    return;
+                }
+                if self.table_col_drag.take().is_some() {
+                    window.release_pointer();
+                    self.schedule_autosave();
                     return;
                 }
                 if let Some((nid, _, _, _, _, active)) = self.note_drag.take() {
@@ -3283,10 +3566,28 @@ impl AppWindowHandler for NotesApp {
                         self.damage = Damage::FULL;
                     }
                 } else if self.editor_focused && self.selected_note.is_some() {
-                    let mut buf = [0u8; 4];
-                    self.editor.insert_text(ch.encode_utf8(&mut buf));
-                    self.schedule_autosave();
-                    self.update_link_suggest();
+                    if let Some((bi, r, c)) = self.active_table_cell {
+                        let mut cur = match self.editor.doc.blocks.get(bi).map(|b| &b.kind) {
+                            Some(BlockKind::Table(t)) => t
+                                .rows
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                                .map(notes_core::TableCell::plain_text)
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                        cur.push(ch);
+                        self.editor.table_set_cell(bi, r, c, &cur);
+                        self.schedule_autosave();
+                    } else {
+                        let mut buf = [0u8; 4];
+                        self.editor.insert_text(ch.encode_utf8(&mut buf));
+                        self.schedule_autosave();
+                        if ch == '=' && self.prefs.math_mode == MathMode::Insert {
+                            let _ = self.accept_math_on_active_block();
+                        }
+                        self.update_link_suggest();
+                    }
                 }
             }
             AppWindowEvent::Resized {
@@ -3553,5 +3854,33 @@ mod tests {
         app.delete_or_restore_selected();
         app.empty_trash();
         assert!(app.notes.is_empty());
+    }
+
+    #[test]
+    fn tables_and_inline_math_work() {
+        let mut app = test_app(true);
+        app.create_note(false);
+        app.editor.insert_text("Trip Budget\nflight = 1200\nhotel = 800\nflight + hotel =");
+        app.schedule_autosave();
+        assert_eq!(app.math_results.len(), 1);
+        assert_eq!(app.math_results[0].formatted, "2000");
+
+        // Accepting suggestion inserts result right after `=`.
+        let last_b = app.editor.doc.blocks.len() - 1;
+        app.editor.selection = DocSelection::collapsed(DocPos::new(
+            last_b,
+            app.editor.doc.blocks[last_b].text_char_len(),
+        ));
+        assert!(app.accept_math_on_active_block());
+        assert!(app.editor.doc.plain_text().contains("flight + hotel = 2000"));
+
+        // Native table insertion, cell edit, resize, and convert to text.
+        app.editor.insert_table(2, 2);
+        let tbl_idx = app.editor.doc.blocks.len() - 2;
+        assert!(app.editor.table_set_cell(tbl_idx, 0, 0, "City"));
+        assert!(app.editor.table_set_cell(tbl_idx, 0, 1, "Days"));
+        assert!(app.editor.table_mutate(tbl_idx, |t| t.resize_col(0, 0.1)));
+        assert!(app.editor.convert_table_to_text(tbl_idx));
+        assert!(app.editor.doc.plain_text().contains("City\tDays"));
     }
 }

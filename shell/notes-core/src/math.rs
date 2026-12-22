@@ -214,4 +214,13 @@ mod tests {
         let doc = plain_text_to_doc("https://a.com?x=1\na == b\n==highlight==");
         assert!(evaluate_note_math(&doc).is_empty());
     }
+
+    #[test]
+    fn handles_division_by_zero_and_self_reference_safely() {
+        let doc = plain_text_to_doc("10 / 0 =\nx = x + 1 =\na = 10\nb = a * 3\nb + 5 =");
+        let res = evaluate_note_math(&doc);
+        // Only `b + 5 = 35` evaluates cleanly without panic or infinite loop.
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].formatted, "35");
+    }
 }

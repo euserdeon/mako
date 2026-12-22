@@ -708,6 +708,110 @@ impl EditorState {
         self.dirty = true;
     }
 
+    /// Replaces the text of a single table cell (with Undo snapshot).
+    pub fn table_set_cell(
+        &mut self,
+        block_idx: usize,
+        row: usize,
+        col: usize,
+        text: &str,
+    ) -> bool {
+        let Some(BlockKind::Table(table)) = self.doc.blocks.get(block_idx).map(|b| &b.kind) else {
+            return false;
+        };
+        if row >= table.rows.len() || col >= table.rows[row].len() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(BlockKind::Table(table)) = self.doc.blocks.get_mut(block_idx).map(|b| &mut b.kind)
+        {
+            table.rows[row][col] = crate::model::TableCell::from_text(text);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Mutates a table block structurally (add/remove row/col, resize column).
+    pub fn table_mutate(
+        &mut self,
+        block_idx: usize,
+        op: impl FnOnce(&mut TableData) -> bool,
+    ) -> bool {
+        if !matches!(
+            self.doc.blocks.get(block_idx).map(|b| &b.kind),
+            Some(BlockKind::Table(_))
+        ) {
+            return false;
+        }
+        self.checkpoint();
+        let changed = match self.doc.blocks.get_mut(block_idx).map(|b| &mut b.kind) {
+            Some(BlockKind::Table(table)) => op(table),
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Converts a table block back into plain `Body` text paragraphs (TSV lines).
+    pub fn convert_table_to_text(&mut self, block_idx: usize) -> bool {
+        let Some(BlockKind::Table(table)) = self.doc.blocks.get(block_idx).map(|b| &b.kind) else {
+            return false;
+        };
+        let tsv = table.to_tsv();
+        self.checkpoint();
+        self.doc.blocks.remove(block_idx);
+        let lines: Vec<&str> = tsv.lines().collect();
+        if lines.is_empty() {
+            let id = self.doc.alloc_block_id();
+            self.doc
+                .blocks
+                .insert(block_idx, Block::text(id, ParagraphKind::Body, ""));
+        } else {
+            for (i, line) in lines.into_iter().enumerate() {
+                let id = self.doc.alloc_block_id();
+                self.doc
+                    .blocks
+                    .insert(block_idx + i, Block::text(id, ParagraphKind::Body, line));
+            }
+        }
+        self.selection = DocSelection::collapsed(DocPos::new(block_idx, 0));
+        self.dirty = true;
+        true
+    }
+
+    /// Converts the active multi-line selection (or current block) into a table using TSV rules.
+    pub fn convert_selection_to_table(&mut self) -> bool {
+        let raw = if !self.selection.is_collapsed() {
+            self.selected_text()
+        } else {
+            self.doc
+                .blocks
+                .get(self.selection.cursor.block_idx)
+                .map_or_else(String::new, Block::plain_text)
+        };
+        if raw.trim().is_empty() {
+            return false;
+        }
+        self.checkpoint();
+        let insert_at = self.selection.ordered().0.block_idx;
+        let table = TableData::from_tsv(&raw);
+        if !self.selection.is_collapsed() {
+            self.delete_selection_inner();
+        }
+        let table_id = self.doc.alloc_block_id();
+        self.doc.blocks.insert(
+            insert_at.min(self.doc.blocks.len()),
+            Block {
+                id: table_id,
+                kind: BlockKind::Table(table),
+            },
+        );
+        self.dirty = true;
+        true
+    }
+
     /// Returns the paragraph style of the block containing the caret.
     pub fn active_block_kind(&self) -> ParagraphKind {
         self.doc
@@ -1082,5 +1186,23 @@ mod tests {
         assert_eq!(ed.doc.note_links(), vec![42]);
         assert!(ed.undo());
         assert!(ed.doc.note_links().is_empty());
+    }
+
+    #[test]
+    fn table_cell_edits_mutations_and_tsv_conversion_work() {
+        let mut ed = EditorState::new(NoteDoc::new_empty(ParagraphKind::Title));
+        ed.insert_table(2, 2);
+        assert!(ed.table_set_cell(1, 0, 0, "Item"));
+        assert!(ed.table_set_cell(1, 0, 1, "Price"));
+        assert!(ed.table_mutate(1, |t| {
+            t.add_row(2);
+            true
+        }));
+        assert!(ed.table_set_cell(1, 2, 0, "Bread"));
+        assert!(ed.convert_table_to_text(1));
+        assert!(ed.doc.plain_text().contains("Item\tPrice"));
+        assert!(ed.doc.plain_text().contains("Bread"));
+        assert!(ed.undo());
+        assert!(matches!(ed.doc.blocks[1].kind, BlockKind::Table(_)));
     }
 }

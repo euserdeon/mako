@@ -15,8 +15,8 @@ use mako_ui::widgets::toolbar::{
     ToolbarCell, draw_toolbar_cells, draw_toolbar_glass, toolbar_ink,
 };
 use notes_core::{
-    DocPos, DocSelection, Folder, FolderId, Note, NoteDoc, NoteId, NotesAccentMode,
-    SidebarSelection, SmartFolder, SortBy, SystemView, ViewMode,
+    DocPos, DocSelection, Folder, FolderId, MathLineResult, MathMode, Note, NoteDoc, NoteId,
+    NotesAccentMode, SidebarSelection, SmartFolder, SortBy, SystemView, ViewMode,
 };
 use shell_core::i18n::{NotesStrings, fill};
 use shell_core::{Appearance, ScreenRect};
@@ -96,6 +96,10 @@ pub(super) struct NotesView<'a> {
     pub now_secs: i64,
     #[allow(dead_code)]
     pub smart_folders: &'a [SmartFolder],
+    // Bloco 6 tables & math state.
+    pub active_table_cell: Option<(usize, usize, usize)>,
+    pub math_mode: MathMode,
+    pub math_results: &'a [MathLineResult],
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -1140,6 +1144,9 @@ impl Scene {
                 view.find_matches,
                 view.active_match,
                 view.hover_heading_idx,
+                view.active_table_cell,
+                view.math_mode,
+                view.math_results,
                 view.note_title_fn,
                 palette,
                 tokens,
