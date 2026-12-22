@@ -3,5 +3,7 @@
 
 pub(crate) mod clipboard;
 pub(crate) mod damage;
+pub(crate) mod file_dialog;
+pub(crate) mod image;
 pub(crate) mod input;
 pub(crate) mod wallpaper;

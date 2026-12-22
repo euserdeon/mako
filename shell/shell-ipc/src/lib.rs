@@ -167,6 +167,31 @@ pub enum CalendarMessage {
     },
 }
 
+/// Messages sent to the Notes app (`\\.\pipe\mako-notes-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
+pub enum NotesMessage {
+    /// Bring the existing Mako Notes window forward (single instance).
+    Focus,
+    /// Open a specific note by id and bring the window forward.
+    OpenNote { note_id: u64 },
+    /// Create a Quick Note (optionally seeded with title/body) and focus it.
+    CreateQuickNote {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
+    /// Open the global Attachments Browser view.
+    ShowAttachmentsBrowser,
+    /// The shell's appearance changed (theme, accent, glass, language, reduce motion).
+    AppearanceChanged { appearance: Appearance },
+    /// Another process (e.g. Spotlight offline write) modified `notes.db`; reload.
+    ReloadData,
+}
+
 /// Messages sent to the Activity Monitor app (`\\.\pipe\mako-activity-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -243,6 +268,12 @@ pub fn calendar_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-calendar-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-notes-<user>`.
+pub fn notes_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-notes-{suffix}")
+}
+
 /// Builds the per-user Windows named pipe path `\\.\pipe\mako-activity-<user>`.
 pub fn activity_pipe_name_for_user(username: &str) -> String {
     let suffix = sanitize_username(username);
@@ -284,6 +315,11 @@ pub fn default_calendar_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-dock-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_dock_pipe_name() -> String {
     dock_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-notes-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_notes_pipe_name() -> String {
+    notes_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-activity-<current_user>` using `USERNAME` / `USER` env vars.
@@ -360,6 +396,11 @@ pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(
 
 /// Sends a single `CalendarMessage` to a listening Calendar named pipe.
 pub fn send_calendar_message(pipe_path: &str, msg: &CalendarMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `NotesMessage` to a listening Mako Notes named pipe.
+pub fn send_notes_message(pipe_path: &str, msg: &NotesMessage) -> Result<(), IpcError> {
     send_line(pipe_path, msg)
 }
 
@@ -444,6 +485,30 @@ mod tests {
         assert_eq!(
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
+
+    #[test]
+    fn notes_messages_round_trip_json() {
+        for msg in [
+            NotesMessage::Focus,
+            NotesMessage::OpenNote { note_id: 77 },
+            NotesMessage::CreateQuickNote {
+                title: "Ideas".into(),
+                body: "First line".into(),
+            },
+            NotesMessage::ShowAttachmentsBrowser,
+            NotesMessage::AppearanceChanged {
+                appearance: Appearance::default(),
+            },
+            NotesMessage::ReloadData,
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<NotesMessage>(&line).unwrap(), msg);
+        }
+        assert_eq!(
+            notes_pipe_name_for_user("Daniel Silva"),
+            r"\\.\pipe\mako-notes-daniel_silva"
         );
     }
 

@@ -17,7 +17,19 @@ use crate::geom::RectF;
 pub enum FontFace {
     Regular,
     Semibold,
+    Bold,
+    Italic,
+    BoldItalic,
     Mono,
+}
+
+/// Optional inline decoration applied when rendering a rich-text span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpanDecoration {
+    pub underline: bool,
+    pub strikethrough: bool,
+    /// Optional straight-ARGB background highlight color behind the span.
+    pub highlight_argb: Option<u32>,
 }
 
 /// The largest text drawn, in pixels: the launcher's clock on a display at 300%.
@@ -41,6 +53,9 @@ struct CachedGlyph {
 pub struct TextEngine {
     regular: Option<Font>,
     semibold: Option<Font>,
+    bold: Option<Font>,
+    italic: Option<Font>,
+    bold_italic: Option<Font>,
     mono: Option<Font>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// Makes the next, and what draws the characters that none of the fonts has.
@@ -71,6 +86,15 @@ impl TextEngine {
         let semibold = (!fonts.semibold.is_empty())
             .then(|| Font::from_bytes(fonts.semibold.as_slice(), settings).ok())
             .flatten();
+        let bold = (!fonts.bold.is_empty())
+            .then(|| Font::from_bytes(fonts.bold.as_slice(), settings).ok())
+            .flatten();
+        let italic = (!fonts.italic.is_empty())
+            .then(|| Font::from_bytes(fonts.italic.as_slice(), settings).ok())
+            .flatten();
+        let bold_italic = (!fonts.bold_italic.is_empty())
+            .then(|| Font::from_bytes(fonts.bold_italic.as_slice(), settings).ok())
+            .flatten();
         let mono = (!fonts.mono.is_empty())
             .then(|| Font::from_bytes(fonts.mono.as_slice(), settings).ok())
             .flatten();
@@ -84,6 +108,9 @@ impl TextEngine {
         Self {
             regular,
             semibold,
+            bold,
+            italic,
+            bold_italic,
             mono,
             cache: HashMap::with_capacity(512),
             makes_fallback: fonts.fallback,
@@ -116,10 +143,52 @@ impl TextEngine {
         }
     }
 
+    /// Installs the bold TrueType face lazily when first requested by a rich-text view.
+    pub fn set_bold_font(&mut self, bytes: &[u8]) {
+        Self::install_optional_font(&mut self.bold, bytes);
+    }
+
+    /// Installs the italic TrueType face lazily when first requested by a rich-text view.
+    pub fn set_italic_font(&mut self, bytes: &[u8]) {
+        Self::install_optional_font(&mut self.italic, bytes);
+    }
+
+    /// Installs the bold-italic TrueType face lazily when first requested by a rich-text view.
+    pub fn set_bold_italic_font(&mut self, bytes: &[u8]) {
+        Self::install_optional_font(&mut self.bold_italic, bytes);
+    }
+
+    fn install_optional_font(slot: &mut Option<Font>, bytes: &[u8]) {
+        if bytes.is_empty() || slot.is_some() {
+            return;
+        }
+        let settings = FontSettings {
+            collection_index: 0,
+            scale: 40.0,
+            ..FontSettings::default()
+        };
+        if let Ok(font) = Font::from_bytes(bytes, settings) {
+            *slot = Some(font);
+        }
+    }
+
     fn font_for(&self, face: FontFace) -> Option<&Font> {
         match face {
             FontFace::Regular => self.regular.as_ref(),
             FontFace::Semibold => self.semibold.as_ref().or(self.regular.as_ref()),
+            FontFace::Bold => self
+                .bold
+                .as_ref()
+                .or(self.semibold.as_ref())
+                .or(self.regular.as_ref()),
+            FontFace::Italic => self.italic.as_ref().or(self.regular.as_ref()),
+            FontFace::BoldItalic => self
+                .bold_italic
+                .as_ref()
+                .or(self.bold.as_ref())
+                .or(self.semibold.as_ref())
+                .or(self.italic.as_ref())
+                .or(self.regular.as_ref()),
             FontFace::Mono => self.mono.as_ref().or(self.regular.as_ref()),
         }
     }
@@ -157,7 +226,13 @@ impl TextEngine {
             let font = self.font_for(face)?;
             let actual_px = (size_half_px as f32) * 0.5;
             let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
-                .then(|| self.fallback()?.glyph(ch, face == FontFace::Semibold, actual_px))
+                .then(|| {
+                    let is_bold = matches!(
+                        face,
+                        FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic
+                    );
+                    self.fallback()?.glyph(ch, is_bold, actual_px)
+                })
                 .flatten();
             let (metrics, mut bitmap) = match drawn {
                 Some(glyph) => {
@@ -192,6 +267,61 @@ impl TextEngine {
             if let Some(g) = self.get_or_rasterize(face, ch, size_px) {
                 width += g.metrics.advance_width;
             }
+        }
+        width
+    }
+
+    /// Measures cumulative x-offsets (`0..=chars.len()`) for rich-text caret & hit-testing.
+    pub fn measure_char_offsets(&mut self, text: &str, face: FontFace, size_px: f32) -> Vec<f32> {
+        let mut xs = Vec::with_capacity(text.chars().count() + 1);
+        let mut acc = 0.0_f32;
+        xs.push(0.0);
+        for ch in text.chars() {
+            let adv = if self.has_truetype() {
+                self.get_or_rasterize(face, ch, size_px)
+                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
+            } else {
+                let scale = (size_px / 9.0).round().max(1.0) as usize;
+                (6 * scale) as f32
+            };
+            acc += adv;
+            xs.push(acc);
+        }
+        xs
+    }
+
+    /// Draws a rich-text span at `(x0, baseline_y)` with optional highlight background, underline,
+    /// and strikethrough, returning its horizontal advance width in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_decorated_span(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        x0: f32,
+        baseline_y: f32,
+        face: FontFace,
+        size_px: f32,
+        text_argb: u32,
+        decor: SpanDecoration,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let width = self.measure_width(text, face, size_px);
+        if let Some(bg) = decor.highlight_argb {
+            let top = (baseline_y - size_px * 0.88).round();
+            let h = (size_px * 1.18).round().max(1.0);
+            canvas.fill_rounded_rect(RectF::new(x0 - 1.0, top, width + 2.0, h), 3.0, bg);
+        }
+        self.draw_baseline(canvas, text, x0, baseline_y, face, size_px, text_argb);
+        let stroke_h = (size_px / 13.0).max(1.0).round();
+        if decor.underline {
+            let uy = (baseline_y + (size_px * 0.14).max(1.5)).round();
+            canvas.fill_rect(RectF::new(x0, uy, width, stroke_h), text_argb);
+        }
+        if decor.strikethrough {
+            let sy = (baseline_y - size_px * 0.28).round();
+            canvas.fill_rect(RectF::new(x0, sy, width, stroke_h), text_argb);
         }
         width
     }
@@ -514,5 +644,41 @@ mod tests {
         let truncated =
             engine.ellipsize("A_Very_Long_Filename_Example.txt", FontFace::Regular, 13.0, 50.0);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn rich_font_faces_fall_back_cleanly_and_draw_decorations() {
+        let mut engine = TextEngine::default();
+        for face in [
+            FontFace::Regular,
+            FontFace::Semibold,
+            FontFace::Bold,
+            FontFace::Italic,
+            FontFace::BoldItalic,
+            FontFace::Mono,
+        ] {
+            let offsets = engine.measure_char_offsets("Notes", face, 14.0);
+            assert_eq!(offsets.len(), 6);
+            assert!(offsets[5] > offsets[0]);
+        }
+
+        let mut pixels = vec![0xFF_FFFFFFu32; 120 * 40];
+        let mut canvas = Canvas::new(&mut pixels, 120, 40);
+        let adv = engine.draw_decorated_span(
+            &mut canvas,
+            "Hi",
+            10.0,
+            24.0,
+            FontFace::BoldItalic,
+            14.0,
+            0xFF_1D1D22,
+            SpanDecoration {
+                underline: true,
+                strikethrough: true,
+                highlight_argb: Some(0x88_FFD60A),
+            },
+        );
+        assert!(adv > 0.0);
+        assert!(pixels.iter().any(|&p| p != 0xFF_FFFFFF));
     }
 }

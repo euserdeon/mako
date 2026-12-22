@@ -65,8 +65,9 @@ pub use island::{ISLAND_BESIDE_WORDS, ISLAND_LYRICS, ISLAND_TAB_PITCH, ISLAND_TR
     IslandOpening, IslandPart, IslandPreferences, IslandShape, IslandSlide, IslandTab, IslandView,
 };
 pub use i18n::{
-    ActivityStrings, Language, LanguagePreference, SonariStrings, UiStrings, active_language,
-    activity_strings, activity_strings_in, set_active_language, sonari_strings_in, ui_strings,
+    ActivityStrings, Language, LanguagePreference, NotesStrings, SonariStrings, UiStrings,
+    active_language, activity_strings, activity_strings_in, notes_strings, notes_strings_in,
+    set_active_language, sonari_strings_in, ui_strings,
 };
 pub use launcher::{
     AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,

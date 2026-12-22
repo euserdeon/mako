@@ -8,6 +8,9 @@ use shell_ports::{FontSourcePort, SystemFonts};
 
 static REGULAR_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 static SEMIBOLD_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+static BOLD_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+static ITALIC_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+static BOLD_ITALIC_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 static MONO_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -52,13 +55,40 @@ impl FontSourcePort for Win32FontSource {
                 )
             })
             .clone();
-        // Defer monospace font loading until the user opens a Quick Look text preview.
+        // Defer monospace and rich-text faces until an app actually requests them.
         SystemFonts {
             regular,
             semibold,
+            bold: Vec::new(),
+            italic: Vec::new(),
+            bold_italic: Vec::new(),
             mono: Vec::new(),
             fallback: Some(crate::glyph_fallback::SystemGlyphs::boxed),
         }
+    }
+
+    fn load_bold_font(&self) -> Vec<u8> {
+        BOLD_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(&Self::fonts_dir(), &["segoeuib.ttf", "arialbd.ttf"])
+            })
+            .clone()
+    }
+
+    fn load_italic_font(&self) -> Vec<u8> {
+        ITALIC_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(&Self::fonts_dir(), &["segoeuii.ttf", "ariali.ttf"])
+            })
+            .clone()
+    }
+
+    fn load_bold_italic_font(&self) -> Vec<u8> {
+        BOLD_ITALIC_BYTES
+            .get_or_init(|| {
+                Self::read_first_available(&Self::fonts_dir(), &["segoeuiz.ttf", "arialbi.ttf"])
+            })
+            .clone()
     }
 
     fn load_mono_font(&self) -> Vec<u8> {
