@@ -356,8 +356,7 @@ impl Strips {
             // as it is. What was pressed follows the pointer anywhere.
             let buttons = (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON).0 as usize;
             let free = self.held == Held::Nothing && pointer.held & buttons == 0;
-            #[cfg(all())] // DRAG-LOG
-            {
+            if drag_log_enabled() {
                 let strip = &self.strips[index];
                 let at = hit(strip.target, strip.frame.x + x, strip.frame.y + y);
                 hover_log(format!(
@@ -1093,8 +1092,9 @@ impl Strips {
             return;
         };
         let item = item_at(items, x, y).cloned();
-        #[cfg(all())] // DRAG-LOG
-        hover_log(format!("hover x {x} y {y}: {:?}", item.as_ref().map(|it| &it.name)));
+        if drag_log_enabled() {
+            hover_log(format!("hover x {x} y {y}: {:?}", item.as_ref().map(|it| &it.name)));
+        }
         self.light(item.map(|item| (hwnd, item)));
     }
 
@@ -1138,8 +1138,9 @@ impl Strips {
             glow.paint(&pixels, right - left, bottom - top);
             show_at(glow, place.0, place.1);
         }
-        #[cfg(all())] // DRAG-LOG
-        if let Some(glow) = &self.glow {
+        if drag_log_enabled()
+            && let Some(glow) = &self.glow
+        {
             use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow, IsWindowVisible};
             let moved = strip.back_to_front()[1];
             let mut at = Some(glow.hwnd());
@@ -1246,18 +1247,18 @@ fn cursor() -> POINT {
     at
 }
 
-/// What the pointer finds over the moved piece, for a look at why nothing lights.
-#[cfg(all())] // DRAG-LOG
+/// Opt-in gate for verbose title-strip pointer diagnostics (`MAKO_DRAG_LOG=1`).
+fn drag_log_enabled() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("MAKO_DRAG_LOG").is_some_and(|v| v == "1"))
+}
+
+/// Records what the pointer finds over the moved piece via the bounded async logger.
 fn hover_log(line: String) {
-    use std::io::Write;
-    let Some(dir) = std::env::var_os("TEMP") else {
-        return;
-    };
-    let path = std::path::Path::new(&dir).join("mako-hover.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let _ = writeln!(file, "{} {line}", now.map_or(0, |it| it.as_millis()));
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |it| it.as_millis());
+    crate::logs::write(crate::logs::Log::Capture, format!("[{now}] title-strip: {line}\n"));
 }
 
 /// Whether the button a window is dragged with is still held, as the hand has it now: read after
