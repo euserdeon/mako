@@ -549,6 +549,8 @@ struct Runtime {
     timeline_asks: u32,
     /// The player has not answered yet: it is not asked again on top of that.
     timeline_awaited: bool,
+    /// Single lazily started worker that queries SMTC playback timelines (avoids spawning a thread every 3 s).
+    time_worker: Option<mpsc::SyncSender<()>>,
     hearing: Hearing,
     /// What plays has no sound: it was paused, whatever its player says.
     quiet: bool,
@@ -1291,11 +1293,28 @@ impl Runtime {
         if due && !self.timeline_awaited {
             self.timeline_asked = Some(now);
             self.timeline_asks += 1;
-            self.timeline_awaited = true;
-            let own = self.own.clone();
-            off_thread("mako-island-time", move || {
-                own.send(Command::Timeline(query_media_timeline()));
+            let worker = self.time_worker.get_or_insert_with(|| {
+                let (tx, rx) = mpsc::sync_channel::<()>(1);
+                let own = self.own.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mako-island-time".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        while rx.recv().is_ok() {
+                            own.send(Command::Timeline(query_media_timeline()));
+                        }
+                    });
+                tx
             });
+            match worker.try_send(()) {
+                Ok(()) => self.timeline_awaited = true,
+                Err(mpsc::TrySendError::Disconnected(())) => {
+                    self.time_worker = None;
+                }
+                Err(mpsc::TrySendError::Full(())) => {
+                    self.timeline_awaited = true;
+                }
+            }
         }
     }
 
@@ -1916,6 +1935,7 @@ fn run(
         timeline_asked: None,
         timeline_asks: 0,
         timeline_awaited: false,
+        time_worker: None,
         hearing: Hearing::default(),
         quiet: false,
         told_player: None,
