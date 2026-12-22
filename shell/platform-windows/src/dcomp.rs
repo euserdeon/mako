@@ -274,6 +274,13 @@ impl DCompWindowSurface {
 
 impl Drop for DCompWindowSurface {
     fn drop(&mut self) {
+        // SAFETY: Disconnect the swapchain from the DWM visual tree and commit so DWM releases its
+        // server-side references immediately instead of retaining them until the next commit.
+        unsafe {
+            let _ = self._visual.SetContent(None);
+            let _ = self._target.SetRoot(None);
+            let _ = self.dcomp.Commit();
+        }
         if let Some(h) = self.waitable_handle.take()
             && !h.is_invalid()
         {
