@@ -92,6 +92,8 @@ const DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
 const PRESENT_ATTEMPTS: u8 = 3;
 const WHEEL_STEP: f32 = 64.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(350);
+/// Win32 one-shot timer ID used to flush debounced note edits without waking the VSync pacer.
+const AUTOSAVE_TIMER_ID: usize = 0x4E54;
 const PREFS_FILE: &str = "notes-prefs.json";
 
 const VK_B: u16 = b'B' as u16;
@@ -554,6 +556,7 @@ pub(super) struct NotesApp {
     damage: Damage,
     present_failures: u8,
     pending_save_at: Option<Instant>,
+    autosave_timer_dirty: bool,
     pending_menu: Option<PendingMenu>,
     completed_menu_action: Rc<Cell<Option<Option<MenuAction>>>>,
     menu_capture: Option<MenuCapture>,
@@ -762,6 +765,7 @@ impl NotesApp {
             damage: Damage::FULL,
             present_failures: 0,
             pending_save_at: None,
+            autosave_timer_dirty: false,
             pending_menu: None,
             completed_menu_action: Rc::new(Cell::new(None)),
             menu_capture: None,
@@ -1165,7 +1169,9 @@ impl NotesApp {
         fill(template, &[&date_str])
     }
 
-    pub(super) fn rebuild_layout(&mut self) {
+    /// Recomputes window chrome, sidebar, note list, gallery, and browser geometry without
+    /// re-laying out the active note document or rasterizing drawing caches.
+    fn rebuild_chrome_layout(&mut self) {
         let offset = local_utc_offset_secs();
         let today = notes_core::civil_date_from_unix(unix_secs_now(), offset);
         let pins_first = !matches!(
@@ -1248,6 +1254,10 @@ impl NotesApp {
         } else {
             self.browser_layout = None;
         }
+    }
+
+    pub(super) fn rebuild_layout(&mut self) {
+        self.rebuild_chrome_layout();
         self.ensure_thumbs_loaded();
         self.ensure_drawing_caches();
         self.rebuild_doc_layout();
@@ -1648,6 +1658,7 @@ impl NotesApp {
         self.drawing_rev = self.drawing_rev.wrapping_add(1);
         self.editor.dirty = true;
         self.schedule_autosave();
+        self.ensure_drawing_caches();
     }
 
     fn queue_shapes_menu(&mut self, anchor: RectF) {
@@ -2239,20 +2250,89 @@ impl NotesApp {
 
     fn schedule_autosave(&mut self) {
         self.pending_save_at = Some(Instant::now() + AUTOSAVE_DELAY);
+        self.autosave_timer_dirty = true;
+        let mut chrome_dirty = self.layout.link_modal.is_some() != self.link_modal_open
+            || !self.search.is_empty()
+            || matches!(self.active_sidebar, SidebarSelection::SmartFolder(_));
         if let Some(id) = self.selected_note
             && let Some(note) = self.notes.iter_mut().find(|n| n.id == id)
             && !note.locked
         {
+            let old_title = note.title.clone();
+            let old_tags = note.tags.clone();
+            let old_preview_att = note.preview_attachment;
+            let old_has_checklist = note.doc.has_checklist();
+            let old_has_open_checklist = note.doc.has_open_checklist();
+            let old_has_links = note.doc.has_links();
+            let old_has_drawing = note.doc.has_drawing();
+            let old_has_audio = note.doc.has_audio();
+            let old_non_text_blocks = note
+                .doc
+                .blocks
+                .iter()
+                .filter(|b| !matches!(b.kind, BlockKind::Text { .. }))
+                .count();
+            let old_modified_at = note.modified_at;
+
+            let now_secs = unix_secs_now();
             note.doc = self.editor.doc.clone();
-            note.modified_at = unix_secs_now();
+            note.modified_at = now_secs;
             note.sync_derived_metadata();
+
+            let new_non_text_blocks = note
+                .doc
+                .blocks
+                .iter()
+                .filter(|b| !matches!(b.kind, BlockKind::Text { .. }))
+                .count();
+            let media_dirty = new_non_text_blocks != old_non_text_blocks
+                || note.doc.has_drawing() != old_has_drawing
+                || note.preview_attachment != old_preview_att;
+
+            let bucket_changed = {
+                let offset = local_utc_offset_secs();
+                let today = notes_core::civil_date_from_unix(now_secs, offset);
+                notes_core::date_bucket_for(old_modified_at, offset, today)
+                    != notes_core::date_bucket_for(now_secs, offset, today)
+            };
+            chrome_dirty |= note.title != old_title
+                || note.tags != old_tags
+                || note.doc.has_checklist() != old_has_checklist
+                || note.doc.has_open_checklist() != old_has_open_checklist
+                || note.doc.has_links() != old_has_links
+                || note.doc.has_audio() != old_has_audio
+                || media_dirty
+                || bucket_changed;
         }
-        self.rebuild_layout();
+        if !chrome_dirty
+            && self.prefs.default_sort.by == SortBy::DateEdited
+            && let Some(id) = self.selected_note
+        {
+            let already_top = self
+                .layout
+                .list_entries
+                .iter()
+                .find_map(|entry| match entry {
+                    layout::ListEntryLayout::Note { note_id, .. } => Some(*note_id),
+                    layout::ListEntryLayout::Header { .. } => None,
+                })
+                .is_some_and(|first_id| first_id == id);
+            if !already_top && self.layout.list_entries.len() > 1 {
+                chrome_dirty = true;
+            }
+        }
+        if chrome_dirty {
+            self.rebuild_layout();
+        } else {
+            self.rebuild_doc_layout();
+        }
         self.damage = Damage::FULL;
     }
 
     fn flush_dirty_note(&mut self) {
-        self.pending_save_at = None;
+        if self.pending_save_at.take().is_some() {
+            self.autosave_timer_dirty = true;
+        }
         if let Some(id) = self.selected_note
             && let Some(note) = self.notes.iter().find(|n| n.id == id)
             && self.editor.dirty
@@ -2828,9 +2908,6 @@ impl NotesApp {
             || self.markup_popover_spring.is_moving()
             || self.audio_recorder.as_ref().is_some_and(|r| !r.is_paused())
             || self.audio_player.is_some()
-            || self
-                .pending_save_at
-                .is_some_and(|due| Instant::now() >= due)
     }
 
     fn step_motion(&mut self, now: Instant) -> bool {
@@ -2882,7 +2959,9 @@ impl NotesApp {
         }
         if s1 || s2 || s3 || sp || pop || mpop || audio_tick {
             self.last_motion_at = Some(now);
-            self.rebuild_layout();
+            if s1 || s3 {
+                self.rebuild_chrome_layout();
+            }
             moved = true;
         } else {
             self.last_motion_at = None;
@@ -4135,6 +4214,8 @@ trait NotesWindowHost {
     fn set_glass(&mut self, glass: shell_core::GlassProfile, dark: bool);
     fn focus_and_restore(&self);
     fn set_topmost(&mut self, topmost: bool);
+    fn arm_autosave_timer(&mut self, delay_ms: u32);
+    fn cancel_autosave_timer(&mut self);
     fn set_animating(&mut self, active: bool);
     fn paint_notes(&mut self, app: &mut NotesApp);
 }
@@ -4207,20 +4288,58 @@ impl NotesWindowHost for MakoAppWindow {
         MakoAppWindow::set_animating(self, active);
     }
 
+    fn arm_autosave_timer(&mut self, delay_ms: u32) {
+        let hwnd = self.hwnd();
+        // SAFETY: Standard Win32 one-shot timer on our own window; `SetTimer` with the same ID
+        // resets any pending deadline without leaking timers.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                Some(hwnd),
+                AUTOSAVE_TIMER_ID,
+                delay_ms.max(1),
+                None,
+            );
+        }
+    }
+
+    fn cancel_autosave_timer(&mut self) {
+        let hwnd = self.hwnd();
+        // SAFETY: Cancels our own window's autosave timer if currently armed.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(hwnd),
+                AUTOSAVE_TIMER_ID,
+            );
+        }
+    }
+
     fn paint_notes(&mut self, app: &mut NotesApp) {
         app.paint(self);
     }
 }
 
 impl NotesApp {
+    fn sync_autosave_timer<W: NotesWindowHost>(&mut self, window: &mut W) {
+        if !self.autosave_timer_dirty {
+            return;
+        }
+        self.autosave_timer_dirty = false;
+        if self.pending_save_at.is_some() {
+            window.arm_autosave_timer(AUTOSAVE_DELAY.as_millis() as u32);
+        } else {
+            window.cancel_autosave_timer();
+        }
+    }
+
     /// Processes a single window event and always runs the post-event epilogue (keep-on-top,
-    /// animation pacer update, and dirty repaint) so early returns inside event handlers can
-    /// never freeze the displayed frame.
+    /// autosave timer sync, animation pacer update, and dirty repaint) so early returns inside
+    /// event handlers can never freeze the displayed frame.
     fn handle_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
         self.dispatch_event(window, event);
         if let Some(topmost) = self.pending_keep_on_top.take() {
             window.set_topmost(topmost);
         }
+        self.sync_autosave_timer(window);
         let animating = self.needs_frame(false);
         window.set_animating(animating);
         if self.damage.is_dirty() {
@@ -5172,6 +5291,22 @@ impl AppWindowHandler for NotesApp {
         self.handle_event(window, event);
     }
 
+    fn raw_message(
+        &mut self,
+        window: &mut MakoAppWindow,
+        msg: u32,
+        wparam: usize,
+        _lparam: isize,
+    ) -> Option<isize> {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER && wparam == AUTOSAVE_TIMER_ID {
+            window.cancel_autosave_timer();
+            self.flush_dirty_note();
+            self.autosave_timer_dirty = false;
+            return Some(0);
+        }
+        None
+    }
+
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
         if let Some(note) = self.pending_export_note.take() {
             let default_name = format!(
@@ -5209,6 +5344,7 @@ impl AppWindowHandler for NotesApp {
                     self.schedule_autosave();
                 }
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
@@ -5258,6 +5394,7 @@ impl AppWindowHandler for NotesApp {
             if let Some(path) = picked {
                 self.ingest_attachment_paths(&[path]);
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
@@ -5285,6 +5422,7 @@ impl AppWindowHandler for NotesApp {
             if let Some(action) = outcome {
                 self.apply_menu_action(action);
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
