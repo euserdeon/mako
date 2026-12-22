@@ -26,7 +26,6 @@ pub(crate) enum NoteGlyph {
     More,
     Search,
     ChevronDown,
-    #[allow(dead_code)]
     ChevronRight,
     Check,
     #[allow(dead_code)]

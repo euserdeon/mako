@@ -166,4 +166,39 @@ fn notes_snapshot() {
     hover.hovered = Some(Hit::NewNote);
     hover.keyboard_focus = Some(Hit::FormatAa);
     write_snapshot(&dir, "notes_light_hover.png", &mut hover);
+
+    // Bloco 4: Aa Liquid Glass formatting popover (Light) + Find & Replace bar (Dark) + 2x rich view.
+    let mut pop = sample_app(1180, 760, 1.0, false, true, "");
+    pop.editor.selection = notes_core::DocSelection {
+        anchor: notes_core::DocPos::new(1, 0),
+        cursor: notes_core::DocPos::new(1, 11),
+    };
+    pop.set_format_popover_open(true);
+    pop.format_popover_spring.snap(1.0);
+    pop.hover_heading_idx = Some(1);
+    pop.rebuild_layout();
+    write_snapshot(&dir, "notes_light_format_popover.png", &mut pop);
+
+    let mut find = sample_app(1180, 760, 1.0, true, true, "");
+    find.find_open = true;
+    find.replace_open = true;
+    find.find_field.set_text("cup");
+    find.replace_field.set_text("tbsp");
+    find.find_focused = true;
+    find.refresh_find_matches();
+    find.rebuild_layout();
+    write_snapshot(&dir, "notes_dark_find_replace.png", &mut find);
+
+    let mut rich_2x = sample_app(2360, 1520, 2.0, false, true, "");
+    rich_2x.editor.doc.blocks.push(Block::text(
+        20,
+        ParagraphKind::Body,
+        "Reference: https://example.com/recipe",
+    ));
+    rich_2x.editor.set_align(TextAlign::Left);
+    rich_2x.hover_heading_idx = Some(1);
+    rich_2x.set_format_popover_open(true);
+    rich_2x.format_popover_spring.snap(1.0);
+    rich_2x.rebuild_layout();
+    write_snapshot(&dir, "notes_light_rich_2x.png", &mut rich_2x);
 }

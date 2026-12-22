@@ -8,8 +8,10 @@
 //! - `snapshots.rs`: offscreen PNG snapshot generator (`notes_snapshot -- --ignored`).
 
 mod db;
+mod format_popover;
 mod glyphs;
 mod layout;
+mod overlays;
 mod rich_view;
 mod scene;
 #[cfg(test)]
@@ -22,14 +24,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget};
-use mako_ui::motion::SmoothScroller;
+use mako_ui::motion::{DampedSpring, MotionPreference, SmoothScroller, SpringSpec};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
 use notes_core::{
-    DateBucket, DocSelection, EditorState, Folder, FolderId, Note, NoteId, NotesPreferences,
-    PageHistory, ParagraphKind, SearchQuery, SidebarSelection, SortBy, SortDirection, SystemView,
-    doc_to_markdown, group_notes, search_notes,
+    DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget, Note, NoteId,
+    NotesPreferences, PageHistory, ParagraphKind, SearchQuery, SidebarSelection, SortBy,
+    SortDirection, SystemView, doc_to_markdown, find_in_doc, find_note_link_trigger, group_notes,
+    search_notes,
 };
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
 use shell_core::{
@@ -57,10 +60,12 @@ use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::system_ui_language;
 
 use self::db::{DB_FILE, NotesDb};
+use self::format_popover::{FormatAction, FormatPopoverLayout};
 use self::layout::{
     Hit, LIST_MAX_DIP, LIST_MIN_DIP, Layout, LayoutInput, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP,
 };
-use self::rich_view::{DocLayout, hit_test_pos, layout_doc};
+use self::overlays::LinkSuggestState;
+use self::rich_view::{DocLayout, caret_rect, hit_test_pos, layout_doc, link_at};
 use self::scene::{NotesView, Scene};
 
 const DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
@@ -71,11 +76,14 @@ const PREFS_FILE: &str = "notes-prefs.json";
 
 const VK_B: u16 = b'B' as u16;
 const VK_F: u16 = b'F' as u16;
+const VK_H: u16 = b'H' as u16;
 const VK_I: u16 = b'I' as u16;
+const VK_K: u16 = b'K' as u16;
 const VK_L: u16 = b'L' as u16;
 const VK_N: u16 = b'N' as u16;
 const VK_S: u16 = b'S' as u16;
 const VK_U: u16 = b'U' as u16;
+const VK_X: u16 = b'X' as u16;
 const VK_Y: u16 = b'Y' as u16;
 const VK_Z: u16 = b'Z' as u16;
 const VK_OEM_4: u16 = 0xDB; // '['
@@ -96,6 +104,26 @@ fn unix_secs_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn open_external_url(url: &str) {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:"))
+    {
+        return;
+    }
+    let wide = crate::tracker::to_wide_null(url);
+    // SAFETY: ShellExecuteW launches the OS default handler for a validated http/https/mailto URI.
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn load_appearance() -> Appearance {
@@ -362,7 +390,26 @@ pub(super) struct NotesApp {
     pub(in crate::notes) hovered: Option<Hit>,
     pressed: Option<Hit>,
     pub(in crate::notes) keyboard_focus: Option<Hit>,
+    hover_heading_idx: Option<usize>,
     show_created_timestamp: bool,
+    // Rich editor overlays (Bloco 4).
+    format_popover_open: bool,
+    format_popover_spring: DampedSpring,
+    format_popover_layout: FormatPopoverLayout,
+    format_popover_hover: Option<FormatAction>,
+    format_popover_press: Option<FormatAction>,
+    format_popover_focus: Option<FormatAction>,
+    pub(in crate::notes) find_open: bool,
+    pub(in crate::notes) replace_open: bool,
+    pub(in crate::notes) find_field: TextField,
+    pub(in crate::notes) replace_field: TextField,
+    find_focused: bool,
+    replace_focused: bool,
+    find_matches: Vec<(DocPos, DocPos)>,
+    active_match: Option<usize>,
+    link_modal_open: bool,
+    link_field: TextField,
+    link_suggest: Option<LinkSuggestState>,
     list_scroller: SmoothScroller,
     editor_scroller: SmoothScroller,
     sidebar_scroller: SmoothScroller,
@@ -433,6 +480,9 @@ impl NotesApp {
             list_width_dip: prefs.list_width_dip,
             search_expanded: false,
             search_non_empty: false,
+            find_open: false,
+            replace_open: false,
+            link_modal_open: false,
             sidebar_items: &[],
             tags: &[],
             active_sidebar: &SidebarSelection::System(SystemView::AllNotes),
@@ -479,7 +529,25 @@ impl NotesApp {
             hovered: None,
             pressed: None,
             keyboard_focus: None,
+            hover_heading_idx: None,
             show_created_timestamp: false,
+            format_popover_open: false,
+            format_popover_spring: DampedSpring::new(0.0, SpringSpec::CONTROL_POP),
+            format_popover_layout: FormatPopoverLayout::default(),
+            format_popover_hover: None,
+            format_popover_press: None,
+            format_popover_focus: None,
+            find_open: false,
+            replace_open: false,
+            find_field: TextField::new("", 128),
+            replace_field: TextField::new("", 128),
+            find_focused: false,
+            replace_focused: false,
+            find_matches: Vec::new(),
+            active_match: None,
+            link_modal_open: false,
+            link_field: TextField::new("", 512),
+            link_suggest: None,
             list_scroller,
             editor_scroller,
             sidebar_scroller,
@@ -811,6 +879,9 @@ impl NotesApp {
             list_width_dip: self.prefs.list_width_dip,
             search_expanded: self.search_expanded,
             search_non_empty: !self.search.is_empty(),
+            find_open: self.find_open,
+            replace_open: self.replace_open,
+            link_modal_open: self.link_modal_open,
             sidebar_items: &sidebar_items,
             tags: &tags,
             active_sidebar: &self.active_sidebar,
@@ -847,6 +918,263 @@ impl NotesApp {
             self.doc_layout = DocLayout::default();
             self.editor_scroller.set_bounds(0.0, self.layout.editor_viewport.height);
         }
+        if (self.format_popover_open || self.format_popover_spring.value > 0.01)
+            && let Some(anchor) = self.layout.format_aa_btn
+        {
+            let active_kind = self.editor.active_block_kind();
+            let active_align = self.editor.active_block_align();
+            let active_style = self.editor.active_inline_style();
+            let has_sel = !self.editor.selection.is_collapsed();
+            self.format_popover_layout = FormatPopoverLayout::compute(
+                anchor,
+                self.width as f32,
+                self.height as f32,
+                self.scale,
+                self.strings(),
+                active_kind,
+                active_align,
+                &active_style,
+                has_sel,
+                self.is_dark(),
+            );
+        }
+    }
+
+    pub(super) fn refresh_find_matches(&mut self) {
+        let q = self.find_field.text();
+        if !self.find_open || q.is_empty() {
+            self.find_matches.clear();
+            self.active_match = None;
+            return;
+        }
+        self.find_matches = find_in_doc(&self.editor.doc, q);
+        if self.find_matches.is_empty() {
+            self.active_match = None;
+        } else {
+            let idx = self
+                .active_match
+                .map_or(0, |i| i.min(self.find_matches.len() - 1));
+            self.active_match = Some(idx);
+        }
+    }
+
+    fn step_find_match(&mut self, forward: bool) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len();
+        let next = match (self.active_match, forward) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, _) => 0,
+        };
+        self.active_match = Some(next);
+        let (m_start, m_end) = self.find_matches[next];
+        self.editor.selection = DocSelection {
+            anchor: m_start,
+            cursor: m_end,
+        };
+        self.ensure_caret_visible();
+        self.damage = Damage::FULL;
+    }
+
+    fn ensure_caret_visible(&mut self) {
+        if let Some(cr) = caret_rect(
+            &self.doc_layout,
+            &mut self.scene.text,
+            self.editor.selection.cursor,
+            0.0,
+        ) {
+            let top = cr.y - self.layout.editor_viewport.y - 24.0 * self.scale;
+            let bot = cr.bottom() - self.layout.editor_viewport.y + 24.0 * self.scale;
+            self.editor_scroller
+                .ensure_visible(top.max(0.0), bot.max(0.0), self.layout.editor_viewport.height);
+        }
+    }
+
+    fn update_link_suggest(&mut self) {
+        if !self.editor_focused || self.selected_note.is_none() {
+            self.link_suggest = None;
+            return;
+        }
+        let pos = self.editor.selection.cursor;
+        let Some(block) = self.editor.doc.blocks.get(pos.block_idx) else {
+            self.link_suggest = None;
+            return;
+        };
+        let plain = block.plain_text();
+        let byte_idx: usize = plain
+            .char_indices()
+            .nth(pos.char_offset)
+            .map_or(plain.len(), |(b, _)| b);
+        let Some((trig_byte, query)) = find_note_link_trigger(&plain, byte_idx) else {
+            self.link_suggest = None;
+            return;
+        };
+        let trig_char = plain[..trig_byte].chars().count();
+        let q_low = query.to_lowercase();
+        let mut candidates: Vec<(NoteId, String)> = self
+            .notes
+            .iter()
+            .filter(|n| !n.is_deleted() && !n.locked && Some(n.id) != self.selected_note)
+            .filter(|n| q_low.is_empty() || n.title.to_lowercase().contains(&q_low))
+            .map(|n| (n.id, n.title.clone()))
+            .collect();
+        candidates.truncate(6);
+        if candidates.is_empty() {
+            self.link_suggest = None;
+            return;
+        }
+        let anchor = caret_rect(
+            &self.doc_layout,
+            &mut self.scene.text,
+            pos,
+            self.editor_scroller.offset(),
+        )
+        .map_or(
+            (self.layout.editor_text_origin_x, self.layout.editor_viewport.y + 48.0),
+            |r| (r.x, r.bottom() + 4.0 * self.scale),
+        );
+        self.link_suggest = Some(LinkSuggestState {
+            block_idx: pos.block_idx,
+            trigger_char: trig_char,
+            end_char: pos.char_offset,
+            candidates,
+            selected_idx: 0,
+            anchor,
+        });
+    }
+
+    fn accept_link_suggest(&mut self) -> bool {
+        let Some(ls) = self.link_suggest.take() else {
+            return false;
+        };
+        let Some((note_id, title)) = ls.candidates.get(ls.selected_idx).cloned() else {
+            return false;
+        };
+        if self.editor.replace_char_range_with_link(
+            ls.block_idx,
+            ls.trigger_char,
+            ls.end_char,
+            &title,
+            LinkTarget::Note(note_id),
+        ) {
+            self.schedule_autosave();
+            return true;
+        }
+        false
+    }
+
+    fn apply_format_action(&mut self, action: FormatAction) {
+        if self.selected_note.is_none() {
+            return;
+        }
+        let changed = match action {
+            FormatAction::Paragraph(kind) => self.editor.set_paragraph_kind(kind),
+            FormatAction::ToggleBold => self.editor.toggle_bold(),
+            FormatAction::ToggleItalic => self.editor.toggle_italic(),
+            FormatAction::ToggleUnderline => self.editor.toggle_underline(),
+            FormatAction::ToggleStrike => self.editor.toggle_strikethrough(),
+            FormatAction::Align(align) => self.editor.set_align(align),
+            FormatAction::Indent => self.editor.indent_blocks(1),
+            FormatAction::Outdent => self.editor.indent_blocks(-1),
+            FormatAction::Highlight(color) => self.editor.set_highlight(color),
+            FormatAction::InsertDivider => {
+                self.editor.insert_divider();
+                true
+            }
+            FormatAction::OpenLink => {
+                self.set_format_popover_open(false);
+                self.open_link_modal();
+                return;
+            }
+        };
+        if changed {
+            self.schedule_autosave();
+        } else {
+            self.rebuild_doc_layout();
+            self.damage = Damage::FULL;
+        }
+    }
+
+    pub(super) fn set_format_popover_open(&mut self, open: bool) {
+        self.format_popover_open = open;
+        self.format_popover_hover = None;
+        self.format_popover_press = None;
+        if !open {
+            self.format_popover_focus = None;
+        }
+        let target = if open { 1.0 } else { 0.0 };
+        if self.appearance.reduce_motion || system_prefers_reduced_motion() {
+            self.format_popover_spring.snap(target);
+        } else {
+            self.format_popover_spring.set_target(target);
+            self.last_motion_at = Some(Instant::now());
+        }
+        self.rebuild_doc_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn open_link_modal(&mut self) {
+        if self.selected_note.is_none() {
+            return;
+        }
+        let existing = match self.editor.active_inline_style().link {
+            Some(LinkTarget::Url(u)) => u,
+            Some(LinkTarget::Note(id)) => self
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map_or_else(String::new, |n| n.title.clone()),
+            None => String::new(),
+        };
+        self.link_field.set_text(&existing);
+        self.link_modal_open = true;
+        self.editor_focused = false;
+        self.find_focused = false;
+        self.replace_focused = false;
+        self.search_focused = false;
+        self.show_caret = false;
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn apply_link_modal(&mut self) {
+        let raw = self.link_field.text().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let target = if lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("mailto:")
+        {
+            LinkTarget::Url(raw.clone())
+        } else if let Some(note) = self
+            .notes
+            .iter()
+            .find(|n| !n.is_deleted() && !n.locked && n.title.eq_ignore_ascii_case(&raw))
+        {
+            LinkTarget::Note(note.id)
+        } else {
+            LinkTarget::Url(format!("https://{raw}"))
+        };
+        if self.editor.selection.is_collapsed() {
+            let pos = self.editor.selection.cursor;
+            self.editor.replace_char_range_with_link(
+                pos.block_idx,
+                pos.char_offset,
+                pos.char_offset,
+                &raw,
+                target,
+            );
+        } else {
+            self.editor.set_link(Some(target));
+        }
+        self.link_modal_open = false;
+        self.editor_focused = true;
+        self.show_caret = self.focused;
+        self.schedule_autosave();
     }
 
     pub(super) fn select_note(&mut self, note_id: Option<NoteId>) {
@@ -862,6 +1190,8 @@ impl NotesApp {
             self.editor = EditorState::default();
         }
         self.editor_scroller.jump_to(0.0);
+        self.link_suggest = None;
+        self.refresh_find_matches();
         self.rebuild_layout();
         self.damage = Damage::FULL;
     }
@@ -1214,6 +1544,7 @@ impl NotesApp {
             || self.editor_scroller.is_animating()
             || self.sidebar_scroller.is_animating()
             || self.sidebar_phys.is_moving(&adapter)
+            || self.format_popover_spring.is_moving()
             || self
                 .pending_save_at
                 .is_some_and(|due| Instant::now() >= due)
@@ -1237,7 +1568,10 @@ impl NotesApp {
         let s3 = self.sidebar_scroller.step(dt);
         let adapter = self.sidebar_adapter();
         let sp = self.sidebar_phys.step(now, &adapter);
-        if s1 || s2 || s3 || sp {
+        let motion_pref =
+            MotionPreference::from_reduced(self.appearance.reduce_motion || system_prefers_reduced_motion());
+        let pop = self.format_popover_spring.step_with_motion(dt, motion_pref);
+        if s1 || s2 || s3 || sp || pop {
             self.last_motion_at = Some(now);
             self.rebuild_layout();
             moved = true;
@@ -1288,6 +1622,17 @@ impl NotesApp {
         let tz_offset = local_utc_offset_secs();
         let now_unix = unix_secs_now();
         let offset_fmt = |ts: i64| Self::format_short_date_with(ts, lang, tz_offset, now_unix);
+        let note_titles = &self.notes;
+        let note_title_fn = |nid: NoteId| -> Option<&str> {
+            note_titles
+                .iter()
+                .find(|n| n.id == nid && !n.is_deleted())
+                .map(|n| n.title.as_str())
+        };
+        let link_has_existing = self.editor.active_inline_style().link.is_some();
+        let pop_progress = self.format_popover_spring.value;
+        let format_popover = (self.format_popover_open || pop_progress > 0.01)
+            .then_some(&self.format_popover_layout);
         let view = NotesView {
             appearance: self.appearance,
             os_dark: self.os_dark,
@@ -1324,6 +1669,22 @@ impl NotesApp {
             search_focused: self.search_focused,
             timestamp_label: &timestamp_label,
             format_time_fn: &offset_fmt,
+            note_title_fn: &note_title_fn,
+            find_field: &self.find_field,
+            replace_field: &self.replace_field,
+            find_focused: self.find_focused,
+            replace_focused: self.replace_focused,
+            find_matches: &self.find_matches,
+            active_match: self.active_match,
+            hover_heading_idx: self.hover_heading_idx,
+            format_popover,
+            format_popover_progress: pop_progress,
+            format_popover_hover: self.format_popover_hover,
+            format_popover_press: self.format_popover_press,
+            format_popover_focus: self.format_popover_focus,
+            link_field: &self.link_field,
+            link_has_existing,
+            link_suggest: self.link_suggest.as_ref(),
         };
         self.scene.render_rect(
             pixels,
@@ -1455,23 +1816,80 @@ impl NotesApp {
                 }
             }
             Hit::FormatAa => {
-                // Full formatting popover lands in Bloco 4; toggle Heading/Body cyclically for MVP.
                 if self.selected_note.is_some() {
-                    let cur = self
-                        .editor
-                        .doc
-                        .blocks
-                        .get(self.editor.selection.cursor.block_idx)
-                        .and_then(|b| b.paragraph_kind());
-                    let next = match cur {
-                        Some(ParagraphKind::Title) => ParagraphKind::Heading,
-                        Some(ParagraphKind::Heading) => ParagraphKind::Subheading,
-                        Some(ParagraphKind::Subheading) => ParagraphKind::Body,
-                        _ => ParagraphKind::Heading,
-                    };
-                    self.editor.set_paragraph_kind(next);
-                    self.schedule_autosave();
+                    let next = !self.format_popover_open;
+                    self.set_format_popover_open(next);
                 }
+            }
+            Hit::FindInput => {
+                self.find_focused = true;
+                self.replace_focused = false;
+                self.editor_focused = false;
+                self.search_focused = false;
+                self.show_caret = false;
+                self.damage = Damage::FULL;
+            }
+            Hit::ReplaceInput => {
+                self.replace_focused = true;
+                self.find_focused = false;
+                self.editor_focused = false;
+                self.search_focused = false;
+                self.show_caret = false;
+                self.damage = Damage::FULL;
+            }
+            Hit::FindPrev => self.step_find_match(false),
+            Hit::FindNext => self.step_find_match(true),
+            Hit::FindToggleReplace => {
+                self.replace_open = !self.replace_open;
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            Hit::FindClose => {
+                self.find_open = false;
+                self.replace_open = false;
+                self.find_focused = false;
+                self.replace_focused = false;
+                self.find_matches.clear();
+                self.active_match = None;
+                self.editor_focused = true;
+                self.show_caret = self.focused;
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            Hit::ReplaceOne => {
+                if let Some(i) = self.active_match
+                    && let Some(&(s, e)) = self.find_matches.get(i)
+                {
+                    let rep = self.replace_field.text().to_string();
+                    if self.editor.replace_match(s, e, &rep) {
+                        self.schedule_autosave();
+                        self.refresh_find_matches();
+                    }
+                }
+            }
+            Hit::ReplaceAll => {
+                let q = self.find_field.text().to_string();
+                let rep = self.replace_field.text().to_string();
+                if self.editor.replace_all_matches(&q, &rep) > 0 {
+                    self.schedule_autosave();
+                    self.refresh_find_matches();
+                }
+            }
+            Hit::LinkInput => {}
+            Hit::LinkApply => self.apply_link_modal(),
+            Hit::LinkRemove => {
+                self.editor.set_link(None);
+                self.link_modal_open = false;
+                self.editor_focused = true;
+                self.show_caret = self.focused;
+                self.schedule_autosave();
+            }
+            Hit::LinkCancel => {
+                self.link_modal_open = false;
+                self.editor_focused = true;
+                self.show_caret = self.focused;
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
             }
             Hit::Search => {
                 self.search_expanded = true;
@@ -1492,7 +1910,7 @@ impl NotesApp {
                 self.damage = Damage::FULL;
             }
             Hit::EditorBody if self.selected_note.is_some() => {
-                // Check interactive checklist circle click first.
+                // 1. Interactive checklist circle click.
                 let sy = self.editor_scroller.offset();
                 let toggled = self.doc_layout.blocks.iter().find_map(|bv| {
                     let cr = bv.checkbox_rect?;
@@ -1505,6 +1923,18 @@ impl NotesApp {
                     self.schedule_autosave();
                     return;
                 }
+                // 2. Collapsible heading/subheading chevron click.
+                let collapsed_hit = self.doc_layout.blocks.iter().find_map(|bv| {
+                    let cv = bv.chevron_rect?;
+                    let hit_r = RectF::new(cv.x - 4.0, cv.y - sy - 4.0, cv.width + 8.0, cv.height + 8.0);
+                    hit_r.contains(x, y).then_some(bv.block_idx)
+                });
+                if let Some(block_idx) = collapsed_hit {
+                    if self.editor.toggle_section_collapsed(block_idx) {
+                        self.schedule_autosave();
+                    }
+                    return;
+                }
                 let pos = hit_test_pos(
                     &self.doc_layout,
                     &mut self.scene.text,
@@ -1515,7 +1945,10 @@ impl NotesApp {
                 self.editor_focused = true;
                 self.list_focused = false;
                 self.search_focused = false;
+                self.find_focused = false;
+                self.replace_focused = false;
                 self.show_caret = true;
+                self.update_link_suggest();
                 self.damage = Damage::FULL;
             }
             _ => {}
@@ -1600,17 +2033,68 @@ impl NotesApp {
             self.damage = Damage::FULL;
             return;
         }
-        if mods.ctrl && key == VK_F {
+        if mods.ctrl && key == VK_F && !mods.shift {
+            if self.selected_note.is_some() && !self.search_focused {
+                self.find_open = true;
+                self.find_focused = true;
+                self.replace_focused = false;
+                self.editor_focused = false;
+                self.search_focused = false;
+                self.show_caret = false;
+                self.refresh_find_matches();
+            } else {
+                self.search_expanded = true;
+                self.search_focused = true;
+                self.editor_focused = false;
+                self.show_caret = false;
+            }
+            self.rebuild_layout();
+            self.damage = Damage::FULL;
+            return;
+        }
+        if mods.ctrl && mods.shift && key == VK_F {
             self.search_expanded = true;
             self.search_focused = true;
+            self.find_focused = false;
+            self.replace_focused = false;
             self.editor_focused = false;
             self.show_caret = false;
             self.rebuild_layout();
             self.damage = Damage::FULL;
             return;
         }
+        if mods.ctrl && key == VK_H && self.selected_note.is_some() {
+            self.find_open = true;
+            self.replace_open = true;
+            self.find_focused = true;
+            self.replace_focused = false;
+            self.editor_focused = false;
+            self.search_focused = false;
+            self.show_caret = false;
+            self.refresh_find_matches();
+            self.rebuild_layout();
+            self.damage = Damage::FULL;
+            return;
+        }
+        if mods.ctrl && key == VK_K && self.selected_note.is_some() {
+            self.open_link_modal();
+            return;
+        }
         if key == vk::ESCAPE {
-            if self.search_focused || self.search_expanded {
+            if self.link_modal_open {
+                self.link_modal_open = false;
+                self.editor_focused = true;
+                self.show_caret = self.focused;
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            } else if self.link_suggest.is_some() {
+                self.link_suggest = None;
+                self.damage = Damage::FULL;
+            } else if self.format_popover_open {
+                self.set_format_popover_open(false);
+            } else if self.find_open {
+                self.activate_hit(Hit::FindClose, 0.0, 0.0);
+            } else if self.search_focused || self.search_expanded {
                 self.search_focused = false;
                 if self.search.is_empty() {
                     self.search_expanded = false;
@@ -1619,6 +2103,71 @@ impl NotesApp {
                 self.damage = Damage::FULL;
             }
             return;
+        }
+
+        // Link modal keyboard routing.
+        if self.link_modal_open {
+            if key == vk::ENTER {
+                self.apply_link_modal();
+                return;
+            }
+            let ev = self.link_field.key(
+                to_ui_key(key),
+                to_ui_modifiers(mods),
+                &mut SystemClipboard,
+            );
+            if matches!(ev, FieldEvent::Edited | FieldEvent::Moved) {
+                self.damage = Damage::FULL;
+            }
+            return;
+        }
+
+        // Find / Replace bar keyboard routing.
+        if self.find_focused || self.replace_focused {
+            if key == vk::ENTER {
+                self.step_find_match(!mods.shift);
+                return;
+            }
+            if key == vk::TAB && self.replace_open {
+                std::mem::swap(&mut self.find_focused, &mut self.replace_focused);
+                self.damage = Damage::FULL;
+                return;
+            }
+            let field = if self.find_focused {
+                &mut self.find_field
+            } else {
+                &mut self.replace_field
+            };
+            let ev = field.key(to_ui_key(key), to_ui_modifiers(mods), &mut SystemClipboard);
+            if matches!(ev, FieldEvent::Edited | FieldEvent::Moved) {
+                if self.find_focused {
+                    self.refresh_find_matches();
+                }
+                self.damage = Damage::FULL;
+            }
+            return;
+        }
+
+        // `>>` note-link autocomplete keyboard routing.
+        if let Some(ref mut ls) = self.link_suggest {
+            match key {
+                vk::DOWN => {
+                    ls.selected_idx = (ls.selected_idx + 1) % ls.candidates.len().min(6);
+                    self.damage = Damage::FULL;
+                    return;
+                }
+                vk::UP => {
+                    let count = ls.candidates.len().min(6);
+                    ls.selected_idx = (ls.selected_idx + count - 1) % count;
+                    self.damage = Damage::FULL;
+                    return;
+                }
+                vk::ENTER | vk::TAB => {
+                    let _ = self.accept_link_suggest();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // Search input routing.
@@ -1694,6 +2243,12 @@ impl NotesApp {
                         }
                         return;
                     }
+                    VK_X if mods.shift => {
+                        if self.editor.toggle_strikethrough() {
+                            self.schedule_autosave();
+                        }
+                        return;
+                    }
                     VK_L if mods.shift => {
                         self.activate_hit(Hit::Checklist, 0.0, 0.0);
                         return;
@@ -1719,7 +2274,7 @@ impl NotesApp {
                         return;
                     }
                     k if k == b'V' as u16 => {
-                        if let Some(txt) = SystemClipboard.text() {
+                        if let Some(txt) = SystemClipboard.editor_text() {
                             self.editor.insert_text(&txt);
                             self.schedule_autosave();
                         }
@@ -1728,20 +2283,96 @@ impl NotesApp {
                     _ => {}
                 }
             }
+            if mods.alt {
+                match key {
+                    vk::UP => {
+                        if self.editor.move_block(-1) {
+                            self.schedule_autosave();
+                        }
+                        return;
+                    }
+                    vk::DOWN => {
+                        if self.editor.move_block(1) {
+                            self.schedule_autosave();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match key {
+                vk::TAB => {
+                    let delta = if mods.shift { -1 } else { 1 };
+                    if self.editor.indent_blocks(delta) {
+                        self.schedule_autosave();
+                    }
+                }
                 vk::ENTER => {
                     self.editor.insert_newline();
+                    self.link_suggest = None;
                     self.schedule_autosave();
                 }
                 vk::BACKSPACE => {
                     if self.editor.backspace() {
                         self.schedule_autosave();
+                        self.update_link_suggest();
                     }
                 }
                 vk::DELETE => {
                     if self.editor.delete_forward() {
                         self.schedule_autosave();
+                        self.update_link_suggest();
                     }
+                }
+                vk::HOME => {
+                    let b = if mods.ctrl { 0 } else { self.editor.selection.cursor.block_idx };
+                    let next = DocPos::new(b, 0);
+                    self.editor.selection = if mods.shift {
+                        DocSelection { anchor: self.editor.selection.anchor, cursor: next }
+                    } else {
+                        DocSelection::collapsed(next)
+                    };
+                    self.ensure_caret_visible();
+                    self.damage = Damage::FULL;
+                }
+                vk::END => {
+                    let b = if mods.ctrl {
+                        self.editor.doc.blocks.len().saturating_sub(1)
+                    } else {
+                        self.editor.selection.cursor.block_idx
+                    };
+                    let len = self.editor.doc.blocks[b].text_char_len();
+                    let next = DocPos::new(b, len);
+                    self.editor.selection = if mods.shift {
+                        DocSelection { anchor: self.editor.selection.anchor, cursor: next }
+                    } else {
+                        DocSelection::collapsed(next)
+                    };
+                    self.ensure_caret_visible();
+                    self.damage = Damage::FULL;
+                }
+                vk::UP | vk::DOWN => {
+                    if let Some(cr) = caret_rect(&self.doc_layout, &mut self.scene.text, self.editor.selection.cursor, 0.0) {
+                        let target_y = if key == vk::UP {
+                            cr.y - cr.height * 0.6
+                        } else {
+                            cr.bottom() + cr.height * 0.6
+                        };
+                        let next = hit_test_pos(&self.doc_layout, &mut self.scene.text, cr.x, target_y);
+                        self.editor.selection = if mods.shift {
+                            DocSelection { anchor: self.editor.selection.anchor, cursor: next }
+                        } else {
+                            DocSelection::collapsed(next)
+                        };
+                        self.ensure_caret_visible();
+                        self.damage = Damage::FULL;
+                    }
+                }
+                vk::PAGE_UP | vk::PAGE_DOWN => {
+                    let dir = if key == vk::PAGE_UP { -1.0 } else { 1.0 };
+                    self.editor_scroller
+                        .scroll_by(dir * self.layout.editor_viewport.height * 0.85);
+                    self.damage = Damage::FULL;
                 }
                 vk::LEFT => {
                     let pos = self.editor.selection.cursor;
@@ -1855,6 +2486,29 @@ impl AppWindowHandler for NotesApp {
                     .state
                     .on_pointer_move(&self.layout.traffic_lights, x, y);
                 self.lights_changed(l_changed);
+                if self.format_popover_open {
+                    let hit = self.format_popover_layout.hit_test(x, y);
+                    if self.format_popover_hover != hit {
+                        self.format_popover_hover = hit;
+                        self.damage = Damage::FULL;
+                    }
+                    return;
+                }
+                let next_heading = if self.layout.editor_viewport.contains(x, y) {
+                    let sy = self.editor_scroller.offset();
+                    self.doc_layout.blocks.iter().find_map(|bv| {
+                        bv.chevron_rect?;
+                        let yr = bv.rect.y - sy;
+                        (y >= yr && y <= yr + bv.rect.height + 6.0 * self.scale)
+                            .then_some(bv.block_idx)
+                    })
+                } else {
+                    None
+                };
+                if self.hover_heading_idx != next_heading {
+                    self.hover_heading_idx = next_heading;
+                    self.damage = Damage::FULL;
+                }
                 let next = self.layout.hit_test(x, y);
                 if self.hovered != next {
                     self.hovered = next.clone();
@@ -1879,7 +2533,19 @@ impl AppWindowHandler for NotesApp {
                 self.text_dragging = false;
                 self.pressed = None;
             }
-            AppWindowEvent::MouseDown { x, y, button: 0, .. } => {
+            AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
+                if self.format_popover_open {
+                    if let Some(action) = self.format_popover_layout.hit_test(x, y) {
+                        self.format_popover_press = Some(action);
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    if !self.format_popover_layout.contains(x, y)
+                        && !self.layout.format_aa_btn.is_some_and(|r| r.contains(x, y))
+                    {
+                        self.set_format_popover_open(false);
+                    }
+                }
                 if self.layout.traffic_lights.hit_button(x, y).is_some() {
                     let c = self
                         .lights
@@ -1904,6 +2570,16 @@ impl AppWindowHandler for NotesApp {
                             window.capture_pointer();
                         }
                         Hit::EditorBody => {
+                            if mods.ctrl
+                                && let Some(target) =
+                                    link_at(&self.doc_layout, x, y + self.editor_scroller.offset())
+                            {
+                                match target {
+                                    LinkTarget::Url(url) => open_external_url(&url),
+                                    LinkTarget::Note(nid) => self.select_note(Some(nid)),
+                                }
+                                return;
+                            }
                             self.activate_hit(hit, x, y);
                             self.text_dragging = self.selected_note.is_some();
                             if self.text_dragging {
@@ -1952,6 +2628,13 @@ impl AppWindowHandler for NotesApp {
                     }
                     return;
                 }
+                if let Some(pressed_act) = self.format_popover_press.take() {
+                    if self.format_popover_layout.hit_test(x, y) == Some(pressed_act) {
+                        self.apply_format_action(pressed_act);
+                    }
+                    self.damage = Damage::FULL;
+                    return;
+                }
                 if let Some(pressed) = self.pressed.take() {
                     if self.layout.hit_test(x, y).as_ref() == Some(&pressed) {
                         self.activate_hit(pressed, x, y);
@@ -1978,7 +2661,20 @@ impl AppWindowHandler for NotesApp {
                 if ch.is_control() {
                     return;
                 }
-                if self.search_focused {
+                if self.link_modal_open {
+                    if self.link_field.char(ch) == FieldEvent::Edited {
+                        self.damage = Damage::FULL;
+                    }
+                } else if self.find_focused {
+                    if self.find_field.char(ch) == FieldEvent::Edited {
+                        self.refresh_find_matches();
+                        self.damage = Damage::FULL;
+                    }
+                } else if self.replace_focused {
+                    if self.replace_field.char(ch) == FieldEvent::Edited {
+                        self.damage = Damage::FULL;
+                    }
+                } else if self.search_focused {
                     if self.search.char(ch) == FieldEvent::Edited {
                         self.list_scroller.jump_to(0.0);
                         self.rebuild_layout();
@@ -1988,6 +2684,7 @@ impl AppWindowHandler for NotesApp {
                     let mut buf = [0u8; 4];
                     self.editor.insert_text(ch.encode_utf8(&mut buf));
                     self.schedule_autosave();
+                    self.update_link_suggest();
                 }
             }
             AppWindowEvent::Resized {
@@ -2163,5 +2860,50 @@ mod tests {
         assert_eq!(app.notes.len(), 2);
         app.apply_menu_action(MenuAction::SortBy(SortBy::Title));
         assert_eq!(app.prefs.default_sort.by, SortBy::Title);
+    }
+
+    #[test]
+    fn format_popover_find_replace_and_link_suggest_settle_to_idle() {
+        let mut app = test_app(false);
+        app.create_note(false);
+        let target_id = app.selected_note.unwrap();
+        app.editor.insert_text("Recipe Note");
+        app.schedule_autosave();
+
+        app.create_note(false);
+        app.editor.insert_text("Heading\nAlpha beta alpha\n>>rec");
+        app.schedule_autosave();
+
+        // Format popover spring animates and settles cleanly to 0% idle.
+        app.set_format_popover_open(true);
+        let now = Instant::now();
+        for i in 1..=200 {
+            app.step_motion(now + Duration::from_millis(i * 8));
+        }
+        assert!(!app.format_popover_spring.is_moving());
+        assert!(!app.needs_frame(false));
+        app.apply_format_action(FormatAction::Align(notes_core::TextAlign::Center));
+        assert_eq!(app.editor.active_block_align(), notes_core::TextAlign::Center);
+
+        // Find & Replace finds both occurrences and replaces all.
+        app.find_open = true;
+        app.replace_open = true;
+        app.find_field.set_text("alpha");
+        app.replace_field.set_text("gamma");
+        app.refresh_find_matches();
+        assert_eq!(app.find_matches.len(), 2);
+        app.activate_hit(Hit::ReplaceAll, 0.0, 0.0);
+        assert_eq!(app.find_matches.len(), 0);
+        assert!(app.editor.doc.plain_text().contains("gamma"));
+
+        // `>>rec` note-link autocomplete finds and inserts link to Recipe Note.
+        let last_b = app.editor.doc.blocks.len() - 1;
+        let last_len = app.editor.doc.blocks[last_b].text_char_len();
+        app.editor.selection = DocSelection::collapsed(DocPos::new(last_b, last_len));
+        app.editor_focused = true;
+        app.update_link_suggest();
+        assert!(app.link_suggest.is_some());
+        assert!(app.accept_link_suggest());
+        assert_eq!(app.editor.doc.note_links(), vec![target_id]);
     }
 }
