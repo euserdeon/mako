@@ -15,8 +15,8 @@ use mako_ui::widgets::toolbar::{
     ToolbarCell, draw_toolbar_cells, draw_toolbar_glass, toolbar_ink,
 };
 use notes_core::{
-    DocPos, DocSelection, Folder, Note, NoteDoc, NoteId, NotesAccentMode, SidebarSelection, SortBy,
-    SystemView,
+    DocPos, DocSelection, Folder, FolderId, Note, NoteDoc, NoteId, NotesAccentMode,
+    SidebarSelection, SmartFolder, SortBy, SystemView, ViewMode,
 };
 use shell_core::i18n::{NotesStrings, fill};
 use shell_core::{Appearance, ScreenRect};
@@ -25,6 +25,10 @@ use shell_ports::SystemFonts;
 use super::format_popover::{FormatAction, FormatPopoverLayout, draw_format_popover};
 use super::glyphs::{self, NoteGlyph};
 use super::layout::{Hit, Layout, ListEntryLayout};
+use super::org_views::{
+    RenameTarget, SmartFolderDraft, SmartFolderModalLayout, draw_drag_ghost, draw_gallery_view,
+    draw_rename_modal, draw_smart_folder_modal,
+};
 use super::overlays::{LinkSuggestState, draw_find_bar, draw_link_modal, draw_link_suggest_popup};
 use super::rich_view::{DocLayout, NotesPalette, draw_doc};
 
@@ -83,6 +87,15 @@ pub(super) struct NotesView<'a> {
     pub link_field: &'a TextField,
     pub link_has_existing: bool,
     pub link_suggest: Option<&'a LinkSuggestState>,
+    // Bloco 5 organization / views state.
+    pub view_mode: ViewMode,
+    pub drag_target_folder: Option<Option<FolderId>>,
+    pub dragging_note: Option<(&'a str, f32, f32)>,
+    pub smart_folder_modal: Option<(&'a SmartFolderModalLayout, &'a SmartFolderDraft)>,
+    pub rename_modal: Option<(&'a RenameTarget, &'a TextField)>,
+    pub now_secs: i64,
+    #[allow(dead_code)]
+    pub smart_folders: &'a [SmartFolder],
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -193,12 +206,47 @@ impl Scene {
             );
         }
 
-        // 4. List pane header, sort pill, date sections & cards.
-        self.draw_list_pane(&mut canvas, layout, view, &tokens, palette, glass, s);
-
-        // 5. Editor toolbar, timestamp & rich document view.
-        self.draw_editor_toolbar(&mut canvas, layout, view, &tokens, glass, s);
-        self.draw_editor_body(&mut canvas, layout, view, &tokens, palette, s);
+        // 4. List pane header, sort pill, date sections & cards (or full-width Gallery View).
+        if let Some(gv) = layout.gallery_viewport {
+            let list_bg = if dark { 0xFF_1E1E20 } else { 0xFF_FFFFFF };
+            canvas.fill_rect(
+                RectF::new(layout.list_rect.x, 0.0, width as f32 - layout.list_rect.x, height as f32),
+                list_bg,
+            );
+            // Draw header controls (title, count, more, sort, trash banner).
+            self.draw_list_header(&mut canvas, layout, view, &tokens, palette, glass, s);
+            draw_gallery_view(
+                &mut canvas,
+                &mut self.text,
+                gv,
+                &layout.gallery_cards,
+                view.notes,
+                view.folders,
+                view.hovered,
+                view.strings,
+                palette,
+                &tokens,
+                view.format_time_fn,
+                s,
+            );
+            let max_scroll = (layout.gallery_content_h - gv.height).max(0.0);
+            let mut clip = canvas.with_clip(ClipRect::from_rect_f(gv));
+            draw_overlay_scrollbar(
+                &mut clip,
+                gv,
+                view.list_scroll,
+                max_scroll,
+                view.scrollbar_alpha_list,
+                false,
+                &tokens,
+                s,
+            );
+        } else {
+            self.draw_list_pane(&mut canvas, layout, view, &tokens, palette, glass, s);
+            // 5. Editor toolbar, timestamp & rich document view.
+            self.draw_editor_toolbar(&mut canvas, layout, view, &tokens, glass, s);
+            self.draw_editor_body(&mut canvas, layout, view, &tokens, palette, s);
+        }
 
         // 6. Floating Liquid Glass overlays (Find bar, Format popover, Link modal, >> autocomplete).
         if let Some(ref fb) = layout.find_bar {
@@ -257,6 +305,43 @@ impl Scene {
                 ls,
                 width as f32,
                 height as f32,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        }
+        if let Some((title, dx, dy)) = view.dragging_note {
+            draw_drag_ghost(&mut canvas, &mut self.text, title, dx, dy, palette, s);
+        }
+        if let Some((ml, draft)) = view.smart_folder_modal {
+            draw_smart_folder_modal(
+                &mut canvas,
+                &mut self.text,
+                width as f32,
+                height as f32,
+                ml,
+                draft,
+                view.notes,
+                view.now_secs,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        }
+        if let Some((target, field)) = view.rename_modal {
+            let title = match target {
+                RenameTarget::Folder(_) => view.strings.action_rename,
+                RenameTarget::Tag(_) => view.strings.sidebar_rename_tag,
+            };
+            let _ = draw_rename_modal(
+                &mut canvas,
+                &mut self.text,
+                width as f32,
+                height as f32,
+                field,
+                title,
                 view.strings,
                 palette,
                 &tokens,
@@ -330,6 +415,7 @@ impl Scene {
         }
 
         let mut drew_folders_header = false;
+        let mut drew_smart_header = false;
         for row in &layout.sidebar_rows {
             if !drew_folders_header && matches!(row.selection, SidebarSelection::Folder(_)) {
                 let hdr = RectF::new(row.rect.x + (8.0 * s).round(), row.rect.y - (17.0 * s).round(), row.rect.width, (14.0 * s).round());
@@ -343,26 +429,59 @@ impl Scene {
                 );
                 drew_folders_header = true;
             }
+            if !drew_smart_header && matches!(row.selection, SidebarSelection::SmartFolder(_)) {
+                let hdr = RectF::new(row.rect.x + (8.0 * s).round(), row.rect.y - (17.0 * s).round(), row.rect.width, (14.0 * s).round());
+                self.text.draw_text_in_rect(
+                    &mut clip,
+                    view.strings.sidebar_smart_folders,
+                    hdr,
+                    FontFace::Semibold,
+                    (11.0 * s).round(),
+                    tokens.muted,
+                );
+                drew_smart_header = true;
+            }
 
             let is_hover = view.hovered == Some(&Hit::SidebarItem(row.selection.clone()));
-            if row.active {
+            let is_drop_target = match (&view.drag_target_folder, &row.selection) {
+                (Some(Some(fid)), SidebarSelection::Folder(id)) => fid == id,
+                (Some(None), SidebarSelection::System(SystemView::AllNotes)) => true,
+                _ => false,
+            };
+            if is_drop_target {
+                clip.fill_rounded_rect(row.rect, radius, with_alpha(palette.accent, 0.22));
+                clip.focus_ring(row.rect, radius, palette.accent, s);
+            } else if row.active {
                 let bg = if tokens.dark { 0x26_FFFFFF } else { 0x16_000000 };
                 clip.fill_rounded_rect(row.rect, radius, bg);
             } else if is_hover {
                 clip.fill_rounded_rect(row.rect, radius, with_alpha(tokens.primary, 0.07));
             }
 
+            if row.has_children
+                && let Some(cv) = row.chevron_rect
+            {
+                let g = if row.collapsed {
+                    NoteGlyph::ChevronRight
+                } else {
+                    NoteGlyph::ChevronDown
+                };
+                self.blit_glyph(&mut clip, g, cv.center_x(), cv.center_y(), (9.0 * s).round() as u32, tokens.muted);
+            }
+
             let glyph = match row.selection {
                 SidebarSelection::System(SystemView::AllNotes) => NoteGlyph::AllNotes,
                 SidebarSelection::System(SystemView::QuickNotes) => NoteGlyph::QuickNote,
                 SidebarSelection::System(SystemView::RecentlyDeleted) => NoteGlyph::Trash,
+                SidebarSelection::SmartFolder(_) => NoteGlyph::Tag,
                 _ => NoteGlyph::Folder,
             };
             let icon_color = palette.accent;
+            let icon_x = row.rect.x + if row.has_children { (20.0 * s).round() } else { (14.0 * s).round() };
             self.blit_glyph(
                 &mut clip,
                 glyph,
-                row.rect.x + (14.0 * s).round(),
+                icon_x,
                 row.rect.center_y(),
                 (15.0 * s).round() as u32,
                 icon_color,
@@ -370,10 +489,11 @@ impl Scene {
 
             let count_str = row.count.to_string();
             let count_w = self.text.measure_width(&count_str, FontFace::Regular, (12.0 * s).round());
+            let label_left = if row.has_children { (32.0 * s).round() } else { (28.0 * s).round() };
             let label_r = RectF::new(
-                row.rect.x + (28.0 * s).round(),
+                row.rect.x + label_left,
                 row.rect.y,
-                (row.rect.width - (38.0 * s).round() - count_w).max(20.0),
+                (row.rect.width - (label_left + 10.0 * s).round() - count_w).max(20.0),
                 row.rect.height,
             );
             self.text.draw_text_in_rect(
@@ -446,7 +566,7 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_list_pane(
+    fn draw_list_header(
         &mut self,
         canvas: &mut Canvas<'_>,
         layout: &Layout,
@@ -489,7 +609,6 @@ impl Scene {
             s,
         );
 
-        // Sort button row.
         let sort_label = match view.sort_by {
             SortBy::DateEdited => view.strings.sort_date_edited,
             SortBy::DateCreated => view.strings.sort_date_created,
@@ -529,12 +648,84 @@ impl Scene {
             tokens.secondary,
         );
 
-        // Thin separator beneath header.
+        // Quick-filter chips beneath Sort when Search is expanded.
+        for (kind, rect, label, active) in &layout.quick_filter_chips {
+            let over = view.hovered == Some(&Hit::QuickFilterChip(*kind));
+            let bg = if *active {
+                palette.selection_row
+            } else if over {
+                with_alpha(tokens.primary, 0.12)
+            } else {
+                with_alpha(tokens.primary, 0.06)
+            };
+            let fg = if *active {
+                palette.selection_row_ink
+            } else {
+                tokens.secondary
+            };
+            canvas.fill_rounded_rect(*rect, rect.height * 0.5, bg);
+            self.text.draw_text_centered(
+                canvas,
+                label,
+                *rect,
+                FontFace::Regular,
+                (10.5 * s).round(),
+                fg,
+            );
+        }
+
+        // Recently Deleted retention notice + Empty Trash button.
+        if let (Some(banner), Some(btn)) = (layout.trash_banner_rect, layout.empty_trash_btn) {
+            canvas.fill_rounded_rect(banner, (8.0 * s).round(), with_alpha(tokens.destructive, 0.10));
+            let txt_r = RectF::new(banner.x + (10.0 * s).round(), banner.y, (btn.x - banner.x - 16.0 * s).max(20.0), banner.height);
+            self.text.draw_text_in_rect(
+                canvas,
+                view.strings.empty_trash_notice,
+                txt_r,
+                FontFace::Regular,
+                (10.5 * s).round(),
+                tokens.secondary,
+            );
+            let over = view.hovered == Some(&Hit::EmptyTrash);
+            canvas.fill_rounded_rect(
+                btn,
+                (6.0 * s).round(),
+                with_alpha(tokens.destructive, if over { 0.25 } else { 0.16 }),
+            );
+            self.text.draw_text_centered(
+                canvas,
+                view.strings.action_empty_trash,
+                btn,
+                FontFace::Semibold,
+                (10.5 * s).round(),
+                tokens.destructive,
+            );
+        }
+
         let sep_y = layout.list_viewport.y - (2.0 * s).round();
+        let sep_w = if view.view_mode == ViewMode::Gallery {
+            layout.editor_rect.right() - layout.list_rect.x - (24.0 * s).round()
+        } else {
+            layout.list_rect.width - (24.0 * s).round()
+        };
         canvas.fill_rect(
-            RectF::new(layout.list_rect.x + (12.0 * s).round(), sep_y, layout.list_rect.width - (24.0 * s).round(), s.round().max(1.0)),
+            RectF::new(layout.list_rect.x + (12.0 * s).round(), sep_y, sep_w.max(40.0), s.round().max(1.0)),
             tokens.separator,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_list_pane(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        tokens: &ThemeTokens,
+        palette: NotesPalette,
+        glass: shell_core::GlassProfile,
+        s: f32,
+    ) {
+        self.draw_list_header(canvas, layout, view, tokens, palette, glass, s);
 
         // Empty list state.
         let mut clip = canvas.with_clip(ClipRect::from_rect_f(layout.list_viewport));

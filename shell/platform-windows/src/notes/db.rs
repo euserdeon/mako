@@ -8,20 +8,23 @@
 use std::path::{Path, PathBuf};
 
 use notes_core::{
-    Folder, FolderId, Note, NoteDoc, NoteId, RECENTLY_DELETED_RETENTION_SECS, SortOrder,
+    Folder, FolderId, Note, NoteDoc, NoteId, RECENTLY_DELETED_RETENTION_SECS, SmartFolder,
+    SmartFolderId, SortOrder,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 pub(crate) const DB_FILE: &str = "notes.db";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Loaded snapshot of the user's notes database.
 #[derive(Debug, Default)]
 pub(crate) struct LoadedNotes {
     pub folders: Vec<Folder>,
+    pub smart_folders: Vec<SmartFolder>,
     pub notes: Vec<Note>,
     pub next_note_id: NoteId,
     pub next_folder_id: FolderId,
+    pub next_smart_folder_id: SmartFolderId,
     #[allow(dead_code)]
     pub set_aside: Option<PathBuf>,
 }
@@ -113,27 +116,23 @@ impl NotesDb {
                     plain_text,
                     tags
                 );
+
+                CREATE TABLE IF NOT EXISTS smart_folders (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    json TEXT NOT NULL
+                );
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
 
-        let version: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION.to_string()],
             )
-            .optional()
-            .map_err(|e| format!("read schema_version: {e}"))?;
-        if version.is_none() {
-            self.conn
-                .execute(
-                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
-                    params![SCHEMA_VERSION.to_string()],
-                )
-                .map_err(|e| format!("write schema_version: {e}"))?;
-        }
+            .map_err(|e| format!("write schema_version: {e}"))?;
         Ok(())
     }
 
@@ -205,13 +204,36 @@ impl NotesDb {
             }
         }
 
+        let mut smart_folders = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, json FROM smart_folders ORDER BY id ASC")
+                .map_err(|e| format!("prepare smart_folders: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id = row.get::<_, i64>(0)? as u64;
+                    let raw: String = row.get(1)?;
+                    let mut sf: SmartFolder = serde_json::from_str(&raw).unwrap_or_default();
+                    sf.id = id;
+                    Ok(sf)
+                })
+                .map_err(|e| format!("query smart_folders: {e}"))?;
+            for item in rows {
+                smart_folders.push(item.map_err(|e| format!("smart_folder row: {e}"))?);
+            }
+        }
+
         let next_note_id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
         let next_folder_id = folders.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let next_smart_folder_id = smart_folders.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         Ok(LoadedNotes {
             folders,
+            smart_folders,
             notes,
             next_note_id,
             next_folder_id,
+            next_smart_folder_id,
             set_aside: None,
         })
     }
@@ -333,7 +355,6 @@ impl NotesDb {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn delete_folder(&mut self, folder_id: FolderId) -> Result<(), String> {
         let tx = self
             .conn
@@ -353,6 +374,25 @@ impl NotesDb {
             .map_err(|e| format!("delete folder: {e}"))?;
         tx.commit()
             .map_err(|e| format!("commit folder delete tx: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn save_smart_folder(&mut self, sf: &SmartFolder) -> Result<(), String> {
+        let json = serde_json::to_string(sf).map_err(|e| format!("serialize smart folder: {e}"))?;
+        self.conn
+            .execute(
+                "INSERT INTO smart_folders (id, name, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, json = excluded.json",
+                params![sf.id as i64, sf.name, json],
+            )
+            .map_err(|e| format!("upsert smart_folder: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_smart_folder(&mut self, id: SmartFolderId) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM smart_folders WHERE id = ?1", params![id as i64])
+            .map_err(|e| format!("delete smart_folder: {e}"))?;
         Ok(())
     }
 
@@ -379,7 +419,6 @@ impl NotesDb {
     }
 
     /// Queries FTS5 with prefix matching (returns ranked note ids).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn search_fts(&self, query: &str) -> Vec<NoteId> {
         let tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric())

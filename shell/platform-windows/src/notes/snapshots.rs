@@ -201,4 +201,41 @@ fn notes_snapshot() {
     rich_2x.format_popover_spring.snap(1.0);
     rich_2x.rebuild_layout();
     write_snapshot(&dir, "notes_light_rich_2x.png", &mut rich_2x);
+
+    // Bloco 5: Gallery View (Light), Smart Folder modal (Dark), Recently Deleted banner (Light 2x).
+    let mut gallery = sample_app(1180, 760, 1.0, false, true, "");
+    gallery.prefs.view_mode = notes_core::ViewMode::Gallery;
+    gallery.folders.push(Folder {
+        id: 3,
+        parent_id: Some(1),
+        name: "Desserts".into(),
+        sort_order: 2,
+        created_at: 1_797_910_000,
+        sort_override: None,
+    });
+    gallery.smart_folders.push(notes_core::SmartFolder {
+        id: 1,
+        name: "Pinned Recipes".into(),
+        match_mode: notes_core::MatchMode::All,
+        filters: vec![notes_core::SmartFilter::Pinned(true)],
+        sort_override: None,
+    });
+    gallery.rebuild_layout();
+    write_snapshot(&dir, "notes_light_gallery.png", &mut gallery);
+
+    let mut sf_modal = sample_app(1180, 760, 1.0, true, true, "");
+    sf_modal.open_smart_folder_modal();
+    if let Some((_, ref mut draft)) = sf_modal.smart_folder_modal {
+        draft.name.set_text("Meal Prep");
+        draft.tag.set_text("recipes");
+        draft.has_checklist = true;
+    }
+    sf_modal.rebuild_layout();
+    write_snapshot(&dir, "notes_dark_smart_folder.png", &mut sf_modal);
+
+    let mut trash = sample_app(2360, 1520, 2.0, false, true, "");
+    trash.notes[2].deleted_at = Some(1_797_910_000);
+    trash.active_sidebar = SidebarSelection::System(notes_core::SystemView::RecentlyDeleted);
+    trash.rebuild_layout();
+    write_snapshot(&dir, "notes_light_trash_2x.png", &mut trash);
 }

@@ -11,6 +11,7 @@ mod db;
 mod format_popover;
 mod glyphs;
 mod layout;
+mod org_views;
 mod overlays;
 mod rich_view;
 mod scene;
@@ -29,10 +30,11 @@ use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
 use notes_core::{
-    DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget, Note, NoteId,
-    NotesPreferences, PageHistory, ParagraphKind, SearchQuery, SidebarSelection, SortBy,
-    SortDirection, SystemView, doc_to_markdown, find_in_doc, find_note_link_trigger, group_notes,
-    search_notes,
+    DateBucket, DocPos, DocSelection, EditorState, Folder, FolderId, LinkTarget, MatchMode, Note,
+    NoteId, NotesPreferences, PageHistory, ParagraphKind, SearchQuery, SearchQuickFilter,
+    SidebarSelection, SmartFolder, SmartFolderId, SortBy, SortDirection, SystemView, ViewMode,
+    doc_to_markdown, find_in_doc, find_note_link_trigger, group_notes, matches_smart_folder,
+    replace_tag_in_note, search_notes,
 };
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
 use shell_core::{
@@ -64,6 +66,7 @@ use self::format_popover::{FormatAction, FormatPopoverLayout};
 use self::layout::{
     Hit, LIST_MAX_DIP, LIST_MIN_DIP, Layout, LayoutInput, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP,
 };
+use self::org_views::{RenameTarget, SfRuleKey, SmartFolderDraft, SmartFolderModalLayout};
 use self::overlays::LinkSuggestState;
 use self::rich_view::{DocLayout, caret_rect, hit_test_pos, layout_doc, link_at};
 use self::scene::{NotesView, Scene};
@@ -193,6 +196,7 @@ enum SidebarKey {
     AllTags,
     Attachments,
     Folder(FolderId),
+    SmartFolder(SmartFolderId),
 }
 
 impl SidebarKey {
@@ -204,7 +208,8 @@ impl SidebarKey {
             SidebarSelection::System(SystemView::AllTags) => Some(Self::AllTags),
             SidebarSelection::System(SystemView::AttachmentsBrowser) => Some(Self::Attachments),
             SidebarSelection::Folder(id) => Some(Self::Folder(*id)),
-            SidebarSelection::SmartFolder(_) | SidebarSelection::Tags(_) => None,
+            SidebarSelection::SmartFolder(id) => Some(Self::SmartFolder(*id)),
+            SidebarSelection::Tags(_) => None,
         }
     }
 }
@@ -326,6 +331,15 @@ enum MenuAction {
     DeletePermanently,
     NewNote,
     NewFolder,
+    NewSubfolder(FolderId),
+    RenameFolder(FolderId),
+    DeleteFolder(FolderId),
+    NewSmartFolder,
+    DeleteSmartFolder(SmartFolderId),
+    RenameTag(String),
+    DeleteTag(String),
+    ToggleViewMode,
+    EmptyTrash,
 }
 
 #[derive(Clone, Debug)]
@@ -375,9 +389,17 @@ pub(super) struct NotesApp {
     chrome_anim: ChromeAnimation,
     lights_tick: Option<Instant>,
     pub(super) folders: Vec<Folder>,
+    pub(super) smart_folders: Vec<SmartFolder>,
     pub(super) notes: Vec<Note>,
     next_note_id: NoteId,
     next_folder_id: FolderId,
+    next_smart_folder_id: SmartFolderId,
+    collapsed_folders: Vec<FolderId>,
+    active_quick_filters: Vec<SearchQuickFilter>,
+    note_drag: Option<(NoteId, f32, f32, f32, f32, bool)>, // (id, start_x, start_y, cur_x, cur_y, active)
+    drag_target_folder: Option<Option<FolderId>>,
+    pub(in crate::notes) smart_folder_modal: Option<(SmartFolderModalLayout, SmartFolderDraft)>,
+    rename_modal: Option<(RenameTarget, TextField)>,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -483,6 +505,9 @@ impl NotesApp {
             find_open: false,
             replace_open: false,
             link_modal_open: false,
+            view_mode: prefs.view_mode,
+            trash_view: false,
+            quick_filters: &[],
             sidebar_items: &[],
             tags: &[],
             active_sidebar: &SidebarSelection::System(SystemView::AllNotes),
@@ -514,9 +539,17 @@ impl NotesApp {
             chrome_anim: ChromeAnimation::default(),
             lights_tick: None,
             folders: loaded.folders,
+            smart_folders: loaded.smart_folders,
             notes: loaded.notes,
             next_note_id: loaded.next_note_id.max(1),
             next_folder_id: loaded.next_folder_id.max(1),
+            next_smart_folder_id: loaded.next_smart_folder_id.max(1),
+            collapsed_folders: Vec::new(),
+            active_quick_filters: Vec::new(),
+            note_drag: None,
+            drag_target_folder: None,
+            smart_folder_modal: None,
+            rename_modal: None,
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -646,20 +679,32 @@ impl NotesApp {
             self.active_sidebar,
             SidebarSelection::System(SystemView::RecentlyDeleted)
         );
+        let now_secs = unix_secs_now();
         let q = self.search.text().trim();
-        let search_ids: Option<Vec<NoteId>> = if q.is_empty() {
+        let search_ids: Option<Vec<NoteId>> = if q.is_empty() && self.active_quick_filters.is_empty()
+        {
             None
         } else {
-            let matches = search_notes(
+            let mut ids: Vec<NoteId> = search_notes(
                 &self.notes,
                 &SearchQuery {
                     text: q.to_string(),
                     tags: self.active_tags.clone(),
-                    quick_filters: Vec::new(),
+                    quick_filters: self.active_quick_filters.clone(),
                     include_deleted: is_deleted_view,
                 },
-            );
-            Some(matches.into_iter().map(|m| m.note_id).collect())
+            )
+            .into_iter()
+            .map(|m| m.note_id)
+            .collect();
+            if !q.is_empty() && self.active_quick_filters.is_empty() && !is_deleted_view {
+                for fid in self.db.search_fts(q) {
+                    if !ids.contains(&fid) {
+                        ids.push(fid);
+                    }
+                }
+            }
+            Some(ids)
         };
 
         self.notes
@@ -691,7 +736,15 @@ impl NotesApp {
                             return false;
                         }
                     }
-                    SidebarSelection::SmartFolder(_) => {}
+                    SidebarSelection::SmartFolder(sid) => {
+                        if let Some(sf) = self.smart_folders.iter().find(|s| s.id == *sid) {
+                            if !matches_smart_folder(n, sf, now_secs) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
                     SidebarSelection::Tags(tags) => {
                         if n.locked || !tags.iter().all(|t| n.tags.contains(t)) {
                             return false;
@@ -712,8 +765,37 @@ impl NotesApp {
             .collect()
     }
 
-    fn sidebar_items(&self) -> Vec<(SidebarSelection, String, usize)> {
+    fn push_folder_tree(
+        &self,
+        parent: Option<FolderId>,
+        depth: u8,
+        out: &mut Vec<(SidebarSelection, String, usize, u8, bool, bool)>,
+    ) {
+        for f in self.folders.iter().filter(|f| f.parent_id == parent) {
+            let has_children = self.folders.iter().any(|c| c.parent_id == Some(f.id));
+            let collapsed = self.collapsed_folders.contains(&f.id);
+            let count = self
+                .notes
+                .iter()
+                .filter(|n| !n.is_deleted() && n.folder_id == Some(f.id))
+                .count();
+            out.push((
+                SidebarSelection::Folder(f.id),
+                f.name.clone(),
+                count,
+                depth.min(4),
+                has_children,
+                collapsed,
+            ));
+            if has_children && !collapsed {
+                self.push_folder_tree(Some(f.id), depth + 1, out);
+            }
+        }
+    }
+
+    fn sidebar_items(&self) -> Vec<(SidebarSelection, String, usize, u8, bool, bool)> {
         let s = self.strings();
+        let now_secs = unix_secs_now();
         let all_count = self.notes.iter().filter(|n| !n.is_deleted()).count();
         let quick_count = self
             .notes
@@ -727,27 +809,58 @@ impl NotesApp {
                 SidebarSelection::System(SystemView::AllNotes),
                 s.sidebar_all_notes.to_string(),
                 all_count,
+                0,
+                false,
+                false,
             ),
             (
                 SidebarSelection::System(SystemView::QuickNotes),
                 s.sidebar_quick_notes.to_string(),
                 quick_count,
+                0,
+                false,
+                false,
             ),
             (
                 SidebarSelection::System(SystemView::RecentlyDeleted),
                 s.sidebar_recently_deleted.to_string(),
                 del_count,
+                0,
+                false,
+                false,
             ),
         ];
-        for f in &self.folders {
+        self.push_folder_tree(None, 0, &mut items);
+        for sf in &self.smart_folders {
             let count = self
                 .notes
                 .iter()
-                .filter(|n| !n.is_deleted() && n.folder_id == Some(f.id))
+                .filter(|n| matches_smart_folder(n, sf, now_secs))
                 .count();
-            items.push((SidebarSelection::Folder(f.id), f.name.clone(), count));
+            items.push((
+                SidebarSelection::SmartFolder(sf.id),
+                sf.name.clone(),
+                count,
+                0,
+                false,
+                false,
+            ));
         }
         items
+    }
+
+    fn quick_filter_items(&self) -> Vec<(SearchQuickFilter, String, bool)> {
+        let s = self.strings();
+        [
+            (SearchQuickFilter::Checklists, s.search_filter_checklists),
+            (SearchQuickFilter::Pinned, s.search_filter_pinned),
+            (SearchQuickFilter::Links, s.search_filter_links),
+            (SearchQuickFilter::Attachments, s.search_filter_attachments),
+            (SearchQuickFilter::Locked, s.search_filter_locked),
+        ]
+        .into_iter()
+        .map(|(k, l)| (k, l.to_string(), self.active_quick_filters.contains(&k)))
+        .collect()
     }
 
     fn all_tags(&self) -> Vec<(String, String)> {
@@ -806,7 +919,11 @@ impl NotesApp {
                 .iter()
                 .find(|f| f.id == *fid)
                 .map_or_else(|| s.sidebar_notes_default.to_string(), |f| f.name.clone()),
-            SidebarSelection::SmartFolder(_) => s.sidebar_smart_folders.to_string(),
+            SidebarSelection::SmartFolder(sid) => self
+                .smart_folders
+                .iter()
+                .find(|sf| sf.id == *sid)
+                .map_or_else(|| s.sidebar_smart_folders.to_string(), |sf| sf.name.clone()),
             SidebarSelection::Tags(tags) => tags
                 .iter()
                 .map(|t| format!("#{t}"))
@@ -868,6 +985,11 @@ impl NotesApp {
             .collect();
         let sidebar_items = self.sidebar_items();
         let tags = self.all_tags();
+        let quick_filters = self.quick_filter_items();
+        let trash_view = matches!(
+            self.active_sidebar,
+            SidebarSelection::System(SystemView::RecentlyDeleted)
+        );
 
         self.layout = Layout::compute(LayoutInput {
             width: self.width as f32,
@@ -882,6 +1004,9 @@ impl NotesApp {
             find_open: self.find_open,
             replace_open: self.replace_open,
             link_modal_open: self.link_modal_open,
+            view_mode: self.prefs.view_mode,
+            trash_view,
+            quick_filters: &quick_filters,
             sidebar_items: &sidebar_items,
             tags: &tags,
             active_sidebar: &self.active_sidebar,
@@ -891,6 +1016,16 @@ impl NotesApp {
             list_scroll: self.list_scroller.offset(),
             sidebar_scroll: self.sidebar_scroller.offset(),
         });
+        if let Some((_, ref draft)) = self.smart_folder_modal {
+            let ml = SmartFolderModalLayout::compute(
+                self.width as f32,
+                self.height as f32,
+                draft,
+                self.strings(),
+                self.scale,
+            );
+            self.smart_folder_modal = Some((ml, draft.clone()));
+        }
 
         self.list_scroller
             .set_bounds(self.layout.list_content_h, self.layout.list_viewport.height);
@@ -1226,6 +1361,10 @@ impl NotesApp {
     }
 
     fn create_folder(&mut self) {
+        self.create_folder_with_parent(None);
+    }
+
+    fn create_folder_with_parent(&mut self, parent_id: Option<FolderId>) {
         let now = unix_secs_now();
         let id = self.next_folder_id;
         self.next_folder_id += 1;
@@ -1238,7 +1377,7 @@ impl NotesApp {
         };
         let folder = Folder {
             id,
-            parent_id: None,
+            parent_id,
             name,
             sort_order: self.folders.len() as i32,
             created_at: now,
@@ -1246,7 +1385,133 @@ impl NotesApp {
         };
         let _ = self.db.save_folder(&folder);
         self.folders.push(folder);
+        if let Some(pid) = parent_id {
+            self.collapsed_folders.retain(|&c| c != pid);
+        }
         self.active_sidebar = SidebarSelection::Folder(id);
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn delete_folder(&mut self, folder_id: FolderId) {
+        let _ = self.db.delete_folder(folder_id);
+        for n in &mut self.notes {
+            if n.folder_id == Some(folder_id) {
+                n.folder_id = None;
+            }
+        }
+        for f in &mut self.folders {
+            if f.parent_id == Some(folder_id) {
+                f.parent_id = None;
+            }
+        }
+        self.folders.retain(|f| f.id != folder_id);
+        if self.active_sidebar == SidebarSelection::Folder(folder_id) {
+            self.active_sidebar = SidebarSelection::System(SystemView::AllNotes);
+        }
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn empty_trash(&mut self) {
+        let trashed: Vec<NoteId> = self
+            .notes
+            .iter()
+            .filter(|n| n.is_deleted())
+            .map(|n| n.id)
+            .collect();
+        for id in &trashed {
+            let _ = self.db.delete_note_permanently(*id);
+        }
+        self.notes.retain(|n| !n.is_deleted());
+        if self.selected_note.is_some_and(|id| trashed.contains(&id)) {
+            self.selected_note = None;
+            self.editor = EditorState::default();
+        }
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn open_smart_folder_modal(&mut self) {
+        let draft = SmartFolderDraft::new(self.strings().sidebar_new_smart_folder);
+        let ml = SmartFolderModalLayout::compute(
+            self.width as f32,
+            self.height as f32,
+            &draft,
+            self.strings(),
+            self.scale,
+        );
+        self.smart_folder_modal = Some((ml, draft));
+        self.editor_focused = false;
+        self.search_focused = false;
+        self.find_focused = false;
+        self.show_caret = false;
+        self.damage = Damage::FULL;
+    }
+
+    fn save_smart_folder_modal(&mut self) {
+        let Some((_, draft)) = self.smart_folder_modal.take() else {
+            return;
+        };
+        let id = draft.editing_id.unwrap_or_else(|| {
+            let next = self.next_smart_folder_id;
+            self.next_smart_folder_id += 1;
+            next
+        });
+        let sf = draft.build(id);
+        if sf.name.is_empty() || sf.filters.is_empty() {
+            return;
+        }
+        let _ = self.db.save_smart_folder(&sf);
+        if let Some(slot) = self.smart_folders.iter_mut().find(|s| s.id == id) {
+            *slot = sf;
+        } else {
+            self.smart_folders.push(sf);
+        }
+        self.active_sidebar = SidebarSelection::SmartFolder(id);
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn apply_rename_modal(&mut self) {
+        let Some((target, field)) = self.rename_modal.take() else {
+            return;
+        };
+        let new_name = field.text().trim().to_string();
+        if new_name.is_empty() {
+            self.damage = Damage::FULL;
+            return;
+        }
+        match target {
+            RenameTarget::Folder(fid) => {
+                if let Some(f) = self.folders.iter_mut().find(|f| f.id == fid) {
+                    f.name = new_name;
+                    let cloned = f.clone();
+                    let _ = self.db.save_folder(&cloned);
+                }
+            }
+            RenameTarget::Tag(old_tag) => {
+                for n in &mut self.notes {
+                    if !n.locked && replace_tag_in_note(n, &old_tag, Some(&new_name)) {
+                        let _ = self.db.save_note(n);
+                    }
+                }
+                self.active_tags.retain(|t| t != &old_tag);
+            }
+        }
+        self.rebuild_layout();
+        self.damage = Damage::FULL;
+    }
+
+    fn move_note_to_folder(&mut self, note_id: NoteId, folder_id: Option<FolderId>) {
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id) {
+            note.folder_id = folder_id;
+            if note.is_deleted() {
+                note.deleted_at = None;
+            }
+            let cloned = note.clone();
+            let _ = self.db.save_note(&cloned);
+        }
         self.rebuild_layout();
         self.damage = Damage::FULL;
     }
@@ -1427,8 +1692,32 @@ impl NotesApp {
         let mut entries = vec![
             menu_item(1, s.new_note, false, false),
             menu_item(2, s.sidebar_new_folder, false, false),
+            menu_item(8, s.sidebar_new_smart_folder, false, false),
+            GlassMenuEntry::Separator,
+            menu_item(
+                9,
+                if self.prefs.view_mode == ViewMode::Gallery {
+                    s.view_as_list
+                } else {
+                    s.view_as_gallery
+                },
+                false,
+                false,
+            ),
         ];
-        let mut actions = vec![(1, MenuAction::NewNote), (2, MenuAction::NewFolder)];
+        let mut actions = vec![
+            (1, MenuAction::NewNote),
+            (2, MenuAction::NewFolder),
+            (8, MenuAction::NewSmartFolder),
+            (9, MenuAction::ToggleViewMode),
+        ];
+        if matches!(
+            self.active_sidebar,
+            SidebarSelection::System(SystemView::RecentlyDeleted)
+        ) {
+            entries.push(menu_item(10, s.action_empty_trash, false, true));
+            actions.push((10, MenuAction::EmptyTrash));
+        }
         if let Some(note) = self
             .selected_note
             .and_then(|id| self.notes.iter().find(|n| n.id == id))
@@ -1470,6 +1759,51 @@ impl NotesApp {
         });
     }
 
+    fn queue_folder_menu(&mut self, folder_id: FolderId, x: f32, y: f32) {
+        let s = self.strings();
+        self.pending_menu = Some(PendingMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries: vec![
+                menu_item(1, s.sidebar_new_subfolder, false, false),
+                menu_item(2, s.action_rename, false, false),
+                GlassMenuEntry::Separator,
+                menu_item(3, s.sidebar_delete_folder, false, true),
+            ],
+            actions: vec![
+                (1, MenuAction::NewSubfolder(folder_id)),
+                (2, MenuAction::RenameFolder(folder_id)),
+                (3, MenuAction::DeleteFolder(folder_id)),
+            ],
+        });
+    }
+
+    fn queue_smart_folder_menu(&mut self, id: SmartFolderId, x: f32, y: f32) {
+        let s = self.strings();
+        self.pending_menu = Some(PendingMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries: vec![menu_item(1, s.sidebar_delete_smart_folder, false, true)],
+            actions: vec![(1, MenuAction::DeleteSmartFolder(id))],
+        });
+    }
+
+    fn queue_tag_menu(&mut self, tag: String, x: f32, y: f32) {
+        let s = self.strings();
+        self.pending_menu = Some(PendingMenu {
+            client_anchor: (x, y),
+            placement: AnchorPlacement::Cursor,
+            entries: vec![
+                menu_item(1, s.sidebar_rename_tag, false, false),
+                menu_item(2, s.sidebar_delete_tag, false, true),
+            ],
+            actions: vec![
+                (1, MenuAction::RenameTag(tag.clone())),
+                (2, MenuAction::DeleteTag(tag)),
+            ],
+        });
+    }
+
     fn apply_menu_action(&mut self, action: MenuAction) {
         match action {
             MenuAction::SortBy(by) => {
@@ -1500,6 +1834,56 @@ impl NotesApp {
             MenuAction::DeletePermanently => self.delete_selected_permanently(),
             MenuAction::NewNote => self.create_note(false),
             MenuAction::NewFolder => self.create_folder(),
+            MenuAction::NewSubfolder(pid) => self.create_folder_with_parent(Some(pid)),
+            MenuAction::RenameFolder(fid) => {
+                let cur = self
+                    .folders
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map_or_else(String::new, |f| f.name.clone());
+                self.rename_modal = Some((RenameTarget::Folder(fid), TextField::new(&cur, 64)));
+                self.editor_focused = false;
+                self.show_caret = false;
+                self.damage = Damage::FULL;
+            }
+            MenuAction::DeleteFolder(fid) => self.delete_folder(fid),
+            MenuAction::NewSmartFolder => self.open_smart_folder_modal(),
+            MenuAction::DeleteSmartFolder(id) => {
+                let _ = self.db.delete_smart_folder(id);
+                self.smart_folders.retain(|sf| sf.id != id);
+                if self.active_sidebar == SidebarSelection::SmartFolder(id) {
+                    self.active_sidebar = SidebarSelection::System(SystemView::AllNotes);
+                }
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            MenuAction::RenameTag(tag) => {
+                self.rename_modal = Some((RenameTarget::Tag(tag.clone()), TextField::new(&tag, 48)));
+                self.editor_focused = false;
+                self.show_caret = false;
+                self.damage = Damage::FULL;
+            }
+            MenuAction::DeleteTag(tag) => {
+                for n in &mut self.notes {
+                    if !n.locked && replace_tag_in_note(n, &tag, None) {
+                        let _ = self.db.save_note(n);
+                    }
+                }
+                self.active_tags.retain(|t| t != &tag);
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            MenuAction::ToggleViewMode => {
+                self.prefs.view_mode = match self.prefs.view_mode {
+                    ViewMode::List => ViewMode::Gallery,
+                    ViewMode::Gallery => ViewMode::List,
+                };
+                self.persist_prefs();
+                self.list_scroller.jump_to(0.0);
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            MenuAction::EmptyTrash => self.empty_trash(),
         }
     }
 
@@ -1685,6 +2069,30 @@ impl NotesApp {
             link_field: &self.link_field,
             link_has_existing,
             link_suggest: self.link_suggest.as_ref(),
+            view_mode: self.prefs.view_mode,
+            drag_target_folder: self.drag_target_folder,
+            dragging_note: self.note_drag.and_then(|(id, _, _, cx, cy, active)| {
+                if !active {
+                    return None;
+                }
+                let untitled = notes_strings_in(lang).untitled_note;
+                let t = self
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map_or(untitled, |n| {
+                        if n.title.is_empty() {
+                            untitled
+                        } else {
+                            n.title.as_str()
+                        }
+                    });
+                Some((t, cx, cy))
+            }),
+            smart_folder_modal: self.smart_folder_modal.as_ref().map(|(l, d)| (l, d)),
+            rename_modal: self.rename_modal.as_ref().map(|(t, f)| (t, f)),
+            now_secs: now_unix,
+            smart_folders: &self.smart_folders,
         };
         self.scene.render_rect(
             pixels,
@@ -1891,6 +2299,26 @@ impl NotesApp {
                 self.rebuild_layout();
                 self.damage = Damage::FULL;
             }
+            Hit::EmptyTrash => self.empty_trash(),
+            Hit::QuickFilterChip(kind) => {
+                if let Some(pos) = self.active_quick_filters.iter().position(|k| *k == kind) {
+                    self.active_quick_filters.remove(pos);
+                } else {
+                    self.active_quick_filters.push(kind);
+                }
+                self.list_scroller.jump_to(0.0);
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            Hit::FolderChevron(fid) => {
+                if let Some(pos) = self.collapsed_folders.iter().position(|&id| id == fid) {
+                    self.collapsed_folders.remove(pos);
+                } else {
+                    self.collapsed_folders.push(fid);
+                }
+                self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
             Hit::Search => {
                 self.search_expanded = true;
                 self.search_focused = true;
@@ -2081,7 +2509,13 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.link_modal_open {
+            if self.smart_folder_modal.is_some() {
+                self.smart_folder_modal = None;
+                self.damage = Damage::FULL;
+            } else if self.rename_modal.is_some() {
+                self.rename_modal = None;
+                self.damage = Damage::FULL;
+            } else if self.link_modal_open {
                 self.link_modal_open = false;
                 self.editor_focused = true;
                 self.show_caret = self.focused;
@@ -2100,6 +2534,46 @@ impl NotesApp {
                     self.search_expanded = false;
                 }
                 self.rebuild_layout();
+                self.damage = Damage::FULL;
+            }
+            return;
+        }
+
+        // Smart Folder modal keyboard routing.
+        if let Some((_, ref mut draft)) = self.smart_folder_modal {
+            if key == vk::ENTER {
+                self.save_smart_folder_modal();
+                return;
+            }
+            if key == vk::TAB {
+                draft.name_focused = !draft.name_focused;
+                self.damage = Damage::FULL;
+                return;
+            }
+            let f = if draft.name_focused {
+                &mut draft.name
+            } else {
+                &mut draft.tag
+            };
+            if matches!(
+                f.key(to_ui_key(key), to_ui_modifiers(mods), &mut SystemClipboard),
+                FieldEvent::Edited | FieldEvent::Moved
+            ) {
+                self.damage = Damage::FULL;
+            }
+            return;
+        }
+
+        // Rename modal keyboard routing.
+        if let Some((_, ref mut field)) = self.rename_modal {
+            if key == vk::ENTER {
+                self.apply_rename_modal();
+                return;
+            }
+            if matches!(
+                field.key(to_ui_key(key), to_ui_modifiers(mods), &mut SystemClipboard),
+                FieldEvent::Edited | FieldEvent::Moved
+            ) {
                 self.damage = Damage::FULL;
             }
             return;
@@ -2481,6 +2955,32 @@ impl AppWindowHandler for NotesApp {
                     self.paint(window);
                     return;
                 }
+                if let Some((nid, sx, sy, _, _, mut active)) = self.note_drag {
+                    if !active && ((x - sx).abs() > 6.0 * self.scale || (y - sy).abs() > 6.0 * self.scale) {
+                        active = true;
+                    }
+                    self.note_drag = Some((nid, sx, sy, x, y, active));
+                    if active {
+                        let target = if self.layout.sidebar_shown && self.layout.sidebar_viewport.contains(x, y) {
+                            self.layout.sidebar_rows.iter().find_map(|r| {
+                                if !r.rect.contains(x, y) {
+                                    return None;
+                                }
+                                match r.selection {
+                                    SidebarSelection::Folder(fid) => Some(Some(fid)),
+                                    SidebarSelection::System(SystemView::AllNotes) => Some(None),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        self.drag_target_folder = target;
+                        self.damage = Damage::FULL;
+                        self.paint(window);
+                    }
+                    return;
+                }
                 let l_changed = self
                     .lights
                     .state
@@ -2531,9 +3031,68 @@ impl AppWindowHandler for NotesApp {
             AppWindowEvent::CaptureLost => {
                 self.splitter_drag = None;
                 self.text_dragging = false;
+                self.note_drag = None;
+                self.drag_target_folder = None;
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
+                if let Some((ref ml, ref mut draft)) = self.smart_folder_modal {
+                    if ml.cancel_btn.contains(x, y) {
+                        self.smart_folder_modal = None;
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    if ml.save_btn.contains(x, y) {
+                        self.save_smart_folder_modal();
+                        return;
+                    }
+                    if ml.name_input.contains(x, y) {
+                        draft.name_focused = true;
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    if ml.tag_input.contains(x, y) {
+                        draft.name_focused = false;
+                        self.damage = Damage::FULL;
+                        return;
+                    }
+                    for (key, r, _, _) in &ml.rules {
+                        if r.contains(x, y) {
+                            match key {
+                                SfRuleKey::MatchAll => draft.match_mode = MatchMode::All,
+                                SfRuleKey::MatchAny => draft.match_mode = MatchMode::Any,
+                                SfRuleKey::Checklist => draft.has_checklist = !draft.has_checklist,
+                                SfRuleKey::Pinned => draft.pinned_only = !draft.pinned_only,
+                                SfRuleKey::Links => draft.has_links = !draft.has_links,
+                                SfRuleKey::Attachments => draft.has_attachments = !draft.has_attachments,
+                                SfRuleKey::Drawings => draft.has_drawings = !draft.has_drawings,
+                                SfRuleKey::Locked => draft.locked_only = !draft.locked_only,
+                                SfRuleKey::NoTags => draft.no_tags = !draft.no_tags,
+                                SfRuleKey::Last7Days => draft.last_7_days = !draft.last_7_days,
+                            }
+                            self.rebuild_layout();
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                    }
+                    return;
+                }
+                if let Some((_, ref field)) = self.rename_modal {
+                    let _ = field;
+                    let w = self.width as f32;
+                    let h = self.height as f32;
+                    let px = |d: f32| (d * self.scale).round();
+                    let panel = RectF::new(((w - px(320.0)) * 0.5).round(), ((h - px(120.0)) * 0.5).round(), px(320.0), px(120.0));
+                    let save_btn = RectF::new(panel.right() - px(16.0) - px(74.0), panel.bottom() - px(38.0), px(74.0), px(26.0));
+                    let cancel_btn = RectF::new(save_btn.x - px(8.0) - px(74.0), save_btn.y, px(74.0), px(26.0));
+                    if save_btn.contains(x, y) {
+                        self.apply_rename_modal();
+                    } else if cancel_btn.contains(x, y) {
+                        self.rename_modal = None;
+                        self.damage = Damage::FULL;
+                    }
+                    return;
+                }
                 if self.format_popover_open {
                     if let Some(action) = self.format_popover_layout.hit_test(x, y) {
                         self.format_popover_press = Some(action);
@@ -2586,6 +3145,12 @@ impl AppWindowHandler for NotesApp {
                                 window.capture_pointer();
                             }
                         }
+                        Hit::NoteRow(id) => {
+                            self.note_drag = Some((id, x, y, x, y, false));
+                            self.pressed = Some(Hit::NoteRow(id));
+                            window.capture_pointer();
+                            self.damage = Damage::FULL;
+                        }
                         other => {
                             self.pressed = Some(other);
                             self.damage = Damage::FULL;
@@ -2594,9 +3159,21 @@ impl AppWindowHandler for NotesApp {
                 }
             }
             AppWindowEvent::MouseDown { x, y, button: 1, .. } => {
-                if let Some(Hit::NoteRow(id)) = self.layout.hit_test(x, y) {
-                    self.select_note(Some(id));
-                    self.queue_more_menu(RectF::new(x, y, 1.0, 1.0), AnchorPlacement::Cursor);
+                match self.layout.hit_test(x, y) {
+                    Some(Hit::NoteRow(id)) => {
+                        self.select_note(Some(id));
+                        self.queue_more_menu(RectF::new(x, y, 1.0, 1.0), AnchorPlacement::Cursor);
+                    }
+                    Some(Hit::SidebarItem(SidebarSelection::Folder(fid))) => {
+                        self.queue_folder_menu(fid, x, y);
+                    }
+                    Some(Hit::SidebarItem(SidebarSelection::SmartFolder(sid))) => {
+                        self.queue_smart_folder_menu(sid, x, y);
+                    }
+                    Some(Hit::TagChip(tag)) if !tag.is_empty() => {
+                        self.queue_tag_menu(tag, x, y);
+                    }
+                    _ => {}
                 }
             }
             AppWindowEvent::MouseDown { button: 3, .. } => self.go_history(false),
@@ -2627,6 +3204,18 @@ impl AppWindowHandler for NotesApp {
                         ChromeAction::ToggleMaximize => window.toggle_maximize(),
                     }
                     return;
+                }
+                if let Some((nid, _, _, _, _, active)) = self.note_drag.take() {
+                    let target = self.drag_target_folder.take();
+                    window.release_pointer();
+                    if active {
+                        if let Some(folder_id) = target {
+                            self.move_note_to_folder(nid, folder_id);
+                        }
+                        self.pressed = None;
+                        self.damage = Damage::FULL;
+                        return;
+                    }
                 }
                 if let Some(pressed_act) = self.format_popover_press.take() {
                     if self.format_popover_layout.hit_test(x, y) == Some(pressed_act) {
@@ -2661,7 +3250,20 @@ impl AppWindowHandler for NotesApp {
                 if ch.is_control() {
                     return;
                 }
-                if self.link_modal_open {
+                if let Some((_, ref mut draft)) = self.smart_folder_modal {
+                    let f = if draft.name_focused {
+                        &mut draft.name
+                    } else {
+                        &mut draft.tag
+                    };
+                    if f.char(ch) == FieldEvent::Edited {
+                        self.damage = Damage::FULL;
+                    }
+                } else if let Some((_, ref mut field)) = self.rename_modal {
+                    if field.char(ch) == FieldEvent::Edited {
+                        self.damage = Damage::FULL;
+                    }
+                } else if self.link_modal_open {
                     if self.link_field.char(ch) == FieldEvent::Edited {
                         self.damage = Damage::FULL;
                     }
@@ -2905,5 +3507,51 @@ mod tests {
         assert!(app.link_suggest.is_some());
         assert!(app.accept_link_suggest());
         assert_eq!(app.editor.doc.note_links(), vec![target_id]);
+    }
+
+    #[test]
+    fn subfolders_smart_folders_gallery_drag_and_trash_work() {
+        let mut app = test_app(true);
+        app.create_folder_with_parent(None);
+        let parent_id = app.folders[0].id;
+        app.create_folder_with_parent(Some(parent_id));
+        let child_id = app.folders[1].id;
+        assert_eq!(app.folders[1].parent_id, Some(parent_id));
+
+        // Hierarchical sidebar shows child; collapsing parent hides it.
+        assert!(app.sidebar_items().iter().any(|it| it.0 == SidebarSelection::Folder(child_id)));
+        app.activate_hit(Hit::FolderChevron(parent_id), 0.0, 0.0);
+        assert!(!app.sidebar_items().iter().any(|it| it.0 == SidebarSelection::Folder(child_id)));
+
+        // Create note with tag, move to folder, verify Smart Folder matches.
+        app.create_note(false);
+        let n1 = app.selected_note.unwrap();
+        app.editor.insert_text("Soup #recipes");
+        app.schedule_autosave();
+        app.move_note_to_folder(n1, Some(parent_id));
+        assert_eq!(app.notes[0].folder_id, Some(parent_id));
+
+        app.open_smart_folder_modal();
+        if let Some((_, ref mut draft)) = app.smart_folder_modal {
+            draft.name.set_text("Cookbook");
+            draft.tag.set_text("recipes");
+        }
+        app.save_smart_folder_modal();
+        assert_eq!(app.smart_folders.len(), 1);
+        assert_eq!(app.filtered_notes().len(), 1);
+
+        // Gallery toggle updates layout.
+        app.apply_menu_action(MenuAction::ToggleViewMode);
+        assert!(app.layout.gallery_viewport.is_some());
+
+        // Rename tag updates note and persists cleanly.
+        app.rename_modal = Some((RenameTarget::Tag("recipes".into()), TextField::new("food", 48)));
+        app.apply_rename_modal();
+        assert!(app.notes[0].tags.contains(&"food".to_string()));
+
+        // Delete & empty trash removes note permanently.
+        app.delete_or_restore_selected();
+        app.empty_trash();
+        assert!(app.notes.is_empty());
     }
 }
