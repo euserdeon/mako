@@ -8,7 +8,7 @@
 //! - Zero-allocation analytic SDF rasterizer for circles, hairline rims, and glyphs (`raster`)
 //!
 //! Zero OS dependencies so every native Mako app (`mako-finder`, `mako-settings`,
-//! `mako-calendar`, `mako-activity`, Desktop Quick Look) shares pixel-identical traffic lights.
+//! `mako-calendar`, `mako-notes`, `mako-activity`, Desktop Quick Look) shares pixel-identical traffic lights.
 
 pub mod anim;
 pub mod layout;

@@ -25,10 +25,12 @@ flowchart TB
         FC["finder-core\nNav, sort, tags, config"]
         FU["finder-ui\nController, layout, hit-test, scroll"]
         FR["finder-render\nCPU Finder renderer & icon LRU"]
+        NC["notes-core\nNoteDoc, editor, math, markdown, drawing"]
 
         PL["platform-linux\nWayland stub & portable FS"]
         SB["shell-bin (mako-shell.exe)"]
         FB["finder-bin (mako-finder.exe)"]
+        NB["notes-bin (mako-notes.exe)"]
     end
 
     subgraph FFI["Isolated Win32 FFI"]
@@ -103,6 +105,8 @@ flowchart TB
 | `shell/desktop-ui` | `#![forbid(unsafe_code)]` | The desktop in place of Explorer's: grid and places, Stacks, selection, rename, menus, and a CPU scene that draws only what changed. |
 | `shell/space-core` | `#![forbid(unsafe_code)]` | Pure domain model, Launch Library 2 parser, countdown formatting, filtering, navigation history, and disk cache store for Mako Space. |
 | `shell/space-bin` | `#![forbid(unsafe_code)]` | `mako-space.exe` single-instance native Mako Space application. |
+| `shell/notes-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Notes (`NoteDoc`, rich blocks, undo/redo, `#tags`, `>>` links, Smart Folders, grouping, Markdown codec, Math Notes, vector drawing). |
+| `shell/notes-bin` | `#![forbid(unsafe_code)]` | `mako-notes.exe` single-instance native Mako Notes application (SQLite WAL + FTS5, SHA-256 attachments, 9-tool Markup, WaveIn/WaveOut audio, CNG BCrypt Locked Notes, `\\.\pipe\mako-notes-<user>`). |
 | `shell/sonari-bin` | `#![forbid(unsafe_code)]` | `mako-sonari.exe` entry point for Sonari, Mako's WebView2 web browser. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
 
