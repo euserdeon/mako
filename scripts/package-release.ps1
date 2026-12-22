@@ -45,6 +45,7 @@ try {
         "calendar-bin",
         "activity-bin",
         "space-bin",
+        "notes-bin",
         "desktop-bin",
         "shell-recovery"
     )
@@ -55,6 +56,7 @@ try {
         "mako-calendar.exe",
         "mako-activity.exe",
         "mako-space.exe",
+        "mako-notes.exe",
         "mako-desktop.exe",
         "shell-recovery.exe"
     )

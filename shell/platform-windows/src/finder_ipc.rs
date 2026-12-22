@@ -7,9 +7,10 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use shell_ipc::{
-    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, SettingsMessage,
-    SpaceMessage, decode_line, default_activity_pipe_name, default_calendar_pipe_name,
-    default_desktop_pipe_name, default_dock_pipe_name, default_pipe_name, default_settings_pipe_name,
+    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, NotesMessage,
+    SettingsMessage, SpaceMessage, decode_line, default_activity_pipe_name,
+    default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name,
+    default_notes_pipe_name, default_pipe_name, default_settings_pipe_name,
     default_space_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
@@ -324,6 +325,31 @@ impl CalendarIpcServer {
     ) -> Option<Self> {
         let server = PipeServer::start("mako-calendar-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<CalendarMessage>(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-notes-<user>` for Mako Notes.
+pub struct NotesIpcServer {
+    _server: PipeServer,
+}
+
+impl NotesIpcServer {
+    pub fn start(tx: Sender<NotesMessage>, wake: AppWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_notes_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<NotesMessage>,
+        wake: AppWakeHandle,
+    ) -> Option<Self> {
+        let server = PipeServer::start("mako-notes-ipc", pipe_name, move |line, _| {
+            if let Ok(msg) = decode_line::<NotesMessage>(line) {
                 let _ = tx.send(msg);
                 wake.wake();
             }

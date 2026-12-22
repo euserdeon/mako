@@ -20,6 +20,7 @@ members = [
     "shell/desktop-ui",
     "shell/space-core",
     "shell/notes-core",
+    "shell/notes-bin",
     "shell/calendar-bin",
     "shell/activity-bin",
     "shell/space-bin",

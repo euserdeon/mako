@@ -49,6 +49,7 @@ Source: "{#StageDir}\mako-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-calendar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-activity.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-space.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-notes.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\shell-recovery.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -63,6 +64,7 @@ Name: "{group}\Mako Settings"; Filename: "{app}\mako-settings.exe"
 Name: "{group}\Mako Calendar"; Filename: "{app}\mako-calendar.exe"
 Name: "{group}\Mako Activity Monitor"; Filename: "{app}\mako-activity.exe"
 Name: "{group}\Mako Space"; Filename: "{app}\mako-space.exe"
+Name: "{group}\Mako Notes"; Filename: "{app}\mako-notes.exe"
 Name: "{group}\Mako Emergency Recovery"; Filename: "{app}\shell-recovery.exe"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Mako"; Filename: "{app}\mako-shell.exe"; Tasks: desktopicon
