@@ -170,21 +170,8 @@ pub(super) struct Scene {
 
 impl Scene {
     pub(super) fn new(fonts: &SystemFonts) -> Self {
-        let mut text = TextEngine::from_system_fonts(fonts);
-        if !fonts.bold.is_empty() {
-            text.set_bold_font(&fonts.bold);
-        }
-        if !fonts.italic.is_empty() {
-            text.set_italic_font(&fonts.italic);
-        }
-        if !fonts.bold_italic.is_empty() {
-            text.set_bold_italic_font(&fonts.bold_italic);
-        }
-        if !fonts.mono.is_empty() {
-            text.set_mono_font(&fonts.mono);
-        }
         Self {
-            text,
+            text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
             toolbar_icons: ToolbarIconAtlas::new(),
             symbols: SymbolAtlas::new(),
