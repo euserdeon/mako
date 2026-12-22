@@ -1298,13 +1298,17 @@ impl BackdropProvider for Win32WallpaperBackdrop {
 
         self.origin_x = monitor.screen_rect.x;
         self.origin_y = monitor.screen_rect.y;
-        self.width = w;
-        self.height = h;
         if decoded.width == 1 && decoded.height == 1 {
+            // Keep solid-color backdrops at 1x1 (4 bytes) instead of expanding to w * h (~8-32 MiB).
             let xrgb = decoded.pixels_bgra[0] & 0x00FF_FFFF;
+            self.width = 1;
+            self.height = 1;
             self.pixels_xrgb.clear();
-            self.pixels_xrgb.resize(w * h, xrgb);
+            self.pixels_xrgb.shrink_to_fit();
+            self.pixels_xrgb.push(xrgb);
         } else {
+            self.width = w;
+            self.height = h;
             self.pixels_xrgb.clear();
             self.pixels_xrgb
                 .extend(decoded.pixels_bgra.into_iter().map(|px| px & 0x00FF_FFFF));
@@ -1322,6 +1326,10 @@ impl BackdropProvider for Win32WallpaperBackdrop {
         }
         if self.width == 0 || self.height == 0 || self.pixels_xrgb.len() < self.width * self.height {
             dst_xrgb[..needed].fill(0x00_1E2A44);
+            return;
+        }
+        if self.width == 1 && self.height == 1 {
+            dst_xrgb[..needed].fill(self.pixels_xrgb[0]);
             return;
         }
 
@@ -2002,5 +2010,21 @@ mod tests {
         assert!(!copy.is("C:\\É.jpg", (500, 1)));
         assert!(!copy.is("C:\\other.jpg", (500, 47_425_590)));
         assert_eq!(parse_copy_of(&value[..20]), None);
+    }
+
+    #[test]
+    fn solid_wallpaper_backdrop_stays_one_pixel() {
+        let backdrop = Win32WallpaperBackdrop {
+            origin_x: 100,
+            origin_y: 50,
+            width: 1,
+            height: 1,
+            pixels_xrgb: vec![0x00_336699],
+        };
+        assert_eq!(backdrop.pixel(0, 0), Some(0x00_336699));
+        assert_eq!(backdrop.pixel(1920, 1080), Some(0x00_336699));
+        let mut dst = vec![0u32; 12];
+        backdrop.sample_rect(ScreenRect::new(100, 50, 4, 3), &mut dst);
+        assert!(dst.iter().all(|&px| px == 0x00_336699));
     }
 }
