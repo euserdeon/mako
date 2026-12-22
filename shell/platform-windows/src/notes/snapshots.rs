@@ -281,4 +281,100 @@ fn notes_snapshot() {
         app.rebuild_layout();
         write_snapshot(&dir, name, &mut app);
     }
+
+    // Bloco 7: Inline Image + PDF + Link Card (Light/Dark) + Attachments Browser (2x).
+    let make_photo = || {
+        let (w, h) = (320u32, 180u32);
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (240.0 - x as f32 * 0.45 - y as f32 * 0.25).clamp(40.0, 255.0) as u32;
+                let g = (190.0 - y as f32 * 0.55 + x as f32 * 0.1).clamp(50.0, 240.0) as u32;
+                let b = (110.0 + x as f32 * 0.35).clamp(40.0, 220.0) as u32;
+                px.push(0xFF00_0000 | (r << 16) | (g << 8) | b);
+            }
+        }
+        shell_core::IconBitmap::new(w, h, px)
+    };
+    let sample_img = notes_core::AttachmentRef {
+        id: 1,
+        kind: notes_core::AttachmentKind::Image,
+        display_name: "sunset-beach.png".into(),
+        file_name: "sample-sunset.png".into(),
+        sha256: "abc".into(),
+        size_bytes: 248_320,
+        mime_type: "image/png".into(),
+        width: Some(320),
+        height: Some(180),
+        page_count: None,
+        inline_size: notes_core::AttachmentDisplaySize::Large,
+    };
+    let sample_pdf = notes_core::AttachmentRef {
+        id: 2,
+        kind: notes_core::AttachmentKind::Pdf,
+        display_name: "Flight-Itinerary-2026.pdf".into(),
+        file_name: "sample-pdf.pdf".into(),
+        sha256: "def".into(),
+        size_bytes: 1_450_000,
+        mime_type: "application/pdf".into(),
+        width: None,
+        height: None,
+        page_count: Some(4),
+        inline_size: notes_core::AttachmentDisplaySize::Large,
+    };
+    let sample_card = notes_core::LinkCardMeta {
+        url: "https://example.com/guide".into(),
+        title: Some("Tahoe Coastal Guide".into()),
+        site_name: Some("example.com".into()),
+        description: Some("Scenic stops, coffee shops, and trail maps.".into()),
+    };
+
+    for (name, dark) in [
+        ("notes_light_attachments.png", false),
+        ("notes_dark_attachments.png", true),
+    ] {
+        let mut app = sample_app(1180, 760, 1.0, dark, true, "");
+        app.thumbs
+            .insert("sample-sunset.png".into(), Some(make_photo()));
+        app.editor.doc.blocks = vec![
+            Block::text(1, ParagraphKind::Title, "Travel Docs"),
+            Block {
+                id: 2,
+                kind: BlockKind::Attachment(sample_img.clone()),
+            },
+            Block {
+                id: 3,
+                kind: BlockKind::Attachment(sample_pdf.clone()),
+            },
+            Block {
+                id: 4,
+                kind: BlockKind::LinkCard(sample_card.clone()),
+            },
+        ];
+        app.editor.doc.next_block_id = 5;
+        app.notes[0].doc = app.editor.doc.clone();
+        app.rebuild_layout();
+        write_snapshot(&dir, name, &mut app);
+    }
+
+    let mut browser = sample_app(2360, 1520, 2.0, false, true, "");
+    browser
+        .thumbs
+        .insert("sample-sunset.png".into(), Some(make_photo()));
+    browser.notes[0].doc.blocks.push(Block {
+        id: 50,
+        kind: BlockKind::Attachment(sample_img),
+    });
+    browser.notes[1].doc.blocks.push(Block {
+        id: 51,
+        kind: BlockKind::Attachment(sample_pdf),
+    });
+    browser.notes[2].doc.blocks.push(Block {
+        id: 52,
+        kind: BlockKind::LinkCard(sample_card),
+    });
+    browser.active_sidebar = SidebarSelection::System(notes_core::SystemView::AttachmentsBrowser);
+    browser.browser_tab = super::browser::AttachmentTab::Photos;
+    browser.rebuild_layout();
+    write_snapshot(&dir, "notes_light_att_browser_2x.png", &mut browser);
 }

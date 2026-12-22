@@ -549,16 +549,34 @@ impl<'a> Canvas<'a> {
             }
             return;
         }
-        self.blit_scaled(bmp, dst_rect, opacity, false);
+        self.blit_scaled(bmp, dst_rect, opacity, false, 0.0);
+    }
+
+    /// Blits a premultiplied `IconBitmap` into `dst_rect` clipped to a continuous rounded rect.
+    pub fn blit_bitmap_rounded(
+        &mut self,
+        bmp: &IconBitmap,
+        dst_rect: RectF,
+        radius: f32,
+        opacity: f32,
+    ) {
+        self.blit_scaled(bmp, dst_rect, opacity, false, radius.max(0.0));
     }
 
     /// The same for a bitmap that is on its way: also at its own size it is put between two pixels
     /// where `dst_rect` is, and not on the nearest one, and its edges cover pixels in part.
     pub fn blit_bitmap_between(&mut self, bmp: &IconBitmap, dst_rect: RectF, opacity: f32) {
-        self.blit_scaled(bmp, dst_rect, opacity, true);
+        self.blit_scaled(bmp, dst_rect, opacity, true, 0.0);
     }
 
-    fn blit_scaled(&mut self, bmp: &IconBitmap, dst_rect: RectF, opacity: f32, soft_edges: bool) {
+    fn blit_scaled(
+        &mut self,
+        bmp: &IconBitmap,
+        dst_rect: RectF,
+        opacity: f32,
+        soft_edges: bool,
+        radius: f32,
+    ) {
         if !bmp.is_valid() || opacity <= 1e-3 || dst_rect.width <= 0.0 || dst_rect.height <= 0.0 {
             return;
         }
@@ -567,7 +585,28 @@ impl<'a> Canvas<'a> {
             return;
         }
         let (sw, sh) = (bmp.width as usize, bmp.height as usize);
-        // How much of the pixel that starts at `at` is between `from` and `to`.
+        let half = Vec2::new(dst_rect.width * 0.5, dst_rect.height * 0.5);
+        let cx = dst_rect.center_x();
+        let cy = dst_rect.center_y();
+        let rad = radius.clamp(0.0, half.x.min(half.y));
+        let corner_span = if rad > 0.0 {
+            continuous_corner_span(half, rad)
+        } else {
+            0.0
+        };
+        let corner_cov = |x: i32, y: i32| -> f32 {
+            if rad <= 0.0 {
+                return 1.0;
+            }
+            let fx = x as f32 + 0.5 - cx;
+            let fy = y as f32 + 0.5 - cy;
+            if fx.abs() < half.x - corner_span && fy.abs() < half.y - corner_span {
+                return 1.0;
+            }
+            let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(fx, fy), half, rad);
+            (0.5 - d).clamp(0.0, 1.0)
+        };
+        // How much of the pixel that starts at `from` is between `from` and `to`.
         let covered = |at: i32, from: f32, to: f32| {
             if soft_edges {
                 ((at as f32 + 1.0).min(to) - (at as f32).max(from)).clamp(0.0, 1.0)
@@ -589,7 +628,11 @@ impl<'a> Canvas<'a> {
                 let drow = (y as usize) * self.width;
                 let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
                 for x in bounds.x0..bounds.x1 {
-                    let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right());
+                    let cc = corner_cov(x, y);
+                    if cc <= 1e-3 {
+                        continue;
+                    }
+                    let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right()) * cc;
                     let sx0 = ((x as f32 - dst_rect.x) * scale_x).clamp(0.0, sw as f32);
                     let sx1 = ((x as f32 + 1.0 - dst_rect.x) * scale_x).clamp(0.0, sw as f32);
                     let ix0 = (sx0.floor() as usize).min(sw - 1);
@@ -648,7 +691,11 @@ impl<'a> Canvas<'a> {
             let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
 
             for x in bounds.x0..bounds.x1 {
-                let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right());
+                let cc = corner_cov(x, y);
+                if cc <= 1e-3 {
+                    continue;
+                }
+                let opacity = opacity * cover_y * covered(x, dst_rect.x, dst_rect.right()) * cc;
                 let fx = x as f32 + 0.5;
                 let sx = ((fx - dst_rect.x) * scale_x - 0.5).clamp(0.0, max_sx);
                 let ix0 = sx as usize;

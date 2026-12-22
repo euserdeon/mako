@@ -19,9 +19,10 @@ use notes_core::{
     NotesAccentMode, SidebarSelection, SmartFolder, SortBy, SystemView, ViewMode,
 };
 use shell_core::i18n::{NotesStrings, fill};
-use shell_core::{Appearance, ScreenRect};
+use shell_core::{Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
+use super::browser::{AttachmentTab, BrowserEntry, BrowserLayout, draw_attachments_browser};
 use super::format_popover::{FormatAction, FormatPopoverLayout, draw_format_popover};
 use super::glyphs::{self, NoteGlyph};
 use super::layout::{Hit, Layout, ListEntryLayout};
@@ -100,6 +101,12 @@ pub(super) struct NotesView<'a> {
     pub active_table_cell: Option<(usize, usize, usize)>,
     pub math_mode: MathMode,
     pub math_results: &'a [MathLineResult],
+    // Bloco 7 attachments & browser state.
+    pub thumbs: &'a std::collections::HashMap<String, Option<IconBitmap>>,
+    pub browser_active: bool,
+    pub browser_tab: AttachmentTab,
+    pub browser_entries: &'a [BrowserEntry],
+    pub browser_layout: Option<&'a BrowserLayout>,
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -210,8 +217,36 @@ impl Scene {
             );
         }
 
-        // 4. List pane header, sort pill, date sections & cards (or full-width Gallery View).
-        if let Some(gv) = layout.gallery_viewport {
+        // 4. List pane header, sort pill, date sections & cards (or full-width Gallery / Attachments Browser).
+        if view.browser_active
+            && let Some(bl) = view.browser_layout
+        {
+            let pane = RectF::new(
+                layout.list_rect.x,
+                0.0,
+                width as f32 - layout.list_rect.x,
+                height as f32,
+            );
+            let header_left = if layout.sidebar_shown {
+                pane.x + (18.0 * s).round()
+            } else {
+                layout.toggle_sidebar_btn.right() + (14.0 * s).round()
+            };
+            draw_attachments_browser(
+                &mut canvas,
+                &mut self.text,
+                pane,
+                header_left,
+                bl,
+                view.browser_tab,
+                view.browser_entries,
+                view.thumbs,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        } else if let Some(gv) = layout.gallery_viewport {
             let list_bg = if dark { 0xFF_1E1E20 } else { 0xFF_FFFFFF };
             canvas.fill_rect(
                 RectF::new(layout.list_rect.x, 0.0, width as f32 - layout.list_rect.x, height as f32),
@@ -477,6 +512,7 @@ impl Scene {
                 SidebarSelection::System(SystemView::AllNotes) => NoteGlyph::AllNotes,
                 SidebarSelection::System(SystemView::QuickNotes) => NoteGlyph::QuickNote,
                 SidebarSelection::System(SystemView::RecentlyDeleted) => NoteGlyph::Trash,
+                SidebarSelection::System(SystemView::AttachmentsBrowser) => NoteGlyph::Paperclip,
                 SidebarSelection::SmartFolder(_) => NoteGlyph::Tag,
                 _ => NoteGlyph::Folder,
             };
@@ -984,7 +1020,7 @@ impl Scene {
                 (layout.format_aa_btn, Hit::FormatAa, NoteGlyph::FormatAa, has_note),
                 (layout.checklist_btn, Hit::Checklist, NoteGlyph::Checklist, has_note),
                 (layout.table_btn, Hit::Table, NoteGlyph::Table, has_note),
-                (layout.attach_btn, Hit::Attach, NoteGlyph::Paperclip, false),
+                (layout.attach_btn, Hit::Attach, NoteGlyph::Paperclip, has_note),
                 (layout.markup_btn, Hit::Markup, NoteGlyph::Markup, false),
             ];
             let mut cells = Vec::new();
@@ -1147,6 +1183,7 @@ impl Scene {
                 view.active_table_cell,
                 view.math_mode,
                 view.math_results,
+                view.thumbs,
                 view.note_title_fn,
                 palette,
                 tokens,

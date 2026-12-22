@@ -9,9 +9,11 @@ use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
 use mako_ui::tokens::ThemeTokens;
 use notes_core::{
-    BlockKind, DocPos, DocSelection, HighlightColor, LinkTarget, MathLineResult, MathMode, NoteDoc,
-    NoteId, ParagraphKind, Span, TextAlign, TextStyle, detect_urls, extract_tags,
+    AttachmentDisplaySize, AttachmentKind, BlockKind, DocPos, DocSelection, HighlightColor,
+    LinkTarget, MathLineResult, MathMode, NoteDoc, NoteId, ParagraphKind, Span, TextAlign,
+    TextStyle, detect_urls, extract_tags,
 };
+use shell_core::IconBitmap;
 
 /// A single styled fragment placed on a wrapped visual line.
 #[derive(Debug, Clone)]
@@ -276,6 +278,18 @@ pub(super) fn layout_doc(
                     (tbl_h + (28.0 * s).round(), Some(vis))
                 }
                 BlockKind::Drawing(d) => ((d.height * s).min(240.0 * s).round(), None),
+                BlockKind::Attachment(att) => {
+                    let h = if att.kind == AttachmentKind::Image {
+                        match att.inline_size {
+                            AttachmentDisplaySize::Large => (220.0 * s).round(),
+                            AttachmentDisplaySize::Small => (116.0 * s).round(),
+                        }
+                    } else {
+                        (64.0 * s).round()
+                    };
+                    (h, None)
+                }
+                BlockKind::LinkCard(_) => ((74.0 * s).round(), None),
                 _ => ((44.0 * s).round(), None),
             };
             layout.blocks.push(BlockVisual {
@@ -511,6 +525,7 @@ pub(super) fn draw_doc<'n>(
     active_table_cell: Option<(usize, usize, usize)>,
     math_mode: MathMode,
     math_results: &[MathLineResult],
+    thumbs: &std::collections::HashMap<String, Option<IconBitmap>>,
     note_title_fn: &dyn Fn(NoteId) -> Option<&'n str>,
     palette: NotesPalette,
     tokens: &ThemeTokens,
@@ -541,6 +556,119 @@ pub(super) fn draw_doc<'n>(
                     RectF::new(draw_rect.x, ly, draw_rect.width, s.round().max(1.0)),
                     tokens.separator,
                 );
+            }
+            BlockKind::Attachment(att) => {
+                let card_r = (10.0 * s).round();
+                let card_bg = if tokens.dark { 0xFF_26262A } else { 0xFF_F7F6F3 };
+                let card = RectF::new(draw_rect.x, top + (4.0 * s).round(), draw_rect.width, (draw_rect.height - (8.0 * s).round()).max(28.0));
+                if att.kind == AttachmentKind::Image
+                    && let Some(bmp) = thumbs.get(&att.file_name).and_then(Option::as_ref)
+                {
+                    let iw = bmp.width.max(1) as f32;
+                    let ih = bmp.height.max(1) as f32;
+                    let k = (card.width / iw).min(card.height / ih);
+                    let dst = RectF::new(card.x, card.y, (iw * k).round(), (ih * k).round());
+                    sub.fill_rounded_rect(dst, card_r, card_bg);
+                    sub.blit_bitmap_rounded(bmp, dst, card_r, 1.0);
+                    sub.stroke_rounded_rect_specular(
+                        dst,
+                        card_r,
+                        if tokens.dark { 0x33_FFFFFF } else { 0xDD_FFFFFF },
+                        if tokens.dark { 0x1A_FFFFFF } else { 0x1A_000000 },
+                    );
+                } else {
+                    sub.fill_rounded_rect(card, card_r, card_bg);
+                    sub.stroke_rounded_rect_specular(
+                        card,
+                        card_r,
+                        if tokens.dark { 0x33_FFFFFF } else { 0xEE_FFFFFF },
+                        if tokens.dark { 0x1A_FFFFFF } else { 0x1E_000000 },
+                    );
+                    let badge = match att.kind {
+                        AttachmentKind::Image => "IMG",
+                        AttachmentKind::Pdf => "PDF",
+                        AttachmentKind::Video => "VID",
+                        AttachmentKind::Audio => "AUD",
+                        AttachmentKind::Document => "DOC",
+                        AttachmentKind::Other => "FILE",
+                    };
+                    let icon_side = (40.0 * s).round();
+                    let icon_r = RectF::new(
+                        card.x + (10.0 * s).round(),
+                        card.center_y() - icon_side * 0.5,
+                        icon_side,
+                        icon_side,
+                    );
+                    sub.fill_rounded_rect(icon_r, (8.0 * s).round(), with_alpha(palette.accent, 0.18));
+                    text.draw_text_centered(&mut sub, badge, icon_r, FontFace::Bold, (11.0 * s).round(), palette.accent);
+
+                    let tx = icon_r.right() + (12.0 * s).round();
+                    let tw = (card.right() - tx - (12.0 * s).round()).max(20.0);
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        &att.display_name,
+                        RectF::new(tx, card.center_y() - (16.0 * s).round(), tw, (18.0 * s).round()),
+                        FontFace::Semibold,
+                        (12.5 * s).round(),
+                        tokens.primary,
+                    );
+                    let meta = super::attachments::format_size(att.size_bytes);
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        &meta,
+                        RectF::new(tx, card.center_y() + (2.0 * s).round(), tw, (15.0 * s).round()),
+                        FontFace::Regular,
+                        (11.0 * s).round(),
+                        tokens.muted,
+                    );
+                }
+            }
+            BlockKind::LinkCard(card_meta) => {
+                let card_r = (10.0 * s).round();
+                let card_bg = if tokens.dark { 0xFF_26262A } else { 0xFF_F7F6F3 };
+                let card = RectF::new(draw_rect.x, top + (4.0 * s).round(), draw_rect.width, (draw_rect.height - (8.0 * s).round()).max(36.0));
+                sub.fill_rounded_rect(card, card_r, card_bg);
+                sub.stroke_rounded_rect_specular(
+                    card,
+                    card_r,
+                    if tokens.dark { 0x33_FFFFFF } else { 0xEE_FFFFFF },
+                    if tokens.dark { 0x1A_FFFFFF } else { 0x1E_000000 },
+                );
+                let icon_side = (44.0 * s).round();
+                let icon_r = RectF::new(card.x + (10.0 * s).round(), card.center_y() - icon_side * 0.5, icon_side, icon_side);
+                sub.fill_rounded_rect(icon_r, (8.0 * s).round(), with_alpha(palette.accent, 0.16));
+                text.draw_text_centered(&mut sub, "WEB", icon_r, FontFace::Bold, (10.5 * s).round(), palette.accent);
+
+                let tx = icon_r.right() + (12.0 * s).round();
+                let tw = (card.right() - tx - (12.0 * s).round()).max(20.0);
+                let title = card_meta.title.as_deref().unwrap_or(&card_meta.url);
+                let sub_txt = card_meta.site_name.as_deref().unwrap_or(&card_meta.url);
+                text.draw_text_in_rect(
+                    &mut sub,
+                    title,
+                    RectF::new(tx, card.y + (10.0 * s).round(), tw, (18.0 * s).round()),
+                    FontFace::Semibold,
+                    (12.5 * s).round(),
+                    tokens.primary,
+                );
+                text.draw_text_in_rect(
+                    &mut sub,
+                    sub_txt,
+                    RectF::new(tx, card.y + (29.0 * s).round(), tw, (15.0 * s).round()),
+                    FontFace::Regular,
+                    (11.0 * s).round(),
+                    palette.link_ink,
+                );
+                if let Some(ref desc) = card_meta.description {
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        desc,
+                        RectF::new(tx, card.y + (45.0 * s).round(), tw, (15.0 * s).round()),
+                        FontFace::Regular,
+                        (10.5 * s).round(),
+                        tokens.muted,
+                    );
+                }
             }
             BlockKind::Table(tbl) => {
                 if let Some(ref tv) = bv.table {

@@ -7,6 +7,8 @@
 //! - `scene.rs`: Golden Gate Light/Dark/2× Liquid Glass CPU `Canvas` renderer.
 //! - `snapshots.rs`: offscreen PNG snapshot generator (`notes_snapshot -- --ignored`).
 
+mod attachments;
+mod browser;
 mod db;
 mod format_popover;
 mod glyphs;
@@ -19,6 +21,7 @@ mod scene;
 mod snapshots;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
@@ -38,7 +41,8 @@ use notes_core::{
 };
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
 use shell_core::{
-    Appearance, DockConfig, DockTheme, MonitorMetrics, ScreenRect, set_active_language,
+    Appearance, DockConfig, DockTheme, IconBitmap, MonitorMetrics, ScreenRect,
+    set_active_language,
 };
 use shell_ipc::NotesMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
@@ -61,6 +65,8 @@ use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::system_ui_language;
 
+use self::attachments::ATTACHMENTS_DIR;
+use self::browser::{AttachmentTab, BrowserEntry, BrowserLayout, collect_browser_entries};
 use self::db::{DB_FILE, NotesDb};
 use self::format_popover::{FormatAction, FormatPopoverLayout};
 use self::layout::{
@@ -101,6 +107,10 @@ pub fn default_notes_data_path() -> PathBuf {
 
 fn default_prefs_path() -> PathBuf {
     default_dock_config_path().with_file_name(PREFS_FILE)
+}
+
+fn default_attachments_dir() -> PathBuf {
+    default_dock_config_path().with_file_name(ATTACHMENTS_DIR)
 }
 
 fn unix_secs_now() -> i64 {
@@ -410,6 +420,15 @@ pub(super) struct NotesApp {
     pub(in crate::notes) active_table_cell: Option<(usize, usize, usize)>,
     table_col_drag: Option<(usize, usize, f32, f32)>, // (block_idx, col_idx, last_x, table_w)
     math_results: Vec<MathLineResult>,
+    // Bloco 7 attachments & browser state.
+    attachments_dir: PathBuf,
+    next_attachment_id: notes_core::AttachmentId,
+    pub(in crate::notes) thumbs: HashMap<String, Option<IconBitmap>>,
+    pub(in crate::notes) browser_tab: AttachmentTab,
+    browser_entries: Vec<BrowserEntry>,
+    browser_layout: Option<BrowserLayout>,
+    pending_attach_dialog: bool,
+    completed_attach_path: Rc<Cell<Option<Option<PathBuf>>>>,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -563,6 +582,14 @@ impl NotesApp {
             active_table_cell: None,
             table_col_drag: None,
             math_results: Vec::new(),
+            attachments_dir: default_attachments_dir(),
+            next_attachment_id: 1,
+            thumbs: HashMap::new(),
+            browser_tab: AttachmentTab::Photos,
+            browser_entries: Vec::new(),
+            browser_layout: None,
+            pending_attach_dialog: false,
+            completed_attach_path: Rc::new(Cell::new(None)),
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -816,6 +843,26 @@ impl NotesApp {
             .filter(|n| !n.is_deleted() && n.is_quick_note)
             .count();
         let del_count = self.notes.iter().filter(|n| n.is_deleted()).count();
+        let att_count: usize = self
+            .notes
+            .iter()
+            .filter(|n| !n.is_deleted() && !n.locked)
+            .map(|n| {
+                n.doc
+                    .blocks
+                    .iter()
+                    .filter(|b| {
+                        matches!(
+                            b.kind,
+                            BlockKind::Attachment(_)
+                                | BlockKind::Audio(_)
+                                | BlockKind::Drawing(_)
+                                | BlockKind::LinkCard(_)
+                        )
+                    })
+                    .count()
+            })
+            .sum();
 
         let mut items = vec![
             (
@@ -830,6 +877,14 @@ impl NotesApp {
                 SidebarSelection::System(SystemView::QuickNotes),
                 s.sidebar_quick_notes.to_string(),
                 quick_count,
+                0,
+                false,
+                false,
+            ),
+            (
+                SidebarSelection::System(SystemView::AttachmentsBrowser),
+                s.sidebar_attachments.to_string(),
+                att_count,
                 0,
                 false,
                 false,
@@ -1045,7 +1100,56 @@ impl NotesApp {
         self.sidebar_scroller
             .set_bounds(self.layout.sidebar_content_h, self.layout.sidebar_viewport.height);
 
+        if self.active_sidebar == SidebarSelection::System(SystemView::AttachmentsBrowser) {
+            self.browser_entries = collect_browser_entries(&self.notes, self.browser_tab);
+            let pane = RectF::new(
+                self.layout.list_rect.x,
+                0.0,
+                (self.width as f32 - self.layout.list_rect.x).max(200.0),
+                self.height as f32,
+            );
+            self.browser_layout = Some(BrowserLayout::compute(
+                pane,
+                &self.browser_entries,
+                self.strings(),
+                self.scale,
+            ));
+        } else {
+            self.browser_layout = None;
+        }
+        self.ensure_thumbs_loaded();
         self.rebuild_doc_layout();
+    }
+
+    fn ensure_thumbs_loaded(&mut self) {
+        if self.selected_note.is_some() {
+            for block in &self.editor.doc.blocks {
+                if let BlockKind::Attachment(att) = &block.kind
+                    && att.kind == notes_core::AttachmentKind::Image
+                    && !self.thumbs.contains_key(&att.file_name)
+                {
+                    let bmp = attachments::load_thumbnail(&self.attachments_dir, att, 1024);
+                    self.thumbs.insert(att.file_name.clone(), bmp);
+                }
+            }
+        }
+    }
+
+    fn ingest_attachment_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.selected_note.is_none() {
+            self.create_note(false);
+        }
+        for path in paths {
+            let id = self.next_attachment_id;
+            self.next_attachment_id += 1;
+            if let Ok(att) = attachments::ingest_file(&self.attachments_dir, path, id) {
+                self.editor.insert_attachment(att);
+            }
+        }
+        self.schedule_autosave();
     }
 
     fn rebuild_doc_layout(&mut self) {
@@ -1443,6 +1547,7 @@ impl NotesApp {
             let _ = self.db.delete_note_permanently(*id);
         }
         self.notes.retain(|n| !n.is_deleted());
+        let _ = attachments::gc_orphans(&self.attachments_dir, &self.notes);
         if self.selected_note.is_some_and(|id| trashed.contains(&id)) {
             self.selected_note = None;
             self.editor = EditorState::default();
@@ -2216,6 +2321,12 @@ impl NotesApp {
             active_table_cell: self.active_table_cell,
             math_mode: self.prefs.math_mode,
             math_results: &self.math_results,
+            thumbs: &self.thumbs,
+            browser_active: self.active_sidebar
+                == SidebarSelection::System(SystemView::AttachmentsBrowser),
+            browser_tab: self.browser_tab,
+            browser_entries: &self.browser_entries,
+            browser_layout: self.browser_layout.as_ref(),
         };
         self.scene.render_rect(
             pixels,
@@ -2344,6 +2455,11 @@ impl NotesApp {
                 if self.selected_note.is_some() {
                     self.editor.insert_table(2, 2);
                     self.schedule_autosave();
+                }
+            }
+            Hit::Attach => {
+                if self.selected_note.is_some() {
+                    self.pending_attach_dialog = true;
                 }
             }
             Hit::FormatAa => {
@@ -2488,6 +2604,18 @@ impl NotesApp {
                 }
                 // 3. Native table cell or +row/+col handle click.
                 let doc_y = y + sy;
+                // 3b. Attachment click toggles image size (Large <-> Small).
+                for bv in &self.doc_layout.blocks {
+                    if bv.rect.contains(x, doc_y)
+                        && let Some(BlockKind::Attachment(att)) =
+                            self.editor.doc.blocks.get(bv.block_idx).map(|b| &b.kind)
+                        && att.kind == notes_core::AttachmentKind::Image
+                        && self.editor.toggle_attachment_display_size(bv.block_idx)
+                    {
+                        self.schedule_autosave();
+                        return;
+                    }
+                }
                 for bv in &self.doc_layout.blocks {
                     if let Some(ref tv) = bv.table {
                         if tv.add_row_btn.contains(x, doc_y)
@@ -2668,6 +2796,18 @@ impl NotesApp {
         }
         if mods.ctrl && key == VK_K && self.selected_note.is_some() {
             self.open_link_modal();
+            return;
+        }
+        if mods.ctrl && key == b'3' as u16 {
+            self.active_sidebar = if self.active_sidebar
+                == SidebarSelection::System(SystemView::AttachmentsBrowser)
+            {
+                SidebarSelection::System(SystemView::AllNotes)
+            } else {
+                SidebarSelection::System(SystemView::AttachmentsBrowser)
+            };
+            self.rebuild_layout();
+            self.damage = Damage::FULL;
             return;
         }
         if key == vk::ESCAPE {
@@ -3351,6 +3491,23 @@ impl AppWindowHandler for NotesApp {
                         self.set_format_popover_open(false);
                     }
                 }
+                if let Some(ref bl) = self.browser_layout {
+                    for (tab, tr) in &bl.tabs {
+                        if tr.contains(x, y) {
+                            self.browser_tab = *tab;
+                            self.rebuild_layout();
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                    }
+                    for (nid, cr) in &bl.cards {
+                        if cr.contains(x, y) {
+                            self.active_sidebar = SidebarSelection::System(SystemView::AllNotes);
+                            self.select_note(Some(*nid));
+                            return;
+                        }
+                    }
+                }
                 if self.layout.traffic_lights.hit_button(x, y).is_some() {
                     let c = self
                         .lights
@@ -3375,6 +3532,25 @@ impl AppWindowHandler for NotesApp {
                             window.capture_pointer();
                         }
                         Hit::EditorBody => {
+                            if mods.ctrl
+                                && let Some(bv) = self
+                                    .doc_layout
+                                    .blocks
+                                    .iter()
+                                    .find(|bv| bv.rect.contains(x, y + self.editor_scroller.offset()))
+                            {
+                                match self.editor.doc.blocks.get(bv.block_idx).map(|b| &b.kind) {
+                                    Some(BlockKind::Attachment(att)) => {
+                                        attachments::open_attachment(&self.attachments_dir, att);
+                                        return;
+                                    }
+                                    Some(BlockKind::LinkCard(card)) => {
+                                        open_external_url(&card.url);
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if mods.ctrl
                                 && let Some(target) =
                                     link_at(&self.doc_layout, x, y + self.editor_scroller.offset())
@@ -3637,6 +3813,9 @@ impl AppWindowHandler for NotesApp {
             AppWindowEvent::PaintRequested => {
                 self.damage = Damage::FULL;
             }
+            AppWindowEvent::ExternalDrop(paths) => {
+                self.ingest_attachment_paths(&paths);
+            }
             AppWindowEvent::CloseRequested => {
                 self.flush_dirty_note();
                 self.closing = true;
@@ -3653,6 +3832,33 @@ impl AppWindowHandler for NotesApp {
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        if let Some(picked) = self.completed_attach_path.take() {
+            if let Some(path) = picked {
+                self.ingest_attachment_paths(&[path]);
+            }
+            self.paint(window);
+            window.set_animating(self.needs_frame(false));
+        }
+        if self.pending_attach_dialog {
+            self.pending_attach_dialog = false;
+            let completed = Rc::clone(&self.completed_attach_path);
+            let s = self.strings();
+            let img_label = s.att_photos;
+            let pdf_label = s.att_pdfs;
+            let all_label = s.sidebar_attachments;
+            return Some(Box::new(move || {
+                let filters = [
+                    (img_label, "*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
+                    (pdf_label, "*.pdf"),
+                    (all_label, "*.*"),
+                ];
+                let picked = crate::app_kit::file_dialog::pick_open_path(&filters);
+                completed.set(Some(picked));
+                Some(Box::new(|win, handler| {
+                    let _ = handler.take_deferred_modal(win);
+                }))
+            }));
+        }
         if let Some(outcome) = self.completed_menu_action.take() {
             if let Some(action) = outcome {
                 self.apply_menu_action(action);
@@ -3882,5 +4088,71 @@ mod tests {
         assert!(app.editor.table_mutate(tbl_idx, |t| t.resize_col(0, 0.1)));
         assert!(app.editor.convert_table_to_text(tbl_idx));
         assert!(app.editor.doc.plain_text().contains("City\tDays"));
+    }
+
+    #[test]
+    fn attachments_browser_indexes_and_excludes_locked_and_deleted() {
+        let mut app = test_app(true);
+        app.create_note(false);
+        let n1 = app.selected_note.unwrap();
+        let att_pdf = notes_core::AttachmentRef {
+            id: 1,
+            kind: notes_core::AttachmentKind::Pdf,
+            display_name: "spec.pdf".into(),
+            file_name: "abc.pdf".into(),
+            sha256: "abc".into(),
+            size_bytes: 4096,
+            mime_type: "application/pdf".into(),
+            width: None,
+            height: None,
+            page_count: Some(2),
+            inline_size: notes_core::AttachmentDisplaySize::Large,
+        };
+        app.editor.insert_attachment(att_pdf.clone());
+        app.editor.insert_link_card(notes_core::LinkCardMeta {
+            url: "https://example.com".into(),
+            title: Some("Example".into()),
+            site_name: Some("example.com".into()),
+            description: None,
+        });
+        app.schedule_autosave();
+        let _ = app.editor.toggle_attachment_display_size(1);
+
+        // Add a second locked note with a PDF; it must never leak into the browser.
+        app.create_note(false);
+        let n2 = app.selected_note.unwrap();
+        let mut locked_att = att_pdf.clone();
+        locked_att.id = 2;
+        locked_att.display_name = "secret.pdf".into();
+        app.editor.insert_attachment(locked_att);
+        app.schedule_autosave();
+        if let Some(note) = app.notes.iter_mut().find(|n| n.id == n2) {
+            note.locked = true;
+        }
+
+        // Add a third deleted note with a PDF; it must not appear either.
+        app.create_note(false);
+        let n3 = app.selected_note.unwrap();
+        let mut deleted_att = att_pdf;
+        deleted_att.id = 3;
+        deleted_att.display_name = "trashed.pdf".into();
+        app.editor.insert_attachment(deleted_att);
+        app.schedule_autosave();
+        if let Some(note) = app.notes.iter_mut().find(|n| n.id == n3) {
+            note.deleted_at = Some(100);
+        }
+
+        // Open Attachments Browser via Ctrl+3 equivalent (sidebar switch).
+        app.active_sidebar = SidebarSelection::System(SystemView::AttachmentsBrowser);
+        app.browser_tab = AttachmentTab::Pdfs;
+        app.rebuild_layout();
+        assert_eq!(app.browser_entries.len(), 1);
+        assert_eq!(app.browser_entries[0].title, "spec.pdf");
+        assert_eq!(app.browser_entries[0].note_id, n1);
+
+        app.browser_tab = AttachmentTab::Links;
+        app.rebuild_layout();
+        assert_eq!(app.browser_entries.len(), 1);
+        assert_eq!(app.browser_entries[0].title, "Example");
     }
 }
