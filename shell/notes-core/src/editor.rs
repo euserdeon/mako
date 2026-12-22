@@ -728,6 +728,26 @@ impl EditorState {
         self.dirty = true;
     }
 
+    pub fn insert_audio(&mut self, audio: crate::model::AudioMeta) {
+        self.clamp_selection();
+        self.checkpoint();
+        let insert_at = (self.selection.cursor.block_idx + 1).min(self.doc.blocks.len());
+        let aud_id = self.doc.alloc_block_id();
+        let body_id = self.doc.alloc_block_id();
+        self.doc.blocks.insert(
+            insert_at,
+            Block {
+                id: aud_id,
+                kind: BlockKind::Audio(audio),
+            },
+        );
+        self.doc
+            .blocks
+            .insert(insert_at + 1, Block::text(body_id, ParagraphKind::Body, ""));
+        self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
+        self.dirty = true;
+    }
+
     pub fn insert_link_card(&mut self, card: crate::model::LinkCardMeta) {
         self.clamp_selection();
         self.checkpoint();

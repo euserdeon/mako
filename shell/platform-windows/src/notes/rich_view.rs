@@ -68,7 +68,28 @@ impl TableVisual {
     }
 }
 
-/// Per-block hit target metadata (interactive checkboxes, collapse chevrons, tables).
+/// Document-space hit target rects for an inline audio recording card.
+#[derive(Debug, Clone)]
+pub(super) struct AudioVisual {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub play_btn: RectF,
+    pub speed_btn: RectF,
+    pub export_btn: RectF,
+    pub waveform_rect: RectF,
+}
+
+/// Optional live audio playback context drawn on inline audio cards.
+pub(super) struct AudioRenderCtx<'a> {
+    pub playing_block_id: Option<u64>,
+    pub progress: f32,
+    pub current_ms: u64,
+    pub speed: f32,
+    pub transcript_note: &'a str,
+    pub export_label: &'a str,
+}
+
+/// Per-block hit target metadata (interactive checkboxes, collapse chevrons, tables, audio).
 #[derive(Debug, Clone)]
 pub(super) struct BlockVisual {
     pub block_idx: usize,
@@ -77,6 +98,7 @@ pub(super) struct BlockVisual {
     pub chevron_rect: Option<RectF>,
     pub collapsed: bool,
     pub table: Option<TableVisual>,
+    pub audio: Option<AudioVisual>,
 }
 
 /// Complete wrapped layout of the active note inside the editor viewport.
@@ -220,8 +242,8 @@ pub(super) fn layout_doc(
             spans,
         } = &block.kind
         else {
-            let (h, table_vis) = match &block.kind {
-                BlockKind::Divider => ((22.0 * s).round(), None),
+            let (h, table_vis, audio_vis) = match &block.kind {
+                BlockKind::Divider => ((22.0 * s).round(), None, None),
                 BlockKind::Table(tbl) => {
                     let rows = tbl.row_count().max(1);
                     let cols = tbl.col_count().max(1);
@@ -275,9 +297,9 @@ pub(super) fn layout_doc(
                         add_row_btn,
                         add_col_btn,
                     };
-                    (tbl_h + (28.0 * s).round(), Some(vis))
+                    (tbl_h + (28.0 * s).round(), Some(vis), None)
                 }
-                BlockKind::Drawing(d) => ((d.height * s).min(240.0 * s).round(), None),
+                BlockKind::Drawing(d) => ((d.height * s).min(240.0 * s).round(), None, None),
                 BlockKind::Attachment(att) => {
                     let h = if att.kind == AttachmentKind::Image {
                         match att.inline_size {
@@ -287,10 +309,49 @@ pub(super) fn layout_doc(
                     } else {
                         (64.0 * s).round()
                     };
-                    (h, None)
+                    (h, None, None)
                 }
-                BlockKind::LinkCard(_) => ((74.0 * s).round(), None),
-                _ => ((44.0 * s).round(), None),
+                BlockKind::Audio(_) => {
+                    let px = |d: f32| (d * s).round();
+                    let h = px(112.0);
+                    let card_y = cursor_y + px(4.0);
+                    let card_h = h - px(8.0);
+                    let play_side = px(32.0);
+                    let play_btn = RectF::new(origin_x + px(12.0), card_y + px(12.0), play_side, play_side);
+                    let export_w = px(82.0);
+                    let export_h = px(22.0);
+                    let export_btn = RectF::new(
+                        origin_x + max_width - px(12.0) - export_w,
+                        card_y + px(16.0),
+                        export_w,
+                        export_h,
+                    );
+                    let speed_w = px(44.0);
+                    let speed_btn = RectF::new(
+                        export_btn.x - px(6.0) - speed_w,
+                        card_y + px(16.0),
+                        speed_w,
+                        export_h,
+                    );
+                    let waveform_rect = RectF::new(
+                        origin_x + px(12.0),
+                        card_y + px(52.0),
+                        (max_width - px(24.0)).max(60.0),
+                        px(28.0),
+                    );
+                    let _ = card_h;
+                    let vis = AudioVisual {
+                        block_idx,
+                        block_id: block.id,
+                        play_btn,
+                        speed_btn,
+                        export_btn,
+                        waveform_rect,
+                    };
+                    (h, None, Some(vis))
+                }
+                BlockKind::LinkCard(_) => ((74.0 * s).round(), None, None),
+                _ => ((44.0 * s).round(), None, None),
             };
             layout.blocks.push(BlockVisual {
                 block_idx,
@@ -299,6 +360,7 @@ pub(super) fn layout_doc(
                 chevron_rect: None,
                 collapsed: false,
                 table: table_vis,
+                audio: audio_vis,
             });
             cursor_y += h + (4.0 * s).round();
             numbered_idx = 0;
@@ -410,6 +472,7 @@ pub(super) fn layout_doc(
             chevron_rect,
             collapsed: *collapsed,
             table: None,
+            audio: None,
         });
         cursor_y += bot_pad;
     }
@@ -537,6 +600,7 @@ pub(super) fn draw_doc<'n>(
     thumbs: &std::collections::HashMap<String, Option<IconBitmap>>,
     drawing_bitmaps: &std::collections::HashMap<u64, IconBitmap>,
     drawing_overlay: DrawingOverlayCtx<'_>,
+    audio_ctx: AudioRenderCtx<'_>,
     note_title_fn: &dyn Fn(NoteId) -> Option<&'n str>,
     palette: NotesPalette,
     tokens: &ThemeTokens,
@@ -677,6 +741,149 @@ pub(super) fn draw_doc<'n>(
                         RectF::new(tx, card.y + (45.0 * s).round(), tw, (15.0 * s).round()),
                         FontFace::Regular,
                         (10.5 * s).round(),
+                        tokens.muted,
+                    );
+                }
+            }
+            BlockKind::Audio(meta) => {
+                if let Some(ref av) = bv.audio {
+                    let px = |d: f32| (d * s).round();
+                    let card_r = px(12.0);
+                    let card = RectF::new(
+                        draw_rect.x,
+                        top + px(4.0),
+                        draw_rect.width,
+                        (draw_rect.height - px(8.0)).max(80.0),
+                    );
+                    let card_bg = if tokens.dark { 0xFF_26262A } else { 0xFF_F7F6F3 };
+                    sub.fill_rounded_rect(card, card_r, card_bg);
+                    sub.stroke_rounded_rect_specular(
+                        card,
+                        card_r,
+                        if tokens.dark { 0x33_FFFFFF } else { 0xEE_FFFFFF },
+                        if tokens.dark { 0x1A_FFFFFF } else { 0x1E_000000 },
+                    );
+
+                    let is_playing = audio_ctx.playing_block_id == Some(block.id);
+                    let prog = if is_playing {
+                        audio_ctx.progress.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pb = RectF::new(av.play_btn.x, av.play_btn.y - scroll_y, av.play_btn.width, av.play_btn.height);
+                    sub.fill_circle(
+                        pb.center_x(),
+                        pb.center_y(),
+                        pb.width * 0.5,
+                        if is_playing { palette.accent } else { with_alpha(palette.accent, 0.18) },
+                    );
+                    let icon_col = if is_playing {
+                        if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF }
+                    } else {
+                        palette.accent
+                    };
+                    let cx = pb.center_x();
+                    let cy = pb.center_y();
+                    if is_playing {
+                        let bw = px(3.0).max(2.0);
+                        let bh = px(11.0);
+                        sub.fill_rounded_rect(RectF::new(cx - px(4.0), cy - bh * 0.5, bw, bh), 1.0, icon_col);
+                        sub.fill_rounded_rect(RectF::new(cx + px(1.5), cy - bh * 0.5, bw, bh), 1.0, icon_col);
+                    } else {
+                        // Crisp SDF play triangle.
+                        let tri_r = px(7.0);
+                        sub.fill_sdf(
+                            RectF::new(cx - tri_r, cy - tri_r, tri_r * 2.0, tri_r * 2.0),
+                            icon_col,
+                            |x, y| {
+                                let lx = (x - (cx - px(3.5))) / px(10.0).max(1.0);
+                                let ly = (y - cy).abs() / px(6.0).max(1.0);
+                                if lx < 0.0 {
+                                    -lx * px(10.0)
+                                } else {
+                                    (ly - (1.0 - lx) * 1.05).max(lx - 1.0) * px(6.0)
+                                }
+                            },
+                        );
+                    }
+
+                    let tx = pb.right() + px(10.0);
+                    let speed_r = RectF::new(av.speed_btn.x, av.speed_btn.y - scroll_y, av.speed_btn.width, av.speed_btn.height);
+                    let export_r = RectF::new(av.export_btn.x, av.export_btn.y - scroll_y, av.export_btn.width, av.export_btn.height);
+                    let tw = (speed_r.x - tx - px(8.0)).max(40.0);
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        &meta.title,
+                        RectF::new(tx, card.y + px(10.0), tw, px(18.0)),
+                        FontFace::Semibold,
+                        px(12.5),
+                        tokens.primary,
+                    );
+                    let time_str = if is_playing {
+                        format!(
+                            "{} / {}",
+                            super::audio::format_duration_ms(audio_ctx.current_ms),
+                            super::audio::format_duration_ms(meta.duration_ms),
+                        )
+                    } else {
+                        super::audio::format_duration_ms(meta.duration_ms)
+                    };
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        &time_str,
+                        RectF::new(tx, card.y + px(28.0), tw, px(16.0)),
+                        FontFace::Regular,
+                        px(11.0),
+                        tokens.muted,
+                    );
+
+                    // Speed & Export pills.
+                    let pill_bg = with_alpha(tokens.primary, 0.07);
+                    sub.fill_rounded_rect(speed_r, speed_r.height * 0.5, pill_bg);
+                    let sp_lbl = if (audio_ctx.speed - 1.25).abs() < 0.01 {
+                        "1.25×"
+                    } else if (audio_ctx.speed - 1.5).abs() < 0.01 {
+                        "1.5×"
+                    } else if (audio_ctx.speed - 2.0).abs() < 0.01 {
+                        "2×"
+                    } else {
+                        "1×"
+                    };
+                    text.draw_text_centered(&mut sub, sp_lbl, speed_r, FontFace::Semibold, px(10.5), tokens.primary);
+                    sub.fill_rounded_rect(export_r, export_r.height * 0.5, pill_bg);
+                    text.draw_text_centered(&mut sub, audio_ctx.export_label, export_r, FontFace::Semibold, px(10.0), tokens.primary);
+
+                    // Waveform peaks (played bars in amber/accent, remaining muted).
+                    let wf = RectF::new(av.waveform_rect.x, av.waveform_rect.y - scroll_y, av.waveform_rect.width, av.waveform_rect.height);
+                    let n = meta.peaks.len().max(24);
+                    let slot = wf.width / n as f32;
+                    let bar_w = (slot * 0.56).clamp(1.5, px(4.0));
+                    for i in 0..n {
+                        let amp = meta
+                            .peaks
+                            .get(i)
+                            .copied()
+                            .map_or(28, |p| p.max(18)) as f32
+                            / 255.0;
+                        let bh = (amp * wf.height).max(px(3.0));
+                        let bx = wf.x + i as f32 * slot + (slot - bar_w) * 0.5;
+                        let by = wf.center_y() - bh * 0.5;
+                        let frac = i as f32 / n as f32;
+                        let col = if frac < prog {
+                            palette.accent
+                        } else {
+                            with_alpha(tokens.muted, 0.45)
+                        };
+                        sub.fill_rounded_rect(RectF::new(bx, by, bar_w, bh), bar_w * 0.5, col);
+                    }
+
+                    // Honest transcription placeholder strip.
+                    text.draw_text_in_rect(
+                        &mut sub,
+                        audio_ctx.transcript_note,
+                        RectF::new(card.x + px(12.0), card.bottom() - px(20.0), card.width - px(24.0), px(15.0)),
+                        FontFace::Regular,
+                        px(10.0),
                         tokens.muted,
                     );
                 }
@@ -899,7 +1106,6 @@ pub(super) fn draw_doc<'n>(
                     _ => {}
                 }
             }
-            _ => {}
         }
     }
 

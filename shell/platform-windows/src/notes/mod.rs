@@ -8,6 +8,7 @@
 //! - `snapshots.rs`: offscreen PNG snapshot generator (`notes_snapshot -- --ignored`).
 
 mod attachments;
+mod audio;
 mod browser;
 mod db;
 mod drawing_canvas;
@@ -68,6 +69,7 @@ use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::system_ui_language;
 
 use self::attachments::ATTACHMENTS_DIR;
+use self::audio::{AudioPlayer, AudioRecorder, PLAYBACK_SPEEDS};
 use self::browser::{AttachmentTab, BrowserEntry, BrowserLayout, collect_browser_entries};
 use self::db::{DB_FILE, NotesDb};
 use self::drawing_canvas::{
@@ -365,6 +367,7 @@ enum MenuAction {
     ShapePick(ShapeKind),
     MarkupClear,
     MarkupSaveSignature,
+    RecordAudio,
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +471,14 @@ pub(super) struct NotesApp {
     selected_stroke_ids: Vec<StrokeId>,
     saved_signature: Vec<Stroke>,
     markup_pointer_active: bool,
+    // Bloco 9 Audio recording & playback state.
+    audio_recorder: Option<AudioRecorder>,
+    audio_player: Option<AudioPlayer>,
+    pub(in crate::notes) audio_speed_idx: usize,
+    pub(in crate::notes) audio_status_msg: Option<String>,
+    pending_export_wav: Option<(String, String)>,
+    audio_rec_peaks_cache: Vec<u8>,
+    audio_last_poll: Option<Instant>,
     pub(super) active_sidebar: SidebarSelection,
     active_tags: Vec<String>,
     selected_note: Option<NoteId>,
@@ -658,6 +669,13 @@ impl NotesApp {
             selected_stroke_ids: Vec::new(),
             saved_signature: Vec::new(),
             markup_pointer_active: false,
+            audio_recorder: None,
+            audio_player: None,
+            audio_speed_idx: 0,
+            audio_status_msg: None,
+            pending_export_wav: None,
+            audio_rec_peaks_cache: Vec::new(),
+            audio_last_poll: None,
             active_sidebar: SidebarSelection::System(SystemView::AllNotes),
             active_tags: Vec::new(),
             selected_note: first_note,
@@ -1350,6 +1368,75 @@ impl NotesApp {
             (bv.rect.height - (8.0 * self.scale).round()).max(80.0),
         );
         Some((card, d.width, d.height))
+    }
+
+    fn start_audio_recording(&mut self) {
+        if self.selected_note.is_none() || self.audio_recorder.is_some() {
+            return;
+        }
+        if let Some(p) = self.audio_player.take() {
+            p.stop();
+        }
+        match AudioRecorder::start() {
+            Ok(rec) => {
+                self.audio_rec_peaks_cache = vec![0; 24];
+                self.audio_recorder = Some(rec);
+                self.audio_status_msg = None;
+                self.audio_last_poll = Some(Instant::now());
+            }
+            Err(_) => {
+                self.audio_status_msg = Some(self.strings().audio_mic_unavailable.to_string());
+            }
+        }
+        self.damage = Damage::FULL;
+    }
+
+    fn stop_audio_recording(&mut self) {
+        let Some(rec) = self.audio_recorder.take() else {
+            return;
+        };
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let title = self.strings().audio_recording_title.to_string();
+        match rec.stop_and_save(&self.attachments_dir, id, title) {
+            Ok(meta) => {
+                self.editor.insert_audio(meta);
+                self.audio_status_msg = None;
+                self.schedule_autosave();
+            }
+            Err(_) => {
+                self.audio_status_msg = Some(self.strings().audio_mic_unavailable.to_string());
+                self.damage = Damage::FULL;
+            }
+        }
+    }
+
+    fn toggle_audio_play(&mut self, block_id: u64, file_name: &str, seek_frac: f32) {
+        if let Some(ref cur) = self.audio_player
+            && cur.block_id == block_id
+            && seek_frac <= 0.0
+        {
+            if let Some(p) = self.audio_player.take() {
+                p.stop();
+            }
+            self.damage = Damage::FULL;
+            return;
+        }
+        if let Some(p) = self.audio_player.take() {
+            p.stop();
+        }
+        let speed = PLAYBACK_SPEEDS[self.audio_speed_idx % PLAYBACK_SPEEDS.len()];
+        match AudioPlayer::play(&self.attachments_dir, block_id, file_name, seek_frac, speed) {
+            Ok(player) => {
+                self.audio_player = Some(player);
+                self.audio_status_msg = None;
+                self.audio_last_poll = Some(Instant::now());
+            }
+            Err(_) => {
+                self.audio_status_msg = Some(self.strings().audio_mic_unavailable.to_string());
+            }
+        }
+        self.damage = Damage::FULL;
     }
 
     fn bump_drawing_dirty(&mut self) {
@@ -2222,6 +2309,8 @@ impl NotesApp {
             if !note.locked {
                 entries.push(menu_item(5, s.action_copy_as_markdown, false, false));
                 actions.push((5, MenuAction::CopyAsMarkdown));
+                entries.push(menu_item(14, s.audio_record, false, false));
+                actions.push((14, MenuAction::RecordAudio));
             }
             entries.push(GlassMenuEntry::Separator);
             entries.push(menu_item(11, s.settings_math_suggest, self.prefs.math_mode == MathMode::Suggest, false));
@@ -2446,6 +2535,7 @@ impl NotesApp {
                     }
                 }
             }
+            MenuAction::RecordAudio => self.start_audio_recording(),
         }
     }
 
@@ -2492,6 +2582,8 @@ impl NotesApp {
             || self.sidebar_phys.is_moving(&adapter)
             || self.format_popover_spring.is_moving()
             || self.markup_popover_spring.is_moving()
+            || self.audio_recorder.as_ref().is_some_and(|r| !r.is_paused())
+            || self.audio_player.is_some()
             || self
                 .pending_save_at
                 .is_some_and(|due| Instant::now() >= due)
@@ -2519,7 +2611,32 @@ impl NotesApp {
             MotionPreference::from_reduced(self.appearance.reduce_motion || system_prefers_reduced_motion());
         let pop = self.format_popover_spring.step_with_motion(dt, motion_pref);
         let mpop = self.markup_popover_spring.step_with_motion(dt, motion_pref);
-        if s1 || s2 || s3 || sp || pop || mpop {
+        let mut audio_tick = false;
+        if let Some(ref player) = self.audio_player {
+            if player.is_finished() {
+                if let Some(p) = self.audio_player.take() {
+                    p.stop();
+                }
+                audio_tick = true;
+            } else if self
+                .audio_last_poll
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(60))
+            {
+                self.audio_last_poll = Some(now);
+                audio_tick = true;
+            }
+        }
+        if let Some(ref rec) = self.audio_recorder
+            && !rec.is_paused()
+            && self
+                .audio_last_poll
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80))
+        {
+            self.audio_rec_peaks_cache = rec.live_peaks();
+            self.audio_last_poll = Some(now);
+            audio_tick = true;
+        }
+        if s1 || s2 || s3 || sp || pop || mpop || audio_tick {
             self.last_motion_at = Some(now);
             self.rebuild_layout();
             moved = true;
@@ -2690,6 +2807,15 @@ impl NotesApp {
             active_shape: self.active_shape.as_ref(),
             lasso_poly: &self.lasso_poly,
             selected_stroke_ids: &self.selected_stroke_ids,
+            audio_playing_block_id: self.audio_player.as_ref().map(|p| p.block_id),
+            audio_progress: self.audio_player.as_ref().map_or(0.0, AudioPlayer::progress),
+            audio_current_ms: self.audio_player.as_ref().map_or(0, AudioPlayer::current_ms),
+            audio_speed: PLAYBACK_SPEEDS[self.audio_speed_idx % PLAYBACK_SPEEDS.len()],
+            audio_recording: self.audio_recorder.is_some(),
+            audio_paused: self.audio_recorder.as_ref().is_some_and(AudioRecorder::is_paused),
+            audio_rec_elapsed_ms: self.audio_recorder.as_ref().map_or(0, AudioRecorder::elapsed_ms),
+            audio_rec_peaks: &self.audio_rec_peaks_cache,
+            audio_status_msg: self.audio_status_msg.as_deref(),
         };
         self.scene.render_rect(
             pixels,
@@ -2982,6 +3108,50 @@ impl NotesApp {
                 }
                 // 3c. Clicking a Drawing block enters Markup mode on it.
                 for bv in &self.doc_layout.blocks {
+                    if let Some(ref av) = bv.audio {
+                        if av.play_btn.contains(x, doc_y) {
+                            let fname = match self.editor.doc.blocks.get(av.block_idx).map(|b| &b.kind) {
+                                Some(BlockKind::Audio(m)) => m.file_name.clone(),
+                                _ => continue,
+                            };
+                            self.toggle_audio_play(av.block_id, &fname, 0.0);
+                            return;
+                        }
+                        if av.speed_btn.contains(x, doc_y) {
+                            self.audio_speed_idx = (self.audio_speed_idx + 1) % PLAYBACK_SPEEDS.len();
+                            if let Some(p) = self.audio_player.take() {
+                                let bid = p.block_id;
+                                let prog = p.progress();
+                                p.stop();
+                                if let Some(BlockKind::Audio(m)) =
+                                    self.editor.doc.blocks.get(av.block_idx).map(|b| &b.kind)
+                                {
+                                    self.toggle_audio_play(bid, &m.file_name.clone(), prog);
+                                }
+                            }
+                            self.damage = Damage::FULL;
+                            return;
+                        }
+                        if av.export_btn.contains(x, doc_y) {
+                            if let Some(BlockKind::Audio(m)) =
+                                self.editor.doc.blocks.get(av.block_idx).map(|b| &b.kind)
+                            {
+                                self.pending_export_wav =
+                                    Some((m.file_name.clone(), format!("{}.wav", m.title)));
+                            }
+                            return;
+                        }
+                        if av.waveform_rect.contains(x, doc_y) {
+                            let frac = ((x - av.waveform_rect.x) / av.waveform_rect.width.max(1.0))
+                                .clamp(0.0, 0.99);
+                            let fname = match self.editor.doc.blocks.get(av.block_idx).map(|b| &b.kind) {
+                                Some(BlockKind::Audio(m)) => m.file_name.clone(),
+                                _ => continue,
+                            };
+                            self.toggle_audio_play(av.block_id, &fname, frac);
+                            return;
+                        }
+                    }
                     if bv.rect.contains(x, doc_y)
                         && matches!(
                             self.editor.doc.blocks.get(bv.block_idx).map(|b| &b.kind),
@@ -3191,7 +3361,9 @@ impl NotesApp {
             return;
         }
         if key == vk::ESCAPE {
-            if self.markup_color_popover_open {
+            if self.audio_status_msg.take().is_some() {
+                self.damage = Damage::FULL;
+            } else if self.markup_color_popover_open {
                 self.markup_color_popover_open = false;
                 self.rebuild_markup_layouts();
                 self.damage = Damage::FULL;
@@ -3966,6 +4138,33 @@ impl AppWindowHandler for NotesApp {
                     }
                     return;
                 }
+                if self.audio_recorder.is_some() || self.audio_status_msg.is_some() {
+                    let px = |d: f32| (d * self.scale).round();
+                    let bw = px(380.0).min(self.layout.editor_rect.width - px(32.0));
+                    let bh = px(44.0);
+                    let br = RectF::new(
+                        (self.layout.editor_rect.center_x() - bw * 0.5).round(),
+                        self.layout.editor_rect.bottom() - bh - px(16.0),
+                        bw,
+                        bh,
+                    );
+                    if br.contains(x, y) {
+                        if let Some(ref rec) = self.audio_recorder {
+                            let stop_r = RectF::new(br.right() - px(62.0), br.y + px(8.0), px(52.0), bh - px(16.0));
+                            let pause_r = RectF::new(stop_r.x - px(60.0), stop_r.y, px(54.0), bh - px(16.0));
+                            if stop_r.contains(x, y) {
+                                self.stop_audio_recording();
+                            } else if pause_r.contains(x, y) {
+                                rec.toggle_pause();
+                                self.damage = Damage::FULL;
+                            }
+                        } else {
+                            self.audio_status_msg = None;
+                            self.damage = Damage::FULL;
+                        }
+                        return;
+                    }
+                }
                 if self.markup_active
                     && self.markup_color_popover_open
                     && let Some(ref cp) = self.markup_color_popover_layout
@@ -4509,6 +4708,21 @@ impl AppWindowHandler for NotesApp {
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        if let Some((src_name, default_name)) = self.pending_export_wav.take() {
+            let src_path = self.attachments_dir.join(src_name);
+            let label = self.strings().audio_export_wav;
+            return Some(Box::new(move || {
+                let filters = [(label, "*.wav")];
+                if let Some(dest) = crate::app_kit::file_dialog::pick_save_path(
+                    &filters,
+                    Some("wav"),
+                    Some(&default_name),
+                ) {
+                    let _ = std::fs::copy(src_path, dest);
+                }
+                None
+            }));
+        }
         if let Some(picked) = self.completed_attach_path.take() {
             if let Some(path) = picked {
                 self.ingest_attachment_paths(&[path]);
@@ -4875,5 +5089,36 @@ mod tests {
         assert!(!app.markup_popover_open);
         app.handle_key(vk::ESCAPE, WinModifiers::default());
         assert!(!app.markup_active);
+    }
+
+    #[test]
+    fn audio_block_insert_speed_cycle_and_idle_settlement() {
+        let mut app = test_app(true);
+        app.create_note(false);
+        let peaks = audio::compute_peaks(&[0, 12000, -18000, 9000], 24);
+        app.editor.insert_audio(notes_core::AudioMeta {
+            attachment_id: 7,
+            file_name: "demo.wav".into(),
+            title: "Standup".into(),
+            duration_ms: 42_000,
+            peaks,
+        });
+        app.schedule_autosave();
+        app.flush_dirty_note();
+        let now = Instant::now();
+        for i in 1..=20 {
+            app.step_motion(now + Duration::from_millis(i * 16));
+        }
+        assert!(!app.needs_frame(false));
+
+        // Cycling speed updates index cleanly without starting playback.
+        app.audio_speed_idx = (app.audio_speed_idx + 1) % PLAYBACK_SPEEDS.len();
+        assert_eq!(PLAYBACK_SPEEDS[app.audio_speed_idx], 1.25);
+        assert!(!app.needs_frame(false));
+
+        // Inline audio notice dismisses cleanly with Escape (never MessageBoxW).
+        app.audio_status_msg = Some(app.strings().audio_mic_unavailable.to_string());
+        app.handle_key(vk::ESCAPE, WinModifiers::default());
+        assert!(app.audio_status_msg.is_none());
     }
 }
