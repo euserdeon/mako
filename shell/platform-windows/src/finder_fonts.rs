@@ -63,6 +63,7 @@ impl FontSourcePort for Win32FontSource {
             italic: Vec::new(),
             bold_italic: Vec::new(),
             mono: Vec::new(),
+            load_face: None,
             fallback: Some(crate::glyph_fallback::SystemGlyphs::boxed),
         }
     }

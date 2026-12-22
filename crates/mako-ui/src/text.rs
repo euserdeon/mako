@@ -2,9 +2,10 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use fontdue::{Font, FontSettings, Metrics};
-use shell_ports::{GlyphFallback, MakesFallback, SystemFonts};
+use shell_ports::{FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts};
 
 use crate::bitmap_font::{
     draw_text_premul as fallback_draw_text, measure_text_width as fallback_measure,
@@ -34,6 +35,111 @@ pub struct SpanDecoration {
 
 /// The largest text drawn, in pixels: the launcher's clock on a display at 300%.
 const MAX_TEXT_PX: f32 = 240.0;
+const GLYPH_CACHE_INITIAL_CAP: usize = 128;
+const GLYPH_CACHE_MAX_ENTRIES: usize = 2048;
+const GLYPH_CACHE_SHRINK_CAP: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FontBytesKey {
+    len: usize,
+    hash: u64,
+    head: [u8; 8],
+    tail: [u8; 8],
+}
+
+impl FontBytesKey {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut head = [0u8; 8];
+        let head_n = bytes.len().min(8);
+        head[..head_n].copy_from_slice(&bytes[..head_n]);
+        let mut tail = [0u8; 8];
+        let tail_n = bytes.len().min(8);
+        tail[..tail_n].copy_from_slice(&bytes[bytes.len() - tail_n..]);
+        Self {
+            len: bytes.len(),
+            hash,
+            head,
+            tail,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FontSlotKey(usize, FontFaceSlot);
+
+static BYTES_FONT_CACHE: Mutex<Vec<(FontBytesKey, Weak<Font>)>> = Mutex::new(Vec::new());
+static SLOT_FONT_CACHE: Mutex<Vec<(FontSlotKey, Weak<Font>)>> = Mutex::new(Vec::new());
+
+fn font_settings() -> FontSettings {
+    FontSettings {
+        collection_index: 0,
+        scale: 40.0,
+        ..FontSettings::default()
+    }
+}
+
+/// Parses `bytes` into a process-shared [`Arc<Font>`], reusing any live parsed face with identical
+/// bytes across all [`TextEngine`] instances in this process and freeing automatically once unused.
+fn parse_shared_font(bytes: &[u8]) -> Option<Arc<Font>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let key = FontBytesKey::of(bytes);
+    {
+        let mut cache = BYTES_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(_, w)| w.strong_count() > 0);
+        if let Some(existing) = cache.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade())
+        {
+            return Some(existing);
+        }
+    }
+    let parsed = Arc::new(Font::from_bytes(bytes, font_settings()).ok()?);
+    let mut cache = BYTES_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(existing) = cache.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+        return Some(existing);
+    }
+    cache.push((key, Arc::downgrade(&parsed)));
+    Some(parsed)
+}
+
+/// Resolves a lazy [`FontFaceSlot`] from the process-shared slot cache first so secondary
+/// [`TextEngine`] instances (e.g. `ui_text`, popups, alerts) reuse the already-parsed [`Arc<Font>`]
+/// with zero disk I/O and zero duplicate font RAM.
+fn load_shared_slot(loader: LoadFontFace, slot: FontFaceSlot) -> Option<Arc<Font>> {
+    let key = FontSlotKey(loader as usize, slot);
+    {
+        let mut cache = SLOT_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(_, w)| w.strong_count() > 0);
+        if let Some(existing) = cache.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade())
+        {
+            return Some(existing);
+        }
+    }
+    let bytes = loader(slot);
+    let parsed = parse_shared_font(&bytes)?;
+    drop(bytes);
+    let mut cache = SLOT_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(existing) = cache.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+        return Some(existing);
+    }
+    cache.push((key, Arc::downgrade(&parsed)));
+    Some(parsed)
+}
+
+fn eager_cell(bytes: &[u8]) -> OnceCell<Option<Arc<Font>>> {
+    let cell = OnceCell::new();
+    if !bytes.is_empty() {
+        let _ = cell.set(parse_shared_font(bytes));
+    }
+    cell
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
@@ -51,12 +157,13 @@ struct CachedGlyph {
 
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
-    regular: Option<Font>,
-    semibold: Option<Font>,
-    bold: Option<Font>,
-    italic: Option<Font>,
-    bold_italic: Option<Font>,
-    mono: Option<Font>,
+    regular: OnceCell<Option<Arc<Font>>>,
+    semibold: OnceCell<Option<Arc<Font>>>,
+    bold: OnceCell<Option<Arc<Font>>>,
+    italic: OnceCell<Option<Arc<Font>>>,
+    bold_italic: OnceCell<Option<Arc<Font>>>,
+    mono: OnceCell<Option<Arc<Font>>>,
+    load_face: Option<LoadFontFace>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
@@ -75,30 +182,6 @@ impl Default for TextEngine {
 
 impl TextEngine {
     pub fn from_system_fonts(fonts: &SystemFonts) -> Self {
-        let settings = FontSettings {
-            collection_index: 0,
-            scale: 40.0,
-            ..FontSettings::default()
-        };
-        let regular = (!fonts.regular.is_empty())
-            .then(|| Font::from_bytes(fonts.regular.as_slice(), settings).ok())
-            .flatten();
-        let semibold = (!fonts.semibold.is_empty())
-            .then(|| Font::from_bytes(fonts.semibold.as_slice(), settings).ok())
-            .flatten();
-        let bold = (!fonts.bold.is_empty())
-            .then(|| Font::from_bytes(fonts.bold.as_slice(), settings).ok())
-            .flatten();
-        let italic = (!fonts.italic.is_empty())
-            .then(|| Font::from_bytes(fonts.italic.as_slice(), settings).ok())
-            .flatten();
-        let bold_italic = (!fonts.bold_italic.is_empty())
-            .then(|| Font::from_bytes(fonts.bold_italic.as_slice(), settings).ok())
-            .flatten();
-        let mono = (!fonts.mono.is_empty())
-            .then(|| Font::from_bytes(fonts.mono.as_slice(), settings).ok())
-            .flatten();
-
         let mut gamma_lut = [0u8; 256];
         for (i, slot) in gamma_lut.iter_mut().enumerate() {
             let v = i as f32 / 255.0;
@@ -106,13 +189,14 @@ impl TextEngine {
         }
 
         Self {
-            regular,
-            semibold,
-            bold,
-            italic,
-            bold_italic,
-            mono,
-            cache: HashMap::with_capacity(512),
+            regular: eager_cell(&fonts.regular),
+            semibold: eager_cell(&fonts.semibold),
+            bold: eager_cell(&fonts.bold),
+            italic: eager_cell(&fonts.italic),
+            bold_italic: eager_cell(&fonts.bold_italic),
+            mono: eager_cell(&fonts.mono),
+            load_face: fonts.load_face,
+            cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
             gamma_lut,
@@ -120,27 +204,30 @@ impl TextEngine {
         }
     }
 
+    fn resolve_slot(&self, slot: FontFaceSlot) -> Option<&Arc<Font>> {
+        let cell = match slot {
+            FontFaceSlot::Regular => &self.regular,
+            FontFaceSlot::Semibold => &self.semibold,
+            FontFaceSlot::Bold => &self.bold,
+            FontFaceSlot::Italic => &self.italic,
+            FontFaceSlot::BoldItalic => &self.bold_italic,
+            FontFaceSlot::Mono => &self.mono,
+        };
+        cell.get_or_init(|| self.load_face.and_then(|loader| load_shared_slot(loader, slot)))
+            .as_ref()
+    }
+
     pub fn has_truetype(&self) -> bool {
-        self.regular.is_some()
+        self.resolve_slot(FontFaceSlot::Regular).is_some()
     }
 
     pub fn has_mono(&self) -> bool {
-        self.mono.is_some()
+        self.resolve_slot(FontFaceSlot::Mono).is_some()
     }
 
     /// Installs the monospace TrueType face lazily on first monospace text preview.
     pub fn set_mono_font(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.mono.is_some() {
-            return;
-        }
-        let settings = FontSettings {
-            collection_index: 0,
-            scale: 40.0,
-            ..FontSettings::default()
-        };
-        if let Ok(font) = Font::from_bytes(bytes, settings) {
-            self.mono = Some(font);
-        }
+        Self::install_optional_font(&mut self.mono, bytes);
     }
 
     /// Installs the bold TrueType face lazily when first requested by a rich-text view.
@@ -158,39 +245,39 @@ impl TextEngine {
         Self::install_optional_font(&mut self.bold_italic, bytes);
     }
 
-    fn install_optional_font(slot: &mut Option<Font>, bytes: &[u8]) {
-        if bytes.is_empty() || slot.is_some() {
+    fn install_optional_font(slot: &mut OnceCell<Option<Arc<Font>>>, bytes: &[u8]) {
+        if bytes.is_empty() || slot.get().and_then(Option::as_ref).is_some() {
             return;
         }
-        let settings = FontSettings {
-            collection_index: 0,
-            scale: 40.0,
-            ..FontSettings::default()
-        };
-        if let Ok(font) = Font::from_bytes(bytes, settings) {
-            *slot = Some(font);
+        if let Some(font) = parse_shared_font(bytes) {
+            *slot = OnceCell::from(Some(font));
         }
     }
 
     fn font_for(&self, face: FontFace) -> Option<&Font> {
-        match face {
-            FontFace::Regular => self.regular.as_ref(),
-            FontFace::Semibold => self.semibold.as_ref().or(self.regular.as_ref()),
+        let resolved = match face {
+            FontFace::Regular => self.resolve_slot(FontFaceSlot::Regular),
+            FontFace::Semibold => self
+                .resolve_slot(FontFaceSlot::Semibold)
+                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
             FontFace::Bold => self
-                .bold
-                .as_ref()
-                .or(self.semibold.as_ref())
-                .or(self.regular.as_ref()),
-            FontFace::Italic => self.italic.as_ref().or(self.regular.as_ref()),
+                .resolve_slot(FontFaceSlot::Bold)
+                .or_else(|| self.resolve_slot(FontFaceSlot::Semibold))
+                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
+            FontFace::Italic => self
+                .resolve_slot(FontFaceSlot::Italic)
+                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
             FontFace::BoldItalic => self
-                .bold_italic
-                .as_ref()
-                .or(self.bold.as_ref())
-                .or(self.semibold.as_ref())
-                .or(self.italic.as_ref())
-                .or(self.regular.as_ref()),
-            FontFace::Mono => self.mono.as_ref().or(self.regular.as_ref()),
-        }
+                .resolve_slot(FontFaceSlot::BoldItalic)
+                .or_else(|| self.resolve_slot(FontFaceSlot::Bold))
+                .or_else(|| self.resolve_slot(FontFaceSlot::Semibold))
+                .or_else(|| self.resolve_slot(FontFaceSlot::Italic))
+                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
+            FontFace::Mono => self
+                .resolve_slot(FontFaceSlot::Mono)
+                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
+        };
+        resolved.map(Arc::as_ref)
     }
 
     /// Whether there is a drawing of `ch`.
@@ -220,8 +307,9 @@ impl TextEngine {
             size_half_px,
         };
         if !self.cache.contains_key(&key) {
-            if self.cache.len() > 8192 {
+            if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES {
                 self.cache.clear();
+                self.cache.shrink_to(GLYPH_CACHE_SHRINK_CAP);
             }
             let font = self.font_for(face)?;
             let actual_px = (size_half_px as f32) * 0.5;
@@ -680,5 +768,50 @@ mod tests {
         );
         assert!(adv > 0.0);
         assert!(pixels.iter().any(|&p| p != 0xFF_FFFFFF));
+    }
+
+    #[test]
+    fn lazy_face_loader_is_invoked_only_for_requested_faces() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static REGULAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ITALIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MONO_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn count_loader(slot: FontFaceSlot) -> Vec<u8> {
+            match slot {
+                FontFaceSlot::Regular => {
+                    REGULAR_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                FontFaceSlot::Italic => {
+                    ITALIC_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                FontFaceSlot::Mono => {
+                    MONO_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+
+        let fonts = SystemFonts {
+            load_face: Some(count_loader),
+            ..SystemFonts::default()
+        };
+        let mut engine = TextEngine::from_system_fonts(&fonts);
+        // Constructing TextEngine must not eagerly load any face.
+        assert_eq!(REGULAR_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(ITALIC_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(MONO_CALLS.load(Ordering::Relaxed), 0);
+
+        // Measuring Regular only probes Regular, never Italic or Mono.
+        let _ = engine.measure_width("Hello", FontFace::Regular, 13.0);
+        assert_eq!(REGULAR_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ITALIC_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(MONO_CALLS.load(Ordering::Relaxed), 0);
+
+        // Second measure caches the OnceCell result (no repeat loader call).
+        let _ = engine.measure_width("World", FontFace::Regular, 13.0);
+        assert_eq!(REGULAR_CALLS.load(Ordering::Relaxed), 1);
     }
 }
