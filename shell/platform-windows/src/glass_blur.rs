@@ -90,6 +90,8 @@ pub(crate) struct GlassBlur {
     layers: [Layer; 2],
     /// What it holds: which backdrop and how blurred.
     done: Option<(u32, f32)>,
+    /// Blurs that again, much farther (`far`).
+    far: Option<Box<GlassBlur>>,
 }
 
 fn shrunk((w, h): (u32, u32)) -> (u32, u32) {
@@ -106,7 +108,30 @@ impl GlassBlur {
             size,
             layers: [Layer::new(device, size)?, Layer::new(device, size)?],
             done: None,
+            far: None,
         })
+    }
+
+    /// What `of` made of `backdrop`, `seen`, with a blur of `deviation` of the backdrop's pixels on top:
+    /// the light that spreads all through a thick sheet. A sixteenth of its size, so next to nothing to
+    /// make.
+    pub(crate) fn far(
+        &mut self,
+        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        backdrop: &Backdrop<'_>,
+        seen: &ID3D11ShaderResourceView,
+        deviation: f32,
+    ) -> Option<ID3D11ShaderResourceView> {
+        if self.far.is_none() {
+            self.far = GlassBlur::new(device, self.size).ok().map(Box::new);
+        }
+        let near = Backdrop {
+            view: seen,
+            size: self.size,
+            used: shrunk(backdrop.used),
+            turn: backdrop.turn,
+        };
+        Some(self.far.as_mut()?.of(context, &near, deviation / SHRUNK as f32))
     }
 
     pub(crate) fn fits(&self, source: (u32, u32)) -> bool {
