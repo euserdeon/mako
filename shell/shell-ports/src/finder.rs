@@ -60,7 +60,21 @@ pub struct ClipboardFiles {
     pub is_cut: bool,
 }
 
-/// Raw TrueType/OpenType font bytes loaded from the host OS for crisp UI typography.
+/// Font family/weight slot requested lazily by `mako_ui::TextEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontFaceSlot {
+    Regular,
+    Semibold,
+    Bold,
+    Italic,
+    BoldItalic,
+    Mono,
+}
+
+/// On-demand OS font loader returning raw TrueType/OpenType bytes for a single [`FontFaceSlot`].
+pub type LoadFontFace = fn(FontFaceSlot) -> Vec<u8>;
+
+/// Raw TrueType/OpenType font bytes (or a lazy OS face loader) for crisp UI typography.
 #[derive(Debug, Clone, Default)]
 pub struct SystemFonts {
     pub regular: Vec<u8>,
@@ -69,6 +83,9 @@ pub struct SystemFonts {
     pub italic: Vec<u8>,
     pub bold_italic: Vec<u8>,
     pub mono: Vec<u8>,
+    /// Optional lazy loader invoked once per [`FontFaceSlot`] on first use so apps never retain
+    /// duplicate raw `.ttf` buffers or parse unused rich-text faces at startup.
+    pub load_face: Option<LoadFontFace>,
     /// Makes what draws the characters those have no drawing of, once one is met.
     pub fallback: Option<MakesFallback>,
 }

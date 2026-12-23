@@ -278,12 +278,7 @@ pub fn run_notes_app() -> Result<(), PortError> {
     let primary = pointer_monitor_metrics();
     let rect = opening_rect(prefs.window_rect, &work_areas, primary);
 
-    let font_source = Win32FontSource;
-    let mut fonts: SystemFonts = font_source.load_ui_fonts();
-    fonts.bold = font_source.load_bold_font();
-    fonts.italic = font_source.load_italic_font();
-    fonts.bold_italic = font_source.load_bold_italic_font();
-    fonts.mono = font_source.load_mono_font();
+    let fonts: SystemFonts = Win32FontSource.load_ui_fonts();
 
     let mut window = MakoAppWindow::create(&AppWindowConfig::notes(rect, host_dark, true))?;
     let (w, h, scale) = window.client_size_and_dpi();

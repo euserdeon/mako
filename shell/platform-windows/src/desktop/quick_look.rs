@@ -973,8 +973,7 @@ pub(super) fn run(args: &[OsString]) -> bool {
         return true;
     };
     let (width, height, scale) = window.client_size_and_dpi();
-    let mut fonts = Win32FontSource.load_ui_fonts();
-    fonts.mono = Win32FontSource.load_mono_font();
+    let fonts = Win32FontSource.load_ui_fonts();
     let tokens = ThemeTokens::from_appearance(&appearance, os_dark);
     let (tell, found) = channel();
     let chrome_layout = compute_chrome_layout(width as f32, height as f32, scale);
