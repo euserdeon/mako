@@ -30,8 +30,32 @@ const CHIP_FONT: (bool, f32) = (true, 12.5);
 pub(super) const TITLE_FONT: (bool, f32) = (true, 15.0);
 /// The names of the tabs in the sidebar.
 const SIDE_FONT: (bool, f32) = (false, 13.0);
+/// What a panel by itself writes with, on dark glass and on light: its quieter texts and signs, its
+/// names and its hairlines. As measured on the Mac's Spotlight, where all of it is light added to the
+/// glass, or taken from it.
+struct Inks {
+    quiet: f32,
+    name: f32,
+    line: f32,
+}
+
+impl Inks {
+    fn of(c: &PanelCanvas<'_>) -> Self {
+        if c.dark {
+            Self { quiet: 0.48, name: 1.0, line: 0.157 }
+        } else {
+            Self { quiet: 0.57, name: 0.82, line: 0.115 }
+        }
+    }
+}
+
+/// Its categories: around a name, and how wide the least of them is drawn out to at the most.
+const ALONE_CHIP_PAD: f32 = 17.0;
 /// The hairlines of a panel by itself, in its text's colour.
 const LINE: f32 = 0.14;
+const ALONE_CHIP_MOST: f32 = 150.0;
+/// The signs of its bar on a page: of the page, and of what else there is.
+const ALONE_SIGN: f32 = 30.0;
 
 /// The search field, in DIPs: its text, where its icon is and how large, where the text is between
 /// its ends, and how tall the caret and what is selected are.
@@ -67,13 +91,14 @@ impl FieldLook {
                 mark: 22.0,
             },
             LauncherStyle::Spotlight | LauncherStyle::Tahoe => Self {
-                font: (false, 22.0),
+                // As tall as the Mac's 26 points, whose letters are a little shorter.
+                font: (false, 25.0),
                 icon_x: 32.5,
-                icon: 1.6,
-                text_x: 60.0,
+                icon: 1.84,
+                text_x: 59.0,
                 end: 12.0,
-                caret: 28.0,
-                mark: 32.0,
+                caret: 30.0,
+                mark: 31.0,
             },
         }
     }
@@ -562,18 +587,25 @@ impl LauncherPanel {
     fn draw_app(&mut self, c: &mut PanelCanvas<'_>, at: usize, cell: UiRect) {
         let s = self.scale;
         let catalog = Arc::clone(&self.catalog);
-        let item = &catalog[at];
+        self.draw_app_as(c, (&catalog[at].target, &catalog[at].title), cell);
+    }
+
+    /// An app's picture and its name under it.
+    fn draw_app_as(&mut self, c: &mut PanelCanvas<'_>, (target, title): (&str, &str), cell: UiRect) {
+        let s = self.scale;
         let icon = self.plan.app_icon;
         let cy = cell.y + (9.0 + icon * 0.5) * s;
-        self.draw_icon(c, (&item.target, false), (cell.cx(), cy), icon);
+        self.draw_icon(c, (target, false), (cell.cx(), cy), icon);
         // By itself each has one line, a little lower.
-        let (under, most) = if self.plan.style.floats() { (18.0, 1) } else { (13.0, 2) };
+        let alone = self.plan.style.floats();
+        let (under, most, ink) = if alone { (18.0, 1, Inks::of(c).name) } else { (13.0, 2, 0.94) };
         let y = cell.y + (icon + under) * s;
-        let (font, h) = ((false, 12.0), 15.0 * s);
-        let room = cell.w - 14.0 * s;
-        for (i, line) in lines_of(&item.title, font, s, room, most).iter().enumerate() {
-            let name = UiRect::new(cell.x + 7.0 * s, y + i as f32 * h, room, h);
-            write(c, line, name, font, TextAlign::Center, c.text_rgb(), 0.94);
+        let (size, aside) = if alone { (13.0, 4.5 * s) } else { (12.0, 7.0 * s) };
+        let (font, h) = ((false, size), 15.0 * s);
+        let room = cell.w - 2.0 * aside;
+        for (i, line) in lines_of(title, font, s, room, most).iter().enumerate() {
+            let name = UiRect::new(cell.x + aside, y + i as f32 * h, room, h);
+            write(c, line, name, font, TextAlign::Center, c.text_rgb(), ink);
         }
     }
 
@@ -730,7 +762,8 @@ impl LauncherPanel {
             UiRect::new(self.page_rect().x, y, self.page_rect().w - 17.0 * s, s.max(1.0))
         });
         if let Some(line) = line {
-            c.clipped(self.view_rect(), |c| c.fill_rounded_rect(line, 0.0, c.text_rgb(), LINE));
+            let ink = Inks::of(c).line;
+            c.clipped(self.view_rect(), |c| c.fill_rounded_rect(line, 0.0, c.text_rgb(), ink));
         }
         self.draw_cells(c, grid, count, |panel, c, at, cell| {
             panel.draw_app(c, panel.apps[at], cell);
@@ -932,7 +965,8 @@ impl LauncherPanel {
             // Under its chips or its name.
             let (page, s) = (self.page_rect(), self.scale);
             let y = (page.y + self.plan.header_h * s).round() - s.max(1.0);
-            c.fill_rounded_rect(UiRect::new(page.x, y, page.w, s.max(1.0)), 0.0, c.text_rgb(), LINE);
+            let line = UiRect::new(page.x, y, page.w, s.max(1.0));
+            c.fill_rounded_rect(line, 0.0, c.text_rgb(), Inks::of(c).line);
         }
         if self.searching() {
             self.draw_results(c);
@@ -1087,7 +1121,8 @@ impl LauncherPanel {
             let chosen = !self.searching() && self.page == Page::Tab(tab);
             if self.plan.style.is_calm() {
                 // The chosen one is only a little stronger: the glass under it says the rest.
-                let alpha = if chosen { 0.98 } else { REST };
+                let rest = if self.plan.style.floats() { Inks::of(c).quiet } else { REST };
+                let alpha = if chosen { 0.98 } else { rest };
                 let side = (if listed.is_some() { 20.0 } else { 22.0 } * s).round() as u32;
                 let icon = tab_icons::tab(tab, chosen, side);
                 let x = if listed.is_some() { r.x + 20.0 * s } else { r.cx() };
