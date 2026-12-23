@@ -868,10 +868,11 @@ fn emoji_scroll_times() {
                     std::thread::sleep(rest);
                 }
             }
+            let first = times[..3].to_vec();
             times.sort_by(f32::total_cmp);
             let at = |part: f32| times[((times.len() - 1) as f32 * part) as usize];
             println!(
-                "  {pass}: draws in {:.2} ms (95 %: {:.2}, worst {:.2}); {:.0} % of what is seen is not there",
+                "  {pass}: draws in {:.2} ms (95 %: {:.2}, worst {:.2}), the first {first:.2?}; {:.0} % of what is seen is not there",
                 at(0.5), at(0.95), at(1.0), late as f32 * 100.0 / shown as f32
             );
         }
