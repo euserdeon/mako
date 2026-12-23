@@ -1909,6 +1909,31 @@ mod tests {
         assert_eq!(decode_theme_mode(THEME_MODES.len()), None);
     }
 
+    /// What opens where one is looking leaves a hidden Dock hidden.
+    #[test]
+    fn the_dock_stays_away_from_the_emojis() {
+        let screen_rect = shell_core::ScreenRect::new(0, 0, 1920, 1080);
+        let emojis = TopBarModalJob::Emojis {
+            aim: EmojiAim::default(),
+            monitor: MonitorEntry {
+                metrics: shell_core::MonitorMetrics {
+                    screen_rect,
+                    work_area: screen_rect,
+                    dpi_scale: 1.0,
+                },
+                is_primary: true,
+                hmon_raw: 0,
+            },
+            theme: Box::default(),
+            lang: Language::default(),
+            wants_pack: false,
+            animated: true,
+            dcomp_ctx: None,
+            capture_source: None,
+        };
+        assert!(!emojis.comes_out_of_the_dock());
+    }
+
     #[test]
     fn only_the_menus_open_under_the_pointer() {
         for kind in TopBarMenuKind::ALL {
