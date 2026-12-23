@@ -6081,6 +6081,8 @@ mod windows_app {
                         theme: Box::new(self.theme.clone()),
                         lang,
                         wants_pack: self.appearance.defaults.emoji_noto,
+                        animated: self.appearance.animations.enabled
+                            && !self.appearance.reduce_motion,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),
                     })

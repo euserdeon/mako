@@ -1,11 +1,12 @@
 //! What the picker looks like.
 
+use super::moves::Come;
 use super::*;
 use crate::glass_menu::gpu::as_picture;
 
 /// Over the field the rows are gone, and under the buttons too.
-const TOP: f32 = 62.0;
-const BOTTOM: [f32; 2] = [390.0, 434.0];
+pub(super) const TOP: f32 = 62.0;
+pub(super) const BOTTOM: [f32; 2] = [390.0, 434.0];
 /// How much the emojis behind the tones blur.
 const BEHIND_TONES: f32 = 11.0;
 /// The arrow of the tones' capsule: a corner of a square, as the card's is.
@@ -43,10 +44,23 @@ fn packed(px: [f32; 4]) -> u32 {
     (a as u32) << 24 | part(2) << 16 | part(1) << 8 | part(0)
 }
 
+/// The tones' capsule as it is drawn, still growing or not.
+#[derive(Clone, Copy)]
+pub(super) struct Capsule {
+    of: Tones,
+    pub(super) at: UiRect,
+    /// Where its arrow points, and how large it is.
+    to: f32,
+    zoom: f32,
+}
+
 impl EmojiPanel<'_> {
     pub(super) fn draw_all(&mut self, c: &mut PanelCanvas<'_>, hover: Option<(f32, f32)>) {
         self.draw_cells(c);
-        self.draw_veil(c);
+        // A part of the card that is drawn alone is never under the veil (`animate_dirty`).
+        if c.clip.is_none() {
+            self.draw_veil(c);
+        }
         self.draw_field(c);
         self.draw_scroll_bar(c);
         self.draw_buttons(c);
@@ -56,20 +70,29 @@ impl EmojiPanel<'_> {
 
     /// Asks for the pictures on the card, then for those near it.
     pub(super) fn want_pictures(&mut self) {
-        let range = self.seen(0.0).fold(None, |r: Option<(usize, usize)>, i| {
-            Some((r.map_or(i, |r| r.0), i))
+        let to = self.scroll.target;
+        let ranges = [self.slid(), to].map(|slid| {
+            let mut seen = self.seen_at(slid, 0.0);
+            let first = seen.next().unwrap_or(0);
+            (first, seen.last().unwrap_or(first))
         });
-        let range = range.or(Some((0, 0)));
-        if range == self.asked {
+        if self.asked == Some(ranges) {
             return;
         }
-        self.asked = range;
+        self.asked = Some(ranges);
+        // First where the page is going: a fast one is there before its emojis would be.
+        let mut near: Vec<usize> = self.seen_at(to, 0.0).collect();
+        for i in self.seen(0.0).chain(self.seen_at(to, 1.0)) {
+            if !near.contains(&i) {
+                near.push(i);
+            }
+        }
         let tones = self.tones.and_then(|tones| self.cells.get(tones.cell)?.at);
         let tones = tones
             .into_iter()
             .flat_map(|at| SkinTone::ALL.map(|tone| emojis()[at].text(tone)));
         let texts = |emojis: bool| {
-            let near = self.seen(0.0).chain(self.seen(1.0)).map(|i| &self.cells[i]);
+            let near = near.iter().map(|&i| &self.cells[i]);
             near.filter(move |cell| cell.at.is_some() == emojis)
                 .map(|cell| cell.text.clone())
         };
@@ -81,61 +104,98 @@ impl EmojiPanel<'_> {
         }
     }
 
-    /// The grey of what is chosen.
-    fn draw_pill(&self, c: &mut PanelCanvas<'_>, r: UiRect) {
+    /// The grey of what is chosen, as much of it as there is.
+    fn draw_pill(&self, c: &mut PanelCanvas<'_>, r: UiRect, there: f32) {
         // In the dark it stands out from whatever tone the glass has.
         let (rgb, alpha) = if c.dark {
             ((255, 255, 255), 0.18)
         } else {
             ((218, 219, 219), 1.0)
         };
-        c.fill_rounded_rect(r, r.h * 0.5, rgb, alpha);
+        c.fill_rounded_rect(r, r.h * 0.5, rgb, alpha * there);
     }
 
-    /// `text`'s picture with its middle at `at`, or a faint disc where it is still to come.
-    fn draw_emoji(&self, c: &mut PanelCanvas<'_>, text: &str, (x, y): (f32, f32)) {
-        let Some(pictures) = &self.emojis else { return };
-        let side = pictures.side() as f32;
-        let place = UiRect::new(
-            (x - side * 0.5).round(),
-            (y - side * 0.5).round(),
-            side,
-            side,
-        );
+    /// `text`'s picture with its middle at `at`, `zoom` times its size, or a faint disc where it is
+    /// still to come: `false` then.
+    fn draw_emoji(&self, c: &mut PanelCanvas<'_>, text: &str, at: (f32, f32), zoom: f32) -> bool {
+        let Some(pictures) = &self.emojis else {
+            return true;
+        };
         match pictures.get(text) {
-            Picture::Here(picture) => {
-                c.blit_premul_rect(&picture, side as usize, side as usize, place)
+            Picture::Here(picture) => c.blit_zoomed(&picture, pictures.side(), at, zoom),
+            Picture::Waiting => {
+                let (radius, faint) = (self.px(FACE * 0.5) * zoom, c.hover_alpha() * 0.5);
+                c.fill_circle(at.0, at.1, radius, c.hover_rgb(), faint);
+                return false;
             }
-            Picture::Waiting => c.fill_circle(
-                x,
-                y,
-                self.px(FACE * 0.5),
-                c.hover_rgb(),
-                c.hover_alpha() * 0.5,
-            ),
             Picture::Never => {}
+        }
+        true
+    }
+
+    /// How much of what is at `r` of the card has come out, and is there of it for the pointer.
+    fn come(&self, r: UiRect, spot: Spot) -> Come {
+        let at = (r.cx() / self.scale, r.cy() / self.scale);
+        let come = if matches!(spot, Spot::Button(_)) {
+            self.moves.come_around(at)
+        } else {
+            self.moves.come(at)
+        };
+        Come {
+            zoom: come.zoom * self.moves.lift(spot),
+            ..come
         }
     }
 
-    fn draw_cells(&self, c: &mut PanelCanvas<'_>) {
+    fn draw_cells(&mut self, c: &mut PanelCanvas<'_>) {
         let rows = self.rect([0.0, 0.0, WIDTH, BOTTOM[1]]);
-        let ink = c.text_rgb();
+        let (text, ink) = (c.text_rgb(), c.ink);
+        let gone = self.gone().filter(|_| !self.moves.calm);
+        let mut missing = Vec::new();
         c.clipped(rows, |c| {
-            if let Some(pill) = self.active.and_then(|i| self.pill(i)) {
-                self.draw_pill(c, pill);
+            if let Some((r, there)) = self.moves.pill.now() {
+                let r = UiRect::new(r.x, r.y - self.slid(), r.w, r.h);
+                let come = self.moves.come((r.cx() / self.scale, r.cy() / self.scale));
+                self.draw_pill(c, r, there * come.ink);
             }
             for i in self.seen(0.0) {
                 let Some(r) = self.cell(i) else { continue };
-                let cell = &self.cells[i];
+                let (cell, mut at) = (&self.cells[i], (r.cx(), r.cy()));
+                let (mut come, popped) = (self.come(r, Spot::Cell(i)), self.moves.popped(i));
+                if let Some((dx, dy)) = self.moves.still(i) {
+                    at = (at.0 + dx, at.1 + dy);
+                    come = Come {
+                        zoom: self.moves.lift(Spot::Cell(i)),
+                        ink: 1.0,
+                    };
+                }
+                let mut zoom = come.zoom * popped.zoom;
+                c.ink = ink * come.ink * popped.ink;
+                if let Some(gone) = gone.filter(|_| self.picked_from.is_some()) {
+                    // The one picked leaps out as the others go.
+                    if self.picked_from == Some(Spot::Cell(i)) {
+                        zoom += 0.9 * (gone * 2.0).min(1.0);
+                    } else {
+                        c.ink *= 1.0 - (gone * 1.8).min(1.0);
+                    }
+                }
                 if cell.at.is_some() {
-                    self.draw_emoji(c, &cell.text, (r.cx(), r.cy()));
-                } else if let Some(symbols) = &self.symbols
-                    && let Picture::Here(picture) = symbols.get(&cell.text)
-                {
-                    c.draw_ink(&picture, symbols.side(), (r.cx(), r.cy()), ink, 1.0);
+                    if !self.draw_emoji(c, &cell.text, at, zoom) {
+                        missing.push(i);
+                    }
+                } else if let Some(symbols) = &self.symbols {
+                    match symbols.get(&cell.text) {
+                        Picture::Here(picture) => {
+                            c.draw_ink_zoomed(&picture, symbols.side(), at, zoom, text);
+                        }
+                        Picture::Waiting => missing.push(i),
+                        Picture::Never => {}
+                    }
                 }
             }
+            c.ink = ink;
         });
+        self.missing = missing;
         if self.cells.is_empty() {
             let r = self.rect([0.0, 210.0, WIDTH, 24.0]);
             let none = ui_strings(self.lang).emoji_none;
@@ -215,9 +275,11 @@ impl EmojiPanel<'_> {
             (174, 174, 176)
         };
         c.fill_rounded_rect(field, field.h * 0.5, grey, 0.26);
-        if self.button.is_none() {
-            let ring = field.inflate(2.0 * s);
-            c.stroke_rounded_rect(ring, ring.h * 0.5, 4.0 * s, c.accent_rgb(), 0.58);
+        let there = self.moves.ring.value.clamp(0.0, 1.0);
+        if there > 0.01 {
+            // It closes in on the field.
+            let ring = field.inflate((2.0 + 5.0 * (1.0 - self.moves.ring.value)) * s);
+            c.stroke_rounded_rect(ring, ring.h * 0.5, 4.0 * s, c.accent_rgb(), 0.58 * there);
         }
         let ink = c.text_rgb();
         draw_search_icon(
@@ -271,65 +333,76 @@ impl EmojiPanel<'_> {
                 c.fill_rounded_rect(r, s, c.accent_rgb(), 1.0);
             }
         });
-        if let Some(r) = self.clear() {
+        let there = self.moves.cross.value;
+        if there > 0.05 {
+            let r = self.rect(CLEAR);
             let alpha = if self.pressed == Some(Spot::Clear) {
                 0.75
             } else {
                 0.5
             };
-            c.fill_circle(r.cx(), r.cy(), 7.0 * s, ink, alpha);
+            c.fill_circle(r.cx(), r.cy(), 7.0 * s * there, ink, alpha);
             // The cross is cut out of it, as far as one color can.
             let cross = if c.dark {
                 (40, 42, 42)
             } else {
                 (240, 244, 244)
             };
-            c.draw_symbol(
-                mako_ui::cupertino::XMARK,
-                r.cx(),
-                r.cy(),
-                9.0 * s,
-                cross,
-                1.0,
-            );
+            self.draw_symbol(c, (mako_ui::cupertino::XMARK, 9.0), (r.cx(), r.cy()), there, cross);
         }
+    }
+
+    /// One of the Cupertino icons, `size` points large and `zoom` times that.
+    fn draw_symbol(
+        &self,
+        c: &mut PanelCanvas<'_>,
+        (icon, size): (char, f32),
+        at: (f32, f32),
+        zoom: f32,
+        rgb: (u8, u8, u8),
+    ) {
+        let side = self.px(size).round().max(6.0) as u32;
+        c.draw_mask_zoomed(&panel_glyphs::symbol_mask(icon, side), side, at, zoom, rgb, 1.0);
     }
 
     fn draw_scroll_bar(&self, c: &mut PanelCanvas<'_>) {
         let track = self.rect(TRACK);
         let (under, over) = if c.dark { (27, 123) } else { (242, 127) };
-        c.fill_rounded_rect(track, track.w * 0.5, (under, under, under), 1.0);
+        // It stands out while it is pointed at, or held.
+        let more = 45.0 * self.moves.thumb.value.clamp(0.0, 1.0);
+        let over = (over as f32 + if c.dark { more } else { -more }).round() as u8;
+        // It comes out with the emojis beside it.
+        let there = self.moves.come_around((TRACK[0], TRACK[1])).ink;
+        c.fill_rounded_rect(track, track.w * 0.5, (under, under, under), there);
         if let Some(thumb) = self.thumb() {
-            c.fill_rounded_rect(thumb, thumb.w * 0.5, (over, over, over), 1.0);
+            c.fill_rounded_rect(thumb, thumb.w * 0.5, (over, over, over), there);
         }
     }
 
     fn draw_buttons(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
         let now = self.button_now();
-        let ink = c.text_rgb();
+        let (ink, there) = (c.text_rgb(), c.ink);
         let side = (20.0 * s).round() as u32;
+        let (rgb, alpha) = if c.dark {
+            ((255, 255, 255), 0.36)
+        } else {
+            ((0, 0, 0), 0.17)
+        };
+        if let Some((r, strength)) = self.moves.tab.now() {
+            let come = self.moves.come_around((r.cx() / s, r.cy() / s));
+            c.fill_rounded_rect(r, r.h * 0.5, rgb, alpha * strength * come.ink);
+        }
         for i in 0..self.buttons() {
             let (r, (_, button)) = (self.button_rect(i), self.button(i));
-            let strength = if now == Some(i) {
-                1.0
-            } else if self.pressed == Some(Spot::Button(i)) {
-                0.6
-            } else {
-                0.0
-            };
-            if strength > 0.0 {
-                let (rgb, alpha) = if c.dark {
-                    ((255, 255, 255), 0.36)
-                } else {
-                    ((0, 0, 0), 0.17)
-                };
-                c.fill_rounded_rect(r, r.h * 0.5, rgb, alpha * strength);
+            if now != Some(i) && self.pressed == Some(Spot::Button(i)) {
+                c.fill_rounded_rect(r, r.h * 0.5, rgb, alpha * 0.6);
             }
             if self.button == Some(i) {
                 c.draw_focus_ring(r, r.h * 0.5);
             }
-            let (x, y) = (r.cx(), r.cy());
+            let (at, come) = ((r.cx(), r.cy()), self.come(r, Spot::Button(i)));
+            c.ink = there * come.ink;
             let mark = match button {
                 Button::Go(Kind::Group(group)) => EmojiGroup::ALL.iter().position(|&g| g == group),
                 Button::Go(Kind::Symbols(n)) => Some(EmojiGroup::ALL.len() + n),
@@ -343,23 +416,42 @@ impl EmojiPanel<'_> {
                     .filter(|mark| !mark.is_empty()),
             };
             if let Some(mark) = mark {
-                c.draw_mask(mark, side, x, y, ink, 1.0);
+                c.draw_mask_zoomed(mark, side, at, come.zoom, ink, 1.0);
                 continue;
             }
-            let (symbol, size) = match button {
+            let symbol = match button {
                 Button::Settings => (mako_ui::cupertino::GEAR_ALT, 17.0),
                 _ => (mako_ui::cupertino::CLOCK, 15.0),
             };
-            c.draw_symbol(symbol, x, y, size * s, ink, 1.0);
+            self.draw_symbol(c, symbol, at, come.zoom, ink);
         }
+        c.ink = there;
+    }
+
+    /// The capsule of the tones, on its way in or out too.
+    pub(super) fn tones_drawn(&self) -> Option<Capsule> {
+        let of = self.moves.tones_of?;
+        let zoom = self.moves.tones.value;
+        let ((r, to), true) = (self.tones_of(of)?, zoom > 0.04) else {
+            return None;
+        };
+        // Out of its arrow.
+        let from = (to, r.bottom());
+        let at = UiRect::new(
+            from.0 + (r.x - from.0) * zoom,
+            from.1 + (r.y - from.1) * zoom,
+            r.w * zoom,
+            r.h * zoom,
+        );
+        Some(Capsule { of, at, to, zoom })
     }
 
     /// The tones, on a capsule of their own glass: what is under it blurs into its colour.
     fn draw_tones(&mut self, c: &mut PanelCanvas<'_>) {
-        let Some((tones, (r, to))) = self.tones.zip(self.tones_rect()) else {
+        let Some(Capsule { of: tones, at: r, to, zoom }) = self.tones_drawn() else {
             return;
         };
-        let s = self.scale;
+        let s = self.scale * zoom;
         let (cx, cy) = (c.ox + r.cx(), c.oy + r.cy());
         let tip = (c.ox + to, c.oy + r.bottom() - TIP_INSIDE * s);
         // How far a pixel is off it.
@@ -383,7 +475,7 @@ impl EmojiPanel<'_> {
             limit((c.oy + around.bottom()).ceil(), c.h),
         ];
         let (dark, w) = (c.dark, c.w);
-        let blurred = self.blur.of(c.buf, w, area, |_| BEHIND_TONES * s);
+        let blurred = self.blur.of(c.buf, w, area, |_| BEHIND_TONES * self.scale);
         for (row, y) in blurred
             .chunks_exact((area[2] - area[0]).max(1))
             .zip(area[1]..)
@@ -426,7 +518,8 @@ impl EmojiPanel<'_> {
                 })));
             }
         }
-        let split = UiRect::new(self.px(65.0) - 0.5 * s, r.y + 8.0 * s, s, r.h - 16.0 * s);
+        let across = |x: f32| to + (self.px(x) - to) * zoom;
+        let split = UiRect::new(across(65.0) - 0.5 * s, r.y + 8.0 * s, s, r.h - 16.0 * s);
         let (rgb, alpha) = if dark {
             ((255, 255, 255), 0.10)
         } else {
@@ -437,13 +530,14 @@ impl EmojiPanel<'_> {
             return;
         };
         for (n, (tone, x)) in SkinTone::ALL.into_iter().zip(TONE_X).enumerate() {
-            let middle = (self.px(x), r.cy());
+            let middle = (across(x), r.cy());
             if tones.at == Some(n) || self.pressed == Some(Spot::Tone(n)) {
                 let pill =
                     UiRect::new(middle.0 - 21.0 * s, middle.1 - 20.0 * s, 42.0 * s, 40.0 * s);
-                self.draw_pill(c, pill);
+                self.draw_pill(c, pill, 1.0);
             }
-            self.draw_emoji(c, &emojis()[at].text(tone), middle);
+            let zoom = zoom * self.moves.lift(Spot::Tone(n));
+            self.draw_emoji(c, &emojis()[at].text(tone), middle, zoom);
         }
     }
 
@@ -492,6 +586,10 @@ impl EmojiPanel<'_> {
         if let Some(spot) = spot {
             c.over(hover, spot);
         }
+        // It rises into its place.
+        let (there, ink) = (self.moves.name.value.clamp(0.0, 1.0), c.ink);
+        let r = UiRect { y: r.y + self.px(5.0) * (1.0 - there), ..r };
+        c.ink *= there;
         let s = self.scale.round().max(1.0);
         let inner = UiRect::new(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s);
         let (line, fill, first) = if c.dark {
@@ -523,14 +621,15 @@ impl EmojiPanel<'_> {
         }
         c.fill_rounded_rect(inner, 0.0, fill, 1.0);
         c.fill_rounded_rect(UiRect { h: s, ..inner }, 0.0, first, 1.0);
-        let ink = if c.dark {
+        let rgb = if c.dark {
             (255, 255, 255)
         } else {
             (28, 30, 30)
         };
         let text = UiRect::new(r.x + 8.0 * self.scale, r.y, r.w - 15.0 * self.scale, r.h);
         if let Some(name) = &self.name {
-            c.draw_text(&name.text, text, FontRole::Small, TextAlign::Left, ink, 1.0);
+            c.draw_text(&name.text, text, FontRole::Small, TextAlign::Left, rgb, 1.0);
         }
+        c.ink = ink;
     }
 }

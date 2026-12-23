@@ -16,6 +16,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - Every emoji of Unicode 18 that the PC can show, by group, by name in Mako's six languages, or among the last thirty used. Hold one down, or right-click it, for its skin tones; the one chosen is kept for that emoji.
   - The last button of the row turns to some 830 other characters: letter-like signs, pictographs, bullets and stars, technical symbols.
   - All of it works from the keyboard: type to search, arrows to move, `Enter` to insert, the menu key for the skin tones, `Tab` for the groups.
+  - Everything in it moves: the glass pours out of its arrow as a drop and the emojis come out after it, the one under the pointer rises, what is chosen glides to its place, a group is scrolled to, what a search still finds slides to its new place, the skins grow out of their emoji, and the emoji picked leaps out as the card goes. None of it with Mako's animations off, or Windows'.
   - It shows Windows' emojis. *Settings → Default Apps → Emoji* downloads Google's 3D ones (Noto, 36 MB) from Google, after which they take their place, and chooses between them, deletes them, or gives `Win+.` back to Windows, whose own panel stays at `Win+;`.
 - **Five styles for the launcher:** *Settings → Launcher → Style*. It opens as before until another is chosen.
   - *Classic:* the search on top, the tabs, the account and the power button along the bottom.

@@ -2,6 +2,7 @@
 //! every emoji, a search and a row of buttons for the groups. The one picked is typed where the
 //! cursor was (`crate::emoji`). Sizes, colours and times were measured on macOS 26, in points.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use shell_core::{
@@ -18,11 +19,14 @@ use crate::emoji::{
 use crate::tracker::spawn_open_settings_page;
 
 mod blur;
+mod moves;
 mod place;
 mod scene;
 
 use blur::Blur;
+use moves::{Aims, Moves, Why, step_px};
 use place::{Arrow, Side, place, pointer_box};
+use scene::{BOTTOM, TOP};
 
 const WIDTH: f32 = 320.0;
 const HEIGHT: f32 = 444.0;
@@ -32,6 +36,7 @@ const FIELD: [f32; 4] = [10.0, 11.0, 300.5, 26.5];
 /// Where the query starts, and the middle of the button that clears it.
 const QUERY_X: f32 = 37.5;
 const CLEAR_X: f32 = 298.5;
+const CLEAR: [f32; 4] = [CLEAR_X - 10.0, 14.25, 20.0, 20.0];
 /// The cells can be picked from under the field to over the buttons.
 const CELLS: [f32; 2] = [43.0, 408.0];
 /// The last row goes no further up than this.
@@ -216,13 +221,15 @@ pub(super) struct EmojiPanel<'a> {
     /// The drawings on the buttons, and those of the way back and there.
     marks: Arc<[Vec<u8>]>,
     arrows: [Vec<u8>; 2],
-    wake: Option<PanelWake>,
+    /// The window to wake when there are new pictures; 0 before there is one.
+    wake: Arc<AtomicIsize>,
     /// The second page, of the characters that are no emoji.
     more: bool,
     cells: Vec<Cell>,
     parts: Vec<Part>,
-    /// The cells whose pictures were asked for.
-    asked: Option<(usize, usize)>,
+    /// The cells whose pictures were asked for, where the page is and where it goes, and those on the card that still had none.
+    asked: Option<[(usize, usize); 2]>,
+    missing: Vec<usize>,
     scroll: Spring,
     /// The cell reached with the keyboard, or the first of the group just gone to.
     active: Option<usize>,
@@ -238,12 +245,15 @@ pub(super) struct EmojiPanel<'a> {
     due: Option<Due>,
     /// To set the clock to, once.
     alarm: Option<u32>,
-    /// To type, and what types it as soon as the card starts to go.
+    /// To type, and what types it as soon as the card starts to go; and what it was picked from.
     picked: Option<String>,
+    picked_from: Option<Spot>,
     insert: &'a dyn Fn(String),
     asks_for_settings: bool,
-    /// How long the card has been going.
+    /// How long the card has been going, and how large it was then.
     going: Option<f32>,
+    was: f32,
+    moves: Moves,
     blur: Blur,
 }
 
@@ -272,7 +282,7 @@ impl<'a> EmojiPanel<'a> {
             symbols: None,
             marks: group_marks(mark, 15.0 * scale),
             arrows: [false, true].map(|right| chevron(mark, right)),
-            wake: None,
+            wake: Arc::default(),
             more: matches!(
                 left,
                 Some(Left {
@@ -283,6 +293,7 @@ impl<'a> EmojiPanel<'a> {
             cells: Vec::new(),
             parts: Vec::new(),
             asked: None,
+            missing: Vec::new(),
             scroll: Spring::at(0.0),
             active: None,
             button: None,
@@ -294,9 +305,12 @@ impl<'a> EmojiPanel<'a> {
             due: None,
             alarm: None,
             picked: None,
+            picked_from: None,
             insert,
             asks_for_settings: false,
             going: None,
+            was: 1.0,
+            moves: Moves::new(system_prefers_reduced_motion() || cfg!(test)),
             blur: Blur::default(),
         };
         panel.open_pictures();
@@ -332,20 +346,22 @@ impl<'a> EmojiPanel<'a> {
         let size =
             |square: f32, size: f32| (self.px(square).round() as u32, self.px(size).round() as u32);
         let (faces, symbols) = (size(PICTURE, FACE), size(PICTURE, SYMBOL));
-        let open = |face: Face, size: (u32, u32), ink: (u8, u8, u8), wake: Option<PanelWake>| {
+        let open = |face: Face, size: (u32, u32), ink: (u8, u8, u8)| {
+            let wake = Arc::clone(&self.wake);
             EmojiPictures::new(face, size, ink, move || {
-                if let Some(wake) = wake {
-                    wake.wake();
+                let window = wake.load(Ordering::Acquire);
+                if window != 0 {
+                    PanelWake(window).wake();
                 }
             })
         };
         // The old ones are put away before the new ones look for theirs.
         self.emojis = None;
-        self.emojis = Some(open(self.face.clone(), faces, ink, self.wake));
+        self.emojis = Some(open(self.face.clone(), faces, ink));
         self.symbols = None;
         if self.more {
             // In whatever colour the text is: only how much of it there is counts.
-            self.symbols = Some(open(Face::Symbols, symbols, (0, 0, 0), self.wake));
+            self.symbols = Some(open(Face::Symbols, symbols, (0, 0, 0)));
         }
         self.list();
     }
@@ -422,6 +438,15 @@ impl<'a> EmojiPanel<'a> {
             self.cells.extend(cells);
         }
         self.asked = None;
+        self.missing.clear();
+        self.moves.forget_cells();
+        if !self.searching() {
+            // The pages under this one are drawn before one is there.
+            let emojis = self.cells.iter().filter(|cell| cell.at.is_some());
+            if let Some(pictures) = &self.emojis {
+                pictures.later(emojis.map(|cell| cell.text.clone()));
+            }
+        }
         self.active = self.active.filter(|&i| i < self.cells.len());
         self.scroll_at(self.scroll.target);
     }
@@ -434,8 +459,26 @@ impl<'a> EmojiPanel<'a> {
     fn look_again(&mut self) {
         self.active = None;
         self.forget_pointer();
+        let before: Vec<(String, (f32, f32))> = self
+            .seen(0.0)
+            .filter_map(|i| {
+                // One still on its way goes on from where it is; one yet to come out was not there.
+                let r = self.cell(i)?;
+                let come = self.moves.come((r.cx() / self.scale, r.cy() / self.scale));
+                let there = || (come.ink > 0.5).then_some((0.0, 0.0));
+                let on = self.moves.still(i).or_else(there)?;
+                Some((self.cells[i].text.clone(), (r.x + on.0, r.y + on.1)))
+            })
+            .collect();
         self.scroll = Spring::at(0.0);
         self.list();
+        self.moves.ripple_from((FIELD[0], FIELD[1]), Why::Found);
+        let stayed = self.seen(0.0).filter_map(|i| {
+            let (_, was) = before.iter().find(|(text, _)| *text == self.cells[i].text)?;
+            let r = self.cell(i)?;
+            Some((i, (was.0 - r.x, was.1 - r.y)))
+        });
+        self.moves.stay(stayed.collect());
     }
 
     // Where things are.
@@ -455,7 +498,7 @@ impl<'a> EmojiPanel<'a> {
     }
 
     fn clear(&self) -> Option<UiRect> {
-        (!self.query.is_empty()).then(|| self.rect([CLEAR_X - 10.0, 14.25, 20.0, 20.0]))
+        (!self.query.is_empty()).then(|| self.rect(CLEAR))
     }
 
     fn buttons(&self) -> usize {
@@ -513,14 +556,18 @@ impl<'a> EmojiPanel<'a> {
         (0..self.buttons()).find(|&i| self.button(i).1 == Button::Go(now.kind))
     }
 
+    /// How far the page is slid up now, in whole pixels.
+    fn slid(&self) -> f32 {
+        self.scroll.value.round() - self.moves.past.value.round()
+    }
+
     /// The cell at `i`, where it is now.
     fn cell(&self, i: usize) -> Option<UiRect> {
         let part = self.parts.iter().rev().find(|part| part.first <= i)?;
         let grid = part.kind.grid();
         let n = i - part.first;
         let x = self.px(grid.first_x + ((n % grid.columns) as f32 - 0.5) * grid.pitch.0);
-        let y =
-            part.y + self.px((n / grid.columns) as f32 * grid.pitch.1) - self.scroll.value.round();
+        let y = part.y + self.px((n / grid.columns) as f32 * grid.pitch.1) - self.slid();
         Some(UiRect::new(
             x,
             y,
@@ -548,9 +595,14 @@ impl<'a> EmojiPanel<'a> {
 
     /// The cells on the card, and those less than `beyond` cards away.
     fn seen(&self, beyond: f32) -> impl Iterator<Item = usize> + '_ {
+        self.seen_at(self.slid(), beyond)
+    }
+
+    /// The same with the page slid up by `slid`.
+    fn seen_at(&self, slid: f32, beyond: f32) -> impl Iterator<Item = usize> + '_ {
         let tall = self.px(HEIGHT);
-        let from = self.scroll.value - tall * beyond;
-        let to = self.scroll.value + tall * (1.0 + beyond);
+        let from = slid - tall * beyond;
+        let to = slid + tall * (1.0 + beyond);
         self.parts.iter().flat_map(move |part| {
             let grid = part.kind.grid();
             let row = |y: f32| ((y - part.y) / self.px(grid.pitch.1)).max(0.0);
@@ -570,9 +622,13 @@ impl<'a> EmojiPanel<'a> {
         Some(UiRect::new(track.x, y, track.w, h))
     }
 
-    /// The tones' capsule, and where its arrow points.
+    /// The capsule of the tones that are open, and where its arrow points.
     fn tones_rect(&self) -> Option<(UiRect, f32)> {
-        let emoji = self.cell(self.tones?.cell)?;
+        self.tones_of(self.tones?)
+    }
+
+    fn tones_of(&self, tones: Tones) -> Option<(UiRect, f32)> {
+        let emoji = self.cell(tones.cell)?;
         let [x, w, h] = TONES;
         Some((
             UiRect::new(
@@ -645,15 +701,28 @@ impl<'a> EmojiPanel<'a> {
 
     fn scroll_to(&mut self, to: f32) {
         self.scroll.target = to.clamp(0.0, self.scroll_end()).round();
-        if system_prefers_reduced_motion() || cfg!(test) {
+        if self.moves.calm {
             self.scroll = Spring::at(self.scroll.target);
         }
     }
 
-    /// To the run of `kind`, or `down` pixels under its start.
+    /// Goes there, from no further than a card and a half away.
+    fn glide_to(&mut self, to: f32) {
+        self.scroll_to(to);
+        let (to, far) = (self.scroll.target, self.card().1 * 1.5);
+        self.scroll.value = self.scroll.value.clamp(to - far, to + far);
+    }
+
+    /// Where the run of `kind` begins.
+    fn start_of(&self, kind: Kind) -> Option<f32> {
+        let part = self.parts.iter().find(|part| part.kind == kind)?;
+        Some(part.y - self.px(kind.grid().inset))
+    }
+
+    /// To the run of `kind`, or `down` pixels under its start, at once.
     fn jump_to(&mut self, kind: Kind, down: f32) {
-        if let Some(part) = self.parts.iter().find(|part| part.kind == kind).copied() {
-            self.scroll_at(part.y - self.px(kind.grid().inset) + down);
+        if let Some(start) = self.start_of(kind) {
+            self.scroll_at(start + down);
         }
     }
 
@@ -672,6 +741,12 @@ impl<'a> EmojiPanel<'a> {
         } else {
             Kind::Group(EmojiGroup::ALL[0])
         });
+        // The other page is there at once, and comes out of the button that turned to it.
+        self.scroll = Spring::at(self.scroll.target);
+        let from = if more { BAR_X[1] } else { MORE_BAR_X[0] };
+        self.moves.ripple_from((from, BAR_Y), Why::Turned);
+        // All of it is new, whatever the search made of its cells.
+        self.moves.stay(Vec::new());
     }
 
     /// The button of a group: its first row at the top, its first one chosen.
@@ -685,12 +760,8 @@ impl<'a> EmojiPanel<'a> {
             .iter()
             .find(|part| part.kind == kind)
             .map(|part| part.first);
-        if self.active.is_some() {
-            self.jump_to(kind, 0.0);
-        } else {
-            // None was used yet.
-            self.scroll_at(0.0);
-        }
+        // To the top when none was used yet.
+        self.glide_to(self.start_of(kind).unwrap_or(0.0));
     }
 
     /// Brings the active cell into view.
@@ -698,7 +769,7 @@ impl<'a> EmojiPanel<'a> {
         let Some(r) = self.active.and_then(|i| self.cell(i)) else {
             return;
         };
-        let y = r.y + self.scroll.value.round();
+        let y = r.y + self.slid();
         // Under the field, or as the first row stands, and up to the buttons.
         let top = if y <= self.px(60.0) {
             0.0
@@ -791,6 +862,7 @@ impl<'a> EmojiPanel<'a> {
     }
 
     fn pick_cell(&mut self, i: usize) -> PanelAction {
+        self.picked_from = Some(Spot::Cell(i));
         match self.cells.get(i).map(|cell| cell.text.clone()) {
             Some(text) => self.pick(text),
             None => PanelAction::None,
@@ -810,6 +882,26 @@ impl<'a> EmojiPanel<'a> {
         self.pick(emojis()[at].text(tone))
     }
 
+    fn has_picture(&self, i: usize) -> bool {
+        let Some(cell) = self.cells.get(i) else {
+            return true;
+        };
+        let pictures = if cell.at.is_some() {
+            &self.emojis
+        } else {
+            &self.symbols
+        };
+        pictures
+            .as_ref()
+            .is_none_or(|pictures| !matches!(pictures.get(&cell.text), Picture::Waiting))
+    }
+
+    /// How far gone the card is, 0 to 1, once it is going.
+    fn gone(&self) -> Option<f32> {
+        let gone = self.going? / CLOSING;
+        Some(mako_ui::motion::bezier(0.25, 0.1, 0.25, 1.0, gone))
+    }
+
     fn has_skin(&self, i: usize) -> bool {
         self.cells
             .get(i)
@@ -826,7 +918,6 @@ impl<'a> EmojiPanel<'a> {
         self.active = Some(i);
         // With room over it.
         self.show_active();
-        self.scroll = Spring::at(self.scroll.target);
         let cell = &self.cells[i];
         let now = |tone: &SkinTone| {
             cell.at
@@ -863,6 +954,32 @@ impl<'a> EmojiPanel<'a> {
         if let Some(cell) = self.cells.get(i).filter(|_| !cfg!(test)) {
             copy_text_to_clipboard(&cell.text);
         }
+    }
+
+    /// Tells what moves where it is to go now.
+    fn aim(&mut self) {
+        let slid = self.slid();
+        let pill = self.active.and_then(|i| self.pill(i));
+        let aims = Aims {
+            pill: pill.map(|r| UiRect::new(r.x, r.y + slid, r.w, r.h)),
+            tab: self.button_now().map(|i| self.button_rect(i)),
+            ring: self.button.is_none(),
+            cross: !self.query.is_empty(),
+            name: self.name.is_some(),
+            tones: self.tones,
+            // With the skins open, they are all there is to point at.
+            pointed: self.pointed.map(|(spot, _)| spot),
+            pressed: self.pressed,
+        };
+        self.moves.aim(&aims);
+    }
+
+    /// Where the card comes from and goes to, in pixels from its top-left: the tip of its arrow.
+    fn tip(&self) -> [f32; 2] {
+        let (w, h) = self.card();
+        self.origin.map_or([w * 0.5, h * 0.5], |(_, arrow)| {
+            arrow.tip((w, h), self.scale)
+        })
     }
 
     // Names.
@@ -1007,12 +1124,21 @@ impl GlassPanelController for EmojiPanel<'_> {
     fn loose_part(&self) -> Option<UiRect> {
         // With the capsule's shadow.
         self.name_rect()
-            .or_else(|| Some(self.tones_rect()?.0.inflate(self.px(14.0))))
+            .or_else(|| Some(self.tones_drawn()?.at.inflate(self.px(14.0))))
     }
 
-    /// It is there at once, as macOS' is.
     fn morphs_open(&self) -> bool {
         true
+    }
+
+    fn without_gpu(&mut self) {
+        self.moves.calm = true;
+    }
+
+    fn on_open(&mut self, animated: bool, _card: (i32, i32)) {
+        self.moves.calm |= !animated;
+        let [x, y] = self.tip().map(|at| at / self.scale);
+        self.moves.open((x, y));
     }
 
     fn on_close(&mut self) -> Option<f32> {
@@ -1022,9 +1148,12 @@ impl GlassPanelController for EmojiPanel<'_> {
         }
         self.forget_pointer();
         self.tones = None;
-        if self.origin.is_none() || system_prefers_reduced_motion() {
+        self.pressed = None;
+        if self.origin.is_none() || self.moves.calm {
             return None;
         }
+        // From as far as it had come.
+        self.was = self.glass_shrink().map_or(1.0, |shrink| shrink.zoom);
         self.going = Some(0.0);
         Some(CLOSING)
     }
@@ -1034,26 +1163,53 @@ impl GlassPanelController for EmojiPanel<'_> {
     }
 
     fn glass_shrink(&self) -> Option<Shrink> {
-        let (_, arrow) = self.origin?;
-        let gone = mako_ui::motion::bezier(0.25, 0.1, 0.25, 1.0, self.going? / CLOSING);
-        Some(Shrink {
-            to: arrow.tip(self.card(), self.scale),
-            zoom: 1.0 - (1.0 - SMALLEST) * gone,
-            alpha: 1.0 - gone,
+        let to = self.tip();
+        let whole = Shrink {
+            to,
+            zoom: 1.0,
+            alpha: 1.0,
             stretch: [1.0; 2],
             drop: 0.0,
+        };
+        if let Some(gone) = self.gone() {
+            return Some(Shrink {
+                zoom: self.was * (1.0 - (1.0 - SMALLEST) * gone),
+                alpha: 1.0 - gone,
+                ..whole
+            });
+        }
+        // It pours out of the arrow, and widens as it does.
+        let ([long, wide], alpha) = self.moves.opened()?;
+        let zoom = long.min(wide);
+        let aside = matches!(
+            self.origin,
+            Some((_, Arrow { side: Side::Left | Side::Right, .. }))
+        );
+        let (across, down) = if aside { (long, wide) } else { (wide, long) };
+        Some(Shrink {
+            zoom,
+            alpha,
+            stretch: [across / zoom, down / zoom],
+            drop: (1.0 - wide).clamp(0.0, 1.0).powi(2),
+            ..whole
         })
     }
 
     fn wake_with(&mut self, wake: PanelWake) {
-        self.wake = Some(wake);
-        let scroll = self.scroll.target;
-        self.open_pictures();
-        self.scroll_at(scroll);
+        self.wake.store(wake.0, Ordering::Release);
     }
 
+    /// Those that were waited for come out; one off the card changes nothing on it.
     fn on_wake(&mut self) -> bool {
-        true
+        let before = self.missing.len();
+        for i in std::mem::take(&mut self.missing) {
+            if self.has_picture(i) {
+                self.moves.pop(i);
+            } else {
+                self.missing.push(i);
+            }
+        }
+        self.missing.len() < before || self.moves.tones_of.is_some()
     }
 
     fn alarm(&mut self) -> Option<u32> {
@@ -1091,29 +1247,50 @@ impl GlassPanelController for EmojiPanel<'_> {
             self.due = matches!(spot, Some(Spot::Cell(_) | Spot::Button(_))).then_some(Due::Name);
             self.alarm = self.due.map(|_| REST_MS);
         }
+        self.aim();
     }
 
     fn is_animating(&self) -> bool {
-        self.scroll.is_moving() || self.going.is_some_and(|gone| gone < CLOSING)
+        match self.going {
+            Some(gone) => gone < CLOSING,
+            None => self.scroll.is_moving() || self.moves.is_moving(),
+        }
     }
 
     fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
         if let Some(gone) = &mut self.going {
-            // The glass takes what is on it along.
+            // The glass takes what is on it along; only the one picked goes on by itself.
             *gone = (*gone + dt).min(CLOSING);
-            return ContentDirty::None;
+            return if self.picked_from.is_some() && !self.moves.calm {
+                ContentDirty::All
+            } else {
+                ContentDirty::None
+            };
         }
-        let before = self.scroll.value.round();
-        self.scroll.step(dt, 420.0, 1.0);
-        // The rest is less than a pixel.
-        if (self.scroll.value - self.scroll.target).abs() < 0.4 && self.scroll.velocity.abs() < 24.0
-        {
-            self.scroll = Spring::at(self.scroll.target);
+        let pill = |panel: &Self| {
+            let (r, _) = panel.moves.pill.now()?;
+            Some(UiRect::new(r.x, r.y - panel.slid(), r.w, r.h))
+        };
+        let (before, was) = (self.slid(), pill(self));
+        step_px(&mut self.scroll, dt, 420.0, 1.0);
+        let step = self.moves.step(dt);
+        // The group at the top may be another one now.
+        self.aim();
+        if step.all || self.slid() != before {
+            return ContentDirty::All;
         }
-        if self.scroll.value.round() == before {
-            ContentDirty::None
-        } else {
-            ContentDirty::All
+        let pills = [was, pill(self)].into_iter().flatten().filter(|_| step.pill);
+        let cells = step.cells.iter().filter_map(|&i| self.cell(i));
+        let changed = pills.chain(cells).map(|r| r.inflate(self.px(3.0)));
+        let dirty = changed.fold(ContentDirty::None, |dirty, r| {
+            dirty.merge(ContentDirty::Rect(r))
+        });
+        match dirty {
+            // Under the field and the buttons the rows melt away as a whole.
+            ContentDirty::Rect(r) if r.y < self.px(TOP) || r.bottom() > self.px(BOTTOM[0]) => {
+                ContentDirty::All
+            }
+            dirty => dirty,
         }
     }
 
@@ -1125,6 +1302,7 @@ impl GlassPanelController for EmojiPanel<'_> {
             self.scroll = scroll;
         }
         self.want_pictures();
+        self.aim();
         self.draw_all(c, hover);
     }
 
@@ -1213,9 +1391,15 @@ impl GlassPanelController for EmojiPanel<'_> {
         }
         let named = self.name.is_some();
         self.forget_pointer();
-        self.scroll_to(self.scroll.target - lines * self.px(WHEEL_LINE));
+        let to = self.scroll.target - lines * self.px(WHEEL_LINE);
+        self.scroll_to(to);
+        // At its end the page gives a little, and comes back.
+        if (self.scroll.value - self.scroll.target).abs() < self.px(24.0) {
+            self.moves.pull(to - self.scroll.target, self.scale);
+        }
+        self.aim();
         // The spring draws it; with none, this does.
-        named || !self.scroll.is_moving()
+        named || !self.is_animating()
     }
 
     fn on_navigate_history(&mut self, _delta: i32) -> PanelAction {

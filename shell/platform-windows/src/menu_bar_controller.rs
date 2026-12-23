@@ -356,6 +356,7 @@ pub enum TopBarModalJob {
         lang: Language,
         /// Google's 3D ones are wanted, once downloaded.
         wants_pack: bool,
+        animated: bool,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -485,7 +486,7 @@ impl TopBarModalJob {
                     },
                 )
             }
-            Self::Emojis { aim, monitor, theme, lang, wants_pack, dcomp_ctx, capture_source } => {
+            Self::Emojis { aim, monitor, theme, lang, wants_pack, animated, dcomp_ctx, capture_source } => {
                 let backdrop = GlassBackdropContext {
                     dcomp_ctx: dcomp_ctx.as_deref(),
                     capture_source: capture_source.as_ref(),
@@ -493,7 +494,7 @@ impl TopBarModalJob {
                     liquid_droplet: false,
                     dock_material: true,
                     hands_back_foreground: true,
-                    instant_open: false,
+                    instant_open: !animated,
                 };
                 run_emoji_picker(aim, monitor, &theme, lang, wants_pack, backdrop);
                 TopBarEffect::None
