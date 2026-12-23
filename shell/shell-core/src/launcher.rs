@@ -145,7 +145,8 @@ impl LauncherStyle {
         matches!(self, Self::Spotlight | Self::Tahoe)
     }
 
-    /// Whether its glass is calm, as a window's: what is behind it only gives it its colour.
+    /// Whether it is as calm as a window: a section's name opens the rest of it, its tabs are plain
+    /// signs, and a long file name keeps its ending.
     pub const fn is_calm(self) -> bool {
         !matches!(self, Self::Classic)
     }
@@ -169,8 +170,7 @@ pub struct LauncherPreferences {
     pub show_recent_files: bool,
     pub show_power: bool,
     pub size: LauncherSize,
-    /// Its glass is blurred as the Dock's, and more the more there is behind it: `blur` is not
-    /// used.
+    /// Its glass is blurred as macOS's Spotlight's is: `blur` is not used.
     pub blur_dynamic: bool,
     /// How much what is behind its glass is blurred, `0..=1`.
     pub blur: f32,
