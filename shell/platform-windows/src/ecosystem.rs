@@ -225,15 +225,7 @@ fn try_send_calendar_ipc(pipe: &str, msg: &CalendarMessage, attempts: usize) -> 
     for _ in 0..attempts {
         match send_calendar_message(pipe, msg) {
             Ok(()) => return true,
-            Err(IpcError::Io { source, .. })
-                if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
-            {
-                std::thread::sleep(Duration::from_millis(12));
-            }
-            Err(IpcError::Io { source, .. })
-                if source.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32)
-                    && is_calendar_app_running() =>
-            {
+            Err(error) if error.is_nobody() && is_calendar_app_running() => {
                 // `mako-calendar.exe` is starting up and hasn't bound its pipe yet.
                 std::thread::sleep(Duration::from_millis(25));
             }
