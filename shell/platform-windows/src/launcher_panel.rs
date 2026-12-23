@@ -259,6 +259,17 @@ enum Control {
     Part(Part),
 }
 
+/// The part of the panel a control is in. The arrows go through all there is of one that way before
+/// they leave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Page,
+    /// The side column.
+    Column,
+    /// The tabs, and what is beside them.
+    Bar,
+}
+
 /// What the power button splits into, from the left.
 const POWER_CHOICES: [Control; 3] = [
     Control::Choose(PowerAction::Sleep),
@@ -1339,10 +1350,30 @@ impl LauncherPanel {
         self.scroll_to(to);
     }
 
-    /// Moves the selection to the nearest thing that way (`dx`, `dy`: one of them 1 or -1).
+    fn area_of(&self, control: Control) -> Area {
+        match control {
+            Control::Part(_) => Area::Column,
+            Control::Tab(_) | Control::Pages | Control::Account | Control::Power => Area::Bar,
+            Control::Back if self.plan.style.floats() => Area::Bar,
+            _ => Area::Page,
+        }
+    }
+
+    /// Whether left and right move the selection. In a list of what was found they are the text's.
+    fn steps_aside(&self) -> bool {
+        self.query.is_empty()
+            || match self.active.filter(|_| self.by_keys) {
+                Some(Control::Result(at)) => at < self.found_tiles().1,
+                other => other.is_some(),
+            }
+    }
+
+    /// Moves the selection to the nearest thing that way (`dx`, `dy`: one of them 1 or -1): among the
+    /// cells it scrolls with, in the part of the panel it is in, or else in one that lies that way. From
+    /// a result, only to another.
     fn step(&mut self, dx: f32, dy: f32) {
         self.by_keys = true;
-        let controls = self.controls();
+        let mut controls = self.controls();
         let from = self
             .active
             .and_then(|active| controls.iter().find(|(c, _)| *c == active).copied());
@@ -1354,27 +1385,65 @@ impl LauncherPanel {
             self.show_active();
             return;
         };
-        let nearest = controls
-            .iter()
-            .filter(|(c, _)| *c != active)
-            .filter_map(|(c, r)| {
-                // How far it is past the edge one leaves by, and how far off the way there.
-                let off = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.0);
-                let (ahead, aside, drift) = if dx != 0.0 {
-                    let ahead = (r.cx() - from.cx()) * dx;
-                    let aside = off(from.y, from.bottom(), r.y, r.bottom());
-                    (ahead, aside, (r.cy() - from.cy()).abs())
-                } else {
-                    let ahead = (r.cy() - from.cy()) * dy;
-                    let aside = off(from.x, from.right(), r.x, r.right());
-                    (ahead, aside, (r.cx() - from.cx()).abs())
-                };
-                let there = ahead > 4.0 * self.scale && (dx == 0.0 || aside <= 0.0);
-                there.then_some((*c, ahead + aside * 3.0 + drift * 0.3))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((control, _)) = nearest {
-            self.point_at(Some(control));
+        if matches!(active, Control::Result(_)) {
+            controls.retain(|(c, _)| matches!(c, Control::Result(_)));
+        }
+        let (slack, sideways, sign) = (4.0 * self.scale, dx != 0.0, dx + dy);
+        // From where to where it is along the way, and across it.
+        let spans = |r: UiRect| {
+            let (across, down) = ([r.x, r.right()], [r.y, r.bottom()]);
+            if sideways { (across, down) } else { (down, across) }
+        };
+        let middle = |[a, b]: [f32; 2]| (a + b) * 0.5;
+        let past = |a: [f32; 2], b: [f32; 2]| {
+            if sign > 0.0 { b[0] >= a[1] - slack } else { b[1] <= a[0] + slack }
+        };
+        let (own_way, own_side) = spans(from);
+        // How far each is, one off the way there counting for more. `None`: it is not that way.
+        let far = |r: UiRect, anywhere: bool| {
+            let (way, side) = spans(r);
+            let ahead = (middle(way) - middle(own_way)) * sign;
+            let aside = (side[0] - own_side[1]).max(own_side[0] - side[1]);
+            let drift = (middle(side) - middle(own_side)).abs();
+            // Beside it is in the same row, and not only up against it.
+            let in_line = aside <= if sideways { -slack } else { 0.0 };
+            let there = in_line || anywhere || (!sideways && past(own_way, way));
+            (ahead > slack && there).then_some(ahead + aside.max(0.0) * 3.0 + drift * 0.3)
+        };
+        let nearest = |all: &mut dyn Iterator<Item = (Control, UiRect)>, anywhere: bool| {
+            all.filter_map(|(c, r)| Some((c, far(r, anywhere)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(c, _)| c)
+        };
+        let here = self.area_of(active);
+        let own = |c: Control| c != active && self.area_of(c) == here;
+        let rows = self.scrolls(active);
+        let mut row = controls.iter().copied().filter(|&(c, _)| rows && own(c) && self.scrolls(c));
+        let to = nearest(&mut row, false);
+        // From anywhere else there is only what is in sight, and as much of it as is.
+        let view = self.view_rect();
+        for (_, r) in controls.iter_mut().filter(|(c, _)| self.scrolls(*c)) {
+            let (top, end) = (r.y.max(view.y), r.bottom().min(view.bottom()));
+            (r.y, r.h) = (top, end - top);
+        }
+        controls.retain(|(_, r)| r.h > 0.0);
+        let to = to.or_else(|| nearest(&mut controls.iter().copied().filter(|at| own(at.0)), false)).or_else(|| {
+            let reach = |area: Area| {
+                let all = controls.iter().filter(|(c, _)| self.area_of(*c) == area);
+                all.map(|(_, r)| spans(*r).0).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+            };
+            let from = reach(here)?;
+            let [there, other] = match here {
+                Area::Page => [Area::Column, Area::Bar],
+                Area::Column => [Area::Page, Area::Bar],
+                Area::Bar => [Area::Page, Area::Column],
+            }
+            .map(|area| reach(area).is_some_and(|there| past(from, there)).then_some(area));
+            let lies_there = |c: Control| [there, other].contains(&Some(self.area_of(c)));
+            nearest(&mut controls.iter().copied().filter(|at| lies_there(at.0)), true)
+        });
+        if to.is_some() {
+            self.point_at(to);
             self.show_active();
         }
     }
@@ -1949,7 +2018,8 @@ impl LauncherPanel {
             // Those have glass of their own, which rises to the pointer.
             control if Self::of_split(Some(control)) => None,
             Control::Choose(_) | Control::AccountSettings => Some((r, self.plan.card_radius * s)),
-            Control::Tab(tab) if self.page == Page::Tab(tab) && !self.searching() => None,
+            // The drop is under the chosen one already; the keyboard is seen on it all the same.
+            Control::Tab(tab) if self.page == Page::Tab(tab) && !self.searching() && !self.by_keys => None,
             Control::Tab(_) => {
                 let within = |by: f32| (r.inflate(-by * s), r.h * 0.5 - by * s);
                 Some(match self.plan.style {
@@ -2637,6 +2707,7 @@ impl GlassPanelController for LauncherPanel {
         let mods = current_ui_modifiers();
         let view_h = self.view_rect().h;
         let typed = !self.query.is_empty();
+        let aside = self.steps_aside() && !(typed && (mods.shift || mods.ctrl));
         let scrolls = self.scroll_end() > 0.0;
         let level = match self.active.filter(|_| self.by_keys) {
             Some(Control::Part(Part::Level(level))) => Some(level),
@@ -2674,9 +2745,9 @@ impl GlassPanelController for LauncherPanel {
             if self.side.nudge(level, by) {
                 self.mark(self.side_card(LauncherCard::Levels));
             }
-        } else if vk == VK_LEFT.0 && !typed {
+        } else if vk == VK_LEFT.0 && aside {
             self.step(-1.0, 0.0);
-        } else if vk == VK_RIGHT.0 && !typed {
+        } else if vk == VK_RIGHT.0 && aside {
             self.step(1.0, 0.0);
         } else if vk == VK_TAB.0 {
             self.step_in_order(mods.shift);
