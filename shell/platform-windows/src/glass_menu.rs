@@ -29,20 +29,20 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
-    IDC_ARROW, IsWindow, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    GWLP_USERDATA, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
+    IDC_ARROW, IsWindow, LoadCursorW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
@@ -54,7 +54,7 @@ use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::logs::{self, Log};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
-use crate::msg_wait::{Pump, pump_for_frame};
+use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
 use mako_ui::sdf::GlyphCache;
@@ -71,6 +71,9 @@ pub enum GlassMenuOutcome {
     ScrubTo(TopBarItemId),
     NavigateHorizontal(i32),
     Dismissed,
+    /// Nothing was chosen, and the front went to another window while it was up: `Alt+Tab`, a
+    /// click elsewhere. One closed by a key gives the front to the window Windows picks next.
+    LostFront,
 }
 
 pub(crate) fn prewarm_shader() {
@@ -546,6 +549,7 @@ struct GlassMenuRuntime {
     morph_elapsed: f32,
     morph_settled: bool,
     closing: bool,
+    lost_front: bool,
     close_elapsed: f32,
     close_start_w: f32,
     close_start_h: f32,
@@ -2098,6 +2102,7 @@ fn build_menu_runtime(
         morph_elapsed: 0.0,
         morph_settled: false,
         closing: false,
+        lost_front: false,
         close_elapsed: 0.0,
         close_start_w: capsule_w as f32,
         close_start_h: capsule_h as f32,
@@ -2422,7 +2427,6 @@ fn show_glass_menu_impl(
         }
     };
 
-    let mut msg = MSG::default();
     let mut frame_slot = false;
     let mut child_frame_slot = false;
     let mut last_child_hwnd = HWND::default();
@@ -2700,32 +2704,31 @@ fn show_glass_menu_impl(
                 }
             }
         } else {
-            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if ret.0 <= 0 {
-                if msg.message == WM_QUIT {
+            // Not `GetMessageW`: another window coming forward is told by a sent message, which
+            // that answers without waking, and the menu would stand there closing.
+            let pumped = wait_and_pump(|msg| {
+                let handled_child = unsafe {
+                    let rt = &mut *rt_ptr;
+                    if let Some(child) = rt.active_submenu.as_mut()
+                        && msg.hwnd == child.hwnd
+                        && msg.message == WM_APP_LIVE_FRAME
+                    {
+                        child.backdrop_pending = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !handled_child {
                     unsafe {
-                        PostQuitMessage(msg.wParam.0 as i32);
+                        let _ = TranslateMessage(msg);
+                        DispatchMessageW(msg);
                     }
                 }
+                !done_flag.load(Ordering::Acquire)
+            });
+            if matches!(pumped, Pump::Quit | Pump::Stopped) {
                 break;
-            }
-            let handled_child = unsafe {
-                let rt = &mut *rt_ptr;
-                if let Some(child) = rt.active_submenu.as_mut()
-                    && msg.hwnd == child.hwnd
-                    && msg.message == WM_APP_LIVE_FRAME
-                {
-                    child.backdrop_pending = true;
-                    true
-                } else {
-                    false
-                }
-            };
-            if !handled_child {
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
             }
             // Start motion immediately, sync submenus, or repaint live crops with cached foreground.
             let runtime = unsafe { &mut *rt_ptr };
@@ -2757,6 +2760,8 @@ fn show_glass_menu_impl(
             GlassMenuOutcome::NavigateHorizontal(delta)
         } else if let Some(id) = reclaimed.selected_id {
             GlassMenuOutcome::Selected(id)
+        } else if reclaimed.lost_front {
+            GlassMenuOutcome::LostFront
         } else {
             GlassMenuOutcome::Dismissed
         };
@@ -3230,8 +3235,15 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             return LRESULT(0);
         }
+        // `Alt` closes it, as it does Windows' own menus: `Alt+Tab` never comes with it open. Held
+        // since before it opened, `Alt` only repeats.
+        WM_SYSKEYDOWN if alt_pressed(wparam.0, lparam.0) => {
+            rt.begin_close();
+            return LRESULT(0);
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                rt.lost_front = true;
                 rt.begin_close();
             }
             return LRESULT(0);
@@ -3245,6 +3257,12 @@ unsafe extern "system" fn glass_menu_wnd_proc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Whether a `WM_SYSKEYDOWN` is `Alt` going down, and not repeating.
+const fn alt_pressed(wparam: usize, lparam: isize) -> bool {
+    const WAS_DOWN: isize = 1 << 30;
+    wparam == VK_MENU.0 as usize && lparam & WAS_DOWN == 0
 }
 
 #[inline]
@@ -4184,6 +4202,15 @@ mod tests {
             "expected smooth 50% midpoint, got {mid}"
         );
         assert!(row_hover_blend(row_top, row_h, 54.0, half_h, 0.5) < 0.55);
+    }
+
+    #[test]
+    fn alt_closes_a_menu_and_held_since_before_does_not() {
+        const TAB: usize = 0x09;
+        let (menu, held) = (VK_MENU.0 as usize, 1 << 30);
+        assert!(alt_pressed(menu, 1 | 1 << 29));
+        assert!(!alt_pressed(menu, 1 | 1 << 29 | held));
+        assert!(!alt_pressed(TAB, 1 | 1 << 29));
     }
 
     #[test]

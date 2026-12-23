@@ -739,7 +739,7 @@ pub fn run_top_bar_item_session(
                         effect = execute_left_command(cmd, ctx);
                         break;
                     }
-                    GlassMenuOutcome::Dismissed => break,
+                    GlassMenuOutcome::Dismissed | GlassMenuOutcome::LostFront => break,
                 }
             }
             TopBarItemId::TrayPin(idx) => {
