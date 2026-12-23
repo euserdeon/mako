@@ -262,7 +262,7 @@ pub use glass_menu::{
     show_glass_context_menu, show_glass_menu, show_glass_menu_with_scrub,
 };
 #[cfg(windows)]
-pub use glass_panels::{PanelOutcome, show_stack_panel};
+pub use glass_panels::{PanelOutcome, prepare_emoji_picker, show_stack_panel};
 #[cfg(windows)]
 pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,

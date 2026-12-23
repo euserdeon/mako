@@ -13,8 +13,8 @@ use shell_core::{
 use super::*;
 use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::emoji::{
-    EmojiPictures, Face, OnScreen, Picture, chevron, group_marks, load_habits, official_name, pack,
-    save_habits,
+    EmojiPictures, Face, OnScreen, Picture, chevron, draw_ahead, group_marks, load_habits,
+    official_name, pack, save_habits,
 };
 use crate::tracker::spawn_open_settings_page;
 
@@ -47,6 +47,8 @@ const FACE: f32 = 30.0;
 const PICTURE: f32 = 36.0;
 /// The type of the characters that are no emoji.
 const SYMBOL: f32 = 25.0;
+/// How large the type of a button's character is.
+const MARK: f32 = 15.0;
 /// The scroll bar's track.
 const TRACK: [f32; 4] = [306.0, 58.0, 11.0, 344.0];
 const THUMB: f32 = 20.0;
@@ -267,7 +269,7 @@ impl<'a> EmojiPanel<'a> {
         insert: &'a dyn Fn(String),
     ) -> Self {
         let scale = scale.clamp(1.0, 2.5);
-        let mark = (20.0 * scale).round() as u32;
+        let mark = mark_side(scale);
         let mut panel = Self {
             lang,
             scale,
@@ -280,7 +282,7 @@ impl<'a> EmojiPanel<'a> {
             face,
             emojis: None,
             symbols: None,
-            marks: group_marks(mark, 15.0 * scale),
+            marks: group_marks(mark, MARK * scale),
             arrows: [false, true].map(|right| chevron(mark, right)),
             wake: Arc::default(),
             more: matches!(
@@ -343,9 +345,7 @@ impl<'a> EmojiPanel<'a> {
         } else {
             (44, 50, 64)
         };
-        let size =
-            |square: f32, size: f32| (self.px(square).round() as u32, self.px(size).round() as u32);
-        let (faces, symbols) = (size(PICTURE, FACE), size(PICTURE, SYMBOL));
+        let (faces, symbols) = (sizes(self.scale, FACE), sizes(self.scale, SYMBOL));
         let open = |face: Face, size: (u32, u32), ink: (u8, u8, u8)| {
             let wake = Arc::clone(&self.wake);
             EmojiPictures::new(face, size, ink, move || {
@@ -1514,6 +1514,45 @@ impl GlassPanelController for EmojiPanel<'_> {
     }
 }
 
+/// How large the square of a button's drawing is, in pixels.
+fn mark_side(scale: f32) -> u32 {
+    (20.0 * scale).round() as u32
+}
+
+/// How large the square of a picture is, and what is `size` points large in it, in pixels.
+fn sizes(scale: f32, size: f32) -> (u32, u32) {
+    let px = |points: f32| (points * scale).round() as u32;
+    (px(PICTURE), px(size))
+}
+
+fn face_wanted(wants_pack: bool) -> Face {
+    let pack = wants_pack.then(pack::font).flatten();
+    pack.map_or(Face::Windows, Face::File)
+}
+
+/// Draws what the picker opens with before it ever does, on a thread of its own and with what the
+/// PC has to spare: the first time takes as long as any other then. What was drawn once is in a
+/// file, so from the second start of Mako on there is next to nothing to do.
+pub fn prepare_emoji_picker(wants_pack: bool) {
+    /// Mako and the PC have just started: they have better things to do.
+    const AFTER: Duration = Duration::from_secs(12);
+    let _ = std::thread::Builder::new()
+        .name("mako-emoji-ahead".into())
+        .spawn(move || {
+            std::thread::sleep(AFTER);
+            let mut done = Vec::new();
+            for monitor in crate::all_monitors_metrics() {
+                let scale = monitor.metrics.dpi_scale.clamp(1.0, 2.5);
+                let size = sizes(scale, FACE);
+                if !done.contains(&size) {
+                    group_marks(mark_side(scale), MARK * scale);
+                    draw_ahead(face_wanted(wants_pack), size);
+                    done.push(size);
+                }
+            }
+        });
+}
+
 /// Shows the emojis with their arrow on `pointer`, or in the middle of the screen, until one is
 /// picked: `insert` has it as the card starts to go. Whether one was, or something else took over.
 pub(crate) fn show_emoji_picker(
@@ -1532,11 +1571,7 @@ pub(crate) fn show_emoji_picker(
     );
     let origin = pointer.map(|at| place(pointer_box(at, scale), monitor_rect, size, scale));
     let _open = OnScreen::now();
-    let face = if wants_pack {
-        pack::font().map_or(Face::Windows, Face::File)
-    } else {
-        Face::Windows
-    };
+    let face = face_wanted(wants_pack);
     let habits = load_habits();
     let left = *LEFT.lock().unwrap_or_else(PoisonError::into_inner);
     let inserted = std::cell::Cell::new(false);

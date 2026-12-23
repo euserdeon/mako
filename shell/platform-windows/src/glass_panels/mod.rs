@@ -367,6 +367,7 @@ pub use dialogs::{
     WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_confirm_dialog, show_force_quit_dialog,
     show_info_card_dialog, show_welcome_dialog,
 };
+pub use emoji::prepare_emoji_picker;
 pub(crate) use emoji::show_emoji_picker;
 pub use network::show_network_panel;
 pub use now_playing::show_now_playing_panel;

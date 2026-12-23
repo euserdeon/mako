@@ -64,7 +64,7 @@ mod windows_app {
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, emoji_aim, emoji_picker_open, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_folder_in_explorer, open_shell_target, pointer_monitor,
-        spawn_tell_settings, trace_dock_frame, tracing,
+        prepare_emoji_picker, spawn_tell_settings, trace_dock_frame, tracing,
         primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         restore_leftover_taskbar_state, run_probe_dwm_visual,
@@ -3514,6 +3514,7 @@ mod windows_app {
             let previous_dock = self.appearance.dock;
             let previous_buttons = self.appearance.window_buttons;
             let previous_shortcuts = shortcut_config(&self.appearance);
+            let previous_appearance = self.appearance;
             if self.appearance != appearance {
                 let spoken = |of: &Appearance| of.menu_bar.language.resolve(self.system_lang);
                 let language = spoken(&appearance);
@@ -3584,6 +3585,13 @@ mod windows_app {
                 let next_shortcuts = shortcut_config(&appearance);
                 if previous_shortcuts != next_shortcuts && main.smoke_test_ms.is_none() {
                     SystemShortcuts::sync(&mut main.system_shortcuts, window.hwnd(), next_shortcuts);
+                }
+                let emojis = |of: &Appearance| (of.defaults.emoji_win_dot, of.defaults.emoji_noto);
+                if appearance.defaults.emoji_win_dot
+                    && emojis(&previous_appearance) != emojis(&appearance)
+                    && main.smoke_test_ms.is_none()
+                {
+                    prepare_emoji_picker(appearance.defaults.emoji_noto);
                 }
                 if previous_dock.show_window_tiling != appearance.dock.show_window_tiling {
                     main.tiling_hotkeys = if appearance.dock.show_window_tiling {
@@ -6603,6 +6611,9 @@ mod windows_app {
                 .is_none()
                 .then(|| DesktopService::start(config_path.clone(), appearance)),
         };
+        if cli.smoke_test_ms.is_none() && appearance.defaults.emoji_win_dot {
+            prepare_emoji_picker(appearance.defaults.emoji_noto);
+        }
         let mut app = DockApp::new(
             &window,
             DockParts {
