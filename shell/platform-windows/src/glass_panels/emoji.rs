@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use shell_core::{
     EmojiGroup, EmojiHabits, SettingsPage, SkinTone, emoji_at, emoji_names, emoji_symbols, emojis,
@@ -257,6 +258,9 @@ pub(super) struct EmojiPanel<'a> {
     was: f32,
     moves: Moves,
     blur: Blur,
+    /// When it was asked for, and how long it took to have all it opens with.
+    asked_for: Instant,
+    made_in: Duration,
 }
 
 impl<'a> EmojiPanel<'a> {
@@ -268,6 +272,7 @@ impl<'a> EmojiPanel<'a> {
         left: Option<Left>,
         insert: &'a dyn Fn(String),
     ) -> Self {
+        let asked_for = Instant::now();
         let scale = scale.clamp(1.0, 2.5);
         let mark = mark_side(scale);
         let mut panel = Self {
@@ -314,6 +319,8 @@ impl<'a> EmojiPanel<'a> {
             was: 1.0,
             moves: Moves::new(system_prefers_reduced_motion() || cfg!(test)),
             blur: Blur::default(),
+            asked_for,
+            made_in: Duration::ZERO,
         };
         panel.open_pictures();
         // At first at the faces, with the recent ones over them.
@@ -322,6 +329,7 @@ impl<'a> EmojiPanel<'a> {
             down: 0.0,
         });
         panel.jump_to(left.kind, left.down * scale);
+        panel.made_in = asked_for.elapsed();
         panel
     }
 
@@ -1209,6 +1217,16 @@ impl GlassPanelController for EmojiPanel<'_> {
 
     fn wake_with(&mut self, wake: PanelWake) {
         self.wake.store(wake.0, Ordering::Release);
+    }
+
+    fn on_shown(&mut self) {
+        let ms = |took: Duration| took.as_secs_f32() * 1000.0;
+        crate::probe_dwm_visual::capture_log(&format!(
+            "emoji_picker: on screen in {:.1} ms, {:.1} of them its own; {} of what it shows still to come",
+            ms(self.asked_for.elapsed()),
+            ms(self.made_in),
+            self.missing.len()
+        ));
     }
 
     /// Those that were waited for come out; one off the card changes nothing on it.
