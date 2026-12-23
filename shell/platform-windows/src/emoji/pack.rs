@@ -233,6 +233,7 @@ pub fn finish_emoji_download() {
 /// Deletes the set from this PC. Whether it is gone.
 pub(crate) fn remove() -> bool {
     now().failed = false;
+    super::album::forget_pack();
     Pack::noto().is_none_or(|pack| pack.remove())
 }
 

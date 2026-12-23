@@ -1,6 +1,7 @@
-//! The pictures the picker shows, emojis and the characters that are none, drawn on threads of
-//! their own: those on screen first, and then all the others while nobody needs one, so that they
-//! are there before the page is. The panel never waits for one.
+//! The pictures the picker shows, emojis and the characters that are none, fetched on threads of
+//! their own from the `album`, or drawn when they are not in it yet: those on screen first, and then
+//! all the others while nobody needs one, so that they are there before the page is. The panel
+//! never waits for one, and no more of them are in memory than are about to be seen.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -12,16 +13,21 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
 };
 
-use super::marks;
+use super::album::{Album, Page, album};
 use super::pen::{EmojiPen, Face};
+use super::{emoji_picker_open, marks};
 
-/// With the picker closed no more of them are kept than have this many pixels, 16 MB: all of them
-/// but on a display of a high scale, where those last on screen are.
-const KEPT_PIXELS: usize = 4 << 20;
+/// With more pixels than this in memory, 4 MB, those far from the card are let go of: the album has
+/// them.
+const HELD_PIXELS: usize = 1 << 20;
+/// How long a font stays open with nothing to draw. It takes tens of megabytes.
+const REST: Duration = Duration::from_secs(1);
+/// After how many drawn ahead the font is opened anew: it remembers all it ever drew.
+const PEN_LASTS: usize = 256;
 /// How long is drawn before what is ready is shown: a frame.
 const BATCH: Duration = Duration::from_millis(16);
-/// How many draw Windows' own, whose shapes and gradients take about 8 ms each; those of a file are
-/// pictures already.
+/// How many draw Windows' own at most, whose shapes and gradients take about 8 ms each; those of a
+/// file are pictures already.
 const HANDS: usize = 4;
 /// The characters that are the buttons of `emoji_symbols()`, in its order.
 const SYMBOLS: [&str; 5] = ["№", "✍", "✻", "⌘", "♻"];
@@ -67,8 +73,11 @@ struct Shelf {
     pictures: Pictures,
     /// The next to draw is the last.
     wanted: Vec<String>,
-    /// To draw while none is wanted, the same way round. Nobody is told of these.
+    /// To have in the album while none is wanted, the same way round. Nobody is told of these.
     later: Vec<String>,
+    /// Which of `emojis()` the font shows, and whether it is still to be asked.
+    shows: Option<Arc<[bool]>>,
+    asks: bool,
     /// What was asked for last, drawn or not.
     near: Vec<String>,
     /// Those that are being drawn now: nobody else is to.
@@ -111,8 +120,10 @@ fn kept(face: &Face) -> MutexGuard<'static, Kept> {
 pub(crate) struct EmojiPictures {
     shared: Arc<Shared>,
     look: Look,
-    /// Which of `emojis()` the font shows.
-    shows: Arc<[bool]>,
+    /// Which of `emojis()` the font shows, once that is known.
+    shows: Option<Arc<[bool]>>,
+    /// Whether what is drawn is kept for the next time.
+    keeps: bool,
 }
 
 impl EmojiPictures {
@@ -124,17 +135,34 @@ impl EmojiPictures {
         ink: (u8, u8, u8),
         ready: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        let album = album(&face, side, size);
+        Self::with(album, face, (side, size), ink, ready)
+    }
+
+    fn with(
+        album: Option<Arc<Album>>,
+        face: Face,
+        (side, size): (u32, u32),
+        ink: (u8, u8, u8),
+        ready: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let look = Look {
             face,
             side,
             size,
             ink,
         };
+        // With an album the font is asked once, by those who draw: nobody waits for its answer.
+        let shows = known_to_show(&look.face)
+            .or_else(|| album.as_ref()?.shows())
+            .or_else(|| album.is_none().then(|| shown_by(&look)));
         let had = kept(&look.face).take().and_then(|had| look.takes(had));
         let shelf = Shelf {
             pictures: had.unwrap_or_default(),
             wanted: Vec::new(),
             later: Vec::new(),
+            asks: shows.is_none(),
+            shows: shows.clone(),
             near: Vec::new(),
             drawing: Vec::new(),
             told: Instant::now(),
@@ -145,18 +173,39 @@ impl EmojiPictures {
             asked: Condvar::new(),
         });
         let ready = Arc::new(ready);
-        for _ in 0..if look.face == Face::Windows { HANDS } else { 1 } {
-            let (theirs, about, ready) = (Arc::clone(&shared), look.clone(), Arc::clone(&ready));
+        for nth in 0..hands(&look.face) {
+            let (theirs, ready) = (Arc::clone(&shared), Arc::clone(&ready));
+            let (about, album) = (look.clone(), album.clone());
             let _ = std::thread::Builder::new()
                 .name("mako-emoji-pictures".into())
-                .spawn(move || with_com(|| draw_as_asked(&theirs, &about, &*ready)));
+                .spawn(move || {
+                    with_com(|| draw_as_asked(&theirs, Hand::new(about, album), nth == 0, &*ready));
+                });
         }
-        let shows = shown_by(&look);
         Self {
             shared,
             look,
             shows,
+            keeps: album.is_some(),
         }
+    }
+
+    /// Whether it has just become known that the font lacks some.
+    pub(crate) fn learn(&mut self) -> bool {
+        if self.shows.is_some() {
+            return false;
+        }
+        self.shows.clone_from(&self.shared.shelf().shows);
+        self.shows
+            .as_ref()
+            .is_some_and(|shows| shows.contains(&false))
+    }
+
+    /// As if the font had yet to be asked, and then answered with `shows`.
+    #[cfg(test)]
+    pub(crate) fn asks_again(&mut self, shows: Arc<[bool]>) {
+        self.shows = None;
+        self.shared.shelf().shows = Some(shows);
     }
 
     pub(crate) const fn side(&self) -> u32 {
@@ -165,8 +214,11 @@ impl EmojiPictures {
 
     /// Whether the font has the emoji at `at` of `emojis()`. A country with no flag in it is there
     /// all the same, by its letters: many apps have a flag for it. Symbols are no emojis: none is.
+    /// All are until the font was asked.
     pub(crate) fn shows(&self, at: usize) -> bool {
-        self.shows.get(at).copied().unwrap_or(false)
+        self.shows
+            .as_ref()
+            .is_none_or(|shows| shows.get(at).copied().unwrap_or(false))
     }
 
     pub(crate) fn get(&self, text: &str) -> Picture {
@@ -189,14 +241,21 @@ impl EmojiPictures {
             .filter(|text| !shelf.has(text))
             .cloned()
             .collect();
+        if shelf.pictures.len() * (self.look.side * self.look.side) as usize > HELD_PIXELS {
+            shelf.pictures.retain(|text, _| near.contains(text));
+        }
         shelf.near = near;
         if !shelf.wanted.is_empty() {
             self.shared.asked.notify_all();
         }
     }
 
-    /// These may come on screen some time, the first the soonest: drawn while none is wanted.
+    /// These may come on screen some time, the first the soonest: drawn while none is wanted, when
+    /// there is an album to keep them in.
     pub(crate) fn later(&self, texts: impl Iterator<Item = String>) {
+        if !self.keeps {
+            return;
+        }
         let mut later: Vec<String> = texts.collect();
         later.reverse();
         self.shared.shelf().later = later;
@@ -209,9 +268,7 @@ impl Drop for EmojiPictures {
         let mut shelf = self.shared.shelf();
         shelf.closed = true;
         let mut pictures = std::mem::take(&mut shelf.pictures);
-        if pictures.len() * (self.look.side * self.look.side) as usize > KEPT_PIXELS {
-            pictures.retain(|text, _| shelf.near.contains(text));
-        }
+        pictures.retain(|text, _| shelf.near.contains(text));
         self.shared.asked.notify_all();
         drop(shelf);
         *kept(&self.look.face) = Some((self.look.clone(), pictures));
@@ -261,58 +318,195 @@ pub(crate) fn group_marks(side: u32, size: f32) -> Marks {
     marks
 }
 
-fn draw_as_asked(shared: &Shared, look: &Look, ready: &dyn Fn()) {
-    // The font's file is open for as long as the pen is: closed, the picker lets go of it.
-    let pen = EmojiPen::new(&look.face, look.side, look.size as f32, look.ink).ok();
+/// How many draw what `face` has: no more than half of what the PC can do at once.
+fn hands(face: &Face) -> usize {
+    if *face != Face::Windows {
+        return 1;
+    }
+    let at_once = std::thread::available_parallelism().map_or(2, usize::from);
+    (at_once / 2).clamp(1, HANDS)
+}
+
+/// One who draws, with the font open only while there is something to draw.
+struct Hand {
+    look: Look,
+    album: Option<Arc<Album>>,
+    /// `None` within: the font could not be opened.
+    pen: Option<Option<EmojiPen>>,
+    drawn: usize,
+}
+
+impl Hand {
+    const fn new(look: Look, album: Option<Arc<Album>>) -> Self {
+        Self {
+            look,
+            album,
+            pen: None,
+            drawn: 0,
+        }
+    }
+
+    fn pen(&mut self) -> Option<&EmojiPen> {
+        let look = &self.look;
+        self.pen
+            .get_or_insert_with(|| {
+                EmojiPen::new(&look.face, look.side, look.size as f32, look.ink).ok()
+            })
+            .as_ref()
+    }
+
+    /// Whether the album has no `text` yet.
+    fn lacks(&self, text: &str) -> bool {
+        self.album.as_ref().is_some_and(|album| album.lacks(text))
+    }
+
+    /// `text`'s picture, from the album or drawn, and then it is in the album too.
+    fn picture(&mut self, text: &str) -> Option<Arc<[u32]>> {
+        let page = self.album.as_ref().map(|album| album.page(text));
+        if let Some(Page::Picture(picture)) = page {
+            return Some(picture);
+        }
+        let of_windows = self.look.face == Face::Windows;
+        self.drawn += 1;
+        let pen = self.pen()?;
+        let picture: Arc<[u32]> = pen.draw(text).ok()?.into();
+        if matches!(page, Some(Page::Empty)) {
+            let country = emoji_at(text).is_some_and(|(at, _)| emojis()[at].is_country());
+            // In the ink of the day, which the album knows nothing of.
+            let letters = country && (of_windows || !pen.has(text));
+            let album = self.album.as_ref()?;
+            if letters {
+                album.keep_letters(text);
+            } else {
+                album.keep(text, &picture);
+            }
+        }
+        Some(picture)
+    }
+
+    /// Has `text` in the album, for whoever wants it some time.
+    fn draw_ahead(&mut self, text: &str) -> Option<Arc<[u32]>> {
+        if self.drawn >= PEN_LASTS {
+            self.drawn = 0;
+            self.pen = None;
+        }
+        self.picture(text)
+    }
+
+    /// Asks the font which emojis it shows.
+    fn ask(&mut self) -> Option<Arc<[bool]>> {
+        let shows = all_shown(self.pen()?);
+        remember(&self.look.face, &shows);
+        if let Some(album) = &self.album {
+            album.keep_shows(&shows);
+        }
+        Some(shows)
+    }
+}
+
+fn hurry(hurries: bool) {
+    let how = if hurries {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_LOWEST
+    };
+    // SAFETY: This thread's own.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), how) };
+}
+
+enum Job {
+    Wanted(String),
+    Later(String),
+    Ask,
+    Rest,
+}
+
+/// Draws what is wanted until the picker closes. The `first` of those who do also asks the font
+/// what it shows, and draws ahead while none is wanted.
+fn draw_as_asked(shared: &Shared, mut hand: Hand, first: bool, ready: &dyn Fn()) {
     let mut hurries = true;
     loop {
-        let (next, wanted) = {
+        let job = {
             let mut shelf = shared.shelf();
-            let (next, wanted) = loop {
+            loop {
                 if shelf.closed {
                     return;
                 }
                 if let Some(text) = shelf.wanted.pop() {
-                    break (text, true);
+                    shelf.drawing.push(text.clone());
+                    break Job::Wanted(text);
                 }
-                if let Some(text) = shelf.later.pop() {
+                if first && std::mem::take(&mut shelf.asks) {
+                    break Job::Ask;
+                }
+                if first && let Some(text) = shelf.later.pop() {
                     if shelf.has(&text) {
                         continue;
                     }
-                    break (text, false);
+                    shelf.drawing.push(text.clone());
+                    break Job::Later(text);
                 }
-                shelf = shared
+                if hand.pen.is_none() {
+                    shelf = shared
+                        .asked
+                        .wait(shelf)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                let rested;
+                (shelf, rested) = shared
                     .asked
-                    .wait(shelf)
+                    .wait_timeout(shelf, REST)
                     .unwrap_or_else(PoisonError::into_inner);
-            };
-            shelf.drawing.push(next.clone());
-            (next, wanted)
+                if rested.timed_out() {
+                    break Job::Rest;
+                }
+            }
         };
+        let wanted = !matches!(job, Job::Later(_));
         if wanted != hurries {
             hurries = wanted;
-            let how = if hurries {
-                THREAD_PRIORITY_NORMAL
-            } else {
-                THREAD_PRIORITY_LOWEST
-            };
-            // SAFETY: This thread's own.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), how) };
+            hurry(hurries);
         }
-        let picture = pen
-            .as_ref()
-            .and_then(|pen| pen.draw(&next).ok())
-            .map(Arc::from);
+        let (text, picture) = match job {
+            Job::Rest => {
+                hand.pen = None;
+                continue;
+            }
+            Job::Ask => {
+                let shows = hand.ask();
+                shared.shelf().shows = shows;
+                ready();
+                continue;
+            }
+            Job::Wanted(text) => {
+                let picture = hand.picture(&text);
+                (text, Some(picture))
+            }
+            Job::Later(text) => {
+                let picture = hand.lacks(&text).then(|| hand.draw_ahead(&text));
+                (text, picture)
+            }
+        };
         let mut shelf = shared.shelf();
         if shelf.closed {
             return;
         }
+        shelf.drawing.retain(|of| *of != text);
         // It may have come on screen meanwhile.
-        let wanted = wanted || shelf.near.contains(&next);
-        shelf.drawing.retain(|text| *text != next);
-        shelf.pictures.insert(next, picture);
+        let near = shelf.near.contains(&text);
+        let Some(picture) = picture else {
+            if near && !shelf.has(&text) {
+                shelf.wanted.push(text);
+            }
+            continue;
+        };
+        if !wanted && !near {
+            continue;
+        }
+        shelf.pictures.insert(text, picture);
         // The last ones are always told of.
-        if wanted && (shelf.wanted.is_empty() || shelf.told.elapsed() >= BATCH) {
+        if shelf.wanted.is_empty() || shelf.told.elapsed() >= BATCH {
             shelf.told = Instant::now();
             drop(shelf);
             ready();
@@ -320,41 +514,71 @@ fn draw_as_asked(shared: &Shared, look: &Look, ready: &dyn Fn()) {
     }
 }
 
-/// Which emojis the font of `look` shows. Asked of it once.
-fn shown_by(look: &Look) -> Arc<[bool]> {
-    if look.face == Face::Symbols {
-        return Arc::default();
+/// Has all that `face` shows in its album before the picker ever opens, with what the PC has to
+/// spare. The picker does the same for itself while it is open.
+pub(crate) fn draw_ahead(face: Face, (side, size): (u32, u32)) {
+    let Some(album) = album(&face, side, size) else {
+        return;
+    };
+    let ink = (0, 0, 0);
+    let look = Look {
+        face,
+        side,
+        size,
+        ink,
+    };
+    with_com(|| {
+        let mut hand = Hand::new(look, Some(Arc::clone(&album)));
+        hurry(false);
+        let Some(shows) = album.shows().or_else(|| hand.ask()) else {
+            return;
+        };
+        for (emoji, _) in emojis().iter().zip(shows.iter()).filter(|(_, shown)| **shown) {
+            while emoji_picker_open() {
+                hand.pen = None;
+                std::thread::sleep(REST);
+            }
+            let text = emoji.text(SkinTone::Yellow);
+            if hand.lacks(&text) {
+                hand.draw_ahead(&text);
+            }
+        }
+    });
+}
+
+fn known_to_show(face: &Face) -> Option<Arc<[bool]>> {
+    if *face == Face::Symbols {
+        return Some(Arc::default());
     }
     let kept = SHOWS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, shows)) = kept.iter().find(|(face, _)| *face == look.face) {
-        return Arc::clone(shows);
-    }
-    drop(kept);
-    let mut shows: Arc<[bool]> = Arc::from(vec![false; emojis().len()]);
+    let of = kept.iter().find(|(of, _)| of == face);
+    of.map(|(_, shows)| Arc::clone(shows))
+}
+
+fn remember(face: &Face, shows: &Arc<[bool]>) {
+    let mut kept = SHOWS.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.retain(|(of, _)| of != face);
+    kept.push((face.clone(), Arc::clone(shows)));
+}
+
+fn all_shown(pen: &EmojiPen) -> Arc<[bool]> {
+    emojis()
+        .iter()
+        .map(|e| e.is_country() || pen.has(&e.text(SkinTone::Yellow)))
+        .collect()
+}
+
+/// Which emojis the font of `look` shows, asked of it here and now.
+fn shown_by(look: &Look) -> Arc<[bool]> {
     std::thread::scope(|scope| {
         let asked = scope.spawn(|| {
             let mut found = None;
-            with_com(|| {
-                found = EmojiPen::new(&look.face, 32, 32.0, look.ink)
-                    .ok()
-                    .map(|pen| {
-                        emojis()
-                            .iter()
-                            .map(|e| e.is_country() || pen.has(&e.text(SkinTone::Yellow)))
-                            .collect::<Arc<[bool]>>()
-                    });
-            });
+            with_com(|| found = Hand::new(look.clone(), None).ask());
             found
         });
-        if let Ok(Some(found)) = asked.join() {
-            shows = found;
-        }
-    });
-    SHOWS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((look.face.clone(), Arc::clone(&shows)));
-    shows
+        let shows = asked.join().ok().flatten();
+        shows.unwrap_or_else(|| vec![false; emojis().len()].into())
+    })
 }
 
 #[cfg(test)]
