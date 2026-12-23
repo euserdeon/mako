@@ -601,7 +601,6 @@ impl LauncherPanel {
     }
 
     fn draw_app(&mut self, c: &mut PanelCanvas<'_>, at: usize, cell: UiRect) {
-        let s = self.scale;
         let catalog = Arc::clone(&self.catalog);
         self.draw_app_as(c, (&catalog[at].target, &catalog[at].title), cell);
     }
@@ -803,18 +802,32 @@ impl LauncherPanel {
         });
     }
 
-    pub(super) fn draw_hint(&self, c: &mut PanelCanvas<'_>, after: &str, text: &str) {
+    /// Over a page: its name, unless the field has it, as it does by itself.
+    pub(super) fn draw_page_name(&self, c: &mut PanelCanvas<'_>, name: &str) {
+        if !self.plan.style.floats() {
+            self.draw_header(c, name, self.page_rect().y);
+        }
+    }
+
+    /// And after that name what can be done there, or in its place.
+    pub(super) fn draw_hint(&self, c: &mut PanelCanvas<'_>, name: &str, text: &str) {
         let s = self.scale;
         let page = self.page_rect();
-        let x = page.x + 4.0 * s + width(after, TITLE_FONT, s) + 10.0 * s;
+        let mut letters = text.chars();
+        let (x, first) = if self.plan.style.floats() {
+            (page.x, letters.next().map(char::to_uppercase))
+        } else {
+            (page.x + 4.0 * s + width(name, TITLE_FONT, s) + 10.0 * s, None)
+        };
+        let text: String = first.into_iter().flatten().chain(letters).collect();
         let r = UiRect::new(x, page.y + s, page.right() - x, 26.0 * s);
-        write(c, text, r, (false, 12.5), TextAlign::Left, c.text_rgb(), QUIET);
+        write(c, &text, r, (false, 12.5), TextAlign::Left, c.text_rgb(), QUIET);
     }
 
     fn draw_clips(&mut self, c: &mut PanelCanvas<'_>) {
         let t = ui_strings(self.lang);
         let name = LauncherTab::Clipboard.label(settings_strings(self.lang));
-        self.draw_header(c, name, self.page_rect().y);
+        self.draw_page_name(c, name);
         if self.clips.is_empty() {
             let text = if self.keeps_clips {
                 t.launcher_clipboard_empty
@@ -1042,8 +1055,11 @@ impl LauncherPanel {
     pub(super) fn text_rect(&self) -> UiRect {
         let s = self.scale;
         let (f, look) = (self.field_rect(), FieldLook::of(self.plan.style));
-        let first = self.plan.tabs.first().filter(|_| self.plan.style.floats());
-        let end = first.map_or(f.right(), |&(_, tab)| self.tab_rect(tab).x) - look.end * s;
+        let end = match (self.plan.style.floats(), self.plan.tabs.first()) {
+            (true, _) if !self.on_bar() => self.page_buttons()[1].x,
+            (true, Some(&(_, tab))) => self.tab_rect(tab).x,
+            _ => f.right(),
+        } - look.end * s;
         let x = f.x + look.text_x * s;
         UiRect::new(x, f.y, end - x, f.h)
     }
@@ -1069,46 +1085,70 @@ impl LauncherPanel {
         let field = self.field_rect();
         let look = FieldLook::of(self.plan.style);
         let font = look.font;
-        draw_search_icon(
-            c.buf,
-            c.w,
-            c.h,
-            c.ox + field.x + look.icon_x * s,
-            c.oy + field.cy(),
-            s * look.icon,
-            ink,
-            0.78 * c.ink,
-            0.0,
-        );
+        let alone = self.plan.style.floats();
+        let inks = Inks::of(c);
+        let (sign, hint_ink) = if alone { (inks.quiet, inks.quiet) } else { (0.78, 0.56) };
+        // On a page by itself it says which, there and in the field.
+        let shown = match self.page {
+            Page::Tab(tab) if alone && !self.on_bar() => Some(tab),
+            _ => None,
+        };
+        if let Some(tab) = shown {
+            let side = (ALONE_SIGN * s).round() as u32;
+            let [back, more] = self.page_buttons();
+            c.draw_mask(&tab_icons::tab(tab, false, side), side, back.cx(), back.cy(), ink, sign);
+            if self.choice.tabs.len() > 1 {
+                c.draw_mask(&tab_icons::more(side), side, more.cx(), more.cy(), ink, sign);
+            }
+        } else {
+            draw_search_icon(
+                c.buf,
+                c.w,
+                c.h,
+                c.ox + field.x + look.icon_x * s,
+                c.oy + field.cy(),
+                s * look.icon,
+                ink,
+                sign * c.ink,
+                0.0,
+            );
+        }
         let text = self.text_rect();
         let slid = self.query_slid();
         c.clipped(text.inflate(2.0 * s), |c| {
             if self.query.is_empty() {
                 let hint = match self.active {
                     // By itself it has no room under its bar for the name of what is pointed at.
-                    Some(Control::Tab(tab)) if self.plan.style.floats() => {
-                        tab.label(settings_strings(self.lang))
-                    }
-                    _ => ui_strings(self.lang).launcher_search,
+                    Some(Control::Tab(tab)) if alone => tab.label(settings_strings(self.lang)),
+                    _ => match shown {
+                        Some(tab) => tab.label(settings_strings(self.lang)),
+                        None => ui_strings(self.lang).launcher_search,
+                    },
                 };
-                let r = UiRect::new(text.x + 4.0 * s, text.y, text.w - 4.0 * s, text.h);
-                write(c, hint, r, font, TextAlign::Left, ink, 0.56);
+                let after = if alone { 1.0 } else { 4.0 } * s;
+                let r = UiRect::new(text.x + after, text.y, text.w - after, text.h);
+                write(c, hint, r, font, TextAlign::Left, ink, hint_ink);
             }
             if let Some((from, to)) = self.query.selection() {
                 let (x0, x1) = (self.width_to(from), self.width_to(to));
                 let y = text.cy() - look.mark * 0.5 * s;
                 let r = UiRect::new(text.x + x0 - slid, y, x1 - x0, look.mark * s);
-                c.fill_rounded_rect(r, 5.0 * s, c.accent_rgb(), 0.32);
+                let (round, strong) = if alone && c.dark { (0.0, 0.70) } else { (5.0, 0.32) };
+                c.fill_rounded_rect(r, round * s, c.accent_rgb(), strong);
             }
             let r = UiRect::new(text.x - slid, text.y, text.w + slid, text.h);
             write(c, self.query.text(), r, font, TextAlign::Left, ink, 0.98);
             let caret = text.x + self.width_to(self.query.cursor()) - slid;
             let r = UiRect::new(caret, text.cy() - look.caret * 0.5 * s, 1.8 * s, look.caret * s);
             let accent = c.accent_rgb();
-            let rgb = if c.dark { mix_rgb(accent, WHITE, 0.45) } else { accent };
+            let rgb = match c.dark {
+                _ if alone => ink,
+                true => mix_rgb(accent, WHITE, 0.45),
+                false => accent,
+            };
             c.fill_rounded_rect(r, 1.0 * s, rgb, 0.95);
         });
-        if self.plan.style.floats() {
+        if alone {
             // What it opens is under a line.
             let (pane, thin) = (self.pane(), s.max(1.0));
             let room = pane.w - 2.0 * ALONE_INSET * s;

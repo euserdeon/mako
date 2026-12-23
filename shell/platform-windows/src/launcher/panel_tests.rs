@@ -262,7 +262,9 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
             let mut panel = panel_for(&opening, side);
             panel.side.play(side::playing(None));
             let mut pages: Vec<Page> = panel.choice.tabs.iter().copied().map(Page::Tab).collect();
-            if !panel.plan.style.floats() {
+            if panel.plan.style.floats() {
+                pages.push(Page::Tab(LauncherTab::Home));
+            } else {
                 pages.extend([Page::Account, Page::Confirm(PowerAction::Restart)]);
             }
             for (page, split) in pages.into_iter().flat_map(|page| [(page, false), (page, true)]) {
@@ -276,7 +278,7 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
                 controls.retain(|&(control, r)| {
                     !panel.scrolls(control) || r.bottom() <= view.bottom() + 0.5
                 });
-                // The tabs of one by itself are in the field, past its text.
+                // What the bar of one by itself has is in the field, beside its text.
                 let alone = panel.plan.style.floats();
                 let field = if alone { panel.text_rect() } else { panel.px(panel.plan.field) };
                 let at = format!("{page:?} {split} on {display:?} at {scale} {side:?} {preferences:?}");

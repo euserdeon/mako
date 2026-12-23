@@ -106,7 +106,7 @@ impl LauncherPanel {
     pub(super) fn draw_actions(&mut self, c: &mut PanelCanvas<'_>) {
         let t = ui_strings(self.lang);
         let name = LauncherTab::Actions.label(settings_strings(self.lang));
-        self.draw_header(c, name, self.page_rect().y);
+        self.draw_page_name(c, name);
         self.draw_hint(c, name, t.launcher_actions_hint);
         let view = self.view_rect();
         c.clipped(view, |c| {

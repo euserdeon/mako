@@ -23,8 +23,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - *Classic:* the search on top, the tabs, the account and the power button along the bottom.
   - *Toolbar:* all of it in one row, as in a window's toolbar, and nothing along the bottom.
   - *Sidebar:* the tabs in a glass sidebar, with the account and the power button at its foot.
-  - *Spotlight:* a search bar in the middle of the display that grows with what it finds, and opens the apps, the files, the actions and the clipboard from its end (`Ctrl+1` to `Ctrl+4`).
-  - *Tahoe:* the same panel, opened on the apps as macOS Tahoe's Apps is, measured on one: the ones used most, then all of them by name, seven to a row.
+  - *Spotlight:* a search bar in the middle of the display that grows with what it finds. With the pointer on it, it has the apps, the files, the actions and the clipboard at its end (`Ctrl+1` to `Ctrl+4`).
+  - *Tahoe:* the same panel, opened on the apps as macOS Tahoe's Apps is, measured on one: the ones used most, then all of them by name, seven to a row. What is looked for there is found as icons, before all else.
+  - On a page of those two the bar has the page's sign, which leads back to the bar, its name, and `…` with the other pages. A category is let go of by choosing it again.
   - The tabs have new icons in every style, thin as Safari's and filled while theirs is the page shown: a notebook with the Dock on its screen, a large icon beside two small ones, a picture before a sheet, a pointer that clicks and a paper clip. The power sign is as thin.
   - All but the classic one have the glass of macOS Tahoe's Spotlight, measured on one over a chart of colours: what is behind is seen through it, its colours stronger, with a fine line of light along its edge and a short shadow, and what is written on it is in the glass's own colour.
   - In those a section's name opens the rest of it, a long file name keeps its ending, and a folder with no pictures in it is shown as a folder.

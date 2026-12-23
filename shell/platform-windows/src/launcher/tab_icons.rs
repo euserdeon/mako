@@ -17,6 +17,8 @@ enum Icon {
     Tab(LauncherTab, bool),
     /// The power button's, as far (in hundredths) as it has turned into the cross that closes it.
     Power(u8),
+    /// Three dots in a ring: what else there is.
+    More,
 }
 
 /// The side of the square each is drawn in, in its own points; what it inks is about 19 of them.
@@ -43,6 +45,11 @@ pub(super) fn power(turned: f32, side: u32) -> Mask {
     mask(Icon::Power((turned.clamp(0.0, 1.0) * 100.0).round() as u8), side)
 }
 
+/// The sign of the button that opens a menu of what else there is.
+pub(super) fn more(side: u32) -> Mask {
+    mask(Icon::More, side)
+}
+
 fn mask(icon: Icon, side: u32) -> Mask {
     MASKS.with(|masks| {
         let mut masks = masks.borrow_mut();
@@ -62,6 +69,7 @@ fn rasterize(icon: Icon, side: u32) -> Vec<u8> {
             let d = match icon {
                 Icon::Tab(tab, chosen) => pen.tab(tab, chosen, at(x), at(y)),
                 Icon::Power(turned) => pen.power(f32::from(turned) * 0.01, at(x), at(y)),
+                Icon::More => pen.more(at(x), at(y)),
             };
             out.push(((0.5 - d * pen.scale).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
@@ -118,6 +126,12 @@ impl Pen {
     /// `shape` with `inside` drawn on it, and cut out of it while it is `chosen`.
     fn with(&self, shape: f32, inside: f32, chosen: bool) -> f32 {
         if chosen { shape.max(-inside) } else { self.body(shape, false).min(inside) }
+    }
+
+    fn more(&self, x: f32, y: f32) -> f32 {
+        let (x, y) = (x - MIDDLE, y - MIDDLE);
+        let ring = self.body(circle(x, y, 8.4), false);
+        [-3.4, 0.0, 3.4].into_iter().fold(ring, |d, at| d.min(circle(x - at, y, 1.2)))
     }
 
     fn tab(&self, tab: LauncherTab, chosen: bool, x: f32, y: f32) -> f32 {

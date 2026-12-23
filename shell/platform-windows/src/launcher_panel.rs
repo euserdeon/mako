@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use shell_core::i18n::{finder_strings, with_language};
+use shell_core::i18n::{finder_strings, settings_strings, with_language};
 use shell_core::{
     AppKind, ControlCenterState, DockThemeMode, IconBitmap, Language, LauncherCard,
     LauncherPreferences, LauncherStyle, LauncherTab, ScreenRect, SpotlightAction, SpotlightEntry, SpotlightItem,
@@ -78,7 +78,10 @@ mod tiles;
 use deeds::Deed;
 use files::{FileKind, FileLook, FileReader};
 use paint::{Baked, width};
-use plan::{ALONE_BAR_H, Choice, Grid, Plan, SIDE_CORNER, SIDE_ROW_CORNER, dock_below, place};
+use plan::{
+    ALONE_BACK_X, ALONE_BAR_H, ALONE_BUTTON, ALONE_FOUND_INSET, ALONE_MORE_X, Choice, Grid, Plan,
+    SIDE_CORNER, SIDE_ROW_CORNER, dock_below, place,
+};
 use side::{Part, Side};
 use split::{Drops, Split};
 
@@ -202,6 +205,8 @@ const LAUNCHER_CTX_OPEN_IN_FINDER: u32 = 2;
 const LAUNCHER_CTX_COPY_PATH: u32 = 3;
 const LAUNCHER_CTX_REVEAL_EXPLORER: u32 = 4;
 const LAUNCHER_CTX_COPY_TEXT: u32 = 5;
+/// The first of the pages, in the order of the tabs.
+const LAUNCHER_CTX_PAGE: u32 = 20;
 
 enum LauncherContextTarget {
     Item {
@@ -211,6 +216,7 @@ enum LauncherContextTarget {
     Clip {
         text: String,
     },
+    Pages,
 }
 
 fn looks_like_fs_path(target: &str) -> bool {
@@ -248,6 +254,8 @@ enum Control {
     Cancel,
     Confirm,
     Tab(LauncherTab),
+    /// The menu of the other pages, where the tabs are not shown.
+    Pages,
     Account,
     AccountSettings,
     Power,
@@ -681,12 +689,24 @@ impl LauncherPanel {
     /// How large the glass of a launcher by itself is to be with what it shows, in DIPs.
     fn wants(&self) -> [f32; 2] {
         let plan = &self.plan;
-        let grows = plan.style == LauncherStyle::Spotlight;
-        match self.page {
-            _ if grows && self.searching() => plan.with_results(self.results.len()),
-            Page::Tab(LauncherTab::Home) if grows => plan.as_bar(),
+        match (self.on_bar(), self.searching()) {
+            (true, true) => plan.with_results(self.results.len()),
+            (true, false) => plan.as_bar(),
             _ => [plan.w, plan.h],
         }
+    }
+
+    /// Whether it is a launcher by itself with no page open: the bar, and what it finds.
+    fn on_bar(&self) -> bool {
+        self.plan.style.floats() && self.page == Page::Tab(LauncherTab::Home)
+    }
+
+    /// The two buttons of the bar by itself while a page is open: back to the bar, and the other pages.
+    fn page_buttons(&self) -> [UiRect; 2] {
+        let (s, f) = (self.scale, self.field_rect());
+        let side = ALONE_BUTTON * s;
+        [f.x + ALONE_BACK_X * s, f.right() - ALONE_MORE_X * s]
+            .map(|x| UiRect::new(x - side * 0.5, f.cy() - side * 0.5, side, side))
     }
 
     /// Has it grow, or shrink, to that.
@@ -889,12 +909,14 @@ impl LauncherPanel {
                 Page::Tab(_) => {}
             }
         }
-        all.extend(
-            self.plan
-                .tabs
-                .iter()
-                .map(|&(tab, r)| (Control::Tab(tab), self.tab_rect(r))),
-        );
+        if self.plan.style.floats() && !self.on_bar() {
+            let [back, more] = self.page_buttons();
+            all.push((Control::Back, back));
+            all.extend((self.choice.tabs.len() > 1).then_some((Control::Pages, more)));
+        } else if !(self.on_bar() && self.searching()) {
+            let tabs = self.plan.tabs.iter();
+            all.extend(tabs.map(|&(tab, r)| (Control::Tab(tab), self.tab_rect(r))));
+        }
         // Split, the power button has its drops where the account is.
         match self.plan.power.map(|r| self.px(r)) {
             Some(whole) if self.split.is_open() => {
@@ -1443,6 +1465,8 @@ impl LauncherPanel {
 
     fn activate(&mut self, control: Control) -> PanelAction {
         match control {
+            Control::Back if self.plan.style.floats() => self.go(Page::Tab(LauncherTab::Home)),
+            Control::Pages => self.pages_menu(),
             Control::Back | Control::Cancel => self.back(false).unwrap_or(PanelAction::None),
             Control::More(tab) | Control::Tab(tab) => self.go(Page::Tab(tab)),
             Control::Chip(at) => self.choose_chip(at),
@@ -1495,6 +1519,24 @@ impl LauncherPanel {
             },
             Control::Part(part) => self.side.press(part),
         }
+    }
+
+    /// The pages there are, the one open marked.
+    fn pages_menu(&mut self) -> PanelAction {
+        let words = settings_strings(self.lang);
+        let row = |(at, &tab): (usize, &LauncherTab)| GlassMenuEntry::Item {
+            id: LAUNCHER_CTX_PAGE + at as u32,
+            label: tab.label(words).to_string(),
+            icon: GlassMenuIcon::None,
+            shortcut_text: None,
+            checked: self.page == Page::Tab(tab),
+            destructive: false,
+            enabled: true,
+        };
+        let entries = self.choice.tabs.iter().enumerate().map(row).collect();
+        let [_, button] = self.page_buttons();
+        self.context_target = Some(LauncherContextTarget::Pages);
+        PanelAction::ContextMenu { x: button.x, y: button.bottom(), entries }
     }
 
     // ---- Pictures ------------------------------------------------------------------------
@@ -1767,7 +1809,8 @@ impl LauncherPanel {
     /// itself has it now.
     fn chosen_tab(&self) -> Option<UiRect> {
         let shown = self.page;
-        let tabs = self.plan.tabs.iter();
+        // By itself it shows them only while none of them is open.
+        let tabs = self.plan.tabs.iter().filter(|_| !self.plan.style.floats());
         let mut chosen = tabs.filter(|&&(tab, _)| !self.searching() && shown == Page::Tab(tab));
         chosen.next().map(|&(_, r)| self.px(r))
     }
@@ -2505,6 +2548,13 @@ impl GlassPanelController for LauncherPanel {
             return PanelAction::None;
         };
         match (target, id) {
+            (LauncherContextTarget::Pages, id) => {
+                let at = id.checked_sub(LAUNCHER_CTX_PAGE).map(|at| at as usize);
+                match at.and_then(|at| self.choice.tabs.get(at)).copied() {
+                    Some(tab) if self.page != Page::Tab(tab) || self.searching() => self.go(Page::Tab(tab)),
+                    _ => PanelAction::None,
+                }
+            }
             (LauncherContextTarget::Item { control, .. }, LAUNCHER_CTX_OPEN) => {
                 self.activate(control)
             }

@@ -99,7 +99,12 @@ const ALONE_TAB: f32 = 36.0;
 const ALONE_TAB_GAP: f32 = 4.0;
 const ALONE_TABS_END: f32 = 12.0;
 /// Around what is found.
-const ALONE_FOUND_INSET: f32 = 10.0;
+pub(super) const ALONE_FOUND_INSET: f32 = 10.0;
+/// On a page: the button at the bar's start, which leads back to the bar, and the one at its end, with
+/// the other pages: their side, and how far in from the panel's edge their middles are.
+pub(super) const ALONE_BUTTON: f32 = 34.0;
+pub(super) const ALONE_BACK_X: f32 = 32.5;
+pub(super) const ALONE_MORE_X: f32 = 30.5;
 
 /// Kept free above the panel, for the top bar, and beside it.
 const TOP_MARGIN: f32 = 44.0;

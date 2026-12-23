@@ -111,6 +111,92 @@ fn spotlight_is_a_bar_that_grows_with_what_it_shows() {
     assert!(closes(p.on_key(VK_ESCAPE.0)));
 }
 
+/// On a page the bar has a way back and a menu of the pages, and no tabs, as the Mac's has.
+#[test]
+fn by_itself_a_page_has_a_way_back_and_a_menu_of_the_others() {
+    for style in [LauncherStyle::Spotlight, LauncherStyle::Tahoe] {
+        let mut p = styled(style);
+        p.go(Page::Tab(LauncherTab::Apps));
+        settle(&mut p);
+        assert!(p.controls().iter().all(|(control, _)| !matches!(control, Control::Tab(_))));
+        assert_eq!(p.face().drop.alpha, 0.0, "no tab to lie on");
+        let PanelAction::ContextMenu { x, y, entries } = click(&mut p, Control::Pages) else {
+            panic!("it opens a menu");
+        };
+        assert!(p.pane().contains(x, y));
+        let marked = entries.iter().map(|entry| match entry {
+            GlassMenuEntry::Item { checked, enabled: true, .. } => *checked,
+            _ => panic!("only pages"),
+        });
+        assert_eq!(marked.collect::<Vec<_>>(), [true, false, false, false]);
+        p.on_context_menu(LAUNCHER_CTX_PAGE + 1);
+        assert_eq!(p.page, Page::Tab(p.choice.tabs[1]));
+        settle(&mut p);
+        // Picking what is open already, or nothing that is there, changes nothing.
+        for id in [LAUNCHER_CTX_PAGE + 1, LAUNCHER_CTX_PAGE + 9, LAUNCHER_CTX_OPEN] {
+            click(&mut p, Control::Pages);
+            assert!(matches!(p.on_context_menu(id), PanelAction::None));
+        }
+        assert_eq!(p.page, Page::Tab(p.choice.tabs[1]));
+        // The way back leads to the bar, whatever is typed there.
+        type_in(&mut p, "st");
+        click(&mut p, Control::Back);
+        settle(&mut p);
+        assert!(p.on_bar() && !p.searching() && p.query.is_empty());
+        assert_eq!((p.pane().w, p.pane().h), (ALONE_W, ALONE_BAR_H));
+        assert!(closes(p.on_key(VK_ESCAPE.0)));
+    }
+}
+
+/// The bar is only a field until the pointer is on it, or the keyboard on a tab.
+#[test]
+fn the_bars_tabs_come_with_the_pointer() {
+    let mut p = styled(LauncherStyle::Spotlight);
+    assert_eq!(p.tabs_in.value, 0.0);
+    let pane = p.pane();
+    p.on_hover(Some((pane.x + 90.0, pane.cy())));
+    assert!(p.is_animating());
+    settle(&mut p);
+    assert_eq!(p.tabs_in.value, 1.0);
+    p.on_hover(Some((pane.cx(), pane.bottom() + 60.0)));
+    settle(&mut p);
+    assert_eq!(p.tabs_in.value, 0.0, "beside it is not on it");
+    p.on_key(VK_TAB.0);
+    settle(&mut p);
+    assert!(matches!(p.active, Some(Control::Tab(_))) && p.tabs_in.value == 1.0);
+    type_in(&mut p, "st");
+    settle(&mut p);
+    assert_eq!(p.tabs_in.value, 0.0, "the results have the room");
+    assert!(p.controls().iter().all(|(control, _)| !matches!(control, Control::Tab(_))));
+}
+
+/// Looked for among the apps, apps are found as they are shown there; elsewhere in a list.
+#[test]
+fn apps_looked_for_among_them_are_shown_as_there() {
+    let mut p = styled(LauncherStyle::Tahoe);
+    let (grid, _) = p.cells().unwrap();
+    let column = p.px(grid.cell(1)).x;
+    type_in(&mut p, "s");
+    settle(&mut p);
+    let (_, tiles) = p.found_tiles();
+    assert!(tiles > 1 && p.results.len() > tiles, "{tiles} of {}", p.results.len());
+    let own = |entry: &SpotlightEntry| entry.kind == SpotlightItemKind::App;
+    assert!(p.results[..tiles].iter().all(own) && !p.results[tiles..].iter().any(own));
+    let (first, second) = (p.result_rect(0), p.result_rect(1));
+    assert!(first.y == second.y && second.x == column, "in the columns of the page");
+    let (tile, row) = (p.result_rect(tiles - 1), p.result_rect(tiles));
+    assert!(row.y >= tile.bottom() - 0.01 && row.w > 4.0 * tile.w);
+    assert!(p.result_rect(p.results.len() - 1).bottom() <= p.pane().bottom());
+    // The first is marked, around its picture; the arrows go along them and down to the list.
+    let (mark, _) = p.lens_target().unwrap();
+    assert!(mark.w < first.w && mark.cx() == first.cx() && mark.w == mark.h);
+    p.on_key(VK_DOWN.0);
+    assert!(matches!(p.active, Some(Control::Result(at)) if at > 0));
+    p.go(Page::Tab(LauncherTab::Files));
+    type_in(&mut p, "s");
+    assert_eq!(p.found_tiles().1, 0);
+}
+
 #[test]
 fn a_click_beside_the_bar_closes_it() {
     let mut p = styled(LauncherStyle::Spotlight);
