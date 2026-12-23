@@ -6,7 +6,9 @@ use mako_chrome::{
 use mako_ui::geom::RectF;
 use mako_ui::widgets::chrome::NavButton;
 use mako_ui::widgets::toolbar::ToolbarMetrics;
-use notes_core::{DateBucket, FolderId, NoteId, SidebarSelection, SystemView};
+use notes_core::{
+    DateBucket, FolderId, NoteId, SearchQuickFilter, SidebarSelection, SystemView, ViewMode,
+};
 
 pub(super) const SIDEBAR_MIN_DIP: f32 = 180.0;
 pub(super) const SIDEBAR_MAX_DIP: f32 = 360.0;
@@ -60,14 +62,22 @@ pub(super) enum Hit {
     LinkApply,
     LinkRemove,
     LinkCancel,
+    EmptyTrash,
+    QuickFilterChip(SearchQuickFilter),
+    FolderChevron(FolderId),
 }
 
-/// Sidebar row geometry with label, optional count, and active flag.
+/// Sidebar row geometry with label, optional count, depth, and active flag.
 #[derive(Debug, Clone)]
 pub(super) struct SidebarRowLayout {
     pub selection: SidebarSelection,
     pub label: String,
     pub count: usize,
+    #[allow(dead_code)]
+    pub depth: u8,
+    pub has_children: bool,
+    pub collapsed: bool,
+    pub chevron_rect: Option<RectF>,
     pub rect: RectF,
     pub active: bool,
 }
@@ -111,7 +121,10 @@ pub(super) struct LayoutInput<'a> {
     pub find_open: bool,
     pub replace_open: bool,
     pub link_modal_open: bool,
-    pub sidebar_items: &'a [(SidebarSelection, String, usize)],
+    pub view_mode: ViewMode,
+    pub trash_view: bool,
+    pub quick_filters: &'a [(SearchQuickFilter, String, bool)],
+    pub sidebar_items: &'a [(SidebarSelection, String, usize, u8, bool, bool)],
     pub tags: &'a [(String, String)], // (canonical_key, display_label)
     pub active_sidebar: &'a SidebarSelection,
     pub active_tags: &'a [String],
@@ -169,6 +182,12 @@ pub(super) struct Layout {
     pub timestamp_rect: RectF,
     pub find_bar: Option<super::overlays::FindBarLayout>,
     pub link_modal: Option<super::overlays::LinkModalLayout>,
+    pub gallery_viewport: Option<RectF>,
+    pub gallery_cards: Vec<super::org_views::GalleryCardLayout>,
+    pub gallery_content_h: f32,
+    pub empty_trash_btn: Option<RectF>,
+    pub trash_banner_rect: Option<RectF>,
+    pub quick_filter_chips: Vec<(SearchQuickFilter, RectF, String, bool)>,
 
     pub sidebar_rows: Vec<SidebarRowLayout>,
     pub tag_chips: Vec<TagChipLayout>,
@@ -254,17 +273,31 @@ impl Layout {
 
         if sidebar_shown {
             let mut drew_folders_gap = false;
-            for (sel, label, count) in inp.sidebar_items {
+            let mut drew_smart_gap = false;
+            for (sel, label, count, depth, has_children, collapsed) in inp.sidebar_items {
                 if !drew_folders_gap && matches!(sel, SidebarSelection::Folder(_)) {
                     sy += px(24.0);
                     drew_folders_gap = true;
                 }
+                if !drew_smart_gap && matches!(sel, SidebarSelection::SmartFolder(_)) {
+                    sy += px(24.0);
+                    drew_smart_gap = true;
+                }
                 let active = sel == inp.active_sidebar;
+                let indent = f32::from(*depth) * px(12.0);
+                let row_rect = RectF::new(row_x + indent, sy, (row_w - indent).max(40.0), row_h);
+                let chevron_rect = has_children.then(|| {
+                    RectF::new(row_rect.x - px(2.0), sy + px(5.0), px(14.0), px(18.0))
+                });
                 sidebar_rows.push(SidebarRowLayout {
                     selection: sel.clone(),
                     label: label.clone(),
                     count: *count,
-                    rect: RectF::new(row_x, sy, row_w, row_h),
+                    depth: *depth,
+                    has_children: *has_children,
+                    collapsed: *collapsed,
+                    chevron_rect,
+                    rect: row_rect,
                     active,
                 });
                 sy += row_h + px(2.0);
@@ -301,8 +334,43 @@ impl Layout {
         }
         let sidebar_content_h = (sy + inp.sidebar_scroll - sidebar_viewport.y).max(0.0);
 
-        // List entries (date headers + note cards).
-        let list_top = sort_pill_rect.bottom() + px(8.0);
+        // Quick-filter chips bar beneath sort header when search is expanded.
+        let mut list_top = sort_pill_rect.bottom() + px(8.0);
+        let mut quick_filter_chips = Vec::new();
+        if inp.search_expanded && !inp.quick_filters.is_empty() && inp.view_mode == ViewMode::List {
+            let mut qx = list_rect.x + px(12.0);
+            let mut qy = list_top;
+            let qh = px(21.0);
+            let qgap = px(4.0);
+            let max_qx = list_rect.right() - px(12.0);
+            for (kind, label, active) in inp.quick_filters {
+                let qw = px((label.chars().count() as f32 * 6.3 + 14.0).max(42.0));
+                if qx + qw > max_qx && qx > list_rect.x + px(12.0) {
+                    qx = list_rect.x + px(12.0);
+                    qy += qh + qgap;
+                }
+                quick_filter_chips.push((*kind, RectF::new(qx, qy, qw, qh), label.clone(), *active));
+                qx += qw + qgap;
+            }
+            list_top = qy + qh + px(6.0);
+        }
+
+        // Recently Deleted top banner with Empty Trash button.
+        let (trash_banner_rect, empty_trash_btn) = if inp.trash_view {
+            let bw = if inp.view_mode == ViewMode::Gallery {
+                w - sidebar_w - px(24.0)
+            } else {
+                list_rect.width - px(20.0)
+            };
+            let banner = RectF::new(list_rect.x + px(10.0), list_top, bw.max(120.0), px(34.0));
+            let btn = RectF::new(banner.right() - px(88.0), banner.y + px(5.0), px(80.0), px(24.0));
+            list_top = banner.bottom() + px(6.0);
+            (Some(banner), Some(btn))
+        } else {
+            (None, None)
+        };
+
+        // List entries (date headers + note cards) or full-width Gallery View.
         let list_viewport = RectF::new(list_rect.x, list_top, list_rect.width, (h - list_top - px(8.0)).max(1.0));
         let mut list_entries = Vec::new();
         let mut ly = list_viewport.y - inp.list_scroll;
@@ -312,7 +380,9 @@ impl Layout {
         let card_gap = px(NOTE_CARD_GAP_DIP);
         let header_h = px(BUCKET_HEADER_H_DIP);
 
+        let mut all_ids = Vec::new();
         for (bucket, label, note_ids) in inp.list_sections {
+            all_ids.extend_from_slice(note_ids);
             list_entries.push(ListEntryLayout::Header {
                 bucket: *bucket,
                 label: label.clone(),
@@ -329,7 +399,16 @@ impl Layout {
             }
             ly += px(6.0);
         }
-        let list_content_h = (ly + inp.list_scroll - list_viewport.y).max(0.0);
+        let mut list_content_h = (ly + inp.list_scroll - list_viewport.y).max(0.0);
+
+        let (gallery_viewport, gallery_cards, gallery_content_h) = if inp.view_mode == ViewMode::Gallery {
+            let gv = RectF::new(sidebar_w, list_top, (w - sidebar_w).max(220.0), (h - list_top).max(1.0));
+            let (cards, gh) = super::org_views::compute_gallery_cards(gv, &all_ids, inp.selected_note, inp.list_scroll, s);
+            list_content_h = gh;
+            (Some(gv), cards, gh)
+        } else {
+            (None, Vec::new(), 0.0)
+        };
 
         // Editor floating Liquid Glass toolbar (adapts cleanly to narrow widths).
         let edge = px(10.0);
@@ -510,6 +589,12 @@ impl Layout {
             timestamp_rect,
             find_bar,
             link_modal,
+            gallery_viewport,
+            gallery_cards,
+            gallery_content_h,
+            empty_trash_btn,
+            trash_banner_rect,
+            quick_filter_chips,
             sidebar_rows,
             tag_chips,
             list_entries,
@@ -549,6 +634,16 @@ impl Layout {
             Hit::LinkApply => self.link_modal.as_ref().map(|l| l.apply_btn),
             Hit::LinkRemove => self.link_modal.as_ref().map(|l| l.remove_btn),
             Hit::LinkCancel => self.link_modal.as_ref().map(|l| l.cancel_btn),
+            Hit::EmptyTrash => self.empty_trash_btn,
+            Hit::QuickFilterChip(kind) => self
+                .quick_filter_chips
+                .iter()
+                .find(|(k, _, _, _)| k == kind)
+                .map(|(_, r, _, _)| *r),
+            Hit::FolderChevron(fid) => self.sidebar_rows.iter().find_map(|r| match r.selection {
+                SidebarSelection::Folder(id) if id == *fid => r.chevron_rect,
+                _ => None,
+            }),
             Hit::SplitterSidebar => self.splitter_sidebar,
             Hit::SplitterList => Some(self.splitter_list),
             Hit::EditorBody => Some(self.editor_viewport),
@@ -665,8 +760,21 @@ impl Layout {
         if self.search_rect.contains(x, y) {
             return Some(Hit::Search);
         }
+        if self.empty_trash_btn.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::EmptyTrash);
+        }
+        for (kind, r, _, _) in &self.quick_filter_chips {
+            if r.contains(x, y) {
+                return Some(Hit::QuickFilterChip(*kind));
+            }
+        }
         if self.sidebar_shown && self.sidebar_viewport.contains(x, y) {
             for row in &self.sidebar_rows {
+                if let SidebarSelection::Folder(fid) = row.selection
+                    && row.chevron_rect.is_some_and(|cr| cr.contains(x, y))
+                {
+                    return Some(Hit::FolderChevron(fid));
+                }
                 if row.rect.contains(x, y) {
                     return Some(Hit::SidebarItem(row.selection.clone()));
                 }
@@ -676,6 +784,14 @@ impl Layout {
                     return Some(Hit::TagChip(chip.tag.clone().unwrap_or_default()));
                 }
             }
+        }
+        if self.gallery_viewport.is_some_and(|gv| gv.contains(x, y)) {
+            for card in &self.gallery_cards {
+                if card.rect.contains(x, y) {
+                    return Some(Hit::NoteRow(card.note_id));
+                }
+            }
+            return None;
         }
         if self.list_viewport.contains(x, y) {
             for entry in &self.list_entries {

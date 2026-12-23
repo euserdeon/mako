@@ -12,7 +12,6 @@ pub(crate) enum NoteGlyph {
     QuickNote,
     Folder,
     Trash,
-    #[allow(dead_code)]
     Tag,
     Pin,
     Lock,
