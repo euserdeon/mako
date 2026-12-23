@@ -31,7 +31,7 @@ use super::bare;
 use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
-use super::probe::{Probe, answers};
+use super::probe::{Answers, Probe, answers};
 use super::read::{Reading, Room, lets_through};
 use super::under::{self, Under};
 use super::home::Home;
@@ -262,6 +262,8 @@ pub(super) struct Strip {
     went: (Option<Instant>, u32),
     /// The app said once where its buttons are.
     pub has_told: bool,
+    /// How far down it said that they go.
+    pub answers: Answers,
     /// Its windows belong to the app's: Windows keeps them over it.
     pub owned: bool,
     ground: Surface,
@@ -464,6 +466,7 @@ impl Strip {
             narrowest: (0, None, 0),
             went: (None, 0),
             has_told: false,
+            answers: Answers::default(),
             owned,
             ground: ground?,
             patch: patch?,

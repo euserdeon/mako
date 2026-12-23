@@ -18,7 +18,7 @@ use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}
 use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
     GetWindowThreadProcessId, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, IsZoomed, OBJID_CARET,
-    SMTO_ABORTIFHUNG,
+    SMTO_ABORTIFHUNG, GetForegroundWindow,
     SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::core::Interface;
@@ -26,7 +26,7 @@ use windows::core::Interface;
 use super::bare;
 use super::paint::Pressed;
 use super::read::{
-    Picture, Reading, Room, Told, Unread, across, glyphs_middle, has_own_lights, left_ink, read_bar,
+    Picture, Reading, Room, Told, Unread, across, glyphs_middle, goes_on, has_own_lights, left_ink, read_bar,
 };
 use crate::gdi_dib::DibSurface;
 use super::strip::Reach;
@@ -58,6 +58,7 @@ pub(super) struct Probe {
     pub bare: bool,
     /// They were to go, and did not.
     pub stays_dressed: bool,
+    pub answers: Answers,
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
@@ -68,6 +69,28 @@ pub(super) struct Shown {
     pub guessed: bool,
     /// The app itself told of it.
     pub exact: bool,
+    /// What the app answered of its buttons until now.
+    pub answers: Answers,
+}
+
+/// How far down the buttons of an app answered when it was last asked, behind other windows and in
+/// front, and the furthest they ever did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Answers {
+    last: [Option<i32>; 2],
+    furthest: i32,
+}
+
+impl Answers {
+    fn take(&mut self, front: bool, bottom: i32) {
+        self.last[usize::from(front)] = Some(bottom);
+        self.furthest = self.furthest.max(bottom);
+    }
+
+    /// Whether the app still says that its bar is `height` tall, or never did: then it was seen so.
+    fn stand_by(&self, height: i32) -> bool {
+        self.furthest < height || self.last.iter().flatten().any(|bottom| *bottom >= height)
+    }
 }
 
 impl Shown {
@@ -392,17 +415,18 @@ fn look_at(
     }
     let (window, frame) = (window_rect(hwnd)?, frame_rect(hwnd)?);
     let mut told = told(hwnd, window, frame, scale)?;
-    // Its buttons may answer less far down in front than behind others. The strip stays as tall as
-    // the taller of the two: it is the bar there all the same, and does not jump.
-    if let (Some(shown), Some((_, bottom))) = (&shown, &mut told.buttons)
-        && told.exact
-        && shown.exact
-        && (1..=(16.0 * scale) as i32).contains(&(shown.reading.height - *bottom))
-    {
-        *bottom = shown.reading.height;
-    }
     let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
     let shown = shown.map(|shown| Shown { reading: shown.reading.at_width(picture.width), ..shown });
+    let mut answers = shown.as_ref().map_or_else(Answers::default, |shown| shown.answers);
+    if let Some((left, bottom)) = told.buttons
+        && told.exact
+    {
+        // SAFETY: Plain read.
+        answers.take(unsafe { GetForegroundWindow() } == hwnd, bottom);
+        if let Some(shown) = &shown {
+            told.buttons = Some((left, as_far_down(&picture, (left, bottom), shown, &answers, scale)));
+        }
+    }
     if !told.standard && has_own_lights(&picture, scale) {
         return Some(Look::Own);
     }
@@ -477,7 +501,24 @@ fn look_at(
         pressed,
         bare: bare::is(hwnd),
         stays_dressed: by_windows && !taken,
+        answers,
     })))
+}
+
+/// How far down a bar goes whose buttons answer to `bottom`. They may answer less far down in front than
+/// behind others: the strip stays as tall as the taller of the two, and does not jump, for as long as it
+/// is the bar there all the same. An app may also make its bar less tall, as with its zoom.
+fn as_far_down(
+    picture: &Picture,
+    (left, bottom): (i32, i32),
+    shown: &Shown,
+    answers: &Answers,
+    scale: f32,
+) -> i32 {
+    let tall = shown.reading.height;
+    let near = (1..=(16.0 * scale) as i32).contains(&(tall - bottom));
+    let stays = shown.exact && near && answers.stand_by(tall) && goes_on(picture, (bottom, tall), left);
+    if stays { tall } else { bottom }
 }
 
 /// Whether what is at the very edge of the window, by its buttons, is one of them. Maximized it is
@@ -510,6 +551,7 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
             reading: probe.reading.clone(),
             guessed: false,
             exact: probe.told && !probe.standard,
+            answers: probe.answers,
         };
         let next = self::look(hwnd, shift, scale, Some(shown), false);
         match next {
@@ -600,7 +642,7 @@ mod tests {
             let mut reading =
                 Reading::kept(sizes, Room::Piece(60), false, false, ink.clone(), ink.clone(), ink);
             reading.across = across;
-            Shown { reading, exact: false, guessed }
+            Shown { reading, exact: false, guessed, answers: Answers::default() }
         };
         assert!(shown(None, false).is_news(400), "a palette that opened");
         assert!(shown(Some(300), false).is_news(400));
@@ -628,7 +670,7 @@ mod tests {
             let sizes = (1000, height, height / 2, buttons);
             let reading =
                 Reading::kept(sizes, Room::Piece(42), false, false, ink.clone(), ink.clone(), ink);
-            Shown { reading, exact: false, guessed: false }
+            Shown { reading, exact: false, guessed: false, answers: Answers::default() }
         };
         for page in [chat(), light(chat())] {
             assert!(across(&page.0, 74, 1.0).is_some(), "the lines of the page");
@@ -653,7 +695,7 @@ mod tests {
         }
         assert!(across(&photo.0, 22, 1.0).is_some());
         let reading = read_bar(&chat().0, told, 70, 1.0, None, |_| None).unwrap();
-        let shown = Shown { reading, exact: false, guessed: false };
+        let shown = Shown { reading, exact: false, guessed: false, answers: Answers::default() };
         assert_eq!(came_over(&photo.0, told, &shown, 70, 1.0), None);
     }
 }

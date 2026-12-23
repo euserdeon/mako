@@ -845,6 +845,7 @@ impl Strips {
             pressed: paint::Pressed::default(),
             bare: bare::is(strip.target),
             stays_dressed: false,
+            answers: probe::Answers::default(),
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
@@ -1058,6 +1059,7 @@ impl Strips {
             reading: shown.reading.clone(),
             guessed: strip.guessed,
             exact: !strip.guessed && shown.told && !shown.standard,
+            answers: strip.answers,
         });
         let undress = !app_of(strip.target)
             .is_some_and(|app| self.draw_their_own.contains(&(app, class_name(strip.target))));
@@ -1185,6 +1187,7 @@ impl Strips {
             return;
         }
         let strip = &mut self.strips[index];
+        strip.answers = probe.answers;
         if probe.stays_dressed
             && let Some(app) = app_of(strip.target)
         {
@@ -2065,6 +2068,7 @@ mod tests {
             pressed: paint::Pressed::default(),
             bare: false,
             stays_dressed: false,
+            answers: probe::Answers::default(),
         }
     }
 

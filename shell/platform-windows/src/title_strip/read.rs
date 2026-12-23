@@ -1215,6 +1215,14 @@ fn end_of_bar(
     panels_begin(picture, least, end, buttons).unwrap_or(end)
 }
 
+/// Whether the bar goes on in the rows `from` one up to another: no line or other colour begins in them
+/// at either of its ends.
+pub(super) fn goes_on(picture: &Picture, (from, to): (i32, i32), buttons: i32) -> bool {
+    (from.max(1)..to.min(picture.height)).all(|y| {
+        [3, buttons - 4].iter().all(|&x| difference(picture.at(x, y), picture.at(x, y - 1)) <= 12)
+    })
+}
+
 /// Where a row settles, from `x` on, past the fade that a round corner of what lies below the bar
 /// starts its first row with: from the bar's colour to its own a step at a time, every step the same
 /// way. Anything else drawn there is no fade, and the row settles where it is.
