@@ -1,18 +1,23 @@
-//! The pictures the picker shows, emojis and the characters that are none, drawn on a thread of
-//! their own as they are asked for: the panel never waits for one.
+//! The pictures the picker shows, emojis and the characters that are none, drawn on threads of
+//! their own: those on screen first, and then all the others while nobody needs one, so that they
+//! are there before the page is. The panel never waits for one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use shell_core::{SkinTone, emojis};
+use shell_core::{SkinTone, emoji_at, emojis};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+};
 
 use super::marks;
 use super::pen::{EmojiPen, Face};
 
-/// More than these are never on screen, nor near it: beyond it, the ones not asked for go.
-const MOST: usize = 900;
+/// With the picker closed no more of them are kept than have this many pixels, 16 MB: all of them
+/// but on a display of a high scale, where those last on screen are.
+const KEPT_PIXELS: usize = 4 << 20;
 /// How long is drawn before what is ready is shown: a frame.
 const BATCH: Duration = Duration::from_millis(16);
 /// How many draw Windows' own, whose shapes and gradients take about 8 ms each; those of a file are
@@ -32,6 +37,22 @@ struct Look {
     ink: (u8, u8, u8),
 }
 
+type Pictures = HashMap<String, Option<Arc<[u32]>>>;
+
+impl Look {
+    /// What those `of` another look are still good for: in another ink, all but the letters.
+    fn takes(&self, (of, mut had): (Self, Pictures)) -> Option<Pictures> {
+        if (&of.face, of.side, of.size) != (&self.face, self.side, self.size) {
+            return None;
+        }
+        if of.ink != self.ink {
+            let letters = |text: &str| emoji_at(text).is_some_and(|(at, _)| emojis()[at].is_country());
+            had.retain(|text, _| !letters(text));
+        }
+        Some(had)
+    }
+}
+
 /// One emoji's picture, for the panel.
 pub(crate) enum Picture {
     /// Not drawn yet; it was asked for.
@@ -43,12 +64,25 @@ pub(crate) enum Picture {
 }
 
 struct Shelf {
-    pictures: HashMap<String, Option<Arc<[u32]>>>,
+    pictures: Pictures,
     /// The next to draw is the last.
     wanted: Vec<String>,
+    /// To draw while none is wanted, the same way round. Nobody is told of these.
+    later: Vec<String>,
+    /// What was asked for last, drawn or not.
+    near: Vec<String>,
+    /// Those that are being drawn now: nobody else is to.
+    drawing: Vec<String>,
     /// When the panel last heard of new ones.
     told: Instant,
     closed: bool,
+}
+
+impl Shelf {
+    /// Whether `text` is drawn, or about to be.
+    fn has(&self, text: &String) -> bool {
+        self.pictures.contains_key(text) || self.drawing.contains(text)
+    }
 }
 
 struct Shared {
@@ -64,7 +98,7 @@ impl Shared {
 
 /// The pictures and the fonts' own lists outlive the picker, so that it opens with them: the last
 /// emojis, and the last symbols.
-type Kept = Option<(Look, HashMap<String, Option<Arc<[u32]>>>)>;
+type Kept = Option<(Look, Pictures)>;
 static KEPT: [Mutex<Kept>; 2] = [const { Mutex::new(None) }; 2];
 static SHOWS: Mutex<Vec<(Face, Arc<[bool]>)>> = Mutex::new(Vec::new());
 
@@ -96,10 +130,13 @@ impl EmojiPictures {
             size,
             ink,
         };
-        let had = kept(&look.face).take().filter(|(of, _)| *of == look);
+        let had = kept(&look.face).take().and_then(|had| look.takes(had));
         let shelf = Shelf {
-            pictures: had.map(|(_, pictures)| pictures).unwrap_or_default(),
+            pictures: had.unwrap_or_default(),
             wanted: Vec::new(),
+            later: Vec::new(),
+            near: Vec::new(),
+            drawing: Vec::new(),
             told: Instant::now(),
             closed: false,
         };
@@ -143,20 +180,27 @@ impl EmojiPictures {
     /// These are on screen, or about to be, the first the most: those not drawn yet are next, in
     /// place of what was asked for before.
     pub(crate) fn want(&self, texts: impl Iterator<Item = String>) {
+        let near: Vec<String> = texts.collect();
         let mut shelf = self.shared.shelf();
-        let wanted: Vec<String> = texts.collect();
-        if shelf.pictures.len() > MOST {
-            shelf.pictures.retain(|text, _| wanted.contains(text));
-        }
-        shelf.wanted = wanted
-            .into_iter()
-            .filter(|text| !shelf.pictures.contains_key(text))
-            .collect();
         // Taken from the end.
-        shelf.wanted.reverse();
+        shelf.wanted = near
+            .iter()
+            .rev()
+            .filter(|text| !shelf.has(text))
+            .cloned()
+            .collect();
+        shelf.near = near;
         if !shelf.wanted.is_empty() {
             self.shared.asked.notify_all();
         }
+    }
+
+    /// These may come on screen some time, the first the soonest: drawn while none is wanted.
+    pub(crate) fn later(&self, texts: impl Iterator<Item = String>) {
+        let mut later: Vec<String> = texts.collect();
+        later.reverse();
+        self.shared.shelf().later = later;
+        self.shared.asked.notify_all();
     }
 }
 
@@ -164,7 +208,10 @@ impl Drop for EmojiPictures {
     fn drop(&mut self) {
         let mut shelf = self.shared.shelf();
         shelf.closed = true;
-        let pictures = std::mem::take(&mut shelf.pictures);
+        let mut pictures = std::mem::take(&mut shelf.pictures);
+        if pictures.len() * (self.look.side * self.look.side) as usize > KEPT_PIXELS {
+            pictures.retain(|text, _| shelf.near.contains(text));
+        }
         self.shared.asked.notify_all();
         drop(shelf);
         *kept(&self.look.face) = Some((self.look.clone(), pictures));
@@ -217,22 +264,41 @@ pub(crate) fn group_marks(side: u32, size: f32) -> Marks {
 fn draw_as_asked(shared: &Shared, look: &Look, ready: &dyn Fn()) {
     // The font's file is open for as long as the pen is: closed, the picker lets go of it.
     let pen = EmojiPen::new(&look.face, look.side, look.size as f32, look.ink).ok();
+    let mut hurries = true;
     loop {
-        let next = {
+        let (next, wanted) = {
             let mut shelf = shared.shelf();
-            loop {
+            let (next, wanted) = loop {
                 if shelf.closed {
                     return;
                 }
                 if let Some(text) = shelf.wanted.pop() {
-                    break text;
+                    break (text, true);
+                }
+                if let Some(text) = shelf.later.pop() {
+                    if shelf.has(&text) {
+                        continue;
+                    }
+                    break (text, false);
                 }
                 shelf = shared
                     .asked
                     .wait(shelf)
                     .unwrap_or_else(PoisonError::into_inner);
-            }
+            };
+            shelf.drawing.push(next.clone());
+            (next, wanted)
         };
+        if wanted != hurries {
+            hurries = wanted;
+            let how = if hurries {
+                THREAD_PRIORITY_NORMAL
+            } else {
+                THREAD_PRIORITY_LOWEST
+            };
+            // SAFETY: This thread's own.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), how) };
+        }
         let picture = pen
             .as_ref()
             .and_then(|pen| pen.draw(&next).ok())
@@ -241,9 +307,12 @@ fn draw_as_asked(shared: &Shared, look: &Look, ready: &dyn Fn()) {
         if shelf.closed {
             return;
         }
+        // It may have come on screen meanwhile.
+        let wanted = wanted || shelf.near.contains(&next);
+        shelf.drawing.retain(|text| *text != next);
         shelf.pictures.insert(next, picture);
         // The last ones are always told of.
-        if shelf.wanted.is_empty() || shelf.told.elapsed() >= BATCH {
+        if wanted && (shelf.wanted.is_empty() || shelf.told.elapsed() >= BATCH) {
             shelf.told = Instant::now();
             drop(shelf);
             ready();
@@ -318,8 +387,23 @@ mod tests {
         drop(pictures);
         let again = open(tell);
         assert!(matches!(again.get("💀"), Picture::Here(_)));
-        // What was drawn for another size is not taken for this one.
+        // One that nobody asked for yet is drawn too, and told to nobody.
+        while told.try_recv().is_ok() {}
+        again.later(["\u{1F600}", "\u{1F1E7}\u{1F1F7}"].into_iter().map(String::from));
+        let since = Instant::now();
+        while matches!(again.get("\u{1F1E7}\u{1F1F7}"), Picture::Waiting) {
+            assert!(since.elapsed() < Duration::from_secs(20), "drawn");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(told.try_recv().is_err());
+        // In another ink all but the flags that are letters are good.
         drop(again);
+        let other = EmojiPictures::new(Face::Windows, (26, 24), (240, 240, 240), || {});
+        assert!(matches!(other.get("\u{1F480}"), Picture::Here(_)));
+        assert!(matches!(other.get("\u{1F1E7}\u{1F1F7}"), Picture::Waiting));
+        // What was drawn for another size is not taken for this one.
+        drop(other);
         let larger = EmojiPictures::new(Face::Windows, (40, 36), (9, 9, 9), || {});
         assert!(matches!(larger.get("💀"), Picture::Waiting));
         // Countries are there with or without flags in the font.
