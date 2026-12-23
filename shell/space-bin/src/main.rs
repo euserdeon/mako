@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
 
     use anyhow::Context;
     use platform_windows::{SingleInstanceGuard, enable_per_monitor_v2, run_space_app};
-    use shell_ipc::{SpaceMessage, default_space_pipe_name, send_space_message};
+    use shell_ipc::{SpaceMessage, default_space_pipe_name, once_it_listens, send_space_message};
     use shell_ports::PortError;
 
     enable_per_monitor_v2();
@@ -24,12 +24,9 @@ fn main() -> anyhow::Result<()> {
         Ok(guard) => guard,
         Err(PortError::AlreadyRunning) => {
             let pipe = default_space_pipe_name();
-            for _ in 0..20 {
-                if send_space_message(&pipe, &SpaceMessage::Focus).is_ok() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            let _ = once_it_listens(Duration::from_secs(1), || {
+                send_space_message(&pipe, &SpaceMessage::Focus)
+            });
             return Ok(());
         }
         Err(err) => return Err(err).context("acquiring the Mako Space instance lock"),
