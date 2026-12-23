@@ -351,7 +351,7 @@ fn serve(
             Turn::Nobody => {}
             Turn::Refused(why) => {
                 log(&format!("control: refused, {why:?}"));
-                listener.answer(&ControlReply::Refused { why });
+                listener.reply(&ControlReply::Refused { why });
             }
             Turn::Asked(command) => {
                 let reply = hear(command);
@@ -361,7 +361,7 @@ fn serve(
                 if !matches!(command, ControlCommand::Status {} | ControlCommand::Threads {}) {
                     log(&format!("control: {command:?}: {reply:?}"));
                 }
-                listener.answer(&reply);
+                listener.reply(&reply);
             }
         }
         for command in later.due(Instant::now()) {

@@ -1,5 +1,5 @@
-//! The pipes the shell listens on, one message at a time: what `mako-ctl` asks of it, and what
-//! Mako's own programs tell the Dock.
+//! The pipes Mako's programs listen on, one message at a time: what `mako-ctl` asks of the shell,
+//! and what they tell the Dock and each other.
 //!
 //! Who can open one is up to Windows: this user alone, from no other computer and from no sandbox
 //! (`elevation::for_this_user_alone`). Whoever does is looked at again by their token before what
@@ -11,8 +11,14 @@
 //! Mako's, or into its folder, as the user may. So no message is one that would hand such a
 //! program the rights of a shell that is an administrator.
 //!
-//! There is one instance of each, made with the shell and kept: no other program can take the name
-//! in between, and nobody makes a second one.
+//! That is so of the Dock, of what tells the user how the Dock is set (Settings), and of what only
+//! the Dock and Finder have a word for (the desktop). The other apps hear any program of the user's:
+//! they have the user's rights and no more, and what they are told is what such a program could do
+//! by itself. What they would lose by being strict is a Mako in another folder, whose second start
+//! has to bring the first one forward, or open the folder it was started for.
+//!
+//! There is one instance of each, made with its program and kept: no other can take the name in
+//! between, and nobody makes a second one.
 
 use std::marker::PhantomData;
 use std::path::Path;
@@ -20,7 +26,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shell_ipc::control::{ControlCommand, ControlReply, MAX_COMMAND_BYTES, Refusal};
-use shell_ipc::{FinderMessage, MAX_FINDER_MESSAGE_BYTES, encode_line};
+use shell_ipc::{
+    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, MAX_MESSAGE_BYTES,
+    NotesMessage, SettingsMessage, SpaceMessage, decode_message, encode_line,
+};
 use windows::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
 };
@@ -62,6 +71,11 @@ pub(crate) trait Message: Sized {
     const FROM_MAKO: bool;
 
     fn decode(line: &[u8]) -> Result<Self, Refusal>;
+
+    /// The line that answers one that only asks whether anybody is there.
+    fn answer(&self) -> Option<String> {
+        None
+    }
 }
 
 impl Message for ControlCommand {
@@ -76,12 +90,49 @@ impl Message for ControlCommand {
 
 impl Message for FinderMessage {
     const PIPE: &str = "dock";
-    const LONGEST: usize = MAX_FINDER_MESSAGE_BYTES;
+    const LONGEST: usize = MAX_MESSAGE_BYTES;
     const FROM_MAKO: bool = true;
 
     fn decode(line: &[u8]) -> Result<Self, Refusal> {
         Self::decode(line)
     }
+}
+
+impl Message for DockMessage {
+    const PIPE: &str = "finder";
+    const LONGEST: usize = MAX_MESSAGE_BYTES;
+    const FROM_MAKO: bool = false;
+
+    fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        decode_message(line)
+    }
+
+    fn answer(&self) -> Option<String> {
+        matches!(self, Self::Ping).then(|| encode_line(&FinderMessage::Pong).ok()).flatten()
+    }
+}
+
+macro_rules! told_to_apps {
+    ($($message:ty: $pipe:literal, from_mako: $from_mako:literal;)*) => {$(
+        impl Message for $message {
+            const PIPE: &str = $pipe;
+            const LONGEST: usize = MAX_MESSAGE_BYTES;
+            const FROM_MAKO: bool = $from_mako;
+
+            fn decode(line: &[u8]) -> Result<Self, Refusal> {
+                decode_message(line)
+            }
+        }
+    )*};
+}
+
+told_to_apps! {
+    SettingsMessage: "settings", from_mako: true;
+    DesktopMessage: "desktop", from_mako: true;
+    CalendarMessage: "calendar", from_mako: false;
+    NotesMessage: "notes", from_mako: false;
+    ActivityMessage: "activity", from_mako: false;
+    SpaceMessage: "space", from_mako: false;
 }
 
 /// An event set by hand.
@@ -281,24 +332,22 @@ impl<T: Message> Listener<T> {
     }
 
     /// Tells the client, and waits for it to have read it: what it has not is lost as it is let go.
-    pub(crate) fn answer(&mut self, reply: &ControlReply) {
-        let Ok(line) = encode_line(reply) else {
-            return;
-        };
+    /// With `stops` not once told to stop.
+    pub(crate) fn answer(&mut self, line: &str, stops: bool) {
         let until = Instant::now() + PATIENCE;
         let mut left = line.as_bytes();
         while !left.is_empty() {
             let mut wait = self.overlapped();
             // SAFETY: `left` and `wait` stay where they are until `finish` returns.
             let started = unsafe { WriteFile(self.pipe.0, Some(left), None, Some(&raw mut wait)) };
-            match self.finish(&wait, started, Some(until), false) {
+            match self.finish(&wait, started, Some(until), stops) {
                 Ended::Moved(written) if written > 0 => left = &left[written..],
                 _ => return,
             }
         }
         // Whatever else it says is not heard: it is the end of it that is waited for.
         let mut more = [0u8; 256];
-        while matches!(self.read(&mut more, until, false), Ended::Moved(read) if read > 0) {}
+        while matches!(self.read(&mut more, until, stops), Ended::Moved(read) if read > 0) {}
     }
 
     fn read(&self, into: &mut [u8], until: Instant, stops: bool) -> Ended {
@@ -355,6 +404,15 @@ impl<T: Message> Listener<T> {
             _ if woken == TOLD_TO_STOP => Ended::Stopped,
             Ok(bytes) => Ended::Moved(bytes),
             Err(_) => Ended::Late,
+        }
+    }
+}
+
+impl Listener<ControlCommand> {
+    /// Tells the tool what came of its command, also when told to stop: it may have asked for that.
+    pub(crate) fn reply(&mut self, reply: &ControlReply) {
+        if let Ok(line) = encode_line(reply) {
+            self.answer(&line, false);
         }
     }
 }

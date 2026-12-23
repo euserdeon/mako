@@ -5,10 +5,9 @@
 //!
 //! What tools may ask of the Dock goes over another, with rules of its own ([`control`]).
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shell_core::activity::ActivityTab;
@@ -33,6 +32,13 @@ pub enum IpcError {
     },
     #[error("IPC server closed connection before replying")]
     EmptyReply,
+}
+
+impl IpcError {
+    /// Whether nobody listens on the pipe, as of an app that is not running or is only starting.
+    pub fn is_nobody(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == ErrorKind::NotFound)
+    }
 }
 
 /// Theme mode signaled across the Dock <-> Finder IPC boundary.
@@ -118,16 +124,21 @@ pub enum FinderMessage {
     CustomIconsChanged,
 }
 
-/// The longest message the Dock takes, its line break included.
-pub const MAX_FINDER_MESSAGE_BYTES: usize = 64 * 1024;
-/// How long a message has to be heard by the Dock, whose thread for them waits for nothing else.
+/// The longest message Mako's programs take, its line break included.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// How long a message has to be heard: the thread that listens for them waits for nothing else.
 const HEARD_WITHIN: Duration = Duration::from_secs(5);
+
+/// The one message `line` holds, or why it is not taken.
+pub fn decode_message<T: DeserializeOwned>(line: &[u8]) -> Result<T, Refusal> {
+    let line = control::one_object(line, MAX_MESSAGE_BYTES)?;
+    serde_json::from_slice(line).map_err(|_| Refusal::Malformed)
+}
 
 impl FinderMessage {
     /// The message `line` holds, or why the Dock does not take it.
     pub fn decode(line: &[u8]) -> Result<Self, Refusal> {
-        let line = control::one_object(line, MAX_FINDER_MESSAGE_BYTES)?;
-        let message = serde_json::from_slice(line).map_err(|_| Refusal::Malformed)?;
+        let message = decode_message(line)?;
         match &message {
             Self::SetDynamicWallpaper { light_path, dark_path, .. }
                 if ![light_path, dark_path].into_iter().flatten().all(|path| may_be_a_file(path)) =>
@@ -423,125 +434,89 @@ pub fn decode_line<T: DeserializeOwned>(line: &str) -> Result<T, IpcError> {
     Ok(serde_json::from_str(line.trim())?)
 }
 
-/// Sends a single `DockMessage` to a listening Finder named pipe.
-///
-/// For `DockMessage::Ping`, waits for and returns the `FinderMessage::Pong` reply.
-pub fn send_dock_message(
-    pipe_path: &str,
-    msg: &DockMessage,
-) -> Result<Option<FinderMessage>, IpcError> {
-    let payload = encode_line(msg)?;
-    let mut stream = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })?;
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })?;
-
-    if matches!(msg, DockMessage::Ping) {
-        let mut reader = BufReader::new(stream);
-        let mut reply = String::new();
-        let bytes = reader.read_line(&mut reply).map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })?;
-        if bytes == 0 {
-            return Err(IpcError::EmptyReply);
-        }
-        return Ok(Some(decode_line(&reply)?));
-    }
-
-    Ok(None)
-}
-
-/// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`),
-/// and waits until the Dock has heard it: it looks at which program speaks, and one that closed
-/// right after its last word would be nobody by then.
-pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
+/// Says `msg` on a pipe of Mako's, and waits until it was heard: who listens looks at which program
+/// speaks, and one that closed right after its last word would be nobody by then. That is a moment,
+/// and [`HEARD_WITHIN`] at most, so never on the thread of a window. Returns what was answered,
+/// which is nothing to all but a `Ping`.
+fn say<T: Serialize>(pipe_path: &str, msg: &T) -> Result<String, IpcError> {
     let line = encode_line(msg)?;
     control::within(pipe_path, HEARD_WITHIN, move |pipe, until| {
         let failed = |source| IpcError::Io { pipe: pipe.to_string(), source };
         let mut stream = control::open(pipe, until).map_err(failed)?;
         stream.write_all(line.as_bytes()).map_err(failed)?;
-        // It answers nothing. This ends as it lets go, which is an error to Windows.
-        while matches!(stream.read(&mut [0; 16]), Ok(read) if read > 0) {}
-        Ok(())
+        let mut answer = String::new();
+        // Without one this ends as it is let go of, which is an error to Windows.
+        let _ = BufReader::new(stream.take(MAX_MESSAGE_BYTES as u64)).read_line(&mut answer);
+        Ok(answer)
     })
+}
+
+/// Says it to an app that may only be starting: again, for `patience`, while nobody listens yet.
+pub fn once_it_listens(
+    patience: Duration,
+    say: impl Fn() -> Result<(), IpcError>,
+) -> Result<(), IpcError> {
+    let until = Instant::now() + patience;
+    loop {
+        match say() {
+            Err(error) if error.is_nobody() && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            said => return said,
+        }
+    }
+}
+
+/// Sends a single `DockMessage` to a listening Finder named pipe.
+///
+/// For `DockMessage::Ping`, returns the `FinderMessage::Pong` reply.
+pub fn send_dock_message(
+    pipe_path: &str,
+    msg: &DockMessage,
+) -> Result<Option<FinderMessage>, IpcError> {
+    let answer = say(pipe_path, msg)?;
+    match msg {
+        DockMessage::Ping if answer.is_empty() => Err(IpcError::EmptyReply),
+        DockMessage::Ping => Ok(Some(decode_line(&answer)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`).
+pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
+    say(pipe_path, msg).map(|_| ())
 }
 
 /// Sends a single `SettingsMessage` to a listening Settings named pipe.
 pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    say(pipe_path, msg).map(|_| ())
 }
 
 /// Sends a single `CalendarMessage` to a listening Calendar named pipe.
 pub fn send_calendar_message(pipe_path: &str, msg: &CalendarMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    say(pipe_path, msg).map(|_| ())
 }
 
 /// Sends a single `NotesMessage` to a listening Mako Notes named pipe.
 pub fn send_notes_message(pipe_path: &str, msg: &NotesMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    say(pipe_path, msg).map(|_| ())
 }
 
 /// Sends a single `ActivityMessage` to a listening Activity Monitor named pipe.
 pub fn send_activity_message(pipe_path: &str, msg: &ActivityMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    say(pipe_path, msg).map(|_| ())
 }
 
 /// Sends a single `DesktopMessage` to a listening desktop named pipe.
 pub fn send_desktop_message(pipe_path: &str, msg: &DesktopMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    say(pipe_path, msg).map(|_| ())
 }
 
-/// Writes one newline-delimited JSON message to a listening pipe.
-fn send_line<T: Serialize>(pipe_path: &str, msg: &T) -> Result<(), IpcError> {
-    let payload = encode_line(msg)?;
-    let mut stream = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })?;
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })
-}
-
-/// Sends a one-way `SpaceMessage` to `mako-space.exe`.
+/// Sends a single `SpaceMessage` to a listening Mako Space named pipe.
 pub fn send_space_message(pipe_path: &str, msg: &SpaceMessage) -> Result<(), IpcError> {
-    let payload = encode_line(msg)?;
-    let mut stream = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })?;
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| IpcError::Io {
-            pipe: pipe_path.to_string(),
-            source,
-        })
+    say(pipe_path, msg).map(|_| ())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,12 +561,12 @@ mod tests {
         assert_eq!(FinderMessage::decode(line.as_bytes()), Ok(FinderMessage::CalendarChanged));
         let preview = FinderMessage::AppearancePreview { appearance: Appearance::default() };
         let line = encode_line(&preview).unwrap();
-        assert!(line.len() < MAX_FINDER_MESSAGE_BYTES / 4, "{}", line.len());
+        assert!(line.len() < MAX_MESSAGE_BYTES / 4, "{}", line.len());
         assert_eq!(FinderMessage::decode(line.as_bytes()), Ok(preview));
 
         let long = format!(
             "{{\"type\":\"calendar_changed\"{}}}\n",
-            " ".repeat(MAX_FINDER_MESSAGE_BYTES)
+            " ".repeat(MAX_MESSAGE_BYTES)
         );
         assert_eq!(FinderMessage::decode(long.as_bytes()), Err(Refusal::TooLong));
         for bytes in [
@@ -610,6 +585,62 @@ mod tests {
             let said = String::from_utf8_lossy(bytes);
             assert_eq!(FinderMessage::decode(bytes), Err(Refusal::Malformed), "{said}");
         }
+    }
+
+    /// What the apps make of the bytes on theirs, whatever it is they are told.
+    #[test]
+    fn an_app_takes_one_whole_message_and_no_more() {
+        fn takes<T: DeserializeOwned + Serialize + PartialEq + std::fmt::Debug>(message: T) {
+            let line = encode_line(&message).unwrap();
+            assert!(line.len() < MAX_MESSAGE_BYTES / 4, "{}", line.len());
+            assert_eq!(decode_message::<T>(line.as_bytes()).as_ref(), Ok(&message));
+            let object = line.trim_end().strip_suffix('}').unwrap();
+            let long = format!("{object}{}}}\n", " ".repeat(MAX_MESSAGE_BYTES));
+            assert_eq!(decode_message::<T>(long.as_bytes()), Err(Refusal::TooLong));
+            for bytes in [
+                object.to_string(),
+                format!("[{}]\n", line.trim_end()),
+                format!("{} {{}}\n", line.trim_end()),
+                format!("{line}{line}"),
+                "{\"type\":\"run\"}\n".into(),
+                "\"focus\"\n".into(),
+                "\n".into(),
+                String::new(),
+            ] {
+                assert_eq!(decode_message::<T>(bytes.as_bytes()), Err(Refusal::Malformed), "{bytes}");
+            }
+            assert_eq!(decode_message::<T>(b"\xff\xfe\n"), Err(Refusal::Malformed));
+        }
+        let appearance = Appearance::default();
+        takes(DockMessage::AppearanceChanged { appearance });
+        takes(SettingsMessage::AppearanceChanged { appearance });
+        takes(CalendarMessage::AppearanceChanged { appearance });
+        takes(NotesMessage::AppearanceChanged { appearance });
+        takes(ActivityMessage::AppearanceChanged { appearance });
+        takes(SpaceMessage::AppearanceChanged { appearance });
+        takes(DesktopMessage::AppearanceChanged { appearance });
+    }
+
+    #[test]
+    fn only_an_app_that_is_starting_is_told_again() {
+        let failed = |kind: ErrorKind| IpcError::Io { pipe: String::new(), source: kind.into() };
+        let tries = std::cell::Cell::new(0);
+        let told = |patience, answer: &dyn Fn(u32) -> Result<(), IpcError>| {
+            tries.set(0);
+            let said = once_it_listens(patience, || {
+                tries.set(tries.get() + 1);
+                answer(tries.get())
+            });
+            (said.is_ok(), tries.get())
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!(told(long, &|_| Ok(())), (true, 1));
+        let third = |nth| if nth < 3 { Err(failed(ErrorKind::NotFound)) } else { Ok(()) };
+        assert_eq!(told(long, &third), (true, 3));
+        for other in [ErrorKind::TimedOut, ErrorKind::PermissionDenied, ErrorKind::BrokenPipe] {
+            assert_eq!(told(long, &|_| Err(failed(other))), (false, 1), "{other}");
+        }
+        assert_eq!(told(Duration::ZERO, &|_| Err(failed(ErrorKind::NotFound))), (false, 1));
     }
 
     #[test]
