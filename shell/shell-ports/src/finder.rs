@@ -65,6 +65,9 @@ pub struct ClipboardFiles {
 pub struct SystemFonts {
     pub regular: Vec<u8>,
     pub semibold: Vec<u8>,
+    pub bold: Vec<u8>,
+    pub italic: Vec<u8>,
+    pub bold_italic: Vec<u8>,
     pub mono: Vec<u8>,
     /// Makes what draws the characters those have no drawing of, once one is met.
     pub fallback: Option<MakesFallback>,
@@ -252,6 +255,21 @@ pub trait FontSourcePort {
 
     /// Lazily loads the monospace font only when a Quick Look text preview is opened.
     fn load_mono_font(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Lazily loads the bold UI font (used by rich-text editors such as Mako Notes).
+    fn load_bold_font(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Lazily loads the italic UI font (used by rich-text editors such as Mako Notes).
+    fn load_italic_font(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Lazily loads the bold-italic UI font (used by rich-text editors such as Mako Notes).
+    fn load_bold_italic_font(&self) -> Vec<u8> {
         Vec::new()
     }
 }

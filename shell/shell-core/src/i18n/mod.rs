@@ -829,6 +829,161 @@ catalog! {
 }
 
 catalog! {
+    /// Complete localized copy for Mako Notes (`mako-notes.exe`).
+    pub struct NotesStrings {
+        app_name,
+        // Sidebar & system folders
+        sidebar_local_account,
+        sidebar_all_notes,
+        sidebar_notes_default,
+        sidebar_quick_notes,
+        sidebar_recently_deleted,
+        sidebar_folders,
+        sidebar_smart_folders,
+        sidebar_tags,
+        sidebar_all_tags,
+        sidebar_attachments,
+        sidebar_new_folder,
+        sidebar_new_smart_folder,
+        sidebar_toggle,
+        // Note list / gallery & counts
+        note_count_one,
+        note_count_many,
+        no_additional_text,
+        untitled_note,
+        bucket_pinned,
+        bucket_today,
+        bucket_yesterday,
+        bucket_last_7_days,
+        bucket_last_30_days,
+        view_as_list,
+        view_as_gallery,
+        sort_by,
+        sort_date_edited,
+        sort_date_created,
+        sort_title,
+        sort_newest_first,
+        sort_oldest_first,
+        sort_group_by_date,
+        // Search & quick filters
+        search_placeholder,
+        search_clear,
+        search_no_results,
+        search_filter_checklists,
+        search_filter_locked,
+        search_filter_attachments,
+        search_filter_drawings,
+        search_filter_audio,
+        search_filter_links,
+        search_filter_pinned,
+        // Toolbar & formatting
+        new_note,
+        format_title,
+        format_heading,
+        format_subheading,
+        format_body,
+        format_mono,
+        format_quote,
+        format_bold,
+        format_italic,
+        format_underline,
+        format_strikethrough,
+        format_highlight,
+        format_bullet_list,
+        format_dashed_list,
+        format_numbered_list,
+        format_checklist,
+        format_table,
+        format_divider,
+        format_link,
+        format_attach,
+        format_markup,
+        format_record_audio,
+        format_share,
+        format_more,
+        // Highlight color names
+        highlight_yellow,
+        highlight_purple,
+        highlight_pink,
+        highlight_orange,
+        highlight_mint,
+        highlight_blue,
+        // Context / edit actions
+        action_pin,
+        action_unpin,
+        action_duplicate,
+        action_lock,
+        action_unlock,
+        action_move_to,
+        action_delete,
+        action_restore,
+        action_delete_permanently,
+        action_empty_trash,
+        action_rename,
+        action_copy_as_markdown,
+        action_paste_match_style,
+        action_open_new_window,
+        action_keep_on_top,
+        action_export_markdown,
+        action_export_pdf,
+        action_import_markdown,
+        // Metadata & states
+        created_at,
+        edited_at,
+        empty_no_selection,
+        empty_no_notes,
+        empty_trash_notice,
+        locked_note_title,
+        locked_note_prompt,
+        locked_wrong_password,
+        unavailable_in_mako,
+        // Drawing / Markup tools (macOS Tahoe 26)
+        tool_lasso,
+        tool_pen,
+        tool_monoline,
+        tool_marker,
+        tool_pencil,
+        tool_crayon,
+        tool_fountain_pen,
+        tool_reed,
+        tool_watercolor,
+        tool_eraser,
+        tool_shapes,
+        tool_text_box,
+        tool_signature,
+        // Attachments Browser tabs
+        att_photos,
+        att_documents,
+        att_pdfs,
+        att_audio,
+        att_drawings,
+        att_links,
+        // Smart Folders & settings
+        smart_match_all,
+        smart_match_any,
+        settings_title,
+        settings_new_note_start,
+        settings_auto_sort_checklists,
+        settings_math_results,
+        settings_math_suggest,
+        settings_math_insert,
+        settings_math_off,
+        settings_use_notes_yellow,
+        settings_auto_lock_minutes,
+        settings_fetch_link_previews,
+        settings_quick_note_hotkey,
+        // Audio
+        audio_record,
+        audio_stop,
+        audio_transcript_unavailable,
+        // Dialog buttons
+        cancel,
+        save,
+        confirm,
+    }
+}
+
+catalog! {
     /// Complete localized copy for Mako Space (`mako-space.exe`).
     pub struct SpaceStrings {
         app_name,
@@ -2042,6 +2197,18 @@ pub fn desktop_strings() -> &'static DesktopStrings {
     desktop_strings_in(active_language())
 }
 
+/// Mako Notes' texts in the language this process speaks.
+pub fn notes_strings() -> &'static NotesStrings {
+    notes_strings_in(active_language())
+}
+
+pub const fn notes_strings_in(lang: Language) -> &'static NotesStrings {
+    match lang {
+        Language::PtBr => &pt_br::NOTES,
+        Language::EnUs => &en_us::NOTES,
+    }
+}
+
 /// Mako Space's texts in the chosen language.
 pub const fn space_strings(lang: Language) -> &'static SpaceStrings {
     match lang {
@@ -2139,6 +2306,7 @@ mod tests {
             all.extend(with_language(lang, || finder_strings().entries()));
             all.extend(with_language(lang, || desktop_strings().entries()));
             all.extend(activity_strings_in(lang).entries());
+            all.extend(notes_strings_in(lang).entries());
             all.extend(space_strings(lang).entries());
             all.extend(sonari_strings_in(lang).entries());
             all.extend(ui_strings(lang).entries());
