@@ -138,6 +138,7 @@ flowchart TB
 
 - **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
 - **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`, heard only from programs in Mako's own folder ([NOTES.md](../NOTES.md) has what guards it)
+- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
 - **Control pipe:** `\\.\pipe\mako-control-<sanitized_user>-<session>`, for `mako-ctl` only, and only while *Settings → General → Let tools control Mako* is on. The server is `platform-windows/src/control/`; [NOTES.md](../NOTES.md) has what guards it.
 
 | Direction | Message Type | Purpose |
