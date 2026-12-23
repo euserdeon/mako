@@ -19,7 +19,7 @@ use windows::Win32::Security::{
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx, LABEL_SECURITY_INFORMATION,
     OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
-    TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid,
+    TokenImpersonation, TokenIntegrityLevel, WELL_KNOWN_SID_TYPE, WinLowLabelSid,
 };
 use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
@@ -31,8 +31,8 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use super::pipe::{MEDIUM, PATIENCE, Who};
 use super::*;
 
-const SOON: Duration = Duration::from_secs(10);
-const ERROR_ACCESS_DENIED: i32 = 5;
+pub(crate) const SOON: Duration = Duration::from_secs(10);
+pub(crate) const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 
 /// A pipe name nobody else has.
@@ -52,7 +52,7 @@ fn server(name: &str) -> (ControlServer, Receiver<ControlCommand>) {
     (server.expect("a pipe"), told)
 }
 
-fn open_with(name: &str, access: u32) -> std::io::Result<File> {
+pub(crate) fn open_with(name: &str, access: u32) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).access_mode(access);
     let until = Instant::now() + SOON;
@@ -211,7 +211,7 @@ fn a_sandbox_is_turned_away() {
     let (_server, told) = server(&name);
     let there = name.clone();
     let opened = std::thread::spawn(move || {
-        go_low();
+        go_down_to(WinLowLabelSid);
         let opened = [CLIENT_ACCESS, 0x0012_0089, 0x0010_0002]
             .map(|access| open_with(&there, access).map_err(|error| error.raw_os_error()));
         // SAFETY: Back to the token of the process.
@@ -224,8 +224,8 @@ fn a_sandbox_is_turned_away() {
     assert!(told.try_recv().is_err());
 }
 
-/// This thread goes on with the integrity of a program in a sandbox.
-fn go_low() {
+/// This thread goes on with less integrity: `WinLowLabelSid` is that of a program in a sandbox.
+pub(crate) fn go_down_to(integrity: WELL_KNOWN_SID_TYPE) {
     let mut token = HANDLE::default();
     let mut low = HANDLE::default();
     let mut sid = [0u32; 17];
@@ -245,7 +245,7 @@ fn go_low() {
         .unwrap();
         let low = Owned(low);
         let place = PSID(sid.as_mut_ptr().cast());
-        CreateWellKnownSid(WinLowLabelSid, None, Some(place), &raw mut size).unwrap();
+        CreateWellKnownSid(integrity, None, Some(place), &raw mut size).unwrap();
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES { Sid: place, Attributes: SE_GROUP_INTEGRITY as u32 },
         };
@@ -318,7 +318,7 @@ unsafe fn written(rights: PSECURITY_DESCRIPTOR, what: OBJECT_SECURITY_INFORMATIO
 #[test]
 fn only_this_user_is_let_in() {
     let stop = Stop::new().unwrap();
-    let listener = Listener::create(&name(), &stop, |_| {}).unwrap();
+    let listener = Listener::<ControlCommand>::create(&name(), &stop, |_| {}).unwrap();
     let mut rights = PSECURITY_DESCRIPTOR::default();
     let what = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     // SAFETY: Windows' own allocation, which `written` frees.
@@ -496,7 +496,7 @@ fn a_busy_dock_is_put_back_all_the_same() {
 #[test]
 fn what_is_due_is_done_with_nobody_on_the_line() {
     let stop = Stop::new().unwrap();
-    let mut listener = Listener::create(&name(), &stop, |_| {}).unwrap();
+    let mut listener = Listener::<ControlCommand>::create(&name(), &stop, |_| {}).unwrap();
     let began = Instant::now();
     let turn = listener.next(Some(began + Duration::from_millis(60)));
     assert_eq!(turn, Turn::Nobody);

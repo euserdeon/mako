@@ -86,15 +86,7 @@ impl ControlCommand {
 
     /// The command `line` holds, or why it is refused.
     pub fn decode(line: &[u8]) -> Result<Self, Refusal> {
-        if line.len() > MAX_COMMAND_BYTES {
-            return Err(Refusal::TooLong);
-        }
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        // `serde` would read a command out of a list too.
-        if line.contains(&b'\n') || !line.starts_with(b"{") {
-            return Err(Refusal::Malformed);
-        }
+        let line = one_object(line, MAX_COMMAND_BYTES)?;
         let command = serde_json::from_slice::<Self>(line).map_err(|_| {
             let named = serde_json::from_slice::<serde_json::Value>(line).ok();
             let name = named.as_ref().and_then(|value| value.get("type")?.as_str());
@@ -113,6 +105,20 @@ impl ControlCommand {
             _ => true,
         }
     }
+}
+
+/// `line` without its break, when it is one line, of `longest` bytes at most, and may be an object.
+pub(crate) fn one_object(line: &[u8], longest: usize) -> Result<&[u8], Refusal> {
+    if line.len() > longest {
+        return Err(Refusal::TooLong);
+    }
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    // `serde` would read a command out of a list too.
+    if line.contains(&b'\n') || !line.starts_with(b"{") {
+        return Err(Refusal::Malformed);
+    }
+    Ok(line)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,12 +249,21 @@ pub fn ask_control(
     command: ControlCommand,
     patience: Duration,
 ) -> Result<ControlReply, IpcError> {
+    within(pipe, patience, move |pipe, until| ask(pipe, command, until))
+}
+
+/// What comes of `talk` on `pipe`, giving up after `patience`.
+pub(crate) fn within<T: Send + 'static>(
+    pipe: &str,
+    patience: Duration,
+    talk: impl FnOnce(&str, Instant) -> Result<T, IpcError> + Send + 'static,
+) -> Result<T, IpcError> {
     let (tell, told) = mpsc::channel();
     let name = pipe.to_string();
     let until = Instant::now() + patience;
     // Of its own: a pipe that never answers cannot be read with a deadline from here.
     std::thread::spawn(move || {
-        let _ = tell.send(ask(&name, command, until));
+        let _ = tell.send(talk(&name, until));
     });
     told.recv_timeout(patience).unwrap_or_else(|_| {
         Err(IpcError::Io {
@@ -272,7 +287,7 @@ fn ask(pipe: &str, command: ControlCommand, until: Instant) -> Result<ControlRep
 }
 
 /// Opens `pipe`, waiting for its turn while another client is at it.
-fn open(pipe: &str, until: Instant) -> std::io::Result<std::fs::File> {
+pub(crate) fn open(pipe: &str, until: Instant) -> std::io::Result<std::fs::File> {
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -288,7 +303,12 @@ fn open(pipe: &str, until: Instant) -> std::io::Result<std::fs::File> {
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < until =>
             {
-                std::thread::sleep(Duration::from_millis(10));
+                // A turn takes much less than this.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Its turn never came: not the same as a pipe to try again in a moment.
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
             opened => return opened,
         }

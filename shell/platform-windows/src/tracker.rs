@@ -1574,7 +1574,7 @@ pub(crate) fn window_exe_path(hwnd: HWND) -> Option<String> {
         .or(Some(path))
 }
 
-fn query_process_exe_path(pid: u32) -> Option<String> {
+pub(crate) fn query_process_exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }

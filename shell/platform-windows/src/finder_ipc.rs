@@ -1,10 +1,14 @@
 //! Windows named-pipe IPC servers: Finder (`\\.\pipe\mako-finder-<user>`), Dock
 //! (`\\.\pipe\mako-dock-<user>`) and Settings (`\\.\pipe\mako-settings-<user>`).
+//!
+//! The Dock's is always there, and the Dock may be an administrator: it is guarded as the one of
+//! `mako-ctl` is (`control::pipe`), and hears Mako's own programs alone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use shell_ipc::{
     ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, NotesMessage,
@@ -28,9 +32,14 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitFo
 use windows::core::PCWSTR;
 
 use crate::app_window::AppWakeHandle;
+use crate::control::pipe::{Listener, Stop, Turn};
 use crate::finder_window::FinderWakeHandle;
+use crate::probe_dwm_visual::capture_log;
 use crate::tracker::to_wide_null;
 use crate::window::DockWakeHandle;
+
+#[cfg(test)]
+mod tests;
 
 struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
@@ -217,29 +226,82 @@ impl FinderIpcServer {
     }
 }
 
+/// When a name that another still has is tried again.
+const NAME_AGAIN: Duration = Duration::from_millis(200);
+/// A program that keeps being refused is written down once in this long.
+const REFUSED_AGAIN: Duration = Duration::from_secs(60);
+
 /// Background named-pipe server listening on `\\.\pipe\mako-dock-<user>` for messages
-/// to the Dock (from Finder and Settings).
+/// to the Dock (from Mako's other programs).
 pub struct DockIpcServer {
-    _server: PipeServer,
+    stop: Stop,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl DockIpcServer {
     pub fn start(tx: Sender<FinderMessage>, wake: DockWakeHandle) -> Option<Self> {
-        Self::start_on_pipe(default_dock_pipe_name(), tx, wake)
+        let hear = move |message| {
+            let _ = tx.send(message);
+            wake.wake();
+        };
+        Self::listen(&default_dock_pipe_name(), hear, capture_log)
     }
 
-    pub fn start_on_pipe(
-        pipe_name: String,
-        tx: Sender<FinderMessage>,
-        wake: DockWakeHandle,
+    fn listen(
+        name: &str,
+        hear: impl FnMut(FinderMessage) + Send + 'static,
+        log: fn(&str),
     ) -> Option<Self> {
-        let server = PipeServer::start("mako-dock-ipc", pipe_name, move |line, _| {
-            if let Ok(msg) = decode_line::<FinderMessage>(line) {
-                let _ = tx.send(msg);
-                wake.wake();
+        let stop = Stop::new()?;
+        let (name, told) = (name.to_string(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("mako-dock-ipc".into())
+            .spawn(move || listen_to_mako(&name, &told, hear, log))
+            .ok()?;
+        Some(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for DockIpcServer {
+    fn drop(&mut self) {
+        self.stop.set();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Hands over what the pipe `name` hears, until told to stop.
+fn listen_to_mako(
+    name: &str,
+    stop: &Stop,
+    mut hear: impl FnMut(FinderMessage),
+    log: fn(&str),
+) {
+    let mut complain = log;
+    let mut listener = loop {
+        if let Some(listener) = Listener::create(name, stop, complain) {
+            break listener;
+        }
+        // Once will do.
+        complain = |_| {};
+        if stop.within(NAME_AGAIN) {
+            return;
+        }
+    };
+    let mut noted: Option<Instant> = None;
+    loop {
+        match listener.next(None) {
+            Turn::Stop => return,
+            Turn::Nobody => {}
+            Turn::Asked(message) => hear(message),
+            Turn::Refused(why) => {
+                if noted.is_none_or(|noted| noted.elapsed() >= REFUSED_AGAIN) {
+                    noted = Some(Instant::now());
+                    log(&format!("dock: a message was refused, {why:?}"));
+                }
             }
-        })?;
-        Some(Self { _server: server })
+        }
     }
 }
 

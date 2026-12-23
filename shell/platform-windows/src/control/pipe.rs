@@ -1,17 +1,26 @@
-//! The pipe `mako-ctl` asks through, one command at a time.
+//! The pipes the shell listens on, one message at a time: what `mako-ctl` asks of it, and what
+//! Mako's own programs tell the Dock.
 //!
-//! Who can open it is up to Windows: this user alone, from no other computer and from no sandbox
+//! Who can open one is up to Windows: this user alone, from no other computer and from no sandbox
 //! (`elevation::for_this_user_alone`). Whoever does is looked at again by their token before what
-//! they wrote is read as a command, for the session of Windows they are in too.
+//! they wrote is read as a message, for the session of Windows they are in too.
 //!
-//! There is one instance of it, made with the shell and kept: no other program can take the name
+//! Where only Mako's own programs have something to say (`Message::FROM_MAKO`), whoever is not in
+//! the folder this one is in is let go before a word of theirs is waited for. That keeps out the
+//! programs that were not made to get in, and no more: one that was can go into a program of
+//! Mako's, or into its folder, as the user may. So no message is one that would hand such a
+//! program the rights of a shell that is an administrator.
+//!
+//! There is one instance of each, made with the shell and kept: no other program can take the name
 //! in between, and nobody makes a second one.
 
+use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shell_ipc::control::{ControlCommand, ControlReply, MAX_COMMAND_BYTES, Refusal};
-use shell_ipc::encode_line;
+use shell_ipc::{FinderMessage, MAX_FINDER_MESSAGE_BYTES, encode_line};
 use windows::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
 };
@@ -25,8 +34,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, INFINITE, OpenProcessToken, OpenThreadToken,
@@ -35,12 +45,44 @@ use windows::Win32::System::Threading::{
 use windows::core::PCWSTR;
 
 use crate::elevation::{Owned, for_this_user_alone};
-use crate::tracker::to_wide_null;
+use crate::tracker::{query_process_exe_path, to_wide_null};
 
 /// How long a client has to say what it wants, and then to read the answer: the next one waits.
-pub(super) const PATIENCE: Duration = Duration::from_secs(2);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(2);
 /// The integrity of an app with the usual rights; one in a sandbox has less.
-pub(super) const MEDIUM: u32 = 0x2000;
+pub(crate) const MEDIUM: u32 = 0x2000;
+
+/// What is said on a pipe, and who has something to say on it.
+pub(crate) trait Message: Sized {
+    /// What the log calls the pipe.
+    const PIPE: &str;
+    /// In bytes, the line break included.
+    const LONGEST: usize;
+    /// Mako's own programs alone.
+    const FROM_MAKO: bool;
+
+    fn decode(line: &[u8]) -> Result<Self, Refusal>;
+}
+
+impl Message for ControlCommand {
+    const PIPE: &str = "control";
+    const LONGEST: usize = MAX_COMMAND_BYTES;
+    const FROM_MAKO: bool = false;
+
+    fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        Self::decode(line)
+    }
+}
+
+impl Message for FinderMessage {
+    const PIPE: &str = "dock";
+    const LONGEST: usize = MAX_FINDER_MESSAGE_BYTES;
+    const FROM_MAKO: bool = true;
+
+    fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        Self::decode(line)
+    }
+}
 
 /// An event set by hand.
 struct Event(Owned);
@@ -62,20 +104,20 @@ impl Event {
 
 /// Tells the listener to stop, from any thread.
 #[derive(Clone)]
-pub(super) struct Stop(Arc<Event>);
+pub(crate) struct Stop(Arc<Event>);
 
 impl Stop {
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         Event::new().map(|event| Self(Arc::new(event)))
     }
 
-    pub(super) fn set(&self) {
+    pub(crate) fn set(&self) {
         // SAFETY: The event is alive for as long as `self` is.
         let _ = unsafe { SetEvent(self.0.handle()) };
     }
 
     /// Whether it was told to, within `time`.
-    fn within(&self, time: Duration) -> bool {
+    pub(crate) fn within(&self, time: Duration) -> bool {
         // SAFETY: As above.
         unsafe { WaitForSingleObject(self.0.handle(), time.as_millis() as u32) == WAIT_OBJECT_0 }
     }
@@ -83,8 +125,8 @@ impl Stop {
 
 /// What came of waiting for a client.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Turn {
-    Asked(ControlCommand),
+pub(crate) enum Turn<T> {
+    Asked(T),
     Refused(Refusal),
     /// None came in time, or one that said nothing.
     Nobody,
@@ -100,24 +142,32 @@ enum Ended {
     Stopped,
 }
 
-pub(super) struct Listener {
+pub(crate) struct Listener<T> {
     pipe: Owned,
     done: Event,
     stop: Stop,
     me: Who,
+    /// The folder of Mako's programs, where only those may speak.
+    home: Option<String>,
     /// A client took it, and is to be let go before the next.
     taken: bool,
+    says: PhantomData<T>,
 }
 
-impl Listener {
-    pub(super) fn create(name: &str, stop: &Stop, log: fn(&str)) -> Option<Self> {
+impl<T: Message> Listener<T> {
+    pub(crate) fn create(name: &str, stop: &Stop, log: fn(&str)) -> Option<Self> {
         let me = Who::this_process()?;
         let done = Event::new()?;
         // Without the rights it is to have it is not made at all: the usual ones let more in.
         let Some(rights) = for_this_user_alone() else {
-            log("control: no pipe, as its rights could not be made");
+            log(&format!("{}: no pipe, as its rights could not be made", T::PIPE));
             return None;
         };
+        let home = T::FROM_MAKO.then(|| folder_of(std::process::id()));
+        if home == Some(None) {
+            log(&format!("{}: no pipe, as Mako's folder is not known", T::PIPE));
+            return None;
+        }
         let name = to_wide_null(name);
         // SAFETY: The name and the rights outlive the call.
         let pipe = unsafe {
@@ -133,19 +183,27 @@ impl Listener {
             )
         };
         if pipe.is_invalid() {
-            log(&format!("control: no pipe: {}", windows::core::Error::from_thread()));
+            log(&format!("{}: no pipe: {}", T::PIPE, windows::core::Error::from_thread()));
             return None;
         }
-        Some(Self { pipe: Owned(pipe), done, stop: stop.clone(), me, taken: false })
+        Some(Self {
+            pipe: Owned(pipe),
+            done,
+            stop: stop.clone(),
+            me,
+            home: home.flatten(),
+            taken: false,
+            says: PhantomData,
+        })
     }
 
     #[cfg(test)]
-    pub(super) fn handle(&self) -> HANDLE {
+    pub(crate) fn handle(&self) -> HANDLE {
         self.pipe.0
     }
 
     /// Waits for a client, and for what it asks, until `until` at most.
-    pub(super) fn next(&mut self, until: Option<Instant>) -> Turn {
+    pub(crate) fn next(&mut self, until: Option<Instant>) -> Turn<T> {
         // Only then: one that came while nobody was waiting would be let go unheard.
         if std::mem::take(&mut self.taken) {
             // SAFETY: Our own pipe.
@@ -157,6 +215,8 @@ impl Listener {
         let ended = self.finish(&wait, started, until, true);
         self.taken = matches!(ended, Ended::Moved(_) | Ended::Failed);
         match ended {
+            // Before a word: one that has no business here must not keep the others waiting.
+            Ended::Moved(_) if !self.may_speak() => Turn::Refused(Refusal::NotAllowed),
             Ended::Moved(_) => self.hear(),
             Ended::Stopped => Turn::Stop,
             Ended::Late => Turn::Nobody,
@@ -167,11 +227,22 @@ impl Listener {
         }
     }
 
-    fn hear(&mut self) -> Turn {
-        let mut said = Vec::with_capacity(MAX_COMMAND_BYTES);
+    /// Whether the program on the other end is one that has something to say here.
+    fn may_speak(&self) -> bool {
+        let Some(home) = &self.home else {
+            return true;
+        };
+        let mut id = 0;
+        // SAFETY: Writes the number of the client's process to a local.
+        let known = unsafe { GetNamedPipeClientProcessId(self.pipe.0, &raw mut id) };
+        known.is_ok() && folder_of(id).as_ref() == Some(home)
+    }
+
+    fn hear(&mut self) -> Turn<T> {
+        let mut said = Vec::new();
+        let mut chunk = vec![0u8; T::LONGEST.min(4096)];
         let until = Instant::now() + PATIENCE;
-        while !said.contains(&b'\n') && said.len() <= MAX_COMMAND_BYTES {
-            let mut chunk = [0u8; MAX_COMMAND_BYTES];
+        while !said.contains(&b'\n') && said.len() <= T::LONGEST {
             match self.read(&mut chunk, until, true) {
                 Ended::Moved(read) if read > 0 => said.extend_from_slice(&chunk[..read]),
                 Ended::Stopped => return Turn::Stop,
@@ -185,8 +256,8 @@ impl Listener {
         if !self.client().is_some_and(|client| client.may_ask(&self.me)) {
             return Turn::Refused(Refusal::NotAllowed);
         }
-        match ControlCommand::decode(&said) {
-            Ok(command) => Turn::Asked(command),
+        match T::decode(&said) {
+            Ok(message) => Turn::Asked(message),
             Err(why) => Turn::Refused(why),
         }
     }
@@ -210,7 +281,7 @@ impl Listener {
     }
 
     /// Tells the client, and waits for it to have read it: what it has not is lost as it is let go.
-    pub(super) fn answer(&mut self, reply: &ControlReply) {
+    pub(crate) fn answer(&mut self, reply: &ControlReply) {
         let Ok(line) = encode_line(reply) else {
             return;
         };
@@ -288,18 +359,24 @@ impl Listener {
     }
 }
 
+/// Where the program of the process `id` is, as two of them are compared.
+fn folder_of(id: u32) -> Option<String> {
+    let exe = query_process_exe_path(id)?;
+    Some(Path::new(&exe).parent()?.to_str()?.to_lowercase())
+}
+
 /// Whose a token is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Who {
+pub(crate) struct Who {
     /// Their SID, as it is in memory.
-    pub(super) user: Vec<u8>,
-    pub(super) session: u32,
-    pub(super) integrity: u32,
-    pub(super) sandboxed: bool,
+    pub(crate) user: Vec<u8>,
+    pub(crate) session: u32,
+    pub(crate) integrity: u32,
+    pub(crate) sandboxed: bool,
 }
 
 impl Who {
-    pub(super) fn this_process() -> Option<Self> {
+    pub(crate) fn this_process() -> Option<Self> {
         let mut token = HANDLE::default();
         // SAFETY: Our own token, only read, and closed.
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }.ok()?;
@@ -330,7 +407,7 @@ impl Who {
     }
 
     /// Whether they may ask anything of `shell`.
-    pub(super) fn may_ask(&self, shell: &Self) -> bool {
+    pub(crate) fn may_ask(&self, shell: &Self) -> bool {
         self.user == shell.user
             && self.session == shell.session
             && self.integrity >= MEDIUM

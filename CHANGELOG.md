@@ -217,6 +217,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **The Dock takes its settings from Mako's own programs only:** any program of the user's could change them, or ask for Mako to run as administrator, by writing to the pipe Settings uses, and one that opened it and said nothing kept Settings from getting through. Others are now let go at once, and nothing comes from the network or from a sandbox.
 - **The first right click on the desktop opens its menu at once:** after an install it waited 3 to 5 seconds for the graphics driver to make the glass ready. That now starts with the desktop itself, and a menu asked for even sooner comes on the plain blur meanwhile. The glass also has the right wallpaper behind it from its first frame on, after a start as after another wallpaper is chosen.
 - **The corners of menus and panels are clean:** the fine light and dark lines of their edge broke into dashes where it turns, most of all on a display at 100%. They now go on evenly round the corner, and are as they were along the sides.
 - **The app picked with `Alt+Tab` comes forward sooner once `Alt` is let go of:** its picture is made while the switcher is still on it, and nothing waits any more for the switcher to be seen gone. Maximized apps that draw their own title bar no longer take a slower way there.

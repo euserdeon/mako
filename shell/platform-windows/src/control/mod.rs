@@ -39,9 +39,9 @@ use crate::probe_dwm_visual::capture_log;
 use crate::window::DockWakeHandle;
 
 pub mod consent;
-mod pipe;
+pub(crate) mod pipe;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use pipe::{Listener, Stop, Turn};
 
@@ -340,7 +340,7 @@ fn hear(
 }
 
 fn serve(
-    mut listener: Listener,
+    mut listener: Listener<ControlCommand>,
     mut hear: impl FnMut(ControlCommand) -> ControlReply,
     log: fn(&str),
 ) {

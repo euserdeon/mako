@@ -6,8 +6,9 @@
 //! What tools may ask of the Dock goes over another, with rules of its own ([`control`]).
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shell_core::activity::ActivityTab;
@@ -16,6 +17,8 @@ use shell_core::{Appearance, DesktopPreferences, Language, ScreenRect, SettingsP
 use thiserror::Error;
 
 pub mod control;
+
+use control::Refusal;
 
 /// Errors returned by IPC message framing or pipe client I/O.
 #[derive(Debug, Error)]
@@ -113,6 +116,60 @@ pub enum FinderMessage {
     /// Apps' own icons changed elsewhere (Settings gave them theirs back): the Dock reads the
     /// list again.
     CustomIconsChanged,
+}
+
+/// The longest message the Dock takes, its line break included.
+pub const MAX_FINDER_MESSAGE_BYTES: usize = 64 * 1024;
+/// How long a message has to be heard by the Dock, whose thread for them waits for nothing else.
+const HEARD_WITHIN: Duration = Duration::from_secs(5);
+
+impl FinderMessage {
+    /// The message `line` holds, or why the Dock does not take it.
+    pub fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        let line = control::one_object(line, MAX_FINDER_MESSAGE_BYTES)?;
+        let message = serde_json::from_slice(line).map_err(|_| Refusal::Malformed)?;
+        match &message {
+            Self::SetDynamicWallpaper { light_path, dark_path, .. }
+                if ![light_path, dark_path].into_iter().flatten().all(|path| may_be_a_file(path)) =>
+            {
+                Err(Refusal::Malformed)
+            }
+            _ => Ok(message),
+        }
+    }
+}
+
+/// Whether `path` is of a file on a drive or in a shared folder, or empty. What else Windows opens
+/// by a path, such as a device or the pipe of another program, is not for the Dock to open: it may
+/// be an administrator.
+fn may_be_a_file(path: &str) -> bool {
+    if path.trim().is_empty() {
+        return true;
+    }
+    let path = path.replace('/', r"\");
+    let on_drive = |path: &str| {
+        matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+    };
+    let in_share = |path: &str| {
+        let mut parts = path.split('\\');
+        let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let not_files = ["", "pipe", "mailslot", "ipc$"];
+        !matches!(server, "" | "." | "?")
+            && !not_files.iter().any(|other| share.eq_ignore_ascii_case(other))
+    };
+    if path.contains(char::is_control) {
+        return false;
+    }
+    let Some(place) = path.strip_prefix(r"\\") else {
+        return on_drive(&path);
+    };
+    let Some(place) = place.strip_prefix(r"?\") else {
+        return in_share(place);
+    };
+    match place.split_at_checked(4) {
+        Some((unc, share)) if unc.eq_ignore_ascii_case(r"UNC\") => in_share(share),
+        _ => on_drive(place),
+    }
 }
 
 /// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
@@ -406,9 +463,19 @@ pub fn send_dock_message(
     Ok(None)
 }
 
-/// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`).
+/// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`),
+/// and waits until the Dock has heard it: it looks at which program speaks, and one that closed
+/// right after its last word would be nobody by then.
 pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
-    send_line(pipe_path, msg)
+    let line = encode_line(msg)?;
+    control::within(pipe_path, HEARD_WITHIN, move |pipe, until| {
+        let failed = |source| IpcError::Io { pipe: pipe.to_string(), source };
+        let mut stream = control::open(pipe, until).map_err(failed)?;
+        stream.write_all(line.as_bytes()).map_err(failed)?;
+        // It answers nothing. This ends as it lets go, which is an error to Windows.
+        while matches!(stream.read(&mut [0; 16]), Ok(read) if read > 0) {}
+        Ok(())
+    })
 }
 
 /// Sends a single `SettingsMessage` to a listening Settings named pipe.
@@ -510,6 +577,84 @@ mod tests {
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
         );
+    }
+
+    /// What the Dock makes of the bytes on its pipe.
+    #[test]
+    fn the_dock_takes_one_whole_message_and_no_more() {
+        let line = encode_line(&FinderMessage::CalendarChanged).unwrap();
+        assert_eq!(FinderMessage::decode(line.as_bytes()), Ok(FinderMessage::CalendarChanged));
+        let preview = FinderMessage::AppearancePreview { appearance: Appearance::default() };
+        let line = encode_line(&preview).unwrap();
+        assert!(line.len() < MAX_FINDER_MESSAGE_BYTES / 4, "{}", line.len());
+        assert_eq!(FinderMessage::decode(line.as_bytes()), Ok(preview));
+
+        let long = format!(
+            "{{\"type\":\"calendar_changed\"{}}}\n",
+            " ".repeat(MAX_FINDER_MESSAGE_BYTES)
+        );
+        assert_eq!(FinderMessage::decode(long.as_bytes()), Err(Refusal::TooLong));
+        for bytes in [
+            &b""[..],
+            b"\n",
+            b"\xff\xfe\n",
+            b"[\"calendar_changed\"]\n",
+            b"\"calendar_changed\"\n",
+            b"{\"type\":\"calendar_changed\"\n",
+            b"{\"type\":\"calendar_changed\"} {}\n",
+            b"{\"type\":\"calendar_changed\"}\n{\"type\":\"pong\"}\n",
+            b"{\"type\":\"run\"}\n",
+            b"{\"type\":\"set_run_as_admin\"}\n",
+            b"{\"type\":\"set_run_as_admin\",\"enabled\":\"yes\"}\n",
+        ] {
+            let said = String::from_utf8_lossy(bytes);
+            assert_eq!(FinderMessage::decode(bytes), Err(Refusal::Malformed), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_wallpaper_is_a_file_and_not_a_device_or_a_pipe() {
+        let decoded = |path: &str| {
+            let message = FinderMessage::SetDynamicWallpaper {
+                enabled: true,
+                light_path: None,
+                dark_path: Some(path.into()),
+            };
+            let decoded = FinderMessage::decode(encode_line(&message).unwrap().as_bytes());
+            assert!(decoded.as_ref().is_ok_and(|same| *same == message) || decoded.is_err());
+            decoded.is_ok()
+        };
+        for path in [
+            "",
+            r"C:\Users\someone\Pictures\dia de sol \u{e9}.jpg",
+            "d:/pictures/night.webp",
+            r"\\nas\pictures\night.png",
+            r"\\?\C:\a folder\night.png",
+            r"\\?\UNC\nas\pictures\night.png",
+        ] {
+            assert!(decoded(path), "{path}");
+        }
+        for path in [
+            r"night.png",
+            r"..\night.png",
+            r"C:night.png",
+            r"\night.png",
+            r"\\.\pipe\x.png",
+            r"//./pipe/x.png",
+            r"//?/pipe/x.png",
+            r"\\?\pipe\x.png",
+            r"\\?\GLOBALROOT\Device\NamedPipe\x.png",
+            r"\\.\C:\night.png",
+            r"\??\C:\night.png",
+            r"\\nas\pipe\x.png",
+            r"\\nas\PIPE\x.png",
+            r"\\?\unc\nas\Pipe\x.png",
+            r"\\nas",
+            r"\\nas\\pipe\x.png",
+            "C:\\night.png\0.jpg",
+        ] {
+            assert!(!decoded(path), "{path}");
+        }
     }
 
     #[test]
