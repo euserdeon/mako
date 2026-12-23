@@ -583,9 +583,183 @@ fn shown_by(look: &Look) -> Arc<[bool]> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::mpsc;
 
     use super::*;
+
+    /// What this process has taken for itself, and what of it is in memory, in MB.
+    fn memory() -> (f64, f64) {
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut is = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: Written into a local of the size told.
+        _ = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                std::ptr::from_mut(&mut is).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size,
+            )
+        };
+        let mb = |bytes: usize| bytes as f64 / f64::from(1 << 20);
+        (mb(is.PrivateUsage), mb(is.WorkingSetSize))
+    }
+
+    /// What a first opening costs, step by step: alone in a process, and in release. With
+    /// `MAKO_EMOJI_ALBUM` a folder, what is drawn is kept there; with `MAKO_EMOJI_FONT` it is drawn
+    /// from that file.
+    /// `cargo test --release -p platform-windows emoji_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn emoji_costs() {
+        let face = std::env::var_os("MAKO_EMOJI_FONT")
+            .map_or(Face::Windows, |file| Face::File(file.into()));
+        let (side, size) = (44, 32);
+        let look = Look {
+            face: face.clone(),
+            side,
+            size,
+            ink: (236, 238, 244),
+        };
+        let mut last = (Instant::now(), memory());
+        println!("{face:?}: at first {:.1} MB, {:.1} in memory", last.1.0, last.1.1);
+        let mut step = |what: &str| {
+            let (took, now) = (last.0.elapsed(), memory());
+            println!(
+                "{what:<34} {:>7.1} ms  {:+6.1} MB ({:.1})  in memory {:+6.1} ({:.1})",
+                took.as_secs_f64() * 1000.0,
+                now.0 - last.1.0,
+                now.0,
+                now.1 - last.1.1,
+                now.1
+            );
+            last = (Instant::now(), now);
+        };
+        _ = emojis().len();
+        step("the list");
+        group_marks(20, 15.0);
+        step("the buttons' drawings");
+        let texts = |of: std::ops::Range<usize>| -> Vec<String> {
+            let of = emojis()[of].iter();
+            of.map(|emoji| emoji.text(SkinTone::Yellow)).collect()
+        };
+        let all = emojis().len();
+        for time in ["first", "second"] {
+            println!("the {time} time");
+            let mut pictures = EmojiPictures::new(face.clone(), (side, size), look.ink, || {});
+            step("  the pictures, to open with");
+            for page in [0..54, 900..954] {
+                let page = texts(page);
+                pictures.want(page.iter().cloned());
+                while page.iter().any(|text| matches!(pictures.get(text), Picture::Waiting)) {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                step("  a page of them");
+            }
+            pictures.later(texts(0..all).into_iter());
+            let since = Instant::now();
+            loop {
+                let shelf = pictures.shared.shelf();
+                if shelf.later.is_empty() && shelf.drawing.is_empty() {
+                    break;
+                }
+                drop(shelf);
+                assert!(since.elapsed() < Duration::from_secs(50), "drawn ahead");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pictures.learn();
+            step("  all the others, ahead");
+            std::thread::sleep(REST + Duration::from_millis(300));
+            step("  at rest");
+            drop(pictures);
+            std::thread::sleep(Duration::from_millis(100));
+            step("  the picker closed");
+            crate::dpi::give_back_freed_memory();
+            step("  what was freed given back");
+        }
+    }
+
+    #[test]
+    fn what_the_album_has_needs_no_font_and_what_is_far_is_let_go_of() {
+        let folder = std::env::temp_dir().join(format!("mako-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        // A size no other test has: what is kept of the last picker is nobody else's then. And
+        // Windows' font by its file, which no other test asks what it has: it is asked but once.
+        let (side, size) = (28, 25);
+        let windows = std::env::var_os("WINDIR").map_or_else(|| "C:/Windows".into(), PathBuf::from);
+        let font = Face::File(windows.join("Fonts/seguiemj.ttf"));
+        let open = |face: Face, tell: mpsc::Sender<()>| {
+            let album = Album::within(&folder, &face, side, size);
+            assert!(album.is_some());
+            let tell = Mutex::new(tell);
+            EmojiPictures::with(album, face, (side, size), (9, 9, 9), move || {
+                _ = tell.lock().unwrap().send(())
+            })
+        };
+        let texts: Vec<String> = emojis()[..40]
+            .iter()
+            .map(|emoji| emoji.text(SkinTone::Yellow))
+            .collect();
+        let (tell, told) = mpsc::channel();
+        let mut pictures = open(font.clone(), tell);
+        // Nobody waits for the font to say what it has; it does, and nothing else is told.
+        assert!(pictures.shows(0));
+        pictures.later(texts.iter().cloned());
+        let album = Album::within(&folder, &font, side, size);
+        assert!(album.is_none(), "one at a time writes in it");
+        let since = Instant::now();
+        while pictures.shared.shelf().shows.is_none() || !pictures.shared.shelf().later.is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(20), "drawn");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pictures.learn();
+        assert!(!pictures.shows(usize::MAX));
+        assert!(pictures.shared.shelf().pictures.is_empty(), "nobody needs one yet");
+        drop(pictures);
+        assert!(told.recv_timeout(Duration::from_secs(20)).is_ok(), "told of what the font has");
+        // Those who drew let go of the album a moment later.
+        let since = Instant::now();
+        let album = loop {
+            if let Some(album) = Album::within(&folder, &font, side, size) {
+                break album;
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "let go of");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(album.shows().is_some());
+        assert!(texts[..39].iter().all(|text| !album.lacks(text)));
+        // Drawn by a font that is not there, it can only be the album's.
+        let nowhere = Look {
+            face: Face::File("nowhere.ttf".into()),
+            side,
+            size,
+            ink: (9, 9, 9),
+        };
+        let mut hand = Hand::new(nowhere, Some(album));
+        assert!(hand.picture(&texts[3]).is_some() && hand.pen.is_none());
+        assert!(hand.picture("\u{1F1E7}\u{1F1F7}").is_none());
+        drop(hand);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn no_more_are_held_than_are_about_to_be_seen() {
+        let (side, size) = (400, 30);
+        let pictures = EmojiPictures::new(Face::Symbols, (side, size), (9, 9, 9), || {});
+        let blank: Option<Arc<[u32]>> = Some(Arc::from(Vec::new()));
+        for text in ["a", "b", "c", "d", "e", "f", "g"] {
+            pictures.shared.shelf().pictures.insert(text.into(), blank.clone());
+        }
+        pictures.want(["a", "g"].into_iter().map(String::from));
+        let mut held: Vec<String> = pictures.shared.shelf().pictures.keys().cloned().collect();
+        held.sort();
+        assert_eq!(held, ["a", "g"]);
+        assert!((1..=HANDS).contains(&hands(&Face::Windows)));
+        assert_eq!(hands(&Face::Symbols), 1);
+    }
 
     #[test]
     fn they_come_as_asked_and_are_there_the_next_time() {
@@ -611,16 +785,15 @@ mod tests {
         drop(pictures);
         let again = open(tell);
         assert!(matches!(again.get("💀"), Picture::Here(_)));
-        // One that nobody asked for yet is drawn too, and told to nobody.
+        // With no album to keep them in, those that nobody asked for wait until somebody does.
         while told.try_recv().is_ok() {}
-        again.later(["\u{1F600}", "\u{1F1E7}\u{1F1F7}"].into_iter().map(String::from));
-        let since = Instant::now();
+        again.later(["\u{1F1E7}\u{1F1F7}"].into_iter().map(String::from));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(matches!(again.get("\u{1F1E7}\u{1F1F7}"), Picture::Waiting));
+        again.want(["\u{1F480}", "\u{1F1E7}\u{1F1F7}"].into_iter().map(String::from));
         while matches!(again.get("\u{1F1E7}\u{1F1F7}"), Picture::Waiting) {
-            assert!(since.elapsed() < Duration::from_secs(20), "drawn");
-            std::thread::sleep(Duration::from_millis(2));
+            told.recv_timeout(Duration::from_secs(20)).expect("drawn");
         }
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(told.try_recv().is_err());
         // In another ink all but the flags that are letters are good.
         drop(again);
         let other = EmojiPictures::new(Face::Windows, (26, 24), (240, 240, 240), || {});
