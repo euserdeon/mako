@@ -589,3 +589,129 @@ fn launcher_styles_snapshot() {
         }
     }
 }
+
+const ARROWS: [u16; 4] = [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0];
+
+/// Where the arrow `vk` leads from `from`.
+fn stepped(p: &mut LauncherPanel, from: Option<Control>, vk: u16) -> Option<Control> {
+    p.point_at(from);
+    p.by_keys = from.is_some();
+    p.on_key(vk);
+    settle(p);
+    p.active
+}
+
+fn at_page(style: LauncherStyle, tab: LauncherTab, typed: &str) -> LauncherPanel {
+    let mut p = styled(style);
+    p.go(Page::Tab(tab));
+    type_in(&mut p, typed);
+    settle(&mut p);
+    p
+}
+
+/// With nothing but the arrows one gets to everything, on every page of every style; and to everything
+/// that is found, as a list and as icons.
+#[test]
+fn the_arrows_reach_everything_in_every_style() {
+    for style in LauncherStyle::ALL {
+        for (tab, typed) in LauncherTab::ALL.into_iter().flat_map(|tab| [(tab, ""), (tab, "s")]) {
+            let mut p = at_page(style, tab, typed);
+            let (mut seen, mut left) = (Vec::new(), vec![p.active]);
+            while let Some(from) = left.pop() {
+                for vk in ARROWS {
+                    if let Some(to) = stepped(&mut p, from, vk).filter(|to| !seen.contains(to)) {
+                        seen.push(to);
+                        left.push(Some(to));
+                    }
+                }
+            }
+            let lost = p.controls().into_iter().map(|(control, _)| control).filter(|control| match control {
+                // The levels beside it take left and right.
+                Control::Part(Part::Mute) => false,
+                Control::Result(_) => !seen.contains(control),
+                _ => typed.is_empty() && !seen.contains(control),
+            });
+            let lost: Vec<Control> = lost.collect();
+            assert!(lost.is_empty(), "{style:?} {tab:?} {typed:?}: {lost:?}");
+        }
+    }
+}
+
+/// Down and up go through all the rows of a page, those out of sight too, before they leave the page; and
+/// neither goes from the page into the column beside it, or back.
+#[test]
+fn up_and_down_stay_where_they_are() {
+    for style in LauncherStyle::ALL {
+        let mut p = at_page(style, LauncherTab::Apps, "");
+        let (grid, count) = p.cells().unwrap();
+        assert!(p.scroll_end() > 0.0, "{style:?}: there is more than is seen");
+        let mut down = vec![0];
+        loop {
+            let at = down[down.len() - 1];
+            match stepped(&mut p, Some(Control::App(at)), VK_DOWN.0) {
+                Some(Control::App(next)) if next != at => down.push(next),
+                _ => break,
+            }
+            let now = p.rect_of(p.active.unwrap()).unwrap();
+            assert!(p.view_rect().contains(now.cx(), now.cy()), "{style:?}: it is brought into sight");
+        }
+        assert!(down.len() > 4 && down.is_sorted(), "{style:?}: {down:?}");
+        let (last, at) = (p.px(grid.cell(count - 1)), down[down.len() - 1]);
+        assert!(p.px(grid.cell(at)).y > last.y - last.h * 1.5, "{style:?}: {down:?} of {count}");
+        for &above in down[..down.len() - 1].iter().rev() {
+            let from = p.active.filter(|from| matches!(from, Control::App(_))).or(Some(Control::App(at)));
+            assert_eq!(stepped(&mut p, from, VK_UP.0), Some(Control::App(above)), "{style:?}: up again");
+        }
+        for tab in LauncherTab::ALL {
+            let mut p = at_page(style, tab, "");
+            for (from, _) in p.controls() {
+                let area = p.area_of(from);
+                for vk in [VK_UP.0, VK_DOWN.0] {
+                    let to = stepped(&mut p, Some(from), vk).unwrap();
+                    let to = p.area_of(to);
+                    let crosses = matches!((area, to), (Area::Page, Area::Column) | (Area::Column, Area::Page));
+                    assert!(!crosses, "{style:?} {tab:?}: {from:?} to {:?}", p.active);
+                }
+            }
+        }
+    }
+}
+
+/// Among icons that were found left and right go from one to the next; in a list they stay the text's.
+#[test]
+fn left_and_right_go_along_the_icons_found() {
+    let mut p = at_page(LauncherStyle::Tahoe, LauncherTab::Apps, "s");
+    let row = p.found_tiles().1.min(7);
+    assert!(row > 2);
+    for at in 1..row {
+        p.on_key(VK_RIGHT.0);
+        assert_eq!(p.active, Some(Control::Result(at)));
+    }
+    p.on_key(VK_RIGHT.0);
+    assert_eq!(p.active, Some(Control::Result(row - 1)), "not down into the list");
+    p.on_key(VK_LEFT.0);
+    assert_eq!(p.active, Some(Control::Result(row - 2)));
+    let opened = p.on_key(VK_RETURN.0);
+    assert!(matches!(opened, PanelAction::Close(PanelOutcome::LaunchApp(_))), "it opens that one");
+    let mut p = at_page(LauncherStyle::Classic, LauncherTab::Home, "st");
+    p.on_key(VK_LEFT.0);
+    assert_eq!(p.active, Some(Control::Result(0)));
+    p.on_char('e');
+    assert_eq!(p.query.text(), "set", "between the two");
+    // Nor do up and down leave what was found.
+    p.on_key(VK_UP.0);
+    assert_eq!(p.active, Some(Control::Result(0)));
+}
+
+/// The keyboard is seen on the tab that is shown too.
+#[test]
+fn the_keyboard_is_seen_on_the_chosen_tab() {
+    for style in [LauncherStyle::Classic, LauncherStyle::Bar, LauncherStyle::Sidebar] {
+        let mut p = styled(style);
+        let chosen = Some(Control::Tab(LauncherTab::Home));
+        p.point_at(chosen);
+        assert!(p.lens_target().is_none(), "{style:?}: the drop says it to the pointer");
+        p.by_keys = true;
+        assert!(p.lens_target().is_some(), "{style:?}");
+    }
+}
