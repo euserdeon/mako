@@ -257,7 +257,8 @@ trait GlassPanelController {
     fn is_popover(&self) -> bool {
         false
     }
-    /// How far the card has shrunk as it closes (`on_close`), its glass and all on it.
+    /// How far the card has shrunk as it closes (`on_close`), or has yet to grow as it opens
+    /// (`morphs_open`), its glass and all on it.
     fn glass_shrink(&self) -> Option<Shrink> {
         None
     }

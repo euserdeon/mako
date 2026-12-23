@@ -693,18 +693,18 @@ use super::tray::*;
         let (dw, dh) = panel.size_dip();
         let (cw, ch) = ((dw * scale).round(), (dh * scale).round());
         let shaped = panel.glass_body();
-        let body = match shaped {
-            Some(body) => GlassTile {
-                center: [body.center[0] + margin, body.center[1] + margin],
-                ..body
-            },
-            None => GlassTile {
-                center: [margin + cw * 0.5, margin + ch * 0.5],
-                half_size: [cw * 0.5, ch * 0.5],
-                radius: (panel.corner_radius_dip() * scale).round(),
-                lift: 0.0,
-            },
-        };
+        let mut body = shaped.unwrap_or(GlassTile {
+            center: [cw * 0.5, ch * 0.5],
+            half_size: [cw * 0.5, ch * 0.5],
+            radius: (panel.corner_radius_dip() * scale).round(),
+            lift: 0.0,
+        });
+        let mut alpha = alpha;
+        if let Some(shrink) = panel.glass_shrink() {
+            body = shrink.body(body);
+            alpha *= shrink.alpha;
+        }
+        body.center = body.center.map(|at| at + margin);
         let area = [margin, margin, cw, ch];
         let reach = reach_of(panel);
         let (ink, behind) =

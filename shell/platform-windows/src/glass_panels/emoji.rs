@@ -1040,6 +1040,8 @@ impl GlassPanelController for EmojiPanel<'_> {
             to: arrow.tip(self.card(), self.scale),
             zoom: 1.0 - (1.0 - SMALLEST) * gone,
             alpha: 1.0 - gone,
+            stretch: [1.0; 2],
+            drop: 0.0,
         })
     }
 

@@ -154,24 +154,41 @@ pub(super) struct PanelRuntime<'a> {
     pub(super) half_typed: u16,
 }
 
-/// A card on its way out, shrunk towards a point (`GlassPanelController::glass_shrink`).
+/// A card on its way out, shrunk towards a point, or on its way in from there
+/// (`GlassPanelController::glass_shrink`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Shrink {
     /// In pixels from the card's top-left.
     pub(super) to: [f32; 2],
     pub(super) zoom: f32,
     pub(super) alpha: f32,
+    /// How much further than its content the glass itself reaches, across and down.
+    pub(super) stretch: [f32; 2],
+    /// How much of a drop it still is: its corners as round as they can be at 1.
+    pub(super) drop: f32,
 }
 
 impl Shrink {
     /// Where `at` has gone.
     pub(super) fn place(&self, at: [f32; 2]) -> [f32; 2] {
-        [0, 1].map(|i| self.to[i] + (at[i] - self.to[i]) * self.zoom)
+        [0, 1].map(|i| self.to[i] + (at[i] - self.to[i]) * self.zoom * self.stretch[i])
+    }
+
+    /// What the glass of the whole card has become.
+    pub(super) fn body(&self, mut body: GlassTile) -> GlassTile {
+        body.center = self.place(body.center);
+        for (half, stretch) in body.half_size.iter_mut().zip(self.stretch) {
+            *half *= self.zoom * stretch;
+        }
+        body.radius *= self.zoom;
+        let round = body.half_size[0].min(body.half_size[1]);
+        body.radius += (round - body.radius).max(0.0) * self.drop;
+        body
     }
 }
 
 /// What a card has besides its glass, in the window's pixels: its arrow, content past its edge,
-/// and all of it smaller as it closes.
+/// and all of it smaller as it opens and closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Extras {
     arrow: Option<GlassArrow>,
@@ -194,11 +211,17 @@ impl Extras {
             arrow.center = [arrow.center[0] + at[0], arrow.center[1] + at[1]];
             arrow
         });
-        let middle = [at[0] + size[0] * 0.5, at[1] + size[1] * 0.5];
+        // What is on the card goes to that point too, however far the glass itself is.
+        let middle = |shrink: Shrink| {
+            [0, 1].map(|i| {
+                let from = shrink.to[i];
+                at[i] + from + (size[i] * 0.5 - from) * shrink.stretch[i]
+            })
+        };
         let loose = panel.loose_part().filter(|_| shrink.is_none());
         Self {
             arrow,
-            zoom: shrink.map(|shrink| (middle, shrink.zoom.max(0.001))),
+            zoom: shrink.map(|shrink| (middle(shrink), shrink.zoom.max(0.001))),
             loose: loose.map(|r| {
                 [
                     r.x + at[0],
@@ -371,9 +394,7 @@ impl PanelRuntime<'_> {
             lift: 0.0,
         });
         if let Some(shrink) = self.controller.glass_shrink() {
-            body.center = shrink.place(body.center);
-            body.half_size = body.half_size.map(|half| half * shrink.zoom);
-            body.radius *= shrink.zoom;
+            body = shrink.body(body);
         }
         body.center = [body.center[0] + self.cap_x, body.center[1] + self.cap_y];
         body
