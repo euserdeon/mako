@@ -590,7 +590,6 @@ impl PanelRuntime<'_> {
             let _ = unsafe { SetTimer(Some(self.hwnd), INK_TIMER_ID, INK_TIMER_MS, None) };
         }
         if let Some(behind) = behind {
-            self.controller.on_behind(&behind, &self.theme);
             let was = self.ink;
             let reach = reach_of(&*self.controller);
             self.ink = was.following(&behind, &self.theme, reach);

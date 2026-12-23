@@ -322,17 +322,6 @@ impl DockTheme {
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// The blur of a sheet of this glass that is read all over, in DIPs, over something as
-    /// `busy` (`0..=1`) as that: the Dock's own over what is calm, and as much more as it takes
-    /// for the letters over what is not.
-    pub fn sheet_blur_dips(&self, busy: f32) -> f32 {
-        let own = self.frost_dips();
-        own + (own.max(Self::BUSY_BLUR) - own) * busy.clamp(0.0, 1.0)
-    }
-
-    /// The blur it takes to read over a page of text, in DIPs.
-    const BUSY_BLUR: f32 = 10.0;
-
     pub fn flat_glass_opacity(&self) -> f32 {
         self.tint_ramp(0.30, 1.0)
     }

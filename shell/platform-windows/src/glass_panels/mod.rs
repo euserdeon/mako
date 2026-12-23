@@ -65,7 +65,7 @@ use crate::app_kit::input::to_ui_key;
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::gdi_dib::DibSurface;
-use crate::glass_ink::{Behind, GlassInk, MENU, POPOVER, Reach, SHEET, TILES};
+use crate::glass_ink::{GlassInk, MENU, POPOVER, Reach, SHEET, TILES};
 use crate::glass_menu::gpu::{
     Easing, GlassArrow, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial,
     MenuShader, TileFlow, as_picture,
@@ -318,8 +318,6 @@ trait GlassPanelController {
     fn on_open(&mut self, _animated: bool, _card: (i32, i32)) {}
     /// Its window has come up, in front of everything.
     fn on_shown(&mut self) {}
-    /// What is behind the Dock's clear glass (`glass_fuse`) was read: now, and as it changes.
-    fn on_behind(&mut self, _behind: &Behind, _theme: &DockTheme) {}
     /// The page just turned away from, once: its picture is taken before the next is drawn, and
     /// goes on being shown as `GlassFace::going` says.
     fn page_left(&mut self) -> Option<PageLeft> {
