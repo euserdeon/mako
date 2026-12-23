@@ -92,6 +92,8 @@ const DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
 const PRESENT_ATTEMPTS: u8 = 3;
 const WHEEL_STEP: f32 = 64.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(350);
+/// Win32 one-shot timer ID used to flush debounced note edits without waking the VSync pacer.
+const AUTOSAVE_TIMER_ID: usize = 0x4E54;
 const PREFS_FILE: &str = "notes-prefs.json";
 
 const VK_B: u16 = b'B' as u16;
@@ -554,6 +556,7 @@ pub(super) struct NotesApp {
     damage: Damage,
     present_failures: u8,
     pending_save_at: Option<Instant>,
+    autosave_timer_dirty: bool,
     pending_menu: Option<PendingMenu>,
     completed_menu_action: Rc<Cell<Option<Option<MenuAction>>>>,
     menu_capture: Option<MenuCapture>,
@@ -762,6 +765,7 @@ impl NotesApp {
             damage: Damage::FULL,
             present_failures: 0,
             pending_save_at: None,
+            autosave_timer_dirty: false,
             pending_menu: None,
             completed_menu_action: Rc::new(Cell::new(None)),
             menu_capture: None,
@@ -1165,7 +1169,9 @@ impl NotesApp {
         fill(template, &[&date_str])
     }
 
-    pub(super) fn rebuild_layout(&mut self) {
+    /// Recomputes window chrome, sidebar, note list, gallery, and browser geometry without
+    /// re-laying out the active note document or rasterizing drawing caches.
+    fn rebuild_chrome_layout(&mut self) {
         let offset = local_utc_offset_secs();
         let today = notes_core::civil_date_from_unix(unix_secs_now(), offset);
         let pins_first = !matches!(
@@ -1248,6 +1254,10 @@ impl NotesApp {
         } else {
             self.browser_layout = None;
         }
+    }
+
+    pub(super) fn rebuild_layout(&mut self) {
+        self.rebuild_chrome_layout();
         self.ensure_thumbs_loaded();
         self.ensure_drawing_caches();
         self.rebuild_doc_layout();
@@ -1648,6 +1658,7 @@ impl NotesApp {
         self.drawing_rev = self.drawing_rev.wrapping_add(1);
         self.editor.dirty = true;
         self.schedule_autosave();
+        self.ensure_drawing_caches();
     }
 
     fn queue_shapes_menu(&mut self, anchor: RectF) {
@@ -2239,20 +2250,89 @@ impl NotesApp {
 
     fn schedule_autosave(&mut self) {
         self.pending_save_at = Some(Instant::now() + AUTOSAVE_DELAY);
+        self.autosave_timer_dirty = true;
+        let mut chrome_dirty = self.layout.link_modal.is_some() != self.link_modal_open
+            || !self.search.is_empty()
+            || matches!(self.active_sidebar, SidebarSelection::SmartFolder(_));
         if let Some(id) = self.selected_note
             && let Some(note) = self.notes.iter_mut().find(|n| n.id == id)
             && !note.locked
         {
+            let old_title = note.title.clone();
+            let old_tags = note.tags.clone();
+            let old_preview_att = note.preview_attachment;
+            let old_has_checklist = note.doc.has_checklist();
+            let old_has_open_checklist = note.doc.has_open_checklist();
+            let old_has_links = note.doc.has_links();
+            let old_has_drawing = note.doc.has_drawing();
+            let old_has_audio = note.doc.has_audio();
+            let old_non_text_blocks = note
+                .doc
+                .blocks
+                .iter()
+                .filter(|b| !matches!(b.kind, BlockKind::Text { .. }))
+                .count();
+            let old_modified_at = note.modified_at;
+
+            let now_secs = unix_secs_now();
             note.doc = self.editor.doc.clone();
-            note.modified_at = unix_secs_now();
+            note.modified_at = now_secs;
             note.sync_derived_metadata();
+
+            let new_non_text_blocks = note
+                .doc
+                .blocks
+                .iter()
+                .filter(|b| !matches!(b.kind, BlockKind::Text { .. }))
+                .count();
+            let media_dirty = new_non_text_blocks != old_non_text_blocks
+                || note.doc.has_drawing() != old_has_drawing
+                || note.preview_attachment != old_preview_att;
+
+            let bucket_changed = {
+                let offset = local_utc_offset_secs();
+                let today = notes_core::civil_date_from_unix(now_secs, offset);
+                notes_core::date_bucket_for(old_modified_at, offset, today)
+                    != notes_core::date_bucket_for(now_secs, offset, today)
+            };
+            chrome_dirty |= note.title != old_title
+                || note.tags != old_tags
+                || note.doc.has_checklist() != old_has_checklist
+                || note.doc.has_open_checklist() != old_has_open_checklist
+                || note.doc.has_links() != old_has_links
+                || note.doc.has_audio() != old_has_audio
+                || media_dirty
+                || bucket_changed;
         }
-        self.rebuild_layout();
+        if !chrome_dirty
+            && self.prefs.default_sort.by == SortBy::DateEdited
+            && let Some(id) = self.selected_note
+        {
+            let already_top = self
+                .layout
+                .list_entries
+                .iter()
+                .find_map(|entry| match entry {
+                    layout::ListEntryLayout::Note { note_id, .. } => Some(*note_id),
+                    layout::ListEntryLayout::Header { .. } => None,
+                })
+                .is_some_and(|first_id| first_id == id);
+            if !already_top && self.layout.list_entries.len() > 1 {
+                chrome_dirty = true;
+            }
+        }
+        if chrome_dirty {
+            self.rebuild_layout();
+        } else {
+            self.rebuild_doc_layout();
+        }
         self.damage = Damage::FULL;
     }
 
     fn flush_dirty_note(&mut self) {
-        self.pending_save_at = None;
+        if self.pending_save_at.take().is_some() {
+            self.autosave_timer_dirty = true;
+        }
         if let Some(id) = self.selected_note
             && let Some(note) = self.notes.iter().find(|n| n.id == id)
             && self.editor.dirty
@@ -2828,9 +2908,6 @@ impl NotesApp {
             || self.markup_popover_spring.is_moving()
             || self.audio_recorder.as_ref().is_some_and(|r| !r.is_paused())
             || self.audio_player.is_some()
-            || self
-                .pending_save_at
-                .is_some_and(|due| Instant::now() >= due)
     }
 
     fn step_motion(&mut self, now: Instant) -> bool {
@@ -2882,7 +2959,9 @@ impl NotesApp {
         }
         if s1 || s2 || s3 || sp || pop || mpop || audio_tick {
             self.last_motion_at = Some(now);
-            self.rebuild_layout();
+            if s1 || s3 {
+                self.rebuild_chrome_layout();
+            }
             moved = true;
         } else {
             self.last_motion_at = None;
@@ -3477,7 +3556,7 @@ impl NotesApp {
         }
     }
 
-    fn drain_ipc(&mut self, window: &mut MakoAppWindow) {
+    fn drain_ipc<W: NotesWindowHost>(&mut self, window: &mut W) {
         let mut msgs = Vec::new();
         if let Some(rx) = &self.ipc_rx {
             while let Ok(msg) = rx.try_recv() {
@@ -4123,35 +4202,152 @@ impl NotesApp {
     }
 }
 
-impl AppWindowHandler for NotesApp {
-    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
-        let light = self.layout.traffic_lights.hit_button(local_x, local_y);
-        standard_chrome_hit_test(
-            self.width as f32,
-            self.height as f32,
-            self.scale,
-            true,
-            self.maximized,
-            local_x,
-            local_y,
-            light,
-            self.layout.is_drag_area(local_x, local_y),
-        )
+trait NotesWindowHost {
+    fn capture_pointer(&self);
+    fn release_pointer(&self);
+    fn request_close(&self);
+    fn minimize(&self);
+    fn toggle_maximize(&self);
+    fn window_rect(&self) -> ScreenRect;
+    fn wake_handle(&self) -> crate::app_window::AppWakeHandle;
+    fn set_dark_mode(&mut self, dark: bool);
+    fn set_glass(&mut self, glass: shell_core::GlassProfile, dark: bool);
+    fn focus_and_restore(&self);
+    fn set_topmost(&mut self, topmost: bool);
+    fn arm_autosave_timer(&mut self, delay_ms: u32);
+    fn cancel_autosave_timer(&mut self);
+    fn set_animating(&mut self, active: bool);
+    fn paint_notes(&mut self, app: &mut NotesApp);
+}
+
+impl NotesWindowHost for MakoAppWindow {
+    fn capture_pointer(&self) {
+        MakoAppWindow::capture_pointer(self);
     }
 
-    fn cursor_shape(&self) -> WinCursor {
-        if self.splitter_drag.is_some() {
-            return WinCursor::ResizeEw;
-        }
-        match self.hovered {
-            Some(Hit::SplitterSidebar | Hit::SplitterList) => WinCursor::ResizeEw,
-            Some(Hit::EditorBody) => WinCursor::Text,
-            Some(Hit::Search) if self.search_expanded => WinCursor::Text,
-            _ => WinCursor::Arrow,
+    fn release_pointer(&self) {
+        MakoAppWindow::release_pointer(self);
+    }
+
+    fn request_close(&self) {
+        MakoAppWindow::request_close(self);
+    }
+
+    fn minimize(&self) {
+        MakoAppWindow::minimize(self);
+    }
+
+    fn toggle_maximize(&self) {
+        MakoAppWindow::toggle_maximize(self);
+    }
+
+    fn window_rect(&self) -> ScreenRect {
+        MakoAppWindow::window_rect(self)
+    }
+
+    fn wake_handle(&self) -> crate::app_window::AppWakeHandle {
+        MakoAppWindow::wake_handle(self)
+    }
+
+    fn set_dark_mode(&mut self, dark: bool) {
+        MakoAppWindow::set_dark_mode(self, dark);
+    }
+
+    fn set_glass(&mut self, glass: shell_core::GlassProfile, dark: bool) {
+        MakoAppWindow::set_glass(self, glass, dark);
+    }
+
+    fn focus_and_restore(&self) {
+        MakoAppWindow::focus_and_restore(self);
+    }
+
+    fn set_topmost(&mut self, topmost: bool) {
+        let hwnd = self.hwnd();
+        let after = if topmost {
+            windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
+        } else {
+            windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
+        };
+        // SAFETY: Standard Win32 z-order toggle for our own top-level window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
         }
     }
 
-    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+    fn set_animating(&mut self, active: bool) {
+        MakoAppWindow::set_animating(self, active);
+    }
+
+    fn arm_autosave_timer(&mut self, delay_ms: u32) {
+        let hwnd = self.hwnd();
+        // SAFETY: Standard Win32 one-shot timer on our own window; `SetTimer` with the same ID
+        // resets any pending deadline without leaking timers.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                Some(hwnd),
+                AUTOSAVE_TIMER_ID,
+                delay_ms.max(1),
+                None,
+            );
+        }
+    }
+
+    fn cancel_autosave_timer(&mut self) {
+        let hwnd = self.hwnd();
+        // SAFETY: Cancels our own window's autosave timer if currently armed.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(hwnd),
+                AUTOSAVE_TIMER_ID,
+            );
+        }
+    }
+
+    fn paint_notes(&mut self, app: &mut NotesApp) {
+        app.paint(self);
+    }
+}
+
+impl NotesApp {
+    fn sync_autosave_timer<W: NotesWindowHost>(&mut self, window: &mut W) {
+        if !self.autosave_timer_dirty {
+            return;
+        }
+        self.autosave_timer_dirty = false;
+        if self.pending_save_at.is_some() {
+            window.arm_autosave_timer(AUTOSAVE_DELAY.as_millis() as u32);
+        } else {
+            window.cancel_autosave_timer();
+        }
+    }
+
+    /// Processes a single window event and always runs the post-event epilogue (keep-on-top,
+    /// autosave timer sync, animation pacer update, and dirty repaint) so early returns inside
+    /// event handlers can never freeze the displayed frame.
+    fn handle_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
+        self.dispatch_event(window, event);
+        if let Some(topmost) = self.pending_keep_on_top.take() {
+            window.set_topmost(topmost);
+        }
+        self.sync_autosave_timer(window);
+        let animating = self.needs_frame(false);
+        window.set_animating(animating);
+        if self.damage.is_dirty() {
+            window.paint_notes(self);
+        }
+    }
+
+    fn dispatch_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
         match event {
             AppWindowEvent::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.splitter_drag {
@@ -4169,7 +4365,6 @@ impl AppWindowHandler for NotesApp {
                     }
                     self.rebuild_layout();
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if self.text_dragging && self.selected_note.is_some() {
@@ -4181,7 +4376,6 @@ impl AppWindowHandler for NotesApp {
                     );
                     self.editor.selection.cursor = pos;
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if let Some((bi, ci, last_x, tbl_w)) = self.table_col_drag {
@@ -4191,7 +4385,6 @@ impl AppWindowHandler for NotesApp {
                         self.editor.table_mutate(bi, |t| t.resize_col(ci, dw));
                         self.table_col_drag = Some((bi, ci, x, tbl_w));
                         self.schedule_autosave();
-                        self.paint(window);
                     }
                     return;
                 }
@@ -4217,7 +4410,6 @@ impl AppWindowHandler for NotesApp {
                         };
                         self.drag_target_folder = target;
                         self.damage = Damage::FULL;
-                        self.paint(window);
                     }
                     return;
                 }
@@ -4270,7 +4462,6 @@ impl AppWindowHandler for NotesApp {
                         _ => {}
                     }
                     self.damage = Damage::FULL;
-                    self.paint(window);
                     return;
                 }
                 if self.markup_active {
@@ -4344,6 +4535,7 @@ impl AppWindowHandler for NotesApp {
                 let l_changed = self.lights.state.on_pointer_leave();
                 self.lights_changed(l_changed);
                 self.hovered = None;
+                self.format_popover_hover = None;
                 self.sidebar_phys.set_hovered(None);
                 self.damage = Damage::FULL;
             }
@@ -4360,6 +4552,7 @@ impl AppWindowHandler for NotesApp {
                 self.lasso_dragging = false;
                 self.lasso_move_last = None;
                 self.markup_bar_press = None;
+                self.format_popover_press = None;
                 self.pressed = None;
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
@@ -5063,34 +5256,55 @@ impl AppWindowHandler for NotesApp {
             }
             _ => {}
         }
+    }
+}
 
-        if let Some(topmost) = self.pending_keep_on_top.take() {
-            let hwnd = window.hwnd();
-            let after = if topmost {
-                windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
-            } else {
-                windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
-            };
-            // SAFETY: Standard Win32 z-order toggle for our own top-level window.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                    hwnd,
-                    Some(after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-                );
-            }
+impl AppWindowHandler for NotesApp {
+    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
+        let light = self.layout.traffic_lights.hit_button(local_x, local_y);
+        standard_chrome_hit_test(
+            self.width as f32,
+            self.height as f32,
+            self.scale,
+            true,
+            self.maximized,
+            local_x,
+            local_y,
+            light,
+            self.layout.is_drag_area(local_x, local_y),
+        )
+    }
+
+    fn cursor_shape(&self) -> WinCursor {
+        if self.splitter_drag.is_some() {
+            return WinCursor::ResizeEw;
         }
-        let animating = self.needs_frame(false);
-        window.set_animating(animating);
-        if self.damage.is_dirty() {
-            self.paint(window);
+        match self.hovered {
+            Some(Hit::SplitterSidebar | Hit::SplitterList) => WinCursor::ResizeEw,
+            Some(Hit::EditorBody) => WinCursor::Text,
+            Some(Hit::Search) if self.search_expanded => WinCursor::Text,
+            _ => WinCursor::Arrow,
         }
+    }
+
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        self.handle_event(window, event);
+    }
+
+    fn raw_message(
+        &mut self,
+        window: &mut MakoAppWindow,
+        msg: u32,
+        wparam: usize,
+        _lparam: isize,
+    ) -> Option<isize> {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER && wparam == AUTOSAVE_TIMER_ID {
+            window.cancel_autosave_timer();
+            self.flush_dirty_note();
+            self.autosave_timer_dirty = false;
+            return Some(0);
+        }
+        None
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
@@ -5130,6 +5344,7 @@ impl AppWindowHandler for NotesApp {
                     self.schedule_autosave();
                 }
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
@@ -5179,6 +5394,7 @@ impl AppWindowHandler for NotesApp {
             if let Some(path) = picked {
                 self.ingest_attachment_paths(&[path]);
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
@@ -5206,6 +5422,7 @@ impl AppWindowHandler for NotesApp {
             if let Some(action) = outcome {
                 self.apply_menu_action(action);
             }
+            self.sync_autosave_timer(window);
             self.paint(window);
             window.set_animating(self.needs_frame(false));
         }
@@ -5613,5 +5830,336 @@ mod tests {
         app.apply_lock_modal();
         assert!(!app.notes.iter().find(|n| n.id == id).unwrap().locked);
         assert!(app.editor.doc.plain_text().contains("Confidential"));
+    }
+
+    #[derive(Default)]
+    struct FakeWindowHost {
+        paints: usize,
+        animating: bool,
+        autosave_timer_armed: bool,
+        autosave_delay_ms: Option<u32>,
+        topmost: Option<bool>,
+    }
+
+    impl FakeWindowHost {
+        fn take_paints(&mut self) -> usize {
+            std::mem::take(&mut self.paints)
+        }
+    }
+
+    impl NotesWindowHost for FakeWindowHost {
+        fn capture_pointer(&self) {}
+        fn release_pointer(&self) {}
+        fn request_close(&self) {}
+        fn minimize(&self) {}
+        fn toggle_maximize(&self) {}
+        fn window_rect(&self) -> ScreenRect {
+            ScreenRect::new(0, 0, 1180, 760)
+        }
+        fn wake_handle(&self) -> crate::app_window::AppWakeHandle {
+            crate::app_window::AppWakeHandle::noop_for_test()
+        }
+        fn set_dark_mode(&mut self, _dark: bool) {}
+        fn set_glass(&mut self, _glass: shell_core::GlassProfile, _dark: bool) {}
+        fn focus_and_restore(&self) {}
+        fn set_topmost(&mut self, topmost: bool) {
+            self.topmost = Some(topmost);
+        }
+        fn arm_autosave_timer(&mut self, delay_ms: u32) {
+            self.autosave_timer_armed = true;
+            self.autosave_delay_ms = Some(delay_ms);
+        }
+        fn cancel_autosave_timer(&mut self) {
+            self.autosave_timer_armed = false;
+            self.autosave_delay_ms = None;
+        }
+        fn set_animating(&mut self, active: bool) {
+            self.animating = active;
+        }
+        fn paint_notes(&mut self, app: &mut NotesApp) {
+            self.paints += 1;
+            app.damage = Damage::CLEAN;
+        }
+    }
+
+    #[test]
+    fn format_popover_pointer_flow_paints_hover_press_and_style_change_immediately() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.editor.insert_text("Meeting Notes");
+        app.schedule_autosave();
+        app.flush_dirty_note();
+        app.step_motion(Instant::now());
+        assert!(!app.needs_frame(false), "app starts settled at 0% GPU");
+        app.damage = Damage::CLEAN;
+        host.autosave_timer_armed = false;
+
+        let title_font_px = app.doc_layout.lines[0].font_px;
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Title);
+
+        // Open `Aa` popover via real pointer events through handle_event.
+        let aa = app.layout.format_aa_btn.expect("format Aa button rect");
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: aa.center_x(),
+                y: aa.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: aa.center_x(),
+                y: aa.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_open);
+        assert_eq!(host.take_paints(), 1);
+        assert!(!host.animating, "reduced motion popover settles at 0% GPU");
+
+        let heading_rect = app
+            .format_popover_layout
+            .items
+            .iter()
+            .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Heading))
+            .expect("Heading button in Aa popover")
+            .rect;
+        let body_rect = app
+            .format_popover_layout
+            .items
+            .iter()
+            .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Body))
+            .expect("Body button in Aa popover")
+            .rect;
+
+        // Hover over Heading -> 1 immediate paint; moving within same button -> 0 extra paints.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(
+            app.format_popover_hover,
+            Some(FormatAction::Paragraph(ParagraphKind::Heading))
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: heading_rect.center_x() + 1.0,
+                y: heading_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 0);
+
+        // MouseDown on Heading -> immediate pressed feedback paint.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(
+            app.format_popover_press,
+            Some(FormatAction::Paragraph(ParagraphKind::Heading))
+        );
+        assert_eq!(host.take_paints(), 1);
+
+        // MouseUp on Heading -> applies style, re-lays out doc, repaints immediately, arms autosave.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: heading_rect.center_x(),
+                y: heading_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Heading);
+        assert!(app.doc_layout.lines[0].font_px < title_font_px);
+        assert!(
+            app.format_popover_layout
+                .items
+                .iter()
+                .find(|it| it.action == FormatAction::Paragraph(ParagraphKind::Heading))
+                .is_some_and(|it| it.selected)
+        );
+        assert!(host.autosave_timer_armed);
+        assert!(!host.animating);
+
+        // Press on Body, drag out and release outside -> cancels without applying Body.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(host.take_paints(), 1);
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseUp {
+                x: 4.0,
+                y: 4.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_eq!(app.editor.active_block_kind(), ParagraphKind::Heading);
+        assert!(app.format_popover_press.is_none());
+        assert_eq!(host.take_paints(), 1);
+
+        // MouseLeave clears popover hover; CaptureLost clears popover press.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseMove {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_hover.is_some());
+        let _ = host.take_paints();
+        app.handle_event(&mut host, AppWindowEvent::MouseLeave);
+        assert!(app.format_popover_hover.is_none());
+        assert_eq!(host.take_paints(), 1);
+
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: body_rect.center_x(),
+                y: body_rect.center_y(),
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.format_popover_press.is_some());
+        app.handle_event(&mut host, AppWindowEvent::CaptureLost);
+        assert!(app.format_popover_press.is_none());
+    }
+
+    #[test]
+    fn modal_and_settings_clicks_paint_immediately_via_handle_event() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.damage = Damage::CLEAN;
+
+        // Settings sheet click toggles preference and paints immediately.
+        app.settings_open = true;
+        let initial_accent = app.prefs.accent_mode;
+        let pw = 420.0_f32;
+        let ph = 256.0_f32;
+        let px = ((app.width as f32 - pw) * 0.5).round();
+        let py = ((app.height as f32 - ph) * 0.5).round();
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: px + 40.0,
+                y: py + 64.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert_ne!(app.prefs.accent_mode, initial_accent);
+        assert_eq!(host.take_paints(), 1);
+
+        // Clicking outside settings closes the sheet and paints immediately.
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: 8.0,
+                y: 8.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(!app.settings_open);
+        assert_eq!(host.take_paints(), 1);
+
+        // Lock modal typing and cancel button both repaint immediately.
+        app.trigger_lock_toggle();
+        app.damage = Damage::CLEAN;
+        app.handle_event(&mut host, AppWindowEvent::Char('s'));
+        assert_eq!(
+            app.lock_modal.as_ref().map(|m| m.password.as_str()),
+            Some("s")
+        );
+        assert_eq!(host.take_paints(), 1);
+
+        let lpw = 360.0_f32;
+        let lph = 214.0_f32;
+        let lx = ((app.width as f32 - lpw) * 0.5).round();
+        let ly = ((app.height as f32 - lph) * 0.5).round();
+        let ok_x = lx + lpw - 20.0 - 104.0;
+        let cancel_x = ok_x - 8.0 - 78.0;
+        let cancel_y = ly + lph - 44.0;
+        app.handle_event(
+            &mut host,
+            AppWindowEvent::MouseDown {
+                x: cancel_x + 20.0,
+                y: cancel_y + 12.0,
+                button: 0,
+                mods: WinModifiers::default(),
+            },
+        );
+        assert!(app.lock_modal.is_none());
+        assert_eq!(host.take_paints(), 1);
+    }
+
+    #[test]
+    fn autosave_timer_arms_without_waking_gpu_and_flushes_cleanly() {
+        let mut app = test_app(true);
+        let mut host = FakeWindowHost::default();
+        app.create_note(false);
+        app.editor_focused = true;
+        app.flush_dirty_note();
+        app.sync_autosave_timer(&mut host);
+        app.step_motion(Instant::now());
+        assert!(!app.needs_frame(false), "app starts settled at 0% GPU");
+        app.damage = Damage::CLEAN;
+
+        app.handle_event(&mut host, AppWindowEvent::Char('A'));
+        assert_eq!(host.take_paints(), 1);
+        assert!(app.editor.dirty);
+        assert!(host.autosave_timer_armed);
+        assert_eq!(
+            host.autosave_delay_ms,
+            Some(AUTOSAVE_DELAY.as_millis() as u32)
+        );
+        assert!(
+            !host.animating,
+            "autosave debounce must keep 0% GPU at idle"
+        );
+        assert!(!app.needs_frame(false));
+
+        // Simulate one-shot WM_TIMER firing.
+        app.flush_dirty_note();
+        app.sync_autosave_timer(&mut host);
+        assert!(!app.editor.dirty);
+        assert!(!host.autosave_timer_armed);
+        let persisted = app.db.load_all().expect("load persisted notes");
+        let saved = persisted
+            .notes
+            .iter()
+            .find(|n| Some(n.id) == app.selected_note)
+            .expect("saved note in SQLite");
+        assert!(saved.doc.plain_text().contains('A'));
     }
 }
