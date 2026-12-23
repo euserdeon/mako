@@ -51,8 +51,6 @@ impl Inks {
 
 /// Its categories: around a name, and how wide the least of them is drawn out to at the most.
 const ALONE_CHIP_PAD: f32 = 17.0;
-/// The hairlines of a panel by itself, in its text's colour.
-const LINE: f32 = 0.14;
 const ALONE_CHIP_MOST: f32 = 150.0;
 /// The signs of its bar on a page: of the page, and of what else there is.
 const ALONE_SIGN: f32 = 30.0;
@@ -1153,9 +1151,17 @@ impl LauncherPanel {
             let (pane, thin) = (self.pane(), s.max(1.0));
             let room = pane.w - 2.0 * ALONE_INSET * s;
             let line = UiRect::new(pane.x + ALONE_INSET * s, (ALONE_BAR_H * s).round(), room, thin);
-            c.fill_rounded_rect(line, 0.0, ink, LINE);
+            c.fill_rounded_rect(line, 0.0, ink, inks.line);
         }
-        self.draw_tabs(c);
+        let whole = c.ink;
+        if alone {
+            // They come with the pointer, and only while no page is open.
+            c.ink = whole * self.tabs_in.value.clamp(0.0, 1.0);
+        }
+        if c.ink > 0.004 {
+            self.draw_tabs(c);
+        }
+        c.ink = whole;
         // The account gives its place to the drops.
         let (whole, left) = (c.ink, self.split.room_left());
         if left > 0.004 {

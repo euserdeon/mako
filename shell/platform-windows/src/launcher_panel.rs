@@ -425,6 +425,10 @@ struct LauncherPanel {
     lens_radius: f32,
     /// The front and the back of the drop under the chosen tab, and how much of it is there.
     drop: [Spring1D; 3],
+    /// How much of the tabs in the bar by itself is there: they come with the pointer.
+    tabs_in: Spring1D,
+    /// Whether the pointer is on the glass.
+    hovered: bool,
     /// The power button, whole or split into its options.
     split: Split,
     /// Everything moves: without it, what the bar does is done at once.
@@ -545,6 +549,8 @@ impl LauncherPanel {
             lens: [Spring1D::new(0.0); 5],
             lens_radius: 0.0,
             drop: [Spring1D::new(0.0); 3],
+            tabs_in: Spring1D::new(0.0),
+            hovered: false,
             split: Split::new(drops, !opening.animated),
             animated: opening.animated,
             dial: Spring1D::new(deeds::MINUTES[0] as f32),
@@ -699,6 +705,16 @@ impl LauncherPanel {
     /// Whether it is a launcher by itself with no page open: the bar, and what it finds.
     fn on_bar(&self) -> bool {
         self.plan.style.floats() && self.page == Page::Tab(LauncherTab::Home)
+    }
+
+    /// Has the bar's tabs come, or go: there while the pointer is on it or the keyboard on one of them.
+    fn aim_tabs(&mut self) {
+        let reached = self.by_keys && matches!(self.active, Some(Control::Tab(_)));
+        let there = self.on_bar() && !self.searching() && (self.hovered || reached);
+        send(&mut self.tabs_in, f32::from(u8::from(there)), !self.animated);
+        if !self.animated {
+            self.mark(self.plan.style.floats().then(|| self.field_rect()));
+        }
     }
 
     /// The two buttons of the bar by itself while a page is open: back to the bar, and the other pages.
@@ -1051,6 +1067,7 @@ impl LauncherPanel {
         if let Some(Control::Deed(Deed::Timer(minutes))) = control {
             self.dial.set_target(minutes as f32);
         }
+        self.aim_tabs();
         self.side.point_at(match control {
             Some(Control::Part(part)) => Some(part),
             _ => None,
@@ -1094,6 +1111,7 @@ impl LauncherPanel {
         let safe = matches!(page, Page::Confirm(_)).then_some(Control::Cancel);
         self.point_at(safe);
         self.by_keys = safe.is_some();
+        self.aim_tabs();
         self.aim_drop();
         self.aim_pane();
         PanelAction::Redraw
@@ -1243,6 +1261,7 @@ impl LauncherPanel {
             self.results.clear();
             self.point_at(None);
         }
+        self.aim_tabs();
         self.aim_drop();
         self.aim_pane();
     }
@@ -2189,7 +2208,8 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn is_animating(&self) -> bool {
-        let springs = [&self.open, &self.scroll, &self.entering, &self.dial, &self.busy];
+        let springs =
+            [&self.open, &self.scroll, &self.entering, &self.dial, &self.busy, &self.tabs_in];
         let moving = springs
             .into_iter()
             .chain(&self.lens)
@@ -2234,6 +2254,10 @@ impl GlassPanelController for LauncherPanel {
         self.drop[2].step(dt, LENS_SPRING);
         for spring in &mut self.glow {
             spring.step(dt, GLOW_SPRING);
+        }
+        if !self.tabs_in.is_settled() {
+            self.tabs_in.step(dt, GLOW_SPRING);
+            self.mark(Some(self.field_rect()));
         }
         let acts = self.page == Page::Tab(LauncherTab::Actions) && !self.searching();
         if !self.dial.is_settled() {
@@ -2317,6 +2341,8 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn on_hover(&mut self, pt: Option<(f32, f32)>) {
+        self.hovered = pt.is_some_and(|(x, y)| self.pane().contains(x, y)) && !self.closing;
+        self.aim_tabs();
         let over = pt.and_then(|(x, y)| self.hit(x, y));
         // Off everything, a search keeps the result Enter would open.
         if over.is_some() || !self.searching() {
