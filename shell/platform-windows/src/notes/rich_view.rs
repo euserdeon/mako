@@ -9,8 +9,8 @@ use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
 use mako_ui::tokens::ThemeTokens;
 use notes_core::{
-    BlockKind, DocPos, DocSelection, HighlightColor, LinkTarget, NoteDoc, NoteId, ParagraphKind,
-    Span, TextAlign, TextStyle, detect_urls, extract_tags,
+    BlockKind, DocPos, DocSelection, HighlightColor, LinkTarget, MathLineResult, MathMode, NoteDoc,
+    NoteId, ParagraphKind, Span, TextAlign, TextStyle, detect_urls, extract_tags,
 };
 
 /// A single styled fragment placed on a wrapped visual line.
@@ -41,7 +41,32 @@ pub(super) struct VisualLine {
     pub runs: Vec<VisualRun>,
 }
 
-/// Per-block hit target metadata (interactive checkboxes, collapse chevrons).
+/// Geometry for a rendered native Table block (cells, divider resize handles, +row/+col pills).
+#[derive(Debug, Clone)]
+pub(super) struct TableVisual {
+    pub block_idx: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub rect: RectF,
+    /// Row-major cell rectangles (`rows * cols`) in document-space.
+    pub cells: Vec<RectF>,
+    /// Column divider hit rects (`cols - 1`) in document-space.
+    pub col_dividers: Vec<RectF>,
+    pub add_row_btn: RectF,
+    pub add_col_btn: RectF,
+}
+
+impl TableVisual {
+    pub(super) fn cell_rect(&self, row: usize, col: usize) -> Option<RectF> {
+        if row < self.rows && col < self.cols {
+            self.cells.get(row * self.cols + col).copied()
+        } else {
+            None
+        }
+    }
+}
+
+/// Per-block hit target metadata (interactive checkboxes, collapse chevrons, tables).
 #[derive(Debug, Clone)]
 pub(super) struct BlockVisual {
     pub block_idx: usize,
@@ -49,6 +74,7 @@ pub(super) struct BlockVisual {
     pub checkbox_rect: Option<RectF>,
     pub chevron_rect: Option<RectF>,
     pub collapsed: bool,
+    pub table: Option<TableVisual>,
 }
 
 /// Complete wrapped layout of the active note inside the editor viewport.
@@ -192,11 +218,65 @@ pub(super) fn layout_doc(
             spans,
         } = &block.kind
         else {
-            let h = match block.kind {
-                BlockKind::Divider => (22.0 * s).round(),
-                BlockKind::Table(_) => (72.0 * s).round(),
-                BlockKind::Drawing(ref d) => (d.height * s).min(240.0 * s).round(),
-                _ => (44.0 * s).round(),
+            let (h, table_vis) = match &block.kind {
+                BlockKind::Divider => ((22.0 * s).round(), None),
+                BlockKind::Table(tbl) => {
+                    let rows = tbl.row_count().max(1);
+                    let cols = tbl.col_count().max(1);
+                    let row_h = (30.0 * s).round();
+                    let table_w = (max_width - (26.0 * s).round()).max(120.0);
+                    let tbl_h = row_h * rows as f32;
+                    let total_weight: f32 = tbl.col_widths.iter().sum::<f32>().max(0.01);
+                    let mut col_xs = Vec::with_capacity(cols + 1);
+                    let mut cx = origin_x;
+                    col_xs.push(cx);
+                    for cw in tbl.col_widths.iter().take(cols) {
+                        cx += table_w * (*cw / total_weight);
+                        col_xs.push(cx.round());
+                    }
+                    if let Some(last) = col_xs.last_mut() {
+                        *last = origin_x + table_w;
+                    }
+                    let mut cells = Vec::with_capacity(rows * cols);
+                    for r in 0..rows {
+                        let ry = cursor_y + (6.0 * s).round() + r as f32 * row_h;
+                        for c in 0..cols {
+                            let x0 = col_xs[c];
+                            let x1 = col_xs[c + 1];
+                            cells.push(RectF::new(x0, ry, (x1 - x0).max(20.0), row_h));
+                        }
+                    }
+                    let tbl_top = cursor_y + (6.0 * s).round();
+                    let mut col_dividers = Vec::with_capacity(cols.saturating_sub(1));
+                    for dx in col_xs.iter().take(cols).skip(1) {
+                        col_dividers.push(RectF::new(*dx - 4.0 * s, tbl_top, 8.0 * s, tbl_h));
+                    }
+                    let add_col_btn = RectF::new(
+                        origin_x + table_w + (6.0 * s).round(),
+                        tbl_top,
+                        (18.0 * s).round(),
+                        tbl_h,
+                    );
+                    let add_row_btn = RectF::new(
+                        origin_x,
+                        tbl_top + tbl_h + (4.0 * s).round(),
+                        table_w,
+                        (16.0 * s).round(),
+                    );
+                    let vis = TableVisual {
+                        block_idx,
+                        rows,
+                        cols,
+                        rect: RectF::new(origin_x, tbl_top, table_w, tbl_h),
+                        cells,
+                        col_dividers,
+                        add_row_btn,
+                        add_col_btn,
+                    };
+                    (tbl_h + (28.0 * s).round(), Some(vis))
+                }
+                BlockKind::Drawing(d) => ((d.height * s).min(240.0 * s).round(), None),
+                _ => ((44.0 * s).round(), None),
             };
             layout.blocks.push(BlockVisual {
                 block_idx,
@@ -204,6 +284,7 @@ pub(super) fn layout_doc(
                 checkbox_rect: None,
                 chevron_rect: None,
                 collapsed: false,
+                table: table_vis,
             });
             cursor_y += h + (4.0 * s).round();
             numbered_idx = 0;
@@ -314,6 +395,7 @@ pub(super) fn layout_doc(
             checkbox_rect,
             chevron_rect,
             collapsed: *collapsed,
+            table: None,
         });
         cursor_y += bot_pad;
     }
@@ -426,6 +508,9 @@ pub(super) fn draw_doc<'n>(
     find_matches: &[(DocPos, DocPos)],
     active_match: Option<usize>,
     hover_heading_idx: Option<usize>,
+    active_table_cell: Option<(usize, usize, usize)>,
+    math_mode: MathMode,
+    math_results: &[MathLineResult],
     note_title_fn: &dyn Fn(NoteId) -> Option<&'n str>,
     palette: NotesPalette,
     tokens: &ThemeTokens,
@@ -456,6 +541,79 @@ pub(super) fn draw_doc<'n>(
                     RectF::new(draw_rect.x, ly, draw_rect.width, s.round().max(1.0)),
                     tokens.separator,
                 );
+            }
+            BlockKind::Table(tbl) => {
+                if let Some(ref tv) = bv.table {
+                    let tr = RectF::new(tv.rect.x, tv.rect.y - scroll_y, tv.rect.width, tv.rect.height);
+                    let tbl_r = (6.0 * s).round();
+                    let bg = if tokens.dark { 0xFF_232327 } else { 0xFF_FFFFFF };
+                    let hdr_bg = if tokens.dark { 0xFF_2B2B30 } else { 0xFF_F5F4F0 };
+                    let border_col = if tokens.dark { 0xFF_3C3C42 } else { 0xFF_D8D6D0 };
+                    sub.fill_rounded_rect(tr, tbl_r, bg);
+                    // Header row soft tint.
+                    if let Some(first_c) = tv.cell_rect(0, 0) {
+                        let hr = RectF::new(tr.x, tr.y, tr.width, first_c.height);
+                        sub.fill_rounded_rect(hr, tbl_r, hdr_bg);
+                    }
+                    // Gridlines.
+                    let line_w = s.round().max(1.0);
+                    for r in 0..tv.rows {
+                        for c in 0..tv.cols {
+                            let Some(cr_doc) = tv.cell_rect(r, c) else {
+                                continue;
+                            };
+                            let cr = RectF::new(cr_doc.x, cr_doc.y - scroll_y, cr_doc.width, cr_doc.height);
+                            if r > 0 && c == 0 {
+                                sub.fill_rect(RectF::new(tr.x, cr.y, tr.width, line_w), border_col);
+                            }
+                            if c > 0 && r == 0 {
+                                sub.fill_rect(RectF::new(cr.x, tr.y, line_w, tr.height), border_col);
+                            }
+                            let is_active = active_table_cell == Some((bv.block_idx, r, c));
+                            let cell_text = tbl
+                                .rows
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                                .map(notes_core::TableCell::plain_text)
+                                .unwrap_or_default();
+                            let pad_x = (8.0 * s).round();
+                            let txt_r = RectF::new(cr.x + pad_x, cr.y, (cr.width - pad_x * 2.0).max(8.0), cr.height);
+                            let face = if r == 0 { FontFace::Semibold } else { FontFace::Regular };
+                            text.draw_text_in_rect(&mut sub, &cell_text, txt_r, face, (12.0 * s).round(), tokens.primary);
+                            if is_active {
+                                sub.focus_ring(cr, (3.0 * s).round(), palette.accent, s);
+                                let tw = text.measure_width(&cell_text, face, (12.0 * s).round());
+                                let cx = (txt_r.x + tw + 1.0).min(txt_r.right() - 2.0);
+                                sub.fill_rect(
+                                    RectF::new(cx, cr.y + (6.0 * s).round(), 1.5, cr.height - (12.0 * s).round()),
+                                    palette.caret,
+                                );
+                            }
+                        }
+                    }
+                    sub.stroke_rounded_rect_specular(tr, tbl_r, border_col, border_col);
+                    // Subtle +row and +col handles when table is focused.
+                    let table_focused = active_table_cell.is_some_and(|(bi, _, _)| bi == bv.block_idx);
+                    if table_focused {
+                        let ar = RectF::new(
+                            tv.add_row_btn.x,
+                            tv.add_row_btn.y - scroll_y,
+                            tv.add_row_btn.width,
+                            tv.add_row_btn.height,
+                        );
+                        let ac = RectF::new(
+                            tv.add_col_btn.x,
+                            tv.add_col_btn.y - scroll_y,
+                            tv.add_col_btn.width,
+                            tv.add_col_btn.height,
+                        );
+                        let pill_bg = with_alpha(tokens.primary, 0.06);
+                        sub.fill_rounded_rect(ar, (4.0 * s).round(), pill_bg);
+                        sub.fill_rounded_rect(ac, (4.0 * s).round(), pill_bg);
+                        text.draw_text_centered(&mut sub, "+", ar, FontFace::Semibold, (11.5 * s).round(), tokens.muted);
+                        text.draw_text_centered(&mut sub, "+", ac, FontFace::Semibold, (11.5 * s).round(), tokens.muted);
+                    }
+                }
             }
             BlockKind::Text { kind, .. } => {
                 if matches!(kind, ParagraphKind::NumberedList { .. }) {
@@ -720,8 +878,45 @@ pub(super) fn draw_doc<'n>(
         }
     }
 
+    // 2b. Inline Math Notes suggestions (`=` lines).
+    if math_mode == MathMode::Suggest {
+        for m in math_results {
+            let Some(line) = layout
+                .lines
+                .iter()
+                .rev()
+                .find(|l| l.block_idx == m.block_idx)
+            else {
+                continue;
+            };
+            let end_x = line
+                .runs
+                .last()
+                .map_or(line.text_x, |r| r.x + r.width);
+            let hint = format!(" {}", m.formatted);
+            let hw = text.measure_width(&hint, FontFace::Semibold, line.font_px) + (10.0 * s).round();
+            let ly = line.y - scroll_y;
+            let pill = RectF::new(
+                end_x + (4.0 * s).round(),
+                ly + (1.0 * s).round(),
+                hw,
+                (line.height - (2.0 * s).round()).max(12.0),
+            );
+            sub.fill_rounded_rect(pill, (5.0 * s).round(), with_alpha(palette.accent, 0.16));
+            text.draw_text_centered(
+                &mut sub,
+                &hint,
+                pill,
+                FontFace::Semibold,
+                (line.font_px * 0.92).round().max(9.0),
+                palette.accent,
+            );
+        }
+    }
+
     // 3. Caret.
     if show_caret
+        && active_table_cell.is_none()
         && selection.is_collapsed()
         && let Some(cr) = caret_rect(layout, text, selection.cursor, scroll_y)
     {
