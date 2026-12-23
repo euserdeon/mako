@@ -532,4 +532,16 @@ fn notes_snapshot() {
         app.rebuild_layout();
         write_snapshot(&dir, name, &mut app);
     }
+
+    // Bloco 11: Notes Settings sheet (Light, Dark, 2x).
+    for (name, w, h, scale, dark) in [
+        ("notes_light_settings.png", 1180, 760, 1.0, false),
+        ("notes_dark_settings.png", 1180, 760, 1.0, true),
+        ("notes_light_settings_2x.png", 2360, 1520, 2.0, false),
+    ] {
+        let mut app = sample_app(w, h, scale, dark, true, "");
+        app.settings_open = true;
+        app.rebuild_layout();
+        write_snapshot(&dir, name, &mut app);
+    }
 }

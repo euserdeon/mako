@@ -164,7 +164,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_config_version() -> u32 {
-    8
+    9
 }
 
 /// The Calendar app's id in the Dock: its executable's name without the extension.
@@ -176,6 +176,19 @@ fn calendar_pin() -> PinnedApp {
         id: CALENDAR_APP_ID.to_string(),
         name: "Calendar".to_string(),
         exec: "mako-calendar.exe".to_string(),
+        args: Vec::new(),
+    }
+}
+
+/// The Notes app's id in the Dock: its executable's name without the extension.
+const NOTES_APP_ID: &str = "mako-notes";
+
+/// The pin of Mako's own Notes app. Its executable sits beside the Dock's.
+fn notes_pin() -> PinnedApp {
+    PinnedApp {
+        id: NOTES_APP_ID.to_string(),
+        name: "Notes".to_string(),
+        exec: "mako-notes.exe".to_string(),
         args: Vec::new(),
     }
 }
@@ -240,6 +253,7 @@ impl DockConfig {
                     args: Vec::new(),
                 },
                 calendar_pin(),
+                notes_pin(),
                 PinnedApp {
                     id: "notepad".to_string(),
                     name: "Notepad".to_string(),
@@ -509,6 +523,16 @@ impl DockConfig {
         // Version 8 brought the launcher's icon, which sticks out of the Dock once taken out too.
         if self.version < 8 {
             show_launcher(&mut self.pinned, true);
+        }
+        // Version 9 brought the Notes app. A Dock set up before it gets the pin once, at the end,
+        // so nothing the user arranged moves; unpinning it afterwards sticks.
+        if self.version < 9
+            && !self
+                .pinned
+                .iter()
+                .any(|pin| pin.id.eq_ignore_ascii_case(NOTES_APP_ID))
+        {
+            self.pinned.push(notes_pin());
         }
         self.version = default_config_version();
         true
@@ -1930,6 +1954,28 @@ mod tests {
         let added = cfg.pinned.last().expect("the Calendar pin");
         assert_eq!(added.id, CALENDAR_APP_ID);
         assert_eq!(added.exec, "mako-calendar.exe");
+
+        // Unpinned by the user afterwards: it is not put back.
+        cfg.pinned.pop();
+        assert!(!cfg.migrate());
+        assert_eq!(cfg.pinned, before);
+    }
+
+    #[test]
+    fn an_older_dock_gets_the_notes_pin_once_and_at_the_end() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.pinned
+            .retain(|pin| !pin.id.eq_ignore_ascii_case(NOTES_APP_ID));
+        let before = cfg.pinned.clone();
+        cfg.version = 8;
+
+        assert!(cfg.migrate());
+        assert_eq!(cfg.version, default_config_version());
+        assert_eq!(cfg.pinned[..before.len()], before[..]);
+        assert_eq!(cfg.pinned.len(), before.len() + 1);
+        let added = cfg.pinned.last().expect("the Notes pin");
+        assert_eq!(added.id, NOTES_APP_ID);
+        assert_eq!(added.exec, "mako-notes.exe");
 
         // Unpinned by the user afterwards: it is not put back.
         cfg.pinned.pop();
