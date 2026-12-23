@@ -1,0 +1,169 @@
+//! Offscreen snapshot generator for Mako Notes visual review (Light, Dark, 2× DPI, 2-pane, hover).
+//!
+//! Run with:
+//! `$env:MAKO_NOTES_SNAPSHOT_DIR = "$env:TEMP\mako-notes-snap"; cargo test -p platform-windows notes_snapshot -- --ignored`
+
+use std::path::{Path, PathBuf};
+
+use notes_core::{
+    Block, BlockKind, Folder, HighlightColor, Note, ParagraphKind, SidebarSelection, Span,
+    TextAlign, TextStyle,
+};
+use shell_core::{Appearance, InterfaceTheme, Language, ScreenRect};
+use shell_ports::FontSourcePort;
+
+use super::NotesApp;
+use super::db::NotesDb;
+use super::layout::Hit;
+use crate::finder_fonts::Win32FontSource;
+use crate::test_png::encode_png;
+
+fn sample_app(width: u32, height: u32, scale: f32, dark: bool, sidebar: bool, search: &str) -> NotesApp {
+    let source = Win32FontSource;
+    let mut fonts = source.load_ui_fonts();
+    fonts.bold = source.load_bold_font();
+    fonts.italic = source.load_italic_font();
+    fonts.bold_italic = source.load_bold_italic_font();
+    fonts.mono = source.load_mono_font();
+    let db = NotesDb::open_in_memory().unwrap();
+    let appearance = Appearance {
+        interface: if dark {
+            InterfaceTheme::Dark
+        } else {
+            InterfaceTheme::Light
+        },
+        ..Appearance::default()
+    };
+    let mut app = NotesApp::new_for_test(&fonts, appearance, dark, Language::EnUs, db, width, height, scale);
+    app.prefs.sidebar_visible = sidebar;
+
+    let now = 1_797_911_400; // 2026-12-22
+    app.folders = vec![
+        Folder {
+            id: 1,
+            parent_id: None,
+            name: "Recipes".into(),
+            sort_order: 0,
+            created_at: now - 86_400 * 60,
+            sort_override: None,
+        },
+        Folder {
+            id: 2,
+            parent_id: None,
+            name: "Trips".into(),
+            sort_order: 1,
+            created_at: now - 86_400 * 30,
+            sort_override: None,
+        },
+    ];
+
+    let mut recipe = Note::new(1, Some(1), ParagraphKind::Title, now - 3_600);
+    recipe.pinned = true;
+    recipe.doc.blocks = vec![
+        Block::text(1, ParagraphKind::Title, "Strawberry Jello Pretzel Salad"),
+        Block::text(2, ParagraphKind::Heading, "Ingredients"),
+        Block::text(3, ParagraphKind::Checklist { indent: 0, checked: true }, "2 cups crushed pretzels"),
+        Block::text(4, ParagraphKind::Checklist { indent: 0, checked: false }, "3/4 cup butter, melted"),
+        Block::text(5, ParagraphKind::Checklist { indent: 0, checked: false }, "1 package cream cheese, softened"),
+        Block::text(6, ParagraphKind::Checklist { indent: 0, checked: false }, "2 packages frozen strawberries"),
+        Block::text(7, ParagraphKind::Heading, "Directions"),
+        Block::text_spans(
+            8,
+            ParagraphKind::Body,
+            vec![Span::styled(
+                "1. Preheat oven to 400°F. Mix pretzels, melted butter, and sugar; bake 8–10 minutes until set.",
+                TextStyle {
+                    highlight: Some(HighlightColor::Yellow),
+                    ..Default::default()
+                },
+            )],
+        ),
+        Block::text(9, ParagraphKind::Quote, "Chill at least 4 hours before serving."),
+        Block::text(10, ParagraphKind::Body, "Tagged with #dessert #recipes #summer"),
+    ];
+    recipe.doc.next_block_id = 11;
+    recipe.sync_derived_metadata();
+
+    let mut chicken = Note::new(2, Some(1), ParagraphKind::Title, now - 86_400 * 2);
+    chicken.doc.blocks = vec![
+        Block::text(1, ParagraphKind::Title, "Shredded Chicken"),
+        Block::text(2, ParagraphKind::Body, "Slow cooker meal prep #chicken #dinner"),
+    ];
+    chicken.sync_derived_metadata();
+
+    let mut trip = Note::new(3, Some(2), ParagraphKind::Title, now - 86_400 * 10);
+    trip.doc.blocks = vec![
+        Block::text(1, ParagraphKind::Title, "New Orleans"),
+        Block::text(2, ParagraphKind::Body, "Holiday Inn Downtown · #travel"),
+    ];
+    trip.sync_derived_metadata();
+
+    let mut locked = Note::new(4, None, ParagraphKind::Title, now - 86_400 * 14);
+    locked.doc.blocks = vec![
+        Block {
+            id: 1,
+            kind: BlockKind::Text {
+                kind: ParagraphKind::Title,
+                align: TextAlign::Left,
+                collapsed: false,
+                spans: vec![Span::plain("Passwords")],
+            },
+        },
+    ];
+    locked.sync_derived_metadata();
+    locked.locked = true;
+
+    app.notes = vec![recipe, chicken, trip, locked];
+    app.select_note(Some(1));
+    app.list_focused = true;
+    app.editor_focused = true;
+    app.show_caret = true;
+    app.active_sidebar = SidebarSelection::System(notes_core::SystemView::AllNotes);
+    if !search.is_empty() {
+        app.search_expanded = true;
+        app.search_focused = true;
+        app.search.set_text(search);
+    }
+    app.rebuild_layout();
+    app
+}
+
+fn write_snapshot(dir: &Path, name: &str, app: &mut NotesApp) {
+    let (w, h) = (app.width, app.height);
+    let mut pixels = vec![0xFF_000000u32; (w * h) as usize];
+    app.render_into(&mut pixels, ScreenRect::new(0, 0, w as i32, h as i32));
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in pixels {
+        rgb.push(((px >> 16) & 0xFF) as u8);
+        rgb.push(((px >> 8) & 0xFF) as u8);
+        rgb.push((px & 0xFF) as u8);
+    }
+    let png = encode_png(w, h, &rgb);
+    std::fs::write(dir.join(name), png).unwrap();
+}
+
+#[test]
+#[ignore = "writes PNG snapshots for manual visual review"]
+fn notes_snapshot() {
+    let dir = std::env::var_os("MAKO_NOTES_SNAPSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("mako-notes-snap"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut light = sample_app(1180, 760, 1.0, false, true, "");
+    write_snapshot(&dir, "notes_light_3pane.png", &mut light);
+
+    let mut dark = sample_app(1180, 760, 1.0, true, true, "");
+    write_snapshot(&dir, "notes_dark_3pane.png", &mut dark);
+
+    let mut compact = sample_app(860, 640, 1.0, true, false, "straw");
+    write_snapshot(&dir, "notes_dark_2pane.png", &mut compact);
+
+    let mut hidpi = sample_app(2360, 1520, 2.0, false, true, "");
+    write_snapshot(&dir, "notes_light_2x.png", &mut hidpi);
+
+    let mut hover = sample_app(1180, 760, 1.0, false, true, "");
+    hover.hovered = Some(Hit::NewNote);
+    hover.keyboard_focus = Some(Hit::FormatAa);
+    write_snapshot(&dir, "notes_light_hover.png", &mut hover);
+}

@@ -1,0 +1,835 @@
+//! Multi-line word-wrapped rich block layout, hit-testing, and Canvas renderer for Mako Notes.
+//!
+//! Renders Title, Heading, Subheading, Body, Quote, Code, Lists, Checklists (with interactive
+//! circle hit targets), Dividers, inline highlights, `#tags`, links, selection, and caret.
+
+use mako_ui::canvas::{Canvas, ClipRect};
+use mako_ui::color::with_alpha;
+use mako_ui::geom::RectF;
+use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
+use mako_ui::tokens::ThemeTokens;
+use notes_core::{
+    BlockKind, DocPos, DocSelection, HighlightColor, NoteDoc, ParagraphKind, Span, TextStyle,
+    extract_tags,
+};
+
+/// A single styled fragment placed on a wrapped visual line.
+#[derive(Debug, Clone)]
+pub(super) struct VisualRun {
+    pub char_start: usize,
+    pub char_end: usize,
+    pub text: String,
+    pub face: FontFace,
+    pub style: TextStyle,
+    pub is_tag: bool,
+    pub x: f32,
+    pub width: f32,
+}
+
+/// One wrapped visual line belonging to a document block.
+#[derive(Debug, Clone)]
+pub(super) struct VisualLine {
+    pub block_idx: usize,
+    pub char_start: usize,
+    pub char_end: usize,
+    pub y: f32,
+    pub height: f32,
+    pub baseline_y: f32,
+    pub text_x: f32,
+    pub font_px: f32,
+    pub runs: Vec<VisualRun>,
+}
+
+/// Per-block hit target metadata (interactive checkboxes, collapse chevrons).
+#[derive(Debug, Clone)]
+pub(super) struct BlockVisual {
+    pub block_idx: usize,
+    pub rect: RectF,
+    pub checkbox_rect: Option<RectF>,
+    #[allow(dead_code)]
+    pub chevron_rect: Option<RectF>,
+}
+
+/// Complete wrapped layout of the active note inside the editor viewport.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DocLayout {
+    pub lines: Vec<VisualLine>,
+    pub blocks: Vec<BlockVisual>,
+    pub content_height: f32,
+}
+
+/// Semantic accent palette for Mako Notes (yellow/amber classic or Mako global accent).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NotesPalette {
+    pub accent: u32,
+    pub selection_row: u32,
+    pub selection_row_ink: u32,
+    pub selection_text_bg: u32,
+    pub caret: u32,
+    pub tag_ink: u32,
+    pub link_ink: u32,
+}
+
+impl NotesPalette {
+    pub(super) fn from_tokens(tokens: &ThemeTokens, use_notes_yellow: bool) -> Self {
+        if use_notes_yellow {
+            if tokens.dark {
+                Self {
+                    accent: 0xFF_E0B524,
+                    selection_row: 0xFF_8F6E11,
+                    selection_row_ink: 0xFF_FFFFFF,
+                    selection_text_bg: 0x66_E0B524,
+                    caret: 0xFF_FFD60A,
+                    tag_ink: 0xFF_F5C836,
+                    link_ink: 0xFF_EAB927,
+                }
+            } else {
+                Self {
+                    accent: 0xFF_C79200,
+                    selection_row: 0xFF_FDE896,
+                    selection_row_ink: 0xFF_1D1D22,
+                    selection_text_bg: 0x77_FFD60A,
+                    caret: 0xFF_C79200,
+                    tag_ink: 0xFF_B07D00,
+                    link_ink: 0xFF_B07D00,
+                }
+            }
+        } else {
+            Self {
+                accent: tokens.blue,
+                selection_row: tokens.blue_row,
+                selection_row_ink: 0xFF_FFFFFF,
+                selection_text_bg: with_alpha(tokens.blue, 0.28),
+                caret: tokens.blue,
+                tag_ink: tokens.blue,
+                link_ink: tokens.blue,
+            }
+        }
+    }
+}
+
+pub(super) fn highlight_argb(color: HighlightColor, dark: bool) -> u32 {
+    match (color, dark) {
+        (HighlightColor::Yellow, false) => 0x66_FFD60A,
+        (HighlightColor::Yellow, true) => 0x44_FFD60A,
+        (HighlightColor::Purple, false) => 0x44_AF52DE,
+        (HighlightColor::Purple, true) => 0x55_BF5AF2,
+        (HighlightColor::Pink, false) => 0x44_FF2D55,
+        (HighlightColor::Pink, true) => 0x55_FF375F,
+        (HighlightColor::Orange, false) => 0x44_FF9500,
+        (HighlightColor::Orange, true) => 0x55_FF9F0A,
+        (HighlightColor::Mint, false) => 0x44_00C7BE,
+        (HighlightColor::Mint, true) => 0x55_63E6E2,
+        (HighlightColor::Blue, false) => 0x3D_007AFF,
+        (HighlightColor::Blue, true) => 0x55_0A84FF,
+    }
+}
+
+fn face_for_block(kind: ParagraphKind, style: &TextStyle) -> FontFace {
+    if style.mono || kind == ParagraphKind::Code {
+        return FontFace::Mono;
+    }
+    let is_heading = matches!(kind, ParagraphKind::Title | ParagraphKind::Heading);
+    let is_sub = kind == ParagraphKind::Subheading;
+    let is_quote = kind == ParagraphKind::Quote;
+    match (style.bold || is_heading || is_sub, style.italic || is_quote) {
+        (true, true) => FontFace::BoldItalic,
+        (true, false) => {
+            if is_heading || style.bold {
+                FontFace::Bold
+            } else {
+                FontFace::Semibold
+            }
+        }
+        (false, true) => FontFace::Italic,
+        (false, false) => FontFace::Regular,
+    }
+}
+
+fn font_dip_for_block(kind: ParagraphKind) -> f32 {
+    match kind {
+        ParagraphKind::Title => 23.0,
+        ParagraphKind::Heading => 17.0,
+        ParagraphKind::Subheading => 15.0,
+        ParagraphKind::Code => 12.5,
+        _ => 13.5,
+    }
+}
+
+fn line_height_ratio(kind: ParagraphKind) -> f32 {
+    match kind {
+        ParagraphKind::Title => 1.28,
+        ParagraphKind::Heading => 1.32,
+        ParagraphKind::Subheading => 1.35,
+        ParagraphKind::Code => 1.48,
+        _ => 1.46,
+    }
+}
+
+/// Computes wrapped visual layout for every visible block of `doc`.
+pub(super) fn layout_doc(
+    doc: &NoteDoc,
+    text: &mut TextEngine,
+    origin_x: f32,
+    origin_y: f32,
+    max_width: f32,
+    s: f32,
+) -> DocLayout {
+    let mut layout = DocLayout::default();
+    let visible = doc.visible_block_indices();
+    let mut cursor_y = origin_y;
+    let mut numbered_idx = 0usize;
+
+    for block_idx in visible {
+        let Some(block) = doc.blocks.get(block_idx) else {
+            continue;
+        };
+        let BlockKind::Text {
+            kind,
+            collapsed,
+            spans,
+            ..
+        } = &block.kind
+        else {
+            let h = match block.kind {
+                BlockKind::Divider => (22.0 * s).round(),
+                BlockKind::Table(_) => (72.0 * s).round(),
+                BlockKind::Drawing(ref d) => (d.height * s).min(240.0 * s).round(),
+                _ => (44.0 * s).round(),
+            };
+            layout.blocks.push(BlockVisual {
+                block_idx,
+                rect: RectF::new(origin_x, cursor_y, max_width, h),
+                checkbox_rect: None,
+                chevron_rect: None,
+            });
+            cursor_y += h + (4.0 * s).round();
+            numbered_idx = 0;
+            continue;
+        };
+
+        if matches!(kind, ParagraphKind::NumberedList { .. }) {
+            numbered_idx += 1;
+        } else {
+            numbered_idx = 0;
+        }
+        let _ = (numbered_idx, collapsed);
+
+        let top_pad = match kind {
+            ParagraphKind::Title => (2.0 * s).round(),
+            ParagraphKind::Heading => (14.0 * s).round(),
+            ParagraphKind::Subheading => (10.0 * s).round(),
+            ParagraphKind::Code | ParagraphKind::Quote => (6.0 * s).round(),
+            _ => (2.0 * s).round(),
+        };
+        cursor_y += top_pad;
+
+        let indent_px = (f32::from(kind.indent()) * 20.0 * s).round();
+        let gutter = match kind {
+            ParagraphKind::Checklist { .. } => (24.0 * s).round(),
+            ParagraphKind::BulletList { .. }
+            | ParagraphKind::DashedList { .. }
+            | ParagraphKind::NumberedList { .. } => (18.0 * s).round(),
+            ParagraphKind::Quote => (14.0 * s).round(),
+            ParagraphKind::Code => (12.0 * s).round(),
+            _ => 0.0,
+        };
+        let text_x = origin_x + indent_px + gutter;
+        let wrap_w = (max_width - indent_px - gutter - if *kind == ParagraphKind::Code { 12.0 * s } else { 0.0 }).max(60.0);
+        let font_px = (font_dip_for_block(*kind) * s).round().max(9.0);
+        let line_h = (font_px * line_height_ratio(*kind)).round();
+
+        let block_start_y = cursor_y;
+        let full_text: String = spans.iter().map(|sp| sp.text.as_str()).collect();
+        let tag_ranges = find_tag_char_ranges(&full_text);
+
+        let flat_spans = flatten_spans_with_tags(spans, &tag_ranges, *kind);
+        let wrapped = wrap_styled_spans(&flat_spans, text, text_x, wrap_w, font_px, line_h, block_idx);
+
+        if wrapped.is_empty() {
+            layout.lines.push(VisualLine {
+                block_idx,
+                char_start: 0,
+                char_end: 0,
+                y: cursor_y,
+                height: line_h,
+                baseline_y: cursor_y + (font_px * 0.90).round(),
+                text_x,
+                font_px,
+                runs: Vec::new(),
+            });
+            cursor_y += line_h;
+        } else {
+            for mut line in wrapped {
+                line.y = cursor_y;
+                line.baseline_y = cursor_y + (font_px * 0.90).round();
+                cursor_y += line.height;
+                layout.lines.push(line);
+            }
+        }
+
+        let checkbox_rect = kind.is_checklist().then(|| {
+            let side = (15.0 * s).round();
+            RectF::new(
+                origin_x + indent_px + (2.0 * s).round(),
+                block_start_y + ((line_h - side) * 0.5).round(),
+                side,
+                side,
+            )
+        });
+        let chevron_rect = kind.collapsible_level().map(|_| {
+            let side = (16.0 * s).round();
+            RectF::new(
+                origin_x - (20.0 * s).round(),
+                block_start_y + ((line_h - side) * 0.5).round(),
+                side,
+                side,
+            )
+        });
+
+        let bot_pad = match kind {
+            ParagraphKind::Title => (8.0 * s).round(),
+            ParagraphKind::Heading | ParagraphKind::Subheading => (4.0 * s).round(),
+            ParagraphKind::Code | ParagraphKind::Quote => (6.0 * s).round(),
+            _ => (2.0 * s).round(),
+        };
+        layout.blocks.push(BlockVisual {
+            block_idx,
+            rect: RectF::new(origin_x, block_start_y, max_width, cursor_y - block_start_y),
+            checkbox_rect,
+            chevron_rect,
+        });
+        cursor_y += bot_pad;
+    }
+
+    layout.content_height = (cursor_y - origin_y).max(0.0);
+    layout
+}
+
+/// Maps a document-space point `(x, y)` (already adjusted for scroll) to a [`DocPos`].
+pub(super) fn hit_test_pos(layout: &DocLayout, text: &mut TextEngine, x: f32, y: f32) -> DocPos {
+    if layout.lines.is_empty() {
+        return DocPos::new(0, 0);
+    }
+    let line = if y < layout.lines[0].y {
+        &layout.lines[0]
+    } else if let Some(found) = layout.lines.iter().find(|l| y >= l.y && y < l.y + l.height) {
+        found
+    } else {
+        layout.lines.last().unwrap()
+    };
+
+    if x <= line.text_x || line.runs.is_empty() {
+        return DocPos::new(line.block_idx, line.char_start);
+    }
+    for run in &line.runs {
+        if x < run.x + run.width {
+            let offsets = text.measure_char_offsets(&run.text, run.face, line.font_px);
+            let rel = x - run.x;
+            let mut best = 0usize;
+            for i in 0..offsets.len().saturating_sub(1) {
+                let mid = (offsets[i] + offsets[i + 1]) * 0.5;
+                if rel >= mid {
+                    best = i + 1;
+                } else {
+                    break;
+                }
+            }
+            return DocPos::new(line.block_idx, run.char_start + best);
+        }
+    }
+    DocPos::new(line.block_idx, line.char_end)
+}
+
+/// Finds the screen rect of the caret at `pos` inside `layout`.
+pub(super) fn caret_rect(
+    layout: &DocLayout,
+    text: &mut TextEngine,
+    pos: DocPos,
+    scroll_y: f32,
+) -> Option<RectF> {
+    let line = layout
+        .lines
+        .iter()
+        .find(|l| l.block_idx == pos.block_idx && pos.char_offset >= l.char_start && pos.char_offset <= l.char_end)
+        .or_else(|| layout.lines.iter().rfind(|l| l.block_idx == pos.block_idx))?;
+
+    let mut x = line.text_x;
+    for run in &line.runs {
+        if pos.char_offset <= run.char_start {
+            x = run.x;
+            break;
+        }
+        if pos.char_offset <= run.char_end {
+            let local = pos.char_offset - run.char_start;
+            let offsets = text.measure_char_offsets(&run.text, run.face, line.font_px);
+            let dx = offsets.get(local).copied().unwrap_or(run.width);
+            x = run.x + dx;
+            break;
+        }
+        x = run.x + run.width;
+    }
+    Some(RectF::new(
+        x.round(),
+        (line.y - scroll_y + 2.0).round(),
+        1.5,
+        (line.height - 4.0).max(10.0),
+    ))
+}
+
+/// Renders the note document inside `viewport`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_doc(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    doc: &NoteDoc,
+    layout: &DocLayout,
+    viewport: RectF,
+    scroll_y: f32,
+    selection: DocSelection,
+    show_caret: bool,
+    palette: NotesPalette,
+    tokens: &ThemeTokens,
+    s: f32,
+) {
+    let mut sub = canvas.with_clip(ClipRect::from_rect_f(viewport));
+    let (sel_start, sel_end) = selection.ordered();
+    let has_sel = sel_start != sel_end;
+
+    // 1. Block backgrounds (Code, Quote bar, Divider, Checkboxes).
+    let mut numbered_counter = 0usize;
+    let mut prev_block_kind: Option<ParagraphKind> = None;
+    for bv in &layout.blocks {
+        let top = bv.rect.y - scroll_y;
+        let bot = top + bv.rect.height;
+        if bot < viewport.y - 24.0 || top > viewport.bottom() + 24.0 {
+            continue;
+        }
+        let Some(block) = doc.blocks.get(bv.block_idx) else {
+            continue;
+        };
+        let draw_rect = RectF::new(bv.rect.x, top, bv.rect.width, bv.rect.height);
+
+        match &block.kind {
+            BlockKind::Divider => {
+                let ly = (top + bv.rect.height * 0.5).round();
+                sub.fill_rect(
+                    RectF::new(draw_rect.x, ly, draw_rect.width, s.round().max(1.0)),
+                    tokens.separator,
+                );
+            }
+            BlockKind::Text { kind, .. } => {
+                if matches!(kind, ParagraphKind::NumberedList { .. }) {
+                    numbered_counter = if matches!(prev_block_kind, Some(ParagraphKind::NumberedList { .. })) {
+                        numbered_counter + 1
+                    } else {
+                        1
+                    };
+                } else {
+                    numbered_counter = 0;
+                }
+                prev_block_kind = Some(*kind);
+
+                match kind {
+                    ParagraphKind::Code => {
+                        let bg = if tokens.dark { 0xFF_262629 } else { 0xFF_F3F3F5 };
+                        sub.fill_rounded_rect(
+                            RectF::new(draw_rect.x, top - 4.0 * s, draw_rect.width, draw_rect.height + 8.0 * s),
+                            (6.0 * s).round(),
+                            bg,
+                        );
+                    }
+                    ParagraphKind::Quote => {
+                        sub.fill_rounded_rect(
+                            RectF::new(draw_rect.x, top, (3.0 * s).round().max(2.0), draw_rect.height),
+                            (1.5 * s).round(),
+                            palette.accent,
+                        );
+                    }
+                    ParagraphKind::Checklist { checked, .. } => {
+                        if let Some(cr) = bv.checkbox_rect {
+                            let r = RectF::new(cr.x, cr.y - scroll_y, cr.width, cr.height);
+                            if *checked {
+                                sub.fill_rounded_rect(r, r.width * 0.5, palette.accent);
+                                let check_mask = super::glyphs::mask(
+                                    super::glyphs::NoteGlyph::Check,
+                                    (r.width * 0.72).round().max(8.0) as u32,
+                                );
+                                sub.blit_centered_mask(
+                                    &check_mask,
+                                    r.center_x(),
+                                    r.center_y(),
+                                    if tokens.dark { 0xFF_1D1D22 } else { 0xFF_FFFFFF },
+                                );
+                            } else {
+                                let radius = r.width * 0.5;
+                                let stroke = (1.25 * s).max(1.0);
+                                let cx = r.center_x();
+                                let cy = r.center_y();
+                                let mid = radius - stroke * 0.5;
+                                let half = stroke * 0.5;
+                                let bounds = RectF::new(
+                                    r.x - 1.0,
+                                    r.y - 1.0,
+                                    r.width + 2.0,
+                                    r.height + 2.0,
+                                );
+                                sub.fill_sdf(bounds, tokens.muted, |x, y| {
+                                    let dx = x - cx;
+                                    let dy = y - cy;
+                                    ((dx * dx + dy * dy).sqrt() - mid).abs() - half
+                                });
+                            }
+                        }
+                    }
+                    ParagraphKind::BulletList { indent } => {
+                        let bx = draw_rect.x + (f32::from(*indent) * 20.0 + 6.0) * s;
+                        let by = top + (font_dip_for_block(*kind) * s * 0.72);
+                        let dot = (4.5 * s).round().max(3.0);
+                        sub.fill_rounded_rect(RectF::new(bx, by, dot, dot), dot * 0.5, tokens.secondary);
+                    }
+                    ParagraphKind::DashedList { indent } => {
+                        let bx = draw_rect.x + (f32::from(*indent) * 20.0 + 4.0) * s;
+                        let by = top + (font_dip_for_block(*kind) * s * 0.78);
+                        sub.fill_rect(RectF::new(bx, by, (8.0 * s).round(), (1.5 * s).max(1.0)), tokens.secondary);
+                    }
+                    ParagraphKind::NumberedList { indent } => {
+                        let label = format!("{numbered_counter}.");
+                        let lx = draw_rect.x + f32::from(*indent) * 20.0 * s;
+                        let nr = RectF::new(lx, top, (16.0 * s).round(), (20.0 * s).round());
+                        text.draw_text_in_rect(
+                            &mut sub,
+                            &label,
+                            nr,
+                            FontFace::Regular,
+                            (13.0 * s).round(),
+                            tokens.secondary,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Wrapped text lines + selection highlight + decorated spans.
+    for line in &layout.lines {
+        let ly = line.y - scroll_y;
+        if ly + line.height < viewport.y - 8.0 || ly > viewport.bottom() + 8.0 {
+            continue;
+        }
+        let baseline_y = line.baseline_y - scroll_y;
+        let is_checked = doc
+            .blocks
+            .get(line.block_idx)
+            .and_then(|b| b.paragraph_kind())
+            .is_some_and(ParagraphKind::is_checked);
+
+        // Selection background on this line.
+        if has_sel && line.block_idx >= sel_start.block_idx && line.block_idx <= sel_end.block_idx {
+            let s_from = if line.block_idx == sel_start.block_idx {
+                sel_start.char_offset
+            } else {
+                0
+            };
+            let s_to = if line.block_idx == sel_end.block_idx {
+                sel_end.char_offset
+            } else {
+                usize::MAX
+            };
+            if s_to > line.char_start && s_from <= line.char_end {
+                let x0 = x_for_char(line, text, s_from.max(line.char_start));
+                let x1 = x_for_char(line, text, s_to.min(line.char_end));
+                let w = (x1 - x0).max(if line.char_end == line.char_start { 6.0 * s } else { 0.0 });
+                if w > 0.5 {
+                    sub.fill_rounded_rect(
+                        RectF::new(x0, ly + 1.0, w, line.height - 2.0),
+                        (3.0 * s).round(),
+                        palette.selection_text_bg,
+                    );
+                }
+            }
+        }
+
+        // Coalesce consecutive highlighted runs into one smooth marker band per line.
+        let mut hl_open: Option<(HighlightColor, f32, f32)> = None;
+        let hl_radius = (3.0 * s).round();
+        for run in &line.runs {
+            match (hl_open, run.style.highlight) {
+                (Some((c, x0, _)), Some(next_c)) if c == next_c => {
+                    hl_open = Some((c, x0, run.x + run.width));
+                }
+                (Some((c, x0, x1)), next) => {
+                    let pad = (2.0 * s).round();
+                    sub.fill_rounded_rect(
+                        RectF::new(x0 - pad, ly + (1.0 * s).round(), (x1 - x0) + pad * 2.0, (line.height - 2.0 * s).max(1.0)),
+                        hl_radius,
+                        highlight_argb(c, tokens.dark),
+                    );
+                    hl_open = next.map(|nc| (nc, run.x, run.x + run.width));
+                }
+                (None, Some(nc)) => {
+                    hl_open = Some((nc, run.x, run.x + run.width));
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some((c, x0, x1)) = hl_open {
+            let pad = (2.0 * s).round();
+            sub.fill_rounded_rect(
+                RectF::new(x0 - pad, ly + (1.0 * s).round(), (x1 - x0) + pad * 2.0, (line.height - 2.0 * s).max(1.0)),
+                hl_radius,
+                highlight_argb(c, tokens.dark),
+            );
+        }
+
+        for run in &line.runs {
+            let color = if is_checked {
+                tokens.muted
+            } else if run.style.link.is_some() {
+                palette.link_ink
+            } else if run.is_tag {
+                palette.tag_ink
+            } else {
+                tokens.primary
+            };
+            let decor = SpanDecoration {
+                underline: run.style.underline || run.style.link.is_some(),
+                strikethrough: run.style.strikethrough,
+                highlight_argb: None,
+            };
+            text.draw_decorated_span(
+                &mut sub,
+                &run.text,
+                run.x,
+                baseline_y,
+                run.face,
+                line.font_px,
+                color,
+                decor,
+            );
+        }
+    }
+
+    // 3. Caret.
+    if show_caret
+        && selection.is_collapsed()
+        && let Some(cr) = caret_rect(layout, text, selection.cursor, scroll_y)
+    {
+        sub.fill_rect(cr, palette.caret);
+    }
+}
+
+fn x_for_char(line: &VisualLine, text: &mut TextEngine, target: usize) -> f32 {
+    if target <= line.char_start || line.runs.is_empty() {
+        return line.text_x;
+    }
+    let mut x = line.text_x;
+    for run in &line.runs {
+        if target <= run.char_start {
+            return run.x;
+        }
+        if target <= run.char_end {
+            let offsets = text.measure_char_offsets(&run.text, run.face, line.font_px);
+            return run.x + offsets.get(target - run.char_start).copied().unwrap_or(run.width);
+        }
+        x = run.x + run.width;
+    }
+    x
+}
+
+#[derive(Clone)]
+struct FlatRun {
+    text: String,
+    char_start: usize,
+    face: FontFace,
+    style: TextStyle,
+    is_tag: bool,
+}
+
+fn find_tag_char_ranges(line: &str) -> Vec<(usize, usize)> {
+    let tags = extract_tags(line);
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let lower = line.to_lowercase();
+    for tag in tags {
+        let needle = format!("#{tag}");
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(&needle) {
+            let b0 = from + pos;
+            let b1 = b0 + needle.len();
+            let c0 = line[..b0].chars().count();
+            let c1 = c0 + needle.chars().count();
+            ranges.push((c0, c1));
+            from = b1;
+        }
+    }
+    ranges.sort_unstable();
+    ranges
+}
+
+fn flatten_spans_with_tags(
+    spans: &[Span],
+    tag_ranges: &[(usize, usize)],
+    kind: ParagraphKind,
+) -> Vec<FlatRun> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for span in spans {
+        let face = face_for_block(kind, &span.style);
+        let len = span.text.chars().count();
+        let span_end = offset + len;
+        let mut cur = offset;
+        for &(t0, t1) in tag_ranges {
+            if t1 <= cur || t0 >= span_end {
+                continue;
+            }
+            let hi0 = t0.max(cur);
+            let hi1 = t1.min(span_end);
+            if hi0 > cur {
+                out.push(FlatRun {
+                    text: slice_chars(&span.text, cur - offset, hi0 - offset),
+                    char_start: cur,
+                    face,
+                    style: span.style.clone(),
+                    is_tag: false,
+                });
+            }
+            out.push(FlatRun {
+                text: slice_chars(&span.text, hi0 - offset, hi1 - offset),
+                char_start: hi0,
+                face,
+                style: span.style.clone(),
+                is_tag: true,
+            });
+            cur = hi1;
+        }
+        if cur < span_end {
+            out.push(FlatRun {
+                text: slice_chars(&span.text, cur - offset, len),
+                char_start: cur,
+                face,
+                style: span.style.clone(),
+                is_tag: false,
+            });
+        }
+        offset = span_end;
+    }
+    out
+}
+
+fn slice_chars(s: &str, c0: usize, c1: usize) -> String {
+    s.chars().skip(c0).take(c1.saturating_sub(c0)).collect()
+}
+
+fn wrap_styled_spans(
+    runs: &[FlatRun],
+    text: &mut TextEngine,
+    text_x: f32,
+    wrap_w: f32,
+    font_px: f32,
+    line_h: f32,
+    block_idx: usize,
+) -> Vec<VisualLine> {
+    let mut lines = Vec::new();
+    let mut cur_runs: Vec<VisualRun> = Vec::new();
+    let mut pen_x = text_x;
+    let mut line_char_start = 0usize;
+    let mut line_char_end = 0usize;
+
+    let flush = |lines: &mut Vec<VisualLine>,
+                 cur_runs: &mut Vec<VisualRun>,
+                 start: usize,
+                 end: usize| {
+        if !cur_runs.is_empty() {
+            lines.push(VisualLine {
+                block_idx,
+                char_start: start,
+                char_end: end,
+                y: 0.0,
+                height: line_h,
+                baseline_y: 0.0,
+                text_x,
+                font_px,
+                runs: std::mem::take(cur_runs),
+            });
+        }
+    };
+
+    for run in runs {
+        let mut word_start = 0usize;
+        let chars: Vec<char> = run.text.chars().collect();
+        while word_start < chars.len() {
+            let is_space = chars[word_start].is_whitespace();
+            let mut word_end = word_start + 1;
+            while word_end < chars.len() && chars[word_end].is_whitespace() == is_space {
+                word_end += 1;
+            }
+            let chunk: String = chars[word_start..word_end].iter().collect();
+            let chunk_w = text.measure_width(&chunk, run.face, font_px);
+            let abs_start = run.char_start + word_start;
+            let abs_end = run.char_start + word_end;
+
+            if !cur_runs.is_empty() && !is_space && (pen_x - text_x) + chunk_w > wrap_w {
+                flush(&mut lines, &mut cur_runs, line_char_start, line_char_end);
+                pen_x = text_x;
+                line_char_start = abs_start;
+            } else if cur_runs.is_empty() {
+                line_char_start = abs_start;
+            }
+
+            if !is_space && chunk_w > wrap_w && cur_runs.is_empty() {
+                // Hard-break ultra-long token (e.g. long URL).
+                let offsets = text.measure_char_offsets(&chunk, run.face, font_px);
+                let mut i = 0;
+                while i < chunk.chars().count() {
+                    let base = offsets[i];
+                    let mut j = i + 1;
+                    while j < offsets.len() && offsets[j] - base <= wrap_w {
+                        j += 1;
+                    }
+                    let take_end = (j - 1).max(i + 1);
+                    let piece: String = chars[word_start + i..word_start + take_end].iter().collect();
+                    let pw = offsets[take_end] - base;
+                    cur_runs.push(VisualRun {
+                        char_start: abs_start + i,
+                        char_end: abs_start + take_end,
+                        text: piece,
+                        face: run.face,
+                        style: run.style.clone(),
+                        is_tag: run.is_tag,
+                        x: text_x,
+                        width: pw,
+                    });
+                    flush(&mut lines, &mut cur_runs, abs_start + i, abs_start + take_end);
+                    i = take_end;
+                }
+                pen_x = text_x;
+                line_char_start = abs_end;
+                line_char_end = abs_end;
+                word_start = word_end;
+                continue;
+            }
+
+            cur_runs.push(VisualRun {
+                char_start: abs_start,
+                char_end: abs_end,
+                text: chunk,
+                face: run.face,
+                style: run.style.clone(),
+                is_tag: run.is_tag,
+                x: pen_x,
+                width: chunk_w,
+            });
+            pen_x += chunk_w;
+            line_char_end = abs_end;
+            word_start = word_end;
+        }
+    }
+
+    flush(&mut lines, &mut cur_runs, line_char_start, line_char_end);
+    lines
+}

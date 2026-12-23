@@ -952,6 +952,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "notes-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
 name = "notes-core"
 version = "0.1.0"
 dependencies = [
@@ -1350,6 +1360,7 @@ dependencies = [
  "finder-ui",
  "mako-chrome",
  "mako-ui",
+ "notes-core",
  "rusqlite",
  "serde_json",
  "sha2",

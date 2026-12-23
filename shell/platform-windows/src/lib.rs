@@ -111,6 +111,8 @@ pub mod probe_dwm_visual;
 #[cfg(windows)]
 pub mod recycle_bin;
 #[cfg(windows)]
+mod notes;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod settings_shadow;
@@ -222,7 +224,8 @@ pub use finder_fs::{
 };
 #[cfg(windows)]
 pub use finder_ipc::{
-    ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer,
+    ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, NotesIpcServer,
+    SettingsIpcServer,
 };
 #[cfg(windows)]
 pub use finder_shell_window::FinderShellWindow;
@@ -295,6 +298,8 @@ pub use switcher::{SwitcherAction, WindowSwitcherService};
 pub use system_shortcuts::{
     ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
 };
+#[cfg(windows)]
+pub use notes::{default_notes_data_path, run_notes_app};
 #[cfg(windows)]
 pub use space::run_space_app;
 #[cfg(windows)]

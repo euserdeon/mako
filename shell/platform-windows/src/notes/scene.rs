@@ -1,0 +1,917 @@
+//! Golden Gate / Liquid Glass CPU `Canvas` renderer for Mako Notes (Light, Dark & 2× DPI).
+
+use mako_chrome::TrafficLightRasterCache;
+use mako_ui::canvas::{Canvas, ClipRect};
+use mako_ui::color::with_alpha;
+use mako_ui::geom::RectF;
+use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind};
+use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::{CornerRadius, ThemeTokens};
+use mako_ui::widgets::chrome::{Lights, NavState, draw_nav_pill, draw_traffic_lights};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
+use mako_ui::widgets::sidebar::{SidebarMotion, draw_sidebar_material};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField, search_field_contents};
+use mako_ui::widgets::toolbar::{
+    ToolbarCell, draw_toolbar_cells, draw_toolbar_glass, toolbar_ink,
+};
+use notes_core::{
+    DocSelection, Folder, Note, NoteDoc, NotesAccentMode, SidebarSelection, SortBy, SystemView,
+};
+use shell_core::i18n::{NotesStrings, fill};
+use shell_core::{Appearance, ScreenRect};
+use shell_ports::SystemFonts;
+
+use super::glyphs::{self, NoteGlyph};
+use super::layout::{Hit, Layout, ListEntryLayout};
+use super::rich_view::{DocLayout, NotesPalette, draw_doc};
+
+/// Read-only frame view passed into [`Scene::render_rect`].
+pub(super) struct NotesView<'a> {
+    pub appearance: Appearance,
+    pub os_dark: bool,
+    pub has_glass_backdrop: bool,
+    pub backdrop_luma: Option<f32>,
+    #[allow(dead_code)]
+    pub focused: bool,
+    pub list_focused: bool,
+    pub lights: Lights,
+    pub strings: &'a NotesStrings,
+    pub accent_mode: NotesAccentMode,
+    pub nav: NavState,
+    pub sidebar_motion: SidebarMotion,
+    pub hovered: Option<&'a Hit>,
+    pub pressed: Option<&'a Hit>,
+    pub keyboard_focus: Option<&'a Hit>,
+    pub active_sidebar: &'a SidebarSelection,
+    pub folder_title: &'a str,
+    pub note_count: usize,
+    pub sort_by: SortBy,
+    pub notes: &'a [Note],
+    pub folders: &'a [Folder],
+    pub selected_note: Option<&'a Note>,
+    pub doc_layout: &'a DocLayout,
+    pub editor_doc: Option<&'a NoteDoc>,
+    pub editor_selection: DocSelection,
+    pub editor_show_caret: bool,
+    pub editor_scroll: f32,
+    pub list_scroll: f32,
+    #[allow(dead_code)]
+    pub sidebar_scroll: f32,
+    pub scrollbar_alpha_list: f32,
+    pub scrollbar_alpha_editor: f32,
+    pub search: &'a TextField,
+    pub search_expanded: bool,
+    pub search_focused: bool,
+    pub timestamp_label: &'a str,
+    pub format_time_fn: &'a dyn Fn(i64) -> String,
+}
+
+/// Persistent rendering caches owned by `NotesApp`.
+pub(super) struct Scene {
+    pub(super) text: TextEngine,
+    lights_cache: TrafficLightRasterCache,
+    toolbar_icons: ToolbarIconAtlas,
+    symbols: SymbolAtlas,
+    glyph_cache: std::collections::HashMap<(NoteGlyph, u32), Vec<u8>>,
+}
+
+impl Scene {
+    pub(super) fn new(fonts: &SystemFonts) -> Self {
+        let mut text = TextEngine::from_system_fonts(fonts);
+        if !fonts.bold.is_empty() {
+            text.set_bold_font(&fonts.bold);
+        }
+        if !fonts.italic.is_empty() {
+            text.set_italic_font(&fonts.italic);
+        }
+        if !fonts.bold_italic.is_empty() {
+            text.set_bold_italic_font(&fonts.bold_italic);
+        }
+        if !fonts.mono.is_empty() {
+            text.set_mono_font(&fonts.mono);
+        }
+        Self {
+            text,
+            lights_cache: TrafficLightRasterCache::default(),
+            toolbar_icons: ToolbarIconAtlas::new(),
+            symbols: SymbolAtlas::new(),
+            glyph_cache: std::collections::HashMap::with_capacity(64),
+        }
+    }
+
+    fn blit_glyph(&mut self, canvas: &mut Canvas<'_>, glyph: NoteGlyph, cx: f32, cy: f32, size: u32, color: u32) {
+        let key = (glyph, size.clamp(8, 64));
+        let mask = self
+            .glyph_cache
+            .entry(key)
+            .or_insert_with(|| glyphs::mask(key.0, key.1));
+        canvas.blit_centered_mask(mask, cx, cy, color);
+    }
+
+    pub(super) fn render_rect(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        height: usize,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        dirty: ScreenRect,
+    ) {
+        let s = layout.scale;
+        let dark = view.appearance.interface.dark(view.os_dark);
+        let tokens = ThemeTokens::from_appearance(&view.appearance, view.os_dark);
+        let palette = NotesPalette::from_tokens(
+            &tokens,
+            matches!(view.accent_mode, NotesAccentMode::NotesYellow),
+        );
+        let glass = view.appearance.glass;
+        let mut canvas = Canvas::new(pixels, width, height);
+        canvas.clip = ClipRect {
+            x0: dirty.x.max(0),
+            y0: dirty.y.max(0),
+            x1: (dirty.x + dirty.width).min(width as i32),
+            y1: (dirty.y + dirty.height).min(height as i32),
+        };
+        if canvas.clip.is_empty() {
+            return;
+        }
+
+        let list_bg = if dark { 0xFF_1E1E20 } else { 0xFF_FFFFFF };
+        let editor_bg = if dark { 0xFF_1C1C1E } else { 0xFF_FFFFFF };
+        let divider_col = if dark { 0xFF_323236 } else { 0xFF_E6E6E9 };
+
+        // 1. Panel backgrounds.
+        if layout.sidebar_shown {
+            let backdrop = view.has_glass_backdrop.then_some(view.backdrop_luma);
+            draw_sidebar_material(&mut canvas, layout.sidebar_rect, &tokens, backdrop, s);
+        }
+        canvas.fill_rect(layout.list_rect, list_bg);
+        canvas.fill_rect(layout.editor_rect, editor_bg);
+        // Subtle vertical dividers between List and Editor.
+        canvas.fill_rect(
+            RectF::new(layout.list_rect.right() - s.round().max(1.0), 0.0, s.round().max(1.0), height as f32),
+            divider_col,
+        );
+
+        // 2. Traffic lights.
+        draw_traffic_lights(&mut canvas, &layout.traffic_lights, &view.lights, &tokens, &mut self.lights_cache);
+
+        // 3. Sidebar contents.
+        if layout.sidebar_shown {
+            self.draw_sidebar(&mut canvas, layout, view, &tokens, palette, glass, s);
+        } else {
+            // Compact mode: Sidebar toggle circle in List toolbar.
+            self.draw_circle_tool(
+                &mut canvas,
+                layout.toggle_sidebar_btn,
+                NoteGlyph::SidebarToggle,
+                Hit::ToggleSidebar,
+                true,
+                view,
+                glass,
+                &tokens,
+                s,
+            );
+        }
+
+        // 4. List pane header, sort pill, date sections & cards.
+        self.draw_list_pane(&mut canvas, layout, view, &tokens, palette, glass, s);
+
+        // 5. Editor toolbar, timestamp & rich document view.
+        self.draw_editor_toolbar(&mut canvas, layout, view, &tokens, glass, s);
+        self.draw_editor_body(&mut canvas, layout, view, &tokens, palette, s);
+
+        let _ = (&mut self.symbols, dark);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        tokens: &ThemeTokens,
+        palette: NotesPalette,
+        glass: shell_core::GlassProfile,
+        s: f32,
+    ) {
+        if let Some(add_r) = layout.new_folder_btn {
+            self.draw_circle_tool(
+                canvas,
+                add_r,
+                NoteGlyph::FolderPlus,
+                Hit::NewFolder,
+                true,
+                view,
+                glass,
+                tokens,
+                s,
+            );
+        }
+        self.draw_circle_tool(
+            canvas,
+            layout.toggle_sidebar_btn,
+            NoteGlyph::SidebarToggle,
+            Hit::ToggleSidebar,
+            true,
+            view,
+            glass,
+            tokens,
+            s,
+        );
+
+        let mut clip = canvas.with_clip(ClipRect::from_rect_f(layout.sidebar_viewport));
+        let radius = (CornerRadius::ROW_PILL * s).round();
+
+        // Section title: "On My PC"
+        if let Some(first) = layout.sidebar_rows.first() {
+            let hdr_r = RectF::new(first.rect.x + (8.0 * s).round(), first.rect.y - (16.0 * s).round(), first.rect.width, (14.0 * s).round());
+            let _ = hdr_r;
+        }
+
+        // Gliding hover & selection pills.
+        if view.sidebar_motion.hover_alpha > 0.004
+            && let Some(first) = layout.sidebar_rows.first()
+        {
+            let hr = RectF::new(
+                first.rect.x,
+                view.sidebar_motion.hover_y - first.rect.height * 0.5,
+                first.rect.width,
+                first.rect.height,
+            );
+            clip.fill_rounded_rect(
+                hr,
+                radius,
+                with_alpha(tokens.primary, 0.08 * view.sidebar_motion.hover_alpha.min(1.0)),
+            );
+        }
+
+        let mut drew_folders_header = false;
+        for row in &layout.sidebar_rows {
+            if !drew_folders_header && matches!(row.selection, SidebarSelection::Folder(_)) {
+                let hdr = RectF::new(row.rect.x + (8.0 * s).round(), row.rect.y - (17.0 * s).round(), row.rect.width, (14.0 * s).round());
+                self.text.draw_text_in_rect(
+                    &mut clip,
+                    view.strings.sidebar_folders,
+                    hdr,
+                    FontFace::Semibold,
+                    (11.0 * s).round(),
+                    tokens.muted,
+                );
+                drew_folders_header = true;
+            }
+
+            let is_hover = view.hovered == Some(&Hit::SidebarItem(row.selection.clone()));
+            if row.active {
+                let bg = if tokens.dark { 0x26_FFFFFF } else { 0x16_000000 };
+                clip.fill_rounded_rect(row.rect, radius, bg);
+            } else if is_hover {
+                clip.fill_rounded_rect(row.rect, radius, with_alpha(tokens.primary, 0.07));
+            }
+
+            let glyph = match row.selection {
+                SidebarSelection::System(SystemView::AllNotes) => NoteGlyph::AllNotes,
+                SidebarSelection::System(SystemView::QuickNotes) => NoteGlyph::QuickNote,
+                SidebarSelection::System(SystemView::RecentlyDeleted) => NoteGlyph::Trash,
+                _ => NoteGlyph::Folder,
+            };
+            let icon_color = palette.accent;
+            self.blit_glyph(
+                &mut clip,
+                glyph,
+                row.rect.x + (14.0 * s).round(),
+                row.rect.center_y(),
+                (15.0 * s).round() as u32,
+                icon_color,
+            );
+
+            let count_str = row.count.to_string();
+            let count_w = self.text.measure_width(&count_str, FontFace::Regular, (12.0 * s).round());
+            let label_r = RectF::new(
+                row.rect.x + (28.0 * s).round(),
+                row.rect.y,
+                (row.rect.width - (38.0 * s).round() - count_w).max(20.0),
+                row.rect.height,
+            );
+            self.text.draw_text_in_rect(
+                &mut clip,
+                &row.label,
+                label_r,
+                if row.active { FontFace::Semibold } else { FontFace::Regular },
+                (13.0 * s).round(),
+                tokens.primary,
+            );
+            let count_r = RectF::new(row.rect.right() - count_w - (10.0 * s).round(), row.rect.y, count_w + 4.0, row.rect.height);
+            self.text.draw_text_right(
+                &mut clip,
+                &count_str,
+                count_r,
+                FontFace::Regular,
+                (12.0 * s).round(),
+                tokens.muted,
+            );
+
+            if view.keyboard_focus == Some(&Hit::SidebarItem(row.selection.clone())) {
+                clip.focus_ring(row.rect, radius, with_alpha(palette.accent, 0.8), s);
+            }
+        }
+
+        // Tags chip cloud (ref. image 4).
+        if let Some(first_chip) = layout.tag_chips.first() {
+            let hdr = RectF::new(
+                first_chip.rect.x + (4.0 * s).round(),
+                first_chip.rect.y - (17.0 * s).round(),
+                layout.sidebar_rect.width - (24.0 * s).round(),
+                (14.0 * s).round(),
+            );
+            self.text.draw_text_in_rect(
+                &mut clip,
+                view.strings.sidebar_tags,
+                hdr,
+                FontFace::Semibold,
+                (11.0 * s).round(),
+                tokens.muted,
+            );
+        }
+        for chip in &layout.tag_chips {
+            let hit = Hit::TagChip(chip.tag.clone().unwrap_or_default());
+            let hovered = view.hovered == Some(&hit);
+            let bg = if chip.active {
+                palette.selection_row
+            } else if hovered {
+                if tokens.dark { 0x33_FFFFFF } else { 0x1A_000000 }
+            } else if tokens.dark {
+                0x1A_FFFFFF
+            } else {
+                0x0F_000000
+            };
+            let fg = if chip.active {
+                palette.selection_row_ink
+            } else {
+                tokens.primary
+            };
+            clip.fill_rounded_rect(chip.rect, chip.rect.height * 0.5, bg);
+            self.text.draw_text_centered(
+                &mut clip,
+                &chip.label,
+                chip.rect,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                fg,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_list_pane(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        tokens: &ThemeTokens,
+        palette: NotesPalette,
+        glass: shell_core::GlassProfile,
+        s: f32,
+    ) {
+        self.text.draw_text_in_rect(
+            canvas,
+            view.folder_title,
+            layout.list_title_rect,
+            FontFace::Bold,
+            (14.5 * s).round(),
+            tokens.primary,
+        );
+        let count_text = if view.note_count == 1 {
+            fill(view.strings.note_count_one, &[&view.note_count])
+        } else {
+            fill(view.strings.note_count_many, &[&view.note_count])
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            &count_text,
+            layout.list_count_rect,
+            FontFace::Regular,
+            (11.0 * s).round(),
+            tokens.muted,
+        );
+        self.draw_circle_tool(
+            canvas,
+            layout.list_more_btn,
+            NoteGlyph::More,
+            Hit::ListMore,
+            true,
+            view,
+            glass,
+            tokens,
+            s,
+        );
+
+        // Sort button row.
+        let sort_label = match view.sort_by {
+            SortBy::DateEdited => view.strings.sort_date_edited,
+            SortBy::DateCreated => view.strings.sort_date_created,
+            SortBy::Title => view.strings.sort_title,
+        };
+        let sort_text = format!("{} {}", view.strings.sort_by, sort_label);
+        if view.hovered == Some(&Hit::SortToggle) {
+            canvas.fill_rounded_rect(
+                layout.sort_pill_rect,
+                (6.0 * s).round(),
+                with_alpha(tokens.primary, 0.06),
+            );
+        }
+        let sort_tw = self
+            .text
+            .measure_width(&sort_text, FontFace::Regular, (11.5 * s).round())
+            .min(layout.sort_pill_rect.width - (18.0 * s).round());
+        self.text.draw_text_in_rect(
+            canvas,
+            &sort_text,
+            RectF::new(
+                layout.sort_pill_rect.x + (4.0 * s).round(),
+                layout.sort_pill_rect.y,
+                sort_tw + 4.0,
+                layout.sort_pill_rect.height,
+            ),
+            FontFace::Regular,
+            (11.5 * s).round(),
+            tokens.secondary,
+        );
+        self.blit_glyph(
+            canvas,
+            NoteGlyph::ChevronDown,
+            layout.sort_pill_rect.x + sort_tw + (14.0 * s).round(),
+            layout.sort_pill_rect.center_y(),
+            (9.0 * s).round() as u32,
+            tokens.secondary,
+        );
+
+        // Thin separator beneath header.
+        let sep_y = layout.list_viewport.y - (2.0 * s).round();
+        canvas.fill_rect(
+            RectF::new(layout.list_rect.x + (12.0 * s).round(), sep_y, layout.list_rect.width - (24.0 * s).round(), s.round().max(1.0)),
+            tokens.separator,
+        );
+
+        // Empty list state.
+        let mut clip = canvas.with_clip(ClipRect::from_rect_f(layout.list_viewport));
+        if layout.list_entries.is_empty() {
+            let empty_msg = if !view.search.is_empty() {
+                view.strings.search_no_results
+            } else {
+                view.strings.empty_no_notes
+            };
+            self.text.draw_text_centered(
+                &mut clip,
+                empty_msg,
+                layout.list_viewport,
+                FontFace::Semibold,
+                (13.5 * s).round(),
+                tokens.muted,
+            );
+            return;
+        }
+
+        let card_r = (10.0 * s).round();
+        let show_folder_badge = matches!(
+            view.active_sidebar,
+            SidebarSelection::System(SystemView::AllNotes | SystemView::QuickNotes)
+        );
+        let mut prev_was_selected = false;
+
+        for entry in &layout.list_entries {
+            match entry {
+                ListEntryLayout::Header { label, rect, .. } => {
+                    if rect.bottom() >= layout.list_viewport.y - 8.0 && rect.y <= layout.list_viewport.bottom() + 8.0 {
+                        self.text.draw_text_in_rect(
+                            &mut clip,
+                            label,
+                            *rect,
+                            FontFace::Bold,
+                            (12.5 * s).round(),
+                            tokens.primary,
+                        );
+                    }
+                    prev_was_selected = false;
+                }
+                ListEntryLayout::Note {
+                    note_id,
+                    rect,
+                    selected,
+                } => {
+                    if rect.bottom() < layout.list_viewport.y - 8.0 || rect.y > layout.list_viewport.bottom() + 8.0 {
+                        prev_was_selected = *selected;
+                        continue;
+                    }
+                    let Some(note) = view.notes.iter().find(|n| n.id == *note_id) else {
+                        continue;
+                    };
+                    let hit = Hit::NoteRow(*note_id);
+                    let hovered = view.hovered == Some(&hit);
+                    if *selected {
+                        let bg = if view.list_focused {
+                            palette.selection_row
+                        } else {
+                            tokens.row_selected_unfocused
+                        };
+                        clip.fill_rounded_rect(*rect, card_r, bg);
+                    } else if hovered {
+                        clip.fill_rounded_rect(*rect, card_r, with_alpha(tokens.primary, 0.06));
+                    } else if !prev_was_selected {
+                        // Subtle hairline separating consecutive unselected rows.
+                        clip.fill_rect(
+                            RectF::new(
+                                rect.x + (14.0 * s).round(),
+                                rect.y - (2.0 * s).round(),
+                                rect.width - (28.0 * s).round(),
+                                s.round().max(1.0),
+                            ),
+                            with_alpha(tokens.separator, 0.65),
+                        );
+                    }
+
+                    let active_ink = if *selected && view.list_focused {
+                        palette.selection_row_ink
+                    } else {
+                        tokens.primary
+                    };
+                    let sub_ink = if *selected && view.list_focused {
+                        with_alpha(palette.selection_row_ink, 0.80)
+                    } else {
+                        tokens.secondary
+                    };
+                    let meta_ink = if *selected && view.list_focused {
+                        with_alpha(palette.selection_row_ink, 0.72)
+                    } else {
+                        tokens.muted
+                    };
+
+                    let pad_x = (14.0 * s).round();
+                    let title = if note.title.trim().is_empty() {
+                        view.strings.untitled_note
+                    } else {
+                        &note.title
+                    };
+                    let mut tx = rect.x + pad_x;
+                    if note.pinned {
+                        self.blit_glyph(
+                            &mut clip,
+                            NoteGlyph::Pin,
+                            tx + (5.0 * s).round(),
+                            rect.y + (20.0 * s).round(),
+                            (11.0 * s).round() as u32,
+                            if *selected && view.list_focused { active_ink } else { palette.accent },
+                        );
+                        tx += (14.0 * s).round();
+                    }
+                    if note.locked {
+                        self.blit_glyph(
+                            &mut clip,
+                            NoteGlyph::Lock,
+                            tx + (5.0 * s).round(),
+                            rect.y + (20.0 * s).round(),
+                            (11.0 * s).round() as u32,
+                            sub_ink,
+                        );
+                        tx += (14.0 * s).round();
+                    }
+
+                    self.text.draw_text_in_rect(
+                        &mut clip,
+                        title,
+                        RectF::new(tx, rect.y + (10.0 * s).round(), (rect.right() - pad_x - tx).max(20.0), (19.0 * s).round()),
+                        FontFace::Bold,
+                        (13.0 * s).round(),
+                        active_ink,
+                    );
+
+                    let date_str = (view.format_time_fn)(note.modified_at);
+                    let snippet = note.visible_snippet();
+                    let body_text = if note.locked {
+                        view.strings.locked_note_title.to_string()
+                    } else if snippet.is_empty() {
+                        view.strings.no_additional_text.to_string()
+                    } else {
+                        snippet
+                    };
+                    let dw = self.text.measure_width(&date_str, FontFace::Regular, (11.5 * s).round());
+                    self.text.draw_text_in_rect(
+                        &mut clip,
+                        &date_str,
+                        RectF::new(rect.x + pad_x, rect.y + (30.0 * s).round(), dw + 4.0, (17.0 * s).round()),
+                        FontFace::Regular,
+                        (11.5 * s).round(),
+                        active_ink,
+                    );
+                    self.text.draw_text_in_rect(
+                        &mut clip,
+                        &body_text,
+                        RectF::new(
+                            rect.x + pad_x + dw + (8.0 * s).round(),
+                            rect.y + (30.0 * s).round(),
+                            (rect.width - pad_x * 2.0 - dw - (8.0 * s).round()).max(16.0),
+                            (17.0 * s).round(),
+                        ),
+                        FontFace::Regular,
+                        (11.5 * s).round(),
+                        sub_ink,
+                    );
+
+                    if show_folder_badge {
+                        let folder_name = note
+                            .folder_id
+                            .and_then(|fid| view.folders.iter().find(|f| f.id == fid))
+                            .map_or(view.strings.sidebar_notes_default, |f| f.name.as_str());
+                        self.blit_glyph(
+                            &mut clip,
+                            NoteGlyph::Folder,
+                            rect.x + pad_x + (5.0 * s).round(),
+                            rect.y + (56.0 * s).round(),
+                            (10.0 * s).round() as u32,
+                            meta_ink,
+                        );
+                        self.text.draw_text_in_rect(
+                            &mut clip,
+                            folder_name,
+                            RectF::new(
+                                rect.x + pad_x + (15.0 * s).round(),
+                                rect.y + (48.0 * s).round(),
+                                (rect.width - pad_x * 2.0 - (15.0 * s).round()).max(20.0),
+                                (16.0 * s).round(),
+                            ),
+                            FontFace::Regular,
+                            (11.0 * s).round(),
+                            meta_ink,
+                        );
+                    }
+
+                    prev_was_selected = *selected;
+                }
+            }
+        }
+
+        let max_scroll = (layout.list_content_h - layout.list_viewport.height).max(0.0);
+        draw_overlay_scrollbar(
+            &mut clip,
+            layout.list_viewport,
+            view.list_scroll,
+            max_scroll,
+            view.scrollbar_alpha_list,
+            false,
+            tokens,
+            s,
+        );
+    }
+
+    fn draw_editor_toolbar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        tokens: &ThemeTokens,
+        glass: shell_core::GlassProfile,
+        s: f32,
+    ) {
+        // `< >` Back / Forward history pill.
+        draw_nav_pill(
+            canvas,
+            &mut self.toolbar_icons,
+            layout.nav_capsule,
+            layout.nav_back_btn,
+            layout.nav_forward_btn,
+            view.nav,
+            glass,
+            tokens,
+            s,
+        );
+
+        // New Note circle button.
+        self.draw_circle_tool(
+            canvas,
+            layout.new_note_btn,
+            NoteGlyph::NewNote,
+            Hit::NewNote,
+            true,
+            view,
+            glass,
+            tokens,
+            s,
+        );
+
+        let has_note = view.selected_note.is_some();
+
+        // Central formatting capsule.
+        if let Some(capsule) = layout.format_capsule {
+            let defs = [
+                (layout.format_aa_btn, Hit::FormatAa, NoteGlyph::FormatAa, has_note),
+                (layout.checklist_btn, Hit::Checklist, NoteGlyph::Checklist, has_note),
+                (layout.table_btn, Hit::Table, NoteGlyph::Table, has_note),
+                (layout.attach_btn, Hit::Attach, NoteGlyph::Paperclip, false),
+                (layout.markup_btn, Hit::Markup, NoteGlyph::Markup, false),
+            ];
+            let mut cells = Vec::new();
+            let mut glyph_list = Vec::new();
+            for (opt_r, hit, glyph, enabled) in defs {
+                if let Some(rect) = opt_r {
+                    let over = view.hovered == Some(&hit);
+                    let held = view.pressed == Some(&hit);
+                    cells.push(ToolbarCell {
+                        enabled,
+                        hover: f32::from(u8::from(over)),
+                        press: f32::from(u8::from(held && over)),
+                        focused: view.keyboard_focus == Some(&hit),
+                        ..ToolbarCell::new(rect, ToolbarIconKind::More)
+                    });
+                    glyph_list.push((rect, glyph, enabled));
+                }
+            }
+            if !cells.is_empty() {
+                draw_toolbar_cells(canvas, capsule, &cells, true, glass, tokens, s);
+                for (rect, glyph, enabled) in glyph_list {
+                    self.blit_glyph(
+                        canvas,
+                        glyph,
+                        rect.center_x(),
+                        rect.center_y(),
+                        (16.0 * s).round() as u32,
+                        toolbar_ink(tokens, enabled),
+                    );
+                }
+            }
+        }
+
+        // Right Share + More capsule.
+        if let (Some(capsule), Some(share_r), Some(more_r)) =
+            (layout.actions_capsule, layout.share_btn, layout.editor_more_btn)
+        {
+            let make_cell = |rect: RectF, hit: Hit, enabled: bool| ToolbarCell {
+                enabled,
+                hover: f32::from(u8::from(view.hovered == Some(&hit))),
+                press: f32::from(u8::from(view.pressed == Some(&hit) && view.hovered == Some(&hit))),
+                focused: view.keyboard_focus == Some(&hit),
+                ..ToolbarCell::new(rect, ToolbarIconKind::More)
+            };
+            let cells = [
+                make_cell(share_r, Hit::Share, has_note),
+                make_cell(more_r, Hit::EditorMore, has_note),
+            ];
+            draw_toolbar_cells(canvas, capsule, &cells, true, glass, tokens, s);
+            self.blit_glyph(
+                canvas,
+                NoteGlyph::Share,
+                share_r.center_x(),
+                share_r.center_y(),
+                (16.0 * s).round() as u32,
+                toolbar_ink(tokens, has_note),
+            );
+            self.blit_glyph(
+                canvas,
+                NoteGlyph::More,
+                more_r.center_x(),
+                more_r.center_y(),
+                (16.0 * s).round() as u32,
+                toolbar_ink(tokens, has_note),
+            );
+        }
+
+        // Search circle or expanded Liquid Glass search pill (ref. image 2).
+        if view.search_expanded {
+            let r = layout.search_rect;
+            draw_toolbar_glass(canvas, r, r.height * 0.5, glass, tokens, s);
+            let look = SearchFieldLook {
+                focused: view.search_focused,
+                clear_hovered: view.hovered == Some(&Hit::SearchClear),
+                clear_pressed: view.pressed == Some(&Hit::SearchClear),
+                dimmed: false,
+            };
+            let _ = search_field_contents(
+                canvas,
+                &mut self.text,
+                &mut self.toolbar_icons,
+                r,
+                view.search,
+                view.strings.search_placeholder,
+                look,
+                tokens,
+                s,
+            );
+        } else {
+            self.draw_circle_tool(
+                canvas,
+                layout.search_rect,
+                NoteGlyph::Search,
+                Hit::Search,
+                true,
+                view,
+                glass,
+                tokens,
+                s,
+            );
+        }
+    }
+
+    fn draw_editor_body(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &NotesView<'_>,
+        tokens: &ThemeTokens,
+        palette: NotesPalette,
+        s: f32,
+    ) {
+        let Some(note) = view.selected_note else {
+            self.text.draw_text_centered(
+                canvas,
+                view.strings.empty_no_selection,
+                layout.editor_viewport,
+                FontFace::Regular,
+                (14.0 * s).round(),
+                tokens.muted,
+            );
+            return;
+        };
+
+        if note.locked {
+            self.text.draw_text_centered(
+                canvas,
+                view.strings.locked_note_title,
+                layout.editor_viewport,
+                FontFace::Semibold,
+                (15.0 * s).round(),
+                tokens.secondary,
+            );
+            return;
+        }
+
+        self.text.draw_text_centered(
+            canvas,
+            view.timestamp_label,
+            layout.timestamp_rect,
+            FontFace::Regular,
+            (11.5 * s).round(),
+            tokens.muted,
+        );
+
+        if let Some(doc) = view.editor_doc {
+            draw_doc(
+                canvas,
+                &mut self.text,
+                doc,
+                view.doc_layout,
+                layout.editor_viewport,
+                view.editor_scroll,
+                view.editor_selection,
+                view.editor_show_caret,
+                palette,
+                tokens,
+                s,
+            );
+        }
+
+        let max_scroll = (view.doc_layout.content_height - layout.editor_viewport.height + (48.0 * s)).max(0.0);
+        let mut clip = canvas.with_clip(ClipRect::from_rect_f(layout.editor_viewport));
+        draw_overlay_scrollbar(
+            &mut clip,
+            layout.editor_viewport,
+            view.editor_scroll,
+            max_scroll,
+            view.scrollbar_alpha_editor,
+            false,
+            tokens,
+            s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_circle_tool(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        glyph: NoteGlyph,
+        hit: Hit,
+        enabled: bool,
+        view: &NotesView<'_>,
+        glass: shell_core::GlassProfile,
+        tokens: &ThemeTokens,
+        s: f32,
+    ) {
+        let over = view.hovered == Some(&hit);
+        let held = view.pressed == Some(&hit);
+        let cell = ToolbarCell {
+            enabled,
+            hover: f32::from(u8::from(over)),
+            press: f32::from(u8::from(held && over)),
+            focused: view.keyboard_focus == Some(&hit),
+            ..ToolbarCell::new(rect, ToolbarIconKind::More)
+        };
+        draw_toolbar_cells(canvas, rect, &[cell], false, glass, tokens, s);
+        self.blit_glyph(
+            canvas,
+            glyph,
+            rect.center_x(),
+            rect.center_y(),
+            (16.0 * s).round() as u32,
+            toolbar_ink(tokens, enabled),
+        );
+    }
+}

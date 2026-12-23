@@ -317,6 +317,22 @@ impl AppWindowConfig {
         }
     }
 
+    /// Preset for Mako Notes (`MakoNotesWindow`).
+    pub(crate) fn notes(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoNotesWindow".to_string(),
+            title: "Mako Notes".to_string(),
+            initial_rect: rect,
+            min_size: (640, 420),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: true,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+
     /// Preset for Mako Space (`MakoSpaceWindow`).
     pub(crate) fn space(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
         Self {
