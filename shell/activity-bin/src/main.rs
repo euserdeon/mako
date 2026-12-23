@@ -31,7 +31,9 @@ fn main() -> anyhow::Result<()> {
 
     use anyhow::Context;
     use platform_windows::{SingleInstanceGuard, enable_per_monitor_v2, run_activity_app};
-    use shell_ipc::{ActivityMessage, default_activity_pipe_name, send_activity_message};
+    use shell_ipc::{
+        ActivityMessage, default_activity_pipe_name, once_it_listens, send_activity_message,
+    };
     use shell_ports::PortError;
 
     // When registered as the IFEO `Debugger` for `taskmgr.exe`, Windows appends
@@ -45,12 +47,9 @@ fn main() -> anyhow::Result<()> {
             Ok(guard) => guard,
             Err(PortError::AlreadyRunning) => {
                 let pipe = default_activity_pipe_name();
-                for _ in 0..20 {
-                    if send_activity_message(&pipe, &ActivityMessage::Focus).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                let _ = once_it_listens(Duration::from_secs(1), || {
+                    send_activity_message(&pipe, &ActivityMessage::Focus)
+                });
                 return Ok(());
             }
             Err(err) => {
