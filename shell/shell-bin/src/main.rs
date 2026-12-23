@@ -3825,7 +3825,7 @@ mod windows_app {
                 receiving: self.icon_targets.receiving(self.monitor.screen_rect),
                 engaged: self.pressed
                     || self.external_drag_over
-                    || window.context_menu_open()
+                    || window.popup_of_the_dock()
                     || launcher_open_on(self.monitor.screen_rect),
             };
             let now = self.clock.elapsed();

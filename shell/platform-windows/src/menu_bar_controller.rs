@@ -398,6 +398,11 @@ pub enum TopBarModalJob {
 }
 
 impl TopBarModalJob {
+    /// Whether the Dock stays, or comes, for as long as it is open.
+    pub(crate) const fn comes_out_of_the_dock(&self) -> bool {
+        matches!(self, Self::Launcher { .. })
+    }
+
     pub fn run(self) -> TopBarEffect {
         match self {
             Self::BarItem(job) => {

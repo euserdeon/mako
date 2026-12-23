@@ -219,6 +219,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **A hidden Dock stays hidden while something else of Mako's opens:** any of its popups counted as a menu of the Dock, so the emoji picker, Spotlight and the menu bar's menus called it out, over a full-screen app too. Now only its own menus, its Stacks and the launcher do.
 - **The Dock takes its settings from Mako's own programs only:** any program of the user's could change them, or ask for Mako to run as administrator, by writing to the pipe Settings uses, and one that opened it and said nothing kept Settings from getting through. Others are now let go at once, and nothing comes from the network or from a sandbox.
 - **Mako's apps cannot be held up by another program:** one that opened the pipe of the Finder, Settings, the Calendar, Notes, the Activity Monitor, Mako Space or the desktop and said nothing kept Mako from telling that app anything, and the app from closing. It is now let go after two seconds, and nothing comes from the network or from a sandbox. Settings and the desktop hear Mako's own programs only.
 - **The Dock and the menu bar no longer wait for the Finder** to open a folder or to change its view.

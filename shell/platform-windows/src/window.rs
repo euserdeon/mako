@@ -903,6 +903,16 @@ fn drag_threshold_exceeded(origin: (f32, f32), current: (f32, f32)) -> bool {
     (current.0 - origin.0).hypot(current.1 - origin.1) >= DRAG_THRESHOLD_PX
 }
 
+/// The menu or panel open from the Dock's thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupOpen {
+    None,
+    /// A menu of the Dock, a Stack, or the launcher.
+    OfTheDock,
+    /// Of the menu bar, or opened with a key where one is looking.
+    Elsewhere,
+}
+
 /// The visual window is disabled for input. A separate, invisible HWND accepts hits inside its region.
 pub struct LayeredDockWindow {
     hwnd: HWND,
@@ -924,7 +934,7 @@ pub struct LayeredDockWindow {
     pending_stack_popup: Option<PendingStackPopup>,
     active_stack_popup_id: Option<String>,
     menu_theme_update: Option<Rc<RefCell<Option<DockTheme>>>>,
-    context_menu_open: bool,
+    popup: PopupOpen,
     pending_top_bar_modal: bool,
     press_target: Option<u64>,
     press_origin: Option<(f32, f32)>,
@@ -1116,7 +1126,7 @@ impl LayeredDockWindow {
             pending_stack_popup: None,
             active_stack_popup_id: None,
             menu_theme_update: None,
-            context_menu_open: false,
+            popup: PopupOpen::None,
             pending_top_bar_modal: false,
             press_target: None,
             press_origin: None,
@@ -1133,10 +1143,16 @@ impl LayeredDockWindow {
         self.hwnd
     }
 
-    /// One of the Dock's menus is open, or about to open as the top-bar popup it was asked for
-    /// over closes (the Dock must not hide under it).
+    /// A menu or a panel is open from this thread, or a menu of the Dock is about to be, as the
+    /// popup it was asked for over closes.
     pub fn context_menu_open(&self) -> bool {
-        self.context_menu_open || self.pending_context_menu.is_some()
+        self.popup != PopupOpen::None || self.pending_context_menu.is_some()
+    }
+
+    /// What is open, or about to be, came out of the Dock, which must not hide under it. What
+    /// opens elsewhere, from the menu bar or with a key, is no reason for it to come.
+    pub fn popup_of_the_dock(&self) -> bool {
+        self.popup == PopupOpen::OfTheDock || self.pending_context_menu.is_some()
     }
 
     /// A Dock menu was asked for and opens as soon as the popup open now has closed: the Dock
@@ -1607,7 +1623,7 @@ impl LayeredDockWindow {
 
         // Centralize UI thread priority boost so Dock animations and context menus never fight
         // over `SetThreadPriority` or leave the Dock elevated at idle.
-        let want_boost = self.context_menu_open || animating;
+        let want_boost = self.popup != PopupOpen::None || animating;
         if want_boost && self.saved_thread_priority.is_none() {
             // SAFETY: Queries and boosts this UI thread's priority temporarily while animating.
             unsafe {
@@ -1656,7 +1672,7 @@ impl LayeredDockWindow {
         dpi_scale: f32,
         state: ContextMenuState,
     ) -> bool {
-        if self.context_menu_open {
+        if self.popup != PopupOpen::None {
             // A top-bar panel is open: it keeps no hold on the mouse, so the Dock heard the
             // click. It closes, as a click anywhere else closes it, and the menu opens once it has
             // (`run_event_loop`).
@@ -1698,7 +1714,7 @@ impl LayeredDockWindow {
         stack: PinnedStack,
         lang: Language,
     ) -> bool {
-        if self.context_menu_open {
+        if self.popup != PopupOpen::None {
             let same_stack = self
                 .active_stack_popup_id
                 .as_deref()
@@ -1771,7 +1787,7 @@ impl LayeredDockWindow {
                     let theme_update = Rc::new(RefCell::new(None));
                     {
                         let mut context = ctx.borrow_mut();
-                        context.window.context_menu_open = true;
+                        context.window.popup = PopupOpen::OfTheDock;
                         context.window.menu_theme_update = Some(theme_update.clone());
                         context.window.refresh_pacer();
                     }
@@ -1780,7 +1796,7 @@ impl LayeredDockWindow {
                     let action = menu.show(&theme_update);
                     let mut context = ctx.borrow_mut();
                     let WndProcContext { window, handler } = &mut *context;
-                    window.context_menu_open = false;
+                    window.popup = PopupOpen::None;
                     window.menu_theme_update = None;
                     window.refresh_pacer();
                     if let Some(action) = action {
@@ -1793,7 +1809,7 @@ impl LayeredDockWindow {
                     let stack_id = popup.stack.id.clone();
                     {
                         let mut context = ctx.borrow_mut();
-                        context.window.context_menu_open = true;
+                        context.window.popup = PopupOpen::OfTheDock;
                         context.window.active_stack_popup_id = Some(stack_id.clone());
                         context.window.refresh_pacer();
                     }
@@ -1822,7 +1838,7 @@ impl LayeredDockWindow {
                     let view_mode_changed = view_override.into_inner();
                     let mut context = ctx.borrow_mut();
                     let WndProcContext { window, handler } = &mut *context;
-                    window.context_menu_open = false;
+                    window.popup = PopupOpen::None;
                     window.active_stack_popup_id = None;
                     window.refresh_pacer();
                     handler.on_event(
@@ -1839,11 +1855,15 @@ impl LayeredDockWindow {
                     let mut context = ctx.borrow_mut();
                     let WndProcContext { window, handler } = &mut *context;
                     if std::mem::take(&mut window.pending_top_bar_modal)
-                        && !window.context_menu_open
+                        && window.popup == PopupOpen::None
                     {
                         let job = handler.take_top_bar_modal(window);
-                        if job.is_some() {
-                            window.context_menu_open = true;
+                        if let Some(job) = &job {
+                            window.popup = if job.comes_out_of_the_dock() {
+                                PopupOpen::OfTheDock
+                            } else {
+                                PopupOpen::Elsewhere
+                            };
                         }
                         job
                     } else {
@@ -1858,7 +1878,7 @@ impl LayeredDockWindow {
                 let effect = job.run();
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
-                window.context_menu_open = false;
+                window.popup = PopupOpen::None;
                 handler.finish_top_bar_modal(window, effect);
             }
         }
