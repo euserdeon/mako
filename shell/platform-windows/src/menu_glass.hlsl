@@ -37,7 +37,7 @@ cbuffer MenuGlass : register(b0) {
     float4 views;       // the top and the bottom of what scrolls in the page, and in the one turned away from
     float4 going;       // the page turned away from: how far right of its place, its opacity (0: gone), how far what is scrolled fades at the top and the bottom of it
     float4 tip;         // a name shown over the page, which does not turn with it, nor on a menu ends with the glass: left, top, right, bottom
-    float4 aside;       // how far the glass is veiled with a tone of its own (`GlassFace::veil`), the colour of the dyed cards
+    float4 aside;       // how far the glass is macOS's Spotlight's (`GlassFace::calm`), the colour of the dyed cards
     float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), whether it is a popover's glass (0/1), how much of the launcher's glass is its theme's own (0..1)
     float4 cards[32];   // per raised card: centre.xy, half-size.xy
     float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4), or stays and gives way to what splits (5); how much of the dye it has (0..1)
@@ -52,6 +52,8 @@ Texture2D<float4> foreground : register(t1);
 Texture2D<float4> blurred : register(t2);
 // The page turned away from, where it was.
 Texture2D<float4> gone : register(t3);
+// What is behind blurred farther still, a quarter of `blurred`'s size: only for the calm glass.
+Texture2D<float4> far_blurred : register(t4);
 SamplerState bilinear : register(s0);
 
 // Which side a place within the straight part of a piece faces, `q` from where its corners begin:
@@ -386,6 +388,12 @@ float3 sample_blurred(float2 p) {
     return blurred.SampleLevel(bilinear, desktop_place(p) * frost.zw, 0.0).rgb;
 }
 
+float3 sample_far_blurred(float2 p) {
+    float2 size;
+    far_blurred.GetDimensions(size.x, size.y);
+    return far_blurred.SampleLevel(bilinear, desktop_place(p) / (16.0 * size), 0.0).rgb;
+}
+
 // The same without the grid of its pixels, four times as large as the display's: between them it goes
 // by a curve (a cubic B-spline, in four reads) and not by straight lines, whose bends show.
 float3 sample_smooth(float2 p) {
@@ -693,6 +701,39 @@ float3 softened(float2 center, float spread, float2 along, float2 split) {
     return sum / taken;
 }
 
+// The glass of macOS Tahoe's Spotlight and Apps, as measured on them over a chart of colours and over a
+// photo: a light of its own, less than a third of how light what is behind is, and two thirds of its
+// colour, which so looks more than twice as strong as there. `c` is what is behind as it is, blurred, and
+// two fifths of it from far around (`far_blurred`); `colour` the theme's tint, which it takes as
+// `glass_face` does.
+float3 calm_face(float3 c, bool dark, float4 colour) {
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float3 hue = 0.655 * (c - luma);
+    if (dark) {
+        float3 face = 0.050 + 0.045 * colour.rgb / 0.055 + 0.281 * luma + hue;
+        return saturate(lerp(face, colour.rgb, colour.a));
+    }
+    return saturate((0.692 + 0.316 * luma + hue) * lerp(1.0, colour.rgb / 0.97, 0.55));
+}
+
+// The light on its rim, `depth` DIPs in: a line as strong all round, added to what is seen there and
+// more in its colour, with next to nothing after it. And the dark line and the short soft shadow around
+// it, `d` pixels out from where it faces `normal`: most of that below, next to none above.
+float3 calm_rim(float3 color, float depth, bool dark, float much) {
+    float there = exp(-2.1 * max(depth - 0.5, 0.0));
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float3 light = dark ? 0.26 + 0.60 * (color - luma) : 0.10;
+    return saturate(color + max(light, 0.0) * there * much);
+}
+
+float calm_around(float2 normal, float d, bool dark, float much) {
+    float dpi = geometry.x;
+    float line_there = saturate(max(0.5 * dpi, 1.0) + 0.5 - d) * (dark ? 0.86 : 0.32);
+    float far = saturate(1.0 - max(d, 0.0) / (20.0 * dpi));
+    float cast = (0.1225 + 0.0625 * normal.y) * far * far * much;
+    return 1.0 - (1.0 - line_there) * (1.0 - cast);
+}
+
 // What the glass lets through, tinted at `level`.
 float3 dock_tinted(float3 refracted, bool dark, float level) {
     return glass_face(refracted, dark, level, dock_tint);
@@ -723,6 +764,8 @@ static float lens_size = 1.0;
 static float edge_clear = 0.0;
 // Whether it is lit here, or by whoever draws it, once done with what is seen through it.
 static bool lit_here = true;
+// How much of it is `calm_face`.
+static float calm_here = 0.0;
 
 // A surface drawn just as the Dock is: its lens, blur, tint, rim light and shadow. `shift` moves
 // where it looks through (a drop lying on it).
@@ -771,6 +814,7 @@ float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift
             split = lerp(sheet_split, -normal * apart * 36.0, own_glass) * (1.0 - u * u);
         }
         float3 refracted = 0.0;
+        float3 as_it_is = 0.0;
         // Right at the edge of a large pane the blur gives way a little, so that what it bends is seen.
         float soften = max(frosted, material.z) * (1.0 - 0.22 * edge_clear * exp(-depth / 5.0));
         // Where the wide blur covers it whole, less than half a step of this one would be seen.
@@ -781,6 +825,7 @@ float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift
         }
         if (soften > 0.0) {
             refracted = lerp(refracted, smeared(center, smear * page_fx.w, split), soften);
+            as_it_is = refracted;
             // Blurring greys what is many-coloured: some of its colour back.
             float grey = dot(refracted, float3(0.2126, 0.7152, 0.0722));
             refracted = saturate(lerp(grey, refracted, 1.0 + 0.25 * frosted));
@@ -791,6 +836,10 @@ float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift
         float3 docks = lerp(ambient, refracted, contrast);
         base = lerp(dock_tinted(sheet, dark, level), dock_face(docks, dark, level, dock_tint),
             own_glass);
+        [branch] if (calm_here > 0.0) {
+            float3 all_through = lerp(as_it_is, sample_far_blurred(center), 0.4);
+            base = lerp(base, calm_face(all_through, dark, dock_tint), calm_here);
+        }
     }
     // Deeper in no light of the rim is left.
     [branch] if (lit_here && depth < 16.0) {
@@ -1273,6 +1322,9 @@ float4 launcher_pixel(float2 p) {
     lens_size = lerp(1.0, 3.2, own);
     edge_clear = own;
     lit_here = false;
+    // macOS's Spotlight's glass, but where it runs into the Dock's.
+    float calm = aside.x * own;
+    calm_here = calm;
     float4 glass = dock_pill_pixel(p, d, normal, dark, shift);
     if (coverage < 1.0) {
         // One piece of glass casts no shadow on itself.
@@ -1281,6 +1333,7 @@ float4 launcher_pixel(float2 p) {
         float fall = clamp(1.0 - (d / dpi - normal.y * 19.0) / 42.0, 0.0, 1.45);
         float cast_on = glass.a - body_a + 0.18 * fall * fall * material.x * own * (1.0 - coverage);
         glass.a = body_a + cast_on * smoothstep(0.0, 20.0 * dpi, dock_d);
+        glass.a = lerp(glass.a, body_a + (1.0 - coverage) * calm_around(normal, d, dark, material.x), calm);
     }
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
@@ -1298,9 +1351,8 @@ float4 launcher_pixel(float2 p) {
             // Light falls on it from above.
             float down = saturate((p.y - body.y) / max(body.w * 2.0, 1.0) + 0.5);
             through = lerp(through, 1.0, (1.0 - down) * (1.0 - down) * 0.04);
-            // As calm as a window over whatever is behind: a tone of its own, that of its text's
-            // other end.
-            through = lerp(through, lerp(float3(0.975, 0.975, 0.985), float3(0.118, 0.118, 0.133), light_text), aside.x);
+            // The calm one is within its text's reach as it is.
+            through = lerp(through, lit, aside.x);
             lit = lerp(lit, through, own);
         }
         // Where it runs into the Dock its edge is the Dock's.
@@ -1308,16 +1360,17 @@ float4 launcher_pixel(float2 p) {
         if (own < 1.0) {
             rim = lerp(dock_rim(lit, normal, depth * dpi, dpi, dock_light.x, dark), rim, own);
         }
+        rim = lerp(rim, calm_rim(lit, depth, dark, dock_light.x), calm);
         glass.rgb = rim * glass.a;
         // Its edge splits the light: cool where it comes from, warm across.
         float fringe = saturate(1.0 - depth / 7.0);
-        fringe *= fringe * frost_here * dock_optics.y * 1.1;
+        fringe *= fringe * frost_here * dock_optics.y * 1.1 * (1.0 - calm);
         float side = dot(normal, float2(-0.60, -0.80));
         glass.rgb += fringe * abs(side) * glass.a
             * (side > 0.0 ? float3(-0.03, 0.01, 0.10) : float3(0.09, 0.01, -0.04));
 
         // Its pieces lie a little above it: a soft shadow, no heavier than it takes to see that.
-        glass.rgb *= 1.0 - lerp(0.10, 0.24, light_text) * cast * (1.0 - raised);
+        glass.rgb *= 1.0 - lerp(0.10, 0.24, light_text) * cast * (1.0 - raised) * (1.0 - calm);
         float dyed = raised * raised_dyed;
         if (dyed > 0.0) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
@@ -1331,6 +1384,11 @@ float4 launcher_pixel(float2 p) {
             raised_dyed = split_colour.w;
             dyed = raised * split_colour.w;
         }
+        // On the calm glass they are only a little lighter than it, flat, and the chosen one is marked
+        // as what is pointed at is.
+        float mark = lerp(-0.10, 0.165, light_text);
+        float3 flat_piece = glass.rgb
+            + raised * glass.a * lerp(0.067, mark, saturate(raised_lift)) * (1.0 - raised_dyed);
         if (raised > 0.0) {
             float sunken = saturate(-raised_lift);
             float fill = lerp(0.36, 0.13, light_text) * (1.0 - 0.75 * raised_dyed);
@@ -1344,25 +1402,31 @@ float4 launcher_pixel(float2 p) {
                 raised_depth, dock_light.x, sunken) * glass.a, raised);
             float rim = saturate(1.0 - raised_depth / 1.4) * light * 0.35;
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * saturate(rim));
+            glass.rgb = lerp(glass.rgb, flat_piece, calm);
         }
-        glass.rgb *= 1.0 - lerp(0.12, 0.28, light_text) * tab_cast * raised * (1.0 - tab);
+        glass.rgb *= 1.0 - lerp(0.12, 0.28, light_text) * tab_cast * raised * (1.0 - tab) * (1.0 - calm);
         if (tab > 0.0) {
             // A lens sliding in the bar: clear, and bright along its top from within.
             float fill = lerp(0.48, 0.19, light_text) * (1.35 - 0.70 * tab_down);
+            float3 marked = glass.rgb + tab * mark * glass.a;
             glass.rgb = lerp(glass.rgb, glass.aaa, tab * fill);
             glass.rgb = lerp(glass.rgb, piece_light(glass.rgb / max(glass.a, 0.001), tab_n,
                 tab_depth, 1.15 * dock_light.x, 0.0) * glass.a, tab);
+            glass.rgb = lerp(glass.rgb, marked, calm);
         }
         if (lens > 0.0) {
             float down = saturate((p.y - fuse_lens.y) / max(fuse_lens.w * 2.0, 1.0) + 0.5);
             float fill = lerp(0.32, 0.15, light_text) * (1.14 - 0.28 * down);
+            float3 marked = glass.rgb + lens * mark * glass.a;
             glass.rgb = lerp(glass.rgb, glass.aaa, lens * fill);
-            // Glass veiled in a light tone is nearly white: more of that would not be seen on it.
-            glass.rgb *= 1.0 - lens * 0.085 * saturate(aside.x * 3.0) * (1.0 - light_text);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), lens_n,
                 lens_depth, 0.85 * dock_light.x, 0.12) * glass.a, lens);
+            glass.rgb = lerp(glass.rgb, marked, calm);
         }
-        light *= lerp(0.06, 0.035, light_text) * (1.0 + 3.0 * saturate(1.0 - depth / 1.8));
+        if (calm > 0.0) {
+            glass.rgb = clamp(glass.rgb, 0.0, glass.a);
+        }
+        light *= lerp(0.06, 0.035, light_text) * (1.0 + 3.0 * saturate(1.0 - depth / 1.8)) * (1.0 - calm);
         glass.rgb = lerp(glass.rgb, glass.aaa, saturate(light));
 
         // Clear glass shows what is behind as it is. Right around the letters, and only there, it
@@ -1411,10 +1475,24 @@ float4 launcher_pixel(float2 p) {
     // Over the Dock itself it only covers the edge it joins, melting into the Dock's own glass
     // before its icons.
     float over = smoothstep(-6.0 * dpi, -0.5 * dpi, dock_d) * (dock_d < 0.0 ? dock_near : 1.0);
+    // White and dark ink on the calm glass: light added to it, or taken from it, so that it is in the
+    // glass's own colour. What is all there, as a picture is, stays as it is.
+    float inked = 0.0;
+    if (calm > 0.0 && top.a > 0.0) {
+        float3 ink = top.rgb / max(top.a, 0.02);
+        float off = light_text > 0.5 ? 1.0 - min(ink.r, min(ink.g, ink.b)) : max(ink.r, max(ink.g, ink.b));
+        inked = calm * saturate(1.6 - 4.0 * off);
+    }
     glass *= open_alpha * over;
     top *= coverage * open_alpha * over;
     glass += around * (1.0 - glass.a);
-    return top + glass * (1.0 - top.a);
+    float4 seen = top + glass * (1.0 - top.a);
+    if (inked > 0.0) {
+        float3 added = seen.a - max(seen.a - glass.rgb - top.a, 0.0) - (top.a - top.rgb);
+        float3 taken = max(glass.rgb - top.a, 0.0) + top.rgb;
+        seen.rgb = lerp(seen.rgb, clamp(lerp(taken, added, light_text), 0.0, seen.a), inked);
+    }
+    return seen;
 }
 
 float4 menu_pixel(float4 position : SV_Position) : SV_Target {

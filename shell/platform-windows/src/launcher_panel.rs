@@ -137,16 +137,10 @@ const TAB_LENS: f32 = 2.0;
 const ROW_TAB_LENS: f32 = -3.0;
 /// The blur's deviation with its slider at the end.
 const MOST_BLUR: f32 = 36.0;
-/// The least of it under a style as calm as a window, and how far its slider is taken to be when
-/// what is behind decides.
-const LEAST_CALM_BLUR: f32 = 22.0;
-const CALM_BLUR: f32 = 0.7;
-/// How far those are veiled with a tone of their own (`GlassFace::veil`), and by itself, over the
-/// middle of whatever is open there.
-const CALM_VEIL: f32 = 0.72;
-const ALONE_VEIL: f32 = 0.78;
-/// And how much farther when they are light: a colour is seen sooner there.
-const LIGHT_VEIL: f32 = 0.10;
+/// The calm styles' unless one is chosen, as measured on macOS's Spotlight: what is behind is still made
+/// out. And the least they have, for their text to lie on.
+const CALM_BLUR: f32 = 7.5;
+const LEAST_CALM_BLUR: f32 = 3.0;
 /// The least the display around is blurred by, when it is.
 const LEAST_AROUND: f32 = 14.0;
 
@@ -1657,9 +1651,7 @@ impl LauncherPanel {
     /// is and what is behind asks for.
     fn own_blur(&self) -> f32 {
         if self.plan.style.is_calm() {
-            // Nothing is made out behind those, however little it is set to.
-            let set = if self.blur_dynamic { CALM_BLUR } else { self.blur };
-            LEAST_CALM_BLUR + (MOST_BLUR - LEAST_CALM_BLUR) * set
+            if self.blur_dynamic { CALM_BLUR } else { (MOST_BLUR * self.blur).max(LEAST_CALM_BLUR) }
         } else if self.blur_dynamic {
             self.theme.sheet_blur_dips(self.busy.value)
         } else {
@@ -1710,15 +1702,10 @@ impl LauncherPanel {
         let ([slid, shown], going) = self.turning();
         let (page, view) = (self.page_place(), self.view_rect());
         let (blur, around) = self.blur_now();
-        let style = self.plan.style;
-        let farther = if self.theme.mode.is_dark() { 0.0 } else { LIGHT_VEIL };
+        let calm = self.plan.style.is_calm();
         let mut face = GlassFace {
-            veil: match style {
-                LauncherStyle::Classic => 0.0,
-                _ if style.floats() => ALONE_VEIL + farther,
-                _ => CALM_VEIL + farther,
-            },
-            frost: if style.is_calm() {
+            calm: f32::from(u8::from(calm)),
+            frost: if calm {
                 1.0
             } else if self.blur_dynamic {
                 DockTheme::frost_of(self.own_blur())

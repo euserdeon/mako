@@ -164,8 +164,8 @@ pub(crate) struct GlassFace {
     pub(crate) blur: f32,
     /// How much of the display around the surface is blurred too, as far as its window goes.
     pub(crate) around: f32,
-    /// How far it has a tone of its own, a window's, over what is seen through it (`0`: not at all).
-    pub(crate) veil: f32,
+    /// How far it is macOS's Spotlight's glass, as measured there (`0`: not at all).
+    pub(crate) calm: f32,
     /// The light under the pointer: its centre, its radius and how much of it is there.
     pub(crate) glow: [f32; 4],
     /// The part of the foreground that turns as a page (left, top, right, bottom), how far right
@@ -623,9 +623,9 @@ impl MenuMaterial {
             0.0,
         ];
         let [r, g, b, _] = face.dye;
-        // Glass set clearer than the theme has it is veiled less too.
-        let veil = face.veil.clamp(0.0, 1.0) * (0.55 + 0.45 * SHEET.kept(theme));
-        self.aside = [veil, r, g, b];
+        // Glass set clearer than the theme has it has less of that too.
+        let calm = face.calm.clamp(0.0, 1.0) * (0.55 + 0.45 * SHEET.kept(theme));
+        self.aside = [calm, r, g, b];
         self.views = [
             face.view[0],
             face.view[1],
@@ -911,6 +911,12 @@ impl GlassPane {
 }
 
 impl MenuMaterial {
+    /// How far the light of what is behind spreads through it, as a deviation in pixels, for glass that
+    /// is macOS's Spotlight's (`GlassFace::calm`): 120 points, as measured there.
+    fn wants_far_blur(&self) -> Option<f32> {
+        (self.aside[0] > 0.0).then_some(120.0 * self.geometry[0])
+    }
+
 }
 
 static SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob)>> = OnceLock::new();
@@ -1678,6 +1684,7 @@ impl MenuShader {
                 1.0,
             ];
         }
+        let mut far = None;
         let blurred = cached
             .zip(material.wants_blur())
             .and_then(|(crop, deviation)| {
@@ -1697,11 +1704,18 @@ impl MenuShader {
                     turn: self.backdrops,
                 };
                 [material.frost[2], material.frost[3]] = blur.scale();
-                Some(blur.of(context, &backdrop, deviation))
+                let seen = blur.of(context, &backdrop, deviation);
+                if let Some(deviation) = material.wants_far_blur() {
+                    far = blur.far((&self.device, context), &backdrop, &seen, deviation);
+                }
+                Some(seen)
             });
         if blurred.is_none() {
             material.frost = [0.0; 4];
             material.material[2] = 0.0;
+        }
+        if far.is_none() {
+            material.aside[0] = 0.0;
         }
         if self.going.is_none() {
             material.going[1] = 0.0;
@@ -1739,6 +1753,7 @@ impl MenuShader {
                     Some(self.overlay.view.clone()),
                     blurred,
                     self.going.as_ref().map(|going| going.view.clone()),
+                    far,
                 ]),
             );
             let part = self.only_on.zip(self.keeps_to.as_ref());
@@ -1758,7 +1773,7 @@ impl MenuShader {
                 // What else this thread draws in the same turn is to be whole.
                 context.RSSetState(None);
             }
-            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
         }
     }
 }
@@ -2090,7 +2105,7 @@ pub(crate) mod tests {
             let (w, h) = size;
             material.crop = [0.0, 0.0, w as f32, h as f32];
             material.sampling = [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0];
-            let wanted = material.wants_blur();
+            let wanted = (material.wants_blur(), material.wants_far_blur());
             let pictures = (foreground_bgra, going);
             self.render_pictures(
                 &self.program,
@@ -2119,7 +2134,7 @@ pub(crate) mod tests {
             constants: impl FnOnce(Option<[f32; 2]>) -> C,
         ) -> Result<Vec<u32>> {
             let pictures = (foreground_bgra, None);
-            self.render_pictures(program, size, backdrop_bgra, pictures, blur, constants)
+            self.render_pictures(program, size, backdrop_bgra, pictures, (blur, None), constants)
         }
 
         fn render_pictures<C: Copy>(
@@ -2128,7 +2143,7 @@ pub(crate) mod tests {
             size: (u32, u32),
             backdrop_bgra: &[u32],
             (foreground_bgra, going): (&[u32], Option<&[u32]>),
-            blur: Option<f32>,
+            (blur, farther): (Option<f32>, Option<f32>),
             constants: impl FnOnce(Option<[f32; 2]>) -> C,
         ) -> Result<Vec<u32>> {
             let (w, h) = size;
@@ -2176,6 +2191,7 @@ pub(crate) mod tests {
             let fg_srv = make_srv_tex(foreground_bgra)?;
             let going = going.map(make_srv_tex).transpose()?;
             let mut blurred = None;
+            let mut far = None;
             let mut blur_scale = None;
             if let Some(deviation) = blur {
                 let mut blur = GlassBlur::new(&self.device, size)?;
@@ -2185,8 +2201,12 @@ pub(crate) mod tests {
                     used: size,
                     turn: 1,
                 };
-                blurred = Some(blur.of(&self.context, &backdrop, deviation));
+                let seen = blur.of(&self.context, &backdrop, deviation);
                 blur_scale = Some(blur.scale());
+                if let Some(deviation) = farther {
+                    far = blur.far((&self.device, &self.context), &backdrop, &seen, deviation);
+                }
+                blurred = Some(seen);
                 if self.timing.get() {
                     let blur = std::cell::RefCell::new(blur);
                     let took = self.time(|turn| {
@@ -2276,6 +2296,7 @@ pub(crate) mod tests {
                         Some(fg_srv),
                         blurred.clone(),
                         going.or(blurred),
+                        far,
                     ]),
                 );
                 self.context.Draw(3, 0);
@@ -2284,7 +2305,7 @@ pub(crate) mod tests {
                     self.took.set((if blur.is_some() { self.took.get().0 } else { 0.0 }, took));
                 }
                 self.context
-                    .PSSetShaderResources(0, Some(&[None, None, None, None]));
+                    .PSSetShaderResources(0, Some(&[None, None, None, None, None]));
                 self.context.OMSetRenderTargets(None, None);
 
                 self.context.CopyResource(&staging, &rt_tex);

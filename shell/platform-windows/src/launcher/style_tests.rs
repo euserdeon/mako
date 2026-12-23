@@ -210,10 +210,10 @@ fn every_style_rests_on_every_page() {
     }
 }
 
-/// The calm ones have a tone of their own and never let what is behind be made out; the classic one
-/// is as clear as it is set to be.
+/// The calm ones have the glass of the Mac's Spotlight, blurred as that is unless one asks for more or
+/// for less; the classic one is as clear as it is set to be.
 #[test]
-fn only_the_calm_styles_are_veiled() {
+fn only_the_calm_styles_have_the_macs_glass() {
     for style in LauncherStyle::ALL {
         for (dynamic, blur) in [(true, 0.0), (false, 0.0), (false, 1.0)] {
             let preferences = LauncherPreferences { style, blur, blur_dynamic: dynamic, ..all_cards() };
@@ -221,10 +221,11 @@ fn only_the_calm_styles_are_veiled() {
             settle(&mut p);
             let face = p.face();
             if style.is_calm() {
-                assert!(face.veil >= 0.7 && face.frost == 1.0 && p.own_blur() >= LEAST_CALM_BLUR);
-                assert!(p.own_blur() <= MOST_BLUR);
+                assert_eq!((face.calm, face.frost), (1.0, 1.0));
+                let as_set = (blur * MOST_BLUR).max(LEAST_CALM_BLUR);
+                assert_eq!(p.own_blur(), if dynamic { CALM_BLUR } else { as_set });
             } else {
-                assert_eq!(face.veil, 0.0);
+                assert_eq!(face.calm, 0.0);
             }
         }
     }
