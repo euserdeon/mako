@@ -9,15 +9,17 @@
 //!
 //! Frame loops (a panel's or a menu's animation) also dispatch the thread's messages between
 //! frames: `pump_for_frame` does it for a bounded time, so a queue that never empties cannot
-//! starve the frames.
+//! starve the frames. At rest they sleep in `wait_and_pump`.
 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::Foundation::WAIT_FAILED;
+use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MSG, MWMO_NONE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_SENDMESSAGE, WM_QUIT,
+    MSG, MWMO_INPUTAVAILABLE, MWMO_NONE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
+    PM_QS_SENDMESSAGE, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, QS_SENDMESSAGE,
+    WM_QUIT,
 };
 
 /// The longest a wait sleeps before checking again.
@@ -74,7 +76,7 @@ pub(crate) enum Pump {
     Drained,
     /// Its time ran out with messages still queued: draw the frame, they come next.
     OutOfTime,
-    /// `handle` asked it to stop.
+    /// `handle` asked it to stop, or it could not wait.
     Stopped,
     /// `WM_QUIT` came; it is posted again for the outer loop.
     Quit,
@@ -100,6 +102,18 @@ pub(crate) fn pump_for_frame(mut handle: impl FnMut(&MSG) -> bool) -> Pump {
         }
     }
     Pump::Drained
+}
+
+/// Sleeps until this thread has a message, posted to it or sent to one of its windows, then hands
+/// what is queued to `handle` as [`pump_for_frame`] does: for a loop at rest that looks at what
+/// its windows were told. `GetMessageW` answers a sent message within itself and sleeps on.
+pub(crate) fn wait_and_pump(handle: impl FnMut(&MSG) -> bool) -> Pump {
+    // SAFETY: Waits on no handles, for this thread's messages alone.
+    let woken = unsafe { MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    if woken == WAIT_FAILED {
+        return Pump::Stopped;
+    }
+    pump_for_frame(handle)
 }
 
 /// Ends the process if it is still running `after` from now: a shell that quits must never stay
@@ -191,6 +205,48 @@ mod tests {
         assert_eq!(pump, Pump::OutOfTime);
         assert!(handled >= 1);
         assert!(took < Duration::from_millis(100), "{took:?}");
+    }
+
+    /// `GetMessageW` answers a sent message within itself and sleeps on. A menu told that way that
+    /// another window came forward was closing, and stood there until the mouse went over it.
+    #[test]
+    fn a_loop_at_rest_wakes_for_a_sent_message_too() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, PostThreadMessageW, SMTO_NORMAL,
+            SendMessageTimeoutW, WM_NULL, WS_POPUP,
+        };
+        use windows::core::w;
+        let (tell, told) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            // SAFETY: A window for messages alone: never on a screen, never in front. This thread
+            // makes it and takes it away.
+            unsafe {
+                let none = Default::default();
+                let hwnd = CreateWindowExW(none, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+                tell.send((hwnd.0 as isize, GetCurrentThreadId())).unwrap();
+                let mut posted = 0;
+                let pump = wait_and_pump(|_| {
+                    posted += 1;
+                    true
+                });
+                let _ = DestroyWindow(hwnd);
+                (pump, posted)
+            }
+        });
+        let (hwnd, thread) = told.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: An empty message to that window, given up on in time.
+        unsafe { SendMessageTimeoutW(HWND(hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 2000, None) };
+        let slept_on = Instant::now() + Duration::from_secs(2);
+        while !waiter.is_finished() && Instant::now() < slept_on {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // One that sleeps on is woken all the same, and counts it.
+        // SAFETY: A message to the thread, which may be over by now.
+        let _ = unsafe { PostThreadMessageW(thread, WM_TEST, WPARAM(0), LPARAM(0)) };
+        assert_eq!(waiter.join().unwrap(), (Pump::Drained, 0));
     }
 
     #[test]
