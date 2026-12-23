@@ -7,6 +7,10 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect, MonitorFromWindow,
 };
 use windows::core::PCWSTR;
+use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+use windows::Win32::System::SystemServices::{
+    HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -31,6 +35,21 @@ pub fn trim_process_working_set() {
     // the current process working set without imposing hard limits.
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Has Windows take back what this process freed and its heaps still keep for later: after much was
+/// made and let go of once, and never again. It takes a moment; not for a thread that draws.
+pub(crate) fn give_back_freed_memory() {
+    let how = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: Documented for all the heaps of a process at once, with no heap named; `how` is read
+    // within the call.
+    unsafe {
+        let how = Some(std::ptr::from_ref(&how).cast());
+        let _ = HeapSetInformation(None, HeapOptimizeResources, how, size_of::<HEAP_OPTIMIZE_RESOURCES_INFORMATION>());
     }
 }
 

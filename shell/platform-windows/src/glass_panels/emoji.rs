@@ -1550,6 +1550,8 @@ pub fn prepare_emoji_picker(wants_pack: bool) {
                     done.push(size);
                 }
             }
+            // The fonts took tens of megabytes, and Mako's own start left some behind too.
+            crate::dpi::give_back_freed_memory();
         });
 }
 
