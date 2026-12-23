@@ -129,7 +129,7 @@ mod tests {
     const CARD: (i32, i32) = (320, 444);
 
     #[test]
-    fn the_card_points_at_the_cursor_and_never_covers_it() {
+    fn the_card_points_at_the_pointer_and_never_covers_it() {
         // The second display is often left of the first.
         for screen in [
             ScreenRect::new(0, 0, 1920, 1080),
@@ -138,16 +138,16 @@ mod tests {
             let (w, h) = CARD;
             for x in (screen.x..screen.x + screen.width).step_by(50) {
                 for y in (screen.y..screen.y + screen.height - 20).step_by(30) {
-                    let caret = ScreenRect::new(x, y, 2, 20);
-                    let ((cx, cy), arrow) = place(caret, screen, CARD, 1.0);
+                    let pointer = ScreenRect::new(x, y, 2, 20);
+                    let ((cx, cy), arrow) = place(pointer, screen, CARD, 1.0);
                     let inside = cx >= screen.x
                         && cy >= screen.y
                         && cx + w <= screen.x + screen.width
                         && cy + h <= screen.y + screen.height;
-                    assert!(inside, "{caret:?} put it at {cx}, {cy}");
+                    assert!(inside, "{pointer:?} put it at {cx}, {cy}");
                     let on_it = x + 2 > cx && x < cx + w && y + 20 > cy && y < cy + h;
-                    assert!(!on_it, "{caret:?} is under the card at {cx}, {cy}");
-                    // Its tip is a hair off the line, but at the very edges of the display.
+                    assert!(!on_it, "{pointer:?} is under the card at {cx}, {cy}");
+                    // Its tip is a hair off it, but at the very edges of the display.
                     let [tx, ty] = arrow.tip((w as f32, h as f32), 1.0);
                     let (tx, ty) = (cx as f32 + tx, cy as f32 + ty);
                     let far = |at: f32, from: i32, to: i32| {
@@ -158,14 +158,14 @@ mod tests {
                         .min(screen.x + screen.width - x)
                         .min(y - screen.y)
                         .min(screen.y + screen.height - y - 20);
-                    assert!(off <= 1.0 || edge < 50, "{caret:?}: the arrow is {off} off");
+                    assert!(off <= 1.0 || edge < 50, "{pointer:?}: the arrow is {off} off");
                 }
             }
         }
     }
 
     #[test]
-    fn under_the_line_then_over_it_then_beside_it() {
+    fn under_the_pointer_then_over_it_then_beside_it() {
         let screen = ScreenRect::new(0, 0, 1920, 1080);
         let at = |y: i32| place(ScreenRect::new(600, y, 2, 20), screen, CARD, 1.0);
         assert_eq!(
