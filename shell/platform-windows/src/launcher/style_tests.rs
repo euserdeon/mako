@@ -393,7 +393,9 @@ fn every_name_has_room_in_every_language() {
                     assert_eq!(p.chips.len(), p.chip_names().len(), "{lang:?} {style:?} {tab:?}");
                     let (first, last) = (p.chips[0], p.chips[p.chips.len() - 1]);
                     let page = p.page_rect();
-                    assert!((first.x - page.x).abs() < 1.0 && (last.right() - page.right()).abs() < 1.0);
+                    assert!((first.x - page.x).abs() < 1.0 && last.right() < page.right() + 1.0);
+                    let apart = p.chips.windows(2).all(|two| (two[1].x - two[0].right() - 8.0).abs() < 0.01);
+                    assert!(apart, "{lang:?} {style:?} {tab:?}");
                 }
             }
             if style == LauncherStyle::Sidebar {
@@ -455,7 +457,8 @@ fn a_part_drawn_again_is_as_the_whole() {
     }
 }
 
-/// Over a dark app and over a white page a calm one has nearly the same tone, that of its theme.
+/// Over a dark app and over a white page a calm one has the tone of its theme, within the reach of its
+/// text, and yet lets what is behind be seen.
 #[test]
 fn a_calm_launcher_has_its_tone_over_anything() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
@@ -477,9 +480,54 @@ fn a_calm_launcher_has_its_tone_over_anything() {
             });
             let at = format!("{style:?} dark {}: {seen:?}", theme.mode.is_dark());
             if theme.mode.is_dark() {
-                assert!(seen.iter().all(|&luma| luma < 0.40), "{at}");
+                assert!(seen.iter().all(|&luma| luma < 0.42), "{at}");
             } else {
-                assert!(seen.iter().all(|&luma| luma > 0.70), "{at}");
+                assert!(seen.iter().all(|&luma| luma > 0.62), "{at}");
+            }
+            assert!(seen[1] - seen[0] > 0.15, "{at}");
+        }
+    }
+}
+
+/// Every style over a picture of one's own, a screen of 1366 by 768 such as one taken on a Mac, to lay
+/// the two side by side: `MAKO_LAUNCHER_SNAPSHOT_OVER=<dir>` has it as `dark.ppm` and `light.ppm`.
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn launcher_over_a_picture() {
+    let (Some(dir), Ok(from)) = (snapshot_dir(), std::env::var("MAKO_LAUNCHER_SNAPSHOT_OVER")) else { return };
+    let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+    let display = ScreenRect::new(-9000, 0, 1366, 768);
+    for (look, theme) in [("dark", DockTheme::dark()), ("light", DockTheme::light())] {
+        let file = std::fs::read(format!("{from}/{look}.ppm")).expect("a picture");
+        let picture = &file[file.len() - 1366 * 768 * 3..];
+        let at = |x: usize, y: usize| {
+            let [r, g, b] = [0, 1, 2].map(|part| u32::from(picture[(y * 1366 + x) * 3 + part]));
+            0xFF00_0000 | (r << 16) | (g << 8) | b
+        };
+        for style in LauncherStyle::ALL {
+            let mut opening = opening(display, 1.0, Language::PtBr);
+            opening.preferences = LauncherPreferences { style, ..all_cards() };
+            let mut p = panel_for(&opening, DockSide::Bottom);
+            p.side.mode = theme.mode;
+            p.side.play(side::playing(Some(photo(300, 300, 0))));
+            for what in ["open", "tabs", "apps", "found"] {
+                match what {
+                    "tabs" => p.on_hover(Some((p.pane().cx() + 40.0, p.pane().y + 28.0))),
+                    "apps" => _ = p.go(Page::Tab(LauncherTab::Apps)),
+                    "found" => type_in(&mut p, "s"),
+                    _ => {}
+                }
+                settle(&mut p);
+                let [dx, dy, ..] = p.dock.now;
+                let left = (p.card.x.min(dx as i32) - 40 - display.x).max(0) as usize;
+                let top = (p.card.y.min(dy as i32) - 40).max(0) as usize;
+                let (size, out) = shoot_over(&gpu, &mut p, &theme, &|(w, h)| {
+                    let place = |i: usize| (left + i % w as usize, top + i / w as usize);
+                    let own = (0..(w * h) as usize).map(place);
+                    own.map(|(x, y)| at(x.min(1365), y.min(767))).collect()
+                });
+                let name = format!("over-{style:?}-{look}-{what}-{left}-{top}.png").to_lowercase();
+                write_png(&dir.join(name), size, &out);
             }
         }
     }
