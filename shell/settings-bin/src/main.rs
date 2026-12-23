@@ -19,7 +19,9 @@ fn main() -> anyhow::Result<()> {
         SingleInstanceGuard, enable_per_monitor_v2, finish_emoji_download, handle_default_apps_cli,
         run_settings_app,
     };
-    use shell_ipc::{SettingsMessage, default_settings_pipe_name, send_settings_message};
+    use shell_ipc::{
+        SettingsMessage, default_settings_pipe_name, once_it_listens, send_settings_message,
+    };
     use shell_ports::PortError;
 
     // One-shot elevated helper path (e.g. `--apply-taskmgr-default on|off`) exits before acquiring
@@ -36,12 +38,9 @@ fn main() -> anyhow::Result<()> {
         Err(PortError::AlreadyRunning) => {
             // The running instance may still be creating its pipe; give it a moment.
             let pipe = default_settings_pipe_name();
-            for _ in 0..20 {
-                if send_settings_message(&pipe, &SettingsMessage::Focus).is_ok() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            let _ = once_it_listens(Duration::from_secs(1), || {
+                send_settings_message(&pipe, &SettingsMessage::Focus)
+            });
             return Ok(());
         }
         Err(err) => return Err(err).context("acquiring the Mako Settings instance lock"),
