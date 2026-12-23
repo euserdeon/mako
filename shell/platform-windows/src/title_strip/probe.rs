@@ -650,6 +650,77 @@ mod tests {
         assert!(!shown(None, true).is_news(400), "the bar was only remembered");
     }
 
+    /// Asks the app `now` and what is shown of it is `tall`: how far down its bar goes then.
+    fn asked(picture: &Picture, answers: &mut Answers, tall: i32, (front, now): (bool, i32)) -> i32 {
+        let ink = vec![0xFF19_1919; tall as usize];
+        let sizes = (picture.width, tall, 22, picture.width - 137);
+        let reading = Reading::kept(sizes, Room::Whole, false, false, ink.clone(), ink.clone(), ink);
+        answers.take(front, now);
+        let shown = Shown { reading, guessed: false, exact: true, answers: *answers };
+        as_far_down(picture, (picture.width - 137, now), &shown, answers, 1.0)
+    }
+
+    /// A window with a list at its left, each part with a line of its own below its bar. The bar was
+    /// 56 tall once, and is 44 since: the strip stayed over what is below it, with the colour of the
+    /// other end behind the marbles, for as long as the window was there.
+    #[test]
+    fn a_strip_does_not_stay_over_what_is_below_the_line_of_a_bar() {
+        use super::super::read::tests::Draw;
+
+        let mut page = Draw::bar(1000, 140);
+        page.fill(0, 0, 1000, 140, 0x191919);
+        page.fill(0, 44, 1000, 45, 0x353535);
+        page.fill(0, 0, 283, 140, 0x1F1F1F);
+        page.fill(0, 47, 283, 48, 0x3A3A3A);
+        page.fill(283, 0, 284, 140, 0x303030);
+        page.fill(97, 17, 115, 27, 0xE0E0E0);
+        page.fill(312, 17, 420, 27, 0xE0E0E0);
+        for left in [880, 926, 972] {
+            page.fill(left, 17, left + 10, 27, 0xC2C2C2);
+        }
+        // Even when it said so behind others and was not asked there since.
+        let mut answers = Answers::default();
+        answers.take(false, 56);
+        let bottom = asked(&page.0, &mut answers, 56, (true, 44));
+        assert_eq!(bottom, 44);
+        let told = Told { buttons: Some((863, bottom)), exact: true, standard: false, many: true };
+        let reading = read_bar(&page.0, told, 70, 1.0, None, |_| None).unwrap();
+        assert_eq!((reading.height, reading.middle), (44, 22));
+        assert_eq!(reading.left_ink, vec![0xFF1F_1F1F; 44], "its own colour, not that of the other end");
+    }
+
+    /// With no line below the bar only the app can tell that it is less tall now.
+    #[test]
+    fn a_strip_is_no_taller_than_the_app_still_says() {
+        use super::super::read::tests::Draw;
+
+        let plain = Draw::bar(1000, 140);
+        let mut answers = Answers::default();
+        assert_eq!(asked(&plain.0, &mut answers, 56, (true, 56)), 56);
+        for _ in 0..2 {
+            assert_eq!(asked(&plain.0, &mut answers, 56, (true, 44)), 44, "until it is shown so");
+        }
+        assert_eq!(asked(&plain.0, &mut answers, 44, (false, 44)), 44);
+    }
+
+    /// The Task Manager answers down to 42 behind others, and to 30 in front.
+    #[test]
+    fn a_bar_whose_buttons_answer_less_far_down_in_front_stays_as_tall() {
+        use super::super::read::tests::Draw;
+
+        let page = Draw::bar(1000, 42);
+        let mut answers = Answers::default();
+        assert_eq!(asked(&page.0, &mut answers, 42, (false, 42)), 42);
+        for front in [true, true, false, true] {
+            assert_eq!(asked(&page.0, &mut answers, 42, (front, if front { 30 } else { 42 })), 42);
+        }
+        // It was seen to go on further than its buttons say, and they never said anything else.
+        let mut answers = Answers::default();
+        assert_eq!(asked(&page.0, &mut answers, 42, (true, 30)), 42);
+        assert_eq!(asked(&page.0, &mut answers, 42, (false, 30)), 42);
+        assert_eq!(asked(&page.0, &mut answers, 60, (true, 30)), 30, "that is another bar");
+    }
+
     #[test]
     fn a_standard_bar_ends_at_what_is_the_apps() {
         assert_eq!(end_of_standard(22, 23, 4), 23, "maximized");
