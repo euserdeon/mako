@@ -596,6 +596,131 @@ impl<'a> PanelCanvas<'a> {
         self.draw_mask(&panel_glyphs::mask(kind, side), side, cx, cy, rgb, alpha);
     }
 
+    /// A square of `side` pixels at `zoom` times its size, its middle at `at`: `of` gives each of its
+    /// pixels, and `put` has each of the canvas's under it, sharp however large it is.
+    fn zoomed<const N: usize>(
+        &mut self,
+        side: u32,
+        (cx, cy): (f32, f32),
+        zoom: f32,
+        of: impl Fn(usize) -> [f32; N],
+        put: impl Fn(&mut Self, i32, i32, [f32; N]),
+    ) {
+        /// As many columns as any of them has.
+        const WIDEST: usize = 256;
+        let half = side as f32 * 0.5 * zoom;
+        if half < 0.5 {
+            return;
+        }
+        let (gx, gy) = (self.ox + cx, self.oy + cy);
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (gx - half).floor() as i32 - 1,
+            (gx + half).ceil() as i32 + 1,
+            (gy - half).floor() as i32 - 1,
+            (gy + half).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let side = side as i32;
+        // The first of the four a pixel is made of, and how much there is of each (Catmull-Rom).
+        let taps = |at: i32, middle: f32| {
+            let from = (at as f32 + 0.5 - middle) / zoom + side as f32 * 0.5 - 0.5;
+            let t = from - from.floor();
+            let (t2, t3) = (t * t, t * t * t);
+            let much = [
+                -0.5 * t + t2 - 0.5 * t3,
+                1.0 - 2.5 * t2 + 1.5 * t3,
+                0.5 * t + 2.0 * t2 - 1.5 * t3,
+                -0.5 * t2 + 0.5 * t3,
+            ];
+            (from.floor() as i32 - 1, much)
+        };
+        let mut across = [(0, [0.0f32; 4]); WIDEST];
+        let wide = ((max_x - min_x + 1) as usize).min(WIDEST);
+        for (tap, x) in across[..wide].iter_mut().zip(min_x..) {
+            *tap = taps(x, gx);
+        }
+        for y in min_y..=max_y {
+            let (top, down) = taps(y, gy);
+            for (&(left, across), x) in across[..wide].iter().zip(min_x..) {
+                let mut sum = [0.0; N];
+                for (sy, down) in (top..).zip(down).filter(|(sy, _)| (0..side).contains(sy)) {
+                    for (sx, across) in (left..).zip(across).filter(|(sx, _)| (0..side).contains(sx)) {
+                        let much = down * across;
+                        for (sum, part) in sum.iter_mut().zip(of((sy * side + sx) as usize)) {
+                            *sum += part * much;
+                        }
+                    }
+                }
+                put(self, x, y, sum);
+            }
+        }
+    }
+
+    /// `blit_premul_rect` of a square, `zoom` times its size, with its middle at `at`.
+    pub(super) fn blit_zoomed(&mut self, pixels: &[u32], side: u32, at: (f32, f32), zoom: f32) {
+        if (zoom - 1.0).abs() < 1.0e-3 {
+            let size = side as f32;
+            let r = UiRect::new((at.0 - size * 0.5).round(), (at.1 - size * 0.5).round(), size, size);
+            self.blit_premul_rect(pixels, side as usize, side as usize, r);
+            return;
+        }
+        let ink = self.ink.clamp(0.0, 1.0);
+        if ink <= 0.002 || pixels.len() < (side * side) as usize {
+            return;
+        }
+        let of = |i: usize| pixels[i].to_le_bytes().map(f32::from);
+        self.zoomed(side, at, zoom, of, |c, x, y, px| {
+            let a = (px[3] * ink).clamp(0.0, 255.0);
+            if a < 0.5 {
+                return;
+            }
+            let part = |i: usize| (px[i] * ink).clamp(0.0, a).round() as u32;
+            let over = (a.round() as u32) << 24 | part(2) << 16 | part(1) << 8 | part(0);
+            let under = &mut c.buf[y as usize * c.w + x as usize];
+            blend_over(under, over);
+            *under = as_picture(*under);
+        });
+    }
+
+    /// `draw_mask`, `zoom` times its size.
+    pub(super) fn draw_mask_zoomed(
+        &mut self,
+        mask: &[u8],
+        side: u32,
+        at: (f32, f32),
+        zoom: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if (zoom - 1.0).abs() < 1.0e-3 {
+            self.draw_mask(mask, side, at.0, at.1, rgb, alpha);
+        } else if mask.len() >= (side * side) as usize {
+            self.zoomed(side, at, zoom, |i| [f32::from(mask[i])], |c, x, y, [much]| {
+                c.plot(x, y, (much / 255.0).clamp(0.0, 1.0), rgb, alpha);
+            });
+        }
+    }
+
+    /// `draw_ink`, `zoom` times its size.
+    pub(super) fn draw_ink_zoomed(
+        &mut self,
+        pixels: &[u32],
+        side: u32,
+        at: (f32, f32),
+        zoom: f32,
+        rgb: (u8, u8, u8),
+    ) {
+        if (zoom - 1.0).abs() < 1.0e-3 {
+            self.draw_ink(pixels, side, at, rgb, 1.0);
+        } else if pixels.len() >= (side * side) as usize {
+            self.zoomed(side, at, zoom, |i| [(pixels[i] >> 24) as f32], |c, x, y, [much]| {
+                c.plot(x, y, (much / 255.0).clamp(0.0, 1.0), rgb, 1.0);
+            });
+        }
+    }
+
     /// As much of `rgb` as there is of each of `pixels`, `side` pixels square, centered on `cx`, `cy`.
     pub(super) fn draw_ink(&mut self, pixels: &[u32], side: u32, (cx, cy): (f32, f32), rgb: (u8, u8, u8), alpha: f32) {
         let x0 = (self.ox + cx - side as f32 * 0.5).round() as i32;
