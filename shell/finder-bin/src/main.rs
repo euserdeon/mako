@@ -56,7 +56,7 @@ mod windows_finder {
     };
     use shell_ipc::{
         DesktopMessage, DockMessage, IpcThemeMode, default_desktop_pipe_name, default_pipe_name,
-        send_desktop_message, send_dock_message,
+        once_it_listens, send_desktop_message, send_dock_message,
     };
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
@@ -3112,12 +3112,9 @@ mod windows_finder {
                         path: target_dir.unwrap_or(fallback_home),
                     },
                 };
-                for _ in 0..20 {
-                    if send_dock_message(&pipe, &nav_msg).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
+                let _ = once_it_listens(std::time::Duration::from_millis(500), || {
+                    send_dock_message(&pipe, &nav_msg).map(|_| ())
+                });
                 if let Some(dark) = cli.glass_theme_override {
                     let mode = if dark {
                         IpcThemeMode::Dark
