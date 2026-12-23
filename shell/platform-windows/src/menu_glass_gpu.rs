@@ -623,8 +623,10 @@ impl MenuMaterial {
             0.0,
         ];
         let [r, g, b, _] = face.dye;
-        // Glass set clearer than the theme has it has less of that too.
-        let calm = face.calm.clamp(0.0, 1.0) * (0.55 + 0.45 * SHEET.kept(theme));
+        // Glass set clearer than the theme has it has less of that too, down to none: eased, as the
+        // little there is of it near the slider's start would still tell.
+        let kept = theme.tone_kept();
+        let calm = face.calm.clamp(0.0, 1.0) * kept * kept * (3.0 - 2.0 * kept);
         self.aside = [calm, r, g, b];
         self.views = [
             face.view[0],

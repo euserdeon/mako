@@ -117,8 +117,8 @@ fn panel_for(opening: &LauncherOpening, side: DockSide) -> LauncherPanel {
     let dock = dock_on(opening.monitor_rect, side, opening.dpi_scale);
     let now = spotlight_now_snapshot();
     let empty = (CalendarData::default(), Runtime::default());
-    let light = DockTheme::light();
-    let mut panel = LauncherPanel::new(opening, &light, dock, Usage::default(), empty, now);
+    let light = DockThemeMode::Light;
+    let mut panel = LauncherPanel::new(opening, light, dock, Usage::default(), empty, now);
     panel.open = Spring1D::new(1.0);
     panel
 }
@@ -1073,28 +1073,6 @@ fn the_scrolled_fades_at_the_ends_of_its_view_while_it_turns_too() {
     assert_eq!(panel.face().fades, rest.fades, "there from the first moment");
 }
 
-/// The blur is the Dock's own and follows what is behind, unless one was chosen.
-#[test]
-fn the_blur_follows_what_is_behind_unless_one_was_chosen() {
-    use crate::glass_ink::Behind;
-    let theme = DockTheme::light();
-    let (plain, full) = (Behind::default(), Behind { detail: 0.4, ..Behind::default() });
-    let blur = |dynamic: bool, behind: &Behind| {
-        let mut panel = panel_with(LauncherPreferences {
-            blur_dynamic: dynamic,
-            blur: 0.5,
-            ..LauncherPreferences::default()
-        });
-        panel.on_behind(behind, &theme);
-        settle(&mut panel);
-        panel.face().blur
-    };
-    assert!(blur(true, &full) > blur(true, &plain) + 4.0);
-    assert!((blur(true, &plain) - theme.sheet_blur_dips(0.0)).abs() < 0.1);
-    assert_eq!(blur(false, &full), blur(false, &plain));
-    assert!((blur(false, &full) - MOST_BLUR * 0.5).abs() < 0.1);
-}
-
 /// The card of what is playing is glass of its cover's colour, and of nothing without one.
 #[test]
 fn the_playing_card_takes_the_colour_of_its_cover() {
@@ -1365,9 +1343,7 @@ fn shoot_turning(
     let origin = [(panel.card.x - x0) as f32, (panel.card.y - y0) as f32];
     let desktop = desktop(size);
     let (cw, ch) = (panel.card.width as f32, panel.card.height as f32);
-    let (ink, behind) = behind_in(&desktop, size, [origin[0], origin[1], cw, ch], theme, crate::glass_ink::SHEET);
-    panel.on_behind(&behind, theme);
-    panel.busy = Spring1D::new(behind.busy());
+    let (ink, _) = behind_in(&desktop, size, [origin[0], origin[1], cw, ch], theme, crate::glass_ink::SHEET);
     let mut draw = |panel: &mut LauncherPanel, content: &mut Vec<u32>| {
         panel.draw(
             &mut PanelCanvas {

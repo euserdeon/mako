@@ -1202,19 +1202,14 @@ impl LauncherPanel {
                 }
                 continue;
             }
-            // The chosen one in the accent colour, its glass left clear, as in macOS's tab bars.
-            let accent = c.accent_rgb();
-            let (rgb, alpha) = match (chosen, c.dark) {
-                (true, false) => (accent, 1.0),
-                (true, true) => (mix_rgb(accent, WHITE, 0.50), 1.0),
-                (false, _) => (ink, REST),
-            };
+            // The accent colour would be lost on the glass that marks the chosen one.
+            let alpha = if chosen { 0.98 } else { REST };
             let side = (FOOT_ICON * s).round() as u32;
             let icon = tab_icons::tab(tab, chosen, side);
-            c.draw_mask(&icon, side, r.cx(), r.y + FOOT_ICON_Y * s, rgb, alpha);
+            c.draw_mask(&icon, side, r.cx(), r.y + FOOT_ICON_Y * s, ink, alpha);
             let name = tab.short_label(settings_strings(self.lang));
             let under = UiRect::new(r.x, r.y + FOOT_NAME_Y * s, r.w, NAME_H * s);
-            write(c, name, under, NAME_FONT, TextAlign::Center, rgb, alpha);
+            write(c, name, under, NAME_FONT, TextAlign::Center, ink, alpha);
         }
     }
 

@@ -304,23 +304,19 @@ fn every_style_rests_on_every_page() {
     }
 }
 
-/// The calm ones have the glass of the Mac's Spotlight, blurred as that is unless one asks for more or
-/// for less; the classic one is as clear as it is set to be.
+/// All of them have the glass of the Mac's Spotlight, blurred as that is unless one asks for more or
+/// for less.
 #[test]
-fn only_the_calm_styles_have_the_macs_glass() {
+fn every_style_has_the_macs_glass() {
     for style in LauncherStyle::ALL {
         for (dynamic, blur) in [(true, 0.0), (false, 0.0), (false, 1.0)] {
             let preferences = LauncherPreferences { style, blur, blur_dynamic: dynamic, ..all_cards() };
             let mut p = panel_with(preferences);
             settle(&mut p);
             let face = p.face();
-            if style.is_calm() {
-                assert_eq!((face.calm, face.frost), (1.0, 1.0));
-                let as_set = (blur * MOST_BLUR).max(LEAST_CALM_BLUR);
-                assert_eq!(p.own_blur(), if dynamic { CALM_BLUR } else { as_set });
-            } else {
-                assert_eq!(face.calm, 0.0);
-            }
+            assert_eq!((face.calm, face.frost), (1.0, 1.0), "{style:?}");
+            let as_set = (blur * MOST_BLUR).max(LEAST_BLUR);
+            assert_eq!(face.blur, if dynamic { OWN_BLUR } else { as_set }, "{style:?}");
         }
     }
 }
@@ -457,12 +453,12 @@ fn a_part_drawn_again_is_as_the_whole() {
     }
 }
 
-/// Over a dark app and over a white page a calm one has the tone of its theme, within the reach of its
-/// text, and yet lets what is behind be seen.
+/// Over a dark app and over a white page it has the tone of its theme, within the reach of its text, and
+/// yet lets what is behind be seen.
 #[test]
-fn a_calm_launcher_has_its_tone_over_anything() {
+fn it_has_its_tone_over_anything() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
-    for style in LauncherStyle::ALL.into_iter().filter(|style| style.is_calm()) {
+    for style in LauncherStyle::ALL {
         for theme in [DockTheme::light(), DockTheme::dark()] {
             let seen = [0xFF10_1114u32, 0xFFF6_F6F6].map(|color| {
                 let mut p = styled(style);

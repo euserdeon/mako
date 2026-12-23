@@ -1101,8 +1101,8 @@ float3 drop_glass(float3 color, float3 colour, float light, float depth, float d
     return lerp(color, saturate(lit), much * lerp(0.94, 0.80, rim));
 }
 
-// The launcher: the Dock's own glass (`dock_pill_pixel`), as frosted as it is set to be, its raised
-// cards and its page on it.
+// The launcher: the glass of macOS's Spotlight (`calm_face`), the Dock's own (`dock_pill_pixel`) where it
+// runs into it, its raised cards and its page on it.
 float4 launcher_pixel(float2 p) {
     float dpi = geometry.x;
     bool dark = geometry.w > 0.5;

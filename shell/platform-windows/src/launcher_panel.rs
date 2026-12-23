@@ -46,7 +46,6 @@ use super::{
 };
 use crate::finder_fs::reveal_path_in_explorer;
 use crate::glass_menu::gpu::CardPlace;
-use crate::glass_ink::Behind;
 use crate::launcher::docks::{
     DockGlass, DockSide, OpenLauncher, Pouring, PouringGlass, dock_glass_on, keep_behind_dock,
     set_launcher_window,
@@ -113,11 +112,6 @@ const GROW_SPRING: SpringParams = SpringParams {
     stiffness: 340.0,
     damping: 34.0,
 };
-/// The blur following what is behind: slowly, or it would be seen at it.
-const BUSY_SPRING: SpringParams = SpringParams {
-    stiffness: 48.0,
-    damping: 14.0,
-};
 /// The light following the pointer.
 const GLOW_SPRING: SpringParams = SpringParams {
     stiffness: 900.0,
@@ -143,10 +137,10 @@ const TAB_LENS: f32 = 2.0;
 const ROW_TAB_LENS: f32 = -3.0;
 /// The blur's deviation with its slider at the end.
 const MOST_BLUR: f32 = 36.0;
-/// The calm styles' unless one is chosen, as measured on macOS's Spotlight: what is behind is still made
-/// out. And the least they have, for their text to lie on.
-const CALM_BLUR: f32 = 7.5;
-const LEAST_CALM_BLUR: f32 = 3.0;
+/// Its own unless one is chosen, as measured on macOS's Spotlight: what is behind is still made out. And
+/// the least it has, for its text to lie on.
+const OWN_BLUR: f32 = 7.5;
+const LEAST_BLUR: f32 = 3.0;
 /// The least the display around is blurred by, when it is.
 const LEAST_AROUND: f32 = 14.0;
 
@@ -340,11 +334,6 @@ struct LauncherPanel {
     blur: f32,
     blur_dynamic: bool,
     blur_around: bool,
-    /// The glass, as the Dock has it, and how much there is to see behind (`Behind::busy`).
-    theme: DockTheme,
-    busy: Spring1D,
-    /// What is behind has been looked at.
-    looked: bool,
     plan: Plan,
 
     catalog: Arc<[SpotlightItem]>,
@@ -451,7 +440,7 @@ struct LauncherPanel {
 impl LauncherPanel {
     fn new(
         opening: &LauncherOpening,
-        theme: &DockTheme,
+        mode: DockThemeMode,
         dock: DockGlass,
         usage: Usage,
         (calendar, runtime): (CalendarData, Runtime),
@@ -466,7 +455,7 @@ impl LauncherPanel {
         let (card, plan) = place(opening.monitor_rect, dock, scale, &choice);
         let mut side = Side::new(
             opening.control_center.clone(),
-            theme.mode,
+            mode,
             opening.hmon_raw,
             opening.lang,
             opening.use_24h,
@@ -495,9 +484,6 @@ impl LauncherPanel {
             blur: preferences.blur,
             blur_dynamic: preferences.blur_dynamic,
             blur_around: preferences.blur_around,
-            theme: theme.clone(),
-            busy: Spring1D::new(0.5),
-            looked: false,
             plan,
             catalog: Arc::clone(&opening.catalog),
             updates: opening.updates.clone(),
@@ -1769,16 +1755,9 @@ impl LauncherPanel {
         all
     }
 
-    /// How far what is behind its glass is to be blurred, in DIPs: as chosen, or as the Dock's
-    /// is and what is behind asks for.
+    /// How far what is behind its glass is to be blurred, in DIPs: as chosen, or as macOS's is.
     fn own_blur(&self) -> f32 {
-        if self.plan.style.is_calm() {
-            if self.blur_dynamic { CALM_BLUR } else { (MOST_BLUR * self.blur).max(LEAST_CALM_BLUR) }
-        } else if self.blur_dynamic {
-            self.theme.sheet_blur_dips(self.busy.value)
-        } else {
-            MOST_BLUR * self.blur
-        }
+        if self.blur_dynamic { OWN_BLUR } else { (MOST_BLUR * self.blur).max(LEAST_BLUR) }
     }
 
     /// How far what is behind is blurred now, in pixels, and how much of it is drawn so around
@@ -1824,16 +1803,9 @@ impl LauncherPanel {
         let ([slid, shown], going) = self.turning();
         let (page, view) = (self.page_place(), self.view_rect());
         let (blur, around) = self.blur_now();
-        let calm = self.plan.style.is_calm();
         let mut face = GlassFace {
-            calm: f32::from(u8::from(calm)),
-            frost: if calm {
-                1.0
-            } else if self.blur_dynamic {
-                DockTheme::frost_of(self.own_blur())
-            } else {
-                smoothstep(0.0, 0.2, self.blur)
-            },
+            calm: 1.0,
+            frost: 1.0,
             blur,
             around,
             tip: self.tip_room().map_or([0.0; 4], |r| [r.x, r.y, r.right(), r.bottom()]),
@@ -2250,23 +2222,8 @@ impl GlassPanelController for LauncherPanel {
         self.left.take()
     }
 
-    fn on_behind(&mut self, behind: &Behind, theme: &DockTheme) {
-        if self.theme != *theme {
-            self.theme = theme.clone();
-        }
-        // Seen before there is much of the glass to see, it has the right blur from the start.
-        if !self.looked && self.open.value < 0.25 {
-            self.busy = Spring1D::new(behind.busy());
-        }
-        self.looked = true;
-        if self.blur_dynamic && !self.closing {
-            self.busy.set_target(behind.busy());
-        }
-    }
-
     fn is_animating(&self) -> bool {
-        let springs =
-            [&self.open, &self.scroll, &self.entering, &self.dial, &self.busy, &self.tabs_in];
+        let springs = [&self.open, &self.scroll, &self.entering, &self.dial, &self.tabs_in];
         let moving = springs
             .into_iter()
             .chain(&self.lens)
@@ -2305,7 +2262,6 @@ impl GlassPanelController for LauncherPanel {
             self.leaving = None;
             self.left = None;
         }
-        self.busy.step(dt, BUSY_SPRING);
         self.drop[0].step(dt, DROP_LEAD);
         self.drop[1].step(dt, DROP_TAIL);
         self.drop[2].step(dt, LENS_SPRING);
@@ -2392,7 +2348,7 @@ impl GlassPanelController for LauncherPanel {
             _ => None,
         };
         let cards = self.side_cards();
-        self.side.draw(c, &cards, self.now.0, active, self.plan.style.is_calm());
+        self.side.draw(c, &cards, self.now.0, active);
         self.draw_bar(c);
         self.draw_tip(c);
     }
@@ -2787,7 +2743,7 @@ pub fn show_launcher_panel(
     let now = spotlight_now_snapshot();
     let mut panel = LauncherPanel::new(
         opening,
-        theme,
+        theme.mode,
         dock,
         Usage::read(now.1 / 1000),
         crate::ecosystem::load_calendar_snapshot(),
