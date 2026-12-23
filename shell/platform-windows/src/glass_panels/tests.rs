@@ -2049,3 +2049,18 @@ use super::tray::*;
         assert!(panel.wants_timer_ms().is_some());
         assert!(panel.on_timer());
     }
+
+    #[test]
+    fn a_panel_goes_with_its_own_menu_when_left_from_it() {
+        // Alt+Tab, a click on an app or on the Dock, or the screen locked: the panel goes too.
+        for front in [Front::App, Front::Dock, Front::Nobody] {
+            assert!(left_from_menu(GlassMenuOutcome::LostFront, front), "{front:?}");
+        }
+        // A click on the panel, or on another popup of Mako's.
+        assert!(!left_from_menu(GlassMenuOutcome::LostFront, Front::Popup));
+        // Closed by a key or by a choice, whatever window Windows gave the front to next.
+        for front in [Front::Popup, Front::App, Front::Nobody] {
+            assert!(!left_from_menu(GlassMenuOutcome::Dismissed, front), "{front:?}");
+            assert!(!left_from_menu(GlassMenuOutcome::Selected(1), front), "{front:?}");
+        }
+    }

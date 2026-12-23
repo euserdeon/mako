@@ -895,6 +895,12 @@ fn set_alarm(rt: &mut PanelRuntime<'_>) {
     }
 }
 
+/// Whether a panel was left from its own menu: the menu lost the front, and no window of the
+/// panel's has it now. The panel, which had given it to the menu, is not told.
+pub(super) fn left_from_menu(menu: GlassMenuOutcome, front: Front) -> bool {
+    menu == GlassMenuOutcome::LostFront && !front.can_be_parked()
+}
+
 pub(super) fn ensure_panel_class() {
     PANEL_CLASS_REG.get_or_init(|| {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
@@ -1622,7 +1628,6 @@ pub(super) fn run_glass_panel<'a>(
     // initialization cannot eat into the grace period and cause premature focus-loss dismissal.
     runtime.opened_at = Instant::now();
 
-    let mut msg = MSG::default();
     if fades_in {
         run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
     }
@@ -1648,7 +1653,7 @@ pub(super) fn run_glass_panel<'a>(
                 hands_back_foreground: false,
                 instant_open: false,
             };
-            let picked = show_glass_menu(
+            let picked = show_glass_menu_with_scrub(
                 menu_anchor,
                 monitor_rect,
                 AnchorPlacement::BelowLeft,
@@ -1656,13 +1661,20 @@ pub(super) fn run_glass_panel<'a>(
                 dpi_scale,
                 &entries,
                 menu_backdrop,
+                &[],
+                None,
             );
+            let left = left_from_menu(picked, Front::now());
             unsafe {
                 let rt = &mut *rt_ptr;
                 rt.context_menu_open = false;
-                if let Some(id) = picked {
+                if let GlassMenuOutcome::Selected(id) = picked {
                     let action = rt.controller.on_context_menu(id);
                     rt.apply_action(action);
+                }
+                if left {
+                    rt.outcome = PanelOutcome::Closed;
+                    done.store(true, Ordering::Release);
                 }
                 if !done.load(Ordering::Acquire) {
                     let _ = SetForegroundWindow(hwnd);
@@ -1682,19 +1694,21 @@ pub(super) fn run_glass_panel<'a>(
             run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
             continue;
         }
-        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if ret.0 <= 0 {
-            if msg.message == WM_QUIT {
-                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+        // Not `GetMessageW`: another window coming forward is told by a sent message, which that
+        // answers without waking, and the panel would stand there, closed for all but the eye.
+        let pumped = wait_and_pump(|msg| {
+            // SAFETY: Read before dispatching, outside the window procedure's borrow.
+            scrub_on_move(unsafe { &mut *rt_ptr }, msg);
+            // SAFETY: Dispatches this thread's own message; the borrow has ended after it.
+            unsafe {
+                let _ = TranslateMessage(msg);
+                DispatchMessageW(msg);
+                set_alarm(&mut *rt_ptr);
             }
+            !done.load(Ordering::Acquire)
+        });
+        if matches!(pumped, Pump::Quit | Pump::Stopped) {
             break;
-        }
-        // SAFETY: Read before dispatching, outside the window procedure's borrow.
-        scrub_on_move(unsafe { &mut *rt_ptr }, &msg);
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            set_alarm(&mut *rt_ptr);
         }
     }
 

@@ -41,14 +41,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTTRANSPARENT,
+    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, HTTRANSPARENT,
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
+    MsgWaitForMultipleObjectsEx, PostMessageW, QS_ALLINPUT, RegisterClassExW,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
     WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -71,9 +71,9 @@ use crate::glass_menu::gpu::{
     MenuShader, TileFlow, as_picture,
 };
 use crate::glass_menu::{
-    CLOSE_FADE_DURATION, GlassBackdropContext, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
+    CLOSE_FADE_DURATION, GlassBackdropContext, GlassMenuOutcome, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
-    park_foreground_for_next_popup, primary_refresh_period, show_glass_menu,
+    park_foreground_for_next_popup, primary_refresh_period, show_glass_menu_with_scrub,
 };
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
@@ -82,7 +82,7 @@ use crate::menu_bar_icons::{
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::menu_styler::MenuPalette;
-use crate::msg_wait::{Pump, pump_for_frame};
+use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::panel_glyphs::{self, PanelGlyph};
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{
@@ -94,6 +94,7 @@ use crate::system_status::{
 use crate::system_tray::{
     TrayAction, invoke_tray_icon, open_native_tray_overflow, query_tray_icons,
 };
+use crate::tracker::Front;
 use crate::ui_text::{self, Align, TextStyle};
 
 #[path = "../page_turn.rs"]
