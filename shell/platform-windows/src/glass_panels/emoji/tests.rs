@@ -103,6 +103,34 @@ fn it_opens_at_the_faces_and_then_where_it_was_left() {
     );
 }
 
+/// The first time the picker opens before the font has said what it has.
+#[test]
+fn what_the_font_turns_out_to_lack_is_no_longer_listed() {
+    let mut panel = panel(&["\u{1F480}"]);
+    let count = panel.cells.len();
+    let at = |text: &str| emoji_at(text).unwrap().0;
+    let shown = |panel: &EmojiPanel<'_>, text: &str| panel.cells.iter().any(|c| c.text == text);
+    let pictures = panel.emojis.as_mut().unwrap();
+    let mut shows: Vec<bool> = (0..emojis().len()).map(|at| pictures.shows(at)).collect();
+    shows[at("\u{1F602}")] = false;
+    pictures.asks_again(shows.into());
+    let reached = panel.cells.iter().position(|c| c.text == "\u{1F680}");
+    panel.active = reached;
+    assert!(shown(&panel, "\u{1F602}"));
+    assert!(panel.on_wake());
+    assert!(!shown(&panel, "\u{1F602}") && shown(&panel, "\u{1F603}"));
+    assert_eq!(panel.active, reached.map(|i| i - 1), "the rocket still");
+    assert_eq!(panel.cells[panel.active.unwrap()].text, "\u{1F680}");
+    // It is told once, and one that has everything changes nothing.
+    let without = panel.cells.len();
+    panel.on_wake();
+    assert_eq!(panel.cells.len(), without);
+    let all = vec![true; emojis().len()];
+    panel.emojis.as_mut().unwrap().asks_again(all.into());
+    panel.on_wake();
+    assert_eq!((panel.cells.len(), without), (without, count - 1));
+}
+
 #[test]
 fn the_arrows_go_through_every_group_and_back_to_the_field() {
     let mut panel = panel(&["\u{1F600}", "\u{1F680}"]);

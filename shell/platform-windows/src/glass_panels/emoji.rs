@@ -451,6 +451,18 @@ impl<'a> EmojiPanel<'a> {
         self.scroll_at(self.scroll.target);
     }
 
+    /// Lists the cells without those that are no longer to be: the one reached stays the one reached.
+    fn list_again(&mut self) {
+        let reached = self.active.map(|i| (i, self.cells[i].text.clone()));
+        self.forget_pointer();
+        self.tones = None;
+        self.list();
+        self.active = reached.and_then(|(i, text)| {
+            let up_to = self.cells.len().min(i + 1);
+            self.cells[..up_to].iter().rposition(|cell| cell.text == text)
+        });
+    }
+
     fn searching(&self) -> bool {
         !self.query.text().trim().is_empty()
     }
@@ -1201,6 +1213,11 @@ impl GlassPanelController for EmojiPanel<'_> {
 
     /// Those that were waited for come out; one off the card changes nothing on it.
     fn on_wake(&mut self) -> bool {
+        // The font has just told what it lacks: that is not listed.
+        if self.emojis.as_mut().is_some_and(EmojiPictures::learn) {
+            self.list_again();
+            return true;
+        }
         let before = self.missing.len();
         for i in std::mem::take(&mut self.missing) {
             if self.has_picture(i) {
