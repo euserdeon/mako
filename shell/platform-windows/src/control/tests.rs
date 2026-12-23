@@ -11,12 +11,13 @@ use std::sync::Arc;
 use shell_ipc::control::{CLIENT_ACCESS, MAX_COMMAND_BYTES, WindowAction, ask_control};
 use windows::Win32::Foundation::{HANDLE, WIN32_ERROR};
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx, LABEL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
     TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid,
 };
@@ -25,7 +26,7 @@ use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcessToken, SetThreadToken,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::pipe::{MEDIUM, PATIENCE, Who};
 use super::*;
@@ -290,27 +291,14 @@ fn there_is_one_pipe_of_the_name() {
     }
 }
 
-/// As Windows has it: this user and no other, not from the network, nothing below the usual rights.
-#[test]
-fn only_this_user_is_let_in() {
-    let stop = Stop::new().unwrap();
-    let listener = Listener::create(&name(), &stop, |_| {}).unwrap();
-    let mut rights = PSECURITY_DESCRIPTOR::default();
+/// `what` of `rights` as Windows writes it down; frees them.
+///
+/// # Safety
+/// `rights` are an allocation of Windows' that nobody else frees.
+unsafe fn written(rights: PSECURITY_DESCRIPTOR, what: OBJECT_SECURITY_INFORMATION) -> String {
     let mut said = PWSTR::null();
-    let what = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     // SAFETY: Both are allocations of Windows', copied and freed.
-    let said = unsafe {
-        let read = GetSecurityInfo(
-            listener.handle(),
-            SE_KERNEL_OBJECT,
-            what,
-            None,
-            None,
-            None,
-            None,
-            Some(&raw mut rights),
-        );
-        assert_eq!(read, WIN32_ERROR(0));
+    unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             rights,
             SDDL_REVISION_1,
@@ -323,14 +311,53 @@ fn only_this_user_is_let_in() {
         LocalFree(Some(HLOCAL(said.0.cast())));
         LocalFree(Some(HLOCAL(rights.0)));
         text
+    }
+}
+
+/// As Windows has it: this user and no other, not from the network, nothing below the usual rights.
+#[test]
+fn only_this_user_is_let_in() {
+    let stop = Stop::new().unwrap();
+    let listener = Listener::create(&name(), &stop, |_| {}).unwrap();
+    let mut rights = PSECURITY_DESCRIPTOR::default();
+    let what = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    // SAFETY: Windows' own allocation, which `written` frees.
+    let said = unsafe {
+        let read = GetSecurityInfo(
+            listener.handle(),
+            SE_KERNEL_OBJECT,
+            what,
+            None,
+            None,
+            None,
+            None,
+            Some(&raw mut rights),
+        );
+        assert_eq!(read, WIN32_ERROR(0));
+        written(rights, what)
     };
+    // Some accounts have a short name there: the administrator Windows comes with is `LA`.
     let user = crate::settings::user_profile::current_user_sid_string().unwrap();
+    let rule = HSTRING::from(format!("D:(A;;0x12008b;;;{user})"));
+    let mut wanted = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: As above.
+    let wanted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &rule,
+            SDDL_REVISION_1,
+            &raw mut wanted,
+            None,
+        )
+        .unwrap();
+        written(wanted, DACL_SECURITY_INFORMATION)
+    };
+    let rule = wanted.trim_start_matches("D:");
     assert!(said.starts_with("D:P"), "nothing inherited: {said}");
     assert!(said.contains(";;;NU)"), "{said}");
     assert!(said.contains("(ML;;NWNR;;;ME)"), "{said}");
     assert!(said.contains("(A;;RC;;;OW)"), "its owner may read this, and no more: {said}");
     assert_eq!(said.matches("(A;").count(), 2, "one other is let in: {said}");
-    assert!(said.contains(&format!("(A;;0x12008b;;;{user})")), "{said}");
+    assert!(rule.starts_with("(A;;0x12008b;;;") && said.contains(rule), "{rule} of {said}");
 }
 
 #[test]
