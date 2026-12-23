@@ -708,6 +708,71 @@ impl EditorState {
         self.dirty = true;
     }
 
+    pub fn insert_attachment(&mut self, att: crate::model::AttachmentRef) {
+        self.clamp_selection();
+        self.checkpoint();
+        let insert_at = (self.selection.cursor.block_idx + 1).min(self.doc.blocks.len());
+        let att_id = self.doc.alloc_block_id();
+        let body_id = self.doc.alloc_block_id();
+        self.doc.blocks.insert(
+            insert_at,
+            Block {
+                id: att_id,
+                kind: BlockKind::Attachment(att),
+            },
+        );
+        self.doc
+            .blocks
+            .insert(insert_at + 1, Block::text(body_id, ParagraphKind::Body, ""));
+        self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
+        self.dirty = true;
+    }
+
+    pub fn insert_link_card(&mut self, card: crate::model::LinkCardMeta) {
+        self.clamp_selection();
+        self.checkpoint();
+        let insert_at = (self.selection.cursor.block_idx + 1).min(self.doc.blocks.len());
+        let card_id = self.doc.alloc_block_id();
+        let body_id = self.doc.alloc_block_id();
+        self.doc.blocks.insert(
+            insert_at,
+            Block {
+                id: card_id,
+                kind: BlockKind::LinkCard(card),
+            },
+        );
+        self.doc
+            .blocks
+            .insert(insert_at + 1, Block::text(body_id, ParagraphKind::Body, ""));
+        self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
+        self.dirty = true;
+    }
+
+    pub fn toggle_attachment_display_size(&mut self, block_idx: usize) -> bool {
+        let is_att = matches!(
+            self.doc.blocks.get(block_idx).map(|b| &b.kind),
+            Some(BlockKind::Attachment(_))
+        );
+        if !is_att {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(BlockKind::Attachment(att)) =
+            self.doc.blocks.get_mut(block_idx).map(|b| &mut b.kind)
+        {
+            att.inline_size = match att.inline_size {
+                crate::model::AttachmentDisplaySize::Large => {
+                    crate::model::AttachmentDisplaySize::Small
+                }
+                crate::model::AttachmentDisplaySize::Small => {
+                    crate::model::AttachmentDisplaySize::Large
+                }
+            };
+        }
+        self.dirty = true;
+        true
+    }
+
     /// Replaces the text of a single table cell (with Undo snapshot).
     pub fn table_set_cell(
         &mut self,
