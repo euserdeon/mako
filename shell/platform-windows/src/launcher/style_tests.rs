@@ -156,10 +156,18 @@ fn tahoe_opens_on_the_apps_the_ones_used_most_before_them_all() {
     settle(&mut p);
     let last = p.rect_of(Control::App(count - 1)).unwrap();
     assert!(last.bottom() <= p.pane().bottom() && last.bottom() > p.pane().bottom() - 40.0);
-    // Of one kind there are none before the others.
+    // Of one kind there are none before the others; pressed again its category is let go of.
+    assert_eq!(p.chosen_chip(), None, "none is chosen, and none is there for them all");
+    assert_eq!(p.chips.len(), p.kinds.len());
     click(&mut p, Control::Chip(1));
-    assert_eq!(p.suggested, 0);
+    assert_eq!((p.suggested, p.chosen_chip(), p.kind), (0, Some(1), Some(p.kinds[1])));
     assert!(names(&p).is_sorted());
+    settle(&mut p);
+    click(&mut p, Control::Chip(1));
+    assert_eq!((p.suggested, p.chosen_chip(), p.kind), (7, None, None));
+    settle(&mut p);
+    let lifted = p.raised().iter().filter(|card| card.lift > 0.0).count();
+    assert_eq!(lifted, 0);
     // Looking for something keeps its size, and Esc closes from its first page.
     let size = (p.pane().w, p.pane().h);
     type_in(&mut p, "st");

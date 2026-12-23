@@ -466,12 +466,15 @@ impl LauncherPanel {
     /// The names of the chips on the page now.
     pub(super) fn chip_names(&self) -> Vec<&'static str> {
         let t = ui_strings(self.lang);
+        let without = self.without_all();
         match self.page {
             Page::Tab(LauncherTab::Apps) => std::iter::once(t.launcher_kind_all)
                 .chain(self.kinds.iter().map(|kind: &AppKind| kind.label(t)))
+                .skip(without)
                 .collect(),
             Page::Tab(LauncherTab::Files) => FileKind::ALL
                 .iter()
+                .skip(without)
                 .map(|kind| match kind {
                     FileKind::All => t.launcher_files_all,
                     FileKind::Images => t.launcher_files_images,
@@ -488,29 +491,41 @@ impl LauncherPanel {
         let s = self.scale;
         let page = self.page_rect();
         let (font, tall) = (self.chip_font(), self.plan.chip_h * s);
+        let alone = self.plan.style.floats();
+        let pad = if alone { ALONE_CHIP_PAD } else { 28.0 } * s;
         let mut x = page.x;
         self.chips = self
             .chip_names()
             .into_iter()
             .map_while(|name| {
-                let w = (width(name, font, s) + 28.0 * s).round();
+                let w = (width(name, font, s) + pad).round();
                 let r = UiRect::new(x, page.y, w, tall);
                 x += w + 8.0 * s;
                 (r.right() <= page.right() + 0.5).then_some(r)
             })
             .collect();
-        // By itself its page is as wide as they are.
-        if let Some(last) = self.chips.last().filter(|_| self.plan.style.floats()) {
-            let more = ((page.right() - last.right()) / self.chips.len() as f32).max(0.0);
-            for (i, chip) in self.chips.iter_mut().enumerate() {
-                chip.x += i as f32 * more;
-                chip.w += more;
+        // By itself its page is as wide as they are: the narrow ones are drawn out, all to one width.
+        if let Some(last) = self.chips.last().filter(|_| alone) {
+            let room = page.right() - last.right();
+            let short = |least: f32| -> f32 { self.chips.iter().map(|r| (least - r.w).max(0.0)).sum() };
+            let (mut least, mut most) = (0.0, ALONE_CHIP_MOST * s);
+            if short(most) > room {
+                for _ in 0..20 {
+                    let half = (least + most) * 0.5;
+                    if short(half) > room { most = half } else { least = half }
+                }
+                most = least;
+            }
+            let mut x = page.x;
+            for chip in &mut self.chips {
+                (chip.x, chip.w) = (x, chip.w.max(most));
+                x = chip.right() + 8.0 * s;
             }
         }
     }
 
     fn chip_font(&self) -> (bool, f32) {
-        if self.plan.style.floats() { (false, 12.5) } else { CHIP_FONT }
+        if self.plan.style.floats() { (false, 15.0) } else { CHIP_FONT }
     }
 
     pub(super) fn draw_header(&self, c: &mut PanelCanvas<'_>, text: &str, y: f32) {
@@ -556,8 +571,9 @@ impl LauncherPanel {
     /// The chips' names; their glass is `raised`.
     fn draw_chips(&self, c: &mut PanelCanvas<'_>) {
         let (ink, chosen, font) = (c.text_rgb(), self.chosen_chip(), self.chip_font());
+        let rest = if self.plan.style.floats() { Inks::of(c).quiet } else { 0.80 };
         for (i, (name, &r)) in self.chip_names().into_iter().zip(&self.chips).enumerate() {
-            let alpha = if i == chosen { 1.0 } else { 0.80 };
+            let alpha = if Some(i) == chosen { 1.0 } else { rest };
             write(c, name, r, font, TextAlign::Center, ink, alpha);
         }
     }

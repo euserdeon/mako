@@ -1393,6 +1393,9 @@ impl LauncherPanel {
     }
 
     fn choose_chip(&mut self, at: usize) -> PanelAction {
+        // Without one for them all, the chosen one is let go of by pressing it again.
+        let chosen = self.chosen_chip();
+        let at = if chosen == Some(at) && self.without_all() == 1 { 0 } else { at + self.without_all() };
         match self.page {
             Page::Tab(LauncherTab::Apps) => {
                 self.kind = at.checked_sub(1).and_then(|at| self.kinds.get(at).copied());
@@ -1404,13 +1407,18 @@ impl LauncherPanel {
             }
             _ => {}
         }
-        self.aim_chip(false);
+        self.aim_chip(chosen.is_none());
         self.scroll = Spring1D::new(0.0);
         PanelAction::Redraw
     }
 
+    /// How many of the chips are left out: by itself, as on the Mac, the one for them all.
+    fn without_all(&self) -> usize {
+        usize::from(self.plan.style.floats())
+    }
+
     /// Which chip is chosen, on a page that has them.
-    fn chosen_chip(&self) -> usize {
+    fn chosen_chip(&self) -> Option<usize> {
         let at = match self.page {
             Page::Tab(LauncherTab::Files) => {
                 FileKind::ALL.iter().position(|&kind| kind == self.files_of)
@@ -1420,12 +1428,12 @@ impl LauncherPanel {
                 at.map(|at| at + 1)
             }),
         };
-        at.unwrap_or(0)
+        at.unwrap_or(0).checked_sub(self.without_all())
     }
 
     /// Sends the drop to the chosen chip, its front ahead of its back, or has it there at once.
     fn aim_chip(&mut self, appearing: bool) {
-        let Some(&r) = self.chips.get(self.chosen_chip()) else {
+        let Some(&r) = self.chosen_chip().and_then(|at| self.chips.get(at)) else {
             return;
         };
         self.chip_right = r.x > self.chip[0].target;
@@ -1626,7 +1634,8 @@ impl LauncherPanel {
                 let chips = self.chips.iter();
                 let round = self.plan.chip_radius * s;
                 all.extend(chips.map(|&r| piece(r, round, CardPlace::OnPage)));
-                all.extend(self.chips.first().map(|first| {
+                let chosen = self.chosen_chip().and_then(|_| self.chips.first());
+                all.extend(chosen.map(|first| {
                     let [left, right] = self.chip.map(|spring| spring.value);
                     let r = UiRect::new(left, first.y, (right - left).max(first.h), first.h);
                     Raised {
