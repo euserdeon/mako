@@ -36,7 +36,7 @@ use super::org_views::{
     draw_rename_modal, draw_smart_folder_modal,
 };
 use super::overlays::{LinkSuggestState, draw_find_bar, draw_link_modal, draw_link_suggest_popup};
-use super::rich_view::{DocLayout, DrawingOverlayCtx, NotesPalette, draw_doc};
+use super::rich_view::{AudioRenderCtx, DocLayout, DrawingOverlayCtx, NotesPalette, draw_doc};
 
 /// Read-only frame view passed into [`Scene::render_rect`].
 pub(super) struct NotesView<'a> {
@@ -132,6 +132,16 @@ pub(super) struct NotesView<'a> {
     pub active_shape: Option<&'a DrawingShape>,
     pub lasso_poly: &'a [(f32, f32)],
     pub selected_stroke_ids: &'a [StrokeId],
+    // Bloco 9 Audio recording & playback state.
+    pub audio_playing_block_id: Option<u64>,
+    pub audio_progress: f32,
+    pub audio_current_ms: u64,
+    pub audio_speed: f32,
+    pub audio_recording: bool,
+    pub audio_paused: bool,
+    pub audio_rec_elapsed_ms: u64,
+    pub audio_rec_peaks: &'a [u8],
+    pub audio_status_msg: Option<&'a str>,
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -377,6 +387,82 @@ impl Scene {
         }
         if let Some((title, dx, dy)) = view.dragging_note {
             draw_drag_ghost(&mut canvas, &mut self.text, title, dx, dy, palette, s);
+        }
+        // Live recording bar or non-intrusive audio notice banner (never MessageBoxW).
+        if view.audio_recording || view.audio_status_msg.is_some() {
+            let px = |d: f32| (d * s).round();
+            let bw = px(380.0).min(layout.editor_rect.width - px(32.0));
+            let bh = px(44.0);
+            let br = RectF::new(
+                (layout.editor_rect.center_x() - bw * 0.5).round(),
+                layout.editor_rect.bottom() - bh - px(16.0),
+                bw,
+                bh,
+            );
+            let r = bh * 0.5;
+            let bg = if tokens.dark { 0xF5_2C2C30 } else { 0xFA_FFFFFF };
+            canvas.drop_shadow(br, r, 16.0 * s, 5.0 * s, with_alpha(0xFF_000000, 0.22));
+            canvas.fill_rounded_rect(br, r, bg);
+            canvas.stroke_rounded_rect_specular(
+                br,
+                r,
+                if tokens.dark { 0x33_FFFFFF } else { 0xFF_FFFFFF },
+                if tokens.dark { 0x1E_FFFFFF } else { 0x1F_000000 },
+            );
+            if view.audio_recording {
+                let dot_col = if view.audio_paused { tokens.muted } else { 0xFF_FF3B30 };
+                canvas.fill_circle(br.x + px(20.0), br.center_y(), px(5.5), dot_col);
+                let timer = super::audio::format_duration_ms(view.audio_rec_elapsed_ms);
+                self.text.draw_text_in_rect(
+                    &mut canvas,
+                    &timer,
+                    RectF::new(br.x + px(32.0), br.y, px(48.0), bh),
+                    FontFace::Semibold,
+                    px(12.5),
+                    tokens.primary,
+                );
+                let wf_x = br.x + px(84.0);
+                let wf_w = (br.width - px(214.0)).max(36.0);
+                let n = view.audio_rec_peaks.len().max(1);
+                let slot = wf_w / n as f32;
+                for (i, &pk) in view.audio_rec_peaks.iter().enumerate() {
+                    let h = ((pk.max(18) as f32 / 255.0) * px(20.0)).max(px(2.5));
+                    canvas.fill_rounded_rect(
+                        RectF::new(wf_x + i as f32 * slot, br.center_y() - h * 0.5, (slot * 0.55).max(1.5), h),
+                        1.0,
+                        dot_col,
+                    );
+                }
+                let stop_r = RectF::new(br.right() - px(62.0), br.y + px(8.0), px(52.0), bh - px(16.0));
+                let pause_r = RectF::new(stop_r.x - px(60.0), stop_r.y, px(54.0), bh - px(16.0));
+                canvas.fill_rounded_rect(pause_r, pause_r.height * 0.5, with_alpha(tokens.primary, 0.10));
+                self.text.draw_text_centered(
+                    &mut canvas,
+                    if view.audio_paused { view.strings.audio_play } else { view.strings.audio_pause },
+                    pause_r,
+                    FontFace::Semibold,
+                    px(10.5),
+                    tokens.primary,
+                );
+                canvas.fill_rounded_rect(stop_r, stop_r.height * 0.5, 0xFF_FF3B30);
+                self.text.draw_text_centered(
+                    &mut canvas,
+                    view.strings.audio_stop,
+                    stop_r,
+                    FontFace::Semibold,
+                    px(10.5),
+                    0xFF_FFFFFF,
+                );
+            } else if let Some(msg) = view.audio_status_msg {
+                self.text.draw_text_centered(
+                    &mut canvas,
+                    msg,
+                    br,
+                    FontFace::Semibold,
+                    px(12.0),
+                    tokens.primary,
+                );
+            }
         }
         if view.markup_active
             && !view.browser_active
@@ -1284,6 +1370,14 @@ impl Scene {
                     active_shape: view.active_shape,
                     lasso_poly: view.lasso_poly,
                     selected_ids: view.selected_stroke_ids,
+                },
+                AudioRenderCtx {
+                    playing_block_id: view.audio_playing_block_id,
+                    progress: view.audio_progress,
+                    current_ms: view.audio_current_ms,
+                    speed: view.audio_speed,
+                    transcript_note: view.strings.audio_transcript_unavailable,
+                    export_label: view.strings.audio_export_wav,
                 },
                 view.note_title_fn,
                 palette,

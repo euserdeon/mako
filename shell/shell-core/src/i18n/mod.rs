@@ -1012,7 +1012,12 @@ catalog! {
         settings_quick_note_hotkey,
         // Audio
         audio_record,
+        audio_pause,
+        audio_play,
         audio_stop,
+        audio_export_wav,
+        audio_mic_unavailable,
+        audio_recording_title,
         audio_transcript_unavailable,
         // Dialog buttons
         cancel,

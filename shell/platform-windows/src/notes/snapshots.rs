@@ -473,4 +473,42 @@ fn notes_snapshot() {
         app.rebuild_layout();
         write_snapshot(&dir, name, &mut app);
     }
+
+    // Bloco 9: Inline voice/meeting recording card with waveform peaks, speed pill,
+    // export WAV chip, and honest transcription placeholder (Light, Dark, 2x).
+    let sample_peaks: Vec<u8> = (0..56)
+        .map(|i| {
+            let t = i as f32 * 0.34;
+            let env = (t.sin().abs() * 0.65 + (t * 2.3).cos().abs() * 0.35).clamp(0.15, 1.0);
+            (env * 230.0) as u8
+        })
+        .collect();
+    let sample_audio = notes_core::AudioMeta {
+        attachment_id: 9,
+        file_name: "standup-sync.wav".into(),
+        title: "Weekly Product Sync".into(),
+        duration_ms: 148_000,
+        peaks: sample_peaks,
+    };
+    for (name, w, h, scale, dark) in [
+        ("notes_light_audio.png", 1180, 760, 1.0, false),
+        ("notes_dark_audio.png", 1180, 760, 1.0, true),
+        ("notes_light_audio_2x.png", 2360, 1520, 2.0, false),
+    ] {
+        let mut app = sample_app(w, h, scale, dark, true, "");
+        app.notes[0].title = "Meeting Notes".into();
+        app.editor.doc.blocks = vec![
+            Block::text(1, ParagraphKind::Title, "Meeting Notes"),
+            Block::text(2, ParagraphKind::Body, "Key decisions and recorded recap below."),
+            Block {
+                id: 3,
+                kind: BlockKind::Audio(sample_audio.clone()),
+            },
+        ];
+        app.editor.doc.next_block_id = 4;
+        app.notes[0].doc = app.editor.doc.clone();
+        app.audio_speed_idx = 1; // 1.25×
+        app.rebuild_layout();
+        write_snapshot(&dir, name, &mut app);
+    }
 }
