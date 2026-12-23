@@ -867,6 +867,8 @@ impl LauncherPanel {
 
     fn draw_results(&mut self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
+        let (_, tiles) = self.found_tiles();
+        let places: Vec<UiRect> = (0..self.results.len()).map(|at| self.result_rect(at)).collect();
         let results = std::mem::take(&mut self.results);
         if results.is_empty() {
             let text = ui_strings(self.lang).search_no_results;
@@ -878,7 +880,11 @@ impl LauncherPanel {
             self.draw_note(c, text, cy);
         }
         for (i, entry) in results.iter().enumerate() {
-            let r = self.result_rect(i);
+            let r = places[i];
+            if let (true, SpotlightAction::LaunchTarget(target)) = (i < tiles, &entry.action) {
+                self.draw_app_as(c, (target, &entry.title), r);
+                continue;
+            }
             let at = (r.x + 30.0 * s, r.cy());
             let on_disk = match (entry.kind, &entry.action) {
                 (

@@ -127,6 +127,9 @@ const GLOW_SPRING: SpringParams = SpringParams {
 // In DIPs.
 const RESULT_H: f32 = 48.0;
 const MAX_RESULTS: usize = 11;
+/// On the apps' page of a launcher by itself those found are shown as the apps are, in so many rows at
+/// the most, before all else that is.
+const FOUND_ROWS: usize = 3;
 /// What is between two pages of the strip they go by on, and how far what goes off an end of it
 /// fades out there.
 const PAGE_GAP: f32 = 34.0;
@@ -799,10 +802,45 @@ impl LauncherPanel {
         ((self.plan.found.h / RESULT_H).floor() as usize).clamp(1, MAX_RESULTS)
     }
 
-    fn result_rect(&self, at: usize) -> UiRect {
+    /// Where results go: over a page of a launcher by itself, as wide as that is.
+    fn found_rect(&self) -> UiRect {
         let found = self.px(self.plan.found);
-        let h = RESULT_H * self.scale;
-        UiRect::new(found.x, found.y + at as f32 * h, found.w, h)
+        if !self.plan.style.floats() || self.on_bar() {
+            return found;
+        }
+        let inset = ALONE_FOUND_INSET * self.scale;
+        UiRect::new(inset, found.y, self.card.width as f32 - 2.0 * inset, found.h)
+    }
+
+    /// Whether apps that are found are shown as on the page they are looked for on.
+    fn finds_tiles(&self) -> bool {
+        self.plan.style.floats() && self.page == Page::Tab(LauncherTab::Apps)
+    }
+
+    /// How many of the first results are shown so, and how.
+    fn found_tiles(&self) -> (Grid, usize) {
+        let grid = Grid { y: self.plan.found.y, lead: 0, ..self.plan.apps };
+        let app = |entry: &&SpotlightEntry| entry.kind == SpotlightItemKind::App;
+        let shown = self.finds_tiles().then(|| self.results.iter().take_while(app).count());
+        (grid, shown.unwrap_or(0))
+    }
+
+    fn result_rect(&self, at: usize) -> UiRect {
+        let (grid, tiles) = self.found_tiles();
+        if at < tiles {
+            return self.px(grid.cell(at));
+        }
+        let (found, h) = (self.found_rect(), RESULT_H * self.scale);
+        let y = found.y + grid.height(tiles) * self.scale;
+        UiRect::new(found.x, y + (at - tiles) as f32 * h, found.w, h)
+    }
+
+    /// Around the picture of an app whose cell is `cell`, as its pointed one is marked by itself.
+    fn around_icon(&self, cell: UiRect) -> (UiRect, f32) {
+        let (s, side) = (self.scale, self.plan.app_icon);
+        let half = (side * 0.5 + 4.5) * s;
+        let cy = cell.y + (9.0 + side * 0.5) * s;
+        (UiRect::new(cell.cx() - half, cy - half, 2.0 * half, 2.0 * half), 18.5 * s)
     }
 
     /// Whether a section's name is itself what opens the rest of it.
@@ -1237,8 +1275,22 @@ impl LauncherPanel {
             self.lang,
             self.use_24h,
             self.quick_actions,
-            self.results_shown(),
+            if self.finds_tiles() { 2 * MAX_RESULTS } else { self.results_shown() },
         );
+        if self.finds_tiles() {
+            // The apps before all else, as many as there are rows for, and of that as much as fits.
+            let app = |entry: &SpotlightEntry| entry.kind == SpotlightItemKind::App;
+            self.results.sort_by_key(|entry| !app(entry));
+            let most = FOUND_ROWS * self.plan.apps.cols;
+            let mut apps = 0;
+            self.results.retain(|entry| {
+                apps += usize::from(app(entry));
+                !app(entry) || apps <= most
+            });
+            let bottom = self.found_rect().bottom() + 0.5;
+            let fits = (0..self.results.len()).take_while(|&at| self.result_rect(at).bottom() <= bottom);
+            self.results.truncate(fits.count());
+        }
     }
 
     /// The query changed: what it finds, or the page it covered once it is empty.
@@ -1911,6 +1963,11 @@ impl LauncherPanel {
             (shown.h > 8.0 * s).then_some((shown, radius))
         };
         match control {
+            Control::App(_) if self.plan.style.floats() => {
+                let (r, radius) = self.around_icon(r);
+                cut(r, radius)
+            }
+            Control::Result(at) if at < self.found_tiles().1 => Some(self.around_icon(r)),
             Control::App(_) => cut(r.inflate(-2.0 * s), 24.0 * s),
             Control::File(_) | Control::Clip(_) => cut(r, 22.0 * s),
             // It has no glass to see a drop on.

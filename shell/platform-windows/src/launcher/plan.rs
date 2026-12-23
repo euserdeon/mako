@@ -559,8 +559,8 @@ impl Plan {
             let tall = (area.h - (rows - 1.0) * 12.0) / rows;
             Grid::across(area, if page.w >= 480.0 { 2 } else { 1 }, tall.min(136.0), 12.0)
         };
-        // Results are as wide as the bar; opened on the apps, as wide as those.
-        let wide = if choice.style == LauncherStyle::Tahoe { w } else { ALONE_W.min(w) };
+        // Results are as wide as the bar.
+        let wide = ALONE_W.min(w);
         let found = UiRect::new(
             (w - wide) * 0.5 + ALONE_FOUND_INSET,
             ALONE_BAR_H + ALONE_FOUND_INSET,
