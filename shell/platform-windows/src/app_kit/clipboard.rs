@@ -12,33 +12,46 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use mako_ui::widgets::text_field::Clipboard;
 use crate::tracker::to_wide_null;
 
-/// Longest text taken from the clipboard, in UTF-16 units: a field holds one line.
+/// Longest text taken from the clipboard for single-line fields, in UTF-16 units.
 const MAX_PASTE_UNITS: usize = 16 * 1024;
+/// Longest multi-line text taken from the clipboard for rich editors (e.g. Mako Notes).
+const MAX_EDITOR_PASTE_UNITS: usize = 256 * 1024;
 
 pub(crate) struct SystemClipboard;
 
+impl SystemClipboard {
+    /// Reads multi-line clipboard text up to 512 KiB UTF-16 (normalizing nothing).
+    pub(crate) fn editor_text(&mut self) -> Option<String> {
+        read_clipboard_text(MAX_EDITOR_PASTE_UNITS)
+    }
+}
+
+fn read_clipboard_text(max_units: usize) -> Option<String> {
+    // SAFETY: Standard Win32 clipboard read: the handle stays the clipboard's, and the
+    // locked block is read no further than its own size.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok().and_then(|data| {
+            let block = HGLOBAL(data.0);
+            let units = (GlobalSize(block) / 2).min(max_units);
+            let ptr = GlobalLock(block).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let wide = std::slice::from_raw_parts(ptr, units);
+            let end = wide.iter().position(|&unit| unit == 0).unwrap_or(units);
+            let text = String::from_utf16_lossy(&wide[..end]);
+            let _ = GlobalUnlock(block);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 impl Clipboard for SystemClipboard {
     fn text(&mut self) -> Option<String> {
-        // SAFETY: Standard Win32 clipboard read: the handle stays the clipboard's, and the
-        // locked block is read no further than its own size.
-        unsafe {
-            OpenClipboard(None).ok()?;
-            let text = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok().and_then(|data| {
-                let block = HGLOBAL(data.0);
-                let units = (GlobalSize(block) / 2).min(MAX_PASTE_UNITS);
-                let ptr = GlobalLock(block).cast::<u16>();
-                if ptr.is_null() {
-                    return None;
-                }
-                let wide = std::slice::from_raw_parts(ptr, units);
-                let end = wide.iter().position(|&unit| unit == 0).unwrap_or(units);
-                let text = String::from_utf16_lossy(&wide[..end]);
-                let _ = GlobalUnlock(block);
-                Some(text)
-            });
-            let _ = CloseClipboard();
-            text
-        }
+        read_clipboard_text(MAX_PASTE_UNITS)
     }
 
     fn set_text(&mut self, text: &str) {

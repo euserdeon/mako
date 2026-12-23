@@ -9,8 +9,8 @@ use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
 use mako_ui::tokens::ThemeTokens;
 use notes_core::{
-    BlockKind, DocPos, DocSelection, HighlightColor, NoteDoc, ParagraphKind, Span, TextStyle,
-    extract_tags,
+    BlockKind, DocPos, DocSelection, HighlightColor, LinkTarget, NoteDoc, NoteId, ParagraphKind,
+    Span, TextAlign, TextStyle, detect_urls, extract_tags,
 };
 
 /// A single styled fragment placed on a wrapped visual line.
@@ -22,6 +22,7 @@ pub(super) struct VisualRun {
     pub face: FontFace,
     pub style: TextStyle,
     pub is_tag: bool,
+    pub detected_url: Option<String>,
     pub x: f32,
     pub width: f32,
 }
@@ -46,8 +47,8 @@ pub(super) struct BlockVisual {
     pub block_idx: usize,
     pub rect: RectF,
     pub checkbox_rect: Option<RectF>,
-    #[allow(dead_code)]
     pub chevron_rect: Option<RectF>,
+    pub collapsed: bool,
 }
 
 /// Complete wrapped layout of the active note inside the editor viewport.
@@ -186,9 +187,9 @@ pub(super) fn layout_doc(
         };
         let BlockKind::Text {
             kind,
+            align,
             collapsed,
             spans,
-            ..
         } = &block.kind
         else {
             let h = match block.kind {
@@ -202,6 +203,7 @@ pub(super) fn layout_doc(
                 rect: RectF::new(origin_x, cursor_y, max_width, h),
                 checkbox_rect: None,
                 chevron_rect: None,
+                collapsed: false,
             });
             cursor_y += h + (4.0 * s).round();
             numbered_idx = 0;
@@ -213,7 +215,7 @@ pub(super) fn layout_doc(
         } else {
             numbered_idx = 0;
         }
-        let _ = (numbered_idx, collapsed);
+        let _ = numbered_idx;
 
         let top_pad = match kind {
             ParagraphKind::Title => (2.0 * s).round(),
@@ -242,8 +244,9 @@ pub(super) fn layout_doc(
         let block_start_y = cursor_y;
         let full_text: String = spans.iter().map(|sp| sp.text.as_str()).collect();
         let tag_ranges = find_tag_char_ranges(&full_text);
+        let url_ranges = find_url_char_ranges(&full_text);
 
-        let flat_spans = flatten_spans_with_tags(spans, &tag_ranges, *kind);
+        let flat_spans = flatten_spans_with_tags(spans, &tag_ranges, &url_ranges, *kind);
         let wrapped = wrap_styled_spans(&flat_spans, text, text_x, wrap_w, font_px, line_h, block_idx);
 
         if wrapped.is_empty() {
@@ -261,6 +264,18 @@ pub(super) fn layout_doc(
             cursor_y += line_h;
         } else {
             for mut line in wrapped {
+                let line_w: f32 = line.runs.iter().map(|r| r.width).sum();
+                let shift = match *align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((wrap_w - line_w) * 0.5).max(0.0).round(),
+                    TextAlign::Right => (wrap_w - line_w).max(0.0).round(),
+                };
+                if shift > 0.0 {
+                    line.text_x += shift;
+                    for run in &mut line.runs {
+                        run.x += shift;
+                    }
+                }
                 line.y = cursor_y;
                 line.baseline_y = cursor_y + (font_px * 0.90).round();
                 cursor_y += line.height;
@@ -280,7 +295,7 @@ pub(super) fn layout_doc(
         let chevron_rect = kind.collapsible_level().map(|_| {
             let side = (16.0 * s).round();
             RectF::new(
-                origin_x - (20.0 * s).round(),
+                origin_x - (22.0 * s).round(),
                 block_start_y + ((line_h - side) * 0.5).round(),
                 side,
                 side,
@@ -298,6 +313,7 @@ pub(super) fn layout_doc(
             rect: RectF::new(origin_x, block_start_y, max_width, cursor_y - block_start_y),
             checkbox_rect,
             chevron_rect,
+            collapsed: *collapsed,
         });
         cursor_y += bot_pad;
     }
@@ -377,9 +393,28 @@ pub(super) fn caret_rect(
     ))
 }
 
+/// Returns the hyperlink target under document-space point `(x, y)` (already scroll-adjusted).
+pub(super) fn link_at(layout: &DocLayout, x: f32, y: f32) -> Option<LinkTarget> {
+    let line = layout
+        .lines
+        .iter()
+        .find(|l| y >= l.y && y < l.y + l.height)?;
+    for run in &line.runs {
+        if x >= run.x && x <= run.x + run.width {
+            if let Some(ref link) = run.style.link {
+                return Some(link.clone());
+            }
+            if let Some(ref url) = run.detected_url {
+                return Some(LinkTarget::Url(url.clone()));
+            }
+        }
+    }
+    None
+}
+
 /// Renders the note document inside `viewport`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_doc(
+pub(super) fn draw_doc<'n>(
     canvas: &mut Canvas<'_>,
     text: &mut TextEngine,
     doc: &NoteDoc,
@@ -388,6 +423,10 @@ pub(super) fn draw_doc(
     scroll_y: f32,
     selection: DocSelection,
     show_caret: bool,
+    find_matches: &[(DocPos, DocPos)],
+    active_match: Option<usize>,
+    hover_heading_idx: Option<usize>,
+    note_title_fn: &dyn Fn(NoteId) -> Option<&'n str>,
     palette: NotesPalette,
     tokens: &ThemeTokens,
     s: f32,
@@ -431,6 +470,24 @@ pub(super) fn draw_doc(
                 prev_block_kind = Some(*kind);
 
                 match kind {
+                    ParagraphKind::Heading | ParagraphKind::Subheading => {
+                        if let Some(cv) = bv.chevron_rect
+                            && (bv.collapsed || hover_heading_idx == Some(bv.block_idx))
+                        {
+                            let glyph = if bv.collapsed {
+                                super::glyphs::NoteGlyph::ChevronRight
+                            } else {
+                                super::glyphs::NoteGlyph::ChevronDown
+                            };
+                            let cm = super::glyphs::mask(glyph, (11.0 * s).round().max(8.0) as u32);
+                            sub.blit_centered_mask(
+                                &cm,
+                                cv.center_x(),
+                                cv.center_y() - scroll_y,
+                                if bv.collapsed { palette.accent } else { tokens.muted },
+                            );
+                        }
+                    }
                     ParagraphKind::Code => {
                         let bg = if tokens.dark { 0xFF_262629 } else { 0xFF_F3F3F5 };
                         sub.fill_rounded_rect(
@@ -526,6 +583,42 @@ pub(super) fn draw_doc(
             .and_then(|b| b.paragraph_kind())
             .is_some_and(ParagraphKind::is_checked);
 
+        // Find & Replace match highlights.
+        for (mi, &(m_start, m_end)) in find_matches.iter().enumerate() {
+            if line.block_idx >= m_start.block_idx
+                && line.block_idx <= m_end.block_idx
+                && m_end.char_offset > line.char_start
+                && m_start.char_offset < line.char_end
+            {
+                let x0 = x_for_char(line, text, m_start.char_offset.max(line.char_start));
+                let x1 = x_for_char(line, text, m_end.char_offset.min(line.char_end));
+                if x1 > x0 + 0.5 {
+                    let is_active = active_match == Some(mi);
+                    let col = if is_active {
+                        if tokens.dark {
+                            0xFF_8F6E11
+                        } else {
+                            0xAA_FFD60A
+                        }
+                    } else if tokens.dark {
+                        0x44_E0B524
+                    } else {
+                        0x44_FFD60A
+                    };
+                    sub.fill_rounded_rect(
+                        RectF::new(
+                            x0 - (1.0 * s).round(),
+                            ly + (2.0 * s).round(),
+                            (x1 - x0) + (2.0 * s).round(),
+                            (line.height - 4.0 * s).max(1.0),
+                        ),
+                        (3.0 * s).round(),
+                        col,
+                    );
+                }
+            }
+        }
+
         // Selection background on this line.
         if has_sel && line.block_idx >= sel_start.block_idx && line.block_idx <= sel_end.block_idx {
             let s_from = if line.block_idx == sel_start.block_idx {
@@ -585,23 +678,38 @@ pub(super) fn draw_doc(
         }
 
         for run in &line.runs {
-            let color = if is_checked {
+            let is_link = run.style.link.is_some() || run.detected_url.is_some();
+            let in_active_match = active_match
+                .and_then(|mi| find_matches.get(mi))
+                .is_some_and(|&(ms, me)| {
+                    line.block_idx >= ms.block_idx
+                        && line.block_idx <= me.block_idx
+                        && run.char_end > ms.char_offset
+                        && run.char_start < me.char_offset
+                });
+            let color = if in_active_match && tokens.dark {
+                0xFF_FFFFFF
+            } else if is_checked {
                 tokens.muted
-            } else if run.style.link.is_some() {
+            } else if is_link {
                 palette.link_ink
             } else if run.is_tag {
                 palette.tag_ink
             } else {
                 tokens.primary
             };
+            let display_text = match &run.style.link {
+                Some(LinkTarget::Note(nid)) => note_title_fn(*nid).unwrap_or(run.text.as_str()),
+                _ => run.text.as_str(),
+            };
             let decor = SpanDecoration {
-                underline: run.style.underline || run.style.link.is_some(),
+                underline: run.style.underline || is_link,
                 strikethrough: run.style.strikethrough,
                 highlight_argb: None,
             };
             text.draw_decorated_span(
                 &mut sub,
-                &run.text,
+                display_text,
                 run.x,
                 baseline_y,
                 run.face,
@@ -646,6 +754,18 @@ struct FlatRun {
     face: FontFace,
     style: TextStyle,
     is_tag: bool,
+    detected_url: Option<String>,
+}
+
+fn find_url_char_ranges(line: &str) -> Vec<(usize, usize, String)> {
+    detect_urls(line)
+        .into_iter()
+        .map(|u| {
+            let c0 = line[..u.start].chars().count();
+            let c1 = c0 + line[u.start..u.end].chars().count();
+            (c0, c1, u.url)
+        })
+        .collect()
 }
 
 fn find_tag_char_ranges(line: &str) -> Vec<(usize, usize)> {
@@ -674,6 +794,7 @@ fn find_tag_char_ranges(line: &str) -> Vec<(usize, usize)> {
 fn flatten_spans_with_tags(
     spans: &[Span],
     tag_ranges: &[(usize, usize)],
+    url_ranges: &[(usize, usize, String)],
     kind: ParagraphKind,
 ) -> Vec<FlatRun> {
     let mut out = Vec::new();
@@ -682,13 +803,27 @@ fn flatten_spans_with_tags(
         let face = face_for_block(kind, &span.style);
         let len = span.text.chars().count();
         let span_end = offset + len;
-        let mut cur = offset;
+
+        // Collect all split boundaries from tags and autodetected URLs.
+        let mut marks: Vec<(usize, usize, bool, Option<String>)> = Vec::new();
         for &(t0, t1) in tag_ranges {
-            if t1 <= cur || t0 >= span_end {
+            if t1 > offset && t0 < span_end {
+                marks.push((t0.max(offset), t1.min(span_end), true, None));
+            }
+        }
+        for (u0, u1, url) in url_ranges {
+            if *u1 > offset && *u0 < span_end {
+                marks.push(((*u0).max(offset), (*u1).min(span_end), false, Some(url.clone())));
+            }
+        }
+        marks.sort_by_key(|m| m.0);
+
+        let mut cur = offset;
+        for (m0, m1, is_tag, url) in marks {
+            if m1 <= cur {
                 continue;
             }
-            let hi0 = t0.max(cur);
-            let hi1 = t1.min(span_end);
+            let hi0 = m0.max(cur);
             if hi0 > cur {
                 out.push(FlatRun {
                     text: slice_chars(&span.text, cur - offset, hi0 - offset),
@@ -696,16 +831,18 @@ fn flatten_spans_with_tags(
                     face,
                     style: span.style.clone(),
                     is_tag: false,
+                    detected_url: None,
                 });
             }
             out.push(FlatRun {
-                text: slice_chars(&span.text, hi0 - offset, hi1 - offset),
+                text: slice_chars(&span.text, hi0 - offset, m1 - offset),
                 char_start: hi0,
                 face,
                 style: span.style.clone(),
-                is_tag: true,
+                is_tag,
+                detected_url: url,
             });
-            cur = hi1;
+            cur = m1;
         }
         if cur < span_end {
             out.push(FlatRun {
@@ -714,6 +851,7 @@ fn flatten_spans_with_tags(
                 face,
                 style: span.style.clone(),
                 is_tag: false,
+                detected_url: None,
             });
         }
         offset = span_end;
@@ -801,6 +939,7 @@ fn wrap_styled_spans(
                         face: run.face,
                         style: run.style.clone(),
                         is_tag: run.is_tag,
+                        detected_url: run.detected_url.clone(),
                         x: text_x,
                         width: pw,
                     });
@@ -821,6 +960,7 @@ fn wrap_styled_spans(
                 face: run.face,
                 style: run.style.clone(),
                 is_tag: run.is_tag,
+                detected_url: run.detected_url.clone(),
                 x: pen_x,
                 width: chunk_w,
             });

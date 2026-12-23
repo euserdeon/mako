@@ -23,7 +23,7 @@ pub use drawing::{
     DrawingData, DrawingShape, DrawingTextBox, DrawingTool, STROKE_WIDTH_PRESETS, ShapeKind,
     Stroke, StrokePoint,
 };
-pub use editor::{DocPos, DocSelection, EditorState, UndoStack};
+pub use editor::{DocPos, DocSelection, EditorState, UndoStack, find_in_doc};
 pub use grouping::{
     DateBucket, civil_date_from_unix, date_bucket_for, group_notes, is_expired_deleted, sort_notes,
 };

@@ -48,6 +48,18 @@ pub(super) enum Hit {
     ChecklistBox(usize),
     #[allow(dead_code)]
     CollapseChevron(usize),
+    FindInput,
+    FindPrev,
+    FindNext,
+    FindToggleReplace,
+    FindClose,
+    ReplaceInput,
+    ReplaceOne,
+    ReplaceAll,
+    LinkInput,
+    LinkApply,
+    LinkRemove,
+    LinkCancel,
 }
 
 /// Sidebar row geometry with label, optional count, and active flag.
@@ -96,6 +108,9 @@ pub(super) struct LayoutInput<'a> {
     pub list_width_dip: f32,
     pub search_expanded: bool,
     pub search_non_empty: bool,
+    pub find_open: bool,
+    pub replace_open: bool,
+    pub link_modal_open: bool,
     pub sidebar_items: &'a [(SidebarSelection, String, usize)],
     pub tags: &'a [(String, String)], // (canonical_key, display_label)
     pub active_sidebar: &'a SidebarSelection,
@@ -152,6 +167,8 @@ pub(super) struct Layout {
     pub search_rect: RectF,
     pub search_clear_btn: Option<RectF>,
     pub timestamp_rect: RectF,
+    pub find_bar: Option<super::overlays::FindBarLayout>,
+    pub link_modal: Option<super::overlays::LinkModalLayout>,
 
     pub sidebar_rows: Vec<SidebarRowLayout>,
     pub tag_chips: Vec<TagChipLayout>,
@@ -384,9 +401,15 @@ impl Layout {
                 (None, None, None, None, None, None, None, None, None)
             };
 
+        let find_bar = inp.find_open.then(|| {
+            super::overlays::FindBarLayout::compute(editor_rect, toolbar_h + px(4.0), inp.replace_open, s)
+        });
+        let timestamp_top = find_bar
+            .as_ref()
+            .map_or(toolbar_h + px(2.0), |fb| fb.bar.bottom() + px(4.0));
         let timestamp_rect = RectF::new(
             editor_rect.x + px(24.0),
-            toolbar_h + px(2.0),
+            timestamp_top,
             (editor_rect.width - px(48.0)).max(60.0),
             px(20.0),
         );
@@ -397,6 +420,9 @@ impl Layout {
             editor_rect.width,
             (h - editor_top).max(1.0),
         );
+        let link_modal = inp
+            .link_modal_open
+            .then(|| super::overlays::LinkModalLayout::compute(editor_rect, s));
         let max_text_w = px(EDITOR_MAX_TEXT_W_DIP).min((editor_rect.width - px(64.0)).max(120.0));
         let editor_text_origin_x =
             (editor_rect.x + (editor_rect.width - max_text_w) * 0.5).round();
@@ -482,6 +508,8 @@ impl Layout {
             search_rect,
             search_clear_btn,
             timestamp_rect,
+            find_bar,
+            link_modal,
             sidebar_rows,
             tag_chips,
             list_entries,
@@ -509,6 +537,18 @@ impl Layout {
             Hit::Search => Some(self.search_rect),
             Hit::SearchClear => self.search_clear_btn,
             Hit::Timestamp => Some(self.timestamp_rect),
+            Hit::FindInput => self.find_bar.as_ref().map(|f| f.find_input),
+            Hit::FindPrev => self.find_bar.as_ref().map(|f| f.prev_btn),
+            Hit::FindNext => self.find_bar.as_ref().map(|f| f.next_btn),
+            Hit::FindToggleReplace => self.find_bar.as_ref().map(|f| f.toggle_replace_btn),
+            Hit::FindClose => self.find_bar.as_ref().map(|f| f.close_btn),
+            Hit::ReplaceInput => self.find_bar.as_ref().and_then(|f| f.replace_input),
+            Hit::ReplaceOne => self.find_bar.as_ref().and_then(|f| f.replace_one_btn),
+            Hit::ReplaceAll => self.find_bar.as_ref().and_then(|f| f.replace_all_btn),
+            Hit::LinkInput => self.link_modal.as_ref().map(|l| l.input),
+            Hit::LinkApply => self.link_modal.as_ref().map(|l| l.apply_btn),
+            Hit::LinkRemove => self.link_modal.as_ref().map(|l| l.remove_btn),
+            Hit::LinkCancel => self.link_modal.as_ref().map(|l| l.cancel_btn),
             Hit::SplitterSidebar => self.splitter_sidebar,
             Hit::SplitterList => Some(self.splitter_list),
             Hit::EditorBody => Some(self.editor_viewport),
@@ -531,6 +571,46 @@ impl Layout {
     }
 
     pub(super) fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(ref lm) = self.link_modal {
+            if lm.apply_btn.contains(x, y) {
+                return Some(Hit::LinkApply);
+            }
+            if lm.remove_btn.contains(x, y) {
+                return Some(Hit::LinkRemove);
+            }
+            if lm.cancel_btn.contains(x, y) {
+                return Some(Hit::LinkCancel);
+            }
+            if lm.input.contains(x, y) {
+                return Some(Hit::LinkInput);
+            }
+        }
+        if let Some(ref fb) = self.find_bar {
+            if fb.close_btn.contains(x, y) {
+                return Some(Hit::FindClose);
+            }
+            if fb.toggle_replace_btn.contains(x, y) {
+                return Some(Hit::FindToggleReplace);
+            }
+            if fb.prev_btn.contains(x, y) {
+                return Some(Hit::FindPrev);
+            }
+            if fb.next_btn.contains(x, y) {
+                return Some(Hit::FindNext);
+            }
+            if fb.find_input.contains(x, y) {
+                return Some(Hit::FindInput);
+            }
+            if fb.replace_one_btn.is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::ReplaceOne);
+            }
+            if fb.replace_all_btn.is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::ReplaceAll);
+            }
+            if fb.replace_input.is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::ReplaceInput);
+            }
+        }
         if self.splitter_sidebar.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::SplitterSidebar);
         }

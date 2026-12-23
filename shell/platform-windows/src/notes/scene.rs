@@ -15,14 +15,17 @@ use mako_ui::widgets::toolbar::{
     ToolbarCell, draw_toolbar_cells, draw_toolbar_glass, toolbar_ink,
 };
 use notes_core::{
-    DocSelection, Folder, Note, NoteDoc, NotesAccentMode, SidebarSelection, SortBy, SystemView,
+    DocPos, DocSelection, Folder, Note, NoteDoc, NoteId, NotesAccentMode, SidebarSelection, SortBy,
+    SystemView,
 };
 use shell_core::i18n::{NotesStrings, fill};
 use shell_core::{Appearance, ScreenRect};
 use shell_ports::SystemFonts;
 
+use super::format_popover::{FormatAction, FormatPopoverLayout, draw_format_popover};
 use super::glyphs::{self, NoteGlyph};
 use super::layout::{Hit, Layout, ListEntryLayout};
+use super::overlays::{LinkSuggestState, draw_find_bar, draw_link_modal, draw_link_suggest_popup};
 use super::rich_view::{DocLayout, NotesPalette, draw_doc};
 
 /// Read-only frame view passed into [`Scene::render_rect`].
@@ -64,6 +67,22 @@ pub(super) struct NotesView<'a> {
     pub search_focused: bool,
     pub timestamp_label: &'a str,
     pub format_time_fn: &'a dyn Fn(i64) -> String,
+    pub note_title_fn: &'a dyn Fn(NoteId) -> Option<&'a str>,
+    pub find_field: &'a TextField,
+    pub replace_field: &'a TextField,
+    pub find_focused: bool,
+    pub replace_focused: bool,
+    pub find_matches: &'a [(DocPos, DocPos)],
+    pub active_match: Option<usize>,
+    pub hover_heading_idx: Option<usize>,
+    pub format_popover: Option<&'a FormatPopoverLayout>,
+    pub format_popover_progress: f32,
+    pub format_popover_hover: Option<FormatAction>,
+    pub format_popover_press: Option<FormatAction>,
+    pub format_popover_focus: Option<FormatAction>,
+    pub link_field: &'a TextField,
+    pub link_has_existing: bool,
+    pub link_suggest: Option<&'a LinkSuggestState>,
 }
 
 /// Persistent rendering caches owned by `NotesApp`.
@@ -180,6 +199,70 @@ impl Scene {
         // 5. Editor toolbar, timestamp & rich document view.
         self.draw_editor_toolbar(&mut canvas, layout, view, &tokens, glass, s);
         self.draw_editor_body(&mut canvas, layout, view, &tokens, palette, s);
+
+        // 6. Floating Liquid Glass overlays (Find bar, Format popover, Link modal, >> autocomplete).
+        if let Some(ref fb) = layout.find_bar {
+            draw_find_bar(
+                &mut canvas,
+                &mut self.text,
+                fb,
+                view.find_field,
+                view.replace_field,
+                view.find_focused,
+                view.replace_focused,
+                view.find_matches.len(),
+                view.active_match,
+                view.hovered,
+                view.pressed,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        }
+        if let Some(pop) = view.format_popover
+            && view.format_popover_progress > 0.01
+        {
+            draw_format_popover(
+                &mut canvas,
+                &mut self.text,
+                pop,
+                view.format_popover_hover,
+                view.format_popover_press,
+                view.format_popover_focus,
+                view.format_popover_progress,
+                palette,
+                &tokens,
+                s,
+            );
+        }
+        if let Some(ref lm) = layout.link_modal {
+            draw_link_modal(
+                &mut canvas,
+                &mut self.text,
+                lm,
+                view.link_field,
+                view.link_has_existing,
+                view.hovered,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        }
+        if let Some(ls) = view.link_suggest {
+            draw_link_suggest_popup(
+                &mut canvas,
+                &mut self.text,
+                ls,
+                width as f32,
+                height as f32,
+                view.strings,
+                palette,
+                &tokens,
+                s,
+            );
+        }
 
         let _ = (&mut self.symbols, dark);
     }
@@ -719,6 +802,7 @@ impl Scene {
                         enabled,
                         hover: f32::from(u8::from(over)),
                         press: f32::from(u8::from(held && over)),
+                        selected: hit == Hit::FormatAa && view.format_popover.is_some(),
                         focused: view.keyboard_focus == Some(&hit),
                         ..ToolbarCell::new(rect, ToolbarIconKind::More)
                     });
@@ -862,6 +946,10 @@ impl Scene {
                 view.editor_scroll,
                 view.editor_selection,
                 view.editor_show_caret,
+                view.find_matches,
+                view.active_match,
+                view.hover_heading_idx,
+                view.note_title_fn,
                 palette,
                 tokens,
                 s,

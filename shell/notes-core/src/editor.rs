@@ -707,6 +707,180 @@ impl EditorState {
         self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
         self.dirty = true;
     }
+
+    /// Returns the paragraph style of the block containing the caret.
+    pub fn active_block_kind(&self) -> ParagraphKind {
+        self.doc
+            .blocks
+            .get(self.selection.cursor.block_idx)
+            .and_then(Block::paragraph_kind)
+            .unwrap_or(ParagraphKind::Body)
+    }
+
+    /// Returns the horizontal alignment of the block containing the caret.
+    pub fn active_block_align(&self) -> TextAlign {
+        match self.doc.blocks.get(self.selection.cursor.block_idx).map(|b| &b.kind) {
+            Some(BlockKind::Text { align, .. }) => *align,
+            _ => TextAlign::Left,
+        }
+    }
+
+    /// Returns the inline style at the caret / start of the active selection.
+    pub fn active_inline_style(&self) -> TextStyle {
+        let (start, end) = self.selection.ordered();
+        let Some(spans) = self.doc.blocks.get(start.block_idx).and_then(Block::spans) else {
+            return TextStyle::default();
+        };
+        if start != end {
+            return TextStyle {
+                bold: self.selection_all_have(|s| s.bold),
+                italic: self.selection_all_have(|s| s.italic),
+                underline: self.selection_all_have(|s| s.underline),
+                strikethrough: self.selection_all_have(|s| s.strikethrough),
+                mono: self.selection_all_have(|s| s.mono),
+                highlight: spans.iter().find_map(|s| s.style.highlight),
+                link: spans.iter().find_map(|s| s.style.link.clone()),
+            };
+        }
+        let target = start.char_offset.saturating_sub(1);
+        let mut offset = 0usize;
+        for span in spans {
+            let len = span.text.chars().count();
+            if offset + len > target || (len == 0 && offset == target) {
+                return span.style.clone();
+            }
+            offset += len;
+        }
+        TextStyle::default()
+    }
+
+    /// Moves the active block up (`delta < 0`) or down (`delta > 0`), keeping the caret on it.
+    pub fn move_block(&mut self, delta: i8) -> bool {
+        self.clamp_selection();
+        let idx = self.selection.cursor.block_idx;
+        let target = if delta < 0 {
+            if idx == 0 {
+                return false;
+            }
+            idx - 1
+        } else if delta > 0 {
+            if idx + 1 >= self.doc.blocks.len() {
+                return false;
+            }
+            idx + 1
+        } else {
+            return false;
+        };
+        self.checkpoint();
+        self.doc.blocks.swap(idx, target);
+        self.selection = DocSelection::collapsed(DocPos::new(target, self.selection.cursor.char_offset));
+        self.dirty = true;
+        true
+    }
+
+    /// Replaces `[start_char, end_char)` in `block_idx` with a linked span (e.g. `>>` autocomplete).
+    pub fn replace_char_range_with_link(
+        &mut self,
+        block_idx: usize,
+        start_char: usize,
+        end_char: usize,
+        display_text: &str,
+        target: LinkTarget,
+    ) -> bool {
+        if block_idx >= self.doc.blocks.len() || !self.doc.blocks[block_idx].is_text() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(spans) = self.doc.blocks[block_idx].spans_mut() {
+            let (mut left, _) = split_spans_at_char(spans, start_char);
+            let (_, right) = split_spans_at_char(spans, end_char.max(start_char));
+            let style = TextStyle {
+                link: Some(target),
+                ..Default::default()
+            };
+            left.push(Span::styled(display_text, style));
+            left.push(Span::plain(" "));
+            left.extend(right);
+            merge_adjacent_spans(&mut left);
+            *spans = left;
+        }
+        let next_col = start_char + display_text.chars().count() + 1;
+        self.selection = DocSelection::collapsed(DocPos::new(block_idx, next_col));
+        self.dirty = true;
+        true
+    }
+
+    /// Replaces a single `[start, end)` match range with `replacement` (preserving undo).
+    pub fn replace_match(&mut self, start: DocPos, end: DocPos, replacement: &str) -> bool {
+        if start == end || start.block_idx != end.block_idx {
+            return false;
+        }
+        self.selection = DocSelection {
+            anchor: start,
+            cursor: end,
+        };
+        self.checkpoint();
+        self.delete_selection_inner();
+        self.insert_single_line(replacement);
+        self.dirty = true;
+        true
+    }
+
+    /// Replaces all case-insensitive occurrences of `query` across text blocks.
+    /// Returns the number of replacements performed.
+    pub fn replace_all_matches(&mut self, query: &str, replacement: &str) -> usize {
+        let matches = find_in_doc(&self.doc, query);
+        if matches.is_empty() {
+            return 0;
+        }
+        self.checkpoint();
+        let count = matches.len();
+        // Apply from end to start so earlier character offsets remain valid.
+        for (start, end) in matches.into_iter().rev() {
+            if let Some(spans) = self.doc.blocks.get_mut(start.block_idx).and_then(Block::spans_mut)
+            {
+                remove_char_range_from_spans(spans, start.char_offset, end.char_offset);
+                if !replacement.is_empty() {
+                    insert_into_spans(spans, start.char_offset, replacement);
+                }
+            }
+        }
+        self.clamp_selection();
+        self.dirty = true;
+        count
+    }
+}
+
+/// Finds all case-insensitive matches of `query` inside text blocks of `doc`.
+pub fn find_in_doc(doc: &NoteDoc, query: &str) -> Vec<(DocPos, DocPos)> {
+    let q_chars: Vec<char> = query.to_lowercase().chars().collect();
+    if q_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (block_idx, block) in doc.blocks.iter().enumerate() {
+        if !block.is_text() {
+            continue;
+        }
+        let plain = block.plain_text();
+        let hay: Vec<char> = plain.to_lowercase().chars().collect();
+        if hay.len() < q_chars.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + q_chars.len() <= hay.len() {
+            if hay[i..i + q_chars.len()] == q_chars[..] {
+                matches.push((
+                    DocPos::new(block_idx, i),
+                    DocPos::new(block_idx, i + q_chars.len()),
+                ));
+                i += q_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    matches
 }
 
 fn char_to_byte(text: &str, char_idx: usize) -> usize {
@@ -882,5 +1056,31 @@ mod tests {
         assert!(ed.doc.blocks[4].is_text());
         assert!(matches!(ed.doc.blocks[5].kind, BlockKind::Drawing(_)));
         assert!(ed.doc.blocks[6].is_text());
+    }
+
+    #[test]
+    fn move_block_find_replace_and_link_insertion_work() {
+        let mut ed = EditorState::new(NoteDoc::new_empty(ParagraphKind::Body));
+        ed.insert_text("Alpha beta\nBeta gamma >>rec");
+        assert!(ed.move_block(-1));
+        assert_eq!(ed.doc.blocks[0].plain_text(), "Beta gamma >>rec");
+
+        let hits = find_in_doc(&ed.doc, "beta");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(ed.replace_all_matches("beta", "delta"), 2);
+        assert!(ed.doc.blocks[0].plain_text().starts_with("delta"));
+        assert!(ed.doc.blocks[1].plain_text().contains("delta"));
+
+        let b0_len = ed.doc.blocks[0].text_char_len();
+        assert!(ed.replace_char_range_with_link(
+            0,
+            b0_len - 5,
+            b0_len,
+            "Recipes",
+            LinkTarget::Note(42),
+        ));
+        assert_eq!(ed.doc.note_links(), vec![42]);
+        assert!(ed.undo());
+        assert!(ed.doc.note_links().is_empty());
     }
 }
