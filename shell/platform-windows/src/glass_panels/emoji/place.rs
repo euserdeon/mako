@@ -1,9 +1,9 @@
-//! Where the picker goes: against the text cursor, its arrow on it.
+//! Where the picker goes: right under the pointer, its arrow on it.
 
 use super::super::GlassArrow;
 use shell_core::ScreenRect;
 
-/// From the cursor's line to the card, in points: the arrow's height, and a hair.
+/// From the pointer to the card, in points: the arrow's height, and a hair.
 const GAP: f32 = 12.0;
 /// From the card to the display's edges.
 const MARGIN: f32 = 13.0;
@@ -58,11 +58,17 @@ impl Arrow {
     }
 }
 
-/// Where a card `w` by `h` goes on `screen` for the text cursor at `caret`: under its line, over it
-/// when there is no room, beside it when there is none there either. The middle of the card is on
-/// the cursor as far as the display's edges allow, and the arrow always is.
+/// What the pointer covers when it points at `at`: about as much as an arrow of Windows' does.
+pub(super) fn pointer_box((x, y): (i32, i32), scale: f32) -> ScreenRect {
+    let px = |points: f32| (points * scale).round() as i32;
+    ScreenRect::new(x, y, px(10.0), px(18.0))
+}
+
+/// Where a card `w` by `h` goes on `screen` for the pointer in `pointer`: under it, over it when
+/// there is no room, beside it when there is none there either. The middle of the card is on the
+/// pointer as far as the display's edges allow, and the arrow always is.
 pub(super) fn place(
-    caret: ScreenRect,
+    pointer: ScreenRect,
     screen: ScreenRect,
     (w, h): (i32, i32),
     scale: f32,
@@ -74,13 +80,13 @@ pub(super) fn place(
         screen.x + screen.width - margin,
         screen.y + screen.height - margin,
     );
-    let (cx, cy) = (caret.x + caret.width / 2, caret.y + caret.height / 2);
+    let (cx, cy) = (pointer.x + pointer.width / 2, pointer.y + pointer.height / 2);
     let along = |on: i32, from: i32, long: i32| {
         let corner = px(CORNER);
         (on - from).clamp(corner, (long - corner).max(corner)) as f32
     };
     let x = (cx - w / 2).min(right - w).max(left);
-    let under = caret.y + caret.height + gap;
+    let under = pointer.y + pointer.height + gap;
     if under + h <= bottom {
         return (
             (x, under),
@@ -90,7 +96,7 @@ pub(super) fn place(
             },
         );
     }
-    let over = caret.y - gap - h;
+    let over = pointer.y - gap - h;
     if over >= top {
         return (
             (x, over),
@@ -101,11 +107,11 @@ pub(super) fn place(
         );
     }
     let y = (cy - h / 2).min(bottom - h).max(top);
-    let after = caret.x + caret.width + gap;
+    let after = pointer.x + pointer.width + gap;
     let (x, side) = if after + w <= right {
         (after, Side::Left)
     } else {
-        ((caret.x - gap - w).max(left), Side::Right)
+        ((pointer.x - gap - w).max(left), Side::Right)
     };
     (
         (x, y),

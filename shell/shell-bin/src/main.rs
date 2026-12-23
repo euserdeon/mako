@@ -6072,11 +6072,7 @@ mod windows_app {
                 }
                 DeferredTopBarModal::Emojis => {
                     let aim = emoji_aim();
-                    let on = |(x, y)| self.monitors.iter().copied().find(|m| m.metrics.screen_rect.contains(x, y));
-                    let monitor = aim
-                        .point()
-                        .and_then(on)
-                        .or_else(|| pointer_monitor(&self.monitors))
+                    let monitor = pointer_monitor(&self.monitors)
                         .or_else(|| self.monitors.first().copied())
                         .unwrap_or(MonitorEntry { metrics: self.monitor, is_primary: true, hmon_raw: 0 });
                     Some(TopBarModalJob::Emojis {

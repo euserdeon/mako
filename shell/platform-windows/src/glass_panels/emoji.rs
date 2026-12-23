@@ -1,4 +1,4 @@
-//! The emoji picker, as macOS has it: a small card of glass whose arrow is on the text cursor, with
+//! The emoji picker, as macOS has it: a small card of glass whose arrow is on the pointer, with
 //! every emoji, a search and a row of buttons for the groups. The one picked is typed where the
 //! cursor was (`crate::emoji`). Sizes, colours and times were measured on macOS 26, in points.
 
@@ -22,7 +22,7 @@ mod place;
 mod scene;
 
 use blur::Blur;
-use place::{Arrow, Side, place};
+use place::{Arrow, Side, place, pointer_box};
 
 const WIDTH: f32 = 320.0;
 const HEIGHT: f32 = 444.0;
@@ -201,7 +201,7 @@ pub(super) struct EmojiPanel<'a> {
     lang: Language,
     scale: f32,
     dark: bool,
-    /// Where the card goes and its arrow is, when there is a cursor to go to.
+    /// Where the card goes and its arrow is, when it is known where the pointer is.
     origin: Option<((i32, i32), Arrow)>,
     query: TextField,
     /// Where each place between the query's characters is, from its start.
@@ -1311,10 +1311,10 @@ impl GlassPanelController for EmojiPanel<'_> {
     }
 }
 
-/// Shows the emojis with their arrow on `caret`, or in the middle of the screen, until one is
+/// Shows the emojis with their arrow on `pointer`, or in the middle of the screen, until one is
 /// picked: `insert` has it as the card starts to go. Whether one was, or something else took over.
 pub(crate) fn show_emoji_picker(
-    caret: Option<ScreenRect>,
+    pointer: Option<(i32, i32)>,
     monitor_rect: ScreenRect,
     theme: &DockTheme,
     dpi_scale: f32,
@@ -1327,7 +1327,7 @@ pub(crate) fn show_emoji_picker(
         (WIDTH * scale).round() as i32,
         (HEIGHT * scale).round() as i32,
     );
-    let origin = caret.map(|caret| place(caret, monitor_rect, size, scale));
+    let origin = pointer.map(|at| place(pointer_box(at, scale), monitor_rect, size, scale));
     let _open = OnScreen::now();
     let face = if wants_pack {
         pack::font().map_or(Face::Windows, Face::File)

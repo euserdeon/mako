@@ -4,13 +4,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
 use crate::tracker::app_to_return_to;
 
-mod caret;
 mod habits;
 mod marks;
 mod names;
@@ -51,41 +49,27 @@ impl Drop for OnScreen {
     }
 }
 
-/// Where an emoji is for: the app in front and, in it, the text cursor.
+/// Where an emoji is for, the app in front, and where the picker opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmojiAim {
     app: Option<isize>,
-    /// On screen.
-    pub caret: Option<ScreenRect>,
-    /// The middle of the app's window.
-    middle: Option<(i32, i32)>,
+    /// The pointer, on screen.
+    pub pointer: Option<(i32, i32)>,
 }
 
 impl EmojiAim {
     pub(crate) fn app(self) -> Option<HWND> {
         self.app.map(|app| HWND(app as *mut c_void))
     }
-
-    /// A point on the display where one is typing.
-    pub fn point(self) -> Option<(i32, i32)> {
-        self.caret
-            .map(|caret| (caret.x, caret.y + caret.height / 2))
-            .or(self.middle)
-    }
 }
 
-/// Reads where one is typing now. An app that does not answer costs less than a tenth of a second.
+/// Reads which app is in front and where the pointer is, now.
 pub fn emoji_aim() -> EmojiAim {
-    // SAFETY: Read-only query.
-    let Some(app) = app_to_return_to(unsafe { GetForegroundWindow() }) else {
-        return EmojiAim::default();
-    };
-    let mut rect = RECT::default();
-    // SAFETY: Read-only query into a local; a window already gone just fails.
-    let known = unsafe { GetWindowRect(app, &raw mut rect) }.is_ok();
+    let mut at = POINT::default();
+    // SAFETY: Read-only queries, one into a local.
+    let (front, known) = unsafe { (GetForegroundWindow(), GetCursorPos(&raw mut at).is_ok()) };
     EmojiAim {
-        app: Some(app.0 as isize),
-        caret: caret::caret_of(app),
-        middle: known.then_some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)),
+        app: app_to_return_to(front).map(|app| app.0 as isize),
+        pointer: known.then_some((at.x, at.y)),
     }
 }

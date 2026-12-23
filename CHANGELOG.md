@@ -11,8 +11,8 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
-- **An emoji picker:** `Win+.`, *Edit → Emoji & Symbols* or Spotlight. It opens beside the text cursor of the app in front, and types there what is picked.
-  - It looks and works as macOS' own, whose sizes, colours and times were measured: a card of glass with its arrow on the text cursor, six emojis to a row, the groups along the bottom, and macOS' order.
+- **An emoji picker:** `Win+.`, *Edit → Emoji & Symbols* or Spotlight. It opens under the pointer, and types what is picked in the app in front.
+  - It looks and works as macOS' own, whose sizes, colours and times were measured: a card of glass with its arrow on the pointer, six emojis to a row, the groups along the bottom, and macOS' order.
   - Every emoji of Unicode 18 that the PC can show, by group, by name in Mako's six languages, or among the last thirty used. Hold one down, or right-click it, for its skin tones; the one chosen is kept for that emoji.
   - The last button of the row turns to some 830 other characters: letter-like signs, pictographs, bullets and stars, technical symbols.
   - All of it works from the keyboard: type to search, arrows to move, `Enter` to insert, the menu key for the skin tones, `Tab` for the groups.

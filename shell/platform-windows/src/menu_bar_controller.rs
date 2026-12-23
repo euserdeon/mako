@@ -348,7 +348,7 @@ pub enum TopBarModalJob {
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
-    /// The emojis, beside the text cursor of the app in front.
+    /// The emojis, under the pointer, for the app in front.
     Emojis {
         aim: EmojiAim,
         monitor: MonitorEntry,
@@ -1159,7 +1159,7 @@ pub fn run_spotlight_dialog(
     })
 }
 
-/// Opens the emojis beside the text cursor of the app in front, and types there what is picked.
+/// Opens the emojis under the pointer, and types what is picked in the app in front.
 fn run_emoji_picker(
     aim: EmojiAim,
     monitor: MonitorEntry,
@@ -1184,7 +1184,7 @@ fn run_emoji_picker(
             hand_foreground_back(aim.app());
         }
     };
-    if !show_emoji_picker(aim.caret, screen, theme, scale, (lang, wants_pack), &insert, backdrop) {
+    if !show_emoji_picker(aim.pointer, screen, theme, scale, (lang, wants_pack), &insert, backdrop) {
         hand_foreground_back(aim.app());
     }
 }
