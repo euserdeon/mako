@@ -2259,7 +2259,7 @@ impl GlassPanelController for LauncherPanel {
             _ => None,
         };
         let cards = self.side_cards();
-        self.side.draw(c, &cards, self.now.0, active);
+        self.side.draw(c, &cards, self.now.0, active, self.plan.style.is_calm());
         self.draw_bar(c);
         self.draw_tip(c);
     }

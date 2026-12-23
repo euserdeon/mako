@@ -543,6 +543,7 @@ impl Side {
         cards: &[(LauncherCard, UiRect)],
         now: DateTime,
         active: Option<Part>,
+        calm: bool,
     ) {
         for &(card, r) in cards {
             match card {
@@ -550,7 +551,7 @@ impl Side {
                 LauncherCard::Music => self.draw_music(c, r, active),
                 LauncherCard::Controls => self.draw_controls(c, r, active),
                 LauncherCard::Upcoming => self.draw_coming(c, r, now),
-                LauncherCard::Levels => self.draw_levels(c, r),
+                LauncherCard::Levels => self.draw_levels(c, r, calm),
             }
         }
     }
@@ -741,7 +742,7 @@ impl Side {
         }
     }
 
-    fn draw_levels(&self, c: &mut PanelCanvas<'_>, card: UiRect) {
+    fn draw_levels(&self, c: &mut PanelCanvas<'_>, card: UiRect, calm: bool) {
         let s = c.scale;
         let ink = c.text_rgb();
         for level in [Level::Volume, Level::Brightness] {
@@ -757,7 +758,7 @@ impl Side {
             };
             c.draw_glyph(glyph, row.x + 27.0 * s, row.cy(), 19.0 * s, ink, 0.86);
             let grow = self.grow[level as usize].hover.value;
-            c.draw_thin_slider(Self::track(row, s), f32::from(value) / 100.0, grow, true);
+            c.draw_thin_slider(Self::track(row, s), f32::from(value) / 100.0, grow, calm);
         }
     }
 }
