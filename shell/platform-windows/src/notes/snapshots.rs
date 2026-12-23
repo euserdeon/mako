@@ -377,4 +377,100 @@ fn notes_snapshot() {
     browser.browser_tab = super::browser::AttachmentTab::Photos;
     browser.rebuild_layout();
     write_snapshot(&dir, "notes_light_att_browser_2x.png", &mut browser);
+
+    // Bloco 8: Inline Markup drawing (Reed, Marker, Watercolor, Arrow, Text Box) +
+    // Floating Liquid Glass bottom bar + vertical tool popover with Reed selected (refs. 4 & 5).
+    let make_sketch = || {
+        let mut d = notes_core::DrawingData::new(560.0, 260.0);
+        // Soft watercolor sky wash.
+        d.add_stroke(
+            notes_core::DrawingTool::Watercolor,
+            0x00_7AFF,
+            15.0,
+            0.35,
+            vec![
+                notes_core::StrokePoint::new(70.0, 72.0, 0.7, 0),
+                notes_core::StrokePoint::new(190.0, 62.0, 0.75, 40),
+                notes_core::StrokePoint::new(300.0, 78.0, 0.65, 80),
+            ],
+        );
+        // Translucent amber marker highlight ribbon.
+        d.add_stroke(
+            notes_core::DrawingTool::Marker,
+            0xD4_9B00,
+            15.0,
+            0.42,
+            vec![
+                notes_core::StrokePoint::new(60.0, 145.0, 0.5, 0),
+                notes_core::StrokePoint::new(260.0, 145.0, 0.5, 40),
+            ],
+        );
+        // Expressive calligraphic Reed Pen flourish.
+        d.add_stroke(
+            notes_core::DrawingTool::Reed,
+            0x1D_1D22,
+            9.0,
+            1.0,
+            vec![
+                notes_core::StrokePoint::new(68.0, 145.0, 0.8, 0),
+                notes_core::StrokePoint::new(112.0, 92.0, 0.9, 25),
+                notes_core::StrokePoint::new(152.0, 152.0, 0.6, 50),
+                notes_core::StrokePoint::new(198.0, 108.0, 0.85, 75),
+                notes_core::StrokePoint::new(248.0, 142.0, 0.7, 100),
+            ],
+        );
+        // Coral arrow pointing to annotation.
+        d.add_shape(notes_core::DrawingShape {
+            id: 0,
+            kind: notes_core::ShapeKind::Arrow,
+            color: 0xFF_3B30,
+            width: 3.0,
+            fill: None,
+            x0: 270.0,
+            y0: 120.0,
+            x1: 360.0,
+            y1: 92.0,
+        });
+        d.add_shape(notes_core::DrawingShape {
+            id: 0,
+            kind: notes_core::ShapeKind::Ellipse,
+            color: 0x34_C759,
+            width: 2.5,
+            fill: None,
+            x0: 380.0,
+            y0: 135.0,
+            x1: 492.0,
+            y1: 205.0,
+        });
+        d.add_text_box("Tahoe Reed Pen".into(), 370.0, 74.0, 160.0, 0x1D_1D22, 14.0);
+        d
+    };
+
+    for (name, w, h, scale, dark) in [
+        ("notes_light_markup_popover.png", 1180, 760, 1.0, false),
+        ("notes_dark_markup_popover.png", 1180, 760, 1.0, true),
+        ("notes_light_markup_2x.png", 2360, 1520, 2.0, false),
+    ] {
+        let mut app = sample_app(w, h, scale, dark, true, "");
+        app.notes[0].title = "Supernovae Sketch".into();
+        app.editor.doc.blocks = vec![
+            Block::text(1, ParagraphKind::Title, "Supernovae Sketch"),
+            Block::text(2, ParagraphKind::Body, "Handwritten notes & Tahoe 26 Reed Pen."),
+            Block {
+                id: 3,
+                kind: BlockKind::Drawing(make_sketch()),
+            },
+        ];
+        app.editor.doc.next_block_id = 4;
+        app.notes[0].doc = app.editor.doc.clone();
+        app.markup_active = true;
+        app.markup_block_idx = Some(2);
+        app.markup_mode = super::drawing_canvas::MarkupMode::Tool(notes_core::DrawingTool::Reed);
+        app.markup_width_idx = 3;
+        app.markup_color = 0xD4_9B00;
+        app.markup_popover_open = true;
+        app.markup_popover_spring.snap(1.0);
+        app.rebuild_layout();
+        write_snapshot(&dir, name, &mut app);
+    }
 }

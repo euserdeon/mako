@@ -29,6 +29,10 @@ pub(crate) enum NoteGlyph {
     Check,
     #[allow(dead_code)]
     Cross,
+    Lasso,
+    Shapes,
+    TextBox,
+    Signature,
 }
 
 /// Rasterizes `glyph` into a centered `size x size` `u8` alpha mask.
@@ -57,6 +61,10 @@ pub(crate) fn mask(glyph: NoteGlyph, size: u32) -> Vec<u8> {
         NoteGlyph::Table => draw_table(side),
         NoteGlyph::Paperclip => draw_paperclip(side),
         NoteGlyph::Markup => draw_markup(side),
+        NoteGlyph::Lasso => draw_lasso(side),
+        NoteGlyph::Shapes => draw_shapes(side),
+        NoteGlyph::TextBox => draw_text_box(side),
+        NoteGlyph::Signature => draw_signature(side),
     }
 }
 
@@ -200,6 +208,56 @@ fn draw_markup(size: u32) -> Vec<u8> {
     })
 }
 
+fn draw_lasso(size: u32) -> Vec<u8> {
+    bake(size, |u, v| {
+        let mut d = f32::MAX;
+        // Dashed rounded rectangle representing lasso selection (ref. 5).
+        let dashes = [
+            (0.24_f32, 0.24_f32, 0.42_f32, 0.24_f32),
+            (0.58, 0.24, 0.76, 0.24),
+            (0.76, 0.24, 0.76, 0.42),
+            (0.76, 0.58, 0.76, 0.76),
+            (0.76, 0.76, 0.58, 0.76),
+            (0.42, 0.76, 0.24, 0.76),
+            (0.24, 0.76, 0.24, 0.58),
+            (0.24, 0.42, 0.24, 0.24),
+        ];
+        for (ax, ay, bx, by) in dashes {
+            d = d.min(seg_dist(u, v, ax, ay, bx, by) - 0.032);
+        }
+        d
+    })
+}
+
+fn draw_shapes(size: u32) -> Vec<u8> {
+    bake(size, |u, v| {
+        let sq = stroke(rbox_sdf(u, v, 0.40, 0.42, 0.21, 0.21, 0.04), 0.032);
+        let circ = stroke(((u - 0.63).powi(2) + (v - 0.62).powi(2)).sqrt() - 0.19, 0.032);
+        sq.min(circ)
+    })
+}
+
+fn draw_text_box(size: u32) -> Vec<u8> {
+    bake(size, |u, v| {
+        let frame = stroke(rbox_sdf(u, v, 0.5, 0.5, 0.31, 0.31, 0.07), 0.030);
+        let al = seg_dist(u, v, 0.37, 0.68, 0.50, 0.32) - 0.032;
+        let ar = seg_dist(u, v, 0.50, 0.32, 0.63, 0.68) - 0.032;
+        let ab = seg_dist(u, v, 0.42, 0.56, 0.58, 0.56) - 0.028;
+        frame.min(al).min(ar).min(ab)
+    })
+}
+
+fn draw_signature(size: u32) -> Vec<u8> {
+    bake(size, |u, v| {
+        let line = seg_dist(u, v, 0.18, 0.72, 0.82, 0.72) - 0.026;
+        let s1 = seg_dist(u, v, 0.20, 0.60, 0.34, 0.30) - 0.032;
+        let s2 = seg_dist(u, v, 0.34, 0.30, 0.46, 0.58) - 0.032;
+        let s3 = seg_dist(u, v, 0.46, 0.58, 0.60, 0.38) - 0.030;
+        let s4 = seg_dist(u, v, 0.60, 0.38, 0.78, 0.54) - 0.028;
+        line.min(s1).min(s2).min(s3).min(s4)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +287,10 @@ mod tests {
             NoteGlyph::ChevronRight,
             NoteGlyph::Check,
             NoteGlyph::Cross,
+            NoteGlyph::Lasso,
+            NoteGlyph::Shapes,
+            NoteGlyph::TextBox,
+            NoteGlyph::Signature,
         ] {
             for size in [14, 18, 28] {
                 let m = mask(glyph, size);

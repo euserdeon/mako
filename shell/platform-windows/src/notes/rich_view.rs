@@ -9,9 +9,9 @@ use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
 use mako_ui::tokens::ThemeTokens;
 use notes_core::{
-    AttachmentDisplaySize, AttachmentKind, BlockKind, DocPos, DocSelection, HighlightColor,
-    LinkTarget, MathLineResult, MathMode, NoteDoc, NoteId, ParagraphKind, Span, TextAlign,
-    TextStyle, detect_urls, extract_tags,
+    AttachmentDisplaySize, AttachmentKind, BlockKind, DocPos, DocSelection, DrawingShape,
+    HighlightColor, LinkTarget, MathLineResult, MathMode, NoteDoc, NoteId, ParagraphKind, Span,
+    Stroke, StrokeId, TextAlign, TextStyle, detect_urls, extract_tags,
 };
 use shell_core::IconBitmap;
 
@@ -508,6 +508,15 @@ pub(super) fn link_at(layout: &DocLayout, x: f32, y: f32) -> Option<LinkTarget> 
     None
 }
 
+/// Optional live overlay state drawn over the active Markup canvas.
+pub(super) struct DrawingOverlayCtx<'a> {
+    pub active_block_idx: Option<usize>,
+    pub active_stroke: Option<&'a Stroke>,
+    pub active_shape: Option<&'a DrawingShape>,
+    pub lasso_poly: &'a [(f32, f32)],
+    pub selected_ids: &'a [StrokeId],
+}
+
 /// Renders the note document inside `viewport`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_doc<'n>(
@@ -526,6 +535,8 @@ pub(super) fn draw_doc<'n>(
     math_mode: MathMode,
     math_results: &[MathLineResult],
     thumbs: &std::collections::HashMap<String, Option<IconBitmap>>,
+    drawing_bitmaps: &std::collections::HashMap<u64, IconBitmap>,
+    drawing_overlay: DrawingOverlayCtx<'_>,
     note_title_fn: &dyn Fn(NoteId) -> Option<&'n str>,
     palette: NotesPalette,
     tokens: &ThemeTokens,
@@ -669,6 +680,42 @@ pub(super) fn draw_doc<'n>(
                         tokens.muted,
                     );
                 }
+            }
+            BlockKind::Drawing(d) => {
+                let card_r = (12.0 * s).round();
+                let card = RectF::new(
+                    draw_rect.x,
+                    top + (4.0 * s).round(),
+                    draw_rect.width,
+                    (draw_rect.height - (8.0 * s).round()).max(80.0),
+                );
+                let is_active = drawing_overlay.active_block_idx == Some(bv.block_idx);
+                let bg = if tokens.dark { 0xFF_232327 } else { 0xFF_FCFBF9 };
+                sub.fill_rounded_rect(card, card_r, bg);
+                if let Some(bmp) = drawing_bitmaps.get(&block.id) {
+                    sub.blit_bitmap_rounded(bmp, card, card_r, 1.0);
+                }
+                super::drawing_canvas::draw_drawing_overlay(
+                    &mut sub,
+                    text,
+                    d,
+                    card,
+                    is_active.then_some(drawing_overlay.active_stroke).flatten(),
+                    is_active.then_some(drawing_overlay.active_shape).flatten(),
+                    if is_active { drawing_overlay.lasso_poly } else { &[] },
+                    if is_active { drawing_overlay.selected_ids } else { &[] },
+                    palette,
+                    tokens.dark,
+                    s,
+                );
+                let border_col = if is_active {
+                    palette.accent
+                } else if tokens.dark {
+                    0x2A_FFFFFF
+                } else {
+                    0x1A_000000
+                };
+                sub.stroke_rounded_rect_specular(card, card_r, border_col, border_col);
             }
             BlockKind::Table(tbl) => {
                 if let Some(ref tv) = bv.table {
