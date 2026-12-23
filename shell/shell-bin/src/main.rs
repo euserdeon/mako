@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
 mod windows_app {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
@@ -51,7 +51,8 @@ mod windows_app {
         ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
-        DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
+        DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, FocusReturn,
+        GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MediaWatcher, MissionAction,
         MissionControlService, MissionRequest, MonitorEntry, PanelOutcome,
         SingleInstanceGuard, ShortcutConfig, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
@@ -75,6 +76,7 @@ mod windows_app {
         spawn_notify_settings, spawn_open_activity, spawn_open_or_launch_finder,
         spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
+        spawn_show_in_finder_or_explorer,
         system_prefers_24h_clock, system_ui_language,
         wait_answering_messages, windows_apps_use_dark_theme,
     };
@@ -100,7 +102,7 @@ mod windows_app {
         ActivityMessage, DockMessage, FinderMessage, IpcThemeMode, SettingsMessage,
         default_pipe_name, send_dock_message,
     };
-    use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
+    use shell_ports::{AppBarHost, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{
         DOCK_SHADOW_PAD_BOTTOM, DockDragOutcome, DockRenderScene, DockUiState, HitResult,
@@ -2556,23 +2558,21 @@ mod windows_app {
         }
 
         fn open_finder_at(&self, path: PathBuf) {
+            self.show_in_finder(DockMessage::OpenAt { path: path.clone() }, &path);
+        }
+
+        fn user_home() -> PathBuf {
+            std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from(r"C:\"), PathBuf::from)
+        }
+
+        /// Has an open Finder show something, or starts one at `folder`: from another thread, as
+        /// the Finder is waited for.
+        fn show_in_finder(&self, message: DockMessage, folder: &Path) {
             let ipc_mode = if self.theme.mode.is_dark() {
                 IpcThemeMode::Dark
             } else {
                 IpcThemeMode::Light
             };
-            if send_dock_message(
-                &default_pipe_name(),
-                &DockMessage::OpenAt { path: path.clone() },
-            )
-            .is_ok()
-            {
-                let _ = send_dock_message(
-                    &default_pipe_name(),
-                    &DockMessage::ThemeChanged { mode: ipc_mode },
-                );
-                return;
-            }
             let resolved = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join("mako-finder.exe")))
@@ -2585,9 +2585,17 @@ mod windows_app {
                 } else {
                     "--light".to_string()
                 },
-                path.to_string_lossy().into_owned(),
+                folder.to_string_lossy().into_owned(),
             ];
-            let _ = self.tracker.launch(&resolved, &args);
+            spawn_open_or_launch_finder(
+                message,
+                ipc_mode,
+                resolved,
+                args,
+                DockLaunchTrace::begin(),
+                None,
+                FocusReturn::default(),
+            );
         }
 
         fn apply_top_bar_effect(&mut self, effect: TopBarEffect, window: &mut LayeredDockWindow) {
@@ -2616,12 +2624,16 @@ mod windows_app {
                 TopBarEffect::OpenFinderAt(path) => {
                     self.open_folder_preferred(path);
                 }
+                TopBarEffect::ShowInFinder(message) => {
+                    if self.appearance.defaults.finder_for_mako_folders {
+                        self.show_in_finder(*message, &Self::user_home());
+                    } else {
+                        spawn_show_in_finder_or_explorer(*message, Self::user_home());
+                    }
+                }
                 TopBarEffect::LaunchTarget(target) => {
                     if target.eq_ignore_ascii_case("mako-finder.exe") {
-                        let home = std::env::var_os("USERPROFILE")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| PathBuf::from(r"C:\"));
-                        self.open_finder_at(home);
+                        self.open_finder_at(Self::user_home());
                     } else if let Some(win) = self.window_of_target(&target) {
                         self.bring_forward(win);
                     } else {
@@ -3482,7 +3494,7 @@ mod windows_app {
                 .find(|it| Self::is_finder(it))
                 .and_then(|it| it.primary_window());
             spawn_open_or_launch_finder(
-                initial_dir,
+                DockMessage::OpenAt { path: initial_dir },
                 ipc_mode,
                 resolved,
                 args,
@@ -4672,7 +4684,7 @@ mod windows_app {
                                 "mako-finder.exe".to_string()
                             };
                             spawn_open_or_launch_finder(
-                                initial_dir,
+                                DockMessage::OpenAt { path: initial_dir },
                                 ipc_mode,
                                 resolved,
                                 args,

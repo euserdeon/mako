@@ -16,10 +16,7 @@ use shell_core::{
     should_show_in_dock, ui_strings,
 };
 use shell_core::i18n::settings_strings;
-use shell_ipc::{
-    ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name,
-    send_dock_message,
-};
+use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -57,7 +54,9 @@ use crate::system_status::{
     restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
-use crate::tracker::{Front, app_to_return_to, spawn_open_activity, spawn_open_calendar};
+use crate::tracker::{
+    Front, app_to_return_to, spawn_open_activity, spawn_open_calendar, spawn_tell_finder,
+};
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
 /// on a monitor's top menu bar during seamless horizontal menu scrubbing.
@@ -218,6 +217,8 @@ pub enum TopBarEffect {
     /// Open Mako's Settings app directly on a specific sidebar page.
     OpenSettingsPage(SettingsPage),
     OpenFinderAt(PathBuf),
+    /// Have an open Finder show one of its own places, or else open the user's folder.
+    ShowInFinder(Box<DockMessage>),
     LaunchTarget(String),
     /// A window picked by itself: it comes forward as from the Dock.
     FocusWindow(WindowId),
@@ -1488,19 +1489,10 @@ fn user_folder(sub: Option<&str>) -> PathBuf {
     }
 }
 
-fn send_finder_ipc_or_launch(msg: DockMessage, theme: &DockTheme) -> TopBarEffect {
-    let pipe = default_pipe_name();
-    if send_dock_message(&pipe, &msg).is_ok() {
-        return TopBarEffect::None;
-    }
-    match msg {
-        DockMessage::OpenAt { path } => TopBarEffect::OpenFinderAt(path),
-        DockMessage::OpenThisPc | DockMessage::OpenRecents | DockMessage::FocusWindow => {
-            let _ = theme;
-            TopBarEffect::OpenFinderAt(user_folder(None))
-        }
-        _ => TopBarEffect::None,
-    }
+/// Of what only an open Finder can do. It is told from another thread: this one is the bar's.
+fn tell_finder(message: DockMessage) -> TopBarEffect {
+    spawn_tell_finder(message);
+    TopBarEffect::None
 }
 
 fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffect {
@@ -1666,7 +1658,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         }
         CMD_FILE_NEW_FOLDER => {
             if is_finder {
-                send_finder_ipc_or_launch(DockMessage::NewFolder, ctx.theme)
+                tell_finder(DockMessage::NewFolder)
             } else {
                 send_shortcut_to_window(target_hwnd, VK_N.0, true, true, false);
                 TopBarEffect::None
@@ -1728,28 +1720,13 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         CMD_EDIT_EMOJI => TopBarEffect::Emojis,
 
         // --- View Menu ---
-        CMD_VIEW_ICONS => send_finder_ipc_or_launch(
-            DockMessage::SetViewMode {
-                mode: "icons".to_string(),
-            },
-            ctx.theme,
-        ),
-        CMD_VIEW_LIST => send_finder_ipc_or_launch(
-            DockMessage::SetViewMode {
-                mode: "list".to_string(),
-            },
-            ctx.theme,
-        ),
-        CMD_VIEW_COLUMNS => send_finder_ipc_or_launch(
-            DockMessage::SetViewMode {
-                mode: "columns".to_string(),
-            },
-            ctx.theme,
-        ),
-        CMD_VIEW_HIDDEN => send_finder_ipc_or_launch(DockMessage::ToggleHiddenFiles, ctx.theme),
+        CMD_VIEW_ICONS => tell_finder(DockMessage::SetViewMode { mode: "icons".to_string() }),
+        CMD_VIEW_LIST => tell_finder(DockMessage::SetViewMode { mode: "list".to_string() }),
+        CMD_VIEW_COLUMNS => tell_finder(DockMessage::SetViewMode { mode: "columns".to_string() }),
+        CMD_VIEW_HIDDEN => tell_finder(DockMessage::ToggleHiddenFiles),
         CMD_VIEW_REFRESH => {
             if is_finder {
-                send_finder_ipc_or_launch(DockMessage::Refresh, ctx.theme)
+                tell_finder(DockMessage::Refresh)
             } else {
                 send_shortcut_to_window(target_hwnd, VK_F5.0, false, false, false);
                 TopBarEffect::None
@@ -1773,14 +1750,14 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         }
 
         // --- Go Menu ---
-        CMD_GO_RECENTS => send_finder_ipc_or_launch(DockMessage::OpenRecents, ctx.theme),
+        CMD_GO_RECENTS => TopBarEffect::ShowInFinder(Box::new(DockMessage::OpenRecents)),
         CMD_GO_HOME => TopBarEffect::OpenFinderAt(user_folder(None)),
         CMD_GO_DESKTOP => TopBarEffect::OpenFinderAt(user_folder(Some("Desktop"))),
         CMD_GO_DOCUMENTS => TopBarEffect::OpenFinderAt(user_folder(Some("Documents"))),
         CMD_GO_DOWNLOADS => TopBarEffect::OpenFinderAt(user_folder(Some("Downloads"))),
         CMD_GO_PICTURES => TopBarEffect::OpenFinderAt(user_folder(Some("Pictures"))),
         CMD_GO_MUSIC => TopBarEffect::OpenFinderAt(user_folder(Some("Music"))),
-        CMD_GO_THIS_PC => send_finder_ipc_or_launch(DockMessage::OpenThisPc, ctx.theme),
+        CMD_GO_THIS_PC => TopBarEffect::ShowInFinder(Box::new(DockMessage::OpenThisPc)),
         CMD_GO_TERMINAL => {
             open_shell_target("wt.exe");
             TopBarEffect::None

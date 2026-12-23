@@ -10,12 +10,12 @@ use shell_core::{Appearance, Language, SettingsPage, WindowId, WindowInfo, norma
 use shell_ipc::{
     ActivityMessage, CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
     default_activity_pipe_name, default_calendar_pipe_name, default_pipe_name,
-    default_settings_pipe_name, send_activity_message, send_calendar_message, send_dock_message,
-    send_settings_message,
+    default_settings_pipe_name, once_it_listens, send_activity_message, send_calendar_message,
+    send_dock_message, send_settings_message,
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_BUSY, HANDLE, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
@@ -254,10 +254,33 @@ pub fn spawn_launch_app(
     }
 }
 
-/// Runs the Finder click sequence (focus the open window, `OpenAt` + `ThemeChanged` over IPC, or
+/// Tells an open Finder something from the menu bar. With none open there is nobody to tell.
+pub fn spawn_tell_finder(message: DockMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-finder".into())
+        .spawn(move || {
+            let _ = send_dock_message(&default_pipe_name(), &message);
+        });
+}
+
+/// Has an open Finder show something, or else opens `folder` in Explorer, for those who would
+/// rather have it than a Finder started.
+pub fn spawn_show_in_finder_or_explorer(message: DockMessage, folder: PathBuf) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-finder".into())
+        .spawn(move || {
+            if send_dock_message(&default_pipe_name(), &message).is_err() {
+                crate::default_apps::open_folder_in_explorer(&folder);
+            }
+        });
+}
+
+/// Runs the Finder click sequence (focus the open window, `message` + `ThemeChanged` over IPC, or
 /// launch `mako-finder.exe`) on a detached worker thread with zero UI-thread stall.
 pub fn spawn_open_or_launch_finder(
-    initial_dir: PathBuf,
+    message: DockMessage,
     ipc_mode: IpcThemeMode,
     resolved_exec: String,
     args: Vec<String>,
@@ -273,8 +296,8 @@ pub fn spawn_open_or_launch_finder(
                 activate_window(existing, Some(trace));
             }
             let pipe = default_pipe_name();
-            let open = send_dock_message(&pipe, &DockMessage::OpenAt { path: initial_dir });
-            trace.record(format_args!("Finder IPC OpenAt result={open:?}"));
+            let open = send_dock_message(&pipe, &message);
+            trace.record(format_args!("Finder IPC open result={open:?}"));
             if open.is_ok() {
                 let theme = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode: ipc_mode });
                 trace.record(format_args!("Finder IPC ThemeChanged result={theme:?}"));
@@ -294,6 +317,9 @@ pub fn spawn_open_or_launch_finder(
         focus_return.restore();
     }
 }
+
+/// How long an app that was just started has to listen on its pipe.
+const STARTS_WITHIN: Duration = Duration::from_secs(3);
 
 /// Opens Mako Settings from the Dock menu: brings the running instance forward over its pipe,
 /// or launches `mako-settings.exe` from the Dock's own folder. Runs on a detached worker.
@@ -328,14 +354,8 @@ fn spawn_open_settings_message(message: SettingsMessage) {
             if message == SettingsMessage::Focus {
                 return;
             }
-            // A freshly launched Settings opens on Appearance: tell it which page to show once
-            // its named pipe is listening.
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(50));
-                if send_settings_message(&pipe, &message).is_ok() {
-                    return;
-                }
-            }
+            // A freshly launched Settings opens on Appearance: tell it which page to show.
+            let _ = once_it_listens(STARTS_WITHIN, || send_settings_message(&pipe, &message));
         });
 }
 
@@ -385,13 +405,8 @@ pub fn spawn_open_calendar(message: CalendarMessage) {
             if message == CalendarMessage::Focus {
                 return;
             }
-            // A new instance opens on today: tell it what to show once its pipe is up.
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                if send_calendar_message(&pipe, &message).is_ok() {
-                    return;
-                }
-            }
+            // A new instance opens on today: tell it what to show.
+            let _ = once_it_listens(STARTS_WITHIN, || send_calendar_message(&pipe, &message));
         });
 }
 
@@ -420,17 +435,7 @@ pub fn spawn_notify_finder_language(language: Language) {
                 return;
             };
             let message = DockMessage::LanguageChanged { language };
-            // The pipe is busy while Finder reads another message: try again shortly.
-            for _ in 0..8 {
-                match send_dock_message(&default_pipe_name(), &message) {
-                    Err(IpcError::Io { source, .. })
-                        if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
-                    {
-                        std::thread::sleep(Duration::from_millis(12));
-                    }
-                    _ => return,
-                }
-            }
+            let _ = send_dock_message(&default_pipe_name(), &message);
         });
 }
 
@@ -457,12 +462,7 @@ pub fn spawn_open_activity(message: ActivityMessage) {
             if message == ActivityMessage::Focus {
                 return;
             }
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(50));
-                if send_activity_message(&pipe, &message).is_ok() {
-                    return;
-                }
-            }
+            let _ = once_it_listens(STARTS_WITHIN, || send_activity_message(&pipe, &message));
         });
 }
 
@@ -571,17 +571,7 @@ fn tell_appearance(
                 let Some(appearance) = note().take() else {
                     return;
                 };
-                // The pipe is busy while another message is being read: try again shortly.
-                for _ in 0..8 {
-                    match send(appearance) {
-                        Err(IpcError::Io { source, .. })
-                            if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
-                        {
-                            std::thread::sleep(Duration::from_millis(12));
-                        }
-                        _ => break,
-                    }
-                }
+                let _ = send(appearance);
             }
         });
     if worker.is_err() {

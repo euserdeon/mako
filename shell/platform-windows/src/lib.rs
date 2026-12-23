@@ -357,6 +357,7 @@ pub use tracker::{
     spawn_notify_finder_language, spawn_notify_notes, spawn_notify_settings, spawn_open_activity,
     spawn_open_calendar, spawn_tell_settings,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
+    spawn_show_in_finder_or_explorer,
 };
 #[cfg(windows)]
 pub use wallpaper::{
