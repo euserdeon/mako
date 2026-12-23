@@ -1079,6 +1079,9 @@ impl AppWindowHandler for SonariApp {
             AppWindowEvent::Minimized => {
                 self.minimized = true;
                 self.web.set_bounds(self.layout.page_bounds(), self.scale, false);
+                // Release the CPU framebuffer while minimized; reallocated cleanly on restore.
+                self.frame = Vec::new();
+                self.damage.mark(Damage::Full);
             }
             AppWindowEvent::Resized {
                 width,

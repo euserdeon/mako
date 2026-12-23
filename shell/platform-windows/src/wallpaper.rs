@@ -1173,13 +1173,23 @@ fn forget_pictures_later() {
 
 /// The glass, the animations and the bar of every display want the same picture as Mako starts. A
 /// large one takes seconds and hundreds of megabytes: one decodes it, the others wait for it.
-fn decode_once(spec: &WallpaperSpec, bg_bgra: u32) -> Result<DecodedWallpaper, WallpaperDecodeError> {
+fn decode_once(
+    spec: &WallpaperSpec,
+    bg_bgra: u32,
+    keep_in_cache: bool,
+) -> Result<DecodedWallpaper, WallpaperDecodeError> {
     let wanted = spec.fingerprint.picture();
     let mut pictures = pictures();
     // Without its date and size a file may have changed under the same name.
     let known = wanted.file_meta.is_some();
     if known && let Some(picture) = pictures.find(&wanted, Instant::now()) {
         return Ok(picture);
+    }
+    if !keep_in_cache {
+        drop(pictures);
+        return explorers_copy(&spec.fingerprint)
+            .and_then(|copy| decode_image_file_bgra(copy.to_str()?, spec, bg_bgra).ok())
+            .map_or_else(|| decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra), Ok);
     }
     let picture = explorers_copy(&spec.fingerprint)
         .and_then(|copy| decode_image_file_bgra(copy.to_str()?, spec, bg_bgra).ok())
@@ -1204,6 +1214,23 @@ pub(crate) fn decode_monitor_wallpaper_bgra(
     spec: &WallpaperSpec,
     allow_transcoded_fallback: bool,
 ) -> Result<DecodedWallpaper, WallpaperDecodeError> {
+    decode_monitor_wallpaper_bgra_with_cache(spec, allow_transcoded_fallback, true)
+}
+
+/// Like [`decode_monitor_wallpaper_bgra`], but does not retain a full-monitor clone in the
+/// 30-second shared `PICTURES` cache — used by compact per-app [`crate::WallpaperProbe`] workers.
+pub(crate) fn decode_monitor_wallpaper_bgra_uncached(
+    spec: &WallpaperSpec,
+    allow_transcoded_fallback: bool,
+) -> Result<DecodedWallpaper, WallpaperDecodeError> {
+    decode_monitor_wallpaper_bgra_with_cache(spec, allow_transcoded_fallback, false)
+}
+
+fn decode_monitor_wallpaper_bgra_with_cache(
+    spec: &WallpaperSpec,
+    allow_transcoded_fallback: bool,
+    keep_in_cache: bool,
+) -> Result<DecodedWallpaper, WallpaperDecodeError> {
     let bg_bgra = colorref_to_opaque_bgra(spec.fingerprint.bg_colorref);
     if spec.fingerprint.path.is_empty() {
         return Ok(DecodedWallpaper {
@@ -1213,7 +1240,7 @@ pub(crate) fn decode_monitor_wallpaper_bgra(
         });
     }
 
-    match decode_once(spec, bg_bgra) {
+    match decode_once(spec, bg_bgra, keep_in_cache) {
         Ok(img) => Ok(img),
         Err(WallpaperDecodeError::TransientIo(msg)) => Err(WallpaperDecodeError::TransientIo(msg)),
         Err(WallpaperDecodeError::Permanent(err)) => {
@@ -1269,10 +1296,9 @@ impl Win32WallpaperBackdrop {
             pixels_xrgb: Vec::new(),
         }
     }
-}
 
-impl Win32WallpaperBackdrop {
     /// The wallpaper at (`x`, `y`) of the screen, or the nearest there is of it.
+    #[cfg(test)]
     pub(crate) fn pixel(&self, x: i32, y: i32) -> Option<u32> {
         if self.width == 0 || self.height == 0 {
             return None;

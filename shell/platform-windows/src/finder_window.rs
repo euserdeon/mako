@@ -187,7 +187,7 @@ struct PendingFinderMenu {
     dpi_scale: f32,
     spec: FinderMenuSpec,
     dcomp_ctx: Option<Arc<DCompContext>>,
-    capture: Option<CaptureSource>,
+    capture: Option<MenuCapture>,
 }
 
 /// What the menus' glass sees what is behind through, started once for the process
@@ -226,13 +226,22 @@ pub(crate) fn wait_for_menu_capture(capture: &MenuCapture) -> Option<CaptureSour
     capture.get().cloned().flatten()
 }
 
+/// Refreshes the cached desktop wallpaper on an already-started menu capture without starting one.
+pub(crate) fn refresh_menu_capture_wallpaper(capture: &MenuCapture) {
+    if let Some(Some(source)) = capture.get() {
+        source.request_wallpaper_refresh();
+    }
+}
+
 #[derive(Default)]
 struct PendingFinderOps {
     pending_context_menu: Option<PendingFinderMenu>,
     context_menu_open: bool,
     pending_external_drag: Option<(Vec<PathBuf>, bool)>,
     completed_menu_result: Option<Option<FinderMenuAction>>,
-    menu_capture: MenuCapture,
+    /// Started lazily on first context menu open so apps do not spin up a DWM capture session
+    /// or compile menu shaders until a menu is actually opened.
+    menu_capture: Option<MenuCapture>,
 }
 
 /// Mutable view of `MakoAppWindow` + Finder modal queues passed into `FinderWindowHandler`.
@@ -283,7 +292,13 @@ impl FinderWindowCtx<'_> {
         } else {
             AnchorPlacement::Cursor
         };
-        let capture = self.ops.borrow().menu_capture.get().cloned().flatten();
+        let capture = {
+            let mut ops = self.ops.borrow_mut();
+            if ops.menu_capture.is_none() {
+                ops.menu_capture = dcomp_ctx.as_deref().map(start_menu_capture);
+            }
+            ops.menu_capture.clone()
+        };
         self.ops.borrow_mut().pending_context_menu = Some(PendingFinderMenu {
             anchor,
             monitor_rect,
@@ -331,16 +346,10 @@ impl FinderWindow {
             auto_capture_on_lbutton: true,
             capabilities: WindowCapabilities::STANDARD,
         };
-        let mut app = MakoAppWindow::create(&cfg)?;
-        let menu_capture = app
-            .ensure_dcomp_ctx()
-            .map_or_else(MenuCapture::default, |ctx| start_menu_capture(&ctx));
+        let app = MakoAppWindow::create(&cfg)?;
         Ok(Self {
             app,
-            ops: Rc::new(RefCell::new(PendingFinderOps {
-                menu_capture,
-                ..PendingFinderOps::default()
-            })),
+            ops: Rc::new(RefCell::new(PendingFinderOps::default())),
         })
     }
 
@@ -385,9 +394,9 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
         if matches!(event, AppWindowEvent::WallpaperChanged)
-            && let Some(dcomp) = window.ensure_dcomp_ctx()
+            && let Some(capture) = self.ops.borrow().menu_capture.as_ref()
         {
-            self.ops.borrow_mut().menu_capture = start_menu_capture(&dcomp);
+            refresh_menu_capture_wallpaper(capture);
         }
         let mut ctx = FinderWindowCtx {
             app: window,
@@ -456,6 +465,7 @@ impl PendingFinderMenu {
             dcomp_ctx,
             capture,
         } = self;
+        let capture = capture.as_ref().and_then(wait_for_menu_capture);
 
         const ID_OPEN: u32 = 101;
         const ID_QUICKLOOK: u32 = 102;

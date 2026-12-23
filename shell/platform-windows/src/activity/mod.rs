@@ -54,7 +54,9 @@ use crate::app_window::{
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::ActivityIpcServer;
-use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
+use crate::finder_window::{
+    MenuCapture, refresh_menu_capture_wallpaper, start_menu_capture, wait_for_menu_capture,
+};
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::settings::dock_config_path;
 use crate::system_ui_language;
@@ -203,9 +205,6 @@ pub fn run_activity_app() -> Result<(), PortError> {
             window.wake_handle(),
         );
         app.sampler = Some(sampler);
-        if app.menu_capture.is_none() {
-            app.menu_capture = window.ensure_dcomp_ctx().map(|ctx| start_menu_capture(&ctx));
-        }
 
         let opening = !window.is_visible();
         if !opening {
@@ -2003,6 +2002,9 @@ impl AppWindowHandler for ActivityApp {
                         sampler.set_paused(true);
                     }
                 }
+                // Release the CPU framebuffer while minimized; reallocated on restore.
+                self.frame = Vec::new();
+                self.mark_full();
             }
             AppWindowEvent::Resized {
                 width,
@@ -2225,9 +2227,12 @@ impl AppWindowHandler for ActivityApp {
                 window.request_close();
                 return;
             }
-            AppWindowEvent::WallpaperChanged
-            | AppWindowEvent::ExternalDrop(_)
-            | AppWindowEvent::KeyUp { .. } => {}
+            AppWindowEvent::WallpaperChanged => {
+                if let Some(ref capture) = self.menu_capture {
+                    refresh_menu_capture_wallpaper(capture);
+                }
+            }
+            AppWindowEvent::ExternalDrop(_) | AppWindowEvent::KeyUp { .. } => {}
         }
         window.set_animating(self.needs_frame());
     }
@@ -2253,6 +2258,9 @@ impl AppWindowHandler for ActivityApp {
         let scale = self.scale;
         let dcomp_ctx = window.ensure_dcomp_ctx();
         let completed = Rc::clone(&self.completed_menu_action);
+        if self.menu_capture.is_none() {
+            self.menu_capture = dcomp_ctx.as_deref().map(start_menu_capture);
+        }
         let capture = self.menu_capture.clone();
         Some(Box::new(move || {
             // The system's blur only if the Dock's glass is not there by now.
