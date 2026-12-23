@@ -95,7 +95,8 @@ pub(super) fn open(path: &Path) {
 }
 
 /// Opens a folder in Mako's Finder when `use_finder` is enabled, otherwise directly in Windows
-/// File Explorer (and falls back to Explorer if `mako-finder.exe` cannot be launched).
+/// File Explorer (and falls back to Explorer if `mako-finder.exe` cannot be launched). It waits for
+/// the Finder: not for the thread of a window, unless that window goes with it.
 pub(super) fn open_folder(path: &Path, use_finder: bool) {
     if !use_finder {
         crate::default_apps::open_folder_in_explorer(path);

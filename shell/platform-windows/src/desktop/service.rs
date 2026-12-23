@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shell_core::Appearance;
-use shell_ipc::{DesktopMessage, default_desktop_pipe_name, send_desktop_message};
+use shell_ipc::{DesktopMessage, default_desktop_pipe_name, once_it_listens, send_desktop_message};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How often a desktop that fails is started again: after that, Explorer keeps its own.
@@ -18,6 +18,8 @@ const MOST_STARTS: usize = 4;
 const STARTS_WITHIN: Duration = Duration::from_secs(60);
 /// How long one that was told to go has for it.
 const GOES_WITHIN: Duration = Duration::from_millis(1500);
+/// How long a desktop that is starting has to listen on its pipe.
+const LISTENS_WITHIN: Duration = Duration::from_secs(2);
 
 enum Order {
     Show(Box<Appearance>),
@@ -184,12 +186,8 @@ fn wait_gone(inbox: &Receiver<Order>) {
 
 /// A desktop that is only just starting does not listen yet, and is given a moment.
 fn tell(message: &DesktopMessage) {
-    for _ in 0..40 {
-        if send_desktop_message(&default_desktop_pipe_name(), message).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let pipe = default_desktop_pipe_name();
+    let _ = once_it_listens(LISTENS_WITHIN, || send_desktop_message(&pipe, message));
 }
 
 /// Starts the desktop, and gives what waits until it is gone.
