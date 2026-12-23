@@ -1019,6 +1019,15 @@ catalog! {
         audio_mic_unavailable,
         audio_recording_title,
         audio_transcript_unavailable,
+        // Security, Export/Import & Window
+        action_lock_note,
+        action_unlock_note,
+        action_export,
+        action_import,
+        lock_create_password,
+        lock_hint_placeholder,
+        lock_set_password_btn,
+        lock_unlock_btn,
         // Dialog buttons
         cancel,
         save,
