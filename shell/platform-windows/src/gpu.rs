@@ -22,14 +22,18 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device4, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Predicate,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIDevice1,
+    IDXGIFactory1,
 };
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Interface, Result};
 
 use crate::dock_glass::Program;
+use crate::elevation::Owned;
 
 /// Which adapter one is, for as long as Windows runs.
 type AdapterId = (u32, i32);
@@ -57,6 +61,13 @@ unsafe impl Sync for Device {}
 pub(crate) struct Gpu(Arc<Device>);
 
 static SHARED: Mutex<Vec<(AdapterId, Weak<Device>)>> = Mutex::new(Vec::new());
+
+/// How often the graphics card is looked for once it was lost.
+const LOOKS_EVERY: Duration = Duration::from_millis(500);
+/// How many looks in a row are to find the same one: it comes and goes while its driver is installed.
+const STEADY_AFTER: u32 = 6;
+/// After so many looks it is not coming back, and there is only what there is.
+const MOST_LOOKS: u32 = 240;
 
 /// A turn waited for, or kept, as long as this is written down: whoever waited stood still.
 const SLOW_TURN: Duration = Duration::from_millis(40);
@@ -184,6 +195,43 @@ impl Gpu {
         unsafe { self.0.device.GetDeviceRemovedReason() }.is_ok()
     }
 
+    /// Calls `then` once the driver took this device away, as it does with all of them when it is
+    /// updated or reset, and there is a graphics card to draw with again. It is told how long the
+    /// device lasted from now. Windows says when: until then a thread sleeps, at no cost.
+    pub(crate) fn when_lost(&self, then: impl FnOnce(Duration) + Send + 'static) {
+        let (gpu, from) = (self.clone(), Instant::now());
+        let watch = move || {
+            let lost = match told_when_lost(gpu.device()) {
+                Ok(lost) => lost,
+                Err(err) => return crate::shell_diag(&format!("gpu: not told when it is lost: {err}")),
+            };
+            drop(gpu);
+            // SAFETY: The event is this thread's own.
+            unsafe { WaitForSingleObject(lost.0, INFINITE) };
+            let lasted = from.elapsed();
+            crate::shell_diag(&format!("gpu: lost after {} s", lasted.as_secs()));
+            let mut card: Option<Gpu> = None;
+            let there = || {
+                let same = card.as_ref().is_some_and(Gpu::works);
+                if !same {
+                    card = real_card();
+                }
+                same
+            };
+            let back = steady(there, || std::thread::sleep(LOOKS_EVERY));
+            crate::shell_diag(&format!(
+                "gpu: {} after {} ms",
+                if back { "back" } else { "not back" },
+                (from.elapsed() - lasted).as_millis()
+            ));
+            then(lasted);
+        };
+        let _ = std::thread::Builder::new()
+            .name("mako-gpu-lost".into())
+            .stack_size(256 * 1024)
+            .spawn(watch);
+    }
+
     pub(crate) fn adapter(&self) -> Result<IDXGIAdapter> {
         // SAFETY: Plain query of a live device.
         unsafe { self.0.device.cast::<IDXGIDevice>()?.GetAdapter() }
@@ -227,6 +275,38 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// An event Windows signals once `device` is lost, or at once when it is already.
+fn told_when_lost(device: &ID3D11Device) -> Result<Owned> {
+    // SAFETY: An event of our own, closed with what is returned.
+    let lost = Owned(unsafe { CreateEventW(None, true, false, None) }?);
+    // SAFETY: A live event and a live device.
+    unsafe { device.cast::<ID3D11Device4>()?.RegisterDeviceRemovedEvent(lost.0) }?;
+    Ok(lost)
+}
+
+/// Whether `there` came to say yes `STEADY_AFTER` times in a row, with a `rest` before each look.
+fn steady(mut there: impl FnMut() -> bool, mut rest: impl FnMut()) -> bool {
+    let mut in_a_row = 0;
+    (0..MOST_LOOKS).any(|_| {
+        rest();
+        in_a_row = if there() { in_a_row + 1 } else { 0 };
+        in_a_row == STEADY_AFTER
+    })
+}
+
+/// A device on a graphics card, not on what Windows draws with while there is none.
+fn real_card() -> Option<Gpu> {
+    // SAFETY: A factory of our own: one made before does not see the adapters that came since.
+    let all: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    // SAFETY: As above.
+    (0..).map_while(|at| unsafe { all.EnumAdapters1(at) }.ok()).find_map(|adapter| {
+        // SAFETY: Reads the description of a live adapter.
+        let about = unsafe { adapter.GetDesc1() }.ok()?;
+        let real = about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0;
+        Gpu::alone(Some(&adapter.cast().ok()?)).filter(|_| real)
+    })
+}
+
 /// The adapter a device is made on when none is named.
 fn first_adapter() -> Option<IDXGIAdapter> {
     // SAFETY: A factory of our own, asked for its first adapter.
@@ -244,6 +324,71 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    /// How many looks it took, or `None` when it gave up.
+    fn looks_until_steady(there: impl Fn(u32) -> bool) -> Option<u32> {
+        let (looks, rests) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let look = || {
+            looks.set(looks.get() + 1);
+            assert_eq!(looks.get(), rests.get(), "it rests before each look");
+            there(looks.get())
+        };
+        steady(look, || rests.set(rests.get() + 1)).then(|| looks.get())
+    }
+
+    #[test]
+    fn a_card_that_comes_and_goes_is_waited_for_until_it_stays() {
+        assert_eq!(looks_until_steady(|_| true), Some(STEADY_AFTER));
+        // Gone again on the tenth look, as a driver is installed in more than one step.
+        assert_eq!(looks_until_steady(|look| look > 7 && look != 10), Some(10 + STEADY_AFTER));
+        assert_eq!(looks_until_steady(|_| false), None, "not for ever");
+        assert_eq!(looks_until_steady(|look| look % STEADY_AFTER != 0), None);
+    }
+
+    /// A device drawn by the processor, lost in this process alone: no driver is touched.
+    #[test]
+    fn windows_tells_of_a_device_that_is_lost() {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::Graphics::Direct3D11on12::D3D11On12CreateDevice;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device5,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+
+        // SAFETY: Plain calls on objects of the test's own.
+        unsafe {
+            let all: IDXGIFactory4 = CreateDXGIFactory1().expect("a factory");
+            let Ok(processor) = all.EnumWarpAdapter::<IDXGIAdapter>() else {
+                return;
+            };
+            let mut under: Option<ID3D12Device5> = None;
+            if D3D12CreateDevice(&processor, D3D_FEATURE_LEVEL_11_0, &mut under).is_err() {
+                return;
+            }
+            let under = under.expect("a device");
+            let queue: ID3D12CommandQueue =
+                under.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            let mut device = None;
+            D3D11On12CreateDevice(
+                &under,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+                None,
+                Some(&[Some(queue.cast().expect("an object"))]),
+                0,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .expect("a device on it");
+            let device = device.expect("a device on it");
+            let lost = told_when_lost(&device).expect("told");
+            assert_eq!(WaitForSingleObject(lost.0, 20), WAIT_TIMEOUT, "nothing happened yet");
+            under.RemoveDevice();
+            assert_eq!(WaitForSingleObject(lost.0, 5000), WAIT_OBJECT_0);
+            let late = told_when_lost(&device).expect("told");
+            assert_eq!(WaitForSingleObject(late.0, 5000), WAIT_OBJECT_0, "gone before it was asked");
+        }
+    }
 
     #[test]
     fn everyone_shares_the_device_of_an_adapter_but_for_whoever_wants_one_alone() {

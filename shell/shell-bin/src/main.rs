@@ -19,7 +19,7 @@ mod windows_app {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -116,6 +116,12 @@ mod windows_app {
 
     /// Not as an administrator this once, whatever Settings say (`mako-ctl restart`).
     const WITHOUT_ADMIN: &str = "--without-admin";
+    /// It follows a Mako that lost the graphics card: once for each of them in a row.
+    const CARD_LOST: &str = "--card-lost";
+    /// A Mako that had the card for less time than this lost it soon.
+    const LOST_SOON: Duration = Duration::from_secs(10 * 60);
+    /// So many in a row that lost it soon are not followed by another one.
+    const MOST_LOSSES: usize = 3;
 
     struct CliOptions {
         probe_dwm_visual: bool,
@@ -691,6 +697,9 @@ mod windows_app {
         /// Answers `mako-ctl`, while that is on and the user said yes to an administrator.
         control: Option<ControlServer>,
         control_rx: Receiver<ControlRequest>,
+        /// The graphics card was lost and is back: how many Makos in a row lost it, or `None` when
+        /// that is too many for another one.
+        card_lost: Receiver<Option<usize>>,
         control_tx: Sender<ControlRequest>,
         /// What the other Docks ask, and the sender each new one gets.
         requests: Receiver<DockRequest>,
@@ -1683,6 +1692,22 @@ mod windows_app {
             main.tool_control = enabled;
             self.save_config();
             spawn_tell_settings(SettingsMessage::ToolControlChanged { enabled });
+        }
+
+        /// The graphics driver was updated or reset. The Docks, the bars, the island, `Alt+Tab` and
+        /// the window animations all drew with what went with it, so another Mako takes over.
+        fn start_over(&mut self, losses: Option<usize>, window: &mut LayeredDockWindow) {
+            if let Some(losses) = losses {
+                diag_log("the graphics card was lost: starting anew");
+                ANEW_LOSSES.store(losses, Ordering::Release);
+                // Nobody asked for it: only one that had an administrator's rights asks for them.
+                ANEW_WITHOUT_ADMIN.store(!is_elevated(), Ordering::Release);
+                START_ANEW.store(true, Ordering::Release);
+            } else {
+                // Better Windows' own taskbar than a Dock that is not seen.
+                diag_log("the graphics card was lost over and over: leaving");
+            }
+            self.shutdown_before_exit(window);
         }
 
         /// Does what `mako-ctl` asked (`shell_ipc::control`): no more than a click does.
@@ -5616,6 +5641,12 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IpcWake => {
+                    if let DockRole::Main(main) = &self.role
+                        && let Ok(losses) = main.card_lost.try_recv()
+                    {
+                        self.start_over(losses, window);
+                        return;
+                    }
                     // Before anything is drawn: whoever let go of `Alt` waits for the window.
                     let chosen: Vec<SwitcherAction> = match &self.role {
                         DockRole::Main(main) => main.switcher_actions.try_iter().collect(),
@@ -6291,12 +6322,27 @@ mod windows_app {
     static START_ANEW: AtomicBool = AtomicBool::new(false);
     /// That one is not to ask for an administrator's rights, this once.
     static ANEW_WITHOUT_ADMIN: AtomicBool = AtomicBool::new(false);
+    /// How many in a row lost the graphics card, up to this one.
+    static ANEW_LOSSES: AtomicUsize = AtomicUsize::new(0);
 
     /// What the Mako that follows one started with `args` starts with.
-    fn anew_args(args: impl Iterator<Item = String>, without_admin: bool) -> Vec<String> {
-        // It was for the one before.
-        let kept = args.filter(|arg| arg != WITHOUT_ADMIN);
-        kept.chain(without_admin.then(|| WITHOUT_ADMIN.to_string())).collect()
+    fn anew_args(
+        args: impl Iterator<Item = String>,
+        without_admin: bool,
+        losses: usize,
+    ) -> Vec<String> {
+        // Those were for the one before.
+        let kept = args.filter(|arg| arg != WITHOUT_ADMIN && arg != CARD_LOST);
+        kept.chain(without_admin.then(|| WITHOUT_ADMIN.to_string()))
+            .chain(std::iter::repeat_n(CARD_LOST.to_string(), losses))
+            .collect()
+    }
+
+    /// How many Makos in a row lost the graphics card, with this one, started with `args`, that had
+    /// it for `lasted`. `None`: another one would only lose it too.
+    fn losses_in_a_row(args: impl Iterator<Item = String>, lasted: Duration) -> Option<usize> {
+        let before = if lasted < LOST_SOON { args.filter(|arg| arg == CARD_LOST).count() } else { 0 };
+        (before < MOST_LOSSES).then_some(before + 1)
     }
 
     pub fn run() -> anyhow::Result<()> {
@@ -6310,7 +6356,8 @@ mod windows_app {
         run_shell()?;
         if START_ANEW.load(Ordering::Acquire) {
             let without_admin = ANEW_WITHOUT_ADMIN.load(Ordering::Acquire);
-            start_as_user(&anew_args(std::env::args().skip(1), without_admin));
+            let losses = ANEW_LOSSES.load(Ordering::Acquire);
+            start_as_user(&anew_args(std::env::args().skip(1), without_admin, losses));
         }
         Ok(())
     }
@@ -6435,6 +6482,15 @@ mod windows_app {
             LayeredDockWindow::create(initial_rect).context("failed to create Dock window")?;
         if let Some(error) = window.gpu_glass_error() {
             diag_log(&format!("Dock glass fallback: {error}"));
+        }
+
+        let (card_tx, card_lost) = mpsc::channel();
+        if cli.smoke_test_ms.is_none() {
+            let wake = window.ipc_wake_handle();
+            window.when_graphics_are_lost(move |lasted| {
+                let _ = card_tx.send(losses_in_a_row(std::env::args().skip(1), lasted));
+                wake.wake();
+            });
         }
 
         // 4. Register emergency exit hotkey (`Ctrl+Alt+Shift+F11`), Spotlight (`Alt+Space`), and off-thread window sync.
@@ -6598,6 +6654,7 @@ mod windows_app {
             tool_control: config.tool_control,
             control: None,
             control_rx,
+            card_lost,
             control_tx,
             requests,
             request_tx,
@@ -6839,8 +6896,10 @@ mod windows_app {
     #[cfg(test)]
     mod tests {
         use super::{
-            BarCapture, ShownFrames, WITHOUT_ADMIN, anew_args, bar_capture, dock_needs_frame,
+            BarCapture, CARD_LOST, LOST_SOON, MOST_LOSSES, ShownFrames, WITHOUT_ADMIN, anew_args,
+            bar_capture, dock_needs_frame, losses_in_a_row,
         };
+        use std::time::Duration;
 
         /// Told once not to ask for an administrator's rights, it does not go on that way.
         #[test]
@@ -6848,10 +6907,27 @@ mod windows_app {
             let started = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
             let plain = started(&["--config", "x.json", "--dark"]);
             let once = started(&["--config", "x.json", "--dark", WITHOUT_ADMIN]);
-            assert_eq!(anew_args(plain.clone().into_iter(), false), plain);
-            assert_eq!(anew_args(plain.clone().into_iter(), true), once);
-            assert_eq!(anew_args(once.clone().into_iter(), true), once);
-            assert_eq!(anew_args(once.into_iter(), false), plain);
+            assert_eq!(anew_args(plain.clone().into_iter(), false, 0), plain);
+            assert_eq!(anew_args(plain.clone().into_iter(), true, 0), once);
+            assert_eq!(anew_args(once.clone().into_iter(), true, 0), once);
+            assert_eq!(anew_args(once.into_iter(), false, 0), plain);
+        }
+
+        /// A driver that does not last with Mako running: it starts anew a few times, not for ever.
+        #[test]
+        fn a_card_lost_over_and_over_is_not_followed_for_ever() {
+            let soon = Duration::from_secs(20);
+            let mut args = vec!["--dark".to_string()];
+            for losses in 1..=MOST_LOSSES {
+                assert_eq!(losses_in_a_row(args.clone().into_iter(), soon), Some(losses));
+                args = anew_args(args.into_iter(), false, losses);
+                assert_eq!(args.iter().filter(|arg| *arg == CARD_LOST).count(), losses);
+            }
+            assert_eq!(losses_in_a_row(args.clone().into_iter(), soon), None);
+            // One that had it for long lost it for a reason of its own.
+            assert_eq!(losses_in_a_row(args.clone().into_iter(), LOST_SOON), Some(1));
+            // And one the user starts anew has no past.
+            assert_eq!(anew_args(args.into_iter(), false, 0), ["--dark"]);
         }
 
         #[test]
