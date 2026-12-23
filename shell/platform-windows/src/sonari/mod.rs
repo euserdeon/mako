@@ -257,6 +257,10 @@ const fn page_language(lang: Language) -> &'static str {
     match lang {
         Language::PtBr => "pt-BR",
         Language::EnUs => "en-US",
+        Language::EsEs => "es-ES",
+        Language::FrFr => "fr-FR",
+        Language::DeDe => "de-DE",
+        Language::ItIt => "it-IT",
     }
 }
 
@@ -3043,7 +3047,7 @@ impl SonariApp {
                             cal: shell_core::calendar::calendar_strings(self.lang),
                             today: shell_core::sonari::library::local_day(now_secs(), offset),
                             offset,
-                            h24: self.lang == Language::PtBr,
+                            h24: self.lang != Language::EnUs,
                         },
                         &palette,
                         dark,

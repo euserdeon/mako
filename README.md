@@ -13,7 +13,7 @@
 
 Lightweight, native desktop shell for Windows 11 written in Rust. Built to run smoothly with **0% GPU/CPU at idle** and zero Electron, WebView2, or heavy runtime overhead.
 
-Mako ships as a cohesive nine-binary Liquid Glass suite:
+Mako ships as a cohesive ten-binary Liquid Glass suite:
 
 - **`mako-shell.exe`** — Liquid Glass Dock (parabolic magnification, folder Stacks, live Trash, recent apps, multi-display support), launcher poured out of the Dock by the Windows key, macOS-style Top Menu Bar (Control Center, System Tray proxy, live Timer/Agenda pill, interactive Now Playing media pill), Spotlight Pro (`Alt+Space` — apps, math, unit/currency converter, open windows, clipboard history, quick timers/alarms/events), Liquid Glass `Alt+Tab` Window Switcher, `Ctrl+Alt` Window Tiling with snap preview, floating Volume/Brightness/Media HUD, and first-run Welcome guide.
 - **`mako-finder.exe`** — Native macOS-inspired file manager with live Tidal Glass sidebar/toolbar, List/Icon/Miller Column views, clickable breadcrumb Path Bar (with drag-and-drop), Go to Folder (`Ctrl+Shift+G`/`Ctrl+L`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Duplicate (`Ctrl+D`), Batch Rename (`F2`), collapsible Preview/Inspector pane (`Ctrl+Shift+I`), Quick Look Pro (`Space` with syntax highlighting + multi-page PDF navigation), color tags, pinned Favorites, and external OLE drag-and-drop.
@@ -23,6 +23,7 @@ Mako ships as a cohesive nine-binary Liquid Glass suite:
 - **`mako-desktop.exe`** — The macOS-style desktop (*Settings → Desktop*, off by default): icons from the top right, Stacks, Sort By, Clean Up, rename in place, Quick Look, drag and drop, and the Finder's menus, in place of Explorer's icons, which come back when it is turned off, on exit and after a crash.
 - **`mako-space.exe`** — Space launches, countdowns, filtering, and history backed by Launch Library 2 (`space-core`).
 - **`mako-sonari.exe`** — Sonari, Mako's WebView2 web browser.
+- **`mako-ctl.exe`** — Asks the running Mako, from a terminal or a script, for its state, to quit or restart, and to open what a click opens (*Settings → General → Let tools control Mako*, off by default). `mako-ctl help` lists it all.
 - **`shell-recovery.exe`** — Standalone emergency recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog.
 
 ## Version
@@ -57,11 +58,12 @@ shell/
   desktop-bin/        mako-desktop.exe (the desktop in place of Explorer's)
   space-bin/          mako-space.exe (Mako Space)
   sonari-bin/         mako-sonari.exe (Sonari web browser)
+  ctl-bin/            mako-ctl.exe (control of the running Mako from a terminal)
 tools/
   shell-recovery/     shell-recovery.exe (standalone recovery utility and kernel-wait crash failsafe)
 ```
 
-All 22 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows` and `shell-recovery`.
+All 23 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows` and `shell-recovery`.
 
 ## Building & Packaging
 
@@ -72,8 +74,8 @@ Requires Rust **1.85+** (edition 2024) on Windows `x86_64` MSVC.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Build all nine core release binaries
-cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p shell-recovery
+# Build all ten core release binaries
+cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p ctl-bin -p shell-recovery
 ```
 
 To build a portable standalone ZIP release (static CRT, no VC++ redistributable needed) with `SHA256SUMS.txt`:
@@ -88,7 +90,7 @@ Optional Windows installer (Inno Setup 6):
 iscc /DMyAppVersion=0.1.0 installer\mako.iss
 ```
 
-Keep all nine executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-sonari.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
+Keep all ten executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-sonari.exe`, `mako-ctl.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 
 ## Running & Essential Shortcuts
 
@@ -142,3 +144,5 @@ cargo run --release -p tidal-glass --features demo-app
 Licensed under the [GNU General Public License v3.0](LICENSE).
 
 The interface's icons are [Cupertino Icons](https://pub.dev/packages/cupertino_icons), © 2016 Vladimir Kharlampidi, under the [MIT License](crates/mako-ui/assets/cupertino/LICENSE).
+
+The emojis' list, names and search words are from the [Unicode CLDR](https://cldr.unicode.org), © Unicode, Inc., under the [Unicode License v3](shell/shell-core/src/i18n/emoji/LICENSE). The emojis themselves are the ones in Windows. The 3D ones offered in their place are Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the [SIL Open Font License 1.1](https://github.com/googlefonts/noto-emoji/blob/3f09871afd5de7289104b2feb6192f5c196af32a/3D/fonts/LICENSE): they are not part of Mako, which downloads them from Google's repository when asked to.

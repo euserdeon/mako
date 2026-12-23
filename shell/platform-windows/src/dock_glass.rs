@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BLEND_OP_REV_SUBTRACT, D3D11_BLEND_ZERO,
     D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
     D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC,
@@ -112,7 +113,8 @@ fn watched_rect(
     blur: f32,
     position: DockPosition,
 ) -> ScreenRect {
-    let reach = glass_reach(scale, blur);
+    // The Dock's lens looks inward and smears nothing: only its blur reads beside it.
+    let reach = (CAPTURE_PADDING_DIPS + 16.0) * scale + blur * 4.0 + 2.0;
     let along = |start: f32, length: f32, origin: i32| {
         let from = origin + (start - reach).floor() as i32;
         let to = origin + (start + length + reach).ceil() as i32;
@@ -160,6 +162,8 @@ struct Constants {
     pour_body: [f32; 4],
     pour_neck: [f32; 4],
     pour_fx: [f32; 4],
+    /// The light on its edge (`DockTheme::edge_light`).
+    dock_edge: [f32; 4],
 }
 
 impl Constants {
@@ -173,8 +177,9 @@ impl Constants {
         position: DockPosition,
     ) {
         let glass = theme.glass;
-        let blur = theme.soft_dips() * scale;
-        self.geometry = [radius, 1.0, scale, theme.dock_bend() * scale];
+        let blur = theme.dock_blur_dips() * scale;
+        let [lens_width, bend] = theme.dock_lens();
+        self.geometry = [radius, 1.0, scale, bend * scale];
         self.optics = [
             glass.ior,
             glass.chromatic_dispersion,
@@ -199,7 +204,8 @@ impl Constants {
             DockPosition::Left => 1.0,
             DockPosition::Right => 2.0,
         };
-        self.material = [theme.dock_bevel(), glass.saturation_boost, edge_code, 0.0];
+        self.material = [lens_width, glass.saturation_boost, edge_code, 0.0];
+        self.dock_edge = theme.edge_light();
     }
 
     /// One piece of glass with the launcher pouring out of it, on a canvas at `origin`.
@@ -616,7 +622,8 @@ pub struct GpuDockIcon<'a> {
     pub generation: u64,
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
-    pub dot: Option<([f32; 2], f32, u32)>,
+    /// Its centre, its radius and its light (`DockTheme::dot_light`).
+    pub dot: Option<([f32; 2], f32, f32)>,
     pub badge: Option<([f32; 2], f32, u32)>,
     pub opacity: f32,
     pub is_dragged: bool,
@@ -625,7 +632,8 @@ pub struct GpuDockIcon<'a> {
 /// Complete foreground description (icons, running dots, separators) rendered on the GPU.
 pub struct GpuDockOverlay<'a> {
     pub icons: &'a [GpuDockIcon<'a>],
-    pub separators: &'a [([f32; 4], u32)],
+    /// The lines between its parts, each with its light (`DockTheme::separator_light`).
+    pub separators: &'a [([f32; 4], f32)],
 }
 
 #[repr(C, align(16))]
@@ -648,7 +656,7 @@ struct CachedIconTexture {
 struct DrawnIcon {
     view: Option<ID3D11ShaderResourceView>,
     rect: [f32; 4],
-    dot: Option<([f32; 2], f32, u32)>,
+    dot: Option<([f32; 2], f32, f32)>,
     badge: Option<([f32; 2], f32, u32)>,
     opacity: f32,
     is_dragged: bool,
@@ -660,10 +668,12 @@ struct GpuForeground {
     cb: ID3D11Buffer,
     icon_sampler: ID3D11SamplerState,
     premul_blend: ID3D11BlendState,
+    /// Takes the light it is given from what is there, where `premul_blend` adds it.
+    darken_blend: ID3D11BlendState,
     cache: HashMap<u64, CachedIconTexture>,
     frame_counter: u64,
     drawn_icons: Vec<DrawnIcon>,
-    separators: Vec<([f32; 4], u32)>,
+    separators: Vec<([f32; 4], f32)>,
 }
 
 fn argb_to_rgba_f32(argb: u32) -> [f32; 4] {
@@ -679,8 +689,8 @@ impl GpuForeground {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let vs_blob = compile(s!("dock_quad_vertex"), s!("vs_4_0"))?;
         let ps_blob = compile(s!("dock_quad_pixel"), s!("ps_4_0"))?;
-        let (mut vs, mut ps, mut cb, mut icon_sampler, mut premul_blend) =
-            (None, None, None, None, None);
+        let (mut vs, mut ps, mut cb, mut icon_sampler) = (None, None, None, None);
+        let (mut premul_blend, mut darken_blend) = (None, None);
         let mut blend_desc = D3D11_BLEND_DESC::default();
         blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -722,6 +732,12 @@ impl GpuForeground {
                 Some(&mut icon_sampler),
             )?;
             device.CreateBlendState(&blend_desc, Some(&mut premul_blend))?;
+            let darken = &mut blend_desc.RenderTarget[0];
+            darken.DestBlend = D3D11_BLEND_ONE;
+            darken.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
+            darken.SrcBlendAlpha = D3D11_BLEND_ZERO;
+            darken.DestBlendAlpha = D3D11_BLEND_ONE;
+            device.CreateBlendState(&blend_desc, Some(&mut darken_blend))?;
         }
         Ok(Self {
             vs: vs.ok_or(E_FAIL)?,
@@ -729,6 +745,7 @@ impl GpuForeground {
             cb: cb.ok_or(E_FAIL)?,
             icon_sampler: icon_sampler.ok_or(E_FAIL)?,
             premul_blend: premul_blend.ok_or(E_FAIL)?,
+            darken_blend: darken_blend.ok_or(E_FAIL)?,
             cache: HashMap::with_capacity(32),
             frame_counter: 0,
             drawn_icons: Vec::with_capacity(24),
@@ -877,15 +894,25 @@ impl GpuForeground {
             context.OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
         }
 
-        // 1. Optional separator lines (vertical on Bottom Dock, horizontal on Left/Right Docks).
-        for &(rect, argb) in &self.separators {
+        // The line between two parts, or a dot of `radius`, that adds its light or takes it.
+        let draw_light = |rect: [f32; 4], radius: f32, light: f32| {
+            let blend = if light < 0.0 { &self.darken_blend } else { &self.premul_blend };
+            // SAFETY: the states are this foreground's own, set on the Dock's UI thread.
+            unsafe { context.OMSetBlendState(blend, None, 0xFFFF_FFFF) };
             let q = QuadConstants {
-                canvas_and_mode: [inv_w, inv_h, 3.0, 0.0],
+                canvas_and_mode: [inv_w, inv_h, 3.0, 1.0],
                 rect,
-                color: argb_to_rgba_f32(argb),
-                extra: [0.0; 4],
+                color: [light.abs(); 4],
+                extra: [0.0, 0.0, 0.0, radius],
             };
             draw_quad(&q, None);
+            // SAFETY: as above.
+            unsafe { context.OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF) };
+        };
+
+        // 1. Optional separator lines (vertical on Bottom Dock, horizontal on Left/Right Docks).
+        for &(rect, light) in &self.separators {
+            draw_light(rect, 0.0, light);
         }
 
         // 2. Non-dragged icon silhouette elevation shadows under all icons.
@@ -921,16 +948,8 @@ impl GpuForeground {
 
         // 4. Running indicator dots & attention badges (suppressed on actively dragged icons).
         for icon in self.drawn_icons.iter().filter(|i| !i.is_dragged) {
-            if let Some(([dx, dy], radius, argb)) = icon.dot {
-                let pad = 2.5;
-                let box_r = radius + 0.75 + pad;
-                let q = QuadConstants {
-                    canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
-                    rect: [dx - box_r, dy - box_r, box_r * 2.0, box_r * 2.0],
-                    color: argb_to_rgba_f32(argb),
-                    extra: [0.5, 0.75, 0x54 as f32 / 255.0, radius],
-                };
-                draw_quad(&q, None);
+            if let Some(([dx, dy], radius, light)) = icon.dot {
+                draw_light([dx - radius, dy - radius, radius * 2.0, radius * 2.0], radius, light);
             }
             if let Some(([bx, by], radius, argb)) = icon.badge {
                 let pad = 3.0;
@@ -1016,6 +1035,8 @@ pub(crate) struct GpuDockGlass {
     uploaded: Option<Constants>,
     hover: HoverMotion,
     retry_present: bool,
+    /// Frames drawn for a tick that were let go, the capture having the picture just then.
+    unshown: u32,
     luminance: Option<Result<LuminanceMeter>>,
     adapting: bool,
     blur: Option<GlassBlur>,
@@ -1103,6 +1124,7 @@ impl GpuDockGlass {
             uploaded: None,
             hover: HoverMotion::new(),
             retry_present: false,
+            unshown: 0,
             luminance: None,
             adapting: false,
             blur: None,
@@ -1153,8 +1175,8 @@ impl GpuDockGlass {
         if adaptive && self.luminance.is_none() {
             self.luminance = Some(LuminanceMeter::new(&self.device));
         }
-        let blur = theme.soft_dips() * scale;
-        self.frost = (theme.frost(), theme.frost_dips() * scale);
+        let blur = theme.dock_blur_dips() * scale;
+        self.frost = (theme.dock_frost(), blur);
         if let Some(capture) = &self.capture {
             let max_blur = if adaptive {
                 blur * MAX_ADAPTIVE_BLUR_FACTOR
@@ -1184,6 +1206,15 @@ impl GpuDockGlass {
         let turn = gpu.turn();
         self.foreground.update_scene(&self.device, &turn, overlay);
         self.present_latest(false)
+    }
+
+    pub(crate) fn last_shown(&self) -> Option<(u32, u32)> {
+        self.surface.last_shown()
+    }
+
+    /// The frames let go since the last call, for the frame log.
+    pub(crate) fn take_unshown(&mut self) -> u32 {
+        std::mem::take(&mut self.unshown)
     }
 
     pub(crate) fn present_backdrop(&mut self) -> Result<()> {
@@ -1305,6 +1336,7 @@ impl GpuDockGlass {
             } else {
                 // The capture notification was consumed, but its pixels have yet to be shown.
                 self.retry_present = true;
+                self.unshown += u32::from(!only_new_capture);
             }
         }
         Ok(())
@@ -1479,8 +1511,8 @@ pub(crate) fn dock_in_picture(
         DockPosition::Bottom,
     );
     constants.join(pouring, [0.0, 0.0]);
-    let much = theme.frost().max(pouring.blurred);
-    let deviation = (theme.frost_dips() * scale).max(pouring.blur);
+    let much = theme.dock_frost().max(pouring.blurred);
+    let deviation = (theme.dock_blur_dips() * scale).max(pouring.blur);
     let wanted = (much > 0.0).then_some(deviation);
     let none = vec![0; desktop.len()];
     gpu.render_with(&program, size, desktop, &none, wanted, |scale| {
@@ -1494,7 +1526,7 @@ pub(crate) fn dock_in_picture(
 
 #[cfg(test)]
 mod tests {
-    use shell_core::{Appearance, GlassMode, GlassParameter, GlassPreset};
+    use shell_core::{Appearance, DockThemeMode, GlassMode, GlassParameter, GlassPreset};
 
     use super::*;
     use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
@@ -1551,9 +1583,10 @@ mod tests {
         );
     }
 
-    /// What macOS 27's Dock makes of what is behind it, measured on captures of its whole screen in
-    /// the light and in the dark appearance (how light, `0..=1`, behind the glass and through it), and
-    /// the same for its edge: a line of light above and below, a dark one at the sides, no shadow.
+    /// What the Mac's Dock makes of what is behind it, measured on captures of its whole screen (how
+    /// light, `0..=1`, behind the glass and through it).
+    /// With the light kept to top and foot its edge is macOS 27's too: a line of light above and
+    /// below, a dark one at the sides, no shadow. (As it comes: `the_docks_edge_is_as_tahoes`.)
     #[test]
     fn the_dock_is_as_light_as_the_macs() {
         let Ok(gpu) = HeadlessMenuGpu::new() else {
@@ -1571,18 +1604,15 @@ mod tests {
         for (theme, measured) in [
             (
                 DockTheme::light(),
-                [(0.19, 0.30), (0.195, 0.302), (0.66, 0.64), (1.0, 0.898)],
+                [(0.18, 0.346), (0.5, 0.555), (0.72, 0.698), (1.0, 0.881)],
             ),
             (
                 DockTheme::dark(),
-                [
-                    (0.206, 0.222),
-                    (0.206, 0.216),
-                    (0.556, 0.456),
-                    (0.556, 0.457),
-                ],
+                [(0.18, 0.195), (0.5, 0.425), (0.72, 0.583), (1.0, 0.785)],
             ),
         ] {
+            let mut theme = theme;
+            theme.edge.light = shell_core::DockEdgeLight::TopAndFoot;
             for (behind, through) in measured {
                 let desktop = vec![shade(behind); (size.0 * size.1) as usize];
                 let none = Pouring::default();
@@ -1595,7 +1625,7 @@ mod tests {
                 let pane = at(200, 80);
                 let told = format!("{:?} over {behind}", theme.mode);
                 assert!(
-                    (pane - through).abs() < 0.02,
+                    (pane - through).abs() < 0.012,
                     "{told}: {pane}, the Mac's {through}"
                 );
                 let (above, below) = (at(200, 50), at(200, 109));
@@ -1618,6 +1648,464 @@ mod tests {
                         "{told}: a shadow at {x},{y}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The lens of macOS Tahoe's Dock, measured row by row on its screen: how far in from the edge a
+    /// row is, and how much further in what it shows is (points). And what it blurs by, all over.
+    #[test]
+    fn the_dock_bends_and_blurs_as_tahoes() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let size = (400u32, 200u32);
+        let now = [40.0, 60.0, 320.0, 70.0];
+        let dock = crate::launcher::docks::DockGlass {
+            now,
+            rest: now,
+            corner_radius: 26.0,
+            side: crate::launcher::docks::DockSide::Bottom,
+        };
+        let theme = DockTheme::light();
+        // Darker to lighter downwards: how light a row is tells where it looks.
+        let place = |y: f32| 40.0 + y;
+        let ramp: Vec<u32> = (0..size.0 * size.1)
+            .map(|i| (place((i / size.0) as f32) as u32 * 0x01_0101) | 0xFF00_0000)
+            .collect();
+        let glass = dock_in_picture(&gpu, size, &ramp, &theme, dock, &Pouring::default(), 1.0);
+        let looks_at = |y: u32| {
+            let seen = ((glass[(y * size.0 + 200) as usize] >> 8) & 0xFF) as f32;
+            (seen - 58.3) / 0.652 - 40.0
+        };
+        for (depth, further) in [(3, 26.0), (5, 18.0), (7, 13.0), (9, 9.0), (12, 4.0), (15, 1.5), (30, 0.0)] {
+            let top = looks_at(60 + depth) - (60 + depth) as f32;
+            let foot = (129 - depth) as f32 - looks_at(129 - depth);
+            assert!((top - further).abs() < 2.2, "{depth} in from the top: {top}, not {further}");
+            assert!((foot - further).abs() < 2.2, "{depth} in from the foot: {foot}, not {further}");
+        }
+        // Black beside white: how wide the step is, from a sixth of the way to five sixths.
+        let step: Vec<u32> = (0..size.0 * size.1)
+            .map(|i| if i % size.0 < 200 { 0xFF00_0000 } else { 0xFFFF_FFFF })
+            .collect();
+        let glass = dock_in_picture(&gpu, size, &step, &theme, dock, &Pouring::default(), 1.0);
+        let row: Vec<f32> = (150..250)
+            .map(|x| ((glass[(95 * size.0 + x) as usize] >> 8) & 0xFF) as f32)
+            .collect();
+        let (least, most) = (row[0], row[99]);
+        let past = |part: f32| {
+            row.iter().position(|&v| v >= least + (most - least) * part).unwrap() as f32
+        };
+        let deviation = (past(0.841) - past(0.159)) / 2.0;
+        assert!((deviation - 4.0).abs() < 0.8, "it blurs by {deviation}");
+    }
+
+    /// The Dock over one shade, 280 by 60 at (60, 50), and what is seen at a place of it.
+    fn edge_over(
+        gpu: &HeadlessMenuGpu,
+        theme: &DockTheme,
+        behind: f32,
+    ) -> impl Fn(u32, u32) -> f32 + use<> {
+        let size = (400u32, 160u32);
+        let now = [60.0, 50.0, 280.0, 60.0];
+        let dock = crate::launcher::docks::DockGlass {
+            now,
+            rest: now,
+            corner_radius: theme.edge.corner_radius(60.0),
+            side: crate::launcher::docks::DockSide::Bottom,
+        };
+        let shade = ((behind * 255.0).round() as u32 * 0x01_0101) | 0xFF00_0000;
+        let desktop = vec![shade; (size.0 * size.1) as usize];
+        let glass = dock_in_picture(gpu, size, &desktop, theme, dock, &Pouring::default(), 1.0);
+        move |x, y| {
+            let px = glass[(y * size.0 + x) as usize];
+            ((px >> 8) & 0xFF) as f32 / 255.0 + behind * (1.0 - (px >> 24) as f32 / 255.0)
+        }
+    }
+
+    /// The edge of macOS Tahoe's Dock, measured on its screen (one pixel a point): a line one pixel
+    /// wide, in light about a third of the way to white on all four sides and in dark some 33 levels
+    /// up, more at the corner the light comes from than on the sides, next to none at the corners
+    /// beside it, and nothing dark outside.
+    #[test]
+    fn the_docks_edge_is_as_tahoes() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            for behind in [0.2f32, 0.6] {
+                let at = edge_over(&gpu, &theme, behind);
+                let pane = at(200, 80);
+                let told = format!("{:?} over {behind}", theme.mode);
+                let dark = theme.mode.is_dark();
+                let room = if dark { 0.43 - 0.21 * pane } else { 1.0 - pane };
+                let lit = |x, y| (at(x, y) - pane) / room;
+                for (side, x, y, measured) in [
+                    ("top", 200, 50, 0.32),
+                    ("foot", 200, 109, 0.29),
+                    ("left", 60, 80, 0.36),
+                    ("right", 339, 80, 0.32),
+                ] {
+                    let light = lit(x, y);
+                    assert!((light - measured).abs() < 0.05, "{told}: {light} at its {side}");
+                }
+                if dark {
+                    // As read on it, over what is as dark and as light: 0.13 and 0.11.
+                    let added = (at(200, 50) + at(200, 109)) * 0.5 - pane;
+                    let measured = 0.143 - 0.07 * pane;
+                    assert!((added - measured).abs() < 0.015, "{told}: {added} more, not {measured}");
+                }
+                for (x, y) in [(200, 51), (200, 108), (61, 80), (338, 80)] {
+                    assert!(lit(x, y).abs() < 0.04, "{told}: more than a pixel wide at {x},{y}");
+                }
+                for (x, y) in [(200, 49), (200, 110), (59, 80), (340, 80)] {
+                    let beside = at(x, y);
+                    assert!((beside - behind).abs() < 0.01, "{told}: {beside} beside it at {x},{y}");
+                }
+                if pane < behind - 0.05 {
+                    // Beside something lighter than the glass, a corner's light is lost in it.
+                    continue;
+                }
+                // The brightest pixel on the way out through each corner, over what is on either side.
+                let either = pane.max(behind);
+                let corner = |x: u32, y: u32, right: bool, down: bool| {
+                    (0..14)
+                        .map(|i| {
+                            let along = |from: u32, back: bool| if back { from - i } else { from + i };
+                            (at(along(x, right), along(y, down)) - either) / (1.0 - either)
+                        })
+                        .fold(0.0f32, f32::max)
+                };
+                let (from, across) = (corner(60, 50, false, false), corner(339, 109, true, true));
+                let (beside, below) = (corner(339, 50, true, false), corner(60, 109, false, true));
+                let least = if dark { 0.04 } else { 0.1 };
+                assert!(from > least && across > least * 0.5, "{told}: {from} {across} at the lit corners");
+                assert!(beside < 0.05 && below < 0.05, "{told}: {beside} {below} at the others");
+            }
+        }
+    }
+
+    /// Each setting of the Dock's edge shows on it, and does what its name says.
+    #[test]
+    fn every_edge_setting_shows_on_the_dock() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        // Dark glass is as light as what is behind it at 0.23: well off that, its corners show.
+        let behind = 0.6f32;
+        let with = |set: fn(&mut shell_core::DockEdge)| {
+            let mut theme = DockTheme::dark();
+            set(&mut theme.edge);
+            edge_over(&gpu, &theme, behind)
+        };
+        let own = with(|_| {});
+        let line = own(200, 50);
+        assert!(with(|edge| edge.brightness = 2.0)(200, 50) > line + 0.08);
+        assert!(with(|edge| edge.brightness = 0.5)(200, 50) < line - 0.04);
+        assert!(with(|edge| edge.width = 3.0)(200, 52) > own(200, 52) + 0.08);
+        let off = with(|edge| edge.light = shell_core::DockEdgeLight::Off);
+        assert!((off(200, 50) - off(200, 60)).abs() < 0.03, "no line at all");
+        assert!((off(59, 80) - behind).abs() < 0.01, "nor a dark one");
+        // Square corners reach where round ones leave the desktop as it is.
+        let square = with(|edge| edge.corner = 0.0);
+        let capsule = with(|edge| edge.corner = 1.0);
+        assert!((own(62, 52) - behind).abs() < 0.01 && (square(62, 52) - behind).abs() > 0.01);
+        assert!((capsule(67, 58) - behind).abs() < 0.01 && (own(67, 58) - behind).abs() > 0.01);
+    }
+
+    /// The Dock over a picture, for a side by side with a Mac's screenshot:
+    /// `MAKO_DOCK_BEHIND=<raw BGRA file>,<width>,<height>,<x>,<y>,<across>,<down>,<scale>`. Writes the
+    /// glass (premultiplied) beside it, one file for each edge and each mode.
+    #[test]
+    #[ignore = "writes pictures for manual review"]
+    fn dock_edge_over_a_picture() {
+        let Ok(asked) = std::env::var("MAKO_DOCK_BEHIND") else {
+            return;
+        };
+        let mut parts = asked.split(',');
+        let path = parts.next().unwrap().to_owned();
+        let n: Vec<f32> = parts.map(|part| part.parse().unwrap()).collect();
+        let size = (n[0] as u32, n[1] as u32);
+        let desktop: Vec<u32> = std::fs::read(&path)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, _]| u32::from_le_bytes([b, g, r, 0xFF]))
+            .collect();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let own = shell_core::DockEdge::default();
+        let before = shell_core::DockEdge {
+            light: shell_core::DockEdgeLight::TopAndFoot,
+            corner: 0.60,
+            ..own
+        };
+        let off = shell_core::DockEdge { light: shell_core::DockEdgeLight::Off, ..own };
+        let bold = shell_core::DockEdge { brightness: 1.6, width: 2.0, corner: 1.0, ..own };
+        for (mode, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            for (name, edge) in [("tahoe", own), ("before", before), ("off", off), ("bold", bold)] {
+                let theme = DockTheme { edge, ..theme.clone() };
+                let now = [n[2], n[3], n[4], n[5]];
+                let dock = crate::launcher::docks::DockGlass {
+                    now,
+                    rest: now,
+                    corner_radius: edge.corner_radius(n[5]),
+                    side: crate::launcher::docks::DockSide::Bottom,
+                };
+                let none = Pouring::default();
+                let glass = dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, n[6]);
+                let raw: Vec<u8> = glass.iter().flat_map(|px| px.to_le_bytes()).collect();
+                std::fs::write(format!("{path}.{mode}-{name}"), raw).unwrap();
+            }
+        }
+    }
+
+    /// The picture `under`, of `size` pixels, with what `draw` puts on it.
+    fn drawn(
+        gpu: &HeadlessMenuGpu,
+        size: (u32, u32),
+        under: &[u32],
+        draw: impl FnOnce(),
+    ) -> Vec<u32> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        let (device, context) = (gpu.device(), gpu.context());
+        let target = D3D11_BIND_RENDER_TARGET.0;
+        let target = Texture::with_format(device, size, DXGI_FORMAT_B8G8R8A8_UNORM, target)
+            .expect("a picture to draw on");
+        let (mut view, mut copy) = (None, None);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut pixels = Vec::new();
+        // SAFETY: the textures are this test's own; each mapped row holds `size.0` pixels.
+        unsafe {
+            device.CreateRenderTargetView(&target.texture, None, Some(&mut view)).unwrap();
+            let row = size.0 * 4;
+            context.UpdateSubresource(&target.texture, 0, None, under.as_ptr().cast(), row, 0);
+            context.OMSetRenderTargets(Some(&[view]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            draw();
+            context.OMSetRenderTargets(None, None);
+            target.texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            device.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+            let copy = copy.unwrap();
+            context.CopyResource(&copy, &target.texture);
+            context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            for y in 0..size.1 as usize {
+                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row.cast(), size.0 as usize));
+            }
+            context.Unmap(&copy, 0);
+        }
+        pixels
+    }
+
+    /// The whole Dock of a settings file, icons and all, at the foot of a picture and with no
+    /// window: at rest, with the pointer on it, and with the Trash full.
+    /// `MAKO_DOCK_WHOLE=<raw BGRA file>,<width>,<height>,<dock.json>`; the pictures go beside the
+    /// first.
+    #[test]
+    #[ignore = "writes pictures for manual review"]
+    fn a_whole_dock_over_a_picture() {
+        let Ok(asked) = std::env::var("MAKO_DOCK_WHOLE") else {
+            return;
+        };
+        let [path, w, h, config] = asked.split(',').collect::<Vec<_>>()[..] else {
+            panic!("four parts, not {asked}");
+        };
+        let size: (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
+        let desktop: Vec<u32> = std::fs::read(path)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, _]| u32::from_le_bytes([b, g, r, 0xFF]))
+            .collect();
+        let config =
+            shell_core::DockConfig::from_json_str(&std::fs::read_to_string(config).unwrap())
+                .unwrap();
+        let _com = crate::tracker::ComStaGuard::init();
+        crate::app_icons::show(config.appearance().dock.app_icons);
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let mut foreground = GpuForeground::new(gpu.device()).expect("the icons' shaders");
+        let mut provider = crate::icons::Win32IconProvider::new();
+        for (mode, name) in [(DockThemeMode::Light, "light"), (DockThemeMode::Dark, "dark")] {
+            for (state, full, hover) in
+                [("rest", false, None), ("full", true, None), ("hover", false, Some(0.62))]
+            {
+                let mut appearance = config.appearance();
+                appearance.glass.style = GlassMode::fixed(mode);
+                let theme = DockTheme::from_appearance(appearance, mode.is_dark());
+                let mut model = shell_core::DockModel::from_config(&config);
+                model.set_trash_state(full, u64::from(full) * 3);
+                let mut keys: Vec<String> = model
+                    .items()
+                    .iter()
+                    .map(|item| provider.ensure_icon(&item.app_id, &item.exec, None, 128))
+                    .collect();
+                let apps = keys.len();
+                keys.push(provider.ensure_trash_icon(full, 128));
+
+                let mut ui = shell_ui::DockUiState::new();
+                ui.set_utilities(model.utilities());
+                let canvas = shell_ui::DockUiState::required_canvas_size_for_position(
+                    apps + 4,
+                    1,
+                    2,
+                    &theme,
+                    size.0,
+                    DockPosition::Bottom,
+                );
+                let left = ((size.0 - canvas.0) / 2) as f32;
+                let gap = shell_core::DockPreferences::EDGE_GAP;
+                let top = size.1 as f32 - canvas.1 as f32
+                    + shell_ui::DOCK_SHADOW_PAD_BOTTOM as f32
+                    - gap;
+                let (items, pins) = (model.items(), model.pinned_count());
+                let split = model.has_separator();
+                let still = ui.build_scene(items, pins, split, &theme, canvas).pill_rect;
+                ui.set_hover(hover.map(|at| {
+                    (still.x + still.width * at, still.y + still.height * 0.5)
+                }));
+                for _ in 0..240 {
+                    ui.step(1.0 / 120.0, items, pins, split, &theme, canvas);
+                }
+                let scene = ui.build_scene(items, pins, split, &theme, canvas);
+
+                let pill = scene.pill_rect;
+                let now = [pill.x + left, pill.y + top, pill.width, pill.height];
+                let dock = crate::launcher::docks::DockGlass {
+                    now,
+                    rest: now,
+                    corner_radius: scene.pill_corner_radius,
+                    side: crate::launcher::docks::DockSide::Bottom,
+                };
+                let none = Pouring::default();
+                let glass = dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, 1.0);
+
+                let icons: Vec<GpuDockIcon<'_>> = scene
+                    .icons
+                    .iter()
+                    .map(|slot| {
+                        let at = slot.utility_index.map_or(slot.item_index, |of| apps + of);
+                        let (bitmap, generation) = provider.get_cached_with_gen(&keys[at]).unwrap();
+                        let running = slot.utility_index.is_none() && at < 5;
+                        let dot = [slot.dot_center.0 + left, slot.dot_center.1 + top];
+                        GpuDockIcon {
+                            key: at as u64 + 1,
+                            generation,
+                            bitmap: Some(bitmap),
+                            rect: [
+                                slot.rect.x + left,
+                                slot.rect.y + top,
+                                slot.rect.width,
+                                slot.rect.height,
+                            ],
+                            dot: running.then_some((dot, theme.dot_radius, theme.dot_light)),
+                            badge: None,
+                            opacity: slot.opacity,
+                            is_dragged: false,
+                        }
+                    })
+                    .collect();
+                let separators: Vec<([f32; 4], f32)> = scene
+                    .separators
+                    .iter()
+                    .map(|sep| {
+                        ([sep.x + left, sep.y + top, sep.width, sep.height], theme.separator_light)
+                    })
+                    .collect();
+                let overlay = GpuDockOverlay { icons: &icons, separators: &separators };
+                foreground.update_scene(gpu.device(), gpu.context(), &overlay);
+
+                let over = |under: u32, over: u32, shift: u32| {
+                    ((over >> shift & 255) + (under >> shift & 255) * (255 - (over >> 24)) / 255)
+                        .min(255)
+                };
+                let lit: Vec<u32> = desktop
+                    .iter()
+                    .zip(&glass)
+                    .map(|(&under, &glass)| {
+                        [16, 8, 0].iter().fold(0xFF_000000, |all, &shift| {
+                            all | over(under, glass, shift) << shift
+                        })
+                    })
+                    .collect();
+                let whole = drawn(&gpu, size, &lit, || foreground.draw(gpu.context(), size));
+                let rgb: Vec<u8> = whole
+                    .iter()
+                    .flat_map(|px| [(px >> 16) as u8, (px >> 8) as u8, *px as u8])
+                    .collect();
+                let png = crate::test_png::encode_png(size.0, size.1, &rgb);
+                std::fs::write(format!("{path}.{name}-{state}.png"), png).unwrap();
+            }
+        }
+    }
+
+    /// The line between two parts of the Dock and the dot under a running app, as read on macOS
+    /// Tahoe's: in light they take from the glass, in dark they add to it, as much whatever its
+    /// light, and nothing beside them changes.
+    #[test]
+    fn the_docks_line_and_dots_are_as_tahoes() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let mut foreground = GpuForeground::new(gpu.device()).expect("the icons' shaders");
+        let size = (64u32, 64u32);
+        for (theme, dot, line) in
+            [(DockTheme::light(), -126, -58), (DockTheme::dark(), 121, 67)]
+        {
+            for behind in [40i32, 100, 180] {
+                let icon = GpuDockIcon {
+                    key: 1,
+                    generation: 1,
+                    bitmap: None,
+                    rect: [30.0, 4.0, 20.0, 20.0],
+                    dot: Some(([40.0, 40.0], theme.dot_radius, theme.dot_light)),
+                    badge: None,
+                    opacity: 1.0,
+                    is_dragged: false,
+                };
+                let separators = [([10.0, 9.0, 1.0, 45.0], theme.separator_light)];
+                let overlay = GpuDockOverlay { icons: &[icon], separators: &separators };
+                foreground.update_scene(gpu.device(), gpu.context(), &overlay);
+                let under = vec![0xFF_000000 | (behind as u32 * 0x01_0101); 64 * 64];
+                let out = drawn(&gpu, size, &under, || foreground.draw(gpu.context(), size));
+                let is = |x: usize, y: usize, more: i32, what: &str| {
+                    let px = out[y * 64 + x];
+                    let wanted = (behind + more).clamp(0, 255);
+                    for shift in [16, 8, 0] {
+                        let seen = (px >> shift & 255) as i32;
+                        assert!(
+                            (seen - wanted).abs() <= 2,
+                            "{:?} over {behind}: {what} is {seen}, not {wanted}",
+                            theme.mode
+                        );
+                    }
+                    assert_eq!(px >> 24, 255, "{what} lets the desktop through");
+                };
+                for y in [9, 10, 30, 53] {
+                    is(10, y, line, "the line");
+                    is(9, y, 0, "beside the line");
+                    is(11, y, 0, "beside the line");
+                }
+                is(10, 8, 0, "over the line");
+                is(10, 54, 0, "under the line");
+                for (x, y) in [(39, 39), (40, 40), (39, 40), (40, 39)] {
+                    is(x, y, dot, "the dot");
+                }
+                is(40, 43, 0, "under the dot");
+                is(43, 40, 0, "beside the dot");
             }
         }
     }
@@ -1806,7 +2294,7 @@ mod tests {
             // A wide blur reads nearly all of it, but is given no less than that.
             (blurry, 1200),
         ] {
-            let reach = theme.soft_dips().max(theme.frost_dips());
+            let reach = theme.dock_blur_dips();
             let at = DockPosition::Bottom;
             let crop = dock_capture_rect(canvas, now, (0.0, 0.0), 1.0, reach, at);
             let part = watched_rect(crop, canvas, now, 1.0, reach, at);
@@ -1885,13 +2373,13 @@ mod tests {
             ..Constants::default()
         };
         constants.wear(theme, 22.0, 1.0, false, DockPosition::Bottom);
-        let frost = theme.frost();
-        let wanted = (frost > 0.0).then(|| theme.frost_dips());
+        let frost = theme.dock_frost();
+        let wanted = (frost > 0.0).then(|| theme.dock_blur_dips());
         let none = vec![0; desktop.len()];
         let glass = gpu
             .render_with(program, (w, h), desktop, &none, wanted, |scale| {
                 if let Some([across, down]) = scale {
-                    constants.frost = [frost, theme.frost_dips(), across, down];
+                    constants.frost = [frost, theme.dock_blur_dips(), across, down];
                 }
                 constants
             })
@@ -2145,14 +2633,14 @@ mod tests {
                         generation: 1,
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
-                        dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
+                        dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0.475)),
                         badge: None,
                         opacity: 1.0,
                         is_dragged: false,
                     }
                 })
                 .collect();
-            let separators = [([418.5, 130.0, 3.0, 48.0], 0x44_FFFFFF)];
+            let separators = [([420.0, 130.0, 1.0, 48.0], -0.228)];
             let overlay = GpuDockOverlay {
                 icons: &gpu_icons,
                 separators: &separators,

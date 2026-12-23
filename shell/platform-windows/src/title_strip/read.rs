@@ -4,6 +4,8 @@
 //! Apps that draw their own bar rarely say where anything is, so this looks at the pixels. It
 //! is given them, and touches no window.
 
+use super::paint::mean;
+
 /// The top of a window, `0xAARRGGBB`, from its visible top left corner.
 pub(super) struct Picture {
     pub pixels: Vec<u32>,
@@ -114,6 +116,57 @@ pub(super) struct Reading {
     /// Where the bar starts after the window's edge, which some apps draw as a rim of their own a few
     /// pixels wide: `None` when that is not known.
     pub edge: Option<i32>,
+    /// The middle row of the window's own buttons, where all three of them were seen.
+    drawn: Option<i32>,
+    /// Whether the app has a picture at the left end, and behind its buttons, in place of the bar: the
+    /// colours there are then not from what was seen.
+    pictured: [bool; 2],
+    /// Whether the app has something else than the bar at its left end, and where its buttons are, with
+    /// those out of sight, as a picture shown over all of its window: there is nothing to cover then,
+    /// and what covers it would be seen on that.
+    pub gone: [bool; 2],
+    /// What the lights are on then, as wide as they are: empty while the bar is there.
+    pub under_lights: Vec<u32>,
+    /// What there is in place of all of the bar, blurred: a colour for each column. Empty while any of
+    /// the bar is there.
+    pub frosted: Vec<u32>,
+}
+
+/// What there is where the bar was, as its buttons are out of sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum There {
+    /// The bar as it was.
+    Bar,
+    /// One colour, which is not the one it had: all of the window is lit or dimmed.
+    OtherColour,
+    /// Something of the app's own.
+    Else,
+}
+
+impl There {
+    /// What is in the columns `from..to`, where the bar had the colours `was` and nothing in it but the
+    /// buttons.
+    fn look(picture: &Picture, (from, to): (i32, i32), height: i32, was: &[u32]) -> Self {
+        // Between the buttons of a window there is always more than this, with one of them lit too.
+        let enough = |count: usize| count as i32 * 5 >= (to - from) * 2;
+        let rows = 4..height - 3;
+        let off = |x: i32, ink: &dyn Fn(i32) -> u32| {
+            rows.clone().map(|y| difference(picture.at(x, y), ink(y))).max().unwrap_or(0)
+        };
+        let as_it_was = |y: i32| was.get(y as usize).copied().unwrap_or(0);
+        if enough((from..to).filter(|&x| off(x, &as_it_was) <= 12).count()) {
+            return Self::Bar;
+        }
+        let one_colour = (1..8).map(|n| from + (to - from) * n / 8).any(|like| {
+            let ink = |y: i32| picture.at(like, y);
+            let off: Vec<u32> = (from..to).map(|x| off(x, &ink)).collect();
+            // Buttons may be left in it, too faint to be seen as such.
+            !is_pictured(picture, like, height)
+                && enough(off.iter().filter(|off| **off <= 2).count())
+                && off.iter().all(|off| *off <= FAINT)
+        });
+        if one_colour { Self::OtherColour } else { Self::Else }
+    }
 }
 
 impl Reading {
@@ -143,6 +196,11 @@ impl Reading {
             across: None,
             tabs,
             edge: None,
+            drawn: None,
+            pictured: [false; 2],
+            gone: [false; 2],
+            under_lights: Vec::new(),
+            frosted: Vec::new(),
         }
     }
 
@@ -162,6 +220,22 @@ impl Reading {
             Room::Whole => (width - self.width).abs() < shift,
             Room::Free | Room::Piece(_) => width > self.cut() + shift * 2 + self.width - self.buttons,
         }
+    }
+
+    /// The bar there was before what is in place of it now, in a window that is `width` wide by now: its
+    /// buttons are as far from the right end. One that is there is left as it is.
+    pub fn at_width(&self, width: i32) -> Self {
+        let mut now = self.clone();
+        if self.gone == [true; 2] && width != self.width && !self.tint.is_empty() {
+            now.buttons = (width - (self.width - self.buttons)).max(0);
+            now.width = width;
+            now.plain.clear();
+            now.live = [None; 2];
+            now.tint = (0..width.max(1) as usize)
+                .map(|x| self.tint[x * self.tint.len() / width.max(1) as usize])
+                .collect();
+        }
+        now
     }
 
     /// Whether two readings would be shown the same.
@@ -200,15 +274,100 @@ impl Reading {
         {
             return false;
         }
-        let as_tall = |ink: &[u32]| {
-            let last = ink[ink.len() - 1];
-            (0..self.height as usize).map(|y| ink.get(y).copied().unwrap_or(last)).collect()
-        };
-        let (left_ink, right_ink) = (as_tall(&other.left_ink), as_tall(&other.right_ink));
+        let (left_ink, right_ink) =
+            (as_tall(&other.left_ink, self.height), as_tall(&other.right_ink, self.height));
         let (here, there) = (self.width.max(1) as usize, other.tint.len());
         self.tint = (0..here).map(|x| other.tint[x * there / here]).collect();
         (self.left_ink, self.right_ink) = (left_ink, right_ink);
         true
+    }
+
+    /// Where this look found a picture in place of the bar, the bar is as it was in the `last` one: it
+    /// is there again as soon as the picture goes, which nothing may tell of. Unless the app went dark
+    /// or light since: the other end tells, if it is less like it was than like this one.
+    pub fn recall(&mut self, last: &Self) {
+        let apart = |a: &[u32], b: &[u32]| difference(flat(a)[0], flat(b)[0]);
+        let between_ends = apart(&last.left_ink, &last.right_ink);
+        let since = [
+            apart(&self.right_ink, &last.right_ink),
+            apart(&self.left_ink, &last.left_ink),
+        ];
+        let [left, right] = [0, 1].map(|end| {
+            let changed = !self.pictured[1 - end] && since[end] > between_ends;
+            self.pictured[end] && !last.pictured[end] && !changed
+        });
+        if left && !last.left_ink.is_empty() {
+            self.left_ink = as_tall(&last.left_ink, self.height);
+            let half = self.tint.len().min(last.tint.len()) / 2;
+            self.tint[..half].copy_from_slice(&last.tint[..half]);
+            self.pictured[0] = false;
+        }
+        if right && !last.right_ink.is_empty() {
+            self.right_ink = as_tall(&last.right_ink, self.height);
+            // As far from the right end as it was, at any width.
+            let own = (self.width - self.buttons).max(0) as usize;
+            let own = own.min(self.tint.len()).min(last.tint.len());
+            let (here, there) = (self.tint.len() - own, last.tint.len() - own);
+            self.tint[here..].copy_from_slice(&last.tint[there..]);
+            self.pictured[1] = false;
+        }
+    }
+
+    /// Whether the window has its own buttons where this look had them, as far as can be seen: with
+    /// something over them there is no telling, and they are taken to be there still.
+    pub fn is_bar_of(&self, picture: &Picture, told: Told, scale: f32) -> bool {
+        let px = |dip: f32| (dip * scale).round() as i32;
+        let near = |a: i32, b: i32| (a - b).abs() <= px(3.0);
+        let own = self.width - self.buttons;
+        if told.exact {
+            return told.buttons.is_none_or(|(left, _)| near(picture.width - left, own));
+        }
+        let Some((left, middle, 3)) = drawn_buttons(picture, scale) else {
+            return true;
+        };
+        // One that was not read from all three is as tall as a bar with those may be.
+        let level = self.drawn.map_or_else(
+            || (middle + 1..=(middle * 2).max(px(22.0)) + px(REACH)).contains(&self.height),
+            |was| near(middle, was),
+        );
+        near(picture.width - left, own) && level
+    }
+
+    /// What there is at the two ends of this bar, if its own buttons are not to be seen where they were:
+    /// they do not move in a window that keeps its size.
+    fn out_of_sight(&self, picture: &Picture, told: Told, shift: i32, scale: f32) -> Option<[There; 2]> {
+        let was = self.drawn?;
+        if told.standard || self.width != picture.width || self.height >= picture.height {
+            return None;
+        }
+        let near = |a: i32, b: i32| (a - b).abs() <= (3.0 * scale).round() as i32;
+        if told.exact && told.buttons.is_none_or(|(left, _)| !near(left, self.buttons)) {
+            return None;
+        }
+        let own = There::look(picture, (self.buttons, self.width - 3), self.height, &self.right_ink);
+        match drawn_buttons(picture, scale) {
+            Some((left, middle, 3)) if near(left, self.buttons) && near(middle, was) => return None,
+            // Three marks of a picture may lie as buttons do. Those of a bar have the bar around them.
+            Some((.., 3)) if own != There::Else => return None,
+            _ => {}
+        }
+        // The room the marbles are given had nothing in it.
+        let cut = self.cut();
+        let start = match self.room {
+            Room::Whole => own,
+            _ => There::look(picture, (cut + 3, cut + shift - 3), self.height, &self.left_ink),
+        };
+        // One colour after a picture, and no buttons in it, is no bar that is back: the picture was
+        // moved, or made smaller, and that is what is around it.
+        let went_on = |end: usize, there: There| {
+            if self.gone[end] && there == There::OtherColour { There::Else } else { there }
+        };
+        Some([went_on(0, start), went_on(1, own)])
+    }
+
+    /// Whether the app has something else where its buttons were.
+    pub fn is_gone(&self, picture: &Picture, told: Told, shift: i32, scale: f32) -> bool {
+        self.out_of_sight(picture, told, shift, scale).is_some_and(|there| there[1] == There::Else)
     }
 
     /// Whether nothing is drawn from its left end to the window's buttons.
@@ -221,6 +380,33 @@ impl Reading {
             .iter()
             .any(|(from, to)| (*from..*to).contains(&x))
     }
+}
+
+/// How much further down than its buttons tell a bar may end, in points.
+const REACH: f32 = 14.0;
+
+/// How far from what is around it something has to be to be taken for a mark, as of a button.
+const FAINT: u32 = 60;
+
+/// The colours of a bar from the top down, for one `height` tall.
+fn as_tall(ink: &[u32], height: i32) -> Vec<u32> {
+    let last = ink.last().copied().unwrap_or(0xFF00_0000);
+    (0..height.max(0) as usize).map(|y| ink.get(y).copied().unwrap_or(last)).collect()
+}
+
+/// Whether what is in column `x` is a picture and no bar. A bar is one colour from the top down, or
+/// goes from one to another little by little, with a line across it at most.
+fn is_pictured(picture: &Picture, x: i32, height: i32) -> bool {
+    const LINES: usize = 4;
+    (5..height - 3)
+        .filter(|&y| difference(picture.at(x, y), picture.at(x, y - 1)) > 10)
+        .nth(LINES)
+        .is_some()
+}
+
+/// One colour for a column: what all of it comes to.
+fn flat(ink: &[u32]) -> Vec<u32> {
+    vec![mean(ink); ink.len()]
 }
 
 /// Columns of the picture that hold a close, minimize or zoom glyph.
@@ -263,14 +449,14 @@ fn marks(picture: &Picture, scale: f32) -> Vec<Mark> {
             let here = picture.at(from + x, y);
             let left = picture.at(from + (x - near).max(0), y);
             let right = picture.at(from + (x + near).min(w - 1), y);
-            let off_left = difference(here, left) > 60;
-            let beside = off_left && (difference(here, right) > 60 || difference(left, right) < 20);
+            let off_left = difference(here, left) > FAINT;
+            let beside = off_left && (difference(here, right) > FAINT || difference(left, right) < 20);
             // A minimize dash is wider than what is looked at beside it.
             let stacked = y > above && y + above < h && {
                 let up = picture.at(from + x, y - above);
                 let down = picture.at(from + x, y + above);
-                difference(here, up) > 60
-                    && difference(here, down) > 60
+                difference(here, up) > FAINT
+                    && difference(here, down) > FAINT
                     && difference(up, down) < 12
             };
             ink[(y * w + x) as usize] = beside || stacked;
@@ -331,11 +517,14 @@ pub(super) fn glyphs_middle(picture: &Picture, scale: f32) -> Option<i32> {
 
 /// The window's own buttons as drawn: where they start, their middle and how many were found.
 fn drawn_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
-    let usual = usual_buttons(picture, scale);
-    if usual.is_some_and(|(.., count)| count == 3) {
-        return usual;
+    let (usual, arranged) = (usual_buttons(picture, scale), arranged_buttons(picture, scale));
+    match (usual, arranged) {
+        // Icons of the app's in the row below may lie just as the buttons of most: a dash, something
+        // and a cross above them are the window's.
+        (Some((_, row, 3)), Some((_, above, _))) if row - above > (6.0 * scale) as i32 => arranged,
+        (Some((.., 3)), _) => usual,
+        _ => arranged.or(usual),
     }
-    arranged_buttons(picture, scale).or(usual)
 }
 
 /// The three buttons by how they lie, of any size, strength and distance: a dash, something and a
@@ -354,7 +543,9 @@ fn arranged_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> 
             .chunk_by(|a, b| a == b)
             .max_by_key(|same| same.len())
             .map_or(0, |same| same[0]);
-        ink.extend((0..w).map(|x| y >= 2 && difference(picture.at(from + x, y), bar) > 36));
+        // The line around the window is not the app's, and would tie what is beside it together.
+        let inside = |x: i32| y >= 2 && x + 2 < w;
+        ink.extend((0..w).map(|x| inside(x) && difference(picture.at(from + x, y), bar) > 36));
     }
     let drawn = ink.clone();
     let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
@@ -704,7 +895,7 @@ fn goes_on_below(picture: &Picture, to: i32, height: i32, bars: &[u32], least: i
 }
 
 /// Reads the bar in `picture`. `shift` is how much room the traffic lights take, `scale` the
-/// size of one point, `shown` how much is moved now (kept while it fits), and `drags` tells whether the app lets the window be dragged by a place
+/// size of one point, `before` what is shown now (how much of it is moved is kept while it fits), and `drags` tells whether the app lets the window be dragged by a place
 /// of the bar (`None` when it does not say). `None` when the window has no buttons of its own.
 #[cfg(test)]
 pub(super) fn read(
@@ -712,10 +903,10 @@ pub(super) fn read(
     told: Told,
     shift: i32,
     scale: f32,
-    shown: Option<i32>,
+    before: Option<&Reading>,
     drags: impl Fn(i32) -> Option<bool>,
 ) -> Option<Reading> {
-    read_bar(picture, told, shift, scale, shown, drags).ok()
+    read_bar(picture, told, shift, scale, before, drags).ok()
 }
 
 /// Why a bar is not one to put the marbles on.
@@ -734,7 +925,7 @@ pub(super) fn read_bar(
     told: Told,
     shift: i32,
     scale: f32,
-    shown: Option<i32>,
+    before: Option<&Reading>,
     drags: impl Fn(i32) -> Option<bool>,
 ) -> Result<Reading, Unread> {
     let px = |dip: f32| (dip * scale).round() as i32;
@@ -743,15 +934,28 @@ pub(super) fn read_bar(
         return Err(Unread::Nothing);
     }
     let mut drawn = drawn_buttons(picture, scale);
-    // One mark alone, in a window that says nothing of buttons but should have more, is some icon
-    // of the app's.
-    if told.buttons.is_none() && told.many && drawn.is_some_and(|(.., count)| count == 1) {
+    // One mark alone, in a window that should have more, is some icon of the app's where nothing is
+    // said of buttons, and below where they are said to be.
+    let astray = |middle: i32| told.buttons.is_none_or(|(_, bottom)| middle > bottom);
+    if told.many && drawn.is_some_and(|(_, middle, count)| count == 1 && astray(middle)) {
         drawn = None;
     }
+    // What was seen of its buttons is still so when they are out of sight, as under a picture the
+    // app shows over all of its window. The bar stays as it was, all but its colours.
+    let there = before.and_then(|before| before.out_of_sight(picture, told, shift, scale));
+    if there.is_some() {
+        drawn = None;
+    }
+    let gone = there.map_or([false; 2], |there| there.map(|there| there == There::Else));
+    let hidden = before.filter(|_| there.is_some());
+    // An app that tells of its buttons does so with the bar there, and has another if it says so.
+    let held = hidden.filter(|_| !told.exact || gone.contains(&true));
+    let all_drawn = drawn.filter(|(.., count)| *count == 3 && !told.standard).map(|(_, middle, _)| middle);
     let tallest = px(118.0).min(picture.height);
     let mut height = told.buttons.map_or(px(32.0), |(_, bottom)| bottom);
     let (mut buttons, mut middle) = match told.buttons {
         Some((left, _)) => (left, height / 2),
+        None if held.is_some() => (0, 0),
         None => (drawn.ok_or(Unread::Nothing)?.0, height / 2),
     };
     if let Some((left, center, _)) = drawn {
@@ -773,7 +977,10 @@ pub(super) fn read_bar(
     if !told.standard {
         // The buttons of a maximized window may not be in the middle of its bar.
         let least = if told.exact { height } else { (middle + px(9.0)).min(height) };
-        height = end_of_bar(picture, (least, height), tallest, px(14.0), buttons);
+        height = end_of_bar(picture, (least, height), tallest, px(REACH), buttons);
+    }
+    if let Some(before) = held {
+        (height, middle, buttons) = (before.height, before.middle, before.buttons);
     }
 
     let (top, bottom) = (4, height - 3);
@@ -849,7 +1056,7 @@ pub(super) fn read_bar(
             })
             .map_or(Room::Whole, |&(a, _)| Room::Piece(a + 3)),
     };
-    let room = match (shown, room) {
+    let room = match (before.map(Reading::cut), room) {
         (Some(cut), Room::Whole | Room::Piece(_))
             if !tabs && cut > 0 && still_fits(picture, cut, shift, height, middle, &bars, px(22.0)) =>
         {
@@ -857,6 +1064,7 @@ pub(super) fn read_bar(
         }
         _ => room,
     };
+    let (room, tabs) = held.map_or((room, tabs), |before| (before.room, before.tabs));
     // What is moved over for the marbles is only as tall as the bar: something there that goes on
     // below it would be torn in two, its top beside the marbles and the rest under them.
     let moved = match room {
@@ -864,7 +1072,7 @@ pub(super) fn read_bar(
         Room::Piece(cut) => cut,
         Room::Whole => buttons,
     };
-    if !tabs && !told.standard && goes_on_below(picture, moved, height, &bars, px(12.0)) {
+    if held.is_none() && !tabs && !told.standard && goes_on_below(picture, moved, height, &bars, px(12.0)) {
         return Err(Unread::NoRoom);
     }
     // The lights are at the left end, and so is the colour behind them.
@@ -874,16 +1082,48 @@ pub(super) fn read_bar(
         Room::Whole => behind,
     });
     if !told.standard
+        && held.is_none()
         && let Some(ink) = beside
         && (ink - middle).abs() > px(2.0)
         && (ink - middle).abs() <= px(16.0)
     {
         middle = ink.clamp(px(7.0), height - px(7.0));
     }
-    let between = between_buttons(picture, (buttons, behind), (middle, height), px(3.0));
-    let tint = tint(picture, middle, &plain, &between, picture.at(left, middle));
-    let live = [(left, 0, shift + px(2.0)), (behind, buttons, width)]
+    let mut pictured =
+        [left, behind].map(|x| !told.standard && is_pictured(picture, x, height));
+    let between = if pictured[1] {
+        Vec::new()
+    } else {
+        between_buttons(picture, (buttons, behind), (middle, height), px(3.0))
+    };
+    // A picture has no colour to go on with over the buttons: one row of it drawn out is stripes. The
+    // other end is still the bar, or it is one colour for all.
+    let [left_ink, right_ink] = [left, behind].map(|x| picture.column(x, height));
+    let (left_ink, right_ink) = match pictured {
+        [false, false] => (left_ink, right_ink),
+        [false, true] => (left_ink.clone(), left_ink),
+        [true, false] => (right_ink.clone(), right_ink),
+        [true, true] => (flat(&left_ink), flat(&right_ink)),
+    };
+    let tint = tint(picture, middle, &plain, &between, left_ink[middle as usize]);
+    let mut live = [(left, 0, shift + px(2.0)), (behind, buttons, width)]
         .map(|(x, from, to)| same_around(picture, (x, middle), height, &tint[from as usize..to as usize]));
+    for (end, there) in there.into_iter().flatten().enumerate() {
+        // Nor is it known what colour the bar has under that, but where all of it has another now. Only
+        // a place known to have nothing in it is good to be shown live later too.
+        if there == There::Else {
+            (live[end], pictured[end]) = (None, true);
+        } else if let Some(before) = held {
+            live[end] = live[end].and(before.live[end]);
+            pictured[end] |= there == There::Bar && live[end].is_none();
+        }
+    }
+    let under_lights = if gone[0] {
+        (0..height).flat_map(|y| (0..shift).map(move |x| picture.at(x, y) | 0xFF00_0000)).collect()
+    } else {
+        Vec::new()
+    };
+    let frosted = if gone == [true; 2] { frosted(picture, height) } else { Vec::new() };
     Ok(Reading {
         width,
         height,
@@ -891,15 +1131,31 @@ pub(super) fn read_bar(
         buttons,
         room,
         live,
-        even: (2..height)
-            .all(|y| difference(picture.at(left, y), picture.at(behind, y)) == 0),
-        left_ink: picture.column(left, height),
-        right_ink: picture.column(behind, height),
+        even: held.is_none_or(|before| before.even)
+            && (2..height).all(|y| difference(picture.at(left, y), picture.at(behind, y)) == 0),
+        left_ink,
+        right_ink,
         tint,
         plain,
-        across: across(picture, height, scale),
+        across: held.map_or_else(|| across(picture, height, scale), |before| before.across),
         tabs,
-        edge: end,
+        edge: held.map_or(end, |before| before.edge),
+        drawn: all_drawn.or(hidden.and_then(|before| before.drawn)),
+        pictured,
+        gone,
+        under_lights,
+        frosted,
+    })
+}
+
+/// The first `height` rows of a picture as they are seen through frosted glass: one colour a column.
+fn frosted(picture: &Picture, height: i32) -> Vec<u32> {
+    let columns: Vec<u32> = (0..picture.width).map(|x| mean(&picture.column(x, height))).collect();
+    let around = height.max(1) as usize;
+    // Twice over there are no edges left of the first time.
+    (0..2).fold(columns, |ink, _| {
+        let near = |x: usize| x.saturating_sub(around)..(x + around + 1).min(ink.len());
+        (0..ink.len()).map(|x| mean(&ink[near(x)])).collect()
     })
 }
 
@@ -1129,17 +1385,17 @@ fn behind_buttons(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const BAR: u32 = 0x202124;
     const INK: u32 = 0xF0F0F0;
     const SHIFT: i32 = 70;
 
-    struct Draw(Picture);
+    pub struct Draw(pub(in super::super) Picture);
 
     impl Draw {
-        fn bar(width: i32, height: i32) -> Self {
+        pub fn bar(width: i32, height: i32) -> Self {
             let mut draw = Self(Picture {
                 pixels: vec![BAR; (width * 140) as usize],
                 width,
@@ -1149,7 +1405,7 @@ mod tests {
             draw
         }
 
-        fn fill(&mut self, left: i32, top: i32, right: i32, bottom: i32, ink: u32) {
+        pub fn fill(&mut self, left: i32, top: i32, right: i32, bottom: i32, ink: u32) {
             for y in top..bottom {
                 for x in left..right {
                     self.0.pixels[(y * self.0.width + x) as usize] = ink;
@@ -1272,7 +1528,8 @@ mod tests {
                 .words(300, 600, 16)
                 .buttons(20, 46, 10)
         };
-        let shown = look(&bar(120), SILENT).cut();
+        let before = look(&bar(120), SILENT);
+        let shown = before.cut();
         let mut draw = bar(120);
         for x in 20..260 {
             draw.fill(x, 32, x + 1, 40, 0x080808 + (x as u32 % 2) * 0x202020);
@@ -1283,12 +1540,12 @@ mod tests {
             "on its own it would: {:?}",
             alone.room
         );
-        let kept = read(&draw.0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        let kept = read(&draw.0, SILENT, SHIFT, 1.0, Some(&before), silent).unwrap();
         assert_eq!(kept.room, Room::Piece(shown));
         // Something really there does move it, and less of it too.
-        let more = read(&bar(170).0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        let more = read(&bar(170).0, SILENT, SHIFT, 1.0, Some(&before), silent).unwrap();
         assert!(more.cut() > shown);
-        let less = read(&bar(60).0, SILENT, SHIFT, 1.0, Some(shown), silent).unwrap();
+        let less = read(&bar(60).0, SILENT, SHIFT, 1.0, Some(&before), silent).unwrap();
         assert!(less.cut() < shown, "{}", less.cut());
     }
 
@@ -1908,5 +2165,406 @@ mod tests {
         assert!(first.same_shape(&look(&draw(121), SILENT)));
         assert!(!first.same_shape(&look(&draw(180), SILENT)));
         assert!(first.is_plain(400) && !first.is_plain(60));
+    }
+
+    /// What Windows says of the buttons of an app that draws its own: wider and taller than they are.
+    const BY_WINDOWS: Told =
+        Told { buttons: Some((853, 22)), exact: false, standard: false, many: true };
+
+    /// A chat app: small buttons in a low bar, and under it the name of the place, with a search
+    /// whose icon is near the end of the row.
+    pub fn chat() -> Draw {
+        let mut draw = Draw::bar(1000, 140);
+        for (left, top, right, bottom) in
+            [(48, 22, 1000, 23), (48, 23, 49, 140), (48, 55, 1000, 56), (290, 56, 291, 140)]
+        {
+            draw.fill(left, top, right, bottom, 0x404146);
+        }
+        for top in [58, 100] {
+            draw.fill(10, top, 38, top + 28, 0x4682B4);
+        }
+        draw.fill(24, 6, 33, 15, INK);
+        let mut draw = draw.words(59, 180, 38);
+        cross(&mut draw, 977, 37, 4);
+        small_buttons(draw)
+    }
+
+    /// Six pixels each, 24 from one to the next.
+    fn small_buttons(mut draw: Draw) -> Draw {
+        let end = draw.0.width;
+        for n in 0..6 {
+            draw.fill(end - 14 + n, 7 + n, end - 13 + n, 8 + n, INK);
+            draw.fill(end - 9 - n, 7 + n, end - 8 - n, 8 + n, INK);
+        }
+        draw.fill(end - 39, 7, end - 31, 15, INK);
+        draw.fill(end - 38, 8, end - 32, 14, BAR);
+        draw.fill(end - 63, 10, end - 55, 11, INK);
+        draw
+    }
+
+    fn cross(draw: &mut Draw, x: i32, y: i32, half: i32) {
+        for n in -half..=half {
+            draw.fill(x + n, y + n, x + n + 1, y + n + 1, INK);
+            draw.fill(x - n, y + n, x - n + 1, y + n + 1, INK);
+        }
+    }
+
+    /// The same window with a picture over all of it but its left, and a cross to close that.
+    fn picture_over(from: i32) -> Draw {
+        let mut draw = Draw::bar(1000, 140);
+        for y in 0..140 {
+            let light = [0x00_0000, 0x40_3A20, 0x12_1208, 0x55_5014][(y % 4) as usize];
+            let ink = if y < 36 { 0x96_8CB8 } else { 0x80_7860 };
+            draw.fill(from, y, 1000, y + 1, ink + light);
+        }
+        cross(&mut draw, 977, 37, 4);
+        draw
+    }
+
+    #[test]
+    fn an_icon_below_the_buttons_is_not_one_of_them() {
+        let read = look(&chat(), BY_WINDOWS);
+        assert_eq!((read.height, read.width - read.buttons), (22, 71));
+        // The app's own are out of sight, and that icon is all that is left at the end.
+        for from in [300, 2] {
+            let read = look(&picture_over(from), BY_WINDOWS);
+            assert!(read.height <= 36, "{} rows, from {from}", read.height);
+        }
+    }
+
+    /// Icons of the next row that lie as buttons do, as far from each other as most apps have them.
+    #[test]
+    fn a_row_of_icons_below_the_buttons_is_not_them() {
+        let mut draw = chat();
+        for x in [951, 925] {
+            draw.fill(x - 5, 32, x + 5, 42, INK);
+            draw.fill(x - 4, 33, x + 4, 41, BAR);
+        }
+        assert_eq!(usual_buttons(&draw.0, 1.0).map(|(_, middle, count)| (middle, count)), Some((37, 3)));
+        let read = look(&draw, BY_WINDOWS);
+        assert_eq!((read.height, read.width - read.buttons), (22, 71));
+    }
+
+    /// The line Windows draws around a window goes down its last columns, and the frame of a search
+    /// up to it: together they are around the cross of the app, and no part of it.
+    #[test]
+    fn the_edge_of_the_window_is_no_part_of_its_buttons() {
+        let mut draw = chat();
+        draw.fill(999, 0, 1000, 140, 0x7A7A7A);
+        draw.fill(790, 28, 990, 29, 0x7A7A7A);
+        draw.fill(790, 48, 990, 49, 0x7A7A7A);
+        let read = look(&draw, BY_WINDOWS);
+        assert_eq!((read.height, read.width - read.buttons), (22, 71));
+    }
+
+    /// The same window in the other appearance.
+    pub fn light(mut draw: Draw) -> Draw {
+        draw.0.pixels.iter_mut().for_each(|ink| *ink = 0xFF_FFFF - (*ink & 0xFF_FFFF));
+        draw
+    }
+
+    /// The same window on a display of twice the scale.
+    fn twice(draw: &Draw) -> Draw {
+        let (width, height) = (draw.0.width * 2, draw.0.height * 2);
+        let at = |n: i32| draw.0.at(n % width / 2, n / width / 2);
+        Draw(Picture { pixels: (0..width * height).map(at).collect(), width, height })
+    }
+
+    fn is_striped(ink: &[u32]) -> bool {
+        ink.windows(2).skip(4).any(|two| difference(two[0], two[1]) > 10)
+    }
+
+    /// The report: a picture over all of a chat app, and stripes of it over the buttons from then on.
+    #[test]
+    fn a_picture_is_never_the_colour_of_the_bar() {
+        for from in [300, 2] {
+            for draw in [picture_over(from), light(picture_over(from))] {
+                assert!(is_striped(&draw.0.column(900, 22)), "the picture is one");
+                let read = look(&draw, BY_WINDOWS);
+                assert!(!is_striped(&read.right_ink), "from {from}: {:06x?}", read.right_ink);
+                assert!(!is_striped(&read.left_ink), "from {from}: {:06x?}", read.left_ink);
+                assert_eq!(read.live[1], None, "nor is it shown live");
+            }
+        }
+        // A bar that goes from one colour to another is no picture, nor is one with a line across.
+        let mut bar = Draw::bar(1000, 48);
+        for y in 0..48 {
+            bar.fill(0, y, 1000, y + 1, 0x202020 + y as u32 * 0x03_0303);
+        }
+        bar.fill(0, 30, 1000, 31, 0x101010);
+        let read = look(&bar.buttons(18, 46, 10), SILENT);
+        assert_eq!(read.pictured, [false; 2]);
+        assert!(difference(read.right_ink[8], read.right_ink[26]) > 100, "it goes on as it does");
+    }
+
+    #[test]
+    fn what_hides_the_buttons_of_a_window_moves_nothing_in_its_bar() {
+        for (page, over) in [
+            (chat(), picture_over(300)),
+            (chat(), picture_over(2)),
+            (light(chat()), light(picture_over(300))),
+            // All of it dark, as behind something large, and with nothing drawn.
+            (chat(), { let mut dark = Draw::bar(1000, 140); dark.fill(0, 0, 1000, 140, 0x0A0A0B); dark }),
+        ] {
+            let bar = look(&page, BY_WINDOWS);
+            let mut under = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+            assert!(under.same_shape(&bar), "{:?} for {:?}", under.room, bar.room);
+            under.recall(&bar);
+            for ink in [&under.right_ink, &under.left_ink] {
+                assert!(!is_striped(ink), "{ink:06x?}");
+            }
+            // What is shown live is from where the bar is known to have nothing in it.
+            for end in 0..2 {
+                assert!(under.live[end].is_none() || under.live[end] == bar.live[end]);
+            }
+            // Look after look, and then the page is there again.
+            let still = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&under), silent).unwrap();
+            assert!(still.same_shape(&bar));
+            let mut back = read(&page.0, BY_WINDOWS, SHIFT, 1.0, Some(&still), silent).unwrap();
+            back.recall(&still);
+            assert!(back.same_shape(&bar) && back.right_ink == bar.right_ink && back.live == bar.live);
+        }
+    }
+
+    /// The app goes from dark to light, or back, just as the picture is over its buttons.
+    #[test]
+    fn a_colour_from_before_the_app_changed_its_own_is_not_recalled() {
+        for (page, over) in
+            [(chat(), light(picture_over(300))), (light(chat()), picture_over(300))]
+        {
+            let bar = look(&page, BY_WINDOWS);
+            let mut under = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+            under.recall(&bar);
+            let now = over.0.at(150, 11);
+            assert!(difference(now, bar.left_ink[11]) > 300, "it is another appearance");
+            assert!(under.right_ink.iter().skip(4).all(|&ink| difference(ink, now) < 12));
+            let own = under.buttons as usize;
+            assert!(under.tint[own..].iter().all(|&ink| difference(ink, now) < 12), "all along it");
+            // Nor at the look after that one.
+            let mut still = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&under), silent).unwrap();
+            still.recall(&under);
+            assert_eq!((&still.right_ink, &still.tint[own..]), (&under.right_ink, &under.tint[own..]));
+        }
+    }
+
+    /// Buttons that are seen say where they are, whatever was known: only those out of sight are where
+    /// they were, and not in a window of another width.
+    #[test]
+    fn a_bar_that_changed_is_read_again() {
+        let bar = look(&chat(), BY_WINDOWS);
+        let taller = Draw::bar(1000, 48).words(20, 120, 24).buttons(24, 46, 10);
+        let now = read(&taller.0, SILENT, SHIFT, 1.0, Some(&bar), silent).unwrap();
+        assert_eq!((now.height, now.width - now.buttons), (48, 138));
+        let narrower = Draw::bar(900, 140);
+        let told = Told { buttons: Some((762, 30)), ..BY_WINDOWS };
+        let now = read(&narrower.0, told, SHIFT, 1.0, Some(&bar), silent).unwrap();
+        assert_eq!(now.buttons, 762, "as Windows has it");
+    }
+
+    #[test]
+    fn colours_that_are_recalled_stay_at_their_end() {
+        let shade = |width: i32| {
+            let mut draw = Draw::bar(width, 32);
+            for x in 0..width {
+                draw.fill(x, 0, x + 1, 32, 0x202020 + ((width - x) / 12) as u32);
+            }
+            look(&draw.words(20, 60, 16).buttons(16, 46, 10), SILENT)
+        };
+        let last = shade(1000);
+        let mut now = shade(1400);
+        now.pictured = [false, true];
+        now.tint.fill(0xFF80_60C0);
+        now.right_ink.fill(0xFF80_60C0);
+        now.recall(&last);
+        assert_eq!(now.tint[1400 - 138..], last.tint[1000 - 138..]);
+        assert_eq!(now.right_ink, last.right_ink);
+        assert_eq!(now.tint[0], 0xFF80_60C0, "the other end was seen");
+        assert_eq!(now.pictured, [false; 2]);
+    }
+
+    #[test]
+    fn a_window_is_known_by_where_its_buttons_are() {
+        let right = look(&chat(), BY_WINDOWS);
+        for draw in [chat(), light(chat())] {
+            assert!(right.is_bar_of(&draw.0, BY_WINDOWS, 1.0));
+        }
+        assert!(right.is_bar_of(&picture_over(300).0, BY_WINDOWS, 1.0), "there is no telling");
+        // As it was read before: from a cross over the picture.
+        let ink = vec![0xFF2C_2D32; 74];
+        let wrong = Reading::kept((1000, 74, 37, 954), Room::Free, false, false, ink.clone(), ink.clone(), ink);
+        assert!(!wrong.is_bar_of(&chat().0, BY_WINDOWS, 1.0));
+        // In the right place, but three times as tall as a bar with those buttons is.
+        let ink = vec![0xFF2C_2D32; 74];
+        let tall = Reading::kept((1000, 74, 37, 929), Room::Free, false, false, ink.clone(), ink.clone(), ink);
+        assert!(!tall.is_bar_of(&chat().0, BY_WINDOWS, 1.0));
+        // The app itself tells.
+        let exact = Told { buttons: Some((929, 22)), exact: true, ..BY_WINDOWS };
+        assert!(right.is_bar_of(&picture_over(300).0, exact, 1.0));
+        assert!(!wrong.is_bar_of(&picture_over(300).0, exact, 1.0));
+        // At twice the size.
+        let (large, told) = (twice(&chat()), Told { buttons: Some((1706, 44)), ..BY_WINDOWS });
+        let read = read(&large.0, told, SHIFT * 2, 2.0, None, silent).unwrap();
+        assert_eq!((read.height, read.width - read.buttons), (44, 142));
+        assert!(read.is_bar_of(&large.0, told, 2.0));
+    }
+
+    /// A photograph over all of a window, with something upright in it and a cross to close it: smooth
+    /// for the most part, but no two columns of it are the same.
+    pub fn photo() -> Draw {
+        photo_in(1000)
+    }
+
+    /// The same in a window `width` wide.
+    fn photo_in(width: i32) -> Draw {
+        let mut draw = Draw::bar(width, 140);
+        for y in 0..140i32 {
+            for x in 0..width {
+                let grain = ((x * 73 + y * 151) ^ (x * y)) & 3;
+                let ink = |r: i32, g: i32, b: i32| ((r << 16) | (g << 8) | b) as u32;
+                let ink = match x {
+                    0..630 => ink(150 - x / 20 + grain, 142 - x / 16 + grain, 132 - x / 12 + grain),
+                    630..640 => 0x18_1618,
+                    _ if y < 16 => ink(150 + (x + y * 5) % 40, 60 + grain, 66 + grain),
+                    _ => ink(100 - y / 3 + (x * 7 % 13), 44 + grain, 60 + grain),
+                };
+                draw.fill(x, y, x + 1, y + 1, ink);
+            }
+        }
+        draw.fill(width - 36, 24, width - 10, 50, 0x101012);
+        cross(&mut draw, width - 23, 37, 4);
+        draw
+    }
+
+    /// The report: a photo opened in a chat app, and a piece of its bar at each end of it.
+    #[test]
+    fn a_bar_that_is_gone_is_not_painted_on_what_is_there() {
+        for page in [chat(), light(chat())] {
+            let bar = look(&page, BY_WINDOWS);
+            assert_eq!(bar.gone, [false; 2]);
+            for (over, gone) in [
+                (photo(), [true, true]),
+                (light(photo()), [true, true]),
+                (picture_over(2), [true, true]),
+            ] {
+                let mut last = bar.clone();
+                // Look after look, for as long as it is there.
+                for _ in 0..3 {
+                    let mut now = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&last), silent).unwrap();
+                    now.recall(&last);
+                    assert!(now.same_shape(&bar));
+                    assert_eq!(now.gone, gone);
+                    assert_eq!((&now.left_ink, &now.right_ink), (&bar.left_ink, &bar.right_ink));
+                    assert_eq!(now.under_lights.len(), (SHIFT * now.height) as usize);
+                    assert_eq!(now.under_lights[70 * 5 + 9] & 0xFF_FFFF, over.0.at(9, 5) & 0xFF_FFFF);
+                    assert_eq!(now.frosted.len(), now.width as usize);
+                    let steps = now.frosted.windows(2).map(|two| difference(two[0], two[1]));
+                    assert!(steps.max().unwrap() <= 12, "nothing in it has an edge");
+                    last = now;
+                }
+                let back = read(&page.0, BY_WINDOWS, SHIFT, 1.0, Some(&last), silent).unwrap();
+                assert!(back.same_shape(&bar) && back.gone == [false; 2] && back.under_lights.is_empty() && back.frosted.is_empty());
+            }
+        }
+        // Its start is still there under the marbles, and only what was over the buttons goes.
+        let bar = look(&chat(), BY_WINDOWS);
+        let now = read(&picture_over(300).0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+        assert_eq!(now.gone, [false, true]);
+        assert!(now.frosted.is_empty(), "there is some of the bar left");
+    }
+
+    /// With a photo open the window is made larger, or maximized: that was read as a bar of its own, and
+    /// painted on it at both ends.
+    #[test]
+    fn a_window_that_changes_its_size_under_a_photo_has_the_bar_it_had() {
+        let bar = look(&chat(), BY_WINDOWS);
+        let mut open = read(&photo().0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+        open.recall(&bar);
+        for width in [1366, 700] {
+            let over = photo_in(width);
+            let last = open.at_width(width);
+            let mut now = read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(&last), silent).unwrap();
+            now.recall(&open);
+            assert_eq!((now.width, now.gone), (width, [true; 2]));
+            assert_eq!((now.height, now.middle, now.width - now.buttons), (bar.height, bar.middle, 71));
+            assert_eq!((&now.left_ink, now.tint.len()), (&bar.left_ink, width as usize));
+            assert!(last.is_gone(&over.0, BY_WINDOWS, SHIFT, 1.0) && !open.is_gone(&over.0, BY_WINDOWS, SHIFT, 1.0));
+        }
+        // A bar that is there is laid out anew by the app, and read so.
+        assert_eq!(bar.at_width(1366), bar);
+    }
+
+    /// A photo that is made smaller, or moved aside, has the dark around it at the ends of the window: it
+    /// is still open, and the pieces of the bar are not to come and go as it moves.
+    #[test]
+    fn what_is_around_a_photo_is_not_the_bar_that_came_back() {
+        for page in [chat(), light(chat())] {
+            let bar = look(&page, BY_WINDOWS);
+            let mut around = photo();
+            around.fill(0, 0, 200, 140, 0x0A_0A0C);
+            around.fill(800, 0, 1000, 140, 0x0A_0A0C);
+            let look = |over: &Draw, last: &Reading| {
+                read(&over.0, BY_WINDOWS, SHIFT, 1.0, Some(last), silent).unwrap()
+            };
+            let open = look(&photo(), &bar);
+            let moved = look(&around, &open);
+            assert_eq!(moved.gone, [true; 2]);
+            assert_eq!(look(&photo(), &moved).gone, [true; 2]);
+            assert_eq!(look(&page, &moved).gone, [false; 2], "it closed");
+            // The app went light or dark meanwhile: the bar has its buttons in it.
+            let other = if page.0.at(3, 3) == chat().0.at(3, 3) { light(chat()) } else { chat() };
+            assert_eq!(look(&other, &moved).gone, [false; 2]);
+            // With the bar there until then it is all of the window that went dark, the bar with it.
+            assert_eq!(look(&around, &bar).gone, [false; 2]);
+        }
+    }
+
+    /// Where the bar goes on, or has another colour all over, what covers the buttons stays.
+    #[test]
+    fn a_bar_that_is_there_is_not_gone() {
+        let bar = look(&chat(), BY_WINDOWS);
+        let mut dark = chat();
+        dark.0.pixels.iter_mut().for_each(|ink| *ink = (*ink >> 2) & 0x3F_3F3F);
+        // A button that is lit, with its glyph in it, and one that is not seen: not three marks.
+        let mut lit = chat();
+        lit.fill(977, 0, 1000, 22, 0xC4_2B1C);
+        lit.fill(953, 0, 976, 22, BAR);
+        for (what, draw) in [("dark", dark), ("light", light(Draw::bar(1000, 140))), ("lit", lit)] {
+            let now = read(&draw.0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+            assert_eq!(now.gone, [false; 2], "{what}");
+        }
+        // Another bar, taller and with larger buttons, is read as it is.
+        let taller = Draw::bar(1000, 48).words(20, 120, 24).buttons(24, 46, 10);
+        let now = read(&taller.0, BY_WINDOWS, SHIFT, 1.0, Some(&bar), silent).unwrap();
+        assert_eq!((now.gone, now.height), ([false; 2], 48));
+    }
+
+    /// The same in an app that tells where its buttons are, and goes on doing so.
+    #[test]
+    fn a_bar_that_is_gone_is_so_whatever_the_app_tells() {
+        let told = Told { buttons: Some((929, 22)), exact: true, standard: false, many: true };
+        let bar = read(&chat().0, told, SHIFT, 1.0, None, silent).unwrap();
+        let mut last = bar.clone();
+        for _ in 0..2 {
+            let mut now = read(&photo().0, told, SHIFT, 1.0, Some(&last), silent).unwrap();
+            now.recall(&last);
+            assert_eq!(now.gone, [true; 2]);
+            assert!(now.same_shape(&bar) && now.right_ink == bar.right_ink);
+            last = now;
+        }
+        let back = read(&chat().0, told, SHIFT, 1.0, Some(&last), silent).unwrap();
+        assert!(back.gone == [false; 2] && back.same_shape(&bar));
+        // Windows' own bar is never the app's to draw over.
+        let told = Told { standard: true, ..told };
+        assert_eq!(read(&photo().0, told, SHIFT, 1.0, Some(&bar), silent).unwrap().gone, [false; 2]);
+    }
+
+    #[test]
+    fn a_bar_that_is_gone_is_told_at_twice_the_size() {
+        let told = Told { buttons: Some((1706, 44)), ..BY_WINDOWS };
+        let bar = read(&twice(&chat()).0, told, SHIFT * 2, 2.0, None, silent).unwrap();
+        let now = read(&twice(&photo()).0, told, SHIFT * 2, 2.0, Some(&bar), silent).unwrap();
+        assert_eq!(now.gone, [true; 2]);
+        let back = read(&twice(&chat()).0, told, SHIFT * 2, 2.0, Some(&now), silent).unwrap();
+        assert_eq!(back.gone, [false; 2]);
     }
 }

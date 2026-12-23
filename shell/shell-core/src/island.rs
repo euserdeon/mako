@@ -424,6 +424,8 @@ pub struct Island {
     full_screen: bool,
     /// Away for another reason, until there is news or the pointer comes.
     away: bool,
+    /// Something of Mako's own has the whole display, until it goes.
+    aside: bool,
     hovered: bool,
     open: Option<IslandTab>,
     last_tab: IslandTab,
@@ -483,6 +485,7 @@ impl Island {
             timer: false,
             full_screen: false,
             away: false,
+            aside: false,
             hovered: false,
             open: None,
             last_tab: IslandTab::Home,
@@ -588,6 +591,24 @@ impl Island {
         self.settle();
     }
 
+    /// Whether something of Mako's own has the whole display, as Mission Control. There is nothing of
+    /// it then, whatever it hides for: neither the pointer nor news bring it, only the levels.
+    pub fn set_aside(&mut self, aside: bool) {
+        if self.aside == aside {
+            return;
+        }
+        self.aside = aside;
+        if aside {
+            (self.open, self.closes_in, self.hovered) = (None, None, false);
+            self.news = self.news.filter(|(news, _)| news.module() == IslandModule::Levels);
+        }
+        self.settle();
+    }
+
+    pub const fn is_aside(&self) -> bool {
+        self.aside
+    }
+
     pub fn set_hovered(&mut self, hovered: bool) {
         self.hovered = hovered;
         self.closes_in = (!hovered && self.open.is_some()).then_some(CLOSES_AFTER);
@@ -595,6 +616,7 @@ impl Island {
             && self.open.is_none()
             && self.prefs.opening == IslandOpening::Hover
             && !self.full_screen
+            && !self.aside
         {
             self.open(self.last_tab);
         }
@@ -606,6 +628,7 @@ impl Island {
         let levels = news.module() == IslandModule::Levels;
         if !self.prefs.has(news.module())
             || (self.full_screen && !(levels && self.prefs.over_full_screen))
+            || (self.aside && !levels)
         {
             return false;
         }
@@ -720,7 +743,7 @@ impl Island {
         if let Some((news, _)) = self.news {
             return IslandView::News(news);
         }
-        if self.full_screen {
+        if self.full_screen || self.aside {
             return IslandView::Away;
         }
         if let Some(tab) = self.open {
@@ -1171,6 +1194,39 @@ mod tests {
         assert!(!island.tell(IslandNews::Brightness));
         island.set_behind(false, true);
         assert_eq!(island.view(), IslandView::Music, "a window under it is no reason yet");
+    }
+
+    #[test]
+    fn there_is_nothing_of_it_while_mission_control_is_open() {
+        // Whatever it is set to hide for, and also where it never does.
+        use MenuBarHideMode::{Always, FullScreen, Never, WithWindow};
+        for hide in [Never, FullScreen, WithWindow, Always] {
+            let opening = IslandOpening::Hover;
+            let mut island = Island::new(IslandPreferences { hide, opening, ..on() });
+            island.set_music(IslandMusic::Playing);
+            island.set_behind(false, false);
+            run(&mut island, 2.0);
+            let before = island.view();
+            island.open(IslandTab::Home);
+            island.set_aside(true);
+            run(&mut island, 2.0);
+            assert!(island.is_gone(), "{hide:?}: nothing of it, and nothing to draw");
+            island.set_hovered(true);
+            assert_eq!(island.view(), IslandView::Away, "{hide:?}: the pointer is for the desktops");
+            island.set_hovered(false);
+            assert!(!island.tell(IslandNews::Copied));
+            assert!(island.tell(IslandNews::Volume), "the keys of the volume still answer");
+            run(&mut island, 4.0);
+            assert!(island.is_gone());
+            island.set_aside(false);
+            assert_eq!(island.view(), before, "{hide:?}: back as it was, and not open");
+        }
+
+        // What it was telling goes with it.
+        let mut island = Island::new(on());
+        assert!(island.tell(IslandNews::Copied));
+        island.set_aside(true);
+        assert_eq!(island.view(), IslandView::Away);
     }
 
     #[test]

@@ -14,3 +14,16 @@
 
 3. **Strict Non-Injection Policy**:
    - Mako contains zero DWM/process injection, zero third-party window subclassing, and zero decorator DLLs. All window chrome and animations apply exclusively to Mako's own windows or run out-of-process with `WDA_NONE` for the Dock, menus, and overlays.
+
+## Why Mako May Run as Administrator, and `mako-ctl`
+
+1. **Why it does**: only by the user's own choice, *Settings → General → Run Mako as administrator* (`run_as_admin`, off by default). Windows' UIPI keeps a normal program from acting on the windows of an administrator's. Without the rights Mako cannot place, snap or maximize those windows, give them marbles or bars, or send them keys; its keyboard hooks (`Alt+Tab`, the Windows key) hear nothing while one of them is in front; and Activity Monitor has no network by program. It still minimizes, restores and closes them. With the rights it loses files dropped on the Dock, UAC asks at each start, and no normal program can control it.
+   - The way out, not done: a normal Mako and a small elevated helper with a closed list of its own (place and show a window, the keyboard hooks). It has to be installed where only an administrator writes.
+
+2. **`mako-ctl`**: the contract is `shell-ipc/src/control.rs`, the server `platform-windows/src/control/`, the tool `shell/ctl-bin`.
+   - *Threat*: any program of the user's can reach the pipe. So each command is one a click already does, takes only numbers and names from a list, and a window must be one the Dock lists. There is no command to close a window or to change a setting.
+   - *Who*: the pipe's rights let in the user (and not its owner beyond reading them, nor the network, nor anything below medium integrity); the token of each client is read by impersonation; one instance, first of its name, or none at all.
+   - *Consent*: `dock.json` and the Dock's pipe can be written by any program, so an elevated Mako does not go by the switch alone. It asks in its own glass dialog, which UIPI keeps those programs from clicking, and keeps the yes in `HKLM\SOFTWARE\Mako\ToolControl`, by user SID. Turning the switch off takes it back, at the next start as administrator if Mako was not one.
+   - *Restart*: goes through Explorer, as the user. Carrying the rights over would let a program swap `mako-shell.exe` in a folder it can write to and have it started as administrator.
+   - *Stuck Dock*: `status`, `threads` and `trace` do not wait for the Dock's thread. A command it does not take in 3 s is refused as busy and dropped; `quit` ends the process 5 s later all the same.
+   - *Left behind*: a held Dock goes back after 60 s, a switcher a tool opened closes after 10 s.

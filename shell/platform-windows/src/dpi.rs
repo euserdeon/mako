@@ -155,7 +155,7 @@ fn metrics_of(hmon: HMONITOR) -> MonitorMetrics {
         .unwrap_or_default()
 }
 
-fn query_monitor_entry(hmon: HMONITOR) -> Option<MonitorEntry> {
+pub(crate) fn query_monitor_entry(hmon: HMONITOR) -> Option<MonitorEntry> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()

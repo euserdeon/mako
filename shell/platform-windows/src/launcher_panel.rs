@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use shell_core::i18n::{finder_strings, with_language};
 use shell_core::{
     AppKind, ControlCenterState, DockThemeMode, IconBitmap, Language, LauncherCard,
-    LauncherPreferences, LauncherTab, ScreenRect, SpotlightAction, SpotlightEntry, SpotlightItem,
+    LauncherPreferences, LauncherStyle, LauncherTab, ScreenRect, SpotlightAction, SpotlightEntry, SpotlightItem,
     SpotlightItemKind, build_spotlight_results, fold_latin_lower, ui_strings,
 };
 use shell_ui::{GlassMenuEntry, GlassMenuIcon};
@@ -51,7 +51,7 @@ use crate::launcher::docks::{
     DockGlass, DockSide, OpenLauncher, Pouring, PouringGlass, dock_glass_on, keep_behind_dock,
     set_launcher_window,
 };
-use crate::launcher::pour::{CLOSE_S, CLOSE_SPRING, CORNER, GAP, OPEN_SPRING, Pour, pour};
+use crate::launcher::pour::{CLOSE_S, CLOSE_SPRING, GAP, OPEN_SPRING, Pour, alone, pour};
 use crate::launcher::usage::Usage;
 use crate::settings::user_profile::{UserProfileView, load_windows_user_profile};
 use crate::system_status::CatalogUpdates;
@@ -78,9 +78,9 @@ mod tiles;
 use deeds::Deed;
 use files::{FileKind, FileLook, FileReader};
 use paint::{Baked, width};
-use plan::{CHIPS_H, Choice, Grid, HEADER_H, INSET, Plan, dock_below, place};
+use plan::{ALONE_BAR_H, Choice, Grid, Plan, SIDE_CORNER, SIDE_ROW_CORNER, dock_below, place};
 use side::{Part, Side};
-use split::Split;
+use split::{Drops, Split};
 
 /// The raised drop gliding to what is pointed at.
 const LENS_SPRING: SpringParams = SpringParams {
@@ -105,6 +105,11 @@ const PAGE_SPRING: SpringParams = SpringParams {
     stiffness: 235.0,
     damping: 25.0,
 };
+/// The glass of a launcher by itself growing to what it shows.
+const GROW_SPRING: SpringParams = SpringParams {
+    stiffness: 340.0,
+    damping: 34.0,
+};
 /// The blur following what is behind: slowly, or it would be seen at it.
 const BUSY_SPRING: SpringParams = SpringParams {
     stiffness: 48.0,
@@ -126,10 +131,22 @@ const PAGE_EDGE: f32 = 26.0;
 /// How far what is scrolled fades at the ends of its view.
 const SCROLL_FADE: f32 = 20.0;
 const GLOW_RADIUS: f32 = 190.0;
-/// How far the lens on the chosen tab reaches past its button, all round.
+/// How far the lens on the chosen tab reaches past its button, all round; in a row of controls it
+/// stays within the glass it slides in.
 const TAB_LENS: f32 = 2.0;
+const ROW_TAB_LENS: f32 = -3.0;
 /// The blur's deviation with its slider at the end.
 const MOST_BLUR: f32 = 36.0;
+/// The least of it under a style as calm as a window, and how far its slider is taken to be when
+/// what is behind decides.
+const LEAST_CALM_BLUR: f32 = 22.0;
+const CALM_BLUR: f32 = 0.7;
+/// How far those are veiled with a tone of their own (`GlassFace::veil`), and by itself, over the
+/// middle of whatever is open there.
+const CALM_VEIL: f32 = 0.72;
+const ALONE_VEIL: f32 = 0.78;
+/// And how much farther when they are light: a colour is seen sooner there.
+const LIGHT_VEIL: f32 = 0.10;
 /// The least the display around is blurred by, when it is.
 const LEAST_AROUND: f32 = 14.0;
 
@@ -146,11 +163,15 @@ type IconKey = (String, u32);
 static ICONS: LazyLock<Mutex<HashMap<IconKey, Arc<IconBitmap>>>> = LazyLock::new(Mutex::default);
 /// As of which of `app_icons::changes` those are.
 static ICONS_AS_OF: AtomicU32 = AtomicU32::new(0);
+/// As of which of `custom_icons::changes` those are.
+static CUSTOM_AS_OF: AtomicU32 = AtomicU32::new(0);
 
 /// Forgets the icons kept if apps have others since.
 fn drop_old_icons() {
     let changes = crate::app_icons::changes();
-    if ICONS_AS_OF.swap(changes, Ordering::Relaxed) != changes {
+    let custom = crate::custom_icons::changes();
+    let packs_changed = ICONS_AS_OF.swap(changes, Ordering::Relaxed) != changes;
+    if packs_changed | (CUSTOM_AS_OF.swap(custom, Ordering::Relaxed) != custom) {
         ICONS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
@@ -334,6 +355,8 @@ struct LauncherPanel {
     recents: Vec<usize>,
     files: Vec<usize>,
     clips: Vec<usize>,
+    /// How many of `apps` are the ones used most, before all of them by name.
+    suggested: usize,
     /// The kinds there are apps of, and the one chosen.
     kinds: Vec<AppKind>,
     kind: Option<AppKind>,
@@ -379,6 +402,8 @@ struct LauncherPanel {
     /// Until when the Dock may still be sliding.
     dock_until: Instant,
     open: Spring1D,
+    /// How wide and how tall the glass of a launcher by itself has grown, in DIPs.
+    grown: [Spring1D; 2],
     closing: bool,
     /// What the Dock draws along with it, until its glass is back in there.
     pouring: Option<PouringGlass>,
@@ -438,13 +463,24 @@ impl LauncherPanel {
             opening.use_24h,
         );
         side.look_ahead(&calendar, &runtime, now);
+        let page = Page::Tab(match choice.style {
+            // The bar by itself, with nothing under it yet.
+            LauncherStyle::Spotlight => LauncherTab::Home,
+            LauncherStyle::Tahoe => LauncherTab::Apps,
+            _ => choice.tabs[0],
+        });
+        let drops = match choice.style {
+            LauncherStyle::Bar => Drops::IN_BAR,
+            LauncherStyle::Sidebar => Drops::IN_SIDEBAR,
+            _ => Drops::NAMED,
+        };
         let mut panel = Self {
             lang: opening.lang,
             use_24h: opening.use_24h,
             quick_actions: opening.quick_actions,
             keeps_clips: opening.keeps_clips,
             scale,
-            page: Page::Tab(choice.tabs[0]),
+            page,
             choice,
             profile,
             blur: preferences.blur,
@@ -465,6 +501,7 @@ impl LauncherPanel {
             recents: Vec::new(),
             files: Vec::new(),
             clips: Vec::new(),
+            suggested: 0,
             kinds: Vec::new(),
             kind: None,
             files_of: FileKind::All,
@@ -494,6 +531,7 @@ impl LauncherPanel {
             dock,
             dock_until: Instant::now() + DOCK_SLIDE,
             open: Spring1D::new(0.0),
+            grown: [Spring1D::new(0.0); 2],
             closing: false,
             pouring: None,
             holds_dock: None,
@@ -505,7 +543,7 @@ impl LauncherPanel {
             lens: [Spring1D::new(0.0); 5],
             lens_radius: 0.0,
             drop: [Spring1D::new(0.0); 3],
-            split: Split::new(!opening.animated),
+            split: Split::new(drops, !opening.animated),
             animated: opening.animated,
             dial: Spring1D::new(deeds::MINUTES[0] as f32),
             wallpaper: None,
@@ -516,6 +554,7 @@ impl LauncherPanel {
         panel.sort_catalog();
         panel.aim_chip(true);
         panel.aim_drop();
+        panel.grown = panel.wants().map(Spring1D::new);
         panel
     }
 
@@ -543,6 +582,7 @@ impl LauncherPanel {
         // Apps never used keep the catalog's order, which begins with the Dock's own.
         used.sort_by(|a, b| b.0.total_cmp(&a.0));
         let shown = self.plan.used.map_or(0, |grid| grid.fits());
+        let first: Vec<usize> = used.iter().take(self.plan.suggested).map(|&(_, i)| i).collect();
         self.most_used = used.into_iter().take(shown).map(|(_, i)| i).collect();
         self.recents = of_kind(SpotlightItemKind::RecentFile).collect();
         self.clips = of_kind(SpotlightItemKind::Clipboard).collect();
@@ -555,11 +595,11 @@ impl LauncherPanel {
             .filter(|&kind| all.iter().any(|(own, _)| *own == Some(kind)))
             .collect();
         self.kind = self.kind.filter(|kind| self.kinds.contains(kind));
-        self.apps = all
-            .into_iter()
-            .filter(|(own, _)| self.kind.is_none() || *own == self.kind)
-            .map(|(_, i)| i)
-            .collect();
+        // Of a kind there are few, and with no more than a row all of them are seen anyway.
+        let first = if self.kind.is_none() && all.len() > first.len() { first } else { Vec::new() };
+        self.suggested = first.len();
+        let of_kind = all.into_iter().filter(|(own, _)| self.kind.is_none() || *own == self.kind);
+        self.apps = first.into_iter().chain(of_kind.map(|(_, i)| i)).collect();
         self.sort_files();
         self.lay_chips();
     }
@@ -605,6 +645,7 @@ impl LauncherPanel {
         let active = self.active;
         if self.searching() {
             self.find();
+            self.aim_pane();
         }
         // The selection stays where it is, if there is still something there.
         let active = active.filter(|&control| self.rect_of(control).is_some());
@@ -643,6 +684,51 @@ impl LauncherPanel {
         UiRect::new(r.x * s, r.y * s, r.w * s, r.h * s)
     }
 
+    /// How large the glass of a launcher by itself is to be with what it shows, in DIPs.
+    fn wants(&self) -> [f32; 2] {
+        let plan = &self.plan;
+        let grows = plan.style == LauncherStyle::Spotlight;
+        match self.page {
+            _ if grows && self.searching() => plan.with_results(self.results.len()),
+            Page::Tab(LauncherTab::Home) if grows => plan.as_bar(),
+            _ => [plan.w, plan.h],
+        }
+    }
+
+    /// Has it grow, or shrink, to that.
+    fn aim_pane(&mut self) {
+        let (still, wants) = (!self.animated, self.wants());
+        for (spring, to) in self.grown.iter_mut().zip(wants) {
+            send(spring, to, still);
+        }
+    }
+
+    /// Where the open panel is: all of its card, but for one by itself, which has as much of it as it
+    /// has grown to.
+    fn pane(&self) -> UiRect {
+        let (w, h) = (self.card.width as f32, self.card.height as f32);
+        if !self.plan.style.floats() {
+            return UiRect::new(0.0, 0.0, w, h);
+        }
+        let [own_w, own_h] = self.grown.map(|spring| spring.value * self.scale);
+        UiRect::new((w - own_w) * 0.5, 0.0, own_w, own_h)
+    }
+
+    /// The search field, and a tab's button: at the two ends of a panel by itself, however wide it is.
+    fn field_rect(&self) -> UiRect {
+        let field = self.px(self.plan.field);
+        if !self.plan.style.floats() {
+            return field;
+        }
+        let pane = self.pane();
+        UiRect::new(pane.x, field.y, pane.w, field.h)
+    }
+
+    fn tab_rect(&self, tab: UiRect) -> UiRect {
+        let r = self.px(tab);
+        UiRect::new(r.x - self.pane().x, r.y, r.w, r.h)
+    }
+
     /// Where the pages are.
     fn page_rect(&self) -> UiRect {
         self.px(self.plan.page)
@@ -651,8 +737,8 @@ impl LauncherPanel {
     /// The page without its header or its chips: what scrolls.
     fn view_rect(&self) -> UiRect {
         let header = match self.page {
-            Page::Tab(LauncherTab::Apps | LauncherTab::Files) => CHIPS_H,
-            _ => HEADER_H,
+            Page::Tab(LauncherTab::Apps | LauncherTab::Files) => self.plan.chips_h,
+            _ => self.plan.header_h,
         } * self.scale;
         let page = self.page_rect();
         UiRect::new(page.x, page.y + header, page.w, page.h - header)
@@ -664,7 +750,9 @@ impl LauncherPanel {
             return None;
         }
         match self.page {
-            Page::Tab(LauncherTab::Apps) => Some((self.plan.apps, self.apps.len())),
+            Page::Tab(LauncherTab::Apps) => {
+                Some((Grid { lead: self.suggested, ..self.plan.apps }, self.apps.len()))
+            }
             Page::Tab(LauncherTab::Files) => Some((self.plan.files, self.files.len())),
             Page::Tab(LauncherTab::Clipboard) => Some((self.plan.clips, self.clips.len())),
             _ => None,
@@ -678,13 +766,25 @@ impl LauncherPanel {
     }
 
     fn results_shown(&self) -> usize {
-        ((self.plan.page.h / RESULT_H).floor() as usize).clamp(1, MAX_RESULTS)
+        ((self.plan.found.h / RESULT_H).floor() as usize).clamp(1, MAX_RESULTS)
     }
 
     fn result_rect(&self, at: usize) -> UiRect {
-        let page = self.page_rect();
+        let found = self.px(self.plan.found);
         let h = RESULT_H * self.scale;
-        UiRect::new(page.x, page.y + at as f32 * h, page.w, h)
+        UiRect::new(found.x, found.y + at as f32 * h, found.w, h)
+    }
+
+    /// Whether a section's name is itself what opens the rest of it.
+    fn titles_open(&self) -> bool {
+        self.plan.style.is_calm()
+    }
+
+    /// Such a name, whose header's top is at `y`, with the arrow after it.
+    fn title_rect(&self, title: &str, y: f32) -> UiRect {
+        let s = self.scale;
+        let w = width(title, paint::TITLE_FONT, s) + 36.0 * s;
+        UiRect::new(self.page_rect().x - 6.0 * s, y - 2.0 * s, w, 30.0 * s)
     }
 
     /// The other end of a header whose top is at `y`, as wide as `text`.
@@ -799,17 +899,17 @@ impl LauncherPanel {
             self.plan
                 .tabs
                 .iter()
-                .map(|&(tab, r)| (Control::Tab(tab), self.px(r))),
+                .map(|&(tab, r)| (Control::Tab(tab), self.tab_rect(r))),
         );
         // Split, the power button has its drops where the account is.
         match self.plan.power.map(|r| self.px(r)) {
             Some(whole) if self.split.is_open() => {
                 let drops = POWER_CHOICES.into_iter().enumerate();
-                all.extend(drops.map(|(at, own)| (own, Split::place(at, whole, s))));
-                all.push((Control::Power, Split::cross(whole, s)));
+                all.extend(drops.map(|(at, own)| (own, self.split.place(at, whole, s))));
+                all.push((Control::Power, self.split.cross(whole, s)));
             }
             power => {
-                all.push((Control::Account, self.px(self.plan.account)));
+                all.extend(self.plan.account.map(|r| (Control::Account, self.px(r))));
                 all.extend(power.map(|r| (Control::Power, r)));
             }
         }
@@ -820,20 +920,22 @@ impl LauncherPanel {
 
     fn home_controls(&self, all: &mut Vec<(Control, UiRect)>) {
         let t = ui_strings(self.lang);
-        let more = |tab: LauncherTab, text: &str, y: f32| {
+        let more = |tab: LauncherTab, title: &str, text: &str, y: f32| {
             let there = self.choice.tabs.contains(&tab);
-            there.then(|| (Control::More(tab), self.more_rect(text, y)))
+            let r = if self.titles_open() { self.title_rect(title, y) } else { self.more_rect(text, y) };
+            there.then_some((Control::More(tab), r))
         };
         if let Some(grid) = self.plan.used {
             let apps = 0..self.most_used.len();
             all.extend(apps.map(|i| (Control::App(i), self.px(grid.cell(i)))));
-            all.extend(more(LauncherTab::Apps, t.launcher_all_apps, self.page_rect().y));
+            let y = self.page_rect().y;
+            all.extend(more(LauncherTab::Apps, t.launcher_most_used, t.launcher_all_apps, y));
         }
         if let Some(grid) = self.plan.recents {
             let files = 0..self.recents.len().min(grid.fits());
             all.extend(files.map(|i| (Control::File(i), self.px(grid.cell(i)))));
             let y = self.plan.recents_y * self.scale;
-            all.extend(more(LauncherTab::Files, t.launcher_files_more, y));
+            all.extend(more(LauncherTab::Files, t.launcher_recent_files, t.launcher_files_more, y));
         }
     }
 
@@ -876,21 +978,23 @@ impl LauncherPanel {
                 let r = self.rect_of(Control::Part(part))?;
                 Some(r.inflate(12.0 * self.scale))
             }
-            Control::Account => self.tip_room(),
             // The timer's tile says which of the two it is.
             Control::Deed(Deed::Stopwatch) => Some(self.dial_rects().1),
             Control::Deed(Deed::Wallpaper) => self.rect_of(self.active?),
-            _ => None,
+            // The field says what the tab is called.
+            Control::Tab(_) if self.plan.style.floats() => Some(self.text_rect().inflate(2.0 * self.scale)),
+            _ => self.tip_room(),
         }
     }
 
     /// Where the power button and its drops are drawn.
     fn split_room(&self) -> Option<UiRect> {
-        self.plan.power.map(|power| Split::room(self.px(power), self.scale))
+        self.plan.power.map(|power| self.split.room(self.px(power), self.scale))
     }
 
     /// Splits the power button into its options, or has them run back into it.
     fn set_split(&mut self, open: bool) {
+        let named = self.tip_room();
         if !self.split.set_open(open) {
             return;
         }
@@ -898,6 +1002,8 @@ impl LauncherPanel {
         // What was pointed at may be gone, or be something else.
         let there = self.active.filter(|&active| self.rect_of(active).is_some());
         self.point_at(there);
+        self.mark(named);
+        self.mark(self.tip_room());
     }
 
     /// Whether `control` is the power button or one of its drops.
@@ -949,7 +1055,11 @@ impl LauncherPanel {
 
     /// Shows `page`, scrolled as far as `scrolled`.
     fn turn_to(&mut self, page: Page, scrolled: f32) -> PanelAction {
+        // The bar by itself is beside no page: what it opens fades in as it grows.
+        let bar = Page::Tab(LauncherTab::Home);
+        let alone = self.plan.style.floats() && (page == bar || self.page == bar);
         self.turn(match self.order(page).cmp(&self.order(self.page)) {
+            _ if alone => 0.0,
             std::cmp::Ordering::Less => -1.0,
             std::cmp::Ordering::Equal => 0.0,
             std::cmp::Ordering::Greater => 1.0,
@@ -969,6 +1079,7 @@ impl LauncherPanel {
         self.point_at(safe);
         self.by_keys = safe.is_some();
         self.aim_drop();
+        self.aim_pane();
         PanelAction::Redraw
     }
 
@@ -1117,6 +1228,7 @@ impl LauncherPanel {
             self.point_at(None);
         }
         self.aim_drop();
+        self.aim_pane();
     }
 
     /// How far the page scrolls.
@@ -1126,7 +1238,10 @@ impl LauncherPanel {
         } else {
             self.cells().map_or(0.0, |(grid, count)| grid.height(count))
         };
-        (tall * self.scale - self.view_rect().h).max(0.0)
+        if tall <= 0.0 {
+            return 0.0;
+        }
+        ((tall + self.plan.beyond) * self.scale - self.view_rect().h).max(0.0)
     }
 
     fn scroll_to(&mut self, to: f32) {
@@ -1246,10 +1361,15 @@ impl LauncherPanel {
     fn step_tab(&mut self, back: bool) -> PanelAction {
         let tabs = &self.choice.tabs;
         let at = match self.page {
-            Page::Tab(tab) => tabs.iter().position(|&own| own == tab).unwrap_or(0),
-            _ => 0,
+            Page::Tab(tab) => tabs.iter().position(|&own| own == tab),
+            _ => Some(0),
         };
-        let next = if back { at + tabs.len() - 1 } else { at + 1 } % tabs.len();
+        let next = match at {
+            Some(at) => (if back { at + tabs.len() - 1 } else { at + 1 }) % tabs.len(),
+            // From the bar by itself, the first or the last.
+            None if back => tabs.len() - 1,
+            None => 0,
+        };
         let tab = tabs[next];
         self.go(Page::Tab(tab))
     }
@@ -1447,8 +1567,12 @@ impl LauncherPanel {
     }
 
     fn glass(&self) -> Pour {
-        let card = [0.0, 0.0, self.card.width as f32, self.card.height as f32];
-        pour(card, self.dock_here(), self.open.value, self.scale)
+        let UiRect { x, y, w, h } = self.pane();
+        let (open, corner) = (self.open.value, self.plan.corner);
+        if self.plan.style.floats() {
+            return alone([x, y, w, h], open, corner, self.scale);
+        }
+        pour([x, y, w, h], corner, self.dock_here(), open, self.scale)
     }
 
     /// The raised pieces of glass, each over those before it.
@@ -1461,18 +1585,24 @@ impl LauncherPanel {
             lift: 0.0,
             dyed: 0.0,
         };
-        let cards = self.side.glass(&self.side_cards(), s).into_iter();
+        let corner = self.plan.card_radius * s;
+        let cards = self.side.glass(&self.side_cards(), corner, s).into_iter();
         let mut all: Vec<_> = cards
             .map(|(r, radius, dyed)| Raised {
                 dyed,
                 ..piece(r, radius, CardPlace::Still)
             })
             .collect();
-        let bar = [Some(self.plan.field), self.plan.tab_bar, Some(self.plan.account)];
+        let side = self.plan.side.map(|r| self.px(r));
+        all.extend(side.map(|r| piece(r, SIDE_CORNER * s, CardPlace::Still)));
+        // By itself the bar is all field, and in the sidebar the account is one of its rows.
+        let field = (!self.plan.style.floats()).then_some(self.plan.field);
+        let account = self.plan.account.filter(|_| side.is_none());
+        let bar = [field, self.plan.tab_bar, account];
         all.extend(bar.into_iter().flatten().map(|r| {
             // The field is let into the glass: one writes in it. The others lie on it.
-            let lift = if r == self.plan.field { -1.0 } else { 0.0 };
-            let yields = r == self.plan.account;
+            let lift = if Some(r) == field { -1.0 } else { 0.0 };
+            let yields = Some(r) == account;
             let r = self.px(r);
             let place = if yields { CardPlace::Yielding } else { CardPlace::Still };
             Raised { lift, ..piece(r, r.h * 0.5, place) }
@@ -1500,18 +1630,19 @@ impl LauncherPanel {
             }
             Page::Tab(LauncherTab::Apps | LauncherTab::Files) => {
                 let chips = self.chips.iter();
-                all.extend(chips.map(|&r| piece(r, r.h * 0.5, CardPlace::OnPage)));
+                let round = self.plan.chip_radius * s;
+                all.extend(chips.map(|&r| piece(r, round, CardPlace::OnPage)));
                 all.extend(self.chips.first().map(|first| {
                     let [left, right] = self.chip.map(|spring| spring.value);
                     let r = UiRect::new(left, first.y, (right - left).max(first.h), first.h);
                     Raised {
                         lift: 1.0,
-                        ..piece(r, r.h * 0.5, CardPlace::OnPage)
+                        ..piece(r, round, CardPlace::OnPage)
                     }
                 }));
             }
             Page::Account => all.extend((0..self.choices().len()).map(|i| {
-                piece(self.choice_rect(i), side::CARD_RADIUS * s, CardPlace::OnPage)
+                piece(self.choice_rect(i), corner, CardPlace::OnPage)
             })),
             Page::Confirm(_) => all.extend((0..2).map(|i| {
                 let r = self.answer_rect(i);
@@ -1525,7 +1656,11 @@ impl LauncherPanel {
     /// How far what is behind its glass is to be blurred, in DIPs: as chosen, or as the Dock's
     /// is and what is behind asks for.
     fn own_blur(&self) -> f32 {
-        if self.blur_dynamic {
+        if self.plan.style.is_calm() {
+            // Nothing is made out behind those, however little it is set to.
+            let set = if self.blur_dynamic { CALM_BLUR } else { self.blur };
+            LEAST_CALM_BLUR + (MOST_BLUR - LEAST_CALM_BLUR) * set
+        } else if self.blur_dynamic {
             self.theme.sheet_blur_dips(self.busy.value)
         } else {
             MOST_BLUR * self.blur
@@ -1547,6 +1682,12 @@ impl LauncherPanel {
     /// What the Dock draws of this moment.
     fn pour_now(&self) -> Pouring {
         let glass = self.glass();
+        if self.plan.style.floats() {
+            // It is nowhere near it: they only share the blur.
+            let (blur, blurred) = self.blur_now();
+            let blur = if blurred > 0.0 { blur } else { 0.0 };
+            return Pouring { blur, blurred, moving: !self.open.is_settled(), ..Pouring::default() };
+        }
         let (cx, cy) = (self.card.x as f32, self.card.y as f32);
         let on_screen = |tile: GlassTile| GlassTile {
             center: [tile.center[0] + cx, tile.center[1] + cy],
@@ -1569,8 +1710,17 @@ impl LauncherPanel {
         let ([slid, shown], going) = self.turning();
         let (page, view) = (self.page_place(), self.view_rect());
         let (blur, around) = self.blur_now();
+        let style = self.plan.style;
+        let farther = if self.theme.mode.is_dark() { 0.0 } else { LIGHT_VEIL };
         let mut face = GlassFace {
-            frost: if self.blur_dynamic {
+            veil: match style {
+                LauncherStyle::Classic => 0.0,
+                _ if style.floats() => ALONE_VEIL + farther,
+                _ => CALM_VEIL + farther,
+            },
+            frost: if style.is_calm() {
+                1.0
+            } else if self.blur_dynamic {
                 DockTheme::frost_of(self.own_blur())
             } else {
                 smoothstep(0.0, 0.2, self.blur)
@@ -1617,7 +1767,8 @@ impl LauncherPanel {
         face
     }
 
-    /// The chosen tab's button, when a tab is what is shown.
+    /// The chosen tab's button, when a tab is what is shown; by its place in the plan, wherever a panel by
+    /// itself has it now.
     fn chosen_tab(&self) -> Option<UiRect> {
         let shown = self.page;
         let tabs = self.plan.tabs.iter();
@@ -1632,8 +1783,10 @@ impl LauncherPanel {
             return;
         };
         let appearing = self.drop[2].value < 0.02 || !self.animated;
-        send(&mut self.drop[0], r.cx(), appearing);
-        send(&mut self.drop[1], r.cx(), appearing);
+        // Across a row of tabs, or down a column of them.
+        let at = if self.plan.side.is_some() { r.cy() } else { r.cx() };
+        send(&mut self.drop[0], at, appearing);
+        send(&mut self.drop[1], at, appearing);
         self.drop[2].set_target(1.0);
     }
 
@@ -1644,8 +1797,28 @@ impl LauncherPanel {
         let r = self.px(r);
         let [lead, tail, shown] = self.drop.map(|spring| spring.value);
         let shown = shown.clamp(0.0, 1.0);
+        if self.plan.side.is_some() {
+            // As wide as its column, it only draws out from one row to the next.
+            let small = 0.94 + 0.06 * shown;
+            let tall = (r.h + (lead - tail).abs()) * 0.5 * small;
+            let end = [r.cx(), (lead + tail) * 0.5, r.w * 0.5 * small, tall];
+            let radius = SIDE_ROW_CORNER * self.scale;
+            return GlassDrop {
+                lead: end,
+                tail: end,
+                lead_radius: radius,
+                tail_radius: radius,
+                waist: tall,
+                alpha: shown,
+            };
+        }
+        let [lead, tail] = [lead, tail].map(|x| x - self.pane().x);
         // A little larger than the bar it lies on, as a lens laid over it.
-        let over = TAB_LENS * self.scale;
+        let over = match self.plan.style {
+            LauncherStyle::Classic => TAB_LENS,
+            LauncherStyle::Bar => ROW_TAB_LENS,
+            _ => 0.0,
+        } * self.scale;
         let (half_w, half_h) = (r.w * 0.5 + over, r.h * 0.5 + over);
         // Drawn out it thins, as a drop does.
         let apart = (lead - tail).abs() / r.w;
@@ -1688,12 +1861,21 @@ impl LauncherPanel {
             Control::Result(_) => Some((r.inflate(-s), 18.0 * s)),
             // Those have glass of their own, which rises to the pointer.
             control if Self::of_split(Some(control)) => None,
-            Control::Choose(_) | Control::AccountSettings => Some((r, side::CARD_RADIUS * s)),
+            Control::Choose(_) | Control::AccountSettings => Some((r, self.plan.card_radius * s)),
             Control::Tab(tab) if self.page == Page::Tab(tab) && !self.searching() => None,
-            Control::Tab(_) => Some((r.inflate(-4.0 * s), r.h * 0.5 - 4.0 * s)),
+            Control::Tab(_) => {
+                let within = |by: f32| (r.inflate(-by * s), r.h * 0.5 - by * s);
+                Some(match self.plan.style {
+                    LauncherStyle::Classic => within(4.0),
+                    LauncherStyle::Bar => within(-ROW_TAB_LENS),
+                    LauncherStyle::Sidebar => (r, SIDE_ROW_CORNER * s),
+                    _ => within(0.0),
+                })
+            }
             Control::Part(part) if self.side.paints(part) => None,
-            Control::Part(Part::Clock) => Some((r, side::CARD_RADIUS * s)),
+            Control::Part(Part::Clock) => Some((r, self.plan.card_radius * s)),
             Control::Part(Part::Coming(_)) => Some((r, 20.0 * s)),
+            Control::Chip(_) => Some((r, self.plan.chip_radius * s)),
             _ => Some((r, r.h * 0.5)),
         }
     }
@@ -1731,6 +1913,19 @@ impl LauncherPanel {
         self.dock.now != self.dock.rest && Instant::now() < self.dock_until
     }
 
+    /// Whether nothing of the page or of the column is in `clip`, the panel's top-left being at `at`.
+    fn is_off_page(&self, clip: [f32; 4], at: (f32, f32)) -> bool {
+        let s = self.scale;
+        match (self.plan.style, self.plan.side, self.plan.account) {
+            (LauncherStyle::Classic, _, Some(account)) => {
+                clip[1] >= at.1 + self.px(account).y - 8.0 * s - 1.0
+            }
+            (_, Some(side), _) => clip[2] <= at.0 + self.px(side).right() + 1.0,
+            // What is pointed at reaches a little out of the page.
+            _ => clip[3] <= at.1 + self.page_rect().y - 7.0 * s,
+        }
+    }
+
     /// Whether the column shows the time, or what is timed by it.
     fn tells_time(&self) -> bool {
         let timed = [LauncherCard::Clock, LauncherCard::Upcoming];
@@ -1748,7 +1943,7 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn corner_radius_dip(&self) -> f32 {
-        CORNER
+        self.plan.corner
     }
 
     fn insists_on_foreground(&self) -> bool {
@@ -1769,6 +1964,11 @@ impl GlassPanelController for LauncherPanel {
         ];
         if self.blur_around {
             return Some(whole.map(|pad| pad.max(0)));
+        }
+        if self.plan.style.floats() {
+            // All of its shadow, which falls downwards.
+            let room = [44.0, 26.0, 44.0, 62.0].map(|pad: f32| (pad * self.scale).round() as i32);
+            return Some(std::array::from_fn(|side| room[side].min(whole[side].max(0))));
         }
         let shadow = (28.0 * self.scale).round() as i32;
         // Only as far over the Dock as they are joined, so it keeps its clicks; all the way to
@@ -1794,7 +1994,8 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn morphs_open(&self) -> bool {
-        true
+        // By itself it comes out of nothing, and fades in.
+        !self.plan.style.floats()
     }
 
     fn clips_to_body(&self) -> bool {
@@ -1831,7 +2032,11 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn on_open(&mut self, animated: bool, _card: (i32, i32)) {
-        self.holds_dock = Some(OpenLauncher::on(self.display));
+        self.holds_dock = Some(if self.plan.style.floats() {
+            OpenLauncher::alone_on(self.display)
+        } else {
+            OpenLauncher::on(self.display)
+        });
         self.pouring = Some(PouringGlass::on(self.display));
         set_launcher_window(self.window);
         if !animated {
@@ -1853,7 +2058,8 @@ impl GlassPanelController for LauncherPanel {
         // A Dock that came for this goes with it.
         self.holds_dock = None;
         self.dock_until = Instant::now() + DOCK_SLIDE;
-        Some(CLOSE_S)
+        // By itself it just fades out.
+        (!self.plan.style.floats()).then_some(CLOSE_S)
     }
 
     fn wake_with(&mut self, wake: PanelWake) {
@@ -1951,6 +2157,7 @@ impl GlassPanelController for LauncherPanel {
             .chain(&self.drop)
             .chain(&self.chip)
             .chain(&self.glow)
+            .chain(&self.grown)
             .any(|spring| !spring.is_settled());
         let parts = self.side.is_moving() || self.split.is_moving();
         moving || parts || self.stale.is_dirty() || self.dock_sliding()
@@ -2016,6 +2223,15 @@ impl GlassPanelController for LauncherPanel {
                 self.mark(self.split_room());
             }
         }
+        if self.grown.iter().any(|spring| !spring.is_settled()) {
+            for spring in &mut self.grown {
+                spring.step(dt, GROW_SPRING);
+            }
+            // What is in the bar goes with its two ends.
+            let bar = UiRect::new(0.0, 0.0, self.card.width as f32, (ALONE_BAR_H + 1.0) * self.scale);
+            self.mark(Some(bar));
+            self.aim_lens();
+        }
         if scrolls {
             // The raised drop stays on what it is on as the page slides under it.
             self.aim_lens();
@@ -2040,13 +2256,12 @@ impl GlassPanelController for LauncherPanel {
                 }
             }
             if let Some(r) = self.chosen_tab() {
-                let r = r.inflate(-4.0 * self.scale);
+                let r = UiRect::new(r.x - self.pane().x, r.y, r.w, r.h).inflate(-4.0 * self.scale);
                 c.draw_card(r, r.h * 0.5, true);
             }
         }
-        // The page is not drawn again for what only the bar under it does.
-        let foot = c.oy + self.px(self.plan.account).y - 8.0 * self.scale;
-        if c.clip.is_some_and(|clip| clip[1] >= foot - 1.0) {
+        // The page is not drawn again for what only the bar beside it does.
+        if c.clip.is_some_and(|clip| self.is_off_page(clip, (c.ox, c.oy))) {
             self.draw_bar(c);
             self.draw_tip(c);
             return;
@@ -2087,7 +2302,11 @@ impl GlassPanelController for LauncherPanel {
         if self.split.is_open() && !Self::of_split(self.hit(lx, ly)) {
             self.set_split(false);
         }
-        if self.px(self.plan.field).contains(lx, ly) {
+        // Its card is as large as it may grow: around the glass is outside.
+        if !self.pane().contains(lx, ly) {
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if self.field_rect().contains(lx, ly) && self.hit(lx, ly).is_none() {
             self.selecting = true;
             let at = self.char_at(lx);
             self.query.move_to(at, current_ui_modifiers().shift);
@@ -2122,7 +2341,7 @@ impl GlassPanelController for LauncherPanel {
             };
         }
         if self.selecting && self.query.move_to(self.char_at(lx), true) {
-            return ContentDirty::Rect(self.px(self.plan.field));
+            return ContentDirty::Rect(self.field_rect());
         }
         ContentDirty::None
     }
@@ -2353,8 +2572,14 @@ impl GlassPanelController for LauncherPanel {
             action = self.step_tab(mods.shift);
         } else if vk == VK_ESCAPE.0 {
             let within = typed || !matches!(self.page, Page::Tab(_));
-            let back = within.then(|| self.back(false)).flatten();
-            action = back.unwrap_or(PanelAction::Close(PanelOutcome::Closed));
+            let bar = Page::Tab(LauncherTab::Home);
+            if !within && self.plan.style == LauncherStyle::Spotlight && self.page != bar {
+                // Out of what the bar opened, to the bar.
+                action = self.go(bar);
+            } else {
+                let back = within.then(|| self.back(false)).flatten();
+                action = back.unwrap_or(PanelAction::Close(PanelOutcome::Closed));
+            }
         } else if vk == VK_DOWN.0 {
             self.step(0.0, 1.0);
         } else if vk == VK_UP.0 {
@@ -2441,7 +2666,7 @@ pub fn show_launcher_panel(
     );
     if !windows_animates() {
         panel.animated = false;
-        panel.split = Split::new(true);
+        panel.split = Split::new(panel.split.size, true);
     }
     run_glass_panel(
         (display.x, display.y),

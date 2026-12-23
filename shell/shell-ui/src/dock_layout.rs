@@ -1,6 +1,8 @@
 use std::f32::consts::FRAC_PI_2;
 
-use shell_core::{DockItem, DockPosition, DockTheme, DockUtilityItem, DockUtilityKind};
+use shell_core::{
+    DockItem, DockModel, DockPosition, DockTheme, DockUtilityItem, DockUtilityKind, WindowId,
+};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 /// Floating-point rectangle in Dock canvas-local coordinates.
@@ -124,15 +126,6 @@ impl IconSlotLayout {
     }
 }
 
-/// Computed geometry for the floating hover tooltip above the active icon.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TooltipLayout {
-    pub rect: RectF,
-    pub label: String,
-    pub alpha: f32,
-    pub anchor_x: f32,
-}
-
 /// Computed geometry for the gooey liquid-glass bulge smoothly merged into the Dock pill.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverBlobLayout {
@@ -157,7 +150,6 @@ pub struct DockRenderScene {
     /// (`h = 3`) on Left/Right Docks.
     pub separators: Vec<RectF>,
     pub icons: Vec<IconSlotLayout>,
-    pub tooltip: Option<TooltipLayout>,
     pub hovered_index: Option<usize>,
 }
 
@@ -189,6 +181,15 @@ fn from_horiz_point(position: DockPosition, canvas_size: (u32, u32), pt: (f32, f
 }
 
 #[inline]
+/// The line in the middle of the gap `room` wide between two parts of the Dock: a whole pixel wide
+/// and 0.74 of the glass long, as on macOS Tahoe and 27. It grows as its gap opens.
+fn parting_line(theme: &DockTheme, middle: f32, room: f32, top: f32, bottom: f32) -> RectF {
+    let open = (room / theme.separator_width.max(1.0)).clamp(0.0, 1.0);
+    let length = ((bottom - top) * 0.74 * open).round().max(1.0);
+    let y = ((top + bottom - length) * 0.5).round();
+    RectF::new((middle - 0.5).round(), y, 1.0, length)
+}
+
 fn from_horiz_rect(position: DockPosition, canvas_size: (u32, u32), r: RectF) -> RectF {
     match position {
         DockPosition::Bottom => r,
@@ -197,6 +198,8 @@ fn from_horiz_rect(position: DockPosition, canvas_size: (u32, u32), r: RectF) ->
     }
 }
 
+/// How far off the glass's edge the icons stand: they rest on it as on a shelf.
+pub(crate) const DOCK_SHELF_INSET: f32 = 10.5;
 /// Bottom transparent padding reserved below the glass pill for its soft drop shadow.
 pub const DOCK_SHADOW_PAD_BOTTOM: u32 = 26;
 /// Horizontal transparent padding on each side of the glass pill for shadow & magnification growth.
@@ -700,12 +703,12 @@ impl DockUiState {
         let desired_w = (rest_w + mag_extra + (DOCK_SHADOW_PAD_X * 2) as f32).ceil() as u32;
         let canvas_w = desired_w.clamp(240, max_width.max(240));
 
-        // Vertical room: bottom shadow + pill + magnified rise + elastic overshoot + bounce + tooltip.
+        // Vertical room: bottom shadow + pill + magnified rise + elastic overshoot + bounce.
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 8.0;
         let rise_h = (theme.max_magnification - 1.0) * theme.base_icon_size * 1.65;
-        let tooltip_and_bounce = 64.0;
+        let bounce = 64.0;
         let below = DOCK_SHADOW_PAD_BOTTOM as f32 + theme.raised().max(0.0);
-        let canvas_h = (below + pill_h + rise_h + tooltip_and_bounce)
+        let canvas_h = (below + pill_h + rise_h + bounce)
             .ceil() as u32;
 
         (canvas_w, canvas_h.max(176))
@@ -818,6 +821,68 @@ impl DockUiState {
         }
     }
 
+    /// Where `window` lands when it is minimized: the tile it has, or is about to have, or its
+    /// app's icon while windows minimize into it. `None` when the Dock does not list it.
+    ///
+    /// It is where that comes to rest with the pointer where it is now. On the Dock, the icons
+    /// near it are larger and push the others out, and one more tile moves them all: the row is
+    /// laid out as it will be, not told from how it is.
+    pub fn landing(
+        &self,
+        model: &DockModel,
+        window: WindowId,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) -> Option<RectF> {
+        let item = model.items().iter().position(|item| item.windows.contains(&window))?;
+        if !model.minimize_into_app_icon() {
+            return self.tile_landing(model, window, theme, canvas_size);
+        }
+        let settled = self.settled(model, model.utilities(), theme, canvas_size);
+        let slot = settled.icons.iter().find(|slot| slot.item_index == item && !slot.is_utility());
+        slot.map(|slot| slot.rect)
+    }
+
+    /// As `landing`, for the tile of any `window`, also of one the Dock does not know.
+    pub fn tile_landing(
+        &self,
+        model: &DockModel,
+        window: WindowId,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) -> Option<RectF> {
+        let utilities = model.utilities_with_tile(window);
+        let tile = utilities.iter().position(
+            |u| matches!(u.kind, DockUtilityKind::Minimized { window: w, .. } if w == window),
+        )?;
+        let settled = self.settled(model, &utilities, theme, canvas_size);
+        let slot = settled.icons.iter().find(|slot| slot.utility_index == Some(tile));
+        slot.map(|slot| slot.rect)
+    }
+
+    /// The row at rest with `utilities` in it, the pointer where it is now.
+    fn settled(
+        &self,
+        model: &DockModel,
+        utilities: &[DockUtilityItem],
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) -> DockRenderScene {
+        let (items, pinned) = (model.items(), model.pinned_count());
+        let mut row = self.clone();
+        row.drag = None;
+        row.stack_drag = None;
+        row.set_drop_hover_utility(None);
+        row.set_pressed(None);
+        row.set_utilities(utilities);
+        row.update_targets(items, pinned, model.has_separator(), theme, canvas_size);
+        row.snap_springs_to_targets();
+        for tile in &mut row.utilities {
+            tile.reveal = Spring1D::new(1.0);
+        }
+        row.build_scene(items, pinned, model.has_separator(), theme, canvas_size)
+    }
+
     /// Marks right-hand utility `index` as held down, or releases all utility presses with `None`.
     pub fn set_pressed_utility(&mut self, index: Option<usize>) {
         if index.is_some() {
@@ -838,6 +903,16 @@ impl DockUiState {
     /// Updates hover cursor in canvas-local coordinates. Pass `None` when the pointer leaves.
     pub fn set_hover(&mut self, pos: Option<(f32, f32)>) {
         self.hover_pos = pos;
+    }
+
+    /// Where the pointer is, in canvas-local coordinates, while it is on the Dock.
+    pub fn hover(&self) -> Option<(f32, f32)> {
+        self.hover_pos
+    }
+
+    /// Whether item `index` is jumping, as its app starts or asks for attention.
+    pub fn is_bouncing(&self, index: usize) -> bool {
+        self.springs.get(index).is_some_and(|st| st.bounce.is_some())
     }
 
     /// Marks item `index` as held down (it shrinks), or releases all presses with `None`.
@@ -1328,7 +1403,7 @@ impl DockUiState {
             let pending = std::mem::take(&mut self.pending_glide);
             let pending_util = std::mem::take(&mut self.pending_util_glide);
             let pending_sep = self.pending_sep_x.take();
-            let baseline_y = pill_bottom - 10.5;
+            let baseline_y = pill_bottom - DOCK_SHELF_INSET;
             for st in &mut self.springs {
                 if let Some(&(_, _, _, drawn_scale)) =
                     pending.iter().find(|(id, ..)| id == &st.app_id)
@@ -2188,11 +2263,10 @@ impl DockUiState {
             .clamp(76.0, (canvas_width as f32 - 20.0).max(76.0));
         let pill_x = (canvas_width as f32 - live_pill_w) * 0.5;
         let pill_rect = RectF::new(pill_x, pill_top, live_pill_w, pill_h);
-        // Measured on macOS's Dock: 22 points on one 74 high.
-        let pill_corner_radius = pill_h * 0.30;
+        let pill_corner_radius = theme.edge.corner_radius(pill_h);
 
         // macOS Dock geometry: icons rest cleanly on the glass shelf; indicator dot sits centered below.
-        let baseline_y = pill_bottom - 10.5;
+        let baseline_y = pill_bottom - DOCK_SHELF_INSET;
         let dot_y = pill_bottom - 5.2;
 
         let mut cur_x = (canvas_width as f32 - live_content_w) * 0.5;
@@ -2209,11 +2283,9 @@ impl DockUiState {
             if Some(k) == first_unpinned && sep_w > 0.0 {
                 if sep_w >= 0.5 {
                     let sx = cur_x + sep_w * 0.5 + self.sep_offset_x.value;
-                    let y0 = pill_top + 11.0;
-                    let y1 = pill_bottom - 11.0;
                     scene
                         .separators
-                        .push(RectF::new(sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)));
+                        .push(parting_line(theme, sx, sep_w, pill_top, pill_bottom));
                 }
                 cur_x += sep_w;
             }
@@ -2320,11 +2392,13 @@ impl DockUiState {
         if util_sep_w > 0.0 {
             if util_sep_w >= 0.5 {
                 let sx = cur_x + util_sep_w * 0.5;
-                let y0 = pill_top + 11.0;
-                let y1 = pill_bottom - 11.0;
-                scene
-                    .separators
-                    .push(RectF::new(sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)));
+                scene.separators.push(parting_line(
+                    theme,
+                    sx,
+                    util_sep_w,
+                    pill_top,
+                    pill_bottom,
+                ));
             }
             cur_x += util_sep_w;
         }
@@ -2415,7 +2489,6 @@ impl DockUiState {
         scene.pill_rect = pill_rect;
         scene.pill_corner_radius = pill_corner_radius;
         scene.hover_blob = None;
-        scene.tooltip = None;
         scene.hovered_index = self.hovered_index;
     }
 
@@ -2497,6 +2570,35 @@ impl DockUiState {
             }
         }
         HitResult::None
+    }
+
+    /// The icon the pointer at canvas-local `(x, y)` has named: the one a click there opens, and
+    /// up to `gap` pixels beside one still that one, so that along the row there is always one.
+    pub fn named_at(scene: &DockRenderScene, x: f32, y: f32, gap: f32) -> Option<&IconSlotLayout> {
+        let mut there = scene.icons.iter().filter(|slot| !slot.is_leaving() && !slot.is_dragged);
+        match Self::hit_test(scene, x, y) {
+            HitResult::None => None,
+            HitResult::Item(index) => {
+                there.find(|slot| slot.utility_index.is_none() && slot.item_index == index)
+            }
+            HitResult::Utility(index) => there.find(|slot| slot.utility_index == Some(index)),
+            HitResult::PillBackground => {
+                let beside = |slot: &IconSlotLayout| {
+                    let r = slot.rect;
+                    let (at, from, to) = if scene.position.is_vertical() {
+                        (y, r.y, r.bottom())
+                    } else {
+                        (x, r.x, r.right())
+                    };
+                    (from - at).max(at - to).max(0.0) - slot.press_inset
+                };
+                there
+                    .map(|slot| (slot, beside(slot)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|&(_, far)| far <= gap)
+                    .map(|(slot, _)| slot)
+            }
+        }
     }
 
     /// Hit-tests a Dock still sliding in, drawn `offset` canvas pixels off where it comes to
@@ -2626,7 +2728,6 @@ impl DockRenderScene {
             slot.dot_center.0 += dx;
             slot.dot_center.1 += dy;
         }
-        self.tooltip = None;
         (dx, dy)
     }
 
@@ -2636,12 +2737,11 @@ impl DockRenderScene {
     }
 
     /// Everything the Dock draws, in canvas pixels: its glass, every icon (a magnified or a
-    /// bouncing one rises above the glass) and the tooltip. A window animation's screen copy
+    /// bouncing one rises above the glass). A window animation's screen copy
     /// leaves all of it out: a part left in shows a stale Dock around the real one.
     pub fn drawn_bounds(&self) -> RectF {
         let rects = std::iter::once(self.pill_rect)
             .chain(self.icons.iter().map(|slot| slot.rect))
-            .chain(self.tooltip.as_ref().map(|tip| tip.rect))
             .filter(|rect| rect.width > 0.0 && rect.height > 0.0);
         rects
             .reduce(|a, b| {
@@ -2807,9 +2907,6 @@ mod tests {
         );
         assert!(bounds.y < hovered.pill_rect.y);
         assert!(hovered.icons.iter().all(|slot| covers(bounds, slot.rect)));
-        if let Some(tip) = &hovered.tooltip {
-            assert!(covers(bounds, tip.rect));
-        }
 
         // A launching icon bounces above it too.
         ui.set_hover(None);
@@ -3260,6 +3357,92 @@ mod tests {
         assert!(!ui.is_animating(), "idle again");
     }
 
+    /// A window minimized by a click on the Dock went for where its tile is with the pointer
+    /// away: 93 points short of it, as the icons under the pointer are larger and widen the row.
+    #[test]
+    fn a_window_lands_in_its_tile_or_its_icon_wherever_the_pointer_is() {
+        use DockPosition::{Bottom, Left, Right};
+        let window = notes_window();
+        let mut minimized = window.clone();
+        minimized.is_minimized = true;
+        let mut widest = 0.0f32;
+        for (position, trash, into_icon) in [
+            (Bottom, true, false),
+            (Bottom, false, false),
+            (Bottom, true, true),
+            (Left, true, false),
+            (Right, true, true),
+        ] {
+            let mut config = DockConfig::default_windows_pins();
+            config.show_trash = trash;
+            config.minimize_into_app_icon = into_icon;
+            let mut model = DockModel::from_config(&config);
+            model.sync_windows(std::slice::from_ref(&window), 0);
+            let theme = DockTheme { max_magnification: 2.25, ..DockTheme::light() };
+            let size = DockUiState::required_canvas_size_for_position(
+                model.items().len(),
+                3,
+                2,
+                &theme,
+                1920,
+                position,
+            );
+            let mut ui = DockUiState::new();
+            ui.set_position(position);
+            ui.set_utilities(model.utilities());
+            settle(&mut ui, &model, &theme, size, 200);
+            let row = scene(&ui, &model, &theme, size);
+            let mut pointers = vec![None];
+            pointers.extend(row.icons.iter().map(|s| Some((s.rect.center_x(), s.rect.center_y()))));
+            let mut at_rest = None;
+            for pointer in pointers {
+                let what = format!("{position:?}, trash {trash}, into the icon {into_icon}, {pointer:?}");
+                let (mut ui, mut model) = (ui.clone(), model.clone());
+                ui.set_hover(pointer);
+                // Clicked before the icons have grown, and still held down.
+                settle(&mut ui, &model, &theme, size, 5);
+                ui.set_pressed(Some(1));
+                let said = ui.landing(&model, window.id, &theme, size).expect("where it lands");
+                ui.set_pressed(None);
+
+                model.sync_windows(std::slice::from_ref(&minimized), 0);
+                ui.set_utilities(model.utilities());
+                ui.hold_utility_unseen(&shell_core::minimized_utility_id(window.id));
+                settle(&mut ui, &model, &theme, size, 20);
+                let later = ui.landing(&model, window.id, &theme, size).expect("on its way still");
+                ui.reveal_utility(&shell_core::minimized_utility_id(window.id));
+                settle(&mut ui, &model, &theme, size, 400);
+                let tile = model.minimized_tile_index(window.id);
+                assert_eq!(tile.is_none(), into_icon);
+                let item = model.items().iter().position(|i| i.windows.contains(&window.id));
+                let there = scene(&ui, &model, &theme, size)
+                    .icons
+                    .iter()
+                    .find(|s| match tile {
+                        Some(_) => s.utility_index == tile,
+                        None => !s.is_utility() && Some(s.item_index) == item,
+                    })
+                    .expect("its tile or icon")
+                    .rect;
+                for (when, said) in [("asked", said), ("on its way", later)] {
+                    let off = [
+                        said.x - there.x,
+                        said.y - there.y,
+                        said.width - there.width,
+                        said.height - there.height,
+                    ];
+                    assert!(off.iter().all(|d| d.abs() < 0.5), "{what}, {when}: {said:?} for {there:?}");
+                }
+                let rest = *at_rest.get_or_insert(there);
+                widest = widest.max((there.x - rest.x).abs());
+            }
+            let stranger = WindowId(1);
+            assert_eq!(ui.landing(&model, stranger, &theme, size), None, "not in this Dock");
+            assert!(ui.tile_landing(&model, stranger, &theme, size).is_some());
+        }
+        assert!(widest > 60.0, "the pointer moves the tile: {widest}");
+    }
+
     #[test]
     fn a_tiles_picture_waits_unseen_for_its_window_then_fades_and_settles_in() {
         let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
@@ -3479,6 +3662,29 @@ mod tests {
         );
         settle(&mut ui, &model, &theme, size, 180);
         assert!(!ui.is_animating());
+    }
+
+    /// The Mac's Dock is 69 points thick and its line 51, nine from either edge.
+    #[test]
+    fn the_line_between_two_parts_is_a_pixel_wide_and_as_long_as_tahoes() {
+        let theme = DockTheme::light();
+        let room = theme.separator_width;
+        let line = parting_line(&theme, 100.3, room, 20.0, 89.0);
+        assert_eq!((line.x, line.y, line.width, line.height), (100.0, 29.0, 1.0, 51.0));
+        // Half open, it is half as long and still in the middle.
+        let half = parting_line(&theme, 100.3, room * 0.5, 20.0, 89.0);
+        assert!((half.height - 25.5).abs() <= 1.0 && (half.center_y() - 54.5).abs() <= 1.0);
+
+        for position in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
+            let on_side = from_horiz_rect(position, (400, 120), line);
+            let (across, along) = if position.is_vertical() {
+                (on_side.height, on_side.width)
+            } else {
+                (on_side.width, on_side.height)
+            };
+            assert_eq!((across, along), (1.0, 51.0), "{position:?}");
+            assert_eq!((on_side.x.fract(), on_side.y.fract()), (0.0, 0.0), "{position:?}");
+        }
     }
 
     #[test]
@@ -4003,7 +4209,7 @@ mod motion_dump {
         assert_eq!(ui.hovered_index, Some(1));
         assert!(
             !ui.is_animating(),
-            "dead tooltip springs must not wake GPU animation when magnification is off"
+            "hovering must not wake GPU animation when magnification is off"
         );
     }
 

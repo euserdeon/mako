@@ -535,6 +535,83 @@ impl WindowAnimationSettings {
     }
 }
 
+/// Where light falls along the edge of the Dock's glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockEdgeLight {
+    /// All the way round, as on macOS Tahoe: brightest at the corner the light comes from and at
+    /// the one across, next to none at the other two.
+    #[default]
+    Around,
+    /// Along its top and its foot, with a fine dark line at its sides.
+    TopAndFoot,
+    /// Nowhere: the glass just ends.
+    Off,
+}
+
+impl DockEdgeLight {
+    pub const ALL: [Self; 3] = [Self::Around, Self::TopAndFoot, Self::Off];
+
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Around => t.dock_edge_around,
+            Self::TopAndFoot => t.dock_edge_top_and_foot,
+            Self::Off => t.dock_edge_off,
+        }
+    }
+}
+
+/// The edge of the Dock's glass: the light along it and how round its corners are. As it comes it
+/// is macOS Tahoe's, measured on its screen.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockEdge {
+    pub light: DockEdgeLight,
+    /// How bright that light is, times what it is on macOS.
+    pub brightness: f32,
+    /// How wide its line is, in points.
+    pub width: f32,
+    /// How round the corners are: `0` square, `1` the round ends of a capsule.
+    pub corner: f32,
+}
+
+impl DockEdge {
+    pub const MAX_BRIGHTNESS: f32 = 2.0;
+    pub const MIN_WIDTH: f32 = 0.5;
+    pub const MAX_WIDTH: f32 = 3.0;
+
+    /// The corners' radius on a Dock `across` thick.
+    pub fn corner_radius(self, across: f32) -> f32 {
+        across * 0.5 * self.corner
+    }
+
+    /// The same edge within what the Dock can draw.
+    pub fn sanitize(self) -> Self {
+        let own = Self::default();
+        let within = |value: f32, least: f32, most: f32, own: f32| {
+            if value.is_finite() { value.clamp(least, most) } else { own }
+        };
+        Self {
+            light: self.light,
+            brightness: within(self.brightness, 0.0, Self::MAX_BRIGHTNESS, own.brightness),
+            width: within(self.width, Self::MIN_WIDTH, Self::MAX_WIDTH, own.width),
+            corner: within(self.corner, 0.0, 1.0, own.corner),
+        }
+    }
+}
+
+impl Default for DockEdge {
+    fn default() -> Self {
+        Self {
+            light: DockEdgeLight::Around,
+            brightness: 1.0,
+            width: 1.0,
+            // Within a tenth of a pixel of the outline of Tahoe's Dock, 69 points thick.
+            corner: 0.77,
+        }
+    }
+}
+
 /// Dock options controlled from `Settings -> Desktop & Dock`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DockPreferences {
@@ -547,6 +624,9 @@ pub struct DockPreferences {
     /// How far from its edge of the screen the Dock floats, in points.
     #[serde(default = "DockPreferences::default_edge_gap")]
     pub edge_gap: f32,
+    /// The light along the edge of its glass, and its corners.
+    #[serde(default)]
+    pub edge: DockEdge,
     /// Bounce the icon of an app while it launches.
     #[serde(default = "default_true")]
     pub animate_launch: bool,
@@ -653,6 +733,7 @@ impl DockPreferences {
             icon_size: Self::clamp_icon_size(self.icon_size),
             magnification: Self::clamp_magnification(self.magnification),
             edge_gap: Self::clamp_edge_gap(self.edge_gap),
+            edge: self.edge.sanitize(),
             reveal_delay_ms: self.reveal_delay_ms.min(Self::MAX_REVEAL_DELAY_MS),
             ..self
         }
@@ -676,6 +757,7 @@ impl Default for DockPreferences {
             icon_size: Self::default_icon_size(),
             magnification: Self::default_magnification(),
             edge_gap: Self::EDGE_GAP,
+            edge: DockEdge::default(),
             animate_launch: true,
             show_indicators: true,
             show_recents: false,
@@ -725,6 +807,12 @@ pub struct Appearance {
     /// Settings → Default Apps: runtime shortcut and folder overrides.
     #[serde(default)]
     pub defaults: crate::defaults::DefaultsPreferences,
+    /// Settings → Desktop & Dock → Mission Control and Hot Corners.
+    #[serde(default)]
+    pub mission_control: crate::mission_control::MissionControlPreferences,
+    /// Settings → Desktop & Dock → Windows: where new windows open, one app at a time.
+    #[serde(default)]
+    pub windows: crate::window_rules::WindowPreferences,
 }
 
 impl Appearance {
@@ -753,6 +841,7 @@ impl Appearance {
             app.launcher = app.launcher.sanitize();
             app.island = app.island.sanitize();
             app.desktop = app.desktop.sanitize();
+            app.windows = app.windows.sanitize();
             return Ok(app);
         }
         let mut app: Self = serde_json::from_str(raw)?;
@@ -760,6 +849,7 @@ impl Appearance {
         app.dock = app.dock.sanitize();
         app.launcher = app.launcher.sanitize();
         app.desktop = app.desktop.sanitize();
+        app.windows = app.windows.sanitize();
         Ok(app)
     }
 }

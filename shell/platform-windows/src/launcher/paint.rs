@@ -1,4 +1,4 @@
-//! How the launcher draws its text and pictures: its pages, and the bar along its bottom.
+//! How the launcher draws its text and pictures: its pages, and its controls around them.
 
 use std::sync::Arc;
 
@@ -6,15 +6,15 @@ use shell_ui::RectF;
 use shell_core::calendar::{DateTime, calendar_strings};
 use shell_core::i18n::settings_strings;
 use shell_core::{
-    AppKind, IconBitmap, Language, LauncherTab, SpotlightAction, SpotlightItemKind,
+    AppKind, IconBitmap, Language, LauncherStyle, LauncherTab, SpotlightAction, SpotlightItemKind,
     format_wall_time, ui_strings,
 };
 
 use super::files::{FileKind, FileLook, Inside};
-use super::plan::{CHIP_H, FOOT_H, Grid, INSET};
-use super::split::{self, NAME_H, Split};
+use super::plan::{ALONE_BAR_H, ALONE_INSET, ALONE_LEAD_GAP, FOOT_H, Grid};
+use super::split::{self, NAME_H};
 use super::{
-    CORNER, Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
+    Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, RESULT_H, TextAlign,
     UiRect, draw_result_badge, draw_search_icon, mix_rgb, panel_glyphs, prebake_rounded_bitmap,
     tab_icons,
 };
@@ -26,9 +26,58 @@ pub(super) const WHITE: Rgb = (255, 255, 255);
 /// How strong the quieter texts are: the panels' own grey is lost on glass.
 pub(super) const QUIET: f32 = 0.64;
 const ROW_ICON: f32 = 30.0;
-/// The search field's text.
-const FIELD_FONT: (bool, f32) = (false, 17.0);
 const CHIP_FONT: (bool, f32) = (true, 12.5);
+pub(super) const TITLE_FONT: (bool, f32) = (true, 15.0);
+/// The names of the tabs in the sidebar.
+const SIDE_FONT: (bool, f32) = (false, 13.0);
+/// The hairlines of a panel by itself, in its text's colour.
+const LINE: f32 = 0.14;
+
+/// The search field, in DIPs: its text, where its icon is and how large, where the text is between
+/// its ends, and how tall the caret and what is selected are.
+struct FieldLook {
+    font: (bool, f32),
+    icon_x: f32,
+    icon: f32,
+    text_x: f32,
+    end: f32,
+    caret: f32,
+    mark: f32,
+}
+
+impl FieldLook {
+    fn of(style: LauncherStyle) -> Self {
+        match style {
+            LauncherStyle::Classic => Self {
+                font: (false, 17.0),
+                icon_x: 29.0,
+                icon: 1.3,
+                text_x: 50.0,
+                end: 22.0,
+                caret: 24.0,
+                mark: 28.0,
+            },
+            LauncherStyle::Bar | LauncherStyle::Sidebar => Self {
+                font: (false, 14.0),
+                icon_x: 19.0,
+                icon: 1.0,
+                text_x: 35.0,
+                end: 14.0,
+                caret: 18.0,
+                mark: 22.0,
+            },
+            LauncherStyle::Spotlight | LauncherStyle::Tahoe => Self {
+                font: (false, 22.0),
+                icon_x: 32.5,
+                icon: 1.6,
+                text_x: 60.0,
+                end: 12.0,
+                caret: 28.0,
+                mark: 32.0,
+            },
+        }
+    }
+}
 
 /// Writes `text` in one line of `r` in a font of its own: semibold or not, and its size in DIPs.
 pub(super) fn write(
@@ -112,6 +161,33 @@ fn lines_of(text: &str, font: (bool, f32), scale: f32, room: f32, most: usize) -
         lines.push(line);
     }
     lines
+}
+
+/// `text`, its middle left out where it is wider than `room`: how a file's name ends says what it is.
+pub(super) fn cut_middle(text: &str, font: (bool, f32), scale: f32, room: f32) -> String {
+    if width(text, font, scale) <= room {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // Its ending, and a little of what is before that.
+    let ending = chars.iter().rev().position(|&ch| ch == '.').filter(|&at| at <= 5);
+    let tail = (ending.map_or(0, |at| at + 1) + 4).min(chars.len());
+    let foot: String = chars[chars.len() - tail..].iter().collect();
+    let with = |head: usize| {
+        let head: String = chars[..head].iter().collect();
+        format!("{}…{foot}", head.trim_end())
+    };
+    // The most of its beginning that fits before that.
+    let (mut fits, mut not) = (0, chars.len() - tail + 1);
+    while not - fits > 1 {
+        let half = (fits + not) / 2;
+        if width(&with(half), font, scale) <= room {
+            fits = half;
+        } else {
+            not = half;
+        }
+    }
+    if fits == 0 { text.to_owned() } else { with(fits) }
 }
 
 /// `text` in one line or two, as it needs, in the middle of `r`.
@@ -304,10 +380,7 @@ fn when(opened_ms: u64, (now, now_ms): (DateTime, u64), lang: Language, use_24h:
     } else {
         let t = ui_strings(lang);
         let month = t.months_short[usize::from(then.date.month.saturating_sub(1)) % 12];
-        match lang {
-            Language::PtBr => format!("{} {month}", then.date.day),
-            Language::EnUs => format!("{month} {}", then.date.day),
-        }
+        shell_core::i18n::format::format_day_month(then.date.day, month, lang)
     }
 }
 
@@ -360,7 +433,8 @@ fn power_option(action: PowerAction, lang: Language) -> (PanelGlyph, &'static st
         PowerAction::ShutDown => (PanelGlyph::Power, t.shutdown),
         PowerAction::SignOut => (PanelGlyph::Leave, t.sign_out),
     };
-    (glyph, name.trim_end_matches('…'))
+    // In German a space stands before the dots.
+    (glyph, name.trim_end_matches(['…', '\u{a0}']))
 }
 
 impl LauncherPanel {
@@ -388,24 +462,50 @@ impl LauncherPanel {
     pub(super) fn lay_chips(&mut self) {
         let s = self.scale;
         let page = self.page_rect();
+        let (font, tall) = (self.chip_font(), self.plan.chip_h * s);
         let mut x = page.x;
         self.chips = self
             .chip_names()
             .into_iter()
             .map_while(|name| {
-                let w = (width(name, CHIP_FONT, s) + 28.0 * s).round();
-                let r = UiRect::new(x, page.y, w, CHIP_H * s);
+                let w = (width(name, font, s) + 28.0 * s).round();
+                let r = UiRect::new(x, page.y, w, tall);
                 x += w + 8.0 * s;
                 (r.right() <= page.right() + 0.5).then_some(r)
             })
             .collect();
+        // By itself its page is as wide as they are.
+        if let Some(last) = self.chips.last().filter(|_| self.plan.style.floats()) {
+            let more = ((page.right() - last.right()) / self.chips.len() as f32).max(0.0);
+            for (i, chip) in self.chips.iter_mut().enumerate() {
+                chip.x += i as f32 * more;
+                chip.w += more;
+            }
+        }
+    }
+
+    fn chip_font(&self) -> (bool, f32) {
+        if self.plan.style.floats() { (false, 12.5) } else { CHIP_FONT }
     }
 
     pub(super) fn draw_header(&self, c: &mut PanelCanvas<'_>, text: &str, y: f32) {
         let s = self.scale;
         let page = self.page_rect();
         let r = UiRect::new(page.x + 4.0 * s, y, page.w * 0.7, 26.0 * s);
-        write(c, text, r, (true, 15.0), TextAlign::Left, c.text_rgb(), 0.96);
+        write(c, text, r, TITLE_FONT, TextAlign::Left, c.text_rgb(), 0.96);
+    }
+
+    /// The name of a section of the first page, and what opens the rest of it: `rest`, across from it,
+    /// or the name itself, with an arrow after it.
+    fn draw_section(&self, c: &mut PanelCanvas<'_>, (text, rest): (&str, &str), tab: LauncherTab, y: f32) {
+        self.draw_header(c, text, y);
+        if !self.titles_open() {
+            self.draw_link(c, rest, Control::More(tab));
+        } else if let Some(r) = self.rect_of(Control::More(tab)) {
+            let s = self.scale;
+            let (x, ink) = (r.right() - 15.0 * s, c.text_rgb());
+            c.draw_glyph(PanelGlyph::ChevronRight, x, r.cy(), 11.0 * s, ink, 0.6);
+        }
     }
 
     /// A header's other end, which opens something: `control` there.
@@ -430,10 +530,10 @@ impl LauncherPanel {
 
     /// The chips' names; their glass is `raised`.
     fn draw_chips(&self, c: &mut PanelCanvas<'_>) {
-        let (ink, chosen) = (c.text_rgb(), self.chosen_chip());
+        let (ink, chosen, font) = (c.text_rgb(), self.chosen_chip(), self.chip_font());
         for (i, (name, &r)) in self.chip_names().into_iter().zip(&self.chips).enumerate() {
             let alpha = if i == chosen { 1.0 } else { 0.80 };
-            write(c, name, r, CHIP_FONT, TextAlign::Center, ink, alpha);
+            write(c, name, r, font, TextAlign::Center, ink, alpha);
         }
     }
 
@@ -466,10 +566,12 @@ impl LauncherPanel {
         let icon = self.plan.app_icon;
         let cy = cell.y + (9.0 + icon * 0.5) * s;
         self.draw_icon(c, (&item.target, false), (cell.cx(), cy), icon);
-        let y = cell.y + (icon + 13.0) * s;
+        // By itself each has one line, a little lower.
+        let (under, most) = if self.plan.style.floats() { (18.0, 1) } else { (13.0, 2) };
+        let y = cell.y + (icon + under) * s;
         let (font, h) = ((false, 12.0), 15.0 * s);
         let room = cell.w - 14.0 * s;
-        for (i, line) in lines_of(&item.title, font, s, room, 2).iter().enumerate() {
+        for (i, line) in lines_of(&item.title, font, s, room, most).iter().enumerate() {
             let name = UiRect::new(cell.x + 7.0 * s, y + i as f32 * h, room, h);
             write(c, line, name, font, TextAlign::Center, c.text_rgb(), 0.94);
         }
@@ -489,10 +591,15 @@ impl LauncherPanel {
             cell.h - 2.0 * pad - words,
         );
         // Even with the panel's own corner, as far in from it as these lie.
-        let radius = (CORNER - INSET - 4.0) * s;
+        let radius = (self.plan.card_radius - 4.0) * s;
         let look = self.look_of(&item.target);
+        let calm = self.plan.style.is_calm();
+        // A folder with nothing to show in it is one, and not four blank sheets.
+        let shows = |look: &FileLook| {
+            look.thumbnail || look.inside.iter().any(|file| file.thumbnail || !calm)
+        };
         match &look {
-            Some(look) if look.thumbnail || !look.inside.is_empty() => {
+            Some(look) if shows(look) => {
                 let size = (top.w.round() as usize, top.h.round() as usize);
                 let kept = self.covers.remove(&item.target);
                 let baked = kept
@@ -529,7 +636,12 @@ impl LauncherPanel {
         }
         let ink = c.text_rgb();
         let name = UiRect::new(top.x + 4.0 * s, top.bottom() + 5.0 * s, top.w - 8.0 * s, 17.0 * s);
-        write(c, &item.title, name, (true, 12.0), TextAlign::Left, ink, 0.94);
+        let font = (true, 12.0);
+        if calm {
+            write(c, &cut_middle(&item.title, font, s, name.w), name, font, TextAlign::Left, ink, 0.94);
+        } else {
+            write(c, &item.title, name, font, TextAlign::Left, ink, 0.94);
+        }
         let opened = look.map_or(0, |look| look.opened_ms);
         let text = when(opened, self.now, self.lang, self.use_24h);
         let under = UiRect::new(name.x, name.bottom(), name.w, 15.0 * s);
@@ -540,8 +652,8 @@ impl LauncherPanel {
         let t = ui_strings(self.lang);
         let page = self.page_rect();
         if let Some(grid) = self.plan.used {
-            self.draw_header(c, t.launcher_most_used, page.y);
-            self.draw_link(c, t.launcher_all_apps, Control::More(LauncherTab::Apps));
+            let name = (t.launcher_most_used, t.launcher_all_apps);
+            self.draw_section(c, name, LauncherTab::Apps, page.y);
             if self.most_used.is_empty() {
                 let cell = self.px(grid.cell(0));
                 self.draw_note(c, t.launcher_no_apps, cell.cy());
@@ -553,8 +665,8 @@ impl LauncherPanel {
         }
         if let Some(grid) = self.plan.recents {
             let y = self.plan.recents_y * self.scale;
-            self.draw_header(c, t.launcher_recent_files, y);
-            self.draw_link(c, t.launcher_files_more, Control::More(LauncherTab::Files));
+            let name = (t.launcher_recent_files, t.launcher_files_more);
+            self.draw_section(c, name, LauncherTab::Files, y);
             if self.recents.is_empty() {
                 let cell = self.px(grid.cell(0));
                 self.draw_note(c, t.launcher_no_recent_files, cell.cy());
@@ -607,8 +719,20 @@ impl LauncherPanel {
             let text = ui_strings(self.lang).launcher_no_apps;
             self.draw_note(c, text, self.view_rect().cy());
         }
-        let count = self.apps.len();
-        self.draw_cells(c, self.plan.apps, count, |panel, c, at, cell| {
+        let Some((grid, count)) = self.cells() else {
+            return;
+        };
+        let s = self.scale;
+        // Under the ones used most, which come first, a line.
+        let line = (grid.lead > 0).then(|| {
+            let first = self.cell_now(&grid, 0);
+            let y = first.bottom() + (ALONE_LEAD_GAP * 0.5 - 2.0) * s;
+            UiRect::new(self.page_rect().x, y, self.page_rect().w - 17.0 * s, s.max(1.0))
+        });
+        if let Some(line) = line {
+            c.clipped(self.view_rect(), |c| c.fill_rounded_rect(line, 0.0, c.text_rgb(), LINE));
+        }
+        self.draw_cells(c, grid, count, |panel, c, at, cell| {
             panel.draw_app(c, panel.apps[at], cell);
         });
     }
@@ -633,7 +757,7 @@ impl LauncherPanel {
     pub(super) fn draw_hint(&self, c: &mut PanelCanvas<'_>, after: &str, text: &str) {
         let s = self.scale;
         let page = self.page_rect();
-        let x = page.x + 4.0 * s + width(after, (true, 15.0), s) + 10.0 * s;
+        let x = page.x + 4.0 * s + width(after, TITLE_FONT, s) + 10.0 * s;
         let r = UiRect::new(x, page.y + s, page.right() - x, 26.0 * s);
         write(c, text, r, (false, 12.5), TextAlign::Left, c.text_rgb(), QUIET);
     }
@@ -686,7 +810,12 @@ impl LauncherPanel {
         let results = std::mem::take(&mut self.results);
         if results.is_empty() {
             let text = ui_strings(self.lang).search_no_results;
-            self.draw_note(c, text, self.page_rect().cy());
+            let cy = if self.plan.style.floats() {
+                self.result_rect(0).y + RESULT_H * s
+            } else {
+                self.page_rect().cy()
+            };
+            self.draw_note(c, text, cy);
         }
         for (i, entry) in results.iter().enumerate() {
             let r = self.result_rect(i);
@@ -747,8 +876,14 @@ impl LauncherPanel {
     /// The account's button: the user's picture, or their first letter, and their name.
     fn draw_account(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
-        let r = self.px(self.plan.account);
-        let pad = 5.0 * s;
+        let Some(r) = self.plan.account.map(|r| self.px(r)) else {
+            return;
+        };
+        let (pad, apart, end) = match self.plan.style {
+            LauncherStyle::Classic => (5.0 * s, 10.0 * s, 16.0 * s),
+            LauncherStyle::Sidebar => (3.0 * s, 8.0 * s, 6.0 * s),
+            _ => (3.0 * s, 10.0 * s, 16.0 * s),
+        };
         let side = (r.h - 2.0 * pad).round();
         let at = UiRect::new((r.x + pad).round(), (r.y + pad).round(), side, side);
         if let Some(photo) = self.profile.avatar.as_ref().filter(|photo| photo.is_valid()) {
@@ -757,9 +892,10 @@ impl LauncherPanel {
             c.blit_premul_rect(&cut.pixels, size.0, size.1, at);
         } else {
             c.fill_rounded_rect(at, side * 0.5, c.accent_rgb(), 0.95);
-            write(c, &self.profile.initial(), at, (true, 15.0), TextAlign::Center, WHITE, 1.0);
+            let font = (true, if side < 40.0 * s { 13.0 } else { 15.0 });
+            write(c, &self.profile.initial(), at, font, TextAlign::Center, WHITE, 1.0);
         }
-        let name = UiRect::new(at.right() + 10.0 * s, r.y, r.right() - at.right() - 26.0 * s, r.h);
+        let name = UiRect::new(at.right() + apart, r.y, r.right() - at.right() - apart - end, r.h);
         if name.w > 12.0 * s {
             write(c, &self.profile.name, name, ACCOUNT_FONT, TextAlign::Left, c.text_rgb(), 0.94);
         }
@@ -791,6 +927,13 @@ impl LauncherPanel {
     }
 
     pub(super) fn draw_page(&mut self, c: &mut PanelCanvas<'_>) {
+        let opened = !self.searching() && self.page != Page::Tab(LauncherTab::Home);
+        if self.plan.style.floats() && opened {
+            // Under its chips or its name.
+            let (page, s) = (self.page_rect(), self.scale);
+            let y = (page.y + self.plan.header_h * s).round() - s.max(1.0);
+            c.fill_rounded_rect(UiRect::new(page.x, y, page.w, s.max(1.0)), 0.0, c.text_rgb(), LINE);
+        }
         if self.searching() {
             self.draw_results(c);
             return;
@@ -806,11 +949,14 @@ impl LauncherPanel {
         }
     }
 
-    // ---- The bar -------------------------------------------------------------------------
+    // ---- The controls --------------------------------------------------------------------
 
     /// Every name along the bottom, and the room it has, in pixels.
     #[cfg(test)]
     pub(super) fn foot_names(&self) -> Vec<(&'static str, f32)> {
+        if self.plan.style != LauncherStyle::Classic {
+            return Vec::new();
+        }
         let s = self.scale;
         let tabs = self.plan.tabs.iter();
         let mut all: Vec<_> =
@@ -818,23 +964,38 @@ impl LauncherPanel {
         if let Some(whole) = self.plan.power.map(|power| self.px(power)) {
             all.push((ui_strings(self.lang).launcher_power, whole.w - 8.0 * s));
             for drop in self.split.drops(whole, s) {
-                all.push((power_option(drop.action, self.lang).1, Split::place(0, whole, s).w));
+                all.push((power_option(drop.action, self.lang).1, self.split.place(0, whole, s).w));
             }
         }
         all
     }
 
+    /// The name of each tab in the sidebar, and the room it has, in pixels.
+    pub(super) fn side_names(&self) -> Vec<(&'static str, f32)> {
+        let words = settings_strings(self.lang);
+        let of = |&(tab, r): &(LauncherTab, UiRect)| {
+            let room = (r.w - 46.0) * self.scale;
+            let whole = tab.label(words);
+            let fits = width(whole, SIDE_FONT, self.scale) <= room;
+            (if fits { whole } else { tab.short_label(words) }, room)
+        };
+        self.plan.tabs.iter().map(of).collect()
+    }
+
     /// How wide the first `chars` characters of the query are drawn.
     fn width_to(&self, chars: usize) -> f32 {
         let upto: String = self.query.text().chars().take(chars).collect();
-        width(&upto, FIELD_FONT, self.scale)
+        width(&upto, FieldLook::of(self.plan.style).font, self.scale)
     }
 
-    /// The search field's text, between its icon and its end.
-    fn text_rect(&self) -> UiRect {
+    /// The search field's text, between its icon and its end, or the tabs there.
+    pub(super) fn text_rect(&self) -> UiRect {
         let s = self.scale;
-        let f = self.px(self.plan.field);
-        UiRect::new(f.x + 50.0 * s, f.y, f.w - 72.0 * s, f.h)
+        let (f, look) = (self.field_rect(), FieldLook::of(self.plan.style));
+        let first = self.plan.tabs.first().filter(|_| self.plan.style.floats());
+        let end = first.map_or(f.right(), |&(_, tab)| self.tab_rect(tab).x) - look.end * s;
+        let x = f.x + look.text_x * s;
+        UiRect::new(x, f.y, end - x, f.h)
     }
 
     /// How far the query is slid left: one longer than the field shows its caret.
@@ -855,14 +1016,16 @@ impl LauncherPanel {
     pub(super) fn draw_bar(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
         let ink = c.text_rgb();
-        let field = self.px(self.plan.field);
+        let field = self.field_rect();
+        let look = FieldLook::of(self.plan.style);
+        let font = look.font;
         draw_search_icon(
             c.buf,
             c.w,
             c.h,
-            c.ox + field.x + 29.0 * s,
+            c.ox + field.x + look.icon_x * s,
             c.oy + field.cy(),
-            s * 1.3,
+            s * look.icon,
             ink,
             0.78 * c.ink,
             0.0,
@@ -871,27 +1034,71 @@ impl LauncherPanel {
         let slid = self.query_slid();
         c.clipped(text.inflate(2.0 * s), |c| {
             if self.query.is_empty() {
-                let hint = ui_strings(self.lang).launcher_search;
+                let hint = match self.active {
+                    // By itself it has no room under its bar for the name of what is pointed at.
+                    Some(Control::Tab(tab)) if self.plan.style.floats() => {
+                        tab.label(settings_strings(self.lang))
+                    }
+                    _ => ui_strings(self.lang).launcher_search,
+                };
                 let r = UiRect::new(text.x + 4.0 * s, text.y, text.w - 4.0 * s, text.h);
-                write(c, hint, r, FIELD_FONT, TextAlign::Left, ink, 0.56);
+                write(c, hint, r, font, TextAlign::Left, ink, 0.56);
             }
             if let Some((from, to)) = self.query.selection() {
                 let (x0, x1) = (self.width_to(from), self.width_to(to));
-                let y = text.cy() - 14.0 * s;
-                let r = UiRect::new(text.x + x0 - slid, y, x1 - x0, 28.0 * s);
+                let y = text.cy() - look.mark * 0.5 * s;
+                let r = UiRect::new(text.x + x0 - slid, y, x1 - x0, look.mark * s);
                 c.fill_rounded_rect(r, 5.0 * s, c.accent_rgb(), 0.32);
             }
             let r = UiRect::new(text.x - slid, text.y, text.w + slid, text.h);
-            write(c, self.query.text(), r, FIELD_FONT, TextAlign::Left, ink, 0.98);
+            write(c, self.query.text(), r, font, TextAlign::Left, ink, 0.98);
             let caret = text.x + self.width_to(self.query.cursor()) - slid;
-            let r = UiRect::new(caret, text.cy() - 12.0 * s, 1.8 * s, 24.0 * s);
+            let r = UiRect::new(caret, text.cy() - look.caret * 0.5 * s, 1.8 * s, look.caret * s);
             let accent = c.accent_rgb();
             let rgb = if c.dark { mix_rgb(accent, WHITE, 0.45) } else { accent };
             c.fill_rounded_rect(r, 1.0 * s, rgb, 0.95);
         });
-        for &(tab, r) in &self.plan.tabs {
-            let r = self.px(r);
+        if self.plan.style.floats() {
+            // What it opens is under a line.
+            let (pane, thin) = (self.pane(), s.max(1.0));
+            let room = pane.w - 2.0 * ALONE_INSET * s;
+            let line = UiRect::new(pane.x + ALONE_INSET * s, (ALONE_BAR_H * s).round(), room, thin);
+            c.fill_rounded_rect(line, 0.0, ink, LINE);
+        }
+        self.draw_tabs(c);
+        // The account gives its place to the drops.
+        let (whole, left) = (c.ink, self.split.room_left());
+        if left > 0.004 {
+            c.ink = whole * left;
+            self.draw_account(c);
+            c.ink = whole;
+        }
+        if let Some(power) = self.plan.power {
+            self.draw_split(c, self.px(power));
+        }
+    }
+
+    fn draw_tabs(&self, c: &mut PanelCanvas<'_>) {
+        let s = self.scale;
+        let ink = c.text_rgb();
+        let listed = self.plan.side.map(|_| self.side_names());
+        for (i, &(tab, r)) in self.plan.tabs.iter().enumerate() {
+            let r = self.tab_rect(r);
             let chosen = !self.searching() && self.page == Page::Tab(tab);
+            if self.plan.style.is_calm() {
+                // The chosen one is only a little stronger: the glass under it says the rest.
+                let alpha = if chosen { 0.98 } else { REST };
+                let side = (if listed.is_some() { 20.0 } else { 22.0 } * s).round() as u32;
+                let icon = tab_icons::tab(tab, chosen, side);
+                let x = if listed.is_some() { r.x + 20.0 * s } else { r.cx() };
+                c.draw_mask(&icon, side, x, r.cy(), ink, alpha);
+                if let Some(&(name, room)) = listed.as_ref().and_then(|names| names.get(i)) {
+                    let at = UiRect::new(r.x + 38.0 * s, r.y, room, r.h);
+                    let alpha = if chosen { 0.98 } else { 0.86 };
+                    write(c, name, at, SIDE_FONT, TextAlign::Left, ink, alpha);
+                }
+                continue;
+            }
             // The chosen one in the accent colour, its glass left clear, as in macOS's tab bars.
             let accent = c.accent_rgb();
             let (rgb, alpha) = match (chosen, c.dark) {
@@ -905,16 +1112,6 @@ impl LauncherPanel {
             let name = tab.short_label(settings_strings(self.lang));
             let under = UiRect::new(r.x, r.y + FOOT_NAME_Y * s, r.w, NAME_H * s);
             write(c, name, under, NAME_FONT, TextAlign::Center, rgb, alpha);
-        }
-        // The account gives its place to the drops.
-        let (whole, left) = (c.ink, self.split.room_left());
-        if left > 0.004 {
-            c.ink = whole * left;
-            self.draw_account(c);
-            c.ink = whole;
-        }
-        if let Some(power) = self.plan.power {
-            self.draw_split(c, self.px(power));
         }
     }
 
@@ -933,33 +1130,36 @@ impl LauncherPanel {
             }
             c.draw_card(UiRect::new(x - r, y - r, 2.0 * r, 2.0 * r), r, false);
         }
-        let side = (FOOT_ICON * s).round() as u32;
+        let size = self.split.size;
+        let side = (size.icon * s).round() as u32;
         // At rest both are drawn pixel by pixel, and between pixels only as they move.
         let moving = self.split.is_parting();
         for drop in &drops {
             let (glyph, name) = power_option(drop.action, self.lang);
             let icon = panel_glyphs::mask(glyph, side);
             if moving {
-                let zoom = drop.r / (split::DROP_R * s);
+                let zoom = drop.r / (size.drop_r * s);
                 draw_moving(c, (&icon, side), (drop.x, drop.y), zoom, WHITE, drop.icon);
             } else if drop.icon > 0.0 {
                 c.draw_mask(&icon, side, drop.x, drop.y, WHITE, 1.0);
             }
-            if drop.name > 0.0 {
-                let under = UiRect::new(drop.x - 40.0 * s, whole.y + Split::name_top() * s, 80.0 * s, NAME_H * s);
+            if drop.name > 0.0 && size.named {
+                let top = whole.y + self.split.name_top() * s;
+                let under = UiRect::new(drop.x - 40.0 * s, top, 80.0 * s, NAME_H * s);
                 write(c, name, under, NAME_FONT, TextAlign::Center, ink, 0.86 * drop.name);
             }
         }
         // Its sign comes to the middle as its name goes.
         let sign = tab_icons::power(open, side);
-        let up = y - (whole.cy() - whole.y - FOOT_ICON_Y * s) * (1.0 - open);
+        let above = if size.named { whole.cy() - whole.y - FOOT_ICON_Y * s } else { 0.0 };
+        let up = y - above * (1.0 - open);
         if moving {
             draw_moving(c, (&sign, side), (x, up), 1.0, ink, REST + 0.18 * open);
         } else {
             c.draw_mask(&sign, side, x, up, ink, REST + 0.18 * open);
         }
         let named = (1.0 - open * 4.0).max(0.0);
-        if named > 0.0 {
+        if named > 0.0 && size.named {
             let under = UiRect::new(whole.x, whole.y + FOOT_NAME_Y * s, whole.w, NAME_H * s);
             let name = ui_strings(self.lang).launcher_power;
             write(c, name, under, NAME_FONT, TextAlign::Center, ink, REST * named);
@@ -990,17 +1190,32 @@ impl LauncherPanel {
         c.stroke_rounded_rect(UiRect::new(x - r, y - r, 2.0 * r, 2.0 * r), r, 2.0 * s, rgb, 0.95);
     }
 
-    /// What the user's button is, while it is pointed at: where that goes, and it.
+    /// What the button `control` is, if it does not say so itself.
+    fn unsaid(&self, control: Control) -> Option<&'static str> {
+        let t = ui_strings(self.lang);
+        let named = self.split.size.named;
+        match control {
+            Control::Account => Some(t.launcher_account),
+            Control::Tab(tab) if self.plan.style == LauncherStyle::Bar => {
+                Some(tab.label(settings_strings(self.lang)))
+            }
+            Control::Power if !named && !self.split.is_open() => Some(t.launcher_power),
+            Control::Choose(action) if !named && self.split.is_open() => {
+                Some(power_option(action, self.lang).1)
+            }
+            _ => None,
+        }
+    }
+
+    /// What the button is that is pointed at, for one that has only an icon: where that goes, and it.
     pub(super) fn tip(&self) -> Option<(UiRect, &'static str)> {
-        let (control, name) = match self.active? {
-            Control::Account => (Control::Account, ui_strings(self.lang).launcher_account),
-            _ => return None,
-        };
+        let control = self.active?;
+        let name = self.unsaid(control)?;
         let s = self.scale;
         let over = self.rect_of(control)?;
         let w = (width(name, (true, 12.0), s) + 24.0 * s).round();
         let most = self.plan.w * s - 10.0 * s - w;
-        let x = (over.cx() - w * 0.5).min(most).round();
+        let x = (over.cx() - w * 0.5).min(most).max(10.0 * s).round();
         // Over what it names, or under what is along the top.
         let y = if over.y > self.page_rect().y { over.y - 32.0 * s } else { over.bottom() + 6.0 * s };
         Some((UiRect::new(x, y.round(), w, 26.0 * s), name))

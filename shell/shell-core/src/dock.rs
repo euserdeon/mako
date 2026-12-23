@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::appearance::{
+    DockEdge,
     AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
     WindowAnimationSettings,
 };
@@ -62,6 +63,9 @@ pub struct DockConfig {
     /// How far from its edge of the screen the Dock floats, in points.
     #[serde(default = "DockPreferences::default_edge_gap")]
     pub edge_gap: f32,
+    /// The light along the edge of the Dock's glass, and its corners.
+    #[serde(default)]
+    pub edge: DockEdge,
     #[serde(default)]
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
@@ -69,6 +73,9 @@ pub struct DockConfig {
     /// `Settings → General → Run as administrator`.
     #[serde(default)]
     pub run_as_admin: bool,
+    /// `Settings → General → Let tools control Mako`: `mako-ctl` is answered.
+    #[serde(default)]
+    pub tool_control: bool,
     #[serde(default = "default_true")]
     pub animate_launch: bool,
     #[serde(default = "default_true")]
@@ -141,6 +148,12 @@ pub struct DockConfig {
     /// Settings → Default Apps: runtime shortcut and folder overrides.
     #[serde(default)]
     pub defaults: DefaultsPreferences,
+    /// Settings → Desktop & Dock → Mission Control and Hot Corners.
+    #[serde(default)]
+    pub mission_control: crate::mission_control::MissionControlPreferences,
+    /// Settings → Desktop & Dock → Windows: where new windows open, one app at a time.
+    #[serde(default)]
+    pub windows: crate::window_rules::WindowPreferences,
     /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
     #[serde(default)]
     pub dynamic_wallpaper: bool,
@@ -282,9 +295,11 @@ impl DockConfig {
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
             edge_gap: DockPreferences::EDGE_GAP,
+            edge: DockEdge::default(),
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
             run_as_admin: false,
+            tool_control: false,
             animate_launch: true,
             show_indicators: true,
             show_recents: false,
@@ -310,6 +325,8 @@ impl DockConfig {
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
+            mission_control: Default::default(),
+            windows: Default::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -416,6 +433,7 @@ impl DockConfig {
                 icon_size: self.icon_size,
                 magnification: self.max_magnification,
                 edge_gap: self.edge_gap,
+                edge: self.edge,
                 animate_launch: self.animate_launch,
                 show_indicators: self.show_indicators,
                 show_recents: self.show_recents,
@@ -440,6 +458,8 @@ impl DockConfig {
             desktop: self.desktop.sanitize(),
             window_buttons: self.window_buttons,
             defaults: self.defaults,
+            mission_control: self.mission_control,
+            windows: self.windows.sanitize(),
         }
     }
 
@@ -453,6 +473,7 @@ impl DockConfig {
         self.icon_size = dock.icon_size;
         self.max_magnification = dock.magnification;
         self.edge_gap = dock.edge_gap;
+        self.edge = dock.edge;
         self.animate_launch = dock.animate_launch;
         self.show_indicators = dock.show_indicators;
         self.show_recents = dock.show_recents;
@@ -474,6 +495,8 @@ impl DockConfig {
         self.island = appearance.island.sanitize();
         self.window_buttons = appearance.window_buttons;
         self.defaults = appearance.defaults;
+        self.mission_control = appearance.mission_control;
+        self.windows = appearance.windows.sanitize();
         self.desktop = appearance.desktop.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
@@ -1099,6 +1122,25 @@ impl DockModel {
         self.minimized.iter().map(|m| m.window)
     }
 
+    /// The utilities as they will be once `window` has a tile: after the others, before Trash. As
+    /// they are when it has one already.
+    pub fn utilities_with_tile(&self, window: WindowId) -> Vec<DockUtilityItem> {
+        let mut utilities = self.utilities.clone();
+        if self.minimized_tile_index(window).is_none() {
+            let trash = |u: &DockUtilityItem| matches!(u.kind, DockUtilityKind::Trash { .. });
+            let at = utilities.iter().position(trash).unwrap_or(utilities.len());
+            utilities.insert(
+                at,
+                DockUtilityItem {
+                    id: minimized_utility_id(window),
+                    display_name: String::new(),
+                    kind: DockUtilityKind::Minimized { window, app_id: String::new() },
+                },
+            );
+        }
+        utilities
+    }
+
     fn rebuild_utilities(&mut self) {
         self.utilities.clear();
         for stack in &self.stacks {
@@ -1149,7 +1191,9 @@ impl DockModel {
     /// Marks `window_id` as demanding user attention (`HSHELL_FLASH` / `FLASHW`).
     ///
     /// Returns `Some(item_index)` when a background Dock item owns `window_id` and is not
-    /// currently focused (so the Dock can show its badge and play a brief attention bounce).
+    /// currently focused (so the Dock can show its badge and play a brief attention bounce), the
+    /// first time it asks. An app that flashes on and on asks every second or two: the badge says
+    /// it, and the icon does not jump for each until the app has been looked at.
     pub fn mark_window_attention(&mut self, window_id: WindowId) -> Option<usize> {
         let idx = self
             .items
@@ -1158,9 +1202,8 @@ impl DockModel {
         if self.items[idx].is_focused {
             return None;
         }
-        self.attention_windows.insert(window_id);
         self.items[idx].needs_attention = true;
-        Some(idx)
+        self.attention_windows.insert(window_id).then_some(idx)
     }
 
     /// Clears any pending attention badge for `app_id`. Returns `true` if state changed.
@@ -1564,9 +1607,11 @@ impl DockModel {
             icon_size,
             max_magnification,
             edge_gap: DockPreferences::EDGE_GAP,
+            edge: DockEdge::default(),
             reserve_appbar,
             replace_taskbar,
             run_as_admin: false,
+            tool_control: false,
             animate_launch: true,
             show_indicators: true,
             show_recents: self.show_recents,
@@ -1592,6 +1637,8 @@ impl DockModel {
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
+            mission_control: Default::default(),
+            windows: Default::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -1605,6 +1652,22 @@ impl DockModel {
 mod tests {
     use super::*;
 
+    /// Nobody controls Mako but the user until they say so, in a file from before there was a
+    /// say too.
+    #[test]
+    fn tools_are_let_in_only_by_the_user() {
+        let mut config = DockConfig::default_windows_pins();
+        assert!(!config.tool_control);
+        let mut old: serde_json::Value =
+            serde_json::from_str(&config.to_json_pretty().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("tool_control").expect("it is written");
+        assert!(!DockConfig::from_json_str(&old.to_string()).unwrap().tool_control);
+
+        config.tool_control = true;
+        let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
+        assert!(saved.tool_control);
+    }
+
     #[test]
     fn dock_preferences_round_trip_through_dock_json_and_default_on_old_files() {
         let mut config = DockConfig::default_windows_pins();
@@ -1613,6 +1676,12 @@ mod tests {
             icon_size: 64.0,
             magnification: 1.0,
             edge_gap: 40.0,
+            edge: DockEdge {
+                light: crate::DockEdgeLight::TopAndFoot,
+                brightness: 1.5,
+                width: 2.0,
+                corner: 0.25,
+            },
             animate_launch: false,
             show_indicators: false,
             show_recents: true,
@@ -1644,6 +1713,12 @@ mod tests {
                 .dock;
         assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
         assert_eq!(old.edge_gap, DockPreferences::EDGE_GAP, "as near its edge as ever");
+        assert_eq!(old.edge, DockEdge::default(), "macOS Tahoe's edge, as the Dock comes");
+        let part = DockConfig::from_json_str(r#"{"edge":{"light":"off"}}"#).unwrap();
+        assert_eq!(
+            part.appearance().dock.edge,
+            DockEdge { light: crate::DockEdgeLight::Off, ..DockEdge::default() }
+        );
         assert!(
             old.animate_launch
                 && old.show_indicators
@@ -1681,11 +1756,21 @@ mod tests {
         appearance.dock.magnification = f32::NAN;
         appearance.dock.edge_gap = 900.0;
         appearance.dock.reveal_delay_ms = 60_000;
+        appearance.dock.edge = DockEdge {
+            light: crate::DockEdgeLight::Around,
+            brightness: f32::NAN,
+            width: 40.0,
+            corner: -3.0,
+        };
         config.set_appearance(appearance, config.theme);
         let dock = config.appearance().dock;
         assert_eq!(dock.icon_size, DockPreferences::MAX_ICON_SIZE);
         assert!(dock.magnification.is_finite());
         assert_eq!(dock.edge_gap, DockPreferences::MAX_EDGE_GAP);
+        assert_eq!(
+            (dock.edge.brightness, dock.edge.width, dock.edge.corner),
+            (1.0, DockEdge::MAX_WIDTH, 0.0)
+        );
         assert_eq!(dock.reveal_delay_ms, DockPreferences::MAX_REVEAL_DELAY_MS);
     }
 
@@ -2223,6 +2308,15 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["stack", "window", "window", "trash"]);
+        // The next one goes after them, and one that has its tile changes nothing.
+        let ids = |utilities: &[DockUtilityItem]| {
+            utilities.iter().map(|u| u.id.clone()).collect::<Vec<_>>()
+        };
+        let now = ids(model.utilities());
+        assert_eq!(ids(&model.utilities_with_tile(WindowId(1))), now);
+        let next = ids(&model.utilities_with_tile(WindowId(3)));
+        assert_eq!(next[..3], now[..3]);
+        assert_eq!(next[3..], [minimized_utility_id(WindowId(3)), now[3].clone()]);
         // A tile says its window's title, and keeps its app for the badge.
         let tile = &model.utilities()[1];
         assert_eq!(tile.display_name, "paint window 2");
@@ -2450,6 +2544,8 @@ mod tests {
         assert_eq!(model.mark_window_attention(WindowId(102)), None);
         let idx = model.mark_window_attention(WindowId(101)).unwrap();
         assert!(model.items()[idx].needs_attention);
+        assert_eq!(model.mark_window_attention(WindowId(101)), None, "still flashing: no second jump");
+        assert!(model.items()[idx].needs_attention);
 
         // Re-syncing while still unfocused preserves the badge.
         assert!(!model.sync_windows(&[w1.clone(), w2.clone()], 1));
@@ -2587,6 +2683,8 @@ mod tests {
             finder_win_e: true,
             finder_for_mako_folders: false,
             activity_ctrl_shift_esc: true,
+            emoji_win_dot: false,
+            emoji_noto: false,
         };
         cfg.set_appearance(app, DockThemeMode::Dark);
         assert_eq!(cfg.defaults, app.defaults);

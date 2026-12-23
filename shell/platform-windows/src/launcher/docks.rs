@@ -58,6 +58,8 @@ struct Docks {
     /// Each Dock, by the handle that wakes it, with its display and its glass.
     all: Vec<(DockWakeHandle, ScreenRect, DockGlass)>,
     open_on: Option<ScreenRect>,
+    /// It stands on the Dock there, which stays up for it.
+    on_dock: bool,
     /// The launcher's own window while it is open (`0`: none).
     window: isize,
     /// What it does there, from its first frame to its last.
@@ -67,6 +69,7 @@ struct Docks {
 static DOCKS: Mutex<Docks> = Mutex::new(Docks {
     all: Vec::new(),
     open_on: None,
+    on_dock: false,
     window: 0,
     pouring: None,
 });
@@ -103,9 +106,11 @@ pub fn launcher_open() -> bool {
     docks().open_on.is_some()
 }
 
-/// Whether the launcher is open on `display`: its Dock stays up meanwhile.
+/// Whether the launcher is open on the Dock of `display`, which stays up meanwhile. One that stands by
+/// itself (`LauncherStyle::floats`) leaves the Dock to itself.
 pub fn launcher_open_on(display: ScreenRect) -> bool {
-    docks().open_on == Some(display)
+    let docks = docks();
+    docks.on_dock && docks.open_on == Some(display)
 }
 
 /// What the launcher does to the display at `(x, y)`: nothing when it is not there.
@@ -202,14 +207,20 @@ pub(crate) struct OpenLauncher;
 
 impl OpenLauncher {
     pub(crate) fn on(display: ScreenRect) -> Self {
-        set_open(Some(display));
+        set_open(Some(display), true);
+        Self
+    }
+
+    /// The same for one that stands by itself, away from the Dock.
+    pub(crate) fn alone_on(display: ScreenRect) -> Self {
+        set_open(Some(display), false);
         Self
     }
 }
 
 impl Drop for OpenLauncher {
     fn drop(&mut self) {
-        set_open(None);
+        set_open(None, false);
     }
 }
 
@@ -254,10 +265,11 @@ impl Drop for PouringGlass {
     }
 }
 
-fn set_open(display: Option<ScreenRect>) {
+fn set_open(display: Option<ScreenRect>, on_dock: bool) {
     let wakes: Vec<DockWakeHandle> = {
         let mut docks = docks();
         let before = std::mem::replace(&mut docks.open_on, display);
+        docks.on_dock = on_dock;
         if display.is_none() {
             docks.window = 0;
         }
@@ -308,6 +320,10 @@ mod tests {
         assert!(!launcher_open_on(other));
         let open = OpenLauncher::on(other);
         assert!(launcher_open_on(other) && !launcher_open_on(one));
+        // By itself it is open all the same, and holds no Dock up.
+        drop(open);
+        let open = OpenLauncher::alone_on(other);
+        assert!(launcher_open() && !launcher_open_on(other));
         // Only the Dock on that display blurs what is behind it too, until the glass is back in.
         let glass = PouringGlass::on(other);
         let now = Pouring {

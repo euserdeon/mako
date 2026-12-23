@@ -48,10 +48,45 @@ fn ease(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// How small a panel by itself is as it begins to show.
+const FROM_SIZE: f32 = 0.95;
+
+/// The glass of a panel that stands by itself, `open` of the way: `body` (`x`, `y`, width, height)
+/// grows the last bit to its size about its middle, all of it as it shows, with no Dock near it.
+pub(crate) fn alone(body: [f32; 4], open: f32, corner: f32, scale: f32) -> Pour {
+    let [x, y, w, h] = body;
+    let center = [x + w * 0.5, y + h * 0.5];
+    let zoom = mix(FROM_SIZE, 1.0, open.clamp(0.0, 1.08));
+    let settled = (open - 1.0).abs() < 1.0e-4;
+    // The Dock it is not joined to: out of sight, so far down that nothing of it reaches here.
+    let dock = GlassTile {
+        center: [center[0], center[1] + 20_000.0 * scale],
+        half_size: [32.0 * scale, 16.0 * scale],
+        radius: 8.0 * scale,
+        lift: 0.0,
+    };
+    Pour {
+        body: GlassTile {
+            center,
+            half_size: [w * 0.5 * zoom, h * 0.5 * zoom],
+            radius: (corner * scale).min(w * 0.5).min(h * 0.5) * zoom,
+            lift: 0.0,
+        },
+        fuse: GlassFuse {
+            dock,
+            neck: GlassTile { center: dock.center, ..GlassTile::default() },
+            blend: 0.1,
+            light_text: false,
+            content: (!settled).then_some([center[0], center[1], zoom, 1.0]),
+            lens: GlassTile::default(),
+        },
+    }
+}
+
 /// The glass `open` of the way (0: all in the Dock, 1: the panel, a little past it as it
-/// settles). `panel` is the open panel (`x`, `y`, width, height) and `dock` its Dock, in the same
-/// pixels, at `scale`.
-pub(crate) fn pour(panel: [f32; 4], dock: DockGlass, open: f32, scale: f32) -> Pour {
+/// settles). `panel` is the open panel (`x`, `y`, width, height), `corner` its corners' radius in
+/// DIPs, and `dock` its Dock, in the same pixels, at `scale`.
+pub(crate) fn pour(panel: [f32; 4], corner: f32, dock: DockGlass, open: f32, scale: f32) -> Pour {
     let [px, py, pw, ph] = panel;
     let [dx, dy, dw, dh] = dock.now;
     let v = open.clamp(0.0, 1.08);
@@ -68,7 +103,7 @@ pub(crate) fn pour(panel: [f32; 4], dock: DockGlass, open: f32, scale: f32) -> P
     let near = mix(-2.0 * drop - 8.0 * scale, gap, ease(0.0, 0.52, t));
     let long = mix(2.0 * drop, length, grown.powf(1.12)) * spring;
     let wide = mix(2.0 * drop, width, grown.powf(1.75)) * spring;
-    let corner = (CORNER * scale).min(length * 0.5).min(width * 0.5);
+    let corner = (corner * scale).min(length * 0.5).min(width * 0.5);
     // Round while a drop, then down to the panel's corners.
     let radius = mix(
         long.min(wide) * 0.5,
@@ -193,14 +228,14 @@ mod tests {
     fn open_it_is_the_panel_and_shut_it_is_all_inside_the_dock() {
         for side in SIDES {
             let (dock, panel) = (dock(side), panel(side));
-            let open = pour(panel, dock, 1.0, 1.0);
+            let open = pour(panel, CORNER, dock, 1.0, 1.0);
             let [x, y, w, h] = panel;
             for (got, want) in edges(open.body).into_iter().zip([x, y, x + w, y + h]) {
                 assert!((got - want).abs() < 0.01, "{side:?}: {got} {want}");
             }
             assert_eq!(open.fuse.content, None, "at rest the text is drawn as it is");
 
-            let shut = pour(panel, dock, 0.0, 1.0);
+            let shut = pour(panel, CORNER, dock, 0.0, 1.0);
             let [l, t, r, b] = edges(shut.body);
             let [dx, dy, dw, dh] = dock.now;
             assert!(l > dx && t > dy && r < dx + dw && b < dy + dh, "{side:?}");
@@ -212,9 +247,9 @@ mod tests {
     fn it_never_stops_or_jumps_on_the_way() {
         for side in SIDES {
             let (dock, panel) = (dock(side), panel(side));
-            let mut last = pour(panel, dock, 0.0, 1.0).body;
+            let mut last = pour(panel, CORNER, dock, 0.0, 1.0).body;
             for step in 1..=200 {
-                let body = pour(panel, dock, step as f32 / 200.0, 1.0).body;
+                let body = pour(panel, CORNER, dock, step as f32 / 200.0, 1.0).body;
                 let grew = body.half_size[0] * body.half_size[1]
                     - last.half_size[0] * last.half_size[1];
                 assert!(grew >= 0.0, "{side:?} shrank at {step}");
@@ -232,7 +267,7 @@ mod tests {
         for side in SIDES {
             let (dock, panel) = (dock(side), panel(side));
             for step in 0..=16 {
-                let glass = pour(panel, dock, step as f32 / 20.0, 1.0);
+                let glass = pour(panel, CORNER, dock, step as f32 / 20.0, 1.0);
                 let (neck, body) = (edges(glass.fuse.neck), edges(glass.body));
                 let pill = edges(glass.fuse.dock);
                 let meets = |a: [f32; 4], b: [f32; 4]| {
@@ -242,7 +277,7 @@ mod tests {
             }
             // Open, nothing joins them: the neck is back inside the Dock.
             for open in [0.97, 1.0, 1.04] {
-                let fuse = pour(panel, dock, open, 1.0).fuse;
+                let fuse = pour(panel, CORNER, dock, open, 1.0).fuse;
                 let (neck, pill) = (edges(fuse.neck), edges(fuse.dock));
                 assert!(neck[0] > pill[0] && neck[1] > pill[1], "{side:?} at {open}");
                 assert!(neck[2] < pill[2] && neck[3] < pill[3], "{side:?} at {open}");
@@ -255,7 +290,7 @@ mod tests {
     fn it_follows_a_dock_still_sliding_in() {
         let mut sliding = dock(DockSide::Bottom);
         sliding.now[1] += 60.0;
-        let glass = pour(panel(DockSide::Bottom), sliding, 1.0, 1.0);
+        let glass = pour(panel(DockSide::Bottom), CORNER, sliding, 1.0, 1.0);
         assert!(glass.fuse.neck.center[1] + glass.fuse.neck.half_size[1] > 1060.0);
         assert!((glass.fuse.dock.center[1] - 1091.0).abs() < 0.01);
         assert!((edges(glass.body)[3] - 986.0).abs() < 0.01, "the panel stays put");

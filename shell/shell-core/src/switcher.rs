@@ -6,6 +6,7 @@
 //! actions with guaranteed `0.00%` idle animation cost once settled.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::policy::should_show_in_dock;
 use crate::window::{
@@ -123,6 +124,42 @@ impl MruWindowOrder {
         }
 
         entries
+    }
+}
+
+/// Longest an app chosen with the switcher is taken to be still on its way to the front.
+const ARRIVES_WITHIN: Duration = Duration::from_millis(1500);
+
+/// The app the switcher last chose, until its window is in front. The user has moved on to it the
+/// moment they let go of `Alt`, but its window comes tens of milliseconds later, a slow app's up
+/// to a second. `Alt+Tab` pressed again meanwhile would take the app before it for the current
+/// one, and choose the same app once more: pressed fast, the switcher seemed not to answer.
+#[derive(Debug, Clone, Default)]
+pub struct AppOnItsWay {
+    app: Option<(String, Duration)>,
+    /// Those that may still be seen in front before it: the one it was chosen from, and the ones
+    /// chosen just before that had not arrived either.
+    passing: Vec<String>,
+}
+
+impl AppOnItsWay {
+    /// `app` was chosen at `now`, with `front` in front.
+    pub fn set_off(&mut self, app: &str, front: Option<&str>, now: Duration) {
+        let earlier = self.leading(front, now).map(str::to_owned);
+        if earlier.is_none() {
+            self.passing.clear();
+        }
+        self.passing.extend(earlier.into_iter().chain(front.map(str::to_owned)));
+        self.app = Some((app.to_owned(), now));
+    }
+
+    /// The app that counts as the current one though `front` is in front, if it is still on its
+    /// way. Any other app in front is the user's doing, and the current one from there on.
+    pub fn leading(&self, front: Option<&str>, now: Duration) -> Option<&str> {
+        let (app, since) = self.app.as_ref()?;
+        let on_its_way = now.saturating_sub(*since) < ARRIVES_WITHIN
+            && front.is_none_or(|front| front == app || self.passing.iter().any(|a| a == front));
+        on_its_way.then_some(app.as_str())
     }
 }
 
@@ -776,6 +813,32 @@ mod tests {
             e3.iter().map(|e| e.app_id.as_str()).collect::<Vec<_>>(),
             vec!["gamma", "alpha"]
         );
+    }
+
+    /// `Alt+Tab` again before the chosen window is in front goes back to the app before, as it
+    /// does once it is, and not to the same one again.
+    #[test]
+    fn an_app_just_chosen_is_the_current_one_before_its_window_arrives() {
+        let ms = Duration::from_millis;
+        let mut way = AppOnItsWay::default();
+        assert_eq!(way.leading(Some("a"), ms(0)), None, "none was chosen");
+        way.set_off("b", Some("a"), ms(1000));
+        for front in [Some("a"), Some("b"), None] {
+            assert_eq!(way.leading(front, ms(1010)), Some("b"), "{front:?} in front");
+        }
+        // Back to `a` at once: `b` may still come up on the way, and is not where the user is.
+        way.set_off("a", Some("a"), ms(1100));
+        for front in [Some("a"), Some("b"), None] {
+            assert_eq!(way.leading(front, ms(1150)), Some("a"), "{front:?} in front");
+        }
+        // The user went to another app meanwhile.
+        assert_eq!(way.leading(Some("c"), ms(1150)), None);
+        // It never came.
+        assert_eq!(way.leading(Some("b"), ms(1100) + ARRIVES_WITHIN), None);
+        // What was passing then says nothing about a later choice.
+        way.set_off("d", Some("c"), ms(9000));
+        assert_eq!(way.leading(Some("b"), ms(9010)), None);
+        assert_eq!(way.leading(Some("c"), ms(9010)), Some("d"));
     }
 
     #[test]

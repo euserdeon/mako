@@ -2,10 +2,58 @@
 //! replaces, and offers a one-click reset back to Windows defaults without quitting Mako.
 
 use shell_core::DefaultsPreferences;
-use shell_core::i18n::SettingsStrings;
+use shell_core::i18n::{SettingsStrings, fill};
 
 use super::desktop_page::DesktopControl;
-use super::layout::{CardKind, Control, GeneralState};
+use super::layout::{CardKind, Control, DynamicSubtitle, GeneralState};
+use crate::emoji::{PackState, pack};
+
+/// What there is on this PC of Google's emojis, as the pane shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EmojiPack {
+    #[default]
+    Missing,
+    /// How much of them is here, out of a hundred.
+    Coming(u8),
+    Failed,
+    Ready,
+}
+
+impl From<PackState> for EmojiPack {
+    fn from(state: PackState) -> Self {
+        match state {
+            PackState::Missing => Self::Missing,
+            PackState::Downloading(portion) => Self::Coming((portion * 100.0) as u8),
+            PackState::Failed => Self::Failed,
+            PackState::Ready => Self::Ready,
+        }
+    }
+}
+
+impl EmojiPack {
+    pub fn now() -> Self {
+        pack::state().into()
+    }
+
+    pub fn says(self, t: &SettingsStrings) -> String {
+        match self {
+            Self::Missing => fill(t.defaults_emoji_pack_free, &[&pack::MEGABYTES]),
+            Self::Coming(percent) => fill(t.defaults_emoji_pack_coming, &[&percent]),
+            Self::Failed => t.defaults_emoji_pack_failed.to_string(),
+            Self::Ready => fill(t.defaults_emoji_pack_here, &[&pack::MEGABYTES]),
+        }
+    }
+
+    /// What its button does.
+    pub fn button(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Missing => t.defaults_emoji_download,
+            Self::Coming(_) => t.defaults_emoji_cancel,
+            Self::Failed => t.defaults_emoji_again,
+            Self::Ready => t.defaults_emoji_remove,
+        }
+    }
+}
 
 /// Controls owned exclusively by the Default Apps pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,7 +68,13 @@ pub(super) enum DefaultsControl {
     ActivityShortcut,
     /// Register Mako Activity Monitor as the Windows Task Manager IFEO debugger (`HKLM`).
     ActivitySystem,
-    /// Turn off Explorer and Task Manager overrides and restore Windows defaults.
+    /// Intercept `Win+.` to open Mako's emojis.
+    EmojiKey,
+    /// Download Google's emojis, give that up, or delete them.
+    EmojiPack,
+    /// Show Google's emojis in place of Windows'.
+    EmojiNoto,
+    /// Turn off Explorer, Task Manager and emoji overrides and restore Windows defaults.
     RestoreWindows,
 }
 
@@ -43,12 +97,17 @@ impl DefaultsControl {
                 general.activity_system_default,
                 !general.activity_available && !general.activity_system_default,
             ),
-            Self::RestoreWindows => return None,
+            Self::EmojiKey => (prefs.emoji_win_dot, false),
+            Self::EmojiNoto => {
+                let here = general.emoji_pack == EmojiPack::Ready;
+                (prefs.emoji_noto && here, !here)
+            }
+            Self::EmojiPack | Self::RestoreWindows => return None,
         })
     }
 
     /// Toggles runtime `DefaultsPreferences` switches. OS-backed switches (`FinderSystem`,
-    /// `ActivitySystem`, `RestoreWindows`) are handled directly in `settings::mod`.
+    /// `ActivitySystem`, `RestoreWindows`) and the emojis' download are handled in `settings::mod`.
     pub fn toggle_runtime(self, prefs: &mut DefaultsPreferences) -> bool {
         match self {
             Self::FinderWinE => prefs.finder_win_e = !prefs.finder_win_e,
@@ -58,7 +117,9 @@ impl DefaultsControl {
             Self::ActivityShortcut => {
                 prefs.activity_ctrl_shift_esc = !prefs.activity_ctrl_shift_esc;
             }
-            Self::FinderSystem | Self::ActivitySystem | Self::RestoreWindows => return false,
+            Self::EmojiKey => prefs.emoji_win_dot = !prefs.emoji_win_dot,
+            Self::EmojiNoto => prefs.emoji_noto = !prefs.emoji_noto,
+            Self::FinderSystem | Self::ActivitySystem | Self::EmojiPack | Self::RestoreWindows => return false,
         }
         true
     }
@@ -81,11 +142,14 @@ pub(super) enum Row {
         control: Control,
         label: &'static str,
         subtitle: &'static str,
+        /// In place of `subtitle`, when it changes.
+        dynamic_sub: Option<DynamicSubtitle>,
         button: &'static str,
+        width: f32,
     },
 }
 
-pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
+pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 5] {
     let sw = |control, label, subtitle| Row::Switch {
         control,
         label,
@@ -168,13 +232,40 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 4] {
             ],
         },
         Part {
+            title: t.defaults_emoji_section,
+            card: CardKind::DefaultsEmoji,
+            rows: vec![
+                sw(
+                    Control::Defaults(DefaultsControl::EmojiKey),
+                    t.defaults_emoji_key,
+                    t.defaults_emoji_key_hint,
+                ),
+                Row::Action {
+                    control: Control::Defaults(DefaultsControl::EmojiPack),
+                    label: t.defaults_emoji_pack,
+                    subtitle: "",
+                    dynamic_sub: Some(DynamicSubtitle::EmojiPack),
+                    button: t.defaults_emoji_download,
+                    // Room for the longest thing it says.
+                    width: 128.0,
+                },
+                sw(
+                    Control::Defaults(DefaultsControl::EmojiNoto),
+                    t.defaults_emoji_noto,
+                    t.defaults_emoji_noto_hint,
+                ),
+            ],
+        },
+        Part {
             title: t.defaults_reset_section,
             card: CardKind::DefaultsRecovery,
             rows: vec![Row::Action {
                 control: Control::Defaults(DefaultsControl::RestoreWindows),
                 label: t.defaults_restore_windows,
                 subtitle: t.defaults_restore_windows_hint,
+                dynamic_sub: None,
                 button: t.defaults_restore_button,
+                width: 92.0,
             }],
         },
     ]
@@ -231,6 +322,15 @@ mod tests {
             Some((true, false))
         );
 
+        // Google's emojis can be asked for only once they are here; what was chosen is kept.
+        assert_eq!(DefaultsControl::EmojiNoto.toggle_state(&prefs, missing_bins), Some((false, true)));
+        let here = GeneralState { emoji_pack: EmojiPack::Ready, ..missing_bins };
+        assert_eq!(DefaultsControl::EmojiNoto.toggle_state(&prefs, here), Some((true, false)));
+        assert!(DefaultsControl::EmojiNoto.toggle_runtime(&mut prefs));
+        assert_eq!(DefaultsControl::EmojiNoto.toggle_state(&prefs, here), Some((false, false)));
+        assert!(DefaultsControl::EmojiKey.toggle_runtime(&mut prefs));
+        assert_eq!(DefaultsControl::EmojiKey.toggle_state(&prefs, here), Some((false, false)));
+
         assert_eq!(
             DefaultsControl::RestoreWindows.toggle_state(&prefs, missing_bins),
             None
@@ -239,10 +339,9 @@ mod tests {
     }
 
     #[test]
-    fn page_parts_populate_all_four_sections_in_both_languages() {
+    fn page_parts_populate_every_section_in_every_language() {
         for lang in Language::ALL {
             let sections = parts(settings_strings(lang));
-            assert_eq!(sections.len(), 4);
             assert!(sections.iter().all(|part| !part.title.is_empty() && !part.rows.is_empty()));
         }
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use shell_core::ScreenRect;
+use shell_core::{ScreenRect, WindowId};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -45,7 +45,7 @@ use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
 use super::gaps::{self, Part};
 use super::glass_feed::GlassFeed;
-use super::DockPlace;
+use super::{DockPlace, OnItsWay};
 
 /// `Send`-safe cancellation token mirroring `ActivationContext::{latest, id}` (B2).
 #[derive(Clone)]
@@ -279,9 +279,47 @@ pub(crate) struct ActiveAnimation {
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
     pub(crate) needs_close_cleanup: bool,
+    /// Where `dst_rect` is on its way to the icon's place, once that has moved (a genie going in).
+    pub(crate) glide: Option<Glide>,
     /// Started from a caption-button click or a shortcut, before the app has acted: frame 0
     /// (the window as it is) is held over the window until it minimizes or goes away.
     pub(crate) hold: Option<Hold>,
+}
+
+/// How fast a genie's end goes after an icon that moves: there within some 150 ms, about as fast as
+/// the Dock moves it.
+const GLIDE_RATE: f32 = 50.0;
+
+/// The end of a genie going after its icon, which moves as the pointer comes to the Dock or leaves
+/// it: critically damped, so that the funnel bends there and never jumps or swings past.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Glide {
+    at: [f32; 4],
+    speed: [f32; 4],
+    last: Instant,
+}
+
+impl Glide {
+    fn new(from: ScreenRect, now: Instant) -> Self {
+        let at = [from.x, from.y, from.width, from.height].map(|v| v as f32);
+        Self { at, speed: [0.0; 4], last: now }
+    }
+
+    /// Where it is at `now`, on its way to `to`.
+    fn step(&mut self, to: ScreenRect, now: Instant) -> ScreenRect {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = now;
+        let left = (-GLIDE_RATE * dt).exp();
+        let to = [to.x, to.y, to.width, to.height].map(|v| v as f32);
+        for ((at, speed), to) in self.at.iter_mut().zip(&mut self.speed).zip(to) {
+            let off = *at - to;
+            let push = (*speed + GLIDE_RATE * off) * dt;
+            *at = to + (off + push) * left;
+            *speed = (*speed - GLIDE_RATE * push) * left;
+        }
+        let [x, y, width, height] = self.at.map(|v| v.round() as i32);
+        ScreenRect::new(x, y, width.max(1), height.max(1))
+    }
 }
 
 /// What a held animation waits for.
@@ -365,8 +403,8 @@ pub(crate) struct RenderFrameReport {
     pub(crate) completed_closes: Vec<isize>,
     /// Windows just maximized or restored under their picture.
     pub(crate) zoomed: Vec<isize>,
-    /// The Dock icons that windows are going into or coming out of now.
-    pub(crate) dock_icons: Vec<ScreenRect>,
+    /// The windows going into their Dock icons or coming out of them now.
+    pub(crate) dock_icons: Vec<OnItsWay>,
 }
 
 /// Whether the fresh frame of a restored window has finished fading in, or waiting for it has
@@ -636,6 +674,12 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// Writes a genie diagnostic line to `capture.log` (never from unit tests).
+/// How a motion that ended went, for the log and for `mako-ctl status`.
+fn log_frames(line: &str) {
+    crate::control::note_window_frames(line);
+    genie_log(line);
+}
+
 fn genie_log(line: &str) {
     // Tests print it instead of writing to the user's log.
     if cfg!(test) {
@@ -1745,6 +1789,25 @@ impl OverlayRenderer {
         self.release_surface();
     }
 
+    /// Turns the genies going into the Dock towards where they land now: `landing` has it for a
+    /// window and its frame, `None` while its Dock has not said.
+    pub(crate) fn follow_landings(
+        &mut self,
+        now: Instant,
+        landing: impl Fn(isize, ScreenRect) -> Option<ScreenRect>,
+    ) {
+        for anim in self.anims.iter_mut().flatten() {
+            if anim.kind != AnimKind::GenieMinimize || anim.hold.is_some() {
+                continue;
+            }
+            let Some(to) = landing(anim.hwnd, anim.src_rect) else { continue };
+            if anim.glide.is_some() || to != anim.dst_rect {
+                let glide = anim.glide.get_or_insert_with(|| Glide::new(anim.dst_rect, now));
+                anim.dst_rect = glide.step(to, now);
+            }
+        }
+    }
+
     /// 2-pass display-refresh render:
     ///   Pass 1 evaluates lifecycle/handoff/provisional close and retires finished slots BEFORE draw
     ///          (preventing redundant draw+Present right before `hide_overlay`).
@@ -1975,7 +2038,7 @@ impl OverlayRenderer {
                         if let Some(cb) = anim.on_restore.take() {
                             cb();
                         }
-                        genie_log(&format!(
+                        log_frames(&format!(
                             "genie: {:?} hwnd={:#x} done after {} (confirmed={})",
                             anim.kind,
                             anim.hwnd,
@@ -1989,7 +2052,7 @@ impl OverlayRenderer {
             } else if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
                 let (started, attached) = (anim.started_at, anim.secondary_attached_at);
                 if should_retire_scale_transition(progress, started, attached, now) {
-                    genie_log(&format!(
+                    log_frames(&format!(
                         "genie: {:?} hwnd={:#x} done after {}",
                         anim.kind,
                         anim.hwnd,
@@ -1999,7 +2062,7 @@ impl OverlayRenderer {
                     continue;
                 }
             } else if progress >= 1.0 {
-                genie_log(&format!(
+                log_frames(&format!(
                     "genie: {:?} hwnd={:#x} done after {}",
                     anim.kind,
                     anim.hwnd,
@@ -2019,7 +2082,11 @@ impl OverlayRenderer {
                 .iter()
                 .flatten()
                 .filter(|anim| anim.hold.is_none() && anim.kind.is_genie())
-                .map(|anim| anim.dst_rect),
+                .map(|anim| OnItsWay {
+                    window: WindowId(anim.hwnd as u64),
+                    icon: anim.dst_rect,
+                    into: anim.kind == AnimKind::GenieMinimize,
+                }),
         );
 
         let Some(bounds) = self.active_overlay_bounds() else {
@@ -2306,6 +2373,32 @@ mod tests {
     use super::*;
 
     /// The Dock's glass must end a Genie seeing what it sees after it, or it cuts.
+    /// The Dock closes as the pointer leaves it halfway: the end of the genie goes along, without
+    /// a jump, and is on the icon well before the genie is in.
+    #[test]
+    fn the_end_of_a_genie_follows_its_icon_without_a_jump() {
+        let (open, closed) = (ScreenRect::new(1333, 1010, 52, 52), ScreenRect::new(1240, 1010, 52, 52));
+        for rate in [60.0, 120.0, 240.0f32] {
+            let start = Instant::now();
+            let at = |frame: u32| start + Duration::from_secs_f32(frame as f32 / rate);
+            let mut glide = Glide::new(open, start);
+            assert_eq!(glide.step(open, at(0)), open, "stays while the icon does");
+            let mut before = open;
+            let mut there = None;
+            for frame in 1..=(rate * 0.3) as u32 {
+                let now = glide.step(closed, at(frame));
+                assert!((closed.x..=before.x).contains(&now.x), "never back or past it: {now:?}");
+                let most = 93.0 * GLIDE_RATE / 2.0 / rate;
+                assert!((before.x - now.x) as f32 <= most, "{rate} Hz: jumped {} px", before.x - now.x);
+                assert_eq!((now.y, now.width, now.height), (1010, 52, 52));
+                there = there.or((now == closed).then(|| frame as f32 / rate));
+                before = now;
+            }
+            let there = there.expect("gets there");
+            assert!(there < 0.2, "{rate} Hz: {there} s");
+        }
+    }
+
     #[test]
     fn a_genie_brings_the_window_into_the_docks_glass_before_handing_off() {
         let restore = |p: f32| dock_glass_opacity(AnimKind::GenieRestore, p);
@@ -2665,6 +2758,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -2707,6 +2801,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
+            glide: None,
             needs_close_cleanup: true,
             hold: None,
         });
@@ -2740,6 +2835,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
+            glide: None,
             needs_close_cleanup: true,
             hold: None,
         });
@@ -2776,6 +2872,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
+            glide: None,
             needs_close_cleanup: true,
             hold: None,
         });
@@ -2930,6 +3027,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -2997,6 +3095,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -3069,6 +3168,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -3146,6 +3246,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -3231,6 +3332,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -3304,6 +3406,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };
@@ -3350,6 +3453,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: Some(Hold {
                 watch: HoldWatch::Launch,
@@ -3452,6 +3556,7 @@ mod tests {
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         };

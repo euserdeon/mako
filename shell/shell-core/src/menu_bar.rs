@@ -809,10 +809,8 @@ pub fn format_menu_bar_clock(
         };
         format!("{h12}:{minute:02} {suffix}")
     };
-    match lang {
-        Language::PtBr => format!("{wd} {day} {mo}  {time_part}"),
-        Language::EnUs => format!("{wd} {mo} {day}  {time_part}"),
-    }
+    let date = crate::i18n::format::format_day_month(day, mo, lang);
+    format!("{wd} {date}  {time_part}")
 }
 
 /// Formats a full localized date heading for the Calendar popover (e.g. `Quarta-feira, 1 de Abril`).

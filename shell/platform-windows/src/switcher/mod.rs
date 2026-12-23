@@ -5,24 +5,27 @@
 //! from the Dock's own `MenuShader` + `CaptureSource` (`WDA_NONE`, `0.00%` idle CPU/GPU).
 
 mod key_hook;
+#[cfg(test)]
+mod live_tests;
 mod render;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use shell_ipc::control::SwitcherStep;
 use shell_core::{
-    IconBitmap, MonitorMetrics, MruWindowOrder, ScreenRect, SwitcherAppEntry, SwitcherPhase, WindowId,
-    WindowInfo, WindowSwitcherState,
+    AppOnItsWay, IconBitmap, MonitorMetrics, MruWindowOrder, ScreenRect, SwitcherAppEntry,
+    SwitcherPhase, WindowId, WindowInfo, WindowSwitcherState,
 };
 use windows::Win32::Foundation::{
     HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -40,19 +43,22 @@ use windows::core::{PCWSTR, w};
 
 use crate::alerts::AlertLook;
 use crate::comp_backdrop::HostBackdrop;
-use crate::dcomp::DCompContext;
+use crate::dcomp::{DCompAlone, DCompContext};
 use crate::dock_capture::CaptureSource;
 use crate::glass_menu::gpu::MenuShader;
 use crate::glass_menu::HighResTimer;
 use crate::icons::{WM_APP_ICON_READY, Win32IconProvider, downscale_area_premul};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::tracker::ComStaGuard;
+use crate::win_anim::NextForward;
 use crate::window::DockWakeHandle;
 use crate::display_clock::{DisplayClock, display_period};
 use crate::dpi::pointer_monitor_metrics;
 use crate::primary_monitor_metrics;
 
-use self::key_hook::{SwitcherKeyAction, SwitcherKeyHook, set_hook_active};
+use self::key_hook::{
+    KeyStamp, SwitcherKeyAction, SwitcherKeyHook, alt_is_held, release_keys,
+};
 use self::render::{
     SwitcherLayout, caption_bitmap, paint_switcher_overlay, switcher_drop, switcher_material,
     switcher_morph_frame,
@@ -86,6 +92,8 @@ enum Command {
     Enabled(bool),
     /// The capture behind the glass of each display, by where the display is.
     Captures(Vec<(ScreenRect, CaptureSource)>),
+    /// What a tool asked (`mako-ctl switcher`), on this display.
+    Tool(SwitcherStep, MonitorMetrics),
     Quit,
 }
 
@@ -98,6 +106,7 @@ pub struct WindowSwitcherService {
 
 impl WindowSwitcherService {
     /// Starts the dedicated switcher thread sharing the Dock's live `CaptureSource`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         look: AlertLook,
         capture: Option<CaptureSource>,
@@ -106,6 +115,7 @@ impl WindowSwitcherService {
         enabled: bool,
         action_tx: Sender<SwitcherAction>,
         dock_wake: DockWakeHandle,
+        next: NextForward,
     ) -> Option<Self> {
         let (commands, inbox) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
@@ -121,6 +131,7 @@ impl WindowSwitcherService {
                     enabled,
                     action_tx,
                     dock_wake,
+                    next,
                     ready_tx,
                 );
             })
@@ -166,6 +177,12 @@ impl WindowSwitcherService {
     /// Enables or disables the `Alt+Tab` hook live.
     pub fn set_enabled(&self, enabled: bool) {
         self.send(Command::Enabled(enabled));
+    }
+
+    /// `Alt+Tab` for a tool, on display `on`, with no key pressed and the keyboard left alone.
+    /// Only a switcher a tool opened goes on from here: the user's own is theirs.
+    pub fn tool(&self, step: SwitcherStep, on: MonitorMetrics) {
+        self.send(Command::Tool(step, on));
     }
 }
 
@@ -237,6 +254,21 @@ impl PointerRest {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The display a test opens the switcher on, whatever display the user's pointer is on.
+    static OPEN_ON: Cell<Option<MonitorMetrics>> = const { Cell::new(None) };
+}
+
+/// The display the switcher opens on: the pointer's.
+fn open_monitor() -> MonitorMetrics {
+    #[cfg(test)]
+    if let Some(on) = OPEN_ON.with(Cell::get) {
+        return on;
+    }
+    pointer_monitor_metrics()
+}
+
 /// The pointer's place on the screen.
 fn pointer_at() -> (i32, i32) {
     let mut at = POINT::default();
@@ -252,9 +284,32 @@ const WAKE_LIVE_FRAME: u32 = 4;
 /// The longest the switcher goes without a frame while it moves, whatever paces it.
 const FRAME_STALL: Duration = Duration::from_millis(50);
 
+/// The longest the switcher waits, not shown yet, for the picture of what is behind it. It is
+/// there in a few milliseconds, but for right after another window came to the front, when the
+/// capture has to take that in first. Glass drawn before it is of another tone, and blinks.
+const OPEN_HOLD: Duration = Duration::from_millis(260);
+
+/// A key that waited longer than this for the switcher, from when it was pressed, is written down
+/// (`capture.log`): its thread, or another program's keyboard hook, was busy.
+const SLOW_KEY: u32 = 60;
+/// A turn of the switcher's loop that takes this long is written down: keys and the pointer waited.
+const SLOW_LOOK: Duration = Duration::from_millis(40);
+
+/// How long the switcher stays on a window before that one is looked at (`Choice`).
+const CHOICE_STANDS: Duration = Duration::from_millis(50);
+
+/// How often the switcher, still on the screen, looks whether `Alt` is still held.
+const ALT_LOOK: Duration = Duration::from_millis(100);
+
+/// An opening that takes longer than this, from the switcher's thread taking the key to the
+/// window on the screen, is written down (`capture.log`): it should take a few milliseconds.
+const SLOW_OPEN: Duration = Duration::from_millis(16);
+
 thread_local! {
     static WAKE_FLAGS: Cell<u32> = const { Cell::new(0) };
-    static KEY_QUEUE: RefCell<Vec<SwitcherKeyAction>> = const { RefCell::new(Vec::new()) };
+    /// Each key, with the opening it is for (`HookSession`) and when it was pressed.
+    static KEY_QUEUE: RefCell<Vec<(SwitcherKeyAction, KeyStamp)>> =
+        const { RefCell::new(Vec::new()) };
     static POINTER_QUEUE: RefCell<Vec<PointerEvent>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -272,7 +327,8 @@ unsafe extern "system" fn service_wnd_proc(
         WM_SWITCHER_COMMAND => return LRESULT(0),
         WM_SWITCHER_KEY => {
             if let Some(action) = SwitcherKeyAction::from_wparam(wparam.0) {
-                KEY_QUEUE.with(|q| q.borrow_mut().push(action));
+                let stamp = KeyStamp::from_lparam(lparam.0);
+                KEY_QUEUE.with(|q| q.borrow_mut().push((action, stamp)));
             }
             return LRESULT(0);
         }
@@ -423,6 +479,8 @@ struct SwitcherWindow {
     /// This display's own refresh, where DWM's clock is another display's (`DisplayClock`).
     clock: Option<DisplayClock>,
     shown: bool,
+    /// Its glass is told what changes behind it (`MenuShader::set_seen`).
+    awake: bool,
     // Dropped LAST so `SwitcherGlass` releases its DirectComposition target before `DestroyWindow`.
     _owned_hwnd: OwnedSwitcherHwnd,
 }
@@ -510,6 +568,7 @@ impl SwitcherWindow {
             caption: None,
             clock: DisplayClock::of(r),
             shown: false,
+            awake: false,
             _owned_hwnd: OwnedSwitcherHwnd(hwnd),
         })
     }
@@ -551,16 +610,31 @@ impl SwitcherWindow {
 
     fn hide(&mut self) {
         if self.shown {
+            // Or the next time it would come up as it closes now, for a frame or more.
+            if let SwitcherGlass::Shader(shader) = &self.glass {
+                let _ = shader.present_nothing();
+            }
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.shown = false;
+        }
+        if self.awake {
             self.set_seen(false);
         }
     }
 
-    fn set_seen(&self, seen: bool) {
-        if let SwitcherGlass::Shader(shader) = &self.glass {
+    /// Whether it has what is behind it to draw its glass with.
+    fn has_picture(&mut self) -> bool {
+        match &mut self.glass {
+            SwitcherGlass::Shader(shader) => shader.has_backdrop(),
+            SwitcherGlass::Plain(_) => true,
+        }
+    }
+
+    fn set_seen(&mut self, seen: bool) {
+        self.awake = seen;
+        if let SwitcherGlass::Shader(shader) = &mut self.glass {
             shader.set_seen(seen);
         }
     }
@@ -671,7 +745,10 @@ struct SwitcherRuntime {
     monitor: MonitorMetrics,
     /// That display's refresh period, which paces the switcher's frames.
     period: Duration,
-    dcomp: Option<DCompContext>,
+    /// With a graphics device of its own. The one the Docks and the captures share is drawn with by
+    /// one of them at a time, and with a game keeping the GPU busy one had it for a quarter of a
+    /// second: the switcher stood still for as long, with the keys pressed meanwhile.
+    dcomp: Option<DCompAlone>,
     key_hook: Option<SwitcherKeyHook>,
     icons: Win32IconProvider,
     mru: MruWindowOrder,
@@ -680,12 +757,53 @@ struct SwitcherRuntime {
     window: Option<SwitcherWindow>,
     action_tx: Sender<SwitcherAction>,
     dock_wake: DockWakeHandle,
+    /// Where the window animations hear which window it would bring forward.
+    next: NextForward,
+    choice: Choice,
     dirty: bool,
     pointer: PointerRest,
     /// Slot pressed on `WM_LBUTTONDOWN` so clicks confirm only on matching `WM_LBUTTONUP`.
     pressed_slot: Option<usize>,
     /// The last `tick` put the window on screen: its motion starts counting from there.
     opened: bool,
+    /// When `Alt+Tab` asked for the switcher, until it is on the screen.
+    open_asked: Option<Instant>,
+    /// It waits for the picture of what is behind it before it is shown (`holds_opening`).
+    held: bool,
+    /// Since when it does.
+    held_since: Option<Instant>,
+    /// A tool opened it (`handle_tool`), and no key is held for it.
+    by_tool: bool,
+    /// The opening the keys are for (`HookSession`), 0 for none.
+    session: u32,
+    /// The app last chosen, until its window is in front.
+    on_its_way: AppOnItsWay,
+    /// What its times are counted from.
+    since: Instant,
+}
+
+/// The window the switcher is on, and the one that is looked at for it.
+#[derive(Default)]
+struct Choice {
+    on: Option<WindowId>,
+    since: Option<Instant>,
+    stands: Option<WindowId>,
+}
+
+impl Choice {
+    /// The first is taken at once, as a short `Alt+Tab` lets go right after. Those gone over from
+    /// there, by the pointer or with `Tab` held, only where it stays for a moment.
+    fn stands(&mut self, on: Option<WindowId>, now: Instant) -> Option<WindowId> {
+        if on != self.on {
+            if self.on.is_none() || on.is_none() {
+                self.stands = on;
+            }
+            (self.on, self.since) = (on, Some(now));
+        } else if self.since.is_some_and(|since| now - since >= CHOICE_STANDS) {
+            (self.stands, self.since) = (on, None);
+        }
+        self.stands
+    }
 }
 
 impl SwitcherRuntime {
@@ -699,8 +817,9 @@ impl SwitcherRuntime {
         enabled: bool,
         action_tx: Sender<SwitcherAction>,
         dock_wake: DockWakeHandle,
+        next: NextForward,
     ) -> Self {
-        let dcomp = DCompContext::new();
+        let dcomp = DCompAlone::new();
         let mut icons = Win32IconProvider::new();
         icons.attach_async_loader(service_hwnd);
         let key_hook = if enabled {
@@ -726,10 +845,19 @@ impl SwitcherRuntime {
             window: None,
             action_tx,
             dock_wake,
+            next,
+            choice: Choice::default(),
             dirty: false,
             pointer: PointerRest::default(),
             pressed_slot: None,
             opened: false,
+            open_asked: None,
+            held: false,
+            held_since: None,
+            by_tool: false,
+            session: 0,
+            on_its_way: AppOnItsWay::default(),
+            since: Instant::now(),
         };
         rt.update_windows(&initial_windows);
         rt
@@ -785,6 +913,22 @@ impl SwitcherRuntime {
         }
     }
 
+    /// The app whose window is in front now, of those the switcher shows.
+    fn app_in_front(&self) -> Option<&str> {
+        // SAFETY: Plain read.
+        let front = WindowId(unsafe { GetForegroundWindow() }.0 as u64);
+        app_of(&self.cached_entries, front)
+    }
+
+    /// Puts the app chosen last first, while its window is still coming (`AppOnItsWay`).
+    fn promote_on_its_way(&mut self) {
+        let chosen = self.on_its_way.leading(self.app_in_front(), self.since.elapsed());
+        let chosen = chosen.map(str::to_owned);
+        if let Some(chosen) = chosen {
+            put_first(&mut self.cached_entries, &chosen);
+        }
+    }
+
     fn set_enabled(&mut self, enabled: bool) {
         if self.enabled == enabled {
             return;
@@ -794,9 +938,10 @@ impl SwitcherRuntime {
             if self.key_hook.is_none() {
                 self.key_hook = SwitcherKeyHook::install(self.service_hwnd);
             }
+            self.prepare_window();
         } else {
             self.key_hook = None;
-            set_hook_active(false);
+            self.let_go_of_keys();
             self.state.reset_hidden();
             if let Some(win) = &mut self.window {
                 win.hide();
@@ -804,32 +949,36 @@ impl SwitcherRuntime {
         }
     }
 
+    /// The switcher is done with its opening: the keys are the apps' again.
+    fn let_go_of_keys(&mut self) {
+        release_keys(std::mem::take(&mut self.session));
+    }
+
+    /// `Alt` came up and the hook was not there to hear it (the secure desktop of an elevation, a
+    /// hook Windows dropped): the switcher does what it would have done, and never stays behind on
+    /// the screen.
+    fn close_if_alt_is_up(&mut self, held: bool) {
+        if self.session != 0 && !held && self.state.is_interactive() {
+            crate::shell_diag("switcher: Alt came up and the keyboard hook did not hear it");
+            self.handle_key(SwitcherKeyAction::Commit);
+        }
+    }
+
     fn handle_key(&mut self, action: SwitcherKeyAction) {
         if !self.enabled {
-            set_hook_active(false);
+            self.let_go_of_keys();
             return;
         }
         self.pointer.rest(pointer_at());
         match action {
             SwitcherKeyAction::OpenForward | SwitcherKeyAction::OpenReverse => {
-                self.promote_live_foreground();
-                if self.cached_entries.is_empty() {
-                    set_hook_active(false);
-                    return;
-                }
                 let reverse = action == SwitcherKeyAction::OpenReverse;
                 // On the display the pointer is on, wherever the window in front is.
-                self.monitor = pointer_monitor_metrics();
-                self.period = display_period(self.monitor.screen_rect);
-                let layout = SwitcherLayout::for_monitor(self.monitor, self.cached_entries.len());
-                self.state.set_visible_slots(layout.visible_slots);
-                if self.state.open(self.cached_entries.clone(), reverse) {
-                    self.pointer = PointerRest::opened(pointer_at());
-                    self.pressed_slot = None;
-                    set_hook_active(true);
-                    self.dirty = true;
-                } else {
-                    set_hook_active(false);
+                let opened = self.open(reverse, open_monitor());
+                // From a tool's too: it is the user's from here on.
+                self.by_tool = false;
+                if !opened {
+                    self.let_go_of_keys();
                 }
             }
             SwitcherKeyAction::Next => {
@@ -846,7 +995,7 @@ impl SwitcherRuntime {
                         windows: removed.windows,
                     });
                     if !self.state.is_interactive() {
-                        set_hook_active(false);
+                        self.let_go_of_keys();
                     }
                     self.dirty = true;
                 }
@@ -861,14 +1010,17 @@ impl SwitcherRuntime {
                 }
             }
             SwitcherKeyAction::Commit => {
-                set_hook_active(false);
+                self.let_go_of_keys();
                 if let Some(chosen) = self.state.commit() {
-                    // Off the screen before the window comes forward: its animation starts from
-                    // a picture of the screen, which must not have the switcher in it.
-                    if let Some(win) = &mut self.window {
+                    let front = self.app_in_front().map(str::to_owned);
+                    let now = self.since.elapsed();
+                    self.on_its_way.set_off(&chosen.app_id, front.as_deref(), now);
+                    // Off the screen before the window comes forward. Nobody waits for that to be
+                    // seen: the picture of the screen its animation starts from never has the
+                    // switcher in it, and where a plain copy must do that one waits
+                    // (`screen_crop_to_gpu`).
+                    if let Some(win) = self.window.as_mut().filter(|win| win.shown) {
                         win.hide();
-                        // SAFETY: Waits for the compositor to show the screen without it.
-                        let _ = unsafe { DwmFlush() };
                     }
                     self.emit_action(SwitcherAction::Activate {
                         app_id: chosen.app_id,
@@ -878,10 +1030,64 @@ impl SwitcherRuntime {
                 }
             }
             SwitcherKeyAction::Cancel => {
-                set_hook_active(false);
+                self.let_go_of_keys();
                 self.state.cancel();
                 self.dirty = true;
             }
+        }
+    }
+
+    /// Says which window letting go of `Alt` would bring forward now. Once it was let go of, that
+    /// is still the one, until the switcher is gone.
+    fn tell_next(&mut self) {
+        let window = match self.state.phase() {
+            SwitcherPhase::Hidden => None,
+            SwitcherPhase::Closing => return,
+            SwitcherPhase::Opening | SwitcherPhase::Active => {
+                self.state.selected_entry().map(|app| app.primary_window)
+            }
+        };
+        self.next.choose(self.choice.stands(window, Instant::now()));
+    }
+
+    fn open(&mut self, reverse: bool, on: MonitorMetrics) -> bool {
+        self.promote_live_foreground();
+        self.promote_on_its_way();
+        if self.cached_entries.is_empty() {
+            return false;
+        }
+        self.monitor = on;
+        self.period = display_period(self.monitor.screen_rect);
+        let layout = SwitcherLayout::for_monitor(self.monitor, self.cached_entries.len());
+        self.state.set_visible_slots(layout.visible_slots);
+        if !self.state.open(self.cached_entries.clone(), reverse) {
+            return false;
+        }
+        self.open_asked = Some(Instant::now());
+        self.pointer = PointerRest::opened(pointer_at());
+        self.pressed_slot = None;
+        self.dirty = true;
+        true
+    }
+
+    fn handle_tool(&mut self, step: SwitcherStep, on: MonitorMetrics) {
+        if !self.enabled {
+            return;
+        }
+        let action = match step {
+            SwitcherStep::Open => {
+                if !self.state.is_interactive() {
+                    self.by_tool = self.open(false, on);
+                }
+                return;
+            }
+            SwitcherStep::Next => SwitcherKeyAction::Next,
+            SwitcherStep::Previous => SwitcherKeyAction::Prev,
+            SwitcherStep::Pick => SwitcherKeyAction::Commit,
+            SwitcherStep::Close => SwitcherKeyAction::Cancel,
+        };
+        if self.by_tool && self.state.is_interactive() {
+            self.handle_key(action);
         }
     }
 
@@ -954,10 +1160,45 @@ impl SwitcherRuntime {
         let count = self.state.entries().len().max(1);
         let layout = SwitcherLayout::for_monitor(self.monitor, count);
         self.state.set_visible_slots(layout.visible_slots);
-        let needs_new = self.window.as_ref().is_none_or(|w| w.layout != layout);
+        self.make_window(layout);
+        self.window.as_mut()
+    }
+
+    /// Makes the window for the apps there are now while it is hidden, so that `Alt+Tab` finds
+    /// it made: making one takes from tens to over a hundred milliseconds (its swap chain, its
+    /// glass, the capture leaving it out), and the switcher would open that much later.
+    fn prepare_window(&mut self) {
+        if crate::trial::aside(crate::trial::Part::Switcher) {
+            return;
+        }
+        let layout = SwitcherLayout::for_monitor(self.monitor, self.cached_entries.len().max(1));
+        let made = self.window.as_ref().map(|w| w.layout);
+        if !makes_window_ahead(self.state.is_visible(), self.cached_entries.len(), made, layout) {
+            return;
+        }
+        self.make_window(layout);
+        if let Some(win) = &mut self.window {
+            // Drawn once, all clear: the driver makes ready what it draws with now, not as it opens.
+            win.present(&self.state, &self.icons, &self.look, false);
+            // Asleep until it is shown: no capture for a window nobody sees.
+            win.set_seen(false);
+        }
+    }
+
+    /// The window for `layout`, made anew unless the one there is will do.
+    fn make_window(&mut self, layout: SwitcherLayout) {
+        let needs_new = self.window.as_ref().is_none_or(|w| !w.layout.fits_window_of(&layout));
+        if let Some(win) = self.window.as_mut().filter(|win| !needs_new && win.layout != layout) {
+            win.layout = layout;
+            win.caption = None;
+        }
         if needs_new {
-            // The old window goes first: its glass lets go of the capture it was carved from.
-            self.window = None;
+            // The old window goes first: its glass lets go of the capture it was carved from. Its
+            // icons, made at the size they are drawn at, stay if that size does.
+            let icons = self.window.take().and_then(|mut old| {
+                (old.layout.icon_size == layout.icon_size)
+                    .then(|| std::mem::take(&mut old.crisp_icons))
+            });
             let screen = self.monitor.screen_rect;
             let capture = self
                 .display_captures
@@ -966,15 +1207,49 @@ impl SwitcherRuntime {
                 .map(|(_, capture)| capture)
                 .or(self.capture.as_ref());
             self.window =
-                SwitcherWindow::create(layout, self.dcomp.as_ref(), capture, &self.look);
+                SwitcherWindow::create(layout, self.dcomp.as_deref(), capture, &self.look);
+            if let (Some(win), Some(icons)) = (&mut self.window, icons) {
+                win.crisp_icons = icons;
+            }
         }
-        self.window.as_mut()
+    }
+
+    /// Whether the switcher, asked for, is still to be shown: it is once its glass has the picture
+    /// of what is behind it (`OPEN_HOLD`), and its motion starts then. The keys go on meanwhile.
+    fn holds_opening(&mut self) -> bool {
+        let phase = self.state.phase();
+        if phase == SwitcherPhase::Hidden || self.window.as_ref().is_some_and(|win| win.shown) {
+            return false;
+        }
+        if phase == SwitcherPhase::Closing {
+            // Given up before it was seen.
+            self.state.reset_hidden();
+            self.dirty = true;
+            return false;
+        }
+        let waited = self.held_since.get_or_insert_with(Instant::now).elapsed();
+        let Some(win) = self.ensure_window() else {
+            return false;
+        };
+        if !win.awake {
+            win.set_seen(true);
+        }
+        waits_for_picture(win.has_picture(), waited)
     }
 
     fn tick(&mut self, dt: f32) {
+        self.held = self.holds_opening();
+        if self.held {
+            self.dirty = true;
+            return;
+        }
+        self.held_since = None;
         let reduced = self.look.appearance.reduce_motion
             || crate::app_kit::input::system_prefers_reduced_motion();
-        let stepped = if self.state.is_animating() {
+        // The swap chain's turn for this frame is taken: not drawing it, as the motion turns around
+        // and hardly moves, would leave the next one waiting for `FRAME_STALL`.
+        let animating = self.state.is_animating();
+        let stepped = if animating {
             if reduced {
                 self.state.snap_to_targets()
             } else {
@@ -983,13 +1258,13 @@ impl SwitcherRuntime {
         } else {
             false
         };
-        if !stepped && !self.dirty {
+        if !stepped && !self.dirty && !animating {
             return;
         }
         self.dirty = false;
 
         if self.state.phase() == SwitcherPhase::Hidden {
-            set_hook_active(false);
+            self.let_go_of_keys();
             if let Some(win) = &mut self.window {
                 win.hide();
             }
@@ -1004,19 +1279,40 @@ impl SwitcherRuntime {
             // Drawn before it is shown: the window never appears with the frame it was hidden
             // with (the whole pill it last closed as) under the droplet it opens as.
             let opening = !win.shown;
-            if opening {
+            if opening && !win.awake {
                 win.set_seen(true);
             }
             win.present(&self.state, &self.icons, &look, vsync);
             win.show();
             self.opened = opening;
         }
+        if let Some(asked) = self.open_asked.take()
+            && asked.elapsed() >= SLOW_OPEN
+        {
+            crate::shell_diag(&format!(
+                "switcher: slow open, on the screen {} ms after Alt+Tab",
+                asked.elapsed().as_millis()
+            ));
+        }
     }
 
     fn shut_down(&mut self) {
-        set_hook_active(false);
+        self.next.choose(None);
+        self.let_go_of_keys();
         self.key_hook = None;
         self.window = None;
+    }
+}
+
+/// The app that `window` is of.
+fn app_of(entries: &[SwitcherAppEntry], window: WindowId) -> Option<&str> {
+    entries.iter().find(|entry| entry.windows.contains(&window)).map(|entry| entry.app_id.as_str())
+}
+
+/// Moves `app` to the front of `entries`, the others as they were.
+fn put_first(entries: &mut [SwitcherAppEntry], app: &str) {
+    if let Some(at) = entries.iter().position(|entry| entry.app_id == app) {
+        entries[..=at].rotate_right(1);
     }
 }
 
@@ -1031,6 +1327,23 @@ fn should_promote_live_foreground(
     primary_topmost: bool,
 ) -> bool {
     fg_id == primary_window || !fg_topmost || primary_topmost
+}
+
+/// Whether the window is made ahead, while the switcher is hidden: there are apps to show, and the
+/// window there is (`made`) is not the one they need (`wanted`). Never while it is on the screen,
+/// where the one there is goes on being used until it closes.
+fn makes_window_ahead(
+    visible: bool,
+    apps: usize,
+    made: Option<SwitcherLayout>,
+    wanted: SwitcherLayout,
+) -> bool {
+    !visible && apps > 0 && made.is_none_or(|made| !made.fits_window_of(&wanted))
+}
+
+/// Whether an opening `waited` this long already still waits for the picture behind its glass.
+fn waits_for_picture(has_picture: bool, waited: Duration) -> bool {
+    !has_picture && waited < OPEN_HOLD
 }
 
 /// How long a frame of motion lasts: whole refreshes, not the time since the last one was drawn.
@@ -1063,7 +1376,13 @@ impl FrameWait {
     /// Waits for input or, while it is `animating`, for the next frame: for `paced`
     /// (`SwitcherWindow::frame_handle`), or for a timer of one `period` where there is neither a
     /// swap chain nor a clock to wait for. Returns whether a frame is due.
-    fn wait(&mut self, animating: bool, paced: Option<HANDLE>, period: Duration) -> bool {
+    fn wait(
+        &mut self,
+        animating: bool,
+        shown: bool,
+        paced: Option<HANDLE>,
+        period: Duration,
+    ) -> bool {
         let frame = if !animating {
             None
         } else if paced.is_some() {
@@ -1076,6 +1395,8 @@ impl FrameWait {
         };
         let handles: Vec<HANDLE> = frame.into_iter().collect();
         let timeout = match (animating, handles.is_empty()) {
+            // On the screen and still, it looks now and then whether `Alt` is still held.
+            (false, _) if shown => ALT_LOOK.as_millis() as u32,
             (false, _) => INFINITE,
             (true, true) => period.as_millis().max(1) as u32,
             (true, false) => FRAME_STALL.as_millis() as u32,
@@ -1109,6 +1430,7 @@ fn run_switcher_thread(
     enabled: bool,
     action_tx: Sender<SwitcherAction>,
     dock_wake: DockWakeHandle,
+    next: NextForward,
     ready: mpsc::SyncSender<isize>,
 ) {
     let _com = ComStaGuard::init();
@@ -1127,6 +1449,7 @@ fn run_switcher_thread(
         enabled,
         action_tx,
         dock_wake,
+        next,
     );
     run_switcher_loop(&mut rt, &commands);
 }
@@ -1139,6 +1462,7 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
     let mut carry = 0.0;
 
     loop {
+        rt.tell_next();
         let animating = rt.state.is_animating() || rt.dirty;
         // A frame for each refresh of the display it is on, and never longer than `FRAME_STALL`
         // without one.
@@ -1148,8 +1472,9 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
             None
         };
         let frame_due =
-            frames.wait(animating, paced, rt.period) || last.elapsed() >= FRAME_STALL;
+            frames.wait(animating, rt.session != 0, paced, rt.period) || last.elapsed() >= FRAME_STALL;
 
+        let turn = Instant::now();
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == WM_QUIT {
@@ -1163,9 +1488,13 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
             }
         }
 
+        let mut prepare = false;
         while let Ok(cmd) = commands.try_recv() {
             match cmd {
-                Command::Windows(wins) => rt.update_windows(&wins),
+                Command::Windows(wins) => {
+                    rt.update_windows(&wins);
+                    prepare = true;
+                }
                 Command::Look(new_look) => {
                     rt.look = *new_look;
                     if rt.state.is_visible() {
@@ -1173,11 +1502,13 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
                     }
                 }
                 Command::Enabled(on) => rt.set_enabled(on),
+                Command::Tool(step, on) => rt.handle_tool(step, on),
                 Command::Captures(captures) => {
                     rt.display_captures = captures;
-                    // Carved again from the new captures the next time it opens.
+                    // Carved again from the new captures, ahead of the next time it opens.
                     if !rt.state.is_visible() {
                         rt.window = None;
+                        prepare = true;
                     }
                 }
                 Command::Quit => {
@@ -1195,9 +1526,20 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
         }
 
         let keys = KEY_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
-        for action in keys {
+        for (action, stamp) in keys {
+            if matches!(action, SwitcherKeyAction::OpenForward | SwitcherKeyAction::OpenReverse) {
+                rt.session = stamp.session;
+            }
+            let waited = stamp.waited();
+            if waited >= SLOW_KEY {
+                crate::shell_diag(&format!("switcher: {action:?} waited {waited} ms to be heard"));
+            }
             rt.handle_key(action);
         }
+        rt.close_if_alt_is_up(alt_is_held());
+        // Before it draws, which takes a while: the picture of that window is begun.
+        rt.tell_next();
+        crate::control::SWITCHER.store(rt.state.is_interactive(), Ordering::Relaxed);
 
         let woken = WAKE_FLAGS.with(|f| f.replace(0));
         if woken & WAKE_ICONS != 0 {
@@ -1214,7 +1556,13 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
             rt.window = None;
             if rt.state.is_visible() {
                 rt.dirty = true;
+            } else {
+                prepare = true;
             }
+        }
+        // After the keys: an `Alt+Tab` that came meanwhile opens with the window there is.
+        if prepare && rt.enabled {
+            rt.prepare_window();
         }
         // While it moves, each of its frames already shows what is behind it now: one more
         // present for that alone would take a frame's place.
@@ -1225,7 +1573,9 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
         {
             win.present_live_backdrop();
         }
-        if !frame_due {
+        // The picture an opening waits for is drawn as it comes.
+        let picture_came = rt.held && woken & WAKE_LIVE_FRAME != 0;
+        if !frame_due && !picture_came {
             continue;
         }
 
@@ -1238,7 +1588,16 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
             rt.period.as_secs_f32()
         };
         last = now;
+        let before = turn.elapsed();
         rt.tick(dt);
+        let all = turn.elapsed();
+        if all >= SLOW_LOOK {
+            crate::shell_diag(&format!(
+                "switcher: heard nothing for {} ms, {} of them drawing",
+                all.as_millis(),
+                (all - before).as_millis()
+            ));
+        }
         if std::mem::take(&mut rt.opened) {
             // Making and showing the window is not part of its motion, which starts now.
             last = Instant::now();
@@ -1249,14 +1608,35 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameWait, PointerEvent, PointerRest, refresh_dt, should_promote_live_foreground};
-    use shell_core::WindowId;
+    use super::{
+        CHOICE_STANDS, Choice, FrameWait, PointerEvent, PointerRest, SwitcherLayout, app_of, makes_window_ahead,
+        put_first, refresh_dt, should_promote_live_foreground, waits_for_picture, OPEN_HOLD,
+    };
+    use shell_core::{AppOnItsWay, MonitorMetrics, SwitcherAppEntry, WindowId};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, WM_APP,
     };
+
+    #[test]
+    fn the_first_choice_is_looked_at_at_once_and_the_others_where_it_stays() {
+        let mut choice = Choice::default();
+        let start = Instant::now();
+        let on = |n: isize| Some(WindowId(n as _));
+        assert_eq!(choice.stands(None, start), None);
+        assert_eq!(choice.stands(on(1), start), on(1), "a short press lets go right after");
+        // The pointer goes over the others: none of them is looked at.
+        let mut now = start;
+        for n in 2..9 {
+            now += CHOICE_STANDS / 3;
+            assert_eq!(choice.stands(on(n), now), on(1));
+        }
+        assert_eq!(choice.stands(on(8), now + CHOICE_STANDS / 2), on(1));
+        assert_eq!(choice.stands(on(8), now + CHOICE_STANDS), on(8), "it stayed there");
+        assert_eq!(choice.stands(None, now + CHOICE_STANDS), None, "gone: nothing is looked at");
+    }
 
     /// Turns of the switcher's loop until a frame is due, with input waiting at each of them, as
     /// a moving mouse has it. `None` when none is in half a second.
@@ -1271,7 +1651,7 @@ mod tests {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
                 let _ = PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0));
             }
-            if frames.wait(true, paced, Duration::from_millis(8)) {
+            if frames.wait(true, true, paced, Duration::from_millis(8)) {
                 return Some(turns);
             }
         }
@@ -1292,6 +1672,64 @@ mod tests {
         let refresh = crate::dwm_capture::WakeEvent::new().unwrap();
         refresh.signal();
         assert_eq!(turns_until_a_frame(&mut frames, Some(refresh.handle())), Some(1));
+    }
+
+    /// `Alt+Tab` never waits for the window to be made: it is made while the switcher is hidden,
+    /// once for each display and scale, however many apps there are to show.
+    #[test]
+    fn the_window_is_made_ahead_of_alt_tab_and_never_while_it_is_shown() {
+        let monitor = MonitorMetrics::default();
+        let five = SwitcherLayout::for_monitor(monitor, 5);
+        let six = SwitcherLayout::for_monitor(monitor, 6);
+        let zoomed = MonitorMetrics { dpi_scale: 1.5, ..monitor };
+        let larger = SwitcherLayout::for_monitor(zoomed, 5);
+        assert!(makes_window_ahead(false, 5, None, five), "none made yet");
+        assert!(!makes_window_ahead(false, 6, Some(five), six), "an app came: the same one does");
+        assert!(makes_window_ahead(false, 5, Some(five), larger), "another display or scale");
+        assert!(!makes_window_ahead(false, 5, Some(five), five), "the one there is will do");
+        assert!(!makes_window_ahead(true, 5, Some(five), larger), "not while it is on the screen");
+        assert!(!makes_window_ahead(false, 0, None, five), "no app to show: nothing to make");
+    }
+
+    /// Glass drawn before the picture of what is behind it has another tone than after: the switcher
+    /// blinked as it opened. It comes up with the picture, or without it if none ever comes.
+    #[test]
+    fn it_is_not_shown_before_the_picture_behind_its_glass() {
+        assert!(!waits_for_picture(true, Duration::ZERO), "there already");
+        assert!(waits_for_picture(false, Duration::ZERO));
+        assert!(waits_for_picture(false, OPEN_HOLD / 2));
+        assert!(!waits_for_picture(true, OPEN_HOLD / 2), "as it comes");
+        assert!(!waits_for_picture(false, OPEN_HOLD), "never for good");
+    }
+
+    /// Pressed again before the window it chose is in front, `Alt+Tab` goes back to the app before.
+    #[test]
+    fn a_second_alt_tab_goes_back_however_soon_it_comes() {
+        let entry = |app: &str, window| SwitcherAppEntry {
+            app_id: app.into(),
+            display_name: app.into(),
+            exec_path: String::new(),
+            primary_window: WindowId(window),
+            windows: vec![WindowId(window), WindowId(window + 100)],
+            is_minimized: false,
+            is_focused: false,
+        };
+        let mut apps = vec![entry("a", 1), entry("b", 2), entry("c", 3)];
+        assert_eq!(app_of(&apps, WindowId(103)), Some("c"), "any window of the app");
+        assert_eq!(app_of(&apps, WindowId(9)), None);
+        let mut way = AppOnItsWay::default();
+        for round in 0..6u64 {
+            // `a` stays in front all along: none of the windows chosen has come yet.
+            let now = Duration::from_millis(200 * round);
+            if let Some(chosen) = way.leading(Some("a"), now).map(str::to_owned) {
+                put_first(&mut apps, &chosen);
+            }
+            let chosen = apps[1].app_id.clone();
+            assert_eq!(chosen, if round % 2 == 0 { "b" } else { "a" }, "press {round}");
+            way.set_off(&chosen, Some("a"), now);
+        }
+        put_first(&mut apps, "gone");
+        assert_eq!(apps[2].app_id, "c", "the others stay as they were");
     }
 
     #[test]

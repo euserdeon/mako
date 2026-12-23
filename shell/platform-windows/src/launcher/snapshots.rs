@@ -246,7 +246,7 @@ mod tests {
         ] {
             let desktop = desktop(kind, SIZE);
             for open in [0.0, 0.12, 0.22, 0.35, 0.5, 0.65, 0.75, 0.82, 0.87, 0.91, 1.0] {
-                let glass = pour(panel, dock, open, 1.0);
+                let glass = pour(panel, crate::launcher::pour::CORNER, dock, open, 1.0);
                 let pouring = Pouring {
                     body: glass.body,
                     neck: glass.fuse.neck,

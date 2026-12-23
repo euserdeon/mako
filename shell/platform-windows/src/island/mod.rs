@@ -12,7 +12,7 @@ mod glyphs;
 mod lyrics;
 mod notices;
 mod paint;
-mod pictures;
+pub(crate) mod pictures;
 mod sound;
 mod stats;
 
@@ -68,7 +68,7 @@ use crate::finder_fonts::Win32FontSource;
 use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::ole_drag::{OleInitGuard, start_ole_file_drag, start_ole_text_drag};
+use crate::ole_drag::{OleInitGuard, drag_button_is_down, start_ole_file_drag, start_ole_text_drag};
 use crate::probe_dwm_visual::capture_log;
 use crate::system_status::{
     LocalClockNow, MediaCommand, MediaTimeline, MediaWatcher, copy_text_to_clipboard,
@@ -148,6 +148,11 @@ static DRAWN: AtomicIsize = AtomicIsize::new(0);
 /// The menu bar came back above everything: the island goes above it again.
 pub(crate) fn raise() {
     post(PRESSED.load(Ordering::Acquire), WM_ISLAND_RAISE);
+}
+
+/// Something of Mako's own took the whole display, or gives it back: the island looks at that now.
+pub(crate) fn look_behind() {
+    post(PRESSED.load(Ordering::Acquire), WM_ISLAND_LOOK);
 }
 
 /// The lowest of the island's windows, which a bar goes behind and never over: it is drawn right
@@ -233,7 +238,7 @@ impl IslandService {
     }
 
     /// `only_on`: the display it is kept on, for a test.
-    fn start_on(
+    pub(crate) fn start_on(
         look: AlertLook,
         capture: Option<CaptureSource>,
         clipboard: Option<ClipboardFeed>,
@@ -408,12 +413,6 @@ fn pressed_since() -> bool {
             unsafe { GetAsyncKeyState(i32::from(key.0)) != 0 }
         })
         .contains(&true)
-}
-
-/// Whether one of the buttons something is dragged with is down.
-fn button_is_down() -> bool {
-    // SAFETY: Plain read.
-    [VK_LBUTTON, VK_RBUTTON].iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 const CLASS: PCWSTR = w!("MakoIsland");
@@ -733,6 +732,7 @@ impl Runtime {
         // Only looked for when it matters: every window is asked.
         let under = hide == MenuBarHideMode::WithWindow && windows_cover(self.place_at_top());
         self.island.set_behind(self.full_screen.is_some(), under);
+        self.island.set_aside(crate::mission_control::is_open());
     }
 
     /// Where a window would lie under the small island: from a little below the bar up.
@@ -900,7 +900,7 @@ impl Runtime {
         if !self.drags {
             return;
         }
-        if !button_is_down() {
+        if !drag_button_is_down() {
             (self.drags, self.carried, self.may_carry) = (false, false, None);
             self.has_carrier = false;
             self.island.set_hovered(self.pointer_is_over());
@@ -918,7 +918,7 @@ impl Runtime {
         } else if now.duration_since(*self.may_carry.get_or_insert(now)) >= CARRIED_AFTER {
             self.may_carry = None;
             self.look_at_full_screen();
-            if self.full_screen.is_none() {
+            if self.full_screen.is_none() && !self.island.is_aside() {
                 self.carried = true;
                 self.facts.files.forget_gone();
                 self.island.open(IslandTab::Files);
@@ -1452,7 +1452,9 @@ impl Runtime {
     /// The window it is pressed in goes where the island is going to be.
     fn place_pressed(&mut self) {
         let (screen, dpi) = (self.display.screen_rect, self.display.dpi_scale);
+        // Mission Control has its desktops there, which the pointer is to reach.
         let there = self.island.prefs().enabled
+            && !self.island.is_aside()
             && (self.full_screen.is_none()
                 || self.island.prefs().hide == MenuBarHideMode::Never
                 || self.island.view().is_open());

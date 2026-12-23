@@ -156,13 +156,8 @@ impl Reader {
             let passed = total - total_before.min(total);
             self.stats.cpu = share_busy(idle - idle_before.min(idle), passed);
         }
-        let mut memory = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: Fills the struct, whose size it was told.
-        if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
-            self.stats.memory = memory.dwMemoryLoad.min(100) as f32 / 100.0;
+        if let Some(used) = memory_used() {
+            self.stats.memory = used;
         }
         self.stats.video = self.video.as_mut().map_or(0.0, Video::read);
         if let Some((down, up)) = traffic() {
@@ -177,12 +172,20 @@ impl Reader {
     }
 }
 
-fn share_busy(idle: u64, total: u64) -> f32 {
+pub(crate) fn share_busy(idle: u64, total: u64) -> f32 {
     if total == 0 { 0.0 } else { (1.0 - idle as f32 / total as f32).clamp(0.0, 1.0) }
 }
 
+/// How much of the computer's memory is used, `0..=1`.
+pub(crate) fn memory_used() -> Option<f32> {
+    let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: Fills the struct, whose size it was told.
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+    Some(memory.dwMemoryLoad.min(100) as f32 / 100.0)
+}
+
 /// How long the processors were idle, and altogether (the time idle is part of the kernel's).
-fn cpu_times() -> Option<(u64, u64)> {
+pub(crate) fn cpu_times() -> Option<(u64, u64)> {
     let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
     // SAFETY: Fills the three times.
     unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;

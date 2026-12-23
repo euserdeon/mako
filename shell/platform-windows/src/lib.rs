@@ -11,6 +11,8 @@ pub mod app_icons;
 #[cfg(windows)]
 mod app_kit;
 #[cfg(windows)]
+pub mod custom_icons;
+#[cfg(windows)]
 pub mod app_window;
 #[cfg(windows)]
 pub mod appbar;
@@ -25,6 +27,10 @@ pub mod clipboard;
 #[cfg(windows)]
 mod comp_backdrop;
 #[cfg(windows)]
+pub mod control;
+#[cfg(windows)]
+mod crew;
+#[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
 pub mod default_apps;
@@ -32,6 +38,10 @@ pub mod default_apps;
 pub mod desktop;
 #[cfg(windows)]
 mod display_clock;
+#[cfg(all(test, windows))]
+mod pace_live_tests;
+#[cfg(windows)]
+pub mod trial;
 #[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]
@@ -42,6 +52,8 @@ pub mod dock_edge;
 mod dock_glass;
 #[cfg(windows)]
 mod dock_launch_log;
+#[cfg(windows)]
+pub mod dock_name;
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
@@ -54,6 +66,8 @@ mod dwm_capture;
 pub mod ecosystem;
 #[cfg(windows)]
 pub mod elevation;
+#[cfg(windows)]
+mod emoji;
 #[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
@@ -101,6 +115,8 @@ pub mod menu_bar_window;
 #[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
+mod mission_control;
+#[cfg(windows)]
 mod msg_wait;
 #[cfg(windows)]
 pub mod ole_drag;
@@ -144,6 +160,8 @@ mod test_png;
 #[cfg(windows)]
 pub mod tracker;
 #[cfg(windows)]
+mod trash_icon;
+#[cfg(windows)]
 mod ui_text;
 #[cfg(windows)]
 pub mod wallpaper;
@@ -152,9 +170,13 @@ pub mod win_anim;
 #[cfg(windows)]
 pub mod window;
 #[cfg(windows)]
+mod window_drop;
+#[cfg(windows)]
 mod window_moves;
 #[cfg(windows)]
 mod window_query;
+#[cfg(windows)]
+pub mod window_rules;
 #[cfg(windows)]
 mod window_shadows;
 #[cfg(windows)]
@@ -204,7 +226,7 @@ pub use dock_capture::{CaptureSource, GlassCaptures};
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
-pub use dock_launch_log::DockLaunchTrace;
+pub use dock_launch_log::{DockLaunchTrace, trace_dock_frame, tracing};
 #[cfg(windows)]
 pub use dpi::{
     DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
@@ -295,8 +317,13 @@ pub use started_app::started_app;
 #[cfg(windows)]
 pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
+pub use emoji::{EmojiAim, emoji_aim, emoji_picker_open, finish_emoji_download};
+#[cfg(windows)]
+pub use mission_control::{MissionAction, MissionControlService, MissionRequest};
+#[cfg(windows)]
 pub use system_shortcuts::{
     ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
+    WM_APP_EMOJI_KEY, WM_APP_MISSION_KEY,
 };
 #[cfg(windows)]
 pub use notes::{default_notes_data_path, run_notes_app};
@@ -328,7 +355,7 @@ pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
     spawn_notify_activity, spawn_notify_calendar, spawn_notify_finder,
     spawn_notify_finder_language, spawn_notify_notes, spawn_notify_settings, spawn_open_activity,
-    spawn_open_calendar,
+    spawn_open_calendar, spawn_tell_settings,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
 };
 #[cfg(windows)]
@@ -336,11 +363,11 @@ pub use wallpaper::{
     Win32WallpaperBackdrop, apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info,
 };
 #[cfg(windows)]
-pub use win_anim::{DockIconTargets, DockPlace, WindowAnimator};
+pub use win_anim::{DockIconTargets, DockPlace, NextForward, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, ContextMenuWindowEntry, DockWakeHandle, DockWindowEvent,
-    DockWindowHandler, FocusReturn, LayeredDockWindow,
+    DockWindowHandler, FocusReturn, LayeredDockWindow, TickClock,
 };
 #[cfg(windows)]
 pub use window_shadows::WindowShadowGuard;

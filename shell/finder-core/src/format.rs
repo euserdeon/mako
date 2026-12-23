@@ -1,6 +1,6 @@
 //! macOS Finder formatting helpers for file sizes, timestamps, and status bar.
 
-use shell_core::i18n::{Language, active_language, fill, finder_strings, ui_strings};
+use shell_core::i18n::{active_language, fill, finder_strings, ui_strings};
 
 /// Decomposed local civil date/time (no external chrono/time crate required).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,11 +88,7 @@ pub fn format_macos_date(
         _ => {
             let months = ui_strings(active_language()).months_short;
             let month = months[(dt.month.clamp(1, 12) - 1) as usize];
-            // Within a sentence, Portuguese writes a month small.
-            let month = match active_language() {
-                Language::PtBr => month.to_lowercase(),
-                Language::EnUs => month.to_string(),
-            };
+            let month = shell_core::i18n::format::month_in_a_sentence(month, active_language());
             fill(t.date_at, &[&month, &dt.day, &dt.year, &time])
         }
     }
@@ -133,7 +129,7 @@ pub fn format_status_bar(total_items: usize, selected_count: usize, free_bytes: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::i18n::with_language;
+    use shell_core::i18n::{Language, with_language};
 
     #[test]
     fn formats_today_yesterday_and_full_dates() {

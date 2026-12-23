@@ -28,11 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Ref, Result as WinResult, implement, w};
 
-use super::button_is_down;
 use super::files::Brought;
 use super::pictures::{has_pictures, saved_pictures};
 use crate::dock_drop::{data_has_files, extract_hdrop_paths};
-use crate::ole_drag::OleInitGuard;
+use crate::ole_drag::{OleInitGuard, drag_button_is_down};
 
 /// How Mako is started to do this, before the window of the island.
 pub const CARRIES_FOR_ISLAND: &str = "--carries-for-island";
@@ -216,7 +215,7 @@ pub(super) fn carry(island: HWND) {
             if CARRIED.take() {
                 break;
             }
-            if button_is_down() {
+            if drag_button_is_down() {
                 last_down = Instant::now();
             }
             let Some(now) = place_of(island) else {

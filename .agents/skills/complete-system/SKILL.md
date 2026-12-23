@@ -108,7 +108,8 @@ Walk every line. For each item, implement it or state plainly why it does not ap
 - [ ] Snapshot every new state, in **light and dark** and at **2x**, and look at it.
   - Run: `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
   - Include hover, pressed or in-motion frames, not only rest.
-- [ ] Clippy is clean for the touched crates, and tests pass. Never run `cargo fmt --all`.
+- [ ] `scripts/check.ps1` passes: the tests of what changed, and Clippy. Not the whole suite (see
+  *Checks* in `AGENTS.md`). Never run `cargo fmt --all`.
 
 ## 3. Before reporting
 

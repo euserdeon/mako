@@ -84,6 +84,8 @@ pub(super) struct View {
     pub wallpaper: WallpaperView,
     /// Signed-in Windows user name, optional email, and circular account picture.
     pub user_profile: UserProfileView,
+    /// The names of the apps given an icon of their own in the Dock (`custom_icons`).
+    pub custom_icons: Vec<String>,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
     /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
@@ -1493,7 +1495,21 @@ impl Scene {
             .map(|(_, _, r)| r.x)
             .fold(row.rect.right(), f32::min);
         let text_w = (buttons_left - row.rect.x - 12.0 * s).max(1.0);
+        let custom_icons = view.custom_icons.join(", ");
+        let emoji_pack = view.general.emoji_pack;
+        let emoji_says = match row.dynamic_sub {
+            Some(DynamicSubtitle::EmojiPack) => emoji_pack.says(self.strings),
+            _ => String::new(),
+        };
         let resolved_sub: &str = match row.dynamic_sub {
+            Some(DynamicSubtitle::CustomIcons) => {
+                if custom_icons.is_empty() {
+                    row.subtitle
+                } else {
+                    &custom_icons
+                }
+            }
+            Some(DynamicSubtitle::EmojiPack) => &emoji_says,
             Some(DynamicSubtitle::Current) => {
                 if view.wallpaper.current_name.is_empty() {
                     self.strings.wallpaper_not_set
@@ -1542,7 +1558,13 @@ impl Scene {
             );
         }
         for &(control, label, rect) in &row.buttons {
+            let label = match row.dynamic_sub {
+                Some(DynamicSubtitle::EmojiPack) => emoji_pack.button(self.strings),
+                _ => label,
+            };
             let focused = view.focused && view.keyboard_focus == Some(control);
+            // Nothing to give back: the button is there, dimmed, and does nothing.
+            let dimmed = control == Control::RestoreCustomIcons && view.custom_icons.is_empty();
             draw_glass_label_button(
                 canvas,
                 &mut self.text,
@@ -1553,7 +1575,7 @@ impl Scene {
                     tone: ButtonTone::Plain,
                     motion: view.buttons.motion(control),
                     focused,
-                    dimmed: false,
+                    dimmed,
                 },
                 view.appearance.glass,
                 palette,
@@ -2145,7 +2167,7 @@ mod tests {
         let mut cut = Vec::new();
         let now = Instant::now();
         // Tall enough for a whole pane at once.
-        let (width, height) = (782u32, 1600u32);
+        let (width, height) = (782u32, 2600u32);
         let mut frame = vec![0u32; (width * height) as usize];
         for lang in Language::ALL {
             for page in [
@@ -2169,9 +2191,12 @@ mod tests {
                             Control::Language(v) => appearance.menu_bar.language = v,
                             Control::Desktop(v) => v.activate(&mut appearance.desktop),
                             Control::Island(v) => v.activate(&mut appearance.island),
+                            Control::Mission(v) => v.activate(&mut appearance.mission_control),
+                            Control::Windows(v) => v.activate(&mut appearance.windows),
                             Control::DockHide(v) => appearance.dock.hide_mode = v,
                             Control::DockDisplays(v) => appearance.dock.displays = v,
                             Control::DockApps(v) => appearance.dock.apps_scope = v,
+                            Control::DockEdgeLight(v) => appearance.dock.edge.light = v,
                             Control::MenuBarHide(v) => appearance.menu_bar.set_hide_mode(v),
                             Control::MenuBarDisplays(v) => appearance.menu_bar.multi_monitor = v,
                             Control::MenuBarBattery(v) => appearance.menu_bar.show_battery = v,

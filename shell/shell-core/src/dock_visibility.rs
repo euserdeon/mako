@@ -1,6 +1,7 @@
 //! When the Dock is on screen: always, only while the pointer brings it back from its edge
 //! ("Automatically hide and show the Dock"), or only while no window covers it. A full-screen
-//! app hides it in every mode.
+//! app hides it in every mode, on its own display only (`full_screen_on`): each display decides
+//! for itself, as on macOS.
 //!
 //! Pure logic: the host feeds what it knows (pointer, windows, menus) with the time, and gets
 //! back whether the Dock shows and when to ask again. Nothing here polls or keeps a timer.
@@ -265,6 +266,54 @@ pub fn is_full_screen(window: ScreenRect, maximized: bool, monitor: ScreenRect) 
         && window.y <= monitor.y
         && window.right() >= monitor.right()
         && window.bottom() >= monitor.bottom()
+}
+
+/// What is known of a window that may fill a display: the app in front, or the one that filled
+/// it last time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullScreenCandidate {
+    /// The window, as the platform names it (an `HWND`).
+    pub id: isize,
+    /// Where it is on screen.
+    pub rect: ScreenRect,
+    /// Maximized with a frame: a window, not a full-screen app (`is_full_screen`).
+    pub maximized: bool,
+    /// Alive, shown and not minimized.
+    pub shown: bool,
+}
+
+impl FullScreenCandidate {
+    /// Whether it fills `display`.
+    pub fn fills(self, display: ScreenRect) -> bool {
+        self.shown && is_full_screen(self.rect, self.maximized, display)
+    }
+}
+
+/// The window that fills `display` full screen, if any, for the Dock, the menu bar and the
+/// island of that display. Each display decides for itself: an app full screen on one hides
+/// nothing on another, and one that covers several displays hides them all.
+///
+/// `front` is the app in front (`None` when it is the desktop or Mako itself). `previous` is the
+/// window that filled `display` when it was last asked: a video left playing full screen there
+/// keeps it while the user works on another display, until another app comes forward on this one.
+pub fn full_screen_on(
+    display: ScreenRect,
+    front: Option<FullScreenCandidate>,
+    previous: Option<FullScreenCandidate>,
+) -> Option<isize> {
+    if let Some(front) = front {
+        if front.fills(display) {
+            return Some(front.id);
+        }
+        let rect = front.rect;
+        if display.contains(rect.x + rect.width / 2, rect.y + rect.height / 2) {
+            // Another app came forward on this display.
+            return None;
+        }
+    }
+    previous
+        .filter(|window| window.fills(display))
+        .map(|window| window.id)
 }
 
 /// Whether a window whose visible frame is `frame` lies over the Dock's place `dock`. Touching
@@ -642,6 +691,77 @@ mod tests {
             monitor
         ));
         assert!(!is_full_screen(game, false, ScreenRect::default()));
+    }
+
+    /// The user's two displays: the main one, and a smaller one to its left.
+    const MAIN: ScreenRect = ScreenRect::new(0, 0, 1920, 1080);
+    const LEFT: ScreenRect = ScreenRect::new(-1366, 0, 1366, 768);
+
+    const fn app(id: isize, rect: ScreenRect) -> FullScreenCandidate {
+        FullScreenCandidate {
+            id,
+            rect,
+            maximized: false,
+            shown: true,
+        }
+    }
+
+    /// What each display says, given what is in front and what filled each one before.
+    fn each(
+        front: Option<FullScreenCandidate>,
+        previous: [Option<FullScreenCandidate>; 2],
+    ) -> [Option<isize>; 2] {
+        [
+            full_screen_on(MAIN, front, previous[0]),
+            full_screen_on(LEFT, front, previous[1]),
+        ]
+    }
+
+    #[test]
+    fn a_full_screen_app_hides_only_its_own_display() {
+        let game = app(1, MAIN);
+        assert_eq!(each(Some(game), [None, None]), [Some(1), None]);
+        let video = app(2, LEFT);
+        assert_eq!(each(Some(video), [None, None]), [None, Some(2)]);
+    }
+
+    #[test]
+    fn a_full_screen_window_over_two_displays_hides_both() {
+        let span = app(3, ScreenRect::new(-1366, 0, 1366 + 1920, 1080));
+        assert_eq!(each(Some(span), [None, None]), [Some(3), Some(3)]);
+    }
+
+    #[test]
+    fn a_video_left_full_screen_keeps_its_display_while_the_user_works_on_the_other() {
+        let video = app(2, MAIN);
+        let editor = app(4, ScreenRect::new(-1300, 40, 900, 600));
+        assert_eq!(each(Some(editor), [Some(video), None]), [Some(2), None]);
+        // Mako or the desktop in front: nothing changes.
+        assert_eq!(each(None, [Some(video), None]), [Some(2), None]);
+        // Another app comes forward over the video: its display is free again.
+        let browser = app(5, ScreenRect::new(200, 100, 1200, 800));
+        assert_eq!(each(Some(browser), [Some(video), None]), [None, None]);
+    }
+
+    #[test]
+    fn a_full_screen_app_that_leaves_full_screen_or_goes_frees_its_display() {
+        let mut video = app(2, LEFT);
+        video.rect = ScreenRect::new(-1200, 100, 800, 500);
+        assert_eq!(each(None, [None, Some(video)]), [None, None]);
+        let gone = FullScreenCandidate {
+            shown: false,
+            ..app(2, LEFT)
+        };
+        assert_eq!(each(None, [None, Some(gone)]), [None, None]);
+    }
+
+    #[test]
+    fn a_maximized_window_is_no_full_screen_app_on_any_display() {
+        let maximized = FullScreenCandidate {
+            maximized: true,
+            ..app(6, ScreenRect::new(-8, -8, 1936, 1096))
+        };
+        assert_eq!(each(Some(maximized), [None, None]), [None, None]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -15,8 +15,8 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 /// What programs say they are. No name, no version of Windows, nothing of the user's.
 const AGENT: PCWSTR = w!("lyrics-client/1.0");
-/// Both ways of packing that Windows undoes by itself (`winhttp.h` has the name, not its crate).
-const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 = 3;
+/// The way of packing that Windows undoes by itself (`winhttp.h` has the name, not its crate).
+const WINHTTP_DECOMPRESSION_FLAG_GZIP: u32 = 1;
 /// More than that is not what was asked for.
 const MOST: usize = 4 << 20;
 
@@ -63,6 +63,50 @@ pub(crate) fn download(host: &str, path: &str, most: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// Who is asked: over HTTPS, but for a server of this PC's own that a test has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Server {
+    host: String,
+    port: u16,
+    secure: bool,
+}
+
+impl Server {
+    #[cfg(test)]
+    pub(crate) fn here(port: u16) -> Self {
+        Self { host: "127.0.0.1".to_string(), port, secure: false }
+    }
+
+    pub(crate) fn https(host: &str) -> Self {
+        Self { host: host.to_string(), port: INTERNET_DEFAULT_HTTPS_PORT, secure: true }
+    }
+}
+
+/// Reads what is at `path`, as [`get`] does, and gives it to `part` as it comes, until that says to
+/// stop. For a file too large to have in memory.
+pub(crate) fn stream(server: &Server, path: &str, mut part: impl FnMut(&[u8]) -> bool) -> Streamed {
+    let mut stopped = false;
+    let asked = request(server, path, |bytes| {
+        stopped = !part(bytes);
+        !stopped
+    });
+    match asked {
+        Some(Asked::Read) if stopped => Streamed::Stopped,
+        Some(Asked::Read) => Streamed::Whole,
+        Some(_) => Streamed::Nothing,
+        None => Streamed::Unreachable,
+    }
+}
+
+/// How [`stream`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Streamed {
+    Whole,
+    Stopped,
+    Nothing,
+    Unreachable,
+}
+
 enum Raw {
     Body(Vec<u8>),
     Nothing,
@@ -70,6 +114,27 @@ enum Raw {
 }
 
 fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
+    let mut body = Vec::new();
+    let asked = request(&Server::https(host), path, |bytes| {
+        body.extend_from_slice(bytes);
+        body.len() <= most
+    })?;
+    Some(match asked {
+        Asked::Read if body.len() > most => Raw::Nothing,
+        Asked::Read => Raw::Body(body),
+        Asked::Nothing => Raw::Nothing,
+        Asked::Later(wait) => Raw::Later(wait),
+    })
+}
+
+enum Asked {
+    /// All of it, or as much as was wanted.
+    Read,
+    Nothing,
+    Later(Duration),
+}
+
+fn request(server: &Server, path: &str, mut taken: impl FnMut(&[u8]) -> bool) -> Option<Asked> {
     // SAFETY: Each handle is closed with its `Handle`, the last opened first; the buffers outlive
     // the calls that fill them.
     unsafe {
@@ -77,18 +142,20 @@ fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
         let session = Handle::of(WinHttpOpen(AGENT, proxy, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 12000).ok()?;
         // Packed it is a tenth of the size; without, it only takes longer.
-        let packed = WINHTTP_DECOMPRESSION_FLAG_ALL.to_ne_bytes();
+        // Not `deflate`: some servers put it in the wrapping its name was meant for, which WinHTTP
+        // does not read, and the answer is lost.
+        let packed = WINHTTP_DECOMPRESSION_FLAG_GZIP.to_ne_bytes();
         let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_DECOMPRESSION, Some(&packed));
-        let port = INTERNET_DEFAULT_HTTPS_PORT;
-        let server = Handle::of(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
+        let connection = Handle::of(WinHttpConnect(session.0, &HSTRING::from(&server.host), server.port, 0))?;
+        let secure = if server.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let request = Handle::of(WinHttpOpenRequest(
-            server.0,
+            connection.0,
             w!("GET"),
             &HSTRING::from(path),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            secure,
         ))?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
@@ -105,11 +172,10 @@ fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
             429 | 503 => {
                 let seconds = number(WINHTTP_QUERY_RETRY_AFTER).unwrap_or(60).clamp(1, 3600);
                 // And a little more, so that not everybody is back at once.
-                return Some(Raw::Later(Duration::from_secs(u64::from(seconds) * 13 / 10 + 1)));
+                return Some(Asked::Later(Duration::from_secs(u64::from(seconds) * 13 / 10 + 1)));
             }
-            _ => return Some(Raw::Nothing),
+            _ => return Some(Asked::Nothing),
         }
-        let mut text = Vec::new();
         let mut part = vec![0u8; 32 << 10];
         loop {
             let mut read = 0;
@@ -117,12 +183,11 @@ fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
             if read == 0 {
                 break;
             }
-            text.extend_from_slice(&part[..read as usize]);
-            if text.len() > most {
-                return Some(Raw::Nothing);
+            if !taken(&part[..read as usize]) {
+                break;
             }
         }
-        Some(Raw::Body(text))
+        Some(Asked::Read)
     }
 }
 

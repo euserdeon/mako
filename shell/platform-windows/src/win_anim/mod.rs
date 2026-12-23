@@ -11,6 +11,7 @@
 
 #[cfg(test)]
 mod blink_tests;
+mod ahead;
 mod caption;
 mod watchdog;
 #[cfg(test)]
@@ -65,6 +66,8 @@ use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 use crate::window::DockWakeHandle;
 
+pub use ahead::NextForward;
+use ahead::{Ahead, Seen};
 use capture::{
     Elsewhere,
     BackdropCapturer, CachedSnapshot, CoverageProbe, GpuTexture, LiveWindowCapture,
@@ -127,8 +130,10 @@ struct IconTargetMap {
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
     others: Vec<OtherDockTargets>,
-    /// The icons that windows are going into or coming out of now.
-    busy: Vec<ScreenRect>,
+    /// The windows going into their icons or coming out of them now.
+    busy: Vec<OnItsWay>,
+    /// Where those going in land, as their Dock is now (`set_landing`).
+    landings: Vec<(WindowId, ScreenRect)>,
     /// The Docks to wake when `busy` changes.
     docks: Vec<DockWakeHandle>,
     /// Where the next minimized window's tile of the main Dock will be, once the Dock has
@@ -141,6 +146,22 @@ struct IconTargetMap {
     thumbnail_generation: u64,
     /// Windows going into the Dock whose pictures are on their way: their tiles wait unseen.
     pictures_coming: HashSet<WindowId>,
+}
+
+/// A window going into its icon in a Dock, or coming out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OnItsWay {
+    pub(crate) window: WindowId,
+    pub(crate) icon: ScreenRect,
+    pub(crate) into: bool,
+}
+
+impl OnItsWay {
+    /// Whether that Dock is the one on `display`.
+    fn is_on(&self, display: ScreenRect) -> bool {
+        let icon = self.icon;
+        display.contains(icon.x + icon.width / 2, icon.y + icon.height / 2)
+    }
 }
 
 /// The picture of a minimized window for its tile in the Dock.
@@ -316,17 +337,49 @@ impl DockIconTargets {
 
     /// Whether a window is going into the Dock on `display` or coming out of it.
     pub fn receiving(&self, display: ScreenRect) -> bool {
-        self.0.read().is_ok_and(|map| {
-            map.busy
-                .iter()
-                .any(|icon| display.contains(icon.x + icon.width / 2, icon.y + icon.height / 2))
-        })
+        self.0
+            .read()
+            .is_ok_and(|map| map.busy.iter().any(|window| window.is_on(display)))
     }
 
-    fn set_busy(&self, icons: Vec<ScreenRect>) {
+    /// The windows going into the Dock on `display` now.
+    pub fn going_into(&self, display: ScreenRect) -> Vec<WindowId> {
+        let Ok(map) = self.0.read() else { return Vec::new() };
+        let going = map.busy.iter().filter(|window| window.into && window.is_on(display));
+        going.map(|window| window.window).collect()
+    }
+
+    /// Where `win_id`, on its way into a Dock, lands as that Dock is now: it changes as the
+    /// pointer comes or goes, and the genie follows (`landing`).
+    pub fn set_landing(&self, win_id: WindowId, landing: ScreenRect) {
+        if let Ok(mut map) = self.0.write()
+            && map.busy.iter().any(|window| window.into && window.window == win_id)
+        {
+            match map.landings.iter_mut().find(|(window, _)| *window == win_id) {
+                Some((_, known)) => *known = landing,
+                None => map.landings.push((win_id, landing)),
+            }
+        }
+    }
+
+    pub(crate) fn landing(&self, win_id: WindowId) -> Option<ScreenRect> {
+        let map = self.0.read().ok()?;
+        map.landings.iter().find(|(window, _)| *window == win_id).map(|(_, landing)| *landing)
+    }
+
+    /// The Docks are woken as a window sets off or is in, not as the icon it goes to moves.
+    fn set_busy(&self, windows: Vec<OnItsWay>) {
         let docks = match self.0.write() {
-            Ok(mut map) if map.busy != icons => {
-                map.busy = icons;
+            Ok(mut map) if map.busy != windows => {
+                let who = |w: &OnItsWay| (w.window, w.into);
+                let same = map.busy.iter().map(who).eq(windows.iter().map(who));
+                map.landings.retain(|(window, _)| {
+                    windows.iter().any(|w| w.into && w.window == *window)
+                });
+                map.busy = windows;
+                if same {
+                    return;
+                }
                 map.docks.clone()
             }
             _ => return,
@@ -771,6 +824,8 @@ pub struct WindowAnimator {
     targets: DockIconTargets,
     settings: WindowAnimationSettings,
     sys_anim_guard: SystemAnimationGuard,
+    /// The window the switcher would bring forward.
+    next: NextForward,
     worker: Option<WorkerHandle>,
 }
 
@@ -784,8 +839,14 @@ impl WindowAnimator {
                 top_scale_transitions: false,
             },
             sys_anim_guard: SystemAnimationGuard::new(),
+            next: NextForward::default(),
             worker: None,
         }
+    }
+
+    /// Where the switcher says which window it would bring forward, for its picture to be there.
+    pub fn next_forward(&self) -> NextForward {
+        self.next.clone()
     }
 
     /// Applies updated `Settings -> Appearance` animation preferences in real time.
@@ -801,7 +862,7 @@ impl WindowAnimator {
             if let Some(worker) = &self.worker {
                 worker.send(WorkerCmd::UpdateSettings(next));
             } else {
-                self.worker = spawn_worker(self.targets.clone(), next);
+                self.worker = spawn_worker(self.targets.clone(), next, self.next.clone());
             }
         } else {
             if let Some(mut worker) = self.worker.take() {
@@ -978,6 +1039,7 @@ impl Drop for WindowAnimator {
 fn spawn_worker(
     targets: DockIconTargets,
     initial_settings: WindowAnimationSettings,
+    next: NextForward,
 ) -> Option<WorkerHandle> {
     let wake = Arc::new(WakeEvent::new().ok()?);
     let queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -992,7 +1054,10 @@ fn spawn_worker(
     let thread = thread::Builder::new()
         .name("mako-win-anim".into())
         .spawn(move || {
-            worker_main(targets, initial_settings, wake_t, queue_t, cached_t, stuck_t);
+            let told = Arc::clone(&wake_t);
+            next.wakes(Arc::clone(&told));
+            worker_main(targets, initial_settings, &next, wake_t, queue_t, cached_t, stuck_t);
+            next.wakes_no_more(&told);
         })
         .ok()?;
 
@@ -1074,6 +1139,7 @@ struct InFlightCapture {
 fn worker_main(
     targets: DockIconTargets,
     mut settings: WindowAnimationSettings,
+    next: &NextForward,
     wake: Arc<WakeEvent>,
     queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
     cached_hwnds: Arc<RwLock<HashSet<isize>>>,
@@ -1140,6 +1206,7 @@ fn worker_main(
     let mut in_flight: Vec<InFlightCapture> = Vec::with_capacity(6);
     let mut deferred_fg_capture: Option<(isize, Instant)> = None;
     let mut live: Option<LiveWindowCapture> = None;
+    let mut ahead: Ahead<PendingWgcSession> = Ahead::default();
     let mut zooming: Option<Zooming> = None;
     let mut recently_dock_minimized: HashMap<isize, Instant> = HashMap::new();
     let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
@@ -1389,6 +1456,7 @@ fn worker_main(
                         raw,
                         restore_signal,
                         on_activate,
+                        ahead.take(raw),
                         &winrt_device,
                         &wake,
                         &mut registry,
@@ -1450,6 +1518,16 @@ fn worker_main(
         // gets the overlay's frames from its capture (`GlassFeed`).
         renderer.set_docks(targets.docks());
         renderer.set_glass_captures(targets.glass_captures());
+
+        // 3b. The window the switcher would bring forward now is looked at meanwhile.
+        ahead.tend(next.chosen().filter(|_| settings.top_scale_active()), |raw| {
+            let hwnd = HWND(raw as *mut c_void);
+            activation_target(hwnd, &mut registry).ok()?;
+            Some(PendingWgcSession::start_apart(&winrt_device, hwnd, &wake))
+        });
+        if let Some(session) = ahead.session() {
+            session.keep_newest();
+        }
 
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
         //    Defer `HookEvent::Hide` to after the batch so same-batch `MinimizeStart`, `Cloaked`,
@@ -1649,6 +1727,7 @@ fn worker_main(
                 restore_confirmed_frames: 0,
                 restore_ended_at: None,
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
+                glide: None,
                 needs_close_cleanup: true,
                 hold: None,
             });
@@ -1752,6 +1831,10 @@ fn worker_main(
                 });
                 let shown_at =
                     own_refresh.unwrap_or_else(|| next_vblank(render_now, frame_period));
+                renderer.follow_landings(shown_at, |raw, window| {
+                    let icon = targets.landing(WindowId(raw as u64))?;
+                    Some(compute_genie_surface_and_target(window, icon).1)
+                });
                 let report = renderer.render_frame(shown_at);
                 dock_icons = report.dock_icons;
                 for raw in report.fired_restores {
@@ -2076,6 +2159,7 @@ fn zoom_under_picture(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: Some(Hold {
             watch: HoldWatch::Zoom,
@@ -2166,6 +2250,7 @@ fn launch_dock_minimize(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: None,
     });
@@ -2788,6 +2873,7 @@ fn start_caption_hold(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: kind == AnimKind::ScaleClose,
         hold: Some(Hold {
             watch,
@@ -2866,6 +2952,7 @@ fn handle_dock_restore(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: None,
     });
@@ -3061,6 +3148,9 @@ fn handle_hook_event(
     force_immediate_frame: &mut bool,
     tile_pictures: &mut TilePictures,
 ) {
+    if crate::trial::aside(crate::trial::Part::Animations) {
+        return;
+    }
     match ev {
         // Handled (or dropped) with the Dock launch it belongs to, before this runs.
         HookEvent::Foreground(raw) => {
@@ -3153,9 +3243,9 @@ fn handle_hook_event(
             registry.mark_minimized(raw, true);
             cache.mark_minimized(raw, true);
             // Its tile waits unseen for its picture, read once its genie starts (now, with no
-            // genie to wait for).
+            // genie to wait for: turned off, or a window put away for another app).
             tile_pictures.expect(raw, cache, targets);
-            if !settings.genie_active() {
+            if !settings.genie_active() || crate::window_rules::leaves_quietly(raw) {
                 tile_pictures.ask(raw, cache, renderer, targets);
                 return;
             }
@@ -3211,12 +3301,14 @@ fn handle_hook_event(
                 restore_confirmed_frames: 0,
                 restore_ended_at: None,
                 provisional_close_until: None,
+                glide: None,
                 needs_close_cleanup: false,
                 hold: None,
             });
             *force_immediate_frame = true;
         }
         HookEvent::MinimizeEnd(raw) => {
+            crate::window_rules::came_back(raw);
             recently_dock_minimized.remove(&raw);
             recently_restored.insert(raw, Instant::now());
             registry.mark_minimized(raw, false);
@@ -3333,6 +3425,7 @@ fn handle_hook_event(
                 restore_confirmed_frames: 0,
                 restore_ended_at: None,
                 provisional_close_until: None,
+                glide: None,
                 needs_close_cleanup: false,
                 hold: None,
             });
@@ -3429,6 +3522,7 @@ fn handle_hook_event(
                     restore_confirmed_frames: 0,
                     restore_ended_at: None,
                     provisional_close_until: None,
+                    glide: None,
                     needs_close_cleanup: false,
                     hold: None,
                 });
@@ -3481,6 +3575,7 @@ fn handle_hook_event(
                     restore_confirmed_frames: 0,
                     restore_ended_at: None,
                     provisional_close_until: None,
+                    glide: None,
                     needs_close_cleanup: false,
                     hold: None,
                 });
@@ -3644,7 +3739,9 @@ fn tend_live_capture(
     if renderer.has_active() {
         return;
     }
-    let wanted = (settings.genie_active() || settings.top_scale_active()) && active_fg_hwnd != 0;
+    let wanted = (settings.genie_active() || settings.top_scale_active())
+        && active_fg_hwnd != 0
+        && !crate::trial::aside(crate::trial::Part::Pictures);
     let fg = HWND(active_fg_hwnd as *mut c_void);
     // SAFETY: Read-only window state queries.
     let on_screen = wanted
@@ -3721,6 +3818,9 @@ fn schedule_cache_refresh(
     registry: &mut KnownWindowRegistry,
     in_flight: &mut Vec<InFlightCapture>,
 ) {
+    if crate::trial::aside(crate::trial::Part::Pictures) {
+        return;
+    }
     if in_flight
         .iter()
         .any(|c| matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw))
@@ -4185,6 +4285,7 @@ fn start_open_animation(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: None,
     });
@@ -4331,6 +4432,7 @@ fn activate_window(
     raw: isize,
     restore_signal: Arc<AtomicU8>,
     on_activate: Box<dyn FnOnce() + Send>,
+    seen: Option<Seen<PendingWgcSession>>,
     winrt_device: &IDirect3DDevice,
     wake: &Arc<WakeEvent>,
     registry: &mut KnownWindowRegistry,
@@ -4360,7 +4462,9 @@ fn activate_window(
     renderer.prewarm_surface(target.monitor);
     // One asked for before would put its frame, of whatever the window shows by then, in the cache.
     in_flight.retain(|c| !matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw));
-    let look = look_before_activation(raw, target.ext_rc, winrt_device, wake, cache, cached_hwnds, renderer);
+    let look =
+        look_before_activation(raw, target.ext_rc, seen, winrt_device, wake, cache, cached_hwnds, renderer);
+    let seen_at = Instant::now();
 
     // SAFETY: Read-only window state queries.
     let unchanged = unsafe {
@@ -4421,6 +4525,8 @@ fn activate_window(
         (screen_tex, glass_patch)
     };
 
+    let copied_at = Instant::now();
+
     let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
         kind: AnimKind::ScaleActivate,
@@ -4445,14 +4551,18 @@ fn activate_window(
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: None,
     });
     follow_activation(raw, target.ext_rc, look, in_flight, renderer);
     on_activate();
     capture_log(&format!(
-        "genie: activate hwnd={raw:#x} covered {} ms after the click (frame zero {})",
+        "genie: activate hwnd={raw:#x} covered {} ms after the click (window seen in {}, screen \
+         copied in {}, frame zero {})",
         requested_at.elapsed().as_millis(),
+        (seen_at - requested_at).as_millis(),
+        (copied_at - seen_at).as_millis(),
         if started_at.is_some() { "presented" } else { "NOT presented" }
     ));
     started_at
@@ -4467,9 +4577,12 @@ struct ActivationLook {
 
 /// Puts a fresh picture of `raw` in the cache, unless an app long behind others let go of what it
 /// had drawn: then the picture from before stays, which is what it looks like once it draws again.
+/// `seen` is its capture, where it was begun before the window was asked for (`ahead.rs`).
+#[allow(clippy::too_many_arguments)]
 fn look_before_activation(
     raw: isize,
     ext_rc: ScreenRect,
+    seen: Option<Seen<PendingWgcSession>>,
     winrt_device: &IDirect3DDevice,
     wake: &Arc<WakeEvent>,
     cache: &mut SnapshotCache,
@@ -4478,11 +4591,20 @@ fn look_before_activation(
 ) -> ActivationLook {
     let hwnd = HWND(raw as *mut c_void);
     let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
-    let Ok(session) = PendingWgcSession::start_for_settling_window(winrt_device, hwnd, wake) else {
+    let deadline = Instant::now() + ACTIVATE_WINDOW_CAPTURE_WAIT;
+    let begun = match seen {
+        Some(Seen::There(session)) => Some(session),
+        Some(Seen::Starting(starting)) => {
+            starting.recv_timeout(ACTIVATE_WINDOW_CAPTURE_WAIT).ok().flatten().map(Elsewhere::here)
+        }
+        None => None,
+    };
+    let Some(session) = begun
+        .or_else(|| PendingWgcSession::start_for_settling_window(winrt_device, hwnd, wake).ok())
+    else {
         return ActivationLook { session: None, undrawn: false };
     };
     let (device, context) = (renderer.dcomp().device(), renderer.dcomp().immediate_context());
-    let deadline = Instant::now() + ACTIVATE_WINDOW_CAPTURE_WAIT;
     let frame = loop {
         let frame = session.take_settled_frame(Duration::ZERO);
         if frame.is_some() || Instant::now() >= deadline {
@@ -4752,15 +4874,31 @@ mod tests {
         let second = ScreenRect::new(1920, 0, 2560, 1440);
         let calls = |targets: &DockIconTargets| (targets.receiving(first), targets.receiving(second));
         assert_eq!(calls(&targets), (false, false));
-        targets.set_busy(vec![ScreenRect::new(2000, 1380, 48, 48)]);
+        let on_its_way = |window, x, y, into| OnItsWay {
+            window: WindowId(window),
+            icon: ScreenRect::new(x, y, 48, 48),
+            into,
+        };
+        targets.set_busy(vec![on_its_way(1, 2000, 1380, true)]);
         assert_eq!(calls(&targets), (false, true));
-        targets.set_busy(vec![
-            ScreenRect::new(2000, 1380, 48, 48),
-            ScreenRect::new(900, 1000, 48, 48),
-        ]);
+        targets.set_busy(vec![on_its_way(1, 2000, 1380, true), on_its_way(2, 900, 1000, false)]);
         assert_eq!(calls(&targets), (true, true));
+
+        // Only one going in is told where it lands, by the Dock it goes into, and while it does.
+        assert_eq!(targets.going_into(second), [WindowId(1)]);
+        assert!(targets.going_into(first).is_empty(), "that one is coming out");
+        let landing = ScreenRect::new(2093, 1380, 48, 48);
+        for window in [1, 2, 3] {
+            targets.set_landing(WindowId(window), landing);
+        }
+        let landings = |targets: &DockIconTargets| [1, 2, 3].map(|w| targets.landing(WindowId(w)));
+        assert_eq!(landings(&targets), [Some(landing), None, None]);
+        // Its icon moved: it is still on its way there.
+        targets.set_busy(vec![on_its_way(1, 2050, 1380, true)]);
+        assert_eq!(landings(&targets), [Some(landing), None, None]);
         targets.set_busy(Vec::new());
         assert_eq!(calls(&targets), (false, false));
+        assert_eq!(landings(&targets), [None; 3]);
     }
 
     #[test]

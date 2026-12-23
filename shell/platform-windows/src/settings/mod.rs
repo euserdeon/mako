@@ -5,6 +5,8 @@
 mod defaults_page;
 mod desktop_page;
 mod island_page;
+mod mission_control_page;
+mod windows_page;
 mod glyphs;
 mod layout;
 mod profile_io;
@@ -27,7 +29,7 @@ use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{
-    AppExe, Appearance, AppsLeftOut, DefaultsPreferences, DockConfig, GlassProfile,
+    AppExe, Appearance, AppsLeftOut, DockConfig, DockEdge, GlassProfile,
     LauncherPreferences, ScreenRect,
 };
 use shell_ipc::{
@@ -59,7 +61,7 @@ use crate::dpi::pointer_monitor_metrics;
 use crate::elevation::open_as_user;
 use crate::system_ui_language;
 
-use self::defaults_page::DefaultsControl;
+use self::defaults_page::{DefaultsControl, EmojiPack};
 use self::island_page::IslandControl;
 use self::layout::{
     Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
@@ -280,6 +282,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         autostart: is_autostart_enabled(),
         replace_taskbar: loaded_config.replace_taskbar,
         run_as_admin: loaded_config.run_as_admin,
+        tool_control: loaded_config.tool_control,
         may_be_admin: crate::elevation::is_elevated() || crate::elevation::can_elevate(),
         recovery_ready: is_recovery_watchdog_present(),
         wallpaper_fit,
@@ -288,6 +291,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         activity_system_default: is_activity_default_task_manager(),
         finder_available: finder_exe_path().is_some(),
         activity_available: activity_exe_path().is_some(),
+        emoji_pack: EmojiPack::now(),
     };
     let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
@@ -327,6 +331,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
     app.view.wallpaper.dark_name =
         wallpaper_display_name(app.dark_wallpaper.as_deref().map(Path::new));
     app.config_path = config_path;
+    app.view.custom_icons = crate::custom_icons::names();
     app.os_side_effects = true;
     app.wake_handle = Some(window.wake_handle());
     app.wallpaper.load(window.window_rect(), window.wake_handle());
@@ -425,6 +430,8 @@ struct SettingsApp {
     wp_pick_rx: Receiver<WallpaperPickResult>,
     defaults_tx: mpsc::Sender<DefaultsSyncResult>,
     defaults_rx: Receiver<DefaultsSyncResult>,
+    /// How the download of Google's emojis goes, while one does.
+    emoji_rx: Option<Receiver<EmojiPack>>,
     light_wallpaper: Option<String>,
     dark_wallpaper: Option<String>,
     wallpaper: WallpaperProbe,
@@ -458,6 +465,7 @@ impl SettingsApp {
                     autostart: false,
                     replace_taskbar: false,
                     run_as_admin: false,
+                    tool_control: false,
                     may_be_admin: true,
                     recovery_ready: true,
                     wallpaper_fit: shell_core::WallpaperFit::Fill,
@@ -466,6 +474,7 @@ impl SettingsApp {
                     activity_system_default: false,
                     finder_available: true,
                     activity_available: true,
+                    emoji_pack: EmojiPack::Missing,
                 },
                 search: scene::SearchView {
                     field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
@@ -500,6 +509,7 @@ impl SettingsApp {
             wp_pick_rx,
             defaults_tx,
             defaults_rx,
+            emoji_rx: None,
             light_wallpaper: None,
             dark_wallpaper: None,
             wallpaper: WallpaperProbe::default(),
@@ -749,7 +759,10 @@ impl SettingsApp {
         let switches = layout
             .toggles
             .iter()
-            .filter(|row| row.control.toggle_state(before) != row.control.toggle_state(now))
+            .filter(|row| {
+                let shows = |a| row.control.toggle_state_with(a, self.view.general);
+                shows(before) != shows(now)
+            })
             .map(|row| row.rect);
         let sliders = layout
             .sliders
@@ -870,6 +883,25 @@ impl SettingsApp {
                 self.set_appearance(appearance);
                 false
             }
+            SettingsMessage::CustomIconsChanged => {
+                self.view.custom_icons = crate::custom_icons::names();
+                if self.page == Page::DesktopDock {
+                    self.mark_pane();
+                }
+                false
+            }
+            SettingsMessage::ToolControlChanged { enabled } => {
+                let general = &mut self.view.general;
+                if general.tool_control != enabled {
+                    let control = Control::GeneralTools;
+                    self.switch.begin(control, general.tool_control);
+                    general.tool_control = enabled;
+                    self.mark_control(Some(control));
+                }
+                false
+            }
+            // For the window to do (`handle_inbox`).
+            SettingsMessage::Close => false,
         }
     }
 
@@ -930,12 +962,122 @@ impl SettingsApp {
                 self.mark_pane();
             }
         }
+        self.follow_emoji_pack();
         while let Ok(message) = self.inbox.try_recv() {
+            if message == SettingsMessage::Close {
+                window.request_close();
+                continue;
+            }
             if self.apply_ipc_message(message) {
                 window.focus_and_restore();
                 self.set_focused(window.is_active());
                 self.present_failures = 0;
                 self.damage = Damage::FULL;
+            }
+        }
+    }
+
+    /// Shows what there is of Google's emojis: their row, its button and their switch.
+    fn show_emoji_pack(&mut self, now: EmojiPack) {
+        if self.view.general.emoji_pack == now {
+            return;
+        }
+        let switch = Control::Defaults(DefaultsControl::EmojiNoto);
+        let was = switch.toggle_state_with(&self.view.appearance, self.view.general);
+        self.view.general.emoji_pack = now;
+        if self.page != Page::Defaults {
+            return;
+        }
+        let shows = switch.toggle_state_with(&self.view.appearance, self.view.general);
+        if was != shows {
+            if let (Some((on, _)), Some((next, _))) = (was, shows)
+                && on != next
+            {
+                self.switch.begin(switch, on);
+            }
+            self.mark_control(Some(switch));
+        }
+        let button = Control::Defaults(DefaultsControl::EmojiPack);
+        let row = self.layout.actions.iter().find(|row| row.buttons.iter().any(|&(control, ..)| control == button));
+        if let Some(rect) = row.map(|row| row.rect) {
+            self.mark_in_pane(rect);
+        }
+        self.mark_control(Some(button));
+    }
+
+    /// Google's emojis may have come or gone with the picker since they were last looked for.
+    fn refresh_emoji_pack(&mut self) {
+        if !self.os_side_effects || self.emoji_rx.is_some() {
+            return;
+        }
+        let now = EmojiPack::now();
+        self.show_emoji_pack(now);
+        if matches!(now, EmojiPack::Coming(_)) {
+            self.watch_emoji_pack();
+        }
+    }
+
+    /// Hears how the download goes until it ends, whoever asked for it.
+    fn watch_emoji_pack(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let wake = self.wake_handle;
+        let started = thread::Builder::new().name("mako-settings-emoji".into()).spawn(move || {
+            let mut told = None;
+            loop {
+                let now = EmojiPack::now();
+                if told != Some(now) {
+                    told = Some(now);
+                    if tx.send(now).is_err() {
+                        return;
+                    }
+                    if let Some(wake) = wake {
+                        wake.wake();
+                    }
+                }
+                if !matches!(now, EmojiPack::Coming(_)) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+        });
+        self.emoji_rx = started.is_ok().then_some(rx);
+    }
+
+    fn follow_emoji_pack(&mut self) {
+        let Some(rx) = &self.emoji_rx else { return };
+        let Some(now) = rx.try_iter().last() else { return };
+        if !matches!(now, EmojiPack::Coming(_)) {
+            self.emoji_rx = None;
+        }
+        self.show_emoji_pack(now);
+    }
+
+    /// Downloads Google's emojis, gives that up, or deletes them, as its button says.
+    fn press_emoji_pack(&mut self) {
+        use crate::emoji::pack;
+        match self.view.general.emoji_pack {
+            EmojiPack::Missing | EmojiPack::Failed => {
+                self.change(|appearance| appearance.defaults.emoji_noto = true);
+                if self.os_side_effects {
+                    pack::download();
+                    self.watch_emoji_pack();
+                }
+                self.show_emoji_pack(EmojiPack::Coming(0));
+            }
+            EmojiPack::Coming(_) => {
+                if self.os_side_effects {
+                    pack::cancel();
+                } else {
+                    self.show_emoji_pack(EmojiPack::Missing);
+                }
+            }
+            EmojiPack::Ready => {
+                if self.os_side_effects {
+                    pack::remove();
+                    self.refresh_emoji_pack();
+                } else {
+                    self.show_emoji_pack(EmojiPack::Missing);
+                }
             }
         }
     }
@@ -1064,6 +1206,23 @@ impl SettingsApp {
             self.switch.begin(control, on);
         }
         match control {
+            Control::RestoreCustomIcons => {
+                if self.view.custom_icons.is_empty() {
+                    return;
+                }
+                self.view.custom_icons.clear();
+                self.mark_pane();
+                if self.os_side_effects {
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-icons".into())
+                        .spawn(|| {
+                            if crate::custom_icons::restore_all() {
+                                crate::custom_icons::tell_dock();
+                            }
+                        });
+                }
+                return;
+            }
             Control::GeneralAutostart => {
                 let next = !self.view.general.autostart;
                 self.view.general.autostart = next;
@@ -1098,6 +1257,28 @@ impl SettingsApp {
                                 && let Ok(mut cfg) = DockConfig::load_or_create(&config_path)
                             {
                                 cfg.run_as_admin = next;
+                                let _ = cfg.save(&config_path);
+                            }
+                        });
+                }
+                return;
+            }
+            Control::GeneralTools => {
+                let next = !self.view.general.tool_control;
+                self.view.general.tool_control = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let config_path = self.config_path.clone();
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-tools".into())
+                        .spawn(move || {
+                            // A Mako that is an administrator asks the user itself, and says
+                            // back what they chose (`ToolControlChanged`).
+                            let message = FinderMessage::SetToolControl { enabled: next };
+                            if send_finder_message(&default_dock_pipe_name(), &message).is_err()
+                                && let Ok(mut cfg) = DockConfig::load_or_create(&config_path)
+                            {
+                                cfg.tool_control = next;
                                 let _ = cfg.save(&config_path);
                             }
                         });
@@ -1305,9 +1486,17 @@ impl SettingsApp {
                 }
                 return;
             }
+            Control::Defaults(DefaultsControl::EmojiPack) => {
+                self.press_emoji_pack();
+                return;
+            }
+            Control::Defaults(DefaultsControl::EmojiNoto) if self.view.general.emoji_pack != EmojiPack::Ready => {
+                self.switch.cancel();
+                return;
+            }
             Control::Defaults(DefaultsControl::RestoreWindows) => {
                 self.change(|appearance| {
-                    appearance.defaults = DefaultsPreferences::windows_defaults();
+                    appearance.defaults = appearance.defaults.windows_defaults();
                 });
                 if self.os_side_effects {
                     let tx = self.defaults_tx.clone();
@@ -1340,6 +1529,7 @@ impl SettingsApp {
             Control::GeneralAutostart
             | Control::GeneralReplaceTaskbar
             | Control::GeneralRunAsAdmin
+            | Control::GeneralTools
             | Control::GeneralExportProfile
             | Control::GeneralImportProfile
             | Control::WallpaperBrowse
@@ -1347,6 +1537,7 @@ impl SettingsApp {
             | Control::WallpaperDynamic
             | Control::WallpaperPickLight
             | Control::WallpaperPickDark
+            | Control::RestoreCustomIcons
             | Control::Open(_) => {}
             Control::Interface(value) => appearance.interface = value,
             Control::Accent(value) => appearance.accent = value,
@@ -1410,6 +1601,7 @@ impl SettingsApp {
             Control::ToggleLauncherColumn => {
                 appearance.launcher.show_column = !appearance.launcher.show_column;
             }
+            Control::LauncherStyle(style) => appearance.launcher.style = style,
             Control::LauncherSize(size) => appearance.launcher.size = size,
             Control::LauncherTab(at, tab) => appearance.launcher.put_tab(usize::from(at), tab),
             Control::LauncherCard(at, card) => appearance.launcher.put_card(usize::from(at), card),
@@ -1429,6 +1621,8 @@ impl SettingsApp {
             Control::DockHide(mode) => appearance.dock.hide_mode = mode,
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,
+            Control::DockEdgeLight(light) => appearance.dock.edge.light = light,
+            Control::ResetDockEdge => appearance.dock.edge = DockEdge::default(),
             Control::MenuBarShow => appearance.menu_bar.enabled = !appearance.menu_bar.enabled,
             Control::MenuBarHide(mode) => appearance.menu_bar.set_hide_mode(mode),
             Control::MenuBarDisplays(all) => appearance.menu_bar.multi_monitor = all,
@@ -1457,6 +1651,8 @@ impl SettingsApp {
                 control.toggle_runtime(&mut appearance.defaults);
             }
             Control::Island(control) => control.activate(&mut appearance.island),
+            Control::Mission(control) => control.activate(&mut appearance.mission_control),
+            Control::Windows(control) => control.activate(&mut appearance.windows),
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
@@ -1507,6 +1703,13 @@ impl SettingsApp {
     }
 
     fn show_page(&mut self, page: Page, scroll: f32) {
+        if self.os_side_effects && page == Page::DesktopDock {
+            // The Dock may have given apps icons since this was last read.
+            self.view.custom_icons = crate::custom_icons::names();
+        }
+        if page == Page::Defaults {
+            self.refresh_emoji_pack();
+        }
         self.page = page;
         self.drag = None;
         self.pressed = None;
@@ -1652,6 +1855,7 @@ impl SettingsApp {
         self.view.focused = focused;
         if focused {
             self.refresh_window_apps();
+            self.refresh_emoji_pack();
         }
         let changed = self.view.lights.state.on_focus_changed(focused);
         self.lights_changed(changed);
@@ -2375,6 +2579,7 @@ impl AppWindowHandler for SettingsApp {
 mod tests {
     use super::scene::{SidebarMotion, SliderMotion, SwitchMotion};
     use super::*;
+    use shell_core::{DefaultsPreferences, DockEdgeLight};
     use shell_core::i18n::en_us::SETTINGS;
 
     const ENGLISH: &SettingsStrings = &SETTINGS;
@@ -2488,7 +2693,11 @@ mod tests {
 
         // Down from English, and Enter: all of Settings is in Portuguese at once.
         app.activate(Control::Popup(Popup::Language));
-        app.list_event(&key(vk::DOWN));
+        let place = |lang| shell_core::Language::ALL.iter().position(|&l| l == lang);
+        let steps = place(shell_core::Language::PtBr).zip(place(shell_core::Language::EnUs)).map(|(to, from)| to - from);
+        for _ in 0..steps.unwrap() {
+            app.list_event(&key(vk::DOWN));
+        }
         app.list_event(&key(vk::ENTER));
         assert_eq!(
             app.view.appearance.menu_bar.language,
@@ -2576,7 +2785,8 @@ mod tests {
 
     /// Renders Settings offscreen to PNGs for visual review (no window is created):
     /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
-    /// `MAKO_SETTINGS_SNAPSHOT_LANG=pt-BR` draws them in another language.
+    /// `MAKO_SETTINGS_SNAPSHOT_LANG=pt-BR` draws them in another language, and
+    /// `MAKO_SETTINGS_SNAPSHOT_ONLY=defaults` only those with that in their names.
     #[test]
     #[ignore = "writes PNG snapshots for manual review"]
     fn settings_snapshot() {
@@ -2698,6 +2908,64 @@ mod tests {
             ),
             (
                 "dock-overlays-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                9999.0,
+                false,
+                Page::DesktopDock,
+            ),
+            // Windows and New windows, centered at Mako's size and one app at a time on.
+            (
+                "dock-edge-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                700.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-edge-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                700.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-edge-off-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                700.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-windows-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                990.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-windows-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                990.0,
+                false,
+                Page::DesktopDock,
+            ),
+            // Mission Control and Hot Corners, with a corner's list open.
+            (
+                "dock-corners-list-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-corners-list-light-2x",
                 shell_core::InterfaceTheme::Light,
                 2.0,
                 9999.0,
@@ -2853,6 +3121,9 @@ mod tests {
             ("launcher-light-mid", shell_core::InterfaceTheme::Light, 1.0, 560.0, false, Page::Launcher),
             ("launcher-dark-end", shell_core::InterfaceTheme::Dark, 1.0, 9999.0, false, Page::Launcher),
             ("launcher-list-light", shell_core::InterfaceTheme::Light, 1.0, 200.0, false, Page::Launcher),
+            ("launcher-style-list-dark@2x", shell_core::InterfaceTheme::Dark, 2.0, 0.0, false, Page::Launcher),
+            ("launcher-floats-light@2x", shell_core::InterfaceTheme::Light, 2.0, 0.0, false, Page::Launcher),
+            ("launcher-floats-dark", shell_core::InterfaceTheme::Dark, 1.0, 9999.0, false, Page::Launcher),
             (
                 "desktop-light",
                 shell_core::InterfaceTheme::Light,
@@ -2914,6 +3185,38 @@ mod tests {
                 Page::DesktopDock,
             ),
             (
+                "custom-icons-on-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                420.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "custom-icons-on-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                420.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "custom-icons-none-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                420.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "custom-icons-none-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                420.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
                 "defaults-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
@@ -2954,6 +3257,38 @@ mod tests {
                 Page::Defaults,
             ),
             (
+                "defaults-emoji-missing-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-emoji-coming-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-emoji-failed-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-emoji-ready-light@2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
                 "window-buttons-apps-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
@@ -2978,6 +3313,9 @@ mod tests {
                 Page::WindowButtons,
             ),
         ] {
+            if std::env::var("MAKO_SETTINGS_SNAPSHOT_ONLY").is_ok_and(|only| !name.contains(&only)) {
+                continue;
+            }
             let window_buttons = name.starts_with("window-buttons-");
             let apps: Vec<AppExe> = ["notepad.exe", "code.exe", "firefox.exe", "explorer.exe"]
                 .into_iter()
@@ -2998,6 +3336,9 @@ mod tests {
             };
             appearance.menu_bar.language = lang.into();
             appearance.desktop.enabled = !name.starts_with("desktop-off");
+            if name.starts_with("dock-edge-off") {
+                appearance.dock.edge.light = DockEdgeLight::Off;
+            }
             if page == Page::Defaults {
                 appearance.defaults.finder_win_e = true;
                 appearance.defaults.activity_ctrl_shift_esc = true;
@@ -3020,6 +3361,21 @@ mod tests {
             if dock_overlays {
                 appearance.dock.show_system_hud = false;
             }
+            if name.starts_with("dock-windows") {
+                let windows = &mut appearance.windows;
+                windows.center_new = true;
+                windows.new_size = shell_core::NewWindowSize::Mako;
+                windows.one_app = true;
+            }
+            if name.starts_with("launcher-floats") {
+                appearance.launcher.style = shell_core::LauncherStyle::Spotlight;
+            }
+            if name.starts_with("dock-corners") {
+                let mission = &mut appearance.mission_control;
+                mission.group_by_app = true;
+                mission.hot_corners.top_right = shell_core::HotCornerAction::MissionControl;
+                mission.hot_corners.bottom_left = shell_core::HotCornerAction::LockScreen;
+            }
             if menubar_live {
                 appearance.menu_bar.show_next_event = shell_core::MenuBarEventMode::Soon;
             }
@@ -3027,6 +3383,7 @@ mod tests {
                 autostart: true,
                 replace_taskbar: true,
                 run_as_admin: false,
+                tool_control: true,
                 may_be_admin: true,
                 recovery_ready: true,
                 wallpaper_fit: shell_core::WallpaperFit::Fill,
@@ -3035,11 +3392,23 @@ mod tests {
                 activity_system_default: false,
                 finder_available: true,
                 activity_available: true,
+                emoji_pack: match name.strip_prefix("defaults-emoji-").and_then(|state| state.split('-').next()) {
+                    Some("coming") => EmojiPack::Coming(42),
+                    Some("failed") => EmojiPack::Failed,
+                    Some("ready") => EmojiPack::Ready,
+                    _ => EmojiPack::Missing,
+                },
             };
             scene.fit_popups(&mut layout, &appearance, general);
             let list = name.contains("-list").then(|| {
                 let id = match page {
+                    Page::DesktopDock if name.starts_with("dock-corners") => Popup::Mission(
+                        super::mission_control_page::MissionPopup::Corner(
+                            shell_core::ScreenCorner::TopRight,
+                        ),
+                    ),
                     Page::DesktopDock => Popup::DockHide,
+                    Page::Launcher if name.starts_with("launcher-style") => Popup::LauncherStyle,
                     Page::Launcher => Popup::LauncherTab(1),
                     _ => Popup::Language,
                 };
@@ -3061,9 +3430,19 @@ mod tests {
                     Some(Control::MenuBarNowPlaying)
                 } else if name == "window-buttons-dark@2x" {
                     Some(Control::Open(Page::WindowButtons))
+                } else if name.starts_with("custom-icons-on-dark") {
+                    Some(Control::RestoreCustomIcons)
+                } else if name.starts_with("defaults-emoji-coming") {
+                    Some(Control::Defaults(DefaultsControl::EmojiPack))
                 } else {
                     name.ends_with("list-light")
                         .then_some(Control::Popup(Popup::DockDisplays))
+                },
+                // Apps given icons of their own, or none: the button is dimmed then.
+                custom_icons: if name.starts_with("custom-icons-on") {
+                    vec!["Notes".into(), "Terminal".into(), "Paint".into()]
+                } else {
+                    Vec::new()
                 },
                 dock_has_optics: true,
                 focused: true,
@@ -3668,7 +4047,7 @@ mod tests {
     /// Every part of the launcher can be chosen, moved and left out, and comes back at once.
     #[test]
     fn the_launcher_page_chooses_everything_it_shows() {
-        use shell_core::{LauncherCard, LauncherSize, LauncherTab};
+        use shell_core::{LauncherCard, LauncherSize, LauncherStyle, LauncherTab};
 
         let mut app = offscreen_app(Page::Launcher);
         app.view.focused = true;
@@ -3686,6 +4065,7 @@ mod tests {
             Control::ToggleLauncherRecentFiles,
             Control::ToggleLauncherColumn,
             Control::Slider(SliderId::LauncherBlur),
+            Control::Popup(Popup::LauncherStyle),
             Control::Popup(Popup::LauncherSize),
             Control::ResetLauncher,
         ] {
@@ -3716,11 +4096,70 @@ mod tests {
         app.activate(Control::ToggleLauncherColumn);
         assert!(app.view.appearance.launcher.shown_cards().is_empty());
         app.activate(Control::ToggleLauncherAround);
+        // What a style has no use for recedes, and is there again with the next one.
+        app.activate(Control::ToggleLauncherColumn);
+        let dimmed = |app: &SettingsApp| {
+            let appearance = &app.view.appearance;
+            let size = app.layout.popup(Popup::LauncherSize).unwrap().dimmed(appearance);
+            let card = app.layout.popup(Popup::LauncherCard(0)).unwrap().dimmed(appearance);
+            let power = Control::ToggleLauncherPower.toggle_state(appearance).unwrap().1;
+            assert_eq!((size, card), (power, power));
+            size
+        };
+        for style in LauncherStyle::ALL {
+            app.activate(Control::LauncherStyle(style));
+            assert_eq!(app.view.appearance.launcher.style, style);
+            assert_eq!(dimmed(&app), style.floats(), "{style:?}");
+        }
         run_and_check(&mut app, "everything changed");
         assert!(!app.needs_frame(false), "settled to 0% idle");
 
         app.activate(Control::ResetLauncher);
         assert_eq!(app.view.appearance.launcher, LauncherPreferences::default());
+    }
+
+    #[test]
+    fn the_docks_edge_is_set_and_given_back_as_it_came() {
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial");
+        let own = DockEdge::default();
+        assert_eq!(app.view.appearance.dock.edge, own);
+        for light in DockEdgeLight::ALL {
+            app.activate(Control::DockEdgeLight(light));
+            assert_eq!(app.view.appearance.dock.edge, DockEdge { light, ..own });
+        }
+        SliderId::DockEdgeCorners.set_fraction(&mut app.view.appearance, 0.1);
+        run_and_check(&mut app, "another edge");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+        app.activate(Control::ResetDockEdge);
+        assert_eq!(app.view.appearance.dock.edge, own);
+        run_and_check(&mut app, "the edge as it came");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    #[test]
+    fn custom_icons_are_listed_and_given_back_all_at_once() {
+        let mut app = offscreen_app(Page::DesktopDock);
+        let there: Vec<Control> = app.layout.controls.iter().map(|&(c, _)| c).collect();
+        assert!(there.contains(&Control::RestoreCustomIcons), "in the Tab order");
+
+        app.damage = Damage::FULL;
+        // With none, the button is dimmed and does nothing.
+        app.view.custom_icons.clear();
+        app.activate(Control::RestoreCustomIcons);
+        assert!(app.view.custom_icons.is_empty());
+        run_and_check(&mut app, "no custom icons");
+
+        // With some, every one is given back at once (an offscreen app touches no file).
+        app.view.custom_icons = vec!["One".into(), "Two".into()];
+        app.mark_pane();
+        run_and_check(&mut app, "custom icons listed");
+        app.activate(Control::RestoreCustomIcons);
+        assert!(app.view.custom_icons.is_empty());
+        run_and_check(&mut app, "custom icons given back");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 
     #[test]
@@ -4124,10 +4563,33 @@ mod tests {
         app.view.general.may_be_admin = false;
         app.activate(Control::GeneralRunAsAdmin);
         assert!(!app.view.general.run_as_admin);
+        app.activate(Control::GeneralTools);
+        assert!(app.view.general.tool_control);
         assert!(app.needs_frame(false));
         let share = run_and_check(&mut app, "toggle replace taskbar");
         assert!(share < 0.25, "toggling replace taskbar drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    /// Mako asked the user, who said no: the switch they had just turned on goes back.
+    #[test]
+    fn a_no_to_tools_turns_the_switch_back_off() {
+        let mut app = offscreen_app(Page::General);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial general");
+        app.activate(Control::GeneralTools);
+        run_and_check(&mut app, "tools on");
+
+        let forward =
+            app.apply_ipc_message(SettingsMessage::ToolControlChanged { enabled: false });
+        assert!(!forward, "Settings stays where it is");
+        assert!(!app.view.general.tool_control);
+        assert!(app.needs_frame(false), "the knob goes back");
+        let share = run_and_check(&mut app, "tools refused");
+        assert!(share < 0.25, "it drew {share} of the window");
+
+        app.apply_ipc_message(SettingsMessage::ToolControlChanged { enabled: false });
+        assert!(!app.needs_frame(false), "nothing to draw for what it knew");
     }
 
     #[test]
@@ -4150,6 +4612,9 @@ mod tests {
             Control::GeneralReplaceTaskbar,
             Control::ToggleLauncherKey,
             Control::ToggleWindowSwitcher,
+            Control::Defaults(DefaultsControl::EmojiKey),
+            Control::Defaults(DefaultsControl::EmojiPack),
+            Control::Defaults(DefaultsControl::EmojiNoto),
             Control::Defaults(DefaultsControl::RestoreWindows),
         ] {
             assert!(
@@ -4181,11 +4646,45 @@ mod tests {
         run_and_check(&mut app, "toggle OS default handlers");
         assert!(!app.needs_frame(false), "OS toggles settled to 0% idle");
 
+        // Google's emojis: nothing to choose until they are here, then the switch comes on.
+        let (pack, noto) = (
+            Control::Defaults(DefaultsControl::EmojiPack),
+            Control::Defaults(DefaultsControl::EmojiNoto),
+        );
+        let noto_shows = |app: &SettingsApp| noto.toggle_state_with(&app.view.appearance, app.view.general);
+        app.activate(noto);
+        assert_eq!(noto_shows(&app), Some((false, true)));
+        assert!(app.view.appearance.defaults.emoji_noto, "a dimmed switch changes nothing");
+        app.activate(pack);
+        assert_eq!(app.view.general.emoji_pack, EmojiPack::Coming(0));
+        run_and_check(&mut app, "start the download");
+        app.show_emoji_pack(EmojiPack::Coming(42));
+        let share = run_and_check(&mut app, "the download goes on");
+        assert!(share < 0.25, "a step of the download drew {share} of the window");
+        assert!(!app.needs_frame(false), "nothing moves between two steps");
+        app.activate(pack);
+        assert_eq!(app.view.general.emoji_pack, EmojiPack::Missing, "the same button gives it up");
+        app.show_emoji_pack(EmojiPack::Failed);
+        app.activate(pack);
+        app.show_emoji_pack(EmojiPack::Ready);
+        assert_eq!(noto_shows(&app), Some((true, false)));
+        run_and_check(&mut app, "the download ends");
+        app.activate(noto);
+        assert_eq!(noto_shows(&app), Some((false, false)));
+        run_and_check(&mut app, "back to Windows' emojis");
+        app.activate(pack);
+        assert_eq!(app.view.general.emoji_pack, EmojiPack::Missing);
+        run_and_check(&mut app, "delete them");
+        app.activate(Control::Defaults(DefaultsControl::EmojiKey));
+        assert!(!app.view.appearance.defaults.emoji_win_dot);
+        run_and_check(&mut app, "toggle Win+.");
+        assert!(!app.needs_frame(false), "the emojis' rows settled to 0% idle");
+
         // Restore Windows defaults clears both runtime overrides and OS states.
         app.activate(Control::Defaults(DefaultsControl::RestoreWindows));
         assert_eq!(
             app.view.appearance.defaults,
-            DefaultsPreferences::windows_defaults()
+            DefaultsPreferences { emoji_noto: false, ..DefaultsPreferences::default() }.windows_defaults()
         );
         assert!(!app.view.general.finder_system_default);
         assert!(!app.view.general.activity_system_default);

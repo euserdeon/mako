@@ -1,6 +1,6 @@
 //! Everything Mako says, in every language it speaks.
 //!
-//! Each language is one file beside this one ([`en_us`], [`pt_br`]) holding the same catalogs;
+//! Each language is one file beside this one ([`en_us`], [`pt_br`]…) holding the same catalogs;
 //! a text missing from one of them does not compile. To add a language: copy `en_us.rs`,
 //! translate it, add its [`Language`] (and [`LanguagePreference`]), and follow the compiler to
 //! the few places that form dates and numbers by language.
@@ -17,8 +17,12 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+pub mod de_de;
 pub mod en_us;
+pub mod es_es;
 pub mod format;
+pub mod fr_fr;
+pub mod it_it;
 pub mod pt_br;
 
 /// A language Mako speaks.
@@ -28,18 +32,26 @@ pub enum Language {
     PtBr,
     #[default]
     EnUs,
+    EsEs,
+    FrFr,
+    DeDe,
+    ItIt,
 }
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::EnUs, Self::PtBr];
+    /// In the order a list of languages shows them: English, which it starts in, then by name.
+    pub const ALL: [Self; 6] = [Self::EnUs, Self::DeDe, Self::EsEs, Self::FrFr, Self::ItIt, Self::PtBr];
 
     /// Resolves a Windows/BCP-47 locale tag (e.g. `"pt-BR"`, `"pt"`, `"en-US"`) to a supported `Language`.
     pub fn from_locale_tag(tag: &str) -> Self {
         let lower = tag.trim().to_ascii_lowercase();
-        if lower.starts_with("pt") {
-            Self::PtBr
-        } else {
-            Self::EnUs
+        match lower.split(['-', '_']).next().unwrap_or_default() {
+            "pt" => Self::PtBr,
+            "es" => Self::EsEs,
+            "fr" => Self::FrFr,
+            "de" => Self::DeDe,
+            "it" => Self::ItIt,
+            _ => Self::EnUs,
         }
     }
 
@@ -47,6 +59,10 @@ impl Language {
         match self {
             Self::PtBr => "pt-BR",
             Self::EnUs => "en-US",
+            Self::EsEs => "es-ES",
+            Self::FrFr => "fr-FR",
+            Self::DeDe => "de-DE",
+            Self::ItIt => "it-IT",
         }
     }
 
@@ -55,7 +71,21 @@ impl Language {
         match self {
             Self::PtBr => "Portugu\u{ea}s",
             Self::EnUs => "English",
+            Self::EsEs => "Espa\u{f1}ol",
+            Self::FrFr => "Fran\u{e7}ais",
+            Self::DeDe => "Deutsch",
+            Self::ItIt => "Italiano",
         }
+    }
+
+    /// Whether the clock runs to 24 hours where the language is spoken.
+    pub const fn uses_24h(self) -> bool {
+        !matches!(self, Self::EnUs)
+    }
+
+    /// Whether `count` things are said as one: in French none is too ("0 page").
+    pub const fn says_as_one(self, count: usize) -> bool {
+        count == 1 || (count == 0 && matches!(self, Self::FrFr))
     }
 }
 
@@ -68,6 +98,10 @@ pub enum LanguagePreference {
     PtBr,
     #[default]
     EnUs,
+    EsEs,
+    FrFr,
+    DeDe,
+    ItIt,
 }
 
 impl LanguagePreference {
@@ -76,6 +110,10 @@ impl LanguagePreference {
             Self::Auto => system_lang,
             Self::PtBr => Language::PtBr,
             Self::EnUs => Language::EnUs,
+            Self::EsEs => Language::EsEs,
+            Self::FrFr => Language::FrFr,
+            Self::DeDe => Language::DeDe,
+            Self::ItIt => Language::ItIt,
         }
     }
 }
@@ -85,6 +123,10 @@ impl From<Language> for LanguagePreference {
         match lang {
             Language::PtBr => Self::PtBr,
             Language::EnUs => Self::EnUs,
+            Language::EsEs => Self::EsEs,
+            Language::FrFr => Self::FrFr,
+            Language::DeDe => Self::DeDe,
+            Language::ItIt => Self::ItIt,
         }
     }
 }
@@ -124,6 +166,12 @@ pub fn with_language<T>(lang: Language, act: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(SCOPED.replace(Some(lang)));
     act()
+}
+
+/// `count` things in the words for one or for many, whichever this process's language wants.
+pub fn counted(count: usize, one: &str, many: &str) -> String {
+    let words = if active_language().says_as_one(count) { one } else { many };
+    fill(words, &[&count])
 }
 
 /// `text` with `{0}`, `{1}`… replaced by `args`.
@@ -279,6 +327,8 @@ catalog! {
         general_replace_taskbar_hint,
         general_run_as_admin,
         general_run_as_admin_hint,
+        general_tool_control,
+        general_tool_control_hint,
         general_profile,
         general_profile_row,
         general_profile_hint,
@@ -294,6 +344,19 @@ catalog! {
         edge_gap,
         near,
         far,
+        // The edge of the Dock's glass.
+        dock_edge,
+        dock_edge_light,
+        dock_edge_around,
+        dock_edge_top_and_foot,
+        dock_edge_off,
+        dock_edge_brightness,
+        dock_edge_width,
+        dock_edge_corners,
+        dock_edge_square,
+        dock_edge_round,
+        dock_edge_reset,
+        dock_edge_reset_hint,
         reveal_delay,
         tint,
         blur,
@@ -382,6 +445,9 @@ catalog! {
         show_indicators,
         show_recents,
         app_icons,
+        custom_icons_row,
+        custom_icons_none,
+        custom_icons_restore_all,
         windows,
         window_animations,
         window_animations_hint,
@@ -404,6 +470,12 @@ catalog! {
         // Launcher pane.
         launcher,
         launcher_look,
+        launcher_style,
+        launcher_style_classic,
+        launcher_style_bar,
+        launcher_style_sidebar,
+        launcher_style_spotlight,
+        launcher_style_tahoe,
         launcher_size,
         launcher_size_compact,
         launcher_size_standard,
@@ -629,11 +701,65 @@ catalog! {
         defaults_activity_system,
         defaults_activity_system_hint,
         defaults_shell_section,
+        defaults_emoji_section,
+        defaults_emoji_key,
+        defaults_emoji_key_hint,
+        defaults_emoji_pack,
+        /// `{0}` is how many megabytes there are to download.
+        defaults_emoji_pack_free,
+        /// `{0}` is how many megabytes they take.
+        defaults_emoji_pack_here,
+        /// `{0}` is how much of it is here, out of a hundred.
+        defaults_emoji_pack_coming,
+        defaults_emoji_pack_failed,
+        defaults_emoji_noto,
+        defaults_emoji_noto_hint,
+        defaults_emoji_download,
+        defaults_emoji_cancel,
+        defaults_emoji_again,
+        defaults_emoji_remove,
         defaults_reset_section,
         defaults_restore_windows,
         defaults_restore_windows_hint,
         defaults_restore_button,
         defaults_binary_missing,
+        // Mission Control and Hot Corners (Desktop & Dock).
+        mission_control,
+        mission_control_group,
+        mission_control_group_hint,
+        mission_control_keys,
+        mission_control_keys_hint,
+        mission_control_keys_ctrl,
+        mission_control_keys_ctrl_win,
+        mission_control_keys_f3,
+        mission_control_keys_none,
+        mission_control_win_tab,
+        mission_control_win_tab_hint,
+        // Windows (Desktop & Dock): where new windows open, one app at a time.
+        windows_new_section,
+        windows_center_new,
+        windows_center_new_hint,
+        windows_size,
+        windows_size_app,
+        windows_size_mako,
+        windows_size_percent,
+        windows_center_maximized,
+        windows_center_maximized_hint,
+        windows_one_app,
+        windows_one_app_hint,
+        windows_one_app_dock,
+        windows_one_app_dock_hint,
+        hot_corners,
+        hot_corner_top_left,
+        hot_corner_top_right,
+        hot_corner_bottom_left,
+        hot_corner_bottom_right,
+        hot_corner_nothing,
+        hot_corner_app_windows,
+        hot_corner_desktop,
+        hot_corner_notification_center,
+        hot_corner_launcher,
+        hot_corner_lock_screen,
     }
 }
 
@@ -1979,6 +2105,9 @@ catalog! {
         search_action_clear_clipboard,
         search_action_lock_screen,
         search_action_sleep,
+        search_action_mission_control,
+        // Mission Control's Spaces: a desktop's name when Windows has none for it ({0}: its number).
+        space_name,
         search_action_open_calendar,
         search_action_open_timers,
         search_action_open_alarms,
@@ -2082,8 +2211,40 @@ catalog! {
         confirm_restart_body,
         confirm_shutdown_title,
         confirm_shutdown_body,
+
+        // Whether tools may control a Mako that runs as an administrator
+        allow_tools_title,
+        allow_tools_body,
+        allow_tools_yes,
+        allow_tools_no,
+
+        // What `mako-ctl` says on the command line
+        ctl_usage,
+        ctl_off,
+        ctl_no_answer,
+        ctl_still_running,
+        ctl_not_back,
         shortcuts_title,
         shortcut_window_switcher,
+        // The emoji picker
+        emoji_title,
+        emoji_search,
+        emoji_recent,
+        /// In the order of `EmojiGroup::ALL`.
+        emoji_groups: [8],
+        emoji_none,
+        /// In the order of `emoji_symbols()`.
+        emoji_symbols: [5],
+        /// The buttons that show the other groups' own.
+        emoji_more,
+        emoji_settings,
+        emoji_3d,
+        /// Under its name: how much there is to download.
+        emoji_3d_about,
+        emoji_3d_download,
+        emoji_3d_coming,
+        emoji_3d_failed,
+        emoji_3d_again,
         /// The launcher, as the Dock's menu names it.
         launcher,
         launcher_search,
@@ -2165,6 +2326,13 @@ catalog! {
         dock_menu_open,
         dock_menu_empty_trash,
         dock_menu_add_folder,
+        dock_menu_change_icon,
+        dock_menu_restore_icon,
+        custom_icon_choose_title,
+        custom_icon_pictures,
+        custom_icon_error_title,
+        custom_icon_error_unreadable,
+        custom_icon_error_keep,
 
         // Dock Stacks (pinned folders)
         stack_sort_by,
@@ -2226,6 +2394,10 @@ pub const fn ui_strings(lang: Language) -> &'static UiStrings {
     match lang {
         Language::PtBr => &pt_br::SHELL,
         Language::EnUs => &en_us::SHELL,
+        Language::EsEs => &es_es::SHELL,
+        Language::FrFr => &fr_fr::SHELL,
+        Language::DeDe => &de_de::SHELL,
+        Language::ItIt => &it_it::SHELL,
     }
 }
 
@@ -2233,6 +2405,10 @@ pub const fn settings_strings(lang: Language) -> &'static SettingsStrings {
     match lang {
         Language::PtBr => &pt_br::SETTINGS,
         Language::EnUs => &en_us::SETTINGS,
+        Language::EsEs => &es_es::SETTINGS,
+        Language::FrFr => &fr_fr::SETTINGS,
+        Language::DeDe => &de_de::SETTINGS,
+        Language::ItIt => &it_it::SETTINGS,
     }
 }
 
@@ -2241,6 +2417,10 @@ pub fn finder_strings() -> &'static FinderStrings {
     match active_language() {
         Language::PtBr => &pt_br::FINDER,
         Language::EnUs => &en_us::FINDER,
+        Language::EsEs => &es_es::FINDER,
+        Language::FrFr => &fr_fr::FINDER,
+        Language::DeDe => &de_de::FINDER,
+        Language::ItIt => &it_it::FINDER,
     }
 }
 
@@ -2258,6 +2438,10 @@ pub const fn notes_strings_in(lang: Language) -> &'static NotesStrings {
     match lang {
         Language::PtBr => &pt_br::NOTES,
         Language::EnUs => &en_us::NOTES,
+        Language::EsEs => &es_es::NOTES,
+        Language::FrFr => &fr_fr::NOTES,
+        Language::DeDe => &de_de::NOTES,
+        Language::ItIt => &it_it::NOTES,
     }
 }
 
@@ -2266,6 +2450,10 @@ pub const fn space_strings(lang: Language) -> &'static SpaceStrings {
     match lang {
         Language::PtBr => &pt_br::SPACE,
         Language::EnUs => &en_us::SPACE,
+        Language::EsEs => &es_es::SPACE,
+        Language::FrFr => &fr_fr::SPACE,
+        Language::DeDe => &de_de::SPACE,
+        Language::ItIt => &it_it::SPACE,
     }
 }
 
@@ -2273,6 +2461,10 @@ pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
     match lang {
         Language::PtBr => &pt_br::DESKTOP,
         Language::EnUs => &en_us::DESKTOP,
+        Language::EsEs => &es_es::DESKTOP,
+        Language::FrFr => &fr_fr::DESKTOP,
+        Language::DeDe => &de_de::DESKTOP,
+        Language::ItIt => &it_it::DESKTOP,
     }
 }
 
@@ -2285,6 +2477,10 @@ pub const fn activity_strings_in(lang: Language) -> &'static ActivityStrings {
     match lang {
         Language::PtBr => &pt_br::ACTIVITY,
         Language::EnUs => &en_us::ACTIVITY,
+        Language::EsEs => &es_es::ACTIVITY,
+        Language::FrFr => &fr_fr::ACTIVITY,
+        Language::DeDe => &de_de::ACTIVITY,
+        Language::ItIt => &it_it::ACTIVITY,
     }
 }
 
@@ -2292,6 +2488,10 @@ pub const fn sonari_strings_in(lang: Language) -> &'static SonariStrings {
     match lang {
         Language::PtBr => &pt_br::SONARI,
         Language::EnUs => &en_us::SONARI,
+        Language::EsEs => &es_es::SONARI,
+        Language::FrFr => &fr_fr::SONARI,
+        Language::DeDe => &de_de::SONARI,
+        Language::ItIt => &it_it::SONARI,
     }
 }
 
@@ -2304,6 +2504,13 @@ mod tests {
         assert_eq!(Language::from_locale_tag("pt-BR"), Language::PtBr);
         assert_eq!(Language::from_locale_tag("pt_PT"), Language::PtBr);
         assert_eq!(Language::from_locale_tag("en-US"), Language::EnUs);
+        assert_eq!(Language::from_locale_tag("es-419"), Language::EsEs);
+        assert_eq!(Language::from_locale_tag("fr-CA"), Language::FrFr);
+        assert_eq!(Language::from_locale_tag("de"), Language::DeDe);
+        assert_eq!(Language::from_locale_tag("it_CH"), Language::ItIt);
+        // Filipino is no French, and one Mako does not speak is said in English.
+        assert_eq!(Language::from_locale_tag("fil-PH"), Language::EnUs);
+        assert_eq!(Language::from_locale_tag("ja-JP"), Language::EnUs);
         assert_eq!(
             LanguagePreference::Auto.resolve(Language::PtBr),
             Language::PtBr
@@ -2316,6 +2523,8 @@ mod tests {
         for lang in Language::ALL {
             assert_eq!(LanguagePreference::from(lang).resolve(Language::PtBr), lang);
             assert_eq!(ui_strings(lang).lang, lang);
+            assert_eq!(crate::calendar::calendar_strings(lang).lang, lang);
+            assert_eq!(Language::from_locale_tag(lang.code()), lang);
         }
         assert_eq!(ui_strings(Language::PtBr).menu_file, "Arquivo");
         assert_eq!(ui_strings(Language::EnUs).menu_file, "File");
@@ -2330,6 +2539,15 @@ mod tests {
             assert_eq!(std::thread::spawn(folder).join().unwrap(), "Folder");
         });
         assert_eq!(folder(), "Folder");
+    }
+
+    #[test]
+    fn what_is_counted_takes_the_words_of_its_language() {
+        let pages = |count| counted(count, "{0} page", "{0} pages");
+        assert_eq!([pages(0), pages(1), pages(2)], ["0 pages", "1 page", "2 pages"]);
+        with_language(Language::FrFr, || {
+            assert_eq!([pages(0), pages(1), pages(2)], ["0 page", "1 page", "2 pages"]);
+        });
     }
 
     #[test]

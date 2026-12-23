@@ -64,23 +64,24 @@ fn names(data: &IDataObject) -> Vec<(i32, String)> {
     }
 }
 
-pub(super) fn has_pictures(data: &IDataObject) -> bool {
+pub(crate) fn has_pictures(data: &IDataObject) -> bool {
     // SAFETY: Only asks.
     unsafe { data.QueryGetData(&names_format()) }.is_ok()
         && names(data).iter().any(|(_, name)| file_name(name).is_some())
 }
 
 /// Writes the pictures in it to files. None when it has none, or none could be written.
-pub(super) fn saved_pictures(data: &IDataObject) -> Vec<PathBuf> {
-    let Some(folder) = folder() else {
-        return Vec::new();
-    };
+pub(crate) fn saved_pictures(data: &IDataObject) -> Vec<PathBuf> {
+    folder().map(|folder| saved_in(&folder, data)).unwrap_or_default()
+}
+
+fn saved_in(folder: &Path, data: &IDataObject) -> Vec<PathBuf> {
     names(data)
         .into_iter()
         .filter_map(|(index, name)| {
             let name = file_name(&name)?;
             let bytes = contents(data, index)?;
-            save(&folder, &name, &bytes)
+            save(folder, &name, &bytes)
         })
         .collect()
 }
@@ -207,6 +208,22 @@ mod tests {
         ] {
             assert_eq!(file_name(name).as_deref(), file, "{name}");
         }
+    }
+
+    #[test]
+    fn a_picture_of_a_page_becomes_a_file_and_a_shortcut_does_not() {
+        let _ole = crate::ole_drag::OleInitGuard::init();
+        let folder = std::env::temp_dir().join(format!("mako-page-picture-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let picture = crate::ole_drag::file_data("a cat.png", b"the picture").unwrap();
+        assert!(has_pictures(&picture));
+        assert_eq!(names(&picture), [(0, "a cat.png".to_string())]);
+        let saved = saved_in(&folder, &picture);
+        assert_eq!(saved, [folder.join("a cat.png")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"the picture");
+        let shortcut = crate::ole_drag::file_data("a page.url", b"[InternetShortcut]").unwrap();
+        assert!(!has_pictures(&shortcut) && saved_in(&folder, &shortcut).is_empty());
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

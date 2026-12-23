@@ -23,8 +23,6 @@ use super::{
 use crate::recycle_bin::{TrashStatus, query_recycle_bin};
 use crate::system_status::query_control_center_state;
 
-/// Even with the panel's own corner, which it lies `INSET` in from.
-pub(super) const CARD_RADIUS: f32 = super::CORNER - super::INSET;
 
 const INDIGO: Rgb = (94, 92, 230);
 const RED: Rgb = (255, 69, 58);
@@ -370,6 +368,7 @@ impl Side {
     pub(super) fn glass(
         &self,
         cards: &[(LauncherCard, UiRect)],
+        radius: f32,
         s: f32,
     ) -> Vec<(UiRect, f32, f32)> {
         let mut all = Vec::new();
@@ -381,8 +380,8 @@ impl Side {
                         (r, r.h * 0.5, 0.0)
                     }));
                 }
-                LauncherCard::Music => all.push((r, CARD_RADIUS * s, self.dye.now()[3])),
-                _ => all.push((r, CARD_RADIUS * s, 0.0)),
+                LauncherCard::Music => all.push((r, radius, self.dye.now()[3])),
+                _ => all.push((r, radius, 0.0)),
             }
         }
         all

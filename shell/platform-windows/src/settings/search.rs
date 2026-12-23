@@ -4,12 +4,14 @@
 //! hint, section, and choice labels across EN-US and PT-BR), ranked with [`shell_core::fuzzy_score`].
 
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
-use shell_core::{GlassParameter, IslandModule, fuzzy_score};
+use shell_core::{GlassParameter, IslandModule, ScreenCorner, fuzzy_score};
 
 use super::defaults_page::DefaultsControl;
 use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 use super::island_page::{IslandControl, IslandPopup, IslandSlider};
+use super::mission_control_page::{MissionControl, MissionPopup};
+use super::windows_page::{WindowsControl, WindowsPopup, WindowsSlider};
 use super::layout::{Control, Page, Popup, SliderId};
 
 /// Maximum number of results displayed inside the sidebar search list.
@@ -62,6 +64,12 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::GeneralRunAsAdmin),
         title: |t| t.general_run_as_admin,
         extras: &[|t| t.general_startup, |t| t.general_run_as_admin_hint],
+    },
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::GeneralTools),
+        title: |t| t.general_tool_control,
+        extras: &[|t| t.general_startup, |t| t.general_tool_control_hint],
     },
     IndexedItem {
         page: Page::General,
@@ -163,6 +171,42 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::DockEdgeLight)),
+        title: |t| t.dock_edge_light,
+        extras: &[
+            |t| t.dock,
+            |t| t.dock_edge,
+            |t| t.dock_edge_around,
+            |t| t.dock_edge_top_and_foot,
+            |t| t.dock_edge_off,
+        ],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockEdgeBrightness)),
+        title: |t| t.dock_edge_brightness,
+        extras: &[|t| t.dock, |t| t.dock_edge, |t| t.low_rim, |t| t.high_rim],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockEdgeWidth)),
+        title: |t| t.dock_edge_width,
+        extras: &[|t| t.dock, |t| t.dock_edge, |t| t.low_bevel, |t| t.high_bevel],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockEdgeCorners)),
+        title: |t| t.dock_edge_corners,
+        extras: &[|t| t.dock, |t| t.dock_edge, |t| t.dock_edge_square, |t| t.dock_edge_round],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ResetDockEdge),
+        title: |t| t.dock_edge_reset,
+        extras: &[|t| t.dock, |t| t.dock_edge, |t| t.reset, |t| t.dock_edge_reset_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::Popup(Popup::DockPosition)),
         title: |t| t.position,
         extras: &[|t| t.dock, |t| t.left, |t| t.bottom, |t| t.right],
@@ -229,6 +273,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::RestoreCustomIcons),
+        title: |t| t.custom_icons_row,
+        extras: &[|t| t.dock, |t| t.custom_icons_restore_all, |t| t.custom_icons_none],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::ToggleAnimations),
         title: |t| t.window_animations,
         extras: &[|t| t.windows, |t| t.window_animations_hint],
@@ -287,6 +337,19 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::ToggleLauncherIcon),
         title: |t| t.launcher_icon,
         extras: &[|t| t.launcher, |t| t.dock, |t| t.launcher_icon_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Popup(Popup::LauncherStyle)),
+        title: |t| t.launcher_style,
+        extras: &[
+            |t| t.launcher,
+            |t| t.launcher_style_classic,
+            |t| t.launcher_style_bar,
+            |t| t.launcher_style_sidebar,
+            |t| t.launcher_style_spotlight,
+            |t| t.launcher_style_tahoe,
+        ],
     },
     IndexedItem {
         page: Page::Launcher,
@@ -635,6 +698,24 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::EmojiKey)),
+        title: |t| t.defaults_emoji_key,
+        extras: &[|t| t.defaults, |t| t.defaults_emoji_section, |t| t.defaults_emoji_key_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::EmojiPack)),
+        title: |t| t.defaults_emoji_pack,
+        extras: &[|t| t.defaults, |t| t.defaults_emoji_section, |t| t.defaults_emoji_download],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::EmojiNoto)),
+        title: |t| t.defaults_emoji_noto,
+        extras: &[|t| t.defaults, |t| t.defaults_emoji_section, |t| t.defaults_emoji_noto_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
         control: Some(Control::Defaults(DefaultsControl::RestoreWindows)),
         title: |t| t.defaults_restore_windows,
         extras: &[
@@ -776,6 +857,118 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::Island(IslandControl::AllowNotices)),
         title: |t| t.island_allow,
         extras: &[|t| t.island, |t| t.island_allow_hint, |t| t.notifications],
+    },
+    // Desktop & Dock → Windows
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Windows(WindowsControl::CenterNew)),
+        title: |t| t.windows_center_new,
+        extras: &[|t| t.windows_new_section, |t| t.windows_center_new_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Windows(WindowsPopup::Size))),
+        title: |t| t.windows_size,
+        extras: &[|t| t.windows_new_section, |t| t.windows_size_app, |t| t.windows_size_mako],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::Windows(WindowsSlider::SizePercent))),
+        title: |t| t.windows_size_percent,
+        extras: &[|t| t.windows_new_section, |t| t.windows_size_mako],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Windows(WindowsControl::CenterMaximized)),
+        title: |t| t.windows_center_maximized,
+        extras: &[|t| t.windows_new_section, |t| t.windows_center_maximized_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Windows(WindowsControl::OneApp)),
+        title: |t| t.windows_one_app,
+        extras: &[|t| t.windows_new_section, |t| t.windows_one_app_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Windows(WindowsControl::OneAppDockOnly)),
+        title: |t| t.windows_one_app_dock,
+        extras: &[|t| t.windows_new_section, |t| t.windows_one_app_dock_hint, |t| t.dock],
+    },
+    // Desktop & Dock → Mission Control and Hot Corners
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Mission(MissionControl::GroupByApp)),
+        title: |t| t.mission_control_group,
+        extras: &[|t| t.mission_control, |t| t.mission_control_group_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Mission(MissionPopup::Keys))),
+        title: |t| t.mission_control_keys,
+        extras: &[
+            |t| t.mission_control,
+            |t| t.mission_control_keys_hint,
+            |t| t.hot_corner_app_windows,
+        ],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Mission(MissionControl::WinTab)),
+        title: |t| t.mission_control_win_tab,
+        extras: &[|t| t.mission_control, |t| t.mission_control_win_tab_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Mission(MissionPopup::Corner(ScreenCorner::TopLeft)))),
+        title: |t| t.hot_corner_top_left,
+        extras: &[
+            |t| t.hot_corners,
+            |t| t.mission_control,
+            |t| t.hot_corner_app_windows,
+            |t| t.hot_corner_desktop,
+            |t| t.hot_corner_notification_center,
+            |t| t.hot_corner_lock_screen,
+        ],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Mission(MissionPopup::Corner(ScreenCorner::TopRight)))),
+        title: |t| t.hot_corner_top_right,
+        extras: &[
+            |t| t.hot_corners,
+            |t| t.mission_control,
+            |t| t.hot_corner_app_windows,
+            |t| t.hot_corner_desktop,
+            |t| t.hot_corner_notification_center,
+            |t| t.hot_corner_lock_screen,
+        ],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Mission(MissionPopup::Corner(ScreenCorner::BottomLeft)))),
+        title: |t| t.hot_corner_bottom_left,
+        extras: &[
+            |t| t.hot_corners,
+            |t| t.mission_control,
+            |t| t.hot_corner_app_windows,
+            |t| t.hot_corner_desktop,
+            |t| t.hot_corner_notification_center,
+            |t| t.hot_corner_lock_screen,
+        ],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Mission(MissionPopup::Corner(ScreenCorner::BottomRight)))),
+        title: |t| t.hot_corner_bottom_right,
+        extras: &[
+            |t| t.hot_corners,
+            |t| t.mission_control,
+            |t| t.hot_corner_app_windows,
+            |t| t.hot_corner_desktop,
+            |t| t.hot_corner_notification_center,
+            |t| t.hot_corner_lock_screen,
+        ],
     },
 ];
 

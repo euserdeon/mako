@@ -108,6 +108,7 @@ flowchart TB
 | `shell/notes-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Notes (`NoteDoc`, rich blocks, undo/redo, `#tags`, `>>` links, Smart Folders, grouping, Markdown codec, Math Notes, vector drawing). |
 | `shell/notes-bin` | `#![forbid(unsafe_code)]` | `mako-notes.exe` single-instance native Mako Notes application (SQLite WAL + FTS5, SHA-256 attachments, 9-tool Markup, WaveIn/WaveOut audio, CNG BCrypt Locked Notes, `\\.\pipe\mako-notes-<user>`). |
 | `shell/sonari-bin` | `#![forbid(unsafe_code)]` | `mako-sonari.exe` entry point for Sonari, Mako's WebView2 web browser. |
+| `shell/ctl-bin` | `#![forbid(unsafe_code)]` | `mako-ctl.exe`: turns what is typed into a command of the closed list in `shell_ipc::control`, and prints the answer as JSON. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
 
 ## Rendering & Backdrop Pipelines
@@ -137,6 +138,7 @@ flowchart TB
 
 - **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
 - **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`
+- **Control pipe:** `\\.\pipe\mako-control-<sanitized_user>-<session>`, for `mako-ctl` only, and only while *Settings → General → Let tools control Mako* is on. The server is `platform-windows/src/control/`; [NOTES.md](../NOTES.md) has what guards it.
 
 | Direction | Message Type | Purpose |
 | --- | --- | --- |

@@ -593,6 +593,9 @@ struct LoaderInner {
     stop: bool,
     desired: Option<WallpaperRequest>,
     ready: Option<LoadedWallpaper>,
+    /// The last request that is over with: its picture is in `ready`, or was taken from there, or
+    /// it is the one there was already.
+    answered: Option<WallpaperRequest>,
 }
 
 struct WallpaperLoaderShared {
@@ -615,6 +618,7 @@ impl WallpaperLoader {
                 stop: false,
                 desired: None,
                 ready: None,
+                answered: None,
             }),
             cv: Condvar::new(),
             wake_capture,
@@ -640,6 +644,14 @@ impl WallpaperLoader {
 
     pub(crate) fn take_ready(&self) -> Option<LoadedWallpaper> {
         self.shared.inner.lock().ok()?.ready.take()
+    }
+
+    /// Whether the request made with `epoch` is over with. Its picture, if there is a new one, is
+    /// then there for `take_ready`.
+    fn answered(&self, epoch: u64) -> bool {
+        self.shared.inner.lock().is_ok_and(|inner| {
+            inner.answered.is_some_and(|request| request.epoch == epoch)
+        })
     }
 }
 
@@ -683,9 +695,13 @@ fn wallpaper_loader_loop(shared: &WallpaperLoaderShared) {
 
     loop {
         let req = {
-            let Ok(guard) = shared.inner.lock() else {
+            let Ok(mut guard) = shared.inner.lock() else {
                 break;
             };
+            if last_handled.is_some() && guard.answered != last_handled {
+                guard.answered = last_handled;
+                shared.wake_capture.signal();
+            }
             let Ok(guard) = shared
                 .cv
                 .wait_while(guard, |s| !s.stop && s.desired == last_handled)
@@ -826,6 +842,19 @@ pub(crate) fn exclusion_list(
     list
 }
 
+/// The longest the first picture behind a menu waits for the wallpaper to be there. A menu waits a
+/// little longer than that for the picture (`glass_menu::FIRST_BACKDROP`).
+const WALLPAPER_WAIT_MAX: Duration = Duration::from_millis(230);
+
+/// How much longer the first picture behind a menu waits for the wallpaper asked for at `asked`:
+/// drawn before it is there, the glass has the plain colour of the desktop behind it, or the
+/// wallpaper there was before, and turns into the right one under the user's eyes. `None` once it
+/// is there (`answered`), or has taken too long.
+fn wallpaper_wait(asked: Option<Instant>, answered: bool, now: Instant) -> Option<Duration> {
+    let waited = now.saturating_duration_since(asked?);
+    WALLPAPER_WAIT_MAX.checked_sub(waited).filter(|rest| !answered && !rest.is_zero())
+}
+
 /// Whether `wallpaper_tex` has finished loading for `bounds` and is safe to composite into a
 /// full-screen or work-area GPU snapshot (`CaptureSource::snapshot_rect`).
 const fn snapshot_wallpaper_ready(ready_for: Option<ScreenRect>, bounds: ScreenRect) -> bool {
@@ -851,6 +880,60 @@ fn keeps_last_feed(elapsed: Duration, settling: bool, pending: bool) -> bool {
     elapsed < FEED_LINGER_MAX && (settling || pending)
 }
 
+/// A change that is nowhere behind the glass, for which the visual was not built again.
+#[derive(Clone, Copy, Debug)]
+struct Elsewhere {
+    since: Instant,
+    looked: Instant,
+}
+
+impl Elsewhere {
+    /// Windows tells that an app is in front up to 144 ms before its window is: for this long what
+    /// is behind the glass is looked at again and again.
+    const UNSURE_FOR: Duration = Duration::from_millis(330);
+    const LOOKS_EVERY: Duration = Duration::from_millis(30);
+    /// How long after the change the visual is built again for it all the same, for whoever takes
+    /// a picture of the display (`CaptureSource::snapshot_rect`): when nothing moves any more.
+    const BUILT_AFTER: Duration = Duration::from_millis(1500);
+
+    /// When there is something to do about it next.
+    fn next(self) -> Instant {
+        if self.looked < self.since + Self::UNSURE_FOR {
+            self.looked + Self::LOOKS_EVERY
+        } else {
+            self.since + Self::BUILT_AFTER
+        }
+    }
+}
+
+/// Whether the glass over `crops` sees what the visual was built with (`built`: each window with its
+/// place, front to back) as the windows are `now`: the same ones, in the same order and places. The
+/// visual keeps a window where it was when it was built, so one that went from behind the glass is
+/// seen there still; one that is not shown any more is gone from it by itself.
+fn same_behind_glass(
+    built: &[(isize, ScreenRect)],
+    now: &[(isize, ScreenRect)],
+    crops: &[ScreenRect],
+) -> bool {
+    let behind = |place: ScreenRect| {
+        crops.iter().any(|crop| !intersection(place, *crop).is_empty())
+    };
+    let mut then = built.iter();
+    let there = now
+        .iter()
+        .filter(|(_, place)| behind(*place))
+        .all(|window| then.any(|built| built == window));
+    there
+        && built.iter().filter(|(_, place)| behind(*place)).all(|(raw, place)| {
+            now.iter().find(|(window, _)| window == raw).is_none_or(|(_, now)| now == place)
+        })
+}
+
+/// Whether changes that are nowhere behind the glass leave the capture alone.
+fn spares() -> bool {
+    !crate::trial::aside(crate::trial::Part::Spared)
+}
+
 /// How many times in a row the visual is built again because the windows came to be in another
 /// order meanwhile: windows that never come to rest must not hold the glass still for good.
 const MAX_CATCH_UPS: u32 = 3;
@@ -860,6 +943,68 @@ const MAX_CATCH_UPS: u32 = 3;
 fn has_windows_in_order(then: &[isize], now: &[isize]) -> bool {
     let mut then = then.iter();
     now.iter().all(|window| then.any(|built| built == window))
+}
+
+/// How long a glass back on the screen waits for a frame newer than itself, where one is to be
+/// expected: a few refreshes, as the capture follows the desktop closely again at once.
+const NEWER_FRAME_WAIT: Duration = Duration::from_millis(40);
+
+/// Whether the newest frame there is, come `age` ago while the capture took one each `pace` at
+/// most, is probably of something that has moved on since: a game or a video under which it rested,
+/// that is up to a second behind. Shown first, the glass would jump from that to what is there now.
+/// Where nothing moves the last frame is far older, and is what is there still.
+fn moved_on_since(age: Option<Duration>, pace: Option<Duration>) -> bool {
+    const RECENT: Duration = Duration::from_millis(25);
+    const LATE: Duration = Duration::from_millis(60);
+    age.is_some_and(|age| age > RECENT && age <= pace.unwrap_or_default() + LATE)
+}
+
+/// Whether the glass that came back at `asked`, if any waits for that, still waits for a newer
+/// frame than the one that came at `arrived`.
+fn awaits_newer(asked: Option<Instant>, arrived: Option<Instant>, now: Instant) -> bool {
+    asked.is_some_and(|asked| {
+        arrived.is_none_or(|arrived| arrived < asked)
+            && now.saturating_duration_since(asked) < NEWER_FRAME_WAIT
+    })
+}
+
+/// Of the windows `behind` the glass, those whose picture has to be right before it is shown: the
+/// apps, and whatever covers all of one of the `crops`. Something small that floats over the apps
+/// (a desktop pet, a tooltip), going up and down among them, holds nothing up.
+fn worth_waiting_for(
+    behind: &[(isize, ScreenRect)],
+    crops: &[ScreenRect],
+    floats: impl Fn(isize) -> bool,
+) -> Vec<isize> {
+    behind
+        .iter()
+        .filter(|(raw, place)| crops.iter().any(|crop| covers(*place, *crop)) || !floats(*raw))
+        .map(|(raw, _)| *raw)
+        .collect()
+}
+
+/// The longest a glass back on the screen waits for a visual with the windows now in front of it.
+const WOKEN_WAIT_MAX: Duration = Duration::from_millis(250);
+
+/// Whether a glass that came back on the screen still waits for the visual to have the windows
+/// now in front of it (`waiting`: since when it does), so as never to be shown another app's that
+/// was in front before: a game come to the front since it last showed, as `Alt+Tab` does. It
+/// waits no more once the visual is current, nor for a frame where the window in front hides all
+/// the rest (`early`, `Front`), nor past `WOKEN_WAIT_MAX`.
+fn still_waits(
+    waiting: &mut Option<Instant>,
+    visual_current: bool,
+    early: bool,
+    now: Instant,
+) -> bool {
+    let Some(since) = *waiting else {
+        return false;
+    };
+    if visual_current || early || now.saturating_duration_since(since) >= WOKEN_WAIT_MAX {
+        *waiting = None;
+        return false;
+    }
+    true
 }
 
 /// The part of the overlay's frame drawn into a crop at `region`: of the strips written
@@ -1458,6 +1603,7 @@ pub(crate) fn dwm_capture_loop(
     let mut active_wallpaper_epoch: u64 = 0;
     // Counts what was asked of the loader, which looks again at each new one.
     let mut wallpaper_asks: u64 = 0;
+    let mut wallpaper_asked_at: Option<Instant> = None;
     // The capture rested since it last looked at the wallpaper, and nobody told it of a new one.
     let mut rested = false;
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
@@ -1476,9 +1622,15 @@ pub(crate) fn dwm_capture_loop(
         let (deep, wake, shared) =
             (Arc::clone(&deep), Arc::clone(wake_event), Arc::clone(shared));
         move |what| {
-            shared.hear(what);
-            // A text cursor that goes on moves nothing behind the glass, as long as someone types.
-            if !matches!(what, WindowMove::Caret(_)) && deep.swap(false, Ordering::AcqRel) {
+            let behind_glass = shared.hear(what);
+            // A text cursor that goes on moves nothing behind the glass, as long as someone types,
+            // nor does a window that moves elsewhere.
+            let ends_rest = match what {
+                WindowMove::Caret(_) => false,
+                WindowMove::Moved(_) => behind_glass || !spares(),
+                WindowMove::DragStarted(_) | WindowMove::DragEnded(_) => true,
+            };
+            if ends_rest && deep.swap(false, Ordering::AcqRel) {
                 wake.signal();
             }
         }
@@ -1506,12 +1658,26 @@ pub(crate) fn dwm_capture_loop(
     // front some milliseconds before its window is (up to 144 were seen), so a visual built on that word
     // may have it behind still: it is then built again (`catch_up`), a few times in a row at most.
     let mut built_with: Vec<isize> = Vec::new();
+    // Those of the visual `last_desktop` is of, while the next one settles.
+    let mut whole_with: Vec<isize> = Vec::new();
     // The display it was built for.
     let mut built_for: Option<ScreenRect> = None;
     // The host went away before the visual was built at all.
     let mut left_unbuilt = false;
     let mut catch_up = false;
     let mut catch_ups: u32 = 0;
+    // The change nowhere behind the glass that the visual lacks, and whether it came to be behind it
+    // after all.
+    let mut elsewhere: Option<Elsewhere> = None;
+    let mut came_behind = false;
+    // The windows as the visual was built with them, with their places.
+    let mut built_places: Vec<(isize, ScreenRect)> = Vec::new();
+    // Since when each glass back on the screen waits for the visual (`still_waits`).
+    let mut waiting: [Option<Instant>; MAX_CAPTURE_CLIENTS] = [None; MAX_CAPTURE_CLIENTS];
+    // Since when each waits for a frame of what moves behind it (`moved_on_since`), and when the
+    // newest came.
+    let mut newer: [Option<Instant>; MAX_CAPTURE_CLIENTS] = [None; MAX_CAPTURE_CLIENTS];
+    let mut arrived_at: Option<Instant> = None;
     let mut front: Option<Front> = None;
     // The window-animation overlay's frames (`OverlayFeed`): the feed serial last drawn into the
     // crops, its texture opened here, the newest frame seen, the last frame kept over the crops
@@ -1531,6 +1697,14 @@ pub(crate) fn dwm_capture_loop(
                 DispatchMessageW(&msg);
             }
         }
+        if crate::trial::aside(crate::trial::Part::Capture)
+            && shared.state.lock().is_ok_and(|state| !state.stop && state.pending_snapshot.is_none())
+        {
+            (parked, wgc) = (None, None);
+            (last_desktop, held_desktop) = (None, None);
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
 
         let (
             stop,
@@ -1544,14 +1718,17 @@ pub(crate) fn dwm_capture_loop(
             feed,
             feed_serial,
             rests_unused,
+            expected_on,
             pending_snapshot,
             dragged,
             at_rest_at,
+            woken,
         ) = {
             let Ok(mut state) = shared.state.lock() else {
                 break;
             };
             state.take_at_rest(Instant::now());
+            let woken = state.take_woken();
             (
                 state.stop,
                 state.requests(),
@@ -1564,11 +1741,21 @@ pub(crate) fn dwm_capture_loop(
                 state.overlay_feed.clone(),
                 state.overlay_feed_serial,
                 state.rests_unused,
+                state.expected_on,
                 state.pending_snapshot.take(),
                 state.dragged,
                 state.at_rest_at,
+                woken,
             )
         };
+        let looked_at = Instant::now();
+        // A glass back on the screen kept no picture from before (`MenuShader::set_seen`): it is
+        // handed the newest at once, changed or not.
+        for (lane, woke) in lanes.iter_mut().zip(woken) {
+            if woke {
+                lane.look_again();
+            }
+        }
         if stop {
             if let Some(snap) = pending_snapshot {
                 snap.reply.complete(None);
@@ -1678,10 +1865,90 @@ pub(crate) fn dwm_capture_loop(
             // SAFETY: Commits the layer's new place to DWM.
             let _ = unsafe { dcomp_dev2.Commit() };
         }
+        // A glass back on the screen looks at once whether the picture there is has the windows now
+        // behind it, in their order. It is handed that one at once if so, though the visual is being
+        // built again meanwhile; if not, it waits for the visual that has them (`waiting`).
+        if woken.contains(&true) {
+            let crops: Vec<ScreenRect> = requests
+                .iter()
+                .zip(woken)
+                .filter_map(|(request, woke)| request.filter(|_| woke))
+                .map(|request| request.requested)
+                .collect();
+            let behind = window_query::shown_with_places(|raw, place| {
+                active_excluded.contains(&raw)
+                    || crops.iter().all(|crop| intersection(place, *crop).is_empty())
+            });
+            let now: Vec<isize> = behind.iter().map(|(raw, _)| *raw).collect();
+            let apps = worth_waiting_for(&behind, &crops, window_query::floats_over_apps);
+            // The last complete frame is of the visual before, until the new one settles.
+            let pictured = if settle_until.is_some() { &whole_with } else { &built_with };
+            let waits = wgc.is_some() && !has_windows_in_order(pictured, &apps);
+            if !has_windows_in_order(&built_with, &now) {
+                glass_trace(format_args!("a glass came back over a visual out of date"));
+                // Counted anew: these windows had no rebuild yet.
+                catch_ups = 0;
+                catch_up |= wgc.is_some() && following.is_none() && settle_until.is_none();
+            }
+            for (since, woke) in waiting.iter_mut().zip(woken) {
+                if woke {
+                    *since = waits.then(Instant::now);
+                }
+            }
+            if let Some(session) = &mut wgc {
+                let age = arrived_at.map(|at| at.elapsed());
+                let moved_on = moved_on_since(age, session.pace.interval());
+                for (since, woke) in newer.iter_mut().zip(woken) {
+                    if woke {
+                        *since = moved_on.then(Instant::now);
+                    }
+                }
+                // At once, not as this look ends: the newer frame comes that much sooner.
+                session.rest(Rest::Awake);
+            }
+        }
+        // Any window that opens, closes or comes forward asks for the visual to be built again, on
+        // every display, and that has DWM draw the whole display once more for each frame until it
+        // settles: the screen lost up to one frame in ten to it as an app opened. With the same
+        // windows in the same places behind the glass there is nothing to see of it.
+        let newly_asked = refresh_epoch != active_refresh_epoch;
+        let looks_again = elsewhere.is_some_and(|change| {
+            change.looked < change.since + Elsewhere::UNSURE_FOR && looked_at >= change.next()
+        });
+        if (newly_asked || looks_again)
+            && wgc.is_some()
+            && built_for.is_some()
+            && following.is_none()
+            && settle_until.is_none()
+            && !came_behind
+            && !woken.contains(&true)
+            && spares()
+        {
+            let crops: Vec<ScreenRect> =
+                requests.iter().flatten().map(|request| request.requested).collect();
+            let now = window_query::shown_with_places(|raw, _| active_excluded.contains(&raw));
+            if same_behind_glass(&built_places, &now, &crops) {
+                active_refresh_epoch = refresh_epoch;
+                let since = elsewhere
+                    .filter(|_| !newly_asked)
+                    .map_or(looked_at, |change| change.since);
+                elsewhere = Some(Elsewhere { since, looked: looked_at });
+                if newly_asked {
+                    glass_trace(format_args!("changed elsewhere: the visual is left as it is"));
+                }
+            } else {
+                came_behind = true;
+            }
+        }
+        let built_late = elsewhere.is_some_and(|change| {
+            looked_at >= change.since + Elsewhere::BUILT_AFTER
+        }) && feed.is_none();
         // While a window is followed the visual is not rebuilt, which would hold the glass still:
         // it is when the window goes back into it.
-        let refresh_asked = refresh_epoch != active_refresh_epoch;
-        let refresh_pending = (refresh_asked || catch_up) && following.is_none();
+        let refresh_asked = refresh_epoch != active_refresh_epoch || came_behind || built_late;
+        let refresh_pending = (refresh_asked || catch_up)
+            && following.is_none()
+            && !crate::trial::aside(crate::trial::Part::Rebuild);
 
         // Build complete exclusion list: 1x1 host + extra excluded (e.g. Dock input HWND) +
         // active clients (Dock + Menu) + transient (the window-animation overlay, fed instead) +
@@ -1702,11 +1969,13 @@ pub(crate) fn dwm_capture_loop(
             .and_then(|primary| output_for(adapter, primary.requested))
             .map(|(_, output)| output);
         rested |= rests_unused && output.is_none();
-        // At rest it keeps the wallpaper of the last display at hand, at first of the main one: a
-        // menu's glass would be empty for as long as a large picture takes.
+        // At rest it keeps at hand the wallpaper of the display the next menu is expected on, or of
+        // the last one, at first of the main one: a menu's glass would be empty for as long as a
+        // large picture takes.
         let wallpaper_of = output.as_ref().map(|output| output.bounds).or_else(|| {
             rests_unused.then(|| {
-                active_wallpaper_bounds
+                expected_on
+                    .or(active_wallpaper_bounds)
                     .unwrap_or_else(|| crate::dpi::primary_monitor_metrics().screen_rect)
             })
         });
@@ -1723,6 +1992,7 @@ pub(crate) fn dwm_capture_loop(
                 active_wallpaper_bounds = Some(bounds);
                 active_wallpaper_epoch = wallpaper_epoch;
                 wallpaper_asks += 1;
+                wallpaper_asked_at = Some(Instant::now());
                 wallpaper_loader.request(bounds, wallpaper_asks, debounce);
                 rested &= !looks_again;
             }
@@ -1830,8 +2100,9 @@ pub(crate) fn dwm_capture_loop(
                     }
                 }
                 // Before the build, so that a window that moves during it is noticed after.
-                let building_with =
-                    window_query::shown_front_to_back(|raw, _| desired_excluded.contains(&raw));
+                let building_places =
+                    window_query::shown_with_places(|raw, _| desired_excluded.contains(&raw));
+                let building_with = building_places.iter().map(|(raw, _)| *raw).collect();
                 // SAFETY: Valid thumbnail handle, excluded HWNDs, monitor bounds, dwFlags=1.
                 let hr = unsafe {
                     (api.update_shared_visual)(
@@ -1862,6 +2133,11 @@ pub(crate) fn dwm_capture_loop(
                     }
                     active_excluded = desired_excluded;
                     active_refresh_epoch = refresh_epoch;
+                    (elsewhere, came_behind) = (None, false);
+                    built_places = building_places;
+                    if settle_until.is_none() {
+                        whole_with = std::mem::take(&mut built_with);
+                    }
                     built_with = building_with;
                     catch_ups = if refresh_asked || !catch_up { 0 } else { catch_ups + 1 };
                     catch_up = false;
@@ -1937,6 +2213,12 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
+        // Looked at before the picture is taken: the one an answered request brought is then there.
+        let awaits_wallpaper = wallpaper_wait(
+            wallpaper_asked_at.filter(|_| rests_unused && requests.iter().any(Option::is_some)),
+            wallpaper_loader.answered(wallpaper_asks),
+            Instant::now(),
+        );
         // Upload any asynchronously decoded wallpaper texture into immutable VRAM (dropping RAM buffer).
         let mut wallpaper_changed = false;
         if let Some(loaded) = wallpaper_loader.take_ready()
@@ -1968,6 +2250,7 @@ pub(crate) fn dwm_capture_loop(
         if let Some(session) = &wgc {
             if frame_ready.swap(false, Ordering::AcqRel) {
                 while let Ok(frame) = session.pool.TryGetNextFrame() {
+                    arrived_at = Some(looked);
                     if let Some(prev) = parked.replace(frame) {
                         let _ = prev.Close();
                     }
@@ -2026,7 +2309,9 @@ pub(crate) fn dwm_capture_loop(
                 glass_trace(format_args!("visual out of date: the windows changed order"));
             }
         }
-        let rebuild_due = following.is_none() && (refresh_epoch != active_refresh_epoch || catch_up);
+        let rebuild_due = following.is_none()
+            && (refresh_epoch != active_refresh_epoch || catch_up || came_behind);
+        let visual_current = settle_until.is_none() && !rebuild_due;
         if settle_until.is_none() && !rebuild_due && front.take().is_some() {
             // The visual has it in the same place.
             // SAFETY: Commits the layer's end to DWM.
@@ -2057,6 +2342,14 @@ pub(crate) fn dwm_capture_loop(
                     || intersection(snap.rect, bounds) != snap.rect
                 {
                     return None;
+                }
+                // Nor over a visual that was spared a change right there (`elsewhere`).
+                if elsewhere.is_some() {
+                    let now =
+                        window_query::shown_with_places(|raw, _| active_excluded.contains(&raw));
+                    if !same_behind_glass(&built_places, &now, &[snap.rect]) {
+                        return None;
+                    }
                 }
                 let size = (snap.rect.width as u32, snap.rect.height as u32);
                 let crop = SharedCrop::new(&device, size, true).ok()?;
@@ -2146,7 +2439,11 @@ pub(crate) fn dwm_capture_loop(
                     continue;
                 };
                 clocks[slot].behind = true;
-                if !due[slot] {
+                if !due[slot]
+                    || (awaits_wallpaper.is_some() && lanes[slot].needs_seed(region))
+                    || awaits_newer(newer[slot], arrived_at, looked)
+                    || still_waits(&mut waiting[slot], visual_current, false, looked)
+                {
                     continue;
                 }
                 let overlay = layer.and_then(|(f, opened)| opened.layer(f, region.screen, bounds));
@@ -2200,7 +2497,11 @@ pub(crate) fn dwm_capture_loop(
                     || (early.is_some() && held_anew)
                     || lanes[slot].needs_seed(region);
                 let desktop = early.map_or(&cached.srv, |(_, srv)| srv);
-                if !(clocks[slot].behind && due[slot]) {
+                if !(clocks[slot].behind && due[slot])
+                    || (awaits_wallpaper.is_some() && lanes[slot].needs_seed(region))
+                    || awaits_newer(newer[slot], arrived_at, looked)
+                    || still_waits(&mut waiting[slot], visual_current, early.is_some(), looked)
+                {
                     continue;
                 }
                 let overlay =
@@ -2350,8 +2651,28 @@ pub(crate) fn dwm_capture_loop(
                     Some(window.hold.leaves_in(Instant::now()).unwrap_or(HELD_STILL_CHECK))
                 }
             });
+            // A glass waiting for the visual looks again as that settles, or at the latest.
+            let woken_wait = waiting.iter().flatten().map(|since| {
+                let cap = (*since + WOKEN_WAIT_MAX).saturating_duration_since(Instant::now());
+                settle_until.map_or(cap, |until| {
+                    cap.min(until.saturating_duration_since(Instant::now()))
+                })
+            });
+            // Once due, it waits for whatever holds it up, which wakes this as it ends.
+            let elsewhere_wait = elsewhere
+                .map(|change| change.next().saturating_duration_since(Instant::now()))
+                .filter(|rest| !rest.is_zero());
+            let newer_wait = newer
+                .iter()
+                .filter(|asked| awaits_newer(**asked, arrived_at, Instant::now()))
+                .flatten()
+                .map(|asked| (*asked + NEWER_FRAME_WAIT).saturating_duration_since(Instant::now()));
             let wait_ms = refresh_wait
                 .into_iter()
+                .chain(awaits_wallpaper)
+                .chain(elsewhere_wait)
+                .chain(newer_wait)
+                .chain(woken_wait)
                 .chain(rest_wait)
                 .chain(lifted_wait)
                 .chain(host_wait)
@@ -2380,6 +2701,134 @@ pub(crate) fn dwm_capture_loop(
     }
 }
 
+/// A capture of a display and nothing else, to see what taking it costs the screen: each frame is
+/// let go as it comes. `strips` are the parts of the display it takes, one under the other.
+#[cfg(test)]
+pub(crate) fn bare_capture(
+    bounds: ScreenRect,
+    strips: &[ScreenRect],
+    leave_out: &[isize],
+    every: Option<Duration>,
+    stop: &AtomicBool,
+) -> Result<u32, String> {
+    let _ro = RoGuard::new().map_err(|e| e.to_string())?;
+    let _dq = DispatcherGuard::new().map_err(|e| e.to_string())?;
+    let api = DwmPrivateApi::load()?;
+    let gpu = Gpu::alone(None).ok_or("no device")?;
+    let dxgi: IDXGIDevice = gpu.device().cast().map_err(|e| e.to_string())?;
+    // SAFETY: Wraps this thread's own device for the frame pool.
+    let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+        .and_then(|device| device.cast())
+        .map_err(|e| e.to_string())?;
+    let (compositor, device) = create_interop_compositor(&dxgi)?;
+    let host = create_host_window(&api, true)?;
+    let root = compositor.CreateContainerVisual().map_err(|e| e.to_string())?;
+    let mut kept = Vec::new();
+    let mut top = 0;
+    for strip in strips {
+        let (thumb, visual) = shared_visual(&api, host.0, dcomp_device_ptr(&compositor, &device))?;
+        let visual: Visual = visual.cast().map_err(|e| e.to_string())?;
+        let holder = compositor.CreateContainerVisual().map_err(|e| e.to_string())?;
+        (|| -> windows::core::Result<()> {
+            holder.SetSize(Vector2::new(strip.width as f32, strip.height as f32))?;
+            holder.SetOffset(Vector3::new(0.0, top as f32, 0.0))?;
+            holder.SetClip(&compositor.CreateInsetClip()?)?;
+            visual.SetSize(Vector2::new(bounds.width as f32, bounds.height as f32))?;
+            visual.SetOffset(Vector3::new(
+                (bounds.x - strip.x) as f32,
+                (bounds.y - strip.y) as f32,
+                0.0,
+            ))?;
+            holder.Children()?.InsertAtTop(&visual)?;
+            root.Children()?.InsertAtTop(&holder)
+        })()
+        .map_err(|e| format!("strip: {e}"))?;
+        top += strip.height;
+        kept.push((thumb, visual, holder));
+    }
+    let width = strips.iter().map(|strip| strip.width).max().unwrap_or(1);
+    root.SetSize(Vector2::new(width as f32, top as f32)).map_err(|e| e.to_string())?;
+    // SAFETY: The tree goes on this thread's own 1x1 window.
+    let target = unsafe {
+        compositor
+            .cast::<ICompositorDesktopInterop>()
+            .and_then(|interop| interop.CreateDesktopWindowTarget(host.0, true))
+            .map_err(|e| e.to_string())?
+    };
+    target.SetRoot(&root).map_err(|e| e.to_string())?;
+    let excluded: Vec<HWND> = std::iter::once(host.0)
+        .chain(leave_out.iter().map(|raw| HWND(*raw as *mut c_void)))
+        .collect();
+    for (thumb, ..) in &kept {
+        let mut source = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.right(),
+            bottom: bounds.bottom(),
+        };
+        let mut size = SIZE { cx: bounds.width, cy: bounds.height };
+        // SAFETY: As `dwm_capture_loop` builds its visual.
+        unsafe {
+            (api.update_shared_visual)(
+                thumb.0,
+                std::ptr::null(),
+                0,
+                excluded.as_ptr(),
+                excluded.len() as u32,
+                &raw mut source,
+                &raw mut size,
+                1,
+            )
+        }
+        .ok()
+        .map_err(|e| e.to_string())?;
+    }
+    // SAFETY: Commits the tree to DWM.
+    unsafe { device.Commit() }.map_err(|e| e.to_string())?;
+    let (pool, session) = (|| -> windows::core::Result<_> {
+        let item = GraphicsCaptureItem::CreateFromVisual(&root)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            POOL_FRAMES,
+            item.Size()?,
+        )?;
+        let session = pool.CreateCaptureSession(&item)?;
+        session.SetIsBorderRequired(false)?;
+        session.SetIsCursorCaptureEnabled(false)?;
+        if let Some(every) = every {
+            session.SetMinUpdateInterval(TimeSpan { duration: (every.as_nanos() / 100) as i64 })?;
+        }
+        session.StartCapture()?;
+        Ok((pool, session))
+    })()
+    .map_err(|e| format!("session: {e}"))?;
+    let mut frames = 0;
+    let mut msg = MSG::default();
+    let mut shown = Some(Instant::now());
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: Messages of this thread.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        while let Ok(frame) = pool.TryGetNextFrame() {
+            frames += 1;
+            let _ = frame.Close();
+        }
+        if frames > 1 && shown.is_some_and(|since| since.elapsed() > HOST_SHOWN_FOR) {
+            shown = None;
+            // SAFETY: Hides this thread's own 1x1 window, as the loop does.
+            let _ = unsafe { ShowWindow(host.0, SW_HIDE) };
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = session.Close();
+    let _ = pool.Close();
+    Ok(frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,6 +2849,60 @@ mod tests {
     };
 
     static BG_COLORREF: AtomicU32 = AtomicU32::new(0x00FF_B400); // Cyan #00B4FF
+
+    /// Back on the screen over a game, a glass is handed the game as it is now, not as it was up to
+    /// a second ago, when the capture resting under it last looked.
+    #[test]
+    fn a_glass_back_over_something_that_moves_waits_for_it_as_it_is_now() {
+        let ms = Duration::from_millis;
+        let unseen = Rest::Unseen.interval();
+        assert!(moved_on_since(Some(ms(700)), unseen), "a frame a second: the game moved on");
+        assert!(moved_on_since(Some(ms(1030)), unseen), "the next one is just due");
+        assert!(!moved_on_since(Some(ms(5000)), unseen), "nothing moved for long: nothing will");
+        assert!(!moved_on_since(Some(ms(10)), unseen), "as good as now");
+        assert!(!moved_on_since(None, unseen), "none came yet, and the first is handed over");
+        assert!(moved_on_since(Some(ms(50)), Rest::Awake.interval()));
+        assert!(!moved_on_since(Some(ms(300)), Rest::Awake.interval()), "still, for a moment");
+        let asked = Instant::now();
+        assert!(!awaits_newer(None, None, asked));
+        assert!(awaits_newer(Some(asked), asked.checked_sub(ms(700)), asked + ms(5)));
+        assert!(!awaits_newer(Some(asked), Some(asked + ms(9)), asked + ms(9)), "it came");
+        assert!(!awaits_newer(Some(asked), None, asked + NEWER_FRAME_WAIT), "never for long");
+    }
+
+    /// Back on the screen after a game came to the front, a glass is shown nothing of the app that
+    /// was in front before: it waits for the visual built with the game, or for a frame where the
+    /// game alone is behind it, and for no longer than `WOKEN_WAIT_MAX`.
+    #[test]
+    fn a_glass_back_on_the_screen_waits_for_the_windows_now_in_front() {
+        let now = Instant::now();
+        let mut waiting = None;
+        assert!(!still_waits(&mut waiting, false, false, now), "it never woke to wait");
+        waiting = Some(now);
+        assert!(still_waits(&mut waiting, false, false, now), "the visual is being built");
+        assert!(
+            still_waits(&mut waiting, false, false, now + WOKEN_WAIT_MAX / 2),
+            "still being built"
+        );
+        assert!(!still_waits(&mut waiting, true, false, now), "built");
+        assert!(waiting.is_none(), "and then it waits no more");
+        waiting = Some(now);
+        assert!(!still_waits(&mut waiting, false, true, now), "the game alone is behind it");
+        waiting = Some(now);
+        assert!(
+            !still_waits(&mut waiting, false, false, now + WOKEN_WAIT_MAX),
+            "never for longer"
+        );
+        // Something small floating over the apps came up meanwhile: nothing to wait for.
+        let crop = [ScreenRect::new(400, 300, 500, 200)];
+        let place = |w| ScreenRect::new(0, 0, w, 1080);
+        let behind = [(9, place(450)), (8, place(1920)), (7, place(450))];
+        assert_eq!(worth_waiting_for(&behind, &crop, |raw| raw != 7), [8, 7]);
+        // The visual had the other app in front; now the game is.
+        let (game, other, desktop) = (3, 2, 1);
+        assert!(!has_windows_in_order(&[other, desktop], &[game, other, desktop]));
+        assert!(has_windows_in_order(&[game, other, desktop], &[game, other, desktop]));
+    }
 
     #[test]
     fn a_crop_stops_following_the_desktop_once_nothing_moves_behind_it() {
@@ -2530,6 +3033,42 @@ mod tests {
         hold.take();
         assert!(!hold.leaving, "taken again before it was back in the visual");
         assert_eq!(hold.leaves_in(at(9000)), None);
+    }
+
+    #[test]
+    fn a_change_is_behind_the_glass_only_where_the_glass_is() {
+        let at = |x: i32, y: i32| ScreenRect::new(x, y, 100, 100);
+        let glass = [ScreenRect::new(0, 900, 1000, 100), ScreenRect::new(0, 0, 1000, 30)];
+        let (dock, middle, bar) = (at(50, 850), at(400, 400), at(300, 10));
+        let built = [(1, dock), (2, middle), (3, bar)];
+        let same = |now: &[(isize, ScreenRect)]| same_behind_glass(&built, now, &glass);
+        assert!(same(&built));
+        // Opened, moved, closed or brought forward where no glass is.
+        assert!(same(&[(4, middle), (1, dock), (2, at(500, 300)), (3, bar)]));
+        assert!(same(&[(2, middle), (1, dock), (3, bar)]));
+        assert!(same(&[(1, dock), (3, bar)]));
+        // One from behind it closed: the visual has it no more.
+        assert!(same(&[(2, middle), (3, bar)]));
+        // Opened behind it, or came there.
+        assert!(!same(&[(4, dock), (1, dock), (2, middle), (3, bar)]));
+        assert!(!same(&[(1, dock), (2, at(400, 850)), (3, bar)]));
+        // Left it, or moved along it: seen where it was.
+        assert!(!same(&[(1, middle), (2, middle), (3, bar)]));
+        assert!(!same(&[(1, at(60, 850)), (2, middle), (3, bar)]));
+        // Another order behind it.
+        assert!(!same_behind_glass(&[(1, dock), (5, dock)], &[(5, dock), (1, dock)], &glass));
+        assert!(same_behind_glass(&built, &[], &glass), "nothing shown");
+        assert!(!same_behind_glass(&[], &built, &glass), "never built");
+    }
+
+    #[test]
+    fn a_change_elsewhere_is_looked_at_again_for_a_while_and_then_built_once() {
+        let since = Instant::now();
+        let at = |ms: u64| since + Duration::from_millis(ms);
+        let next = |looked: u64| Elsewhere { since, looked: at(looked) }.next();
+        assert_eq!(next(0), at(30));
+        assert_eq!(next(300), at(330));
+        assert_eq!(next(330), at(1500), "sure by now");
     }
 
     #[test]
@@ -3984,9 +4523,13 @@ mod tests {
         let (reader, context) = DCompContext::create_hardware(None).unwrap();
         let source =
             crate::dock_capture::CaptureSource::for_menus(crate::dock_capture::menu_adapter(&ctx).unwrap()).unwrap();
-        pump(std::env::var("MAKO_WAIT_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(2000));
+        // With `MAKO_WAIT_MS=0` the menu is asked for as the capture starts, with nothing ready.
+        let ready = std::env::var("MAKO_WAIT_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(2000);
         for entry in crate::dpi::all_monitors_metrics().into_iter().filter(|entry| !entry.is_primary) {
             let display = entry.metrics.screen_rect;
+            // The pointer came over that display.
+            source.expect_on(display);
+            pump(ready);
             // Where no window but the desktop's shows.
             let bare = |x: i32, y: i32| {
                 // SAFETY: Plain reads.
@@ -4019,6 +4562,7 @@ mod tests {
             let (after, first) = first.unwrap();
             println!("menu: at x={}: first frame after {after:?}, {first:?}, and at last {last:?}", display.x);
             assert_eq!(first, last);
+            assert!(ready < 1000 || after < Duration::from_millis(80), "it was ready: {after:?}");
         }
     }
 
@@ -4249,6 +4793,23 @@ mod tests {
                 ((px >> 24) & 0xFF) as u8,
             )
         }
+    }
+
+    #[test]
+    fn the_first_picture_behind_a_menu_waits_for_the_wallpaper_and_not_for_long() {
+        let asked = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(wallpaper_wait(None, false, asked), None, "none was asked for");
+        assert_eq!(wallpaper_wait(Some(asked), true, asked), None, "it is there");
+        assert_eq!(wallpaper_wait(Some(asked), false, asked), Some(WALLPAPER_WAIT_MAX));
+        assert_eq!(
+            wallpaper_wait(Some(asked), false, asked + ms(30)),
+            Some(WALLPAPER_WAIT_MAX - ms(30))
+        );
+        assert_eq!(wallpaper_wait(Some(asked), false, asked + WALLPAPER_WAIT_MAX), None);
+        assert_eq!(wallpaper_wait(Some(asked), false, asked + ms(5000)), None, "never for long");
+        // Were the menu to give up first, it would be shown with nothing behind its glass.
+        assert!(crate::glass_menu::FIRST_BACKDROP > WALLPAPER_WAIT_MAX);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! month names come from [`crate::UiStrings`], shared with the top bar.
 
 use crate::Language;
-use crate::i18n::{catalog, en_us, pt_br};
+use crate::i18n::{catalog, de_de, en_us, es_es, fr_fr, it_it, pt_br};
 
 /// Alerts an event can have: `None`, or minutes before it starts.
 pub const ALERT_CHOICES: [Option<u32>; 7] = [
@@ -121,6 +121,10 @@ pub const fn calendar_strings(lang: Language) -> &'static CalendarStrings {
     match lang {
         Language::PtBr => &pt_br::CALENDAR,
         Language::EnUs => &en_us::CALENDAR,
+        Language::EsEs => &es_es::CALENDAR,
+        Language::FrFr => &fr_fr::CALENDAR,
+        Language::DeDe => &de_de::CALENDAR,
+        Language::ItIt => &it_it::CALENDAR,
     }
 }
 

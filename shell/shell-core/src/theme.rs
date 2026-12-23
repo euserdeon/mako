@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile};
+use crate::{AccentColor, Appearance, DockEdge, DockEdgeLight, DockPreferences, GlassMode, GlassProfile};
 
 /// Visual theme mode for the Dock glass capsule and chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -42,6 +42,8 @@ pub struct DockTheme {
     pub pill_padding_y: f32,
     /// How far from its edge of the screen it floats (`DockPreferences::edge_gap`).
     pub edge_gap: f32,
+    /// The light along the edge of its glass, and its corners (`DockPreferences::edge`).
+    pub edge: DockEdge,
     pub separator_width: f32,
     pub dot_radius: f32,
     /// Dots under the icons of running apps (`Settings -> Desktop & Dock`).
@@ -56,9 +58,11 @@ pub struct DockTheme {
     pub tooltip_bg_argb: u32,
     pub tooltip_border_argb: u32,
     pub tooltip_text_argb: u32,
-    pub dot_active_argb: u32,
-    pub dot_running_argb: u32,
-    pub separator_argb: u32,
+    /// How much light, `-1..=1`, the dot under a running app adds to the glass or, below zero,
+    /// takes from it: on macOS Tahoe's Dock as much whatever is behind, in every colour.
+    pub dot_light: f32,
+    /// As much for the line between two parts of the Dock.
+    pub separator_light: f32,
 }
 
 impl DockTheme {
@@ -85,8 +89,9 @@ impl DockTheme {
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
             edge_gap: DockPreferences::EDGE_GAP,
+            edge: DockEdge::default(),
             separator_width: 14.0,
-            dot_radius: 1.9,
+            dot_radius: 2.0,
             show_indicators: true,
             tint_rgba: [0.96, 0.98, 1.0, 0.16],
             pill_blur_radius: 2.2,
@@ -98,10 +103,8 @@ impl DockTheme {
             tooltip_bg_argb: 0xDC_F6F8FC,
             tooltip_border_argb: 0x60_FFFFFF,
             tooltip_text_argb: 0xFF_161A22,
-            // Crisp luminous white dot (with subtle dark backing shadow in renderer for any background).
-            dot_active_argb: 0xF5_FFFFFF,
-            dot_running_argb: 0xC8_E8F0FA,
-            separator_argb: 0x42_FFFFFF,
+            dot_light: -0.495,
+            separator_light: -0.228,
         }
     }
 
@@ -118,8 +121,9 @@ impl DockTheme {
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
             edge_gap: DockPreferences::EDGE_GAP,
+            edge: DockEdge::default(),
             separator_width: 14.0,
-            dot_radius: 1.9,
+            dot_radius: 2.0,
             show_indicators: true,
             tint_rgba: [0.09, 0.11, 0.15, 0.30],
             pill_blur_radius: 2.2,
@@ -131,10 +135,8 @@ impl DockTheme {
             tooltip_bg_argb: 0xE2_1A1E26,
             tooltip_border_argb: 0x48_FFFFFF,
             tooltip_text_argb: 0xFF_F2F5FA,
-            // Crisp luminous white dot (with subtle dark backing shadow in renderer for any background).
-            dot_active_argb: 0xF5_FFFFFF,
-            dot_running_argb: 0xC4_DCE6F4,
-            separator_argb: 0x42_FFFFFF,
+            dot_light: 0.475,
+            separator_light: 0.265,
         }
     }
 
@@ -169,6 +171,7 @@ impl DockTheme {
         self.accent = appearance.accent;
         self.show_indicators = appearance.dock.show_indicators;
         self.edge_gap = DockPreferences::clamp_edge_gap(appearance.dock.edge_gap);
+        self.edge = appearance.dock.edge.sanitize();
         self = self.with_glass(appearance.glass.sanitize());
         let chrome = Self::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light });
         self.tooltip_bg_argb = chrome.tooltip_bg_argb;
@@ -190,6 +193,7 @@ impl DockTheme {
         next.accent = self.accent;
         next.show_indicators = self.show_indicators;
         next.edge_gap = self.edge_gap;
+        next.edge = self.edge;
         next.tooltip_bg_argb = self.tooltip_bg_argb;
         next.tooltip_border_argb = self.tooltip_border_argb;
         next.tooltip_text_argb = self.tooltip_text_argb;
@@ -217,8 +221,9 @@ impl DockTheme {
             .unwrap_or_else(|| self.tint_ramp(nominal_blur, 3.0).max(nominal_blur))
     }
 
-    /// How far what is seen through the Dock's glass is blurred, at least: a Gaussian's deviation in
-    /// DIPs, as macOS 27's at the theme's own blur (1.6 pt, measured as its glass blurs a line).
+    /// How far what is seen through a sheet of this glass is blurred, at least: a Gaussian's
+    /// deviation in DIPs, as macOS 27's at the theme's own blur (1.6 pt, measured as its glass blurs
+    /// a line). The Dock's own is `dock_blur_dips`.
     pub fn soft_dips(&self) -> f32 {
         let nominal = if self.mode.is_dark() { 0.78 } else { 1.20 };
         1.76 * self.gpu_blur_dips() / nominal
@@ -231,14 +236,27 @@ impl DockTheme {
         own * 3.0 * (self.glass.shadow_strength - 1.0).max(0.0)
     }
 
-    /// How wide the Dock's bevel is, in DIPs: macOS's bends what is behind it in a band this narrow
+    /// The light on the Dock's edge, as its shaders take it (`dock_rim`): where it falls (0 along
+    /// the top and the foot, 1 all round, 2 nowhere), how bright, how wide (DIPs), and how much
+    /// light the glass setting gives any rim.
+    pub fn edge_light(&self) -> [f32; 4] {
+        let falls = match self.edge.light {
+            DockEdgeLight::TopAndFoot => 0.0,
+            DockEdgeLight::Around => 1.0,
+            DockEdgeLight::Off => 2.0,
+        };
+        [falls, self.edge.brightness, self.edge.width, self.glass.rim_light_intensity]
+    }
+
+    /// How wide the bevel of a sheet of this glass is, in DIPs (the Dock's own is `dock_lens`):
+    /// macOS 27's bends what is behind it in a band this narrow
     /// (six at the setting's default), and past that the setting widens it faster and faster.
     pub fn dock_bevel(&self) -> f32 {
         let asked = self.glass.bevel_width / 24.0;
         6.0 * asked * asked.max(1.0).powi(2)
     }
 
-    /// How far the Dock's bevel bends it at the very edge, in DIPs: the further the wider it is.
+    /// How far that bevel bends it at the very edge, in DIPs: the further the wider it is.
     pub fn dock_bend(&self) -> f32 {
         let wide = (self.glass.bevel_width / 24.0).max(1.0);
         16.0 * wide * self.glass.refraction_strength
@@ -254,7 +272,42 @@ impl DockTheme {
     /// How far the glass blurs what is behind it: a Gaussian's deviation, in DIPs. Next to none
     /// up to the default, then more and more to the end of the Blur slider.
     pub fn frost_dips(&self) -> f32 {
-        14.0 * (self.gpu_blur_dips() / 3.0).clamp(0.0, 1.0).powf(2.4)
+        Self::frost_at(self.gpu_blur_dips())
+    }
+
+    fn frost_at(blur: f32) -> f32 {
+        14.0 * (blur / 3.0).clamp(0.0, 1.0).powf(2.4)
+    }
+
+    /// How far the Dock's own glass blurs what is behind it, the same way: four points at the
+    /// setting's default, as measured on macOS Tahoe's Dock, and from there to clear glass at one
+    /// end of the slider and as frosted as any at the other.
+    pub fn dock_blur_dips(&self) -> f32 {
+        // Where on the scale of `frost_at` those four points are.
+        const TAHOE: f32 = 1.78;
+        let nominal = if self.mode.is_dark() { 0.78 } else { 1.20 };
+        let blur = self.gpu_blur_dips();
+        Self::frost_at(if blur <= nominal {
+            TAHOE * blur / nominal
+        } else {
+            TAHOE + (3.0 - TAHOE) * (blur - nominal) / (3.0 - nominal)
+        })
+    }
+
+    /// How much of the Dock (`0..=1`) shows that blur in place of the few taps that are enough for
+    /// a slight one: all of it at the default.
+    pub fn dock_frost(&self) -> f32 {
+        let t = ((self.dock_blur_dips() - 1.6) / 2.2).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The Dock's lens, in DIPs: how wide the round of its edge is, and how much further in the
+    /// very edge looks. Measured on macOS Tahoe's Dock, row by row, it is a quarter of a circle 20
+    /// points wide that looks 60 in; the glass settings start from there.
+    pub fn dock_lens(&self) -> [f32; 2] {
+        let asked = self.glass.bevel_width / 24.0;
+        let bends = self.glass.refraction_strength * (self.glass.ior - 1.0) / 0.52;
+        [20.0 * asked, 60.0 * asked.min(1.0) * asked.max(1.0).sqrt() * bends]
     }
 
     /// How much of the glass (`0..=1`) shows that blur in place of the few taps that are enough
@@ -369,6 +422,31 @@ mod tests {
         assert!(steps.windows(2).all(|pair| pair[1] > pair[0] * 1.4), "{steps:?}");
         assert!(at(1.6).frost() > 0.3 && at(3.0).frost() == 1.0);
         assert!(at(3.0).frost_dips() > 12.0);
+    }
+
+    /// The Dock is macOS Tahoe's as it comes, and every setting still moves it from there.
+    #[test]
+    fn the_docks_glass_starts_as_tahoes_and_follows_the_settings() {
+        for mode in [DockThemeMode::Light, DockThemeMode::Dark] {
+            let theme = DockTheme::from_mode(mode);
+            assert!((theme.dock_blur_dips() - 4.0).abs() < 0.02, "{}", theme.dock_blur_dips());
+            assert_eq!(theme.dock_frost(), 1.0);
+            let [wide, bend] = theme.dock_lens();
+            assert!((wide - 20.0).abs() < 0.01 && (bend - 60.0).abs() < 0.01, "{wide} {bend}");
+
+            let with = |glass: GlassProfile| theme.clone().with_glass(glass);
+            let own = GlassProfile::default();
+            let blurs: Vec<f32> = [0.0, 0.4, 1.2, 2.0, 3.0]
+                .map(|blur| with(GlassProfile { blur_radius: Some(blur), ..own }).dock_blur_dips())
+                .into();
+            assert!(blurs[0] == 0.0 && blurs[4] > 12.0, "{blurs:?}");
+            assert!(blurs.windows(2).all(|pair| pair[1] > pair[0]), "{blurs:?}");
+            let lens = |glass| with(glass).dock_lens();
+            assert!(lens(GlassProfile { bevel_width: 8.0, ..own })[0] < wide);
+            assert!(lens(GlassProfile { bevel_width: 36.0, ..own })[0] > wide);
+            assert!(lens(GlassProfile { refraction_strength: 0.5, ..own })[1] < bend);
+            assert!(lens(GlassProfile { refraction_strength: 1.5, ..own })[1] > bend);
+        }
     }
 
     #[test]

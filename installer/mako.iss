@@ -51,6 +51,7 @@ Source: "{#StageDir}\mako-activity.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-space.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-notes.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\shell-recovery.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion

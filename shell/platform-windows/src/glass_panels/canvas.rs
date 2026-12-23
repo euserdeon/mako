@@ -596,6 +596,16 @@ impl<'a> PanelCanvas<'a> {
         self.draw_mask(&panel_glyphs::mask(kind, side), side, cx, cy, rgb, alpha);
     }
 
+    /// As much of `rgb` as there is of each of `pixels`, `side` pixels square, centered on `cx`, `cy`.
+    pub(super) fn draw_ink(&mut self, pixels: &[u32], side: u32, (cx, cy): (f32, f32), rgb: (u8, u8, u8), alpha: f32) {
+        let x0 = (self.ox + cx - side as f32 * 0.5).round() as i32;
+        let y0 = (self.oy + cy - side as f32 * 0.5).round() as i32;
+        for (i, pixel) in pixels.iter().enumerate().filter(|(_, pixel)| **pixel >> 24 > 0) {
+            let (x, y) = ((i as u32 % side) as i32, (i as u32 / side) as i32);
+            self.plot(x0 + x, y0 + y, (pixel >> 24) as f32 / 255.0, rgb, alpha);
+        }
+    }
+
     /// One of the Cupertino icons, `size` pixels square, centered on `(cx, cy)`.
     pub(super) fn draw_symbol(&mut self, icon: char, cx: f32, cy: f32, size: f32, rgb: (u8, u8, u8), alpha: f32) {
         let side = size.round().max(6.0) as u32;

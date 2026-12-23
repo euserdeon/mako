@@ -1,29 +1,45 @@
 //! Ultra-lightweight, fail-safe `WH_KEYBOARD_LL` hook for Mako's Liquid Glass `Alt+Tab` Switcher.
 //!
 //! Safety invariants:
-//! - Only intercepts `Alt+Tab` / `Alt+Shift+Tab` when neither `Ctrl` nor `Win` is held (leaving
-//!   `Ctrl+Alt+Shift+F11` emergency exit, `Ctrl+Alt+Tab`, and `Win+Tab` untouched).
+//! - Intercepts every `Alt+Tab` and `Alt+Shift+Tab`, whatever else is held (leaving `Win+Tab` and the
+//!   `Ctrl+Alt+Shift+F11` emergency exit untouched). `Win` is right beside `Alt`, and `Ctrl` is held
+//!   down in games: left to Windows for either, `Alt+Tab` would bring up its own switcher.
 //! - Always passes `Alt` key-up through to the OS so modifier state can NEVER get stuck.
 //! - Self-heals if `Alt` is physically released out-of-band (e.g. UAC elevation screen).
 //! - Masks the held `Alt` when the switcher opens (an unassigned key, injected), so its release
 //!   is not a lone `Alt` tap: that opens the window menu, or Firefox's hidden menu bar, which
-//!   slides its page down and back up.
+//!   slides its page down and back up. Sent once the hook has answered, never from within it:
+//!   it only returns after every other keyboard hook of the system has seen it, and one of those
+//!   that is slow would make this one answer too late.
+//! - Numbers each opening ([`HookSession`]): what the switcher's thread still does about the one
+//!   before never lets go of the keyboard of the next.
 //! - Never blocks inside the hook callback — performs only atomic loads/stores and non-blocking
 //!   `PostMessageW`.
+//! - Lives on a thread of its own that does nothing else. Every key of the system waits for the
+//!   hook to answer, and the switcher's thread is often busy for a while: drawing a frame while a
+//!   game keeps the GPU busy, making its window. Windows also drops a hook that once answers too
+//!   late, and `Alt+Tab` would then be its own again; it is put back now and then all the same.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_H, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU,
-    VK_Q, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_H, VK_LEFT, VK_LMENU, VK_MENU,
+    VK_Q, VK_RETURN, VK_RIGHT, VK_RMENU, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use super::WM_SWITCHER_KEY;
@@ -43,7 +59,8 @@ pub(crate) fn masks_held_alt(action: SwitcherKeyAction) -> bool {
     )
 }
 
-/// Presses and releases `ALT_MASK_VK` (injected, so this hook passes it on).
+/// Presses and releases `ALT_MASK_VK` (injected, so this hook passes it on). It waits for the
+/// other keyboard hooks of the system: never from within a hook.
 fn inject_alt_mask() {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -56,7 +73,7 @@ fn inject_alt_mask() {
         },
     };
     let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-    // SAFETY: Two well-formed keyboard inputs; queued, never blocking the hook.
+    // SAFETY: Two well-formed keyboard inputs.
     let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
@@ -99,8 +116,6 @@ pub(crate) struct KeyHookInput {
     pub(crate) injected: bool,
     pub(crate) alt_down: bool,
     pub(crate) shift_down: bool,
-    pub(crate) ctrl_down: bool,
-    pub(crate) win_down: bool,
 }
 
 /// Pure decision returned by [`classify_switcher_key`].
@@ -137,8 +152,6 @@ pub(crate) fn classify_switcher_key(inp: KeyHookInput) -> HookDecision {
         if is_down
             && inp.vk == u32::from(VK_TAB.0)
             && inp.alt_down
-            && !inp.ctrl_down
-            && !inp.win_down
         {
             let action = if inp.shift_down {
                 SwitcherKeyAction::OpenReverse
@@ -220,16 +233,134 @@ pub(crate) fn classify_switcher_key(inp: KeyHookInput) -> HookDecision {
 }
 
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static SWITCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The opening the keys go to now.
+static SESSION: HookSession = HookSession::new();
 
-pub(crate) fn set_hook_active(active: bool) {
-    SWITCHER_ACTIVE.store(active, Ordering::Release);
+/// Which opening of the switcher has the keyboard, by number: 0 for none. The hook gives and takes
+/// it as the keys come. The switcher's thread is always a little behind the keys, and takes it only
+/// from the opening it means: letting go of `Alt` and pressing `Alt+Tab` again at once, it was still
+/// closing the first, and took the keyboard from the second, which then never heard `Alt` come up
+/// and stayed on the screen.
+pub(crate) struct HookSession {
+    now: AtomicU32,
+    last: AtomicU32,
 }
+
+impl HookSession {
+    const fn new() -> Self {
+        Self {
+            now: AtomicU32::new(0),
+            last: AtomicU32::new(0),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.now.load(Ordering::Acquire) != 0
+    }
+
+    /// Takes in what a key did (`next_active`): the number of the opening it was for.
+    fn key(&self, action: SwitcherKeyAction, next_active: bool) -> u32 {
+        let opens = masks_held_alt(action);
+        let session = if opens {
+            // Never 0, which is none.
+            (self.last.load(Ordering::Relaxed).wrapping_add(1)).max(1)
+        } else {
+            self.now.load(Ordering::Acquire)
+        };
+        if opens {
+            self.last.store(session, Ordering::Relaxed);
+        }
+        self.now.store(if next_active { session } else { 0 }, Ordering::Release);
+        session
+    }
+
+    /// Lets go of the keyboard for the opening `session`, if that one still has it.
+    fn release(&self, session: u32) {
+        if session != 0 {
+            let _ = self.now.compare_exchange(session, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        self.now.store(0, Ordering::Release);
+    }
+}
+
+/// The switcher's thread is done with the opening `session`: the keys are the apps' again, unless
+/// they have opened it once more meanwhile.
+pub(crate) fn release_keys(session: u32) {
+    SESSION.release(session);
+}
+
+/// Whether `Alt` is held down now.
+pub(crate) fn alt_is_held() -> bool {
+    key_is_down(VK_MENU.0)
+}
+
+/// Posted by the hook to its own thread, to mask the held `Alt`.
+const WM_MASK_ALT: u32 = WM_APP + 1;
+/// So is how late (ms, in `WPARAM`) a key came to the hook: every program that listens to the
+/// keyboard or the mouse is asked in turn, and one of them held it up, not the switcher.
+const WM_LATE_KEY: u32 = WM_APP + 3;
+/// What is late.
+const LATE_KEY: u32 = 60;
 
 #[inline]
 fn key_is_down(vk: u16) -> bool {
     // SAFETY: Read-only async key state query.
     (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+/// What goes with a key to the switcher's thread, in one `LPARAM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyStamp {
+    /// The opening it is for (`HookSession`).
+    pub(crate) session: u32,
+    /// When Windows had it, by its tick count.
+    pub(crate) pressed: u32,
+}
+
+impl KeyStamp {
+    fn to_lparam(self) -> isize {
+        (u64::from(self.pressed) << 32 | u64::from(self.session)) as isize
+    }
+
+    pub(crate) fn from_lparam(raw: isize) -> Self {
+        let raw = raw as u64;
+        Self { session: raw as u32, pressed: (raw >> 32) as u32 }
+    }
+
+    /// How long ago it was pressed (ms).
+    pub(crate) fn waited(self) -> u32 {
+        // SAFETY: Plain read.
+        let waited = unsafe { GetTickCount() }.wrapping_sub(self.pressed);
+        // Pressed after that: the two clocks are read at different steps.
+        if waited > u32::MAX / 2 { 0 } else { waited }
+    }
+}
+
+/// Takes in what the key did and hands it to the switcher's thread, with the opening it is for.
+fn hand_over(target: isize, action: SwitcherKeyAction, next_active: bool, pressed: u32) {
+    let session = SESSION.key(action, next_active);
+    let late = KeyStamp { session, pressed }.waited();
+    if late >= LATE_KEY {
+        tell_own_thread(WM_LATE_KEY, late as usize);
+    }
+    // SAFETY: Posts two numbers to a window that may be gone by now, which only fails.
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(target as *mut c_void)),
+            WM_SWITCHER_KEY,
+            WPARAM(action as usize),
+            LPARAM(KeyStamp { session, pressed }.to_lparam()),
+        )
+    };
+}
+
+/// From the hook, which is called on its own thread, for once it has answered.
+fn tell_own_thread(msg: u32, what: usize) {
+    // SAFETY: Posts a plain message to this same thread, whose loop takes it.
+    let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), msg, WPARAM(what), LPARAM(0)) };
 }
 
 unsafe extern "system" fn switcher_keyboard_proc(
@@ -242,7 +373,7 @@ unsafe extern "system" fn switcher_keyboard_proc(
         if target_raw != 0 {
             // SAFETY: Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT`.
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let active = SWITCHER_ACTIVE.load(Ordering::Acquire);
+            let active = SESSION.is_active();
             let msg = wparam.0 as u32;
             let injected = (kb.flags.0 & LLKHF_INJECTED_MASK) != 0;
             let alt_down = (kb.flags.0 & LLKHF_ALTDOWN_MASK) != 0 || key_is_down(VK_MENU.0);
@@ -257,8 +388,6 @@ unsafe extern "system" fn switcher_keyboard_proc(
                 injected,
                 alt_down,
                 shift_down: key_is_down(VK_SHIFT.0),
-                ctrl_down: key_is_down(VK_CONTROL.0),
-                win_down: key_is_down(VK_LWIN.0) || key_is_down(VK_RWIN.0),
             };
             match classify_switcher_key(inp) {
                 HookDecision::PassThrough => {}
@@ -266,36 +395,16 @@ unsafe extern "system" fn switcher_keyboard_proc(
                     action,
                     next_active,
                 } => {
-                    SWITCHER_ACTIVE.store(next_active, Ordering::Release);
+                    hand_over(target_raw, action, next_active, kb.time);
                     if masks_held_alt(action) {
-                        inject_alt_mask();
+                        tell_own_thread(WM_MASK_ALT, 0);
                     }
-                    let target = HWND(target_raw as *mut c_void);
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(target),
-                            WM_SWITCHER_KEY,
-                            WPARAM(action as usize),
-                            LPARAM(0),
-                        )
-                    };
                     return LRESULT(1);
                 }
                 HookDecision::PassAndNotify {
                     action,
                     next_active,
-                } => {
-                    SWITCHER_ACTIVE.store(next_active, Ordering::Release);
-                    let target = HWND(target_raw as *mut c_void);
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(target),
-                            WM_SWITCHER_KEY,
-                            WPARAM(action as usize),
-                            LPARAM(0),
-                        )
-                    };
-                }
+                } => hand_over(target_raw, action, next_active, kb.time),
             }
         }
     }
@@ -303,39 +412,122 @@ unsafe extern "system" fn switcher_keyboard_proc(
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
 }
 
-/// RAII guard for the low-level `Alt+Tab` keyboard hook.
-pub(crate) struct SwitcherKeyHook {
-    hook: HHOOK,
-}
+/// How often the hook is put back: Windows silently removes a low-level hook that once answered
+/// late (sleep and resume, a game that has every core), and tells nobody: until it is back,
+/// `Alt+Tab` is Windows' own.
+const RENEW_MS: u32 = 5_000;
 
-impl SwitcherKeyHook {
-    pub(crate) fn install(target_hwnd: HWND) -> Option<Self> {
-        let module = unsafe { GetModuleHandleW(None) }.ok()?;
-        SWITCHER_ACTIVE.store(false, Ordering::Release);
-        HOOK_TARGET_HWND.store(target_hwnd.0 as isize, Ordering::Release);
-        // SAFETY: Installed on a thread running a live Win32 message loop; unhooked in `Drop`.
-        let hook = unsafe {
+/// The hook itself, on the thread that answers it.
+struct Hook(HHOOK);
+
+impl Hook {
+    fn install() -> Option<Self> {
+        // SAFETY: Installed on a thread that pumps messages, and removed in `Drop` on it.
+        unsafe {
+            let module = GetModuleHandleW(None).ok()?;
             SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(switcher_keyboard_proc),
                 Some(module.into()),
                 0,
             )
+            .ok()
         }
-        .ok()?;
-        Some(Self { hook })
+        .map(Self)
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        // SAFETY: Balances `SetWindowsHookExW`, on the thread that installed it.
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// The low-level `Alt+Tab` keyboard hook, on a thread of its own (see the module's notes), until
+/// dropped. It hands the keys to `target_hwnd`'s thread with `WM_SWITCHER_KEY`.
+pub(crate) struct SwitcherKeyHook {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SwitcherKeyHook {
+    pub(crate) fn install(target_hwnd: HWND) -> Option<Self> {
+        SESSION.clear();
+        HOOK_TARGET_HWND.store(target_hwnd.0 as isize, Ordering::Release);
+        let (started, up) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("mako-switcher-keys".into())
+            .stack_size(256 * 1024)
+            .spawn(move || answer_keys(&started))
+            .ok();
+        let thread_id = thread
+            .as_ref()
+            .and_then(|_| up.recv().ok().flatten());
+        let Some(thread_id) = thread_id else {
+            HOOK_TARGET_HWND.store(0, Ordering::Release);
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
+            return None;
+        };
+        Some(Self {
+            thread_id,
+            thread,
+        })
     }
 }
 
 impl Drop for SwitcherKeyHook {
     fn drop(&mut self) {
-        SWITCHER_ACTIVE.store(false, Ordering::Release);
+        SESSION.clear();
         HOOK_TARGET_HWND.store(0, Ordering::Release);
-        if !self.hook.is_invalid() {
-            // SAFETY: Balances `SetWindowsHookExW`.
-            let _ = unsafe { UnhookWindowsHookEx(self.hook) };
+        // SAFETY: Ends the hook's own thread, which is in its message loop and takes the hook
+        // with it.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
+}
+
+/// The hook's thread: answers it, and nothing else, until `WM_QUIT`.
+fn answer_keys(started: &mpsc::Sender<Option<u32>>) {
+    let Some(mut hook) = Hook::install() else {
+        let _ = started.send(None);
+        return;
+    };
+    // SAFETY: This thread's own priority, and a timer gone with it. It works for a few
+    // microseconds a key, and each key of the system waits for that.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetTimer(None, 0, RENEW_MS, None);
+    }
+    // SAFETY: Reads this thread's id; its message queue exists from the timer on.
+    if started.send(Some(unsafe { GetCurrentThreadId() })).is_err() {
+        return;
+    }
+    let mut msg = MSG::default();
+    // SAFETY: This thread's own message loop.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        match msg.message {
+            WM_TIMER if !SESSION.is_active() => {
+                // The new one first, so that no key passes unseen in between.
+                if let Some(renewed) = Hook::install() {
+                    hook = renewed;
+                }
+            }
+            WM_MASK_ALT => inject_alt_mask(),
+            WM_LATE_KEY => crate::shell_diag(&format!(
+                "switcher: a key came {} ms late from Windows, before Mako had it",
+                msg.wParam.0
+            )),
+            _ => {}
+        }
+        // SAFETY: Dispatches this thread's own message.
+        unsafe { DispatchMessageW(&msg) };
+    }
+    drop(hook);
 }
 
 #[cfg(test)]
@@ -350,13 +542,11 @@ mod tests {
             injected: false,
             alt_down: alt,
             shift_down: false,
-            ctrl_down: false,
-            win_down: false,
         }
     }
 
     #[test]
-    fn alt_tab_opens_and_ctrl_or_win_combos_pass_through() {
+    fn alt_tab_opens_and_win_tab_passes_through() {
         assert_eq!(
             classify_switcher_key(key(VK_TAB.0, WM_SYSKEYDOWN, false, true)),
             HookDecision::Consume {
@@ -375,16 +565,52 @@ mod tests {
             }
         );
 
-        let mut ctrl_alt_tab = key(VK_TAB.0, WM_SYSKEYDOWN, false, true);
-        ctrl_alt_tab.ctrl_down = true;
+        // With no `Alt`, `Tab` is not the switcher's, `Win` held or not.
         assert_eq!(
-            classify_switcher_key(ctrl_alt_tab),
+            classify_switcher_key(key(VK_TAB.0, WM_KEYDOWN, false, false)),
             HookDecision::PassThrough
         );
+    }
 
-        let mut win_tab = key(VK_TAB.0, WM_SYSKEYDOWN, false, true);
-        win_tab.win_down = true;
-        assert_eq!(classify_switcher_key(win_tab), HookDecision::PassThrough);
+    /// `Alt` let go and `Alt+Tab` pressed again while the switcher's thread still closes the first:
+    /// what it does about that one leaves the second its keyboard, or `Alt` coming up would go
+    /// unheard and the switcher stay on the screen.
+    #[test]
+    fn a_key_goes_with_its_opening_and_when_it_was_pressed() {
+        for stamp in [
+            KeyStamp { session: 1, pressed: 0 },
+            KeyStamp { session: u32::MAX, pressed: u32::MAX },
+            KeyStamp { session: 7, pressed: 0x8000_0001 },
+        ] {
+            assert_eq!(KeyStamp::from_lparam(stamp.to_lparam()), stamp);
+        }
+        // SAFETY: Plain read.
+        let now = unsafe { GetTickCount() };
+        let ago = KeyStamp { session: 1, pressed: now.wrapping_sub(500) }.waited();
+        assert!((500..5000).contains(&ago), "{ago} ms");
+        assert_eq!(KeyStamp { session: 1, pressed: now.wrapping_add(10_000) }.waited(), 0);
+    }
+
+    #[test]
+    fn closing_one_opening_never_takes_the_keyboard_from_the_next() {
+        let keys = HookSession::new();
+        let first = keys.key(SwitcherKeyAction::OpenForward, true);
+        assert_eq!(keys.key(SwitcherKeyAction::Next, true), first);
+        assert_eq!(keys.key(SwitcherKeyAction::Commit, false), first);
+        assert!(!keys.is_active());
+        let second = keys.key(SwitcherKeyAction::OpenForward, true);
+        assert_ne!(first, second);
+        keys.release(first);
+        assert!(keys.is_active(), "the thread is only now done with the first");
+        assert_eq!(keys.key(SwitcherKeyAction::Commit, false), second, "and Alt up is heard");
+        // Closed by the mouse with Alt still held: the keys are the apps' again.
+        let third = keys.key(SwitcherKeyAction::OpenReverse, true);
+        keys.release(third);
+        assert!(!keys.is_active());
+        // Whatever the thread says of none, or after so many that the numbers start over.
+        keys.release(0);
+        keys.last.store(u32::MAX, Ordering::Relaxed);
+        assert_ne!(keys.key(SwitcherKeyAction::OpenForward, true), 0);
     }
 
     #[test]

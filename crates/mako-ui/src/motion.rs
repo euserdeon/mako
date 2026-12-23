@@ -23,6 +23,20 @@ impl MotionPreference {
     }
 }
 
+/// The curve through `(x1, y1)` and `(x2, y2)` that CSS and Core Animation time with, at `u`.
+pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, u: f32) -> f32 {
+    if u <= 0.0 || u >= 1.0 {
+        return u.clamp(0.0, 1.0);
+    }
+    let at = |a: f32, b: f32, t: f32| 3.0 * (1.0 - t).powi(2) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (low + high) * 0.5;
+        if at(x1, x2, mid) < u { low = mid } else { high = mid }
+    }
+    at(y1, y2, (low + high) * 0.5)
+}
+
 /// Parameters for a damped second-order spring (`zeta < 1.0` overshoots).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringSpec {

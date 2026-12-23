@@ -1,18 +1,20 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::i18n::SettingsStrings;
 use shell_core::{
-    AccentColor, AppExe, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
-    DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
-    LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherTab,
+    AccentColor, AppExe, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockEdge,
+    DockEdgeLight, DockHideMode, DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
+    LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherStyle, LauncherTab,
     MenuBarBackground, MenuBarEventMode, MenuBarHideMode, MenuBarShape, MenuBarStyle, MenuBarTone, SpotlightHotkey,
     TrayDisplayMode, WallpaperFit,
 };
 use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
-use super::defaults_page::{self, DefaultsControl};
+use super::defaults_page::{self, DefaultsControl, EmojiPack};
 use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
 use super::island_page::{self, IslandControl, IslandPopup, IslandSlider};
+use super::mission_control_page::{self, MissionControl, MissionPopup};
+use super::windows_page::{self, WindowsControl, WindowsPopup, WindowsSlider};
 use super::glyphs::SidebarGlyph;
 
 /// The panes Settings can show (shared with `shell-core` and `shell-ipc` for deep linking).
@@ -28,6 +30,11 @@ pub(super) enum SliderId {
     DockMagnification,
     DockEdgeGap,
     DockRevealDelay,
+    /// The light on the edge of the Dock's glass: how bright, and how wide its line.
+    DockEdgeBrightness,
+    DockEdgeWidth,
+    /// How round the Dock's corners are.
+    DockEdgeCorners,
     LauncherBlur,
     /// How long a hidden menu bar waits for the pointer at the top of the display.
     MenuBarRevealDelay,
@@ -39,6 +46,8 @@ pub(super) enum SliderId {
     Desktop(DesktopSlider),
     /// One of Settings → Island.
     Island(IslandSlider),
+    /// Desktop & Dock → Windows.
+    Windows(WindowsSlider),
 }
 
 /// The steps of `SliderId::DockRevealDelay`, in milliseconds (also one arrow key press).
@@ -61,12 +70,16 @@ impl SliderId {
             Self::DockMagnification => t.magnification,
             Self::DockEdgeGap => t.edge_gap,
             Self::DockRevealDelay => t.reveal_delay,
+            Self::DockEdgeBrightness => t.dock_edge_brightness,
+            Self::DockEdgeWidth => t.dock_edge_width,
+            Self::DockEdgeCorners => t.dock_edge_corners,
             Self::LauncherBlur => t.launcher_blur,
             Self::MenuBarRevealDelay => t.menu_bar_reveal_delay,
             Self::MenuBarOpacity => t.menu_bar_opacity,
             Self::MenuBarBlur => t.blur,
             Self::Desktop(slider) => slider.label(t),
             Self::Island(slider) => slider.label(t),
+            Self::Windows(slider) => slider.label(t),
         }
     }
 
@@ -76,6 +89,10 @@ impl SliderId {
         match self {
             // Only a Dock that hides comes back from its edge.
             Self::DockRevealDelay => appearance.dock.hide_mode != DockHideMode::Never,
+            // An edge with no light has none to set.
+            Self::DockEdgeBrightness | Self::DockEdgeWidth => {
+                appearance.dock.edge.light != DockEdgeLight::Off
+            }
             // Moved, it is the one that counts again.
             Self::LauncherBlur => !appearance.launcher.blur_dynamic,
             Self::MenuBarRevealDelay => {
@@ -85,6 +102,7 @@ impl SliderId {
             Self::MenuBarOpacity | Self::MenuBarBlur => bar_has_background(appearance),
             Self::Desktop(_) => appearance.desktop.enabled,
             Self::Island(_) => appearance.island.enabled,
+            Self::Windows(slider) => slider.matters(&appearance.windows),
             _ => true,
         }
     }
@@ -105,6 +123,11 @@ impl SliderId {
                     / (DockPreferences::MAX_MAGNIFICATION - DockPreferences::MIN_MAGNIFICATION)
             }
             Self::DockEdgeGap => dock.edge_gap / DockPreferences::MAX_EDGE_GAP,
+            Self::DockEdgeBrightness => dock.edge.brightness / DockEdge::MAX_BRIGHTNESS,
+            Self::DockEdgeWidth => {
+                (dock.edge.width - DockEdge::MIN_WIDTH) / (DockEdge::MAX_WIDTH - DockEdge::MIN_WIDTH)
+            }
+            Self::DockEdgeCorners => dock.edge.corner,
             Self::DockRevealDelay => {
                 dock.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
             }
@@ -116,6 +139,7 @@ impl SliderId {
             Self::MenuBarBlur => appearance.menu_bar.look.blur(),
             Self::Desktop(slider) => slider.fraction(&appearance.desktop),
             Self::Island(slider) => slider.fraction(&appearance.island),
+            Self::Windows(slider) => slider.fraction(&appearance.windows),
         }
         .clamp(0.0, 1.0)
     }
@@ -127,6 +151,7 @@ impl SliderId {
             Self::Glass(parameter) => parameter.set_fraction(&mut appearance.glass, fraction),
             Self::Desktop(slider) => slider.set_fraction(&mut appearance.desktop, fraction),
             Self::Island(slider) => slider.set_fraction(&mut appearance.island, fraction),
+            Self::Windows(slider) => slider.set_fraction(&mut appearance.windows, fraction),
             // Whole points, as the macOS slider steps.
             Self::DockSize => {
                 dock.icon_size = (DockPreferences::MIN_ICON_SIZE
@@ -143,6 +168,15 @@ impl SliderId {
                 dock.edge_gap = (fraction * DockPreferences::MAX_EDGE_GAP).round();
             }
             Self::DockRevealDelay => dock.reveal_delay_ms = reveal_delay_at(fraction),
+            Self::DockEdgeBrightness => {
+                dock.edge.brightness = (fraction * DockEdge::MAX_BRIGHTNESS * 100.0).round() / 100.0;
+            }
+            // In tenths of a point.
+            Self::DockEdgeWidth => {
+                let range = DockEdge::MAX_WIDTH - DockEdge::MIN_WIDTH;
+                dock.edge.width = ((DockEdge::MIN_WIDTH + fraction * range) * 10.0).round() / 10.0;
+            }
+            Self::DockEdgeCorners => dock.edge.corner = (fraction * 100.0).round() / 100.0,
             Self::MenuBarRevealDelay => {
                 appearance.menu_bar.reveal_delay_ms = reveal_delay_at(fraction);
             }
@@ -169,11 +203,15 @@ impl SliderId {
             Self::DockSize => (t.small, t.large),
             Self::DockMagnification => (t.off, t.large),
             Self::DockEdgeGap => (t.near, t.far),
+            Self::DockEdgeBrightness => (t.low_rim, t.high_rim),
+            Self::DockEdgeWidth => (t.low_bevel, t.high_bevel),
+            Self::DockEdgeCorners => (t.dock_edge_square, t.dock_edge_round),
             Self::DockRevealDelay | Self::MenuBarRevealDelay => (t.instant, "1 s"),
             Self::LauncherBlur | Self::MenuBarBlur => (t.low_blur, t.high_blur),
             Self::MenuBarOpacity => (t.menu_bar_low_opacity, t.menu_bar_high_opacity),
             Self::Desktop(slider) => slider.captions(t),
             Self::Island(slider) => slider.captions(t),
+            Self::Windows(slider) => slider.captions(t),
         }
     }
 
@@ -192,6 +230,9 @@ impl SliderId {
             Self::DockMagnification if !appearance.dock.magnifies() => t.off.to_string(),
             Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
             Self::DockEdgeGap => format!("{:.0} pt", appearance.dock.edge_gap),
+            Self::DockEdgeBrightness => format!("{:.0}%", appearance.dock.edge.brightness * 100.0),
+            Self::DockEdgeWidth => format!("{:.1} pt", appearance.dock.edge.width),
+            Self::DockEdgeCorners => format!("{:.0}%", appearance.dock.edge.corner * 100.0),
             Self::DockRevealDelay => reveal_delay_text(appearance.dock.reveal_delay_ms, t),
             Self::MenuBarRevealDelay => reveal_delay_text(appearance.menu_bar.reveal_delay_ms, t),
             Self::LauncherBlur if appearance.launcher.blur_dynamic => {
@@ -203,6 +244,7 @@ impl SliderId {
             }
             Self::Desktop(slider) => slider.value_text(&appearance.desktop),
             Self::Island(slider) => slider.value_text(&appearance.island),
+            Self::Windows(slider) => slider.value_text(&appearance.windows),
         }
     }
 }
@@ -243,6 +285,7 @@ pub(super) enum Popup {
     DockHide,
     DockDisplays,
     DockApps,
+    DockEdgeLight,
     MenuBarHide,
     MenuBarDisplays,
     MenuBarStyle,
@@ -257,6 +300,7 @@ pub(super) enum Popup {
     SpotlightShortcut,
     WallpaperFit,
     Language,
+    LauncherStyle,
     LauncherSize,
     /// What one of the launcher's tab places holds, by its number from 0.
     LauncherTab(u8),
@@ -266,6 +310,10 @@ pub(super) enum Popup {
     Desktop(DesktopPopup),
     /// One of Settings → Island.
     Island(IslandPopup),
+    /// Desktop & Dock → Mission Control's keys, or what a hot corner does.
+    Mission(MissionPopup),
+    /// Desktop & Dock → Windows: the size of new windows.
+    Windows(WindowsPopup),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -315,6 +363,10 @@ pub(super) enum Control {
     DockDisplays(DockDisplays),
     /// `Show apps from`: what each display's Dock lists.
     DockApps(DockAppsScope),
+    /// `Light along the edge`: where light falls on the edge of the Dock's glass.
+    DockEdgeLight(DockEdgeLight),
+    /// The edge of the Dock's glass as it came.
+    ResetDockEdge,
     /// Menu Bar → `Show menu bar`.
     MenuBarShow,
     /// Menu Bar → `Automatically hide the menu bar`.
@@ -352,6 +404,7 @@ pub(super) enum Control {
     /// General → `Replace Windows taskbar`.
     GeneralReplaceTaskbar,
     GeneralRunAsAdmin,
+    GeneralTools,
     /// General → `Export…` glass & settings profile.
     GeneralExportProfile,
     /// General → `Import…` glass & settings profile.
@@ -381,6 +434,7 @@ pub(super) enum Control {
     /// Launcher: its icon in the Dock.
     ToggleLauncherIcon,
     /// Launcher → how large it opens.
+    LauncherStyle(LauncherStyle),
     LauncherSize(LauncherSize),
     /// Launcher → `Dynamic blur`.
     ToggleLauncherBlur,
@@ -400,12 +454,18 @@ pub(super) enum Control {
     LauncherCard(u8, Option<LauncherCard>),
     /// Launcher → back to how it came.
     ResetLauncher,
+    /// Desktop & Dock → `Custom app icons` → every app gets its own icon back.
+    RestoreCustomIcons,
     /// Settings → Desktop.
     Desktop(DesktopControl),
     /// Settings → Default Apps.
     Defaults(DefaultsControl),
     /// Settings → Island.
     Island(IslandControl),
+    /// Desktop & Dock → Mission Control and Hot Corners.
+    Mission(MissionControl),
+    /// Desktop & Dock → Windows.
+    Windows(WindowsControl),
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -417,6 +477,8 @@ pub(super) struct GeneralState {
     pub autostart: bool,
     pub replace_taskbar: bool,
     pub run_as_admin: bool,
+    /// `mako-ctl` is answered.
+    pub tool_control: bool,
     /// Whether this account can be an administrator's at all.
     pub may_be_admin: bool,
     pub recovery_ready: bool,
@@ -430,10 +492,13 @@ pub(super) struct GeneralState {
     pub finder_available: bool,
     /// Whether `mako-activity.exe` exists next to this executable.
     pub activity_available: bool,
+    /// Google's emojis on this PC.
+    pub emoji_pack: EmojiPack,
 }
 
 impl Control {
     /// A switch's state, `(on, dimmed)`: `None` for controls that are not switches.
+    #[cfg(test)]
     pub fn toggle_state(self, appearance: &Appearance) -> Option<(bool, bool)> {
         self.toggle_state_with(appearance, GeneralState::default())
     }
@@ -452,6 +517,7 @@ impl Control {
             Self::GeneralAutostart => (general.autostart, false),
             Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
             Self::GeneralRunAsAdmin => (general.run_as_admin, !general.may_be_admin),
+            Self::GeneralTools => (general.tool_control, false),
             Self::ToggleAnimations => (anims.enabled, false),
             Self::ToggleReduceMotion => (appearance.reduce_motion, false),
             Self::MenuBarShow => (bar.enabled, false),
@@ -475,15 +541,15 @@ impl Control {
             Self::ToggleLauncherIcon => (dock.launcher_icon, false),
             Self::ToggleLauncherBlur => (launcher.blur_dynamic, false),
             Self::ToggleLauncherAround => (launcher.blur_around, false),
-            Self::ToggleLauncherPower => (launcher.show_power, false),
+            Self::ToggleLauncherPower => (launcher.show_power, launcher.style.floats()),
             // Both are on the first tab, when it is there.
             Self::ToggleLauncherMostUsed => {
-                (launcher.show_most_used, !launcher.has_tab(LauncherTab::Home))
+                (launcher.show_most_used, launcher.style.floats() || !launcher.has_tab(LauncherTab::Home))
             }
             Self::ToggleLauncherRecentFiles => {
-                (launcher.show_recent_files, !launcher.has_tab(LauncherTab::Home))
+                (launcher.show_recent_files, launcher.style.floats() || !launcher.has_tab(LauncherTab::Home))
             }
-            Self::ToggleLauncherColumn => (launcher.show_column, false),
+            Self::ToggleLauncherColumn => (launcher.show_column, launcher.style.floats()),
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
             Self::ToggleWindowButtons => (appearance.window_buttons.on_the_left, false),
             Self::WindowButtonsIn(app) => (
@@ -500,6 +566,8 @@ impl Control {
                 return control.toggle_state(&appearance.defaults, general);
             }
             Self::Island(control) => return control.toggle_state(&appearance.island),
+            Self::Mission(control) => return control.toggle_state(&appearance.mission_control),
+            Self::Windows(control) => return control.toggle_state(&appearance.windows),
             _ => return None,
         })
     }
@@ -516,6 +584,7 @@ impl Control {
             Self::DockHide(mode) => appearance.dock.hide_mode == mode,
             Self::DockDisplays(displays) => appearance.dock.displays == displays,
             Self::DockApps(scope) => appearance.dock.apps_scope == scope,
+            Self::DockEdgeLight(light) => appearance.dock.edge.light == light,
             Self::MenuBarHide(mode) => bar.hide_mode() == mode,
             Self::MenuBarDisplays(all) => bar.multi_monitor == all,
             Self::MenuBarStyle(style) => bar.look.style == style,
@@ -530,11 +599,14 @@ impl Control {
             Self::SpotlightShortcut(hotkey) => bar.spotlight_hotkey == hotkey,
             Self::WallpaperFit(fit) => general.wallpaper_fit == fit,
             Self::Language(language) => bar.language == language,
+            Self::LauncherStyle(style) => appearance.launcher.style == style,
             Self::LauncherSize(size) => appearance.launcher.size == size,
             Self::LauncherTab(at, tab) => appearance.launcher.tabs[usize::from(at)] == tab,
             Self::LauncherCard(at, card) => appearance.launcher.cards[usize::from(at)] == card,
             Self::Desktop(control) => control.is_chosen(&appearance.desktop),
             Self::Island(control) => control.is_chosen(&appearance.island),
+            Self::Mission(control) => control.is_chosen(&appearance.mission_control),
+            Self::Windows(control) => control.is_chosen(&appearance.windows),
             _ => false,
         }
     }
@@ -562,6 +634,7 @@ pub(super) enum CardKind {
     Material,
     Motion,
     Dock,
+    DockEdge,
     Windows,
     WindowButtons,
     SystemOverlays,
@@ -584,12 +657,16 @@ pub(super) enum CardKind {
     DefaultsFileManager,
     DefaultsActivity,
     DefaultsShell,
+    DefaultsEmoji,
     DefaultsRecovery,
     Island,
     IslandLook,
     IslandShows,
     IslandLyrics,
     IslandMore,
+    MissionControl,
+    HotCorners,
+    NewWindows,
 }
 
 #[derive(Clone)]
@@ -661,6 +738,8 @@ impl PopupRow {
             || match self.id {
                 // Genie / Scale only matters while window animations are on.
                 Popup::Minimize => !appearance.animations.enabled,
+                // In the middle of the display it has a size of its own, and nothing beside it.
+                Popup::LauncherSize => appearance.launcher.style.floats(),
                 // Which apps each Dock shows only matters with a Dock on every display.
                 Popup::DockApps => appearance.dock.displays == DockDisplays::Main,
                 // The bar's own options only matter while it shows.
@@ -677,10 +756,14 @@ impl PopupRow {
                 | Popup::MenuBarNextEvent => !appearance.menu_bar.enabled,
                 // Spotlight shortcut choice only applies while the shortcut is enabled.
                 Popup::SpotlightShortcut => !appearance.menu_bar.search_hotkey_enabled,
-                // Its cards only show in a column.
-                Popup::LauncherCard(_) => !appearance.launcher.show_column,
+                // Its cards only show in a column, which it does not have by itself.
+                Popup::LauncherCard(_) => {
+                    !appearance.launcher.show_column || appearance.launcher.style.floats()
+                }
                 Popup::Desktop(list) => !list.matters(&appearance.desktop),
                 Popup::Island(_) => !appearance.island.enabled,
+                // The size of new windows only matters while they are centered.
+                Popup::Windows(_) => !appearance.windows.center_new,
                 _ => false,
             }
     }
@@ -700,12 +783,16 @@ pub(super) struct ColorRow {
     pub swatches: Vec<(Control, RectF)>,
 }
 
-/// Dynamic subtitle source for Wallpaper `ActionRow`s (resolved at draw time from live paths).
+/// What an `ActionRow` says under its name when that changes (resolved at draw time).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DynamicSubtitle {
     Current,
     Light,
     Dark,
+    /// The apps given an icon of their own in the Dock.
+    CustomIcons,
+    /// How the download of Google's emojis goes; the row's button follows it too.
+    EmojiPack,
 }
 
 /// A row with a label, optional subtitle, and one or more push buttons aligned on its right.
@@ -1351,10 +1438,79 @@ impl Layout {
             ] {
                 add_toggle(control, label, subtitle, &mut y);
             }
+            // The icons given to apps with Dock → Change Icon…: which, and all back at once.
+            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            let button_w = 128.0;
+            actions.push(ActionRow {
+                label: t.custom_icons_row,
+                subtitle: t.custom_icons_none,
+                dynamic_sub: Some(DynamicSubtitle::CustomIcons),
+                rect: RectF::new(inner_x, y, inner_w, height),
+                buttons: vec![(
+                    Control::RestoreCustomIcons,
+                    t.custom_icons_restore_all,
+                    RectF::new(
+                        inner_x + inner_w - button_w,
+                        y + (height - 26.0) * 0.5,
+                        button_w,
+                        26.0,
+                    ),
+                )],
+                divider: true,
+            });
+            y += height;
             y += 6.0;
             cards.push((
                 CardKind::Dock,
                 RectF::new(content_x, dock_top, card_w, y - dock_top),
+            ));
+
+            // Not on macOS: the edge of the Dock's glass, which comes as Tahoe's.
+            y += 16.0;
+            sections.push((t.dock_edge, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let edge_top = y;
+            let (row, bottom) = popup_row(
+                Popup::DockEdgeLight,
+                t.dock_edge_light,
+                &DockEdgeLight::ALL.map(|light| (Control::DockEdgeLight(light), light.label(t))),
+                inner_x,
+                y,
+                inner_w,
+                true,
+                false,
+            );
+            popups.push(row);
+            y = bottom;
+            for id in [
+                SliderId::DockEdgeBrightness,
+                SliderId::DockEdgeWidth,
+                SliderId::DockEdgeCorners,
+            ] {
+                sliders.push(SliderRow {
+                    id,
+                    rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                    divider: true,
+                });
+                y += SLIDER_ROW_HEIGHT;
+            }
+            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            actions.push(ActionRow {
+                label: t.dock_edge_reset,
+                subtitle: t.dock_edge_reset_hint,
+                dynamic_sub: None,
+                rect: RectF::new(inner_x, y, inner_w, height),
+                buttons: vec![(
+                    Control::ResetDockEdge,
+                    t.reset,
+                    RectF::new(inner_x + inner_w - 92.0, y + (height - 26.0) * 0.5, 92.0, 26.0),
+                )],
+                divider: true,
+            });
+            y += height;
+            cards.push((
+                CardKind::DockEdge,
+                RectF::new(content_x, edge_top, card_w, y - edge_top),
             ));
 
             y += 16.0;
@@ -1368,6 +1524,16 @@ impl Layout {
                     t.window_animations_hint,
                 ),
                 (Control::ToggleTopScale, t.top_scale, t.top_scale_hint),
+                (
+                    Control::Windows(WindowsControl::OneApp),
+                    t.windows_one_app,
+                    t.windows_one_app_hint,
+                ),
+                (
+                    Control::Windows(WindowsControl::OneAppDockOnly),
+                    t.windows_one_app_dock,
+                    t.windows_one_app_dock_hint,
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -1387,6 +1553,20 @@ impl Layout {
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
             ));
+            // Where an app's new window opens.
+            y = lay_out_parts(
+                Vec::from(windows_page::parts(t)),
+                y + 16.0,
+                (content_x, card_w, inner_x, inner_w),
+                &mut PartSinks {
+                    sections: &mut sections,
+                    cards: &mut cards,
+                    toggles: &mut toggles,
+                    popups: &mut popups,
+                    sliders: &mut sliders,
+                    actions: &mut actions,
+                },
+            );
 
             y += 16.0;
             sections.push((t.window_buttons, RectF::new(content_x, y, card_w, 18.0)));
@@ -1450,7 +1630,20 @@ impl Layout {
                 CardKind::SystemOverlays,
                 RectF::new(content_x, overlays_top, card_w, y - overlays_top),
             ));
-            y
+            y += 16.0;
+            lay_out_parts(
+                Vec::from(mission_control_page::parts(t)),
+                y,
+                (content_x, card_w, inner_x, inner_w),
+                &mut PartSinks {
+                    sections: &mut sections,
+                    cards: &mut cards,
+                    toggles: &mut toggles,
+                    popups: &mut popups,
+                    sliders: &mut sliders,
+                    actions: &mut actions,
+                },
+            )
         } else if page == Page::WindowButtons {
             let top = 68.0;
             actions.push(ActionRow {
@@ -1548,6 +1741,13 @@ impl Layout {
                 Control::GeneralRunAsAdmin,
                 t.general_run_as_admin,
                 t.general_run_as_admin_hint,
+                true,
+                &mut y,
+            );
+            gen_toggle(
+                Control::GeneralTools,
+                t.general_tool_control,
+                t.general_tool_control_hint,
                 true,
                 &mut y,
             );
@@ -1855,74 +2055,19 @@ impl Layout {
             } else {
                 Vec::from(island_page::parts(t))
             };
-            let mut y = 68.0;
-            for (index, part) in parts.into_iter().enumerate() {
-                if index > 0 {
-                    y += 16.0;
-                }
-                sections.push((part.title, RectF::new(content_x, y, card_w, 18.0)));
-                y += 24.0;
-                let top = y;
-                if matches!(part.rows.first(), Some(desktop_page::Row::Slider(_))) {
-                    y += 4.0;
-                }
-                for (index, row) in part.rows.into_iter().enumerate() {
-                    let divider = index > 0;
-                    match row {
-                        desktop_page::Row::Switch(control, label, subtitle) => {
-                            let height = if subtitle.is_empty() {
-                                TOGGLE_ROW_HEIGHT
-                            } else {
-                                TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
-                            };
-                            toggles.push(ToggleRow {
-                                control,
-                                label,
-                                subtitle,
-                                rect: RectF::new(inner_x, y, inner_w, height),
-                                divider,
-                                enabled: true,
-                            });
-                            y += height;
-                        }
-                        desktop_page::Row::List(id, label, choices) => {
-                            let (row, bottom) =
-                                popup_row(id, label, &choices, inner_x, y, inner_w, true, divider);
-                            popups.push(row);
-                            y = bottom;
-                        }
-                        desktop_page::Row::Slider(id) => {
-                            sliders.push(SliderRow {
-                                id,
-                                rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
-                                divider,
-                            });
-                            y += SLIDER_ROW_HEIGHT;
-                        }
-                        desktop_page::Row::Button(control, label, subtitle, says) => {
-                            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
-                            let button = RectF::new(
-                                inner_x + inner_w - 92.0,
-                                y + (height - 26.0) * 0.5,
-                                92.0,
-                                26.0,
-                            );
-                            actions.push(ActionRow {
-                                label,
-                                subtitle,
-                                dynamic_sub: None,
-                                rect: RectF::new(inner_x, y, inner_w, height),
-                                buttons: vec![(control, says, button)],
-                                divider,
-                            });
-                            y += height;
-                        }
-                    }
-                }
-                y += 6.0;
-                cards.push((part.card, RectF::new(content_x, top, card_w, y - top)));
-            }
-            y
+            lay_out_parts(
+                parts,
+                68.0,
+                (content_x, card_w, inner_x, inner_w),
+                &mut PartSinks {
+                    sections: &mut sections,
+                    cards: &mut cards,
+                    toggles: &mut toggles,
+                    popups: &mut popups,
+                    sliders: &mut sliders,
+                    actions: &mut actions,
+                },
+            )
         } else if page == Page::Spotlight {
             let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
                 let height = if subtitle.is_empty() {
@@ -2036,11 +2181,24 @@ impl Layout {
             };
 
             let top = section(t.launcher_look, &mut y);
+            let styles = LauncherStyle::ALL.map(|style| (Control::LauncherStyle(style), style.label(t)));
+            let (row, bottom) = popup_row(
+                Popup::LauncherStyle,
+                t.launcher_style,
+                &styles,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                false,
+            );
+            popups.push(row);
+            y = bottom;
             toggle(
                 Control::ToggleLauncherKey,
                 t.launcher_key,
                 t.launcher_key_hint,
-                false,
+                true,
                 &mut y,
             );
             toggle(
@@ -2179,7 +2337,6 @@ impl Layout {
         } else if page == Page::Defaults {
             let mut y = 68.0;
             let btn_h = 26.0;
-            let btn_w = 92.0;
             for part in defaults_page::parts(t) {
                 sections.push((part.title, RectF::new(content_x, y, card_w, 18.0)));
                 y += 24.0;
@@ -2211,14 +2368,16 @@ impl Layout {
                             control,
                             label,
                             subtitle,
+                            dynamic_sub,
                             button,
+                            width: btn_w,
                         } => {
                             let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
                             let btn_y = y + (height - btn_h) * 0.5;
                             actions.push(ActionRow {
                                 label,
                                 subtitle,
-                                dynamic_sub: None,
+                                dynamic_sub,
                                 rect: RectF::new(inner_x, y, inner_w, height),
                                 buttons: vec![(
                                     control,
@@ -2619,6 +2778,93 @@ const SLIDER_RAIL_Y: f32 = 21.0;
 const TOGGLE_ROW_HEIGHT: f32 = 42.0;
 const TOGGLE_ROW_HEIGHT_WITH_SUBTITLE: f32 = 54.0;
 
+/// Where a page made of parts (`desktop_page::Part`) puts what it lays out.
+struct PartSinks<'a> {
+    sections: &'a mut Vec<(&'static str, RectF)>,
+    cards: &'a mut Vec<(CardKind, RectF)>,
+    toggles: &'a mut Vec<ToggleRow>,
+    popups: &'a mut Vec<PopupRow>,
+    sliders: &'a mut Vec<SliderRow>,
+    actions: &'a mut Vec<ActionRow>,
+}
+
+/// Lays `parts` out from `y` down, each a titled card of rows, and returns where they end.
+/// `columns` is where the cards are and where their rows are: `(card_x, card_w, row_x, row_w)`.
+fn lay_out_parts(
+    parts: Vec<desktop_page::Part>,
+    mut y: f32,
+    (content_x, card_w, inner_x, inner_w): (f32, f32, f32, f32),
+    sink: &mut PartSinks<'_>,
+) -> f32 {
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            y += 16.0;
+        }
+        sink.sections.push((part.title, RectF::new(content_x, y, card_w, 18.0)));
+        y += 24.0;
+        let top = y;
+        if matches!(part.rows.first(), Some(desktop_page::Row::Slider(_))) {
+            y += 4.0;
+        }
+        for (index, row) in part.rows.into_iter().enumerate() {
+            let divider = index > 0;
+            match row {
+                desktop_page::Row::Switch(control, label, subtitle) => {
+                    let height = if subtitle.is_empty() {
+                        TOGGLE_ROW_HEIGHT
+                    } else {
+                        TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                    };
+                    sink.toggles.push(ToggleRow {
+                        control,
+                        label,
+                        subtitle,
+                        rect: RectF::new(inner_x, y, inner_w, height),
+                        divider,
+                        enabled: true,
+                    });
+                    y += height;
+                }
+                desktop_page::Row::List(id, label, choices) => {
+                    let (row, bottom) =
+                        popup_row(id, label, &choices, inner_x, y, inner_w, true, divider);
+                    sink.popups.push(row);
+                    y = bottom;
+                }
+                desktop_page::Row::Slider(id) => {
+                    sink.sliders.push(SliderRow {
+                        id,
+                        rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                        divider,
+                    });
+                    y += SLIDER_ROW_HEIGHT;
+                }
+                desktop_page::Row::Button(control, label, subtitle, says) => {
+                    let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+                    let button = RectF::new(
+                        inner_x + inner_w - 92.0,
+                        y + (height - 26.0) * 0.5,
+                        92.0,
+                        26.0,
+                    );
+                    sink.actions.push(ActionRow {
+                        label,
+                        subtitle,
+                        dynamic_sub: None,
+                        rect: RectF::new(inner_x, y, inner_w, height),
+                        buttons: vec![(control, says, button)],
+                        divider,
+                    });
+                    y += height;
+                }
+            }
+        }
+        y += 6.0;
+        sink.cards.push((part.card, RectF::new(content_x, top, card_w, y - top)));
+    }
+    y
+}
+
 /// A label on the left and a pop-up button on the right of one row.
 #[allow(clippy::too_many_arguments)]
 fn popup_row(
@@ -2882,7 +3128,11 @@ mod tests {
                     SliderId::DockSize,
                     SliderId::DockMagnification,
                     SliderId::DockEdgeGap,
-                    SliderId::DockRevealDelay
+                    SliderId::DockRevealDelay,
+                    SliderId::DockEdgeBrightness,
+                    SliderId::DockEdgeWidth,
+                    SliderId::DockEdgeCorners,
+                    SliderId::Windows(WindowsSlider::SizePercent),
                 ]
             );
             let controls: Vec<_> = dock.controls.iter().map(|&(control, _)| control).collect();
@@ -2896,6 +3146,11 @@ mod tests {
                 Control::Popup(Popup::DockHide),
                 Control::Popup(Popup::DockDisplays),
                 Control::Popup(Popup::DockApps),
+                Control::Popup(Popup::DockEdgeLight),
+                Control::Slider(SliderId::DockEdgeBrightness),
+                Control::Slider(SliderId::DockEdgeWidth),
+                Control::Slider(SliderId::DockEdgeCorners),
+                Control::ResetDockEdge,
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleRecents,
@@ -2908,6 +3163,16 @@ mod tests {
                 Control::ToggleWindowSwitcher,
                 Control::ToggleWindowTiling,
                 Control::ToggleWindowButtons,
+                Control::Windows(WindowsControl::CenterNew),
+                Control::Windows(WindowsControl::OneApp),
+                Control::Popup(Popup::Windows(WindowsPopup::Size)),
+                Control::Mission(MissionControl::GroupByApp),
+                Control::Mission(MissionControl::WinTab),
+                Control::Popup(Popup::Mission(MissionPopup::Keys)),
+                Control::Popup(Popup::Mission(MissionPopup::Corner(shell_core::ScreenCorner::TopLeft))),
+                Control::Popup(Popup::Mission(MissionPopup::Corner(
+                    shell_core::ScreenCorner::BottomRight,
+                ))),
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }
@@ -2918,7 +3183,8 @@ mod tests {
                     Control::Unavailable(_) | Control::Popup(Popup::TitleBarDoubleClick)
                 )
             }));
-            assert_eq!(dock.popups.len(), 6);
+            // Its own seven, the size of new windows, Mission Control's keys and the four corners.
+            assert_eq!(dock.popups.len(), 13);
             for (id, choices) in [
                 (
                     Popup::DockPosition,
@@ -3159,6 +3425,16 @@ mod tests {
                         t.language_system
                     ),
                     (Control::Language(LanguagePreference::EnUs), "English"),
+                    (Control::Language(LanguagePreference::DeDe), "Deutsch"),
+                    (
+                        Control::Language(LanguagePreference::EsEs),
+                        Language::EsEs.native_name()
+                    ),
+                    (
+                        Control::Language(LanguagePreference::FrFr),
+                        Language::FrFr.native_name()
+                    ),
+                    (Control::Language(LanguagePreference::ItIt), "Italiano"),
                     (
                         Control::Language(LanguagePreference::PtBr),
                         Language::PtBr.native_name()
@@ -3397,6 +3673,7 @@ mod tests {
     fn every_list_has_its_choice_and_dims_when_it_does_not_apply() {
         let mut appearance = Appearance::default();
         appearance.dock.displays = DockDisplays::All;
+        appearance.windows.center_new = true;
         let rows: Vec<PopupRow> = [Page::General, Page::DesktopDock, Page::MenuBar]
             .into_iter()
             .flat_map(|page| Layout::new(782, 720, 1.0, 0.0, page, ENGLISH).popups)
@@ -3419,7 +3696,14 @@ mod tests {
                 Popup::Language,
                 Popup::DockPosition,
                 Popup::DockHide,
-                Popup::DockDisplays
+                Popup::DockDisplays,
+                Popup::DockEdgeLight,
+                Popup::Windows(WindowsPopup::Size),
+                Popup::Mission(MissionPopup::Keys),
+                Popup::Mission(MissionPopup::Corner(shell_core::ScreenCorner::TopLeft)),
+                Popup::Mission(MissionPopup::Corner(shell_core::ScreenCorner::TopRight)),
+                Popup::Mission(MissionPopup::Corner(shell_core::ScreenCorner::BottomLeft)),
+                Popup::Mission(MissionPopup::Corner(shell_core::ScreenCorner::BottomRight)),
             ]
         );
     }
@@ -3453,6 +3737,28 @@ mod tests {
         // The default Dock sits where the knobs start.
         let default = Appearance::default();
         assert!((magnification.fraction(&default, false) - 0.6).abs() < 1e-6);
+
+        // The Dock's edge: each slider lands on what it says, and with no light there is none to set.
+        let (light, wide, round) = (
+            SliderId::DockEdgeBrightness,
+            SliderId::DockEdgeWidth,
+            SliderId::DockEdgeCorners,
+        );
+        assert_eq!(light.value_text(&default, false, ENGLISH), "100%");
+        assert_eq!(wide.value_text(&default, false, ENGLISH), "1.0 pt");
+        assert_eq!(round.value_text(&default, false, ENGLISH), "77%");
+        for slider in [light, wide, round] {
+            assert!(slider.matters(&default));
+            for at in [0.0, 0.2, 1.0] {
+                slider.set_fraction(&mut appearance, at);
+                assert!((slider.fraction(&appearance, false) - at).abs() < 1e-3, "{slider:?}");
+                assert_eq!(appearance.dock.edge, appearance.dock.edge.sanitize(), "{slider:?}");
+            }
+        }
+        assert_eq!(appearance.dock.edge.width, DockEdge::MAX_WIDTH);
+        appearance.dock.edge.light = DockEdgeLight::Off;
+        assert!(!light.matters(&appearance) && !wide.matters(&appearance));
+        assert!(round.matters(&appearance), "corners need no light");
 
         let delay = SliderId::DockRevealDelay;
         assert_eq!(

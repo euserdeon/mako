@@ -61,13 +61,9 @@ pub(super) struct Probe {
 }
 
 /// What is shown now, to be kept where the new look says nearly the same.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Shown {
-    pub cut: i32,
-    pub middle: i32,
-    pub height: i32,
-    pub across: Option<i32>,
-    pub tabs: bool,
+    pub reading: Reading,
     /// It is how the last window like this one was: this one has not been seen yet.
     pub guessed: bool,
     /// The app itself told of it.
@@ -78,8 +74,20 @@ impl Shown {
     /// Whether what is over the bar `from` there on came since it was seen last. Of a bar that was
     /// not seen yet nobody knows: what is there belongs to it.
     fn is_news(&self, from: i32) -> bool {
-        !self.guessed && self.across.is_none_or(|known| (known - from).abs() > 2)
+        !self.guessed && self.reading.across.is_none_or(|known| (known - from).abs() > 2)
     }
+}
+
+/// Where something of the app's came over the bar that is `shown`, if anything did. What seems to lie
+/// over one that is not where the window has its bar is the app's own page: that one was read as the
+/// app showed something else, and has to go. Nor is what the app shows in place of all of its bar over it:
+/// there is no bar then.
+fn came_over(picture: &Picture, told: Told, shown: &Shown, shift: i32, scale: f32) -> Option<i32> {
+    let bar = &shown.reading;
+    if told.standard || bar.is_gone(picture, told, shift, scale) || !bar.is_bar_of(picture, told, scale) {
+        return None;
+    }
+    across(picture, shown.reading.height, scale).filter(|from| shown.is_news(*from))
 }
 
 /// What one look at a window came to.
@@ -389,19 +397,19 @@ fn look_at(
     if let (Some(shown), Some((_, bottom))) = (&shown, &mut told.buttons)
         && told.exact
         && shown.exact
-        && (1..=(16.0 * scale) as i32).contains(&(shown.height - *bottom))
+        && (1..=(16.0 * scale) as i32).contains(&(shown.reading.height - *bottom))
     {
-        *bottom = shown.height;
+        *bottom = shown.reading.height;
     }
     let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
+    let shown = shown.map(|shown| Shown { reading: shown.reading.at_width(picture.width), ..shown });
     if !told.standard && has_own_lights(&picture, scale) {
         return Some(Look::Own);
     }
-    if let Some(shown) = shown.filter(|_| !told.standard)
-        && let Some(from) = across(&picture, shown.height, scale)
-        && shown.is_news(from)
+    if let Some(shown) = &shown
+        && let Some(from) = came_over(&picture, told, shown, shift, scale)
     {
-        let ink = left_ink(&picture, shown.height, scale);
+        let ink = left_ink(&picture, shown.reading.height, scale);
         return Some(Look::Covered(from, ink));
     }
     let row = frame.y
@@ -418,14 +426,14 @@ fn look_at(
         }
         hit(hwnd, frame.x + x, row).map(drags)
     };
-    let kept = shown.map(|shown| shown.cut);
-    let mut reading = match read_bar(&picture, told, shift, scale, kept, dragged) {
+    let shown = shown.map(|shown| shown.reading);
+    let mut reading = match read_bar(&picture, told, shift, scale, shown.as_ref(), dragged) {
         Ok(reading) => reading,
         Err(Unread::NoRoom) => return Some(Look::NoRoom),
         Err(Unread::Nothing) => return None,
     };
     // Another title in a tab has its middle a pixel off: the lights do not hop for that.
-    if let Some(shown) = shown
+    if let Some(shown) = &shown
         && shown.height == reading.height
         && (shown.middle - reading.middle).abs() <= 2
     {
@@ -498,13 +506,8 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
     let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
     // Looked at again as the strips do once it is shown, the reading of the first look kept.
     let again = probe.as_ref().map(|probe| {
-        let r = &probe.reading;
         let shown = Shown {
-            cut: r.cut(),
-            middle: r.middle,
-            height: r.height,
-            across: r.across,
-            tabs: r.tabs,
+            reading: probe.reading.clone(),
             guessed: false,
             exact: probe.told && !probe.standard,
         };
@@ -591,14 +594,13 @@ mod tests {
 
     #[test]
     fn what_was_over_a_bar_before_it_was_seen_is_part_of_it() {
-        let shown = |across, guessed| Shown {
-            exact: false,
-            cut: 60,
-            middle: 16,
-            height: 32,
-            across,
-            tabs: false,
-            guessed,
+        let shown = |across, guessed| {
+            let ink = vec![0xFF20_2124; 32];
+            let sizes = (900, 32, 16, 755);
+            let mut reading =
+                Reading::kept(sizes, Room::Piece(60), false, false, ink.clone(), ink.clone(), ink);
+            reading.across = across;
+            Shown { reading, exact: false, guessed }
         };
         assert!(shown(None, false).is_news(400), "a palette that opened");
         assert!(shown(Some(300), false).is_news(400));
@@ -612,5 +614,46 @@ mod tests {
         assert_eq!(end_of_standard(30, 31, 4), 31);
         assert_eq!(end_of_standard(30, 23, 4), 23, "never over the app");
         assert_eq!(end_of_standard(30, 51, 4), 30, "a menu is below it");
+    }
+
+    /// A bar read as the app showed a picture over all of its window was never set right: the line
+    /// beside its list crosses where that bar would end, and was taken for something over it.
+    #[test]
+    fn a_bar_read_wrong_is_not_one_with_something_over_it() {
+        use super::super::read::tests::{Draw, chat, light};
+
+        let told = Told { buttons: Some((853, 22)), exact: false, standard: false, many: true };
+        let shown = |height: i32, buttons: i32| {
+            let ink = vec![0xFF2C_2D32; height as usize];
+            let sizes = (1000, height, height / 2, buttons);
+            let reading =
+                Reading::kept(sizes, Room::Piece(42), false, false, ink.clone(), ink.clone(), ink);
+            Shown { reading, exact: false, guessed: false }
+        };
+        for page in [chat(), light(chat())] {
+            assert!(across(&page.0, 74, 1.0).is_some(), "the lines of the page");
+            assert_eq!(came_over(&page.0, told, &shown(74, 954), 70, 1.0), None);
+            assert_eq!(came_over(&page.0, told, &shown(22, 929), 70, 1.0), None);
+        }
+        // What is over a bar with its buttons in sight is still found.
+        let mut palette: Draw = chat();
+        palette.fill(300, 10, 760, 130, 0x50_5050);
+        assert_eq!(came_over(&palette.0, told, &shown(22, 929), 70, 1.0), Some(300));
+    }
+
+    /// What is upright in a photo that is shown over all of the window looks like the sides of a palette.
+    #[test]
+    fn a_photo_over_all_of_a_window_is_not_over_its_bar() {
+        use super::super::read::tests::{chat, photo};
+
+        let told = Told { buttons: Some((853, 22)), exact: false, standard: false, many: true };
+        let mut photo = photo();
+        for x in [300, 700] {
+            photo.fill(x, 8, x + 6, 140, 0xF0_F0F0);
+        }
+        assert!(across(&photo.0, 22, 1.0).is_some());
+        let reading = read_bar(&chat().0, told, 70, 1.0, None, |_| None).unwrap();
+        let shown = Shown { reading, exact: false, guessed: false };
+        assert_eq!(came_over(&photo.0, told, &shown, 70, 1.0), None);
     }
 }

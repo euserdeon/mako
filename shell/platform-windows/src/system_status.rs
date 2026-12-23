@@ -1302,6 +1302,10 @@ pub(crate) fn query_media_timeline() -> Option<MediaTimeline> {
 
 /// Goes on from `seconds` in, if the player lets others do that.
 pub(crate) fn seek_media(seconds: f32) {
+    // The tests press Play too, and are not to stop what the person is listening to.
+    if cfg!(test) {
+        return;
+    }
     if let Some(session) = media_manager().and_then(|manager| media_session(&manager))
         && let Ok(line) = session.GetTimelineProperties()
         && let Ok(start) = line.StartTime()
@@ -1721,6 +1725,10 @@ fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: Media
 /// Has what is shown play, or pause, whatever it does now. Of several in a row only the last
 /// counts: told to turn around each time, a player misses one and ends up the wrong way.
 pub(crate) fn set_media_playing(play: bool) {
+    // The tests press Play too, and are not to stop what the person is listening to.
+    if cfg!(test) {
+        return;
+    }
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let mine = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1741,6 +1749,10 @@ pub(crate) fn set_media_playing(play: bool) {
 }
 
 pub fn send_media_command(cmd: MediaCommand) {
+    // The tests press Play too, and are not to stop what the person is listening to.
+    if cfg!(test) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("mako-media-cmd".to_string())
         .spawn(move || {
@@ -1814,11 +1826,11 @@ pub fn query_control_center_state(hmon_raw: isize, lang: Language) -> ControlCen
 // Active App Resolution, Window Probing & Management
 // ---------------------------------------------------------------------------
 
-/// Per-monitor window geometry probe for contextual frost & fullscreen auto-hide.
+/// Per-monitor window geometry probe for contextual frost. Full screen is the Dock's own rule
+/// (`dock_edge::full_screen_window`), asked by each bar for its display.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MonitorWindowContext {
     pub top_window_touching: bool,
-    pub fullscreen_active: bool,
     pub has_focused_window: bool,
 }
 
@@ -1931,17 +1943,6 @@ pub fn probe_monitors_window_context(
 
         if is_fg {
             ctx.out[idx].has_focused_window = true;
-            // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
-            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-            let has_frame = (style & WS_THICKFRAME.0) != 0;
-            let covers_screen = rc.left <= sr.x + 2
-                && rc.top <= sr.y + 2
-                && rc.right >= sr.right() - 2
-                && rc.bottom >= sr.bottom() - 2;
-            if covers_screen && (!has_caption || !has_frame) {
-                ctx.out[idx].fullscreen_active = true;
-            }
         }
 
         if candidate_top_touch {
@@ -3386,7 +3387,7 @@ pub struct SystemStatusWorker {
 impl SystemStatusWorker {
     pub fn spawn(
         notify_hwnd: HWND,
-        _initial_hmon: isize,
+        initial_hmon: isize,
         initial_lang: Language,
         initial_pinned: Vec<PinnedApp>,
     ) -> Self {
@@ -3396,8 +3397,9 @@ impl SystemStatusWorker {
                 stop: false,
                 refresh_basic: true,
                 refresh_network_scan: true,
-                // Deferred until Control Center actually opens (avoids eager WLAN/BT/DDC/CI/CoreAudio/SMTC load at boot).
-                refresh_control_center: None,
+                // Read once at the start: the panel shows what is known as it opens, and would come up
+                // the first time with the volume at half and no network.
+                refresh_control_center: Some((initial_hmon, initial_lang)),
                 refresh_spotlight: Some((initial_pinned, initial_lang, None)),
             }),
             cv: Condvar::new(),

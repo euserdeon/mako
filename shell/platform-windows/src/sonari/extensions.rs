@@ -135,6 +135,10 @@ pub(super) fn read_manifest(dir: &Path) -> Option<Manifest> {
     let own: &[&str] = match shell_core::i18n::active_language() {
         shell_core::Language::PtBr => &["pt_BR", "pt", "pt_PT"],
         shell_core::Language::EnUs => &["en_US", "en"],
+        shell_core::Language::EsEs => &["es", "es_419"],
+        shell_core::Language::FrFr => &["fr"],
+        shell_core::Language::DeDe => &["de"],
+        shell_core::Language::ItIt => &["it"],
     };
     let messages = own
         .iter()

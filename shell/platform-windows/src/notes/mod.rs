@@ -1140,7 +1140,10 @@ impl NotesApp {
             format!("{:02}:{:02}", mins / 60, mins % 60)
         } else {
             match lang {
-                Language::PtBr => format!("{:02}/{:02}/{:02}", d.day, d.month, d.year % 100),
+                Language::PtBr | Language::EsEs | Language::FrFr | Language::ItIt => {
+                    format!("{:02}/{:02}/{:02}", d.day, d.month, d.year % 100)
+                }
+                Language::DeDe => format!("{:02}.{:02}.{:02}", d.day, d.month, d.year % 100),
                 Language::EnUs => format!("{}/{}/{:02}", d.month, d.day, d.year % 100),
             }
         }
@@ -1154,7 +1157,14 @@ impl NotesApp {
         let ui = ui_strings(self.lang());
         let month = ui.months_full[(d.month.saturating_sub(1) as usize) % 12];
         let date_str = match self.lang() {
-            Language::PtBr => format!("{} de {month} de {} {:02}:{:02}", d.day, d.year, mins / 60, mins % 60),
+            Language::PtBr | Language::EsEs => {
+                let month = month.to_lowercase();
+                format!("{} de {month} de {} {:02}:{:02}", d.day, d.year, mins / 60, mins % 60)
+            }
+            Language::FrFr | Language::ItIt => {
+                format!("{} {month} {} {:02}:{:02}", d.day, d.year, mins / 60, mins % 60)
+            }
+            Language::DeDe => format!("{}. {month} {} {:02}:{:02}", d.day, d.year, mins / 60, mins % 60),
             Language::EnUs => format!("{month} {}, {} · {:02}:{:02}", d.day, d.year, mins / 60, mins % 60),
         };
         let template = if self.show_created_timestamp {
@@ -2614,6 +2624,7 @@ impl NotesApp {
             entries.push(menu_item(19, s.settings_title, false, false));
             actions.push((19, MenuAction::OpenSettings));
             entries.push(GlassMenuEntry::Separator);
+            entries.push(GlassMenuEntry::section(s.settings_math_results));
             entries.push(menu_item(11, s.settings_math_suggest, self.prefs.math_mode == MathMode::Suggest, false));
             actions.push((11, MenuAction::SetMathMode(MathMode::Suggest)));
             entries.push(menu_item(12, s.settings_math_insert, self.prefs.math_mode == MathMode::Insert, false));

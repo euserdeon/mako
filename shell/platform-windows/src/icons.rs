@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::tracker::{ComStaGuard, to_wide_null};
+use crate::trash_icon::generate_mako_trash_icon;
 
 /// Custom window message posted to the Dock HWND whenever `AsyncDockIconLoader` finishes extracting icons.
 pub const WM_APP_ICON_READY: u32 = 0x8000 + 12;
@@ -87,6 +88,8 @@ struct AsyncDockIconLoader {
     tx: Option<Sender<IconJob>>,
     rx: Receiver<(String, IconBitmap)>,
     notify_pending: Arc<AtomicBool>,
+    /// The window told when icons are ready, also told when apps' own icons change.
+    hwnd: isize,
 }
 
 impl AsyncDockIconLoader {
@@ -130,10 +133,12 @@ impl AsyncDockIconLoader {
                 }
             });
 
+        crate::custom_icons::listen(notify_hwnd);
         Self {
             tx: Some(job_tx),
             rx: done_rx,
             notify_pending,
+            hwnd: hwnd_raw,
         }
     }
 
@@ -149,6 +154,7 @@ impl Drop for AsyncDockIconLoader {
         // Drop sender so the worker exits cleanly once any in-flight Shell/PE query completes;
         // intentionally do NOT join() so shutdown of the Dock never stalls on Defender/Shell I/O.
         self.tx = None;
+        crate::custom_icons::forget(HWND(self.hwnd as *mut c_void));
     }
 }
 
@@ -166,6 +172,8 @@ pub struct Win32IconProvider {
     /// `app_icons::changes`.
     stale: HashSet<String>,
     seen_changes: u32,
+    /// As of which of `custom_icons::changes` the icons kept are.
+    seen_custom: u32,
 }
 
 impl Default for Win32IconProvider {
@@ -183,7 +191,37 @@ impl Win32IconProvider {
             loader: None,
             stale: HashSet::new(),
             seen_changes: crate::app_icons::changes(),
+            seen_custom: crate::custom_icons::changes(),
         }
+    }
+
+    /// Marks the icons kept of apps given another icon (Dock → Change Icon…), or given theirs
+    /// back, since this last looked: the next `ensure_icon_async` reads them again, and they
+    /// are shown as they are until then. Returns whether any icon kept here is to be read again.
+    pub fn icons_changed(&mut self) -> bool {
+        let now = crate::custom_icons::changes();
+        if self.seen_custom == now {
+            return false;
+        }
+        let changed = crate::custom_icons::changed_since(self.seen_custom);
+        self.seen_custom = now;
+        let mut marked = false;
+        match changed {
+            Some(apps) => {
+                for app in apps {
+                    let key = app.to_ascii_lowercase();
+                    if self.cache.contains_key(&key) {
+                        marked |= self.stale.insert(key);
+                    }
+                }
+            }
+            None => {
+                for key in self.cache.keys() {
+                    marked |= self.stale.insert(key.clone());
+                }
+            }
+        }
+        marked
     }
 
     /// Attaches the background COM STA icon extraction worker targeting `notify_hwnd`.
@@ -326,9 +364,10 @@ impl Win32IconProvider {
             self.seen_changes = changes;
             self.stale = self.cache.keys().cloned().collect();
         }
+        self.icons_changed();
         if self.cache.contains_key(&key) {
+            // Mako's own icons are read again too: one may have been given another.
             if self.stale.remove(&key)
-                && own_icon(app_id, 48).is_none()
                 && let Some(loader) = &self.loader
             {
                 loader.enqueue(IconJob {
@@ -341,7 +380,9 @@ impl Win32IconProvider {
             }
             return key;
         }
-        if let Some(raw) = own_icon(app_id, desired_size) {
+        if !crate::custom_icons::has(app_id)
+            && let Some(raw) = own_icon(app_id, desired_size)
+        {
             let mip = downscale_area_premul(raw, 84);
             let generation = self.bump_gen();
             self.cache.insert(key.clone(), (mip, generation));
@@ -431,6 +472,10 @@ fn extract_best_icon_standalone(
     window: Option<WindowId>,
     desired_size: u32,
 ) -> IconBitmap {
+    // The icon the user gave the app goes before any other, Mako's own included.
+    if let Some(given) = crate::custom_icons::icon_for(app_id, desired_size.max(128)) {
+        return given;
+    }
     if let Some(own) = own_icon(app_id, desired_size) {
         return own;
     }
@@ -879,172 +924,6 @@ pub(crate) fn hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
     Some(IconBitmap::new(w as u32, h as u32, pixels))
 }
 
-/// Crisp high-DPI macOS-inspired frosted metallic/glass wastebasket icon (empty or full).
-pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
-    let size = size.clamp(48, 256);
-    let s = size as f32;
-    let mut pixels = vec![0u32; (size * size) as usize];
-
-    let blend_over = |dst: &mut [f32; 4], r: f32, g: f32, b: f32, a: f32| {
-        let a = a.clamp(0.0, 1.0);
-        if a <= 1e-4 {
-            return;
-        }
-        let inv = 1.0 - a;
-        dst[0] = r * a + dst[0] * inv;
-        dst[1] = g * a + dst[1] * inv;
-        dst[2] = b * a + dst[2] * inv;
-        dst[3] = a + dst[3] * inv;
-    };
-
-    // Normalized coordinates in [-1, 1] x [-1, 1], with basket centered horizontally.
-    let top_y = -0.60_f32;
-    let bot_y = 0.78_f32;
-    let top_rx = 0.66_f32;
-    let bot_rx = 0.48_f32;
-    let rim_ry = 0.145_f32;
-    let bot_ry = 0.105_f32;
-    let px_scale = 2.0 / s;
-
-    for y in 0..size {
-        let ny = ((y as f32 + 0.5) / s) * 2.0 - 1.0;
-        for x in 0..size {
-            let nx = ((x as f32 + 0.5) / s) * 2.0 - 1.0;
-            let mut acc = [0.0_f32; 4]; // premultiplied (r, g, b, a)
-
-            // 1. Back rim + dark inner well ellipse at the mouth of the basket.
-            let well_d =
-                (((nx / top_rx).powi(2) + ((ny - top_y) / rim_ry).powi(2)).sqrt() - 1.0) * rim_ry;
-            let well_cov = (0.5 - well_d / px_scale).clamp(0.0, 1.0);
-            if well_cov > 1e-3 {
-                let depth = ((ny - (top_y - rim_ry)) / (2.0 * rim_ry)).clamp(0.0, 1.0);
-                let lum = 0.24 + 0.22 * (1.0 - depth) - 0.08 * (nx / top_rx).abs();
-                blend_over(
-                    &mut acc,
-                    lum * 0.96,
-                    lum * 0.98,
-                    lum * 1.02,
-                    well_cov * 0.96,
-                );
-            }
-
-            // 2. When full, draw layered crumpled paper tucked inside and peeking above the rim.
-            if full {
-                // 4 overlapping organic paper mounds (back-to-front).
-                let papers: [(f32, f32, f32, f32, f32); 4] = [
-                    (-0.24, -0.56, 0.27, 0.21, 0.90),
-                    (0.24, -0.58, 0.28, 0.22, 0.93),
-                    (0.02, -0.64, 0.30, 0.24, 0.98),
-                    (-0.08, -0.46, 0.34, 0.19, 0.95),
-                ];
-                for &(cx, cy, rx, ry, base_lum) in &papers {
-                    let dx = (nx - cx) / rx;
-                    let dy = (ny - cy) / ry;
-                    let angle = dy.atan2(dx);
-                    let crinkle = 1.0
-                        + 0.09 * (angle * 3.0 + cx * 5.0).sin()
-                        + 0.05 * (angle * 5.0 - cy * 4.0).cos();
-                    let d = ((dx * dx + dy * dy).sqrt() - crinkle) * rx.min(ry);
-                    let cov = (0.5 - d / px_scale).clamp(0.0, 1.0);
-                    if cov > 1e-3 && ny <= top_y + 0.30 {
-                        // Subtle paper fold lighting (bright upper-left, soft cool crease lower-right).
-                        let fold =
-                            (0.5 + 0.5 * ((nx * 9.0 + ny * 7.0 + cx * 4.0).sin())).clamp(0.0, 1.0);
-                        let shade =
-                            (base_lum - 0.12 * dy.clamp(-0.5, 1.0) - 0.08 * fold).clamp(0.68, 0.99);
-                        let rim_dark = (1.0 - (-d / (px_scale * 2.5)).clamp(0.0, 1.0)) * 0.14;
-                        let r = (shade - rim_dark).clamp(0.0, 1.0);
-                        let g = (shade - rim_dark * 0.96).clamp(0.0, 1.0);
-                        let b = (shade + 0.015 - rim_dark * 0.85).clamp(0.0, 1.0);
-                        blend_over(&mut acc, r, g, b, cov);
-                    }
-                }
-            }
-
-            // 3. Tapered front frosted-glass / brushed-silver basket body.
-            let vt = ((ny - top_y) / (bot_y - top_y)).clamp(0.0, 1.0);
-            let half_w = top_rx + (bot_rx - top_rx) * vt;
-            // Front lip arc along top of body, rounded ellipse along bottom of body.
-            let front_top_y = top_y
-                + rim_ry
-                    * (1.0 - (nx / top_rx).clamp(-1.0, 1.0).powi(2))
-                        .max(0.0)
-                        .sqrt();
-            let front_bot_y = bot_y
-                + bot_ry
-                    * (1.0 - (nx / bot_rx).clamp(-1.0, 1.0).powi(2))
-                        .max(0.0)
-                        .sqrt();
-            let d_side = nx.abs() - half_w;
-            let d_top = front_top_y - ny;
-            let d_bot = ny - front_bot_y;
-            let body_d = d_side.max(d_top).max(d_bot);
-            let body_cov = (0.5 - body_d / px_scale).clamp(0.0, 1.0);
-
-            if body_cov > 1e-3 {
-                let u = (nx / half_w.max(0.01)).clamp(-1.0, 1.0);
-                // Cylindrical 3D metallic-glass lighting + subtle vertical frosted mesh ribs.
-                let cyl = (1.0 - u * u).max(0.0).sqrt();
-                let spec_band = (-((u + 0.34) / 0.24).powi(2)).exp() * 0.22;
-                let rib = ((u * 7.5 * std::f32::consts::PI).cos() * 0.5 + 0.5).powf(2.0);
-                let mut lum = 0.62 + 0.24 * cyl + spec_band - 0.14 * vt - 0.08 * rib;
-
-                // If full, subtle frosted translucency reveals soft bright paper silhouette inside.
-                if full && vt < 0.72 {
-                    let paper_glow = (1.0 - vt / 0.72) * (1.0 - u.abs() * 0.65).max(0.0) * 0.16;
-                    lum += paper_glow;
-                }
-                // Crisp bottom base cap & subtle outer edge definition (legible on white & dark glass).
-                if vt > 0.88 {
-                    let base_t = ((vt - 0.88) / 0.12).clamp(0.0, 1.0);
-                    lum = lum * (1.0 - 0.22 * base_t) + 0.45 * base_t;
-                }
-                let edge_dark = (1.0 - (-d_side / (px_scale * 2.2)).clamp(0.0, 1.0)) * 0.22;
-                let lum = (lum - edge_dark).clamp(0.18, 0.99);
-                let body_alpha = if full { 0.92 } else { 0.86 };
-                blend_over(
-                    &mut acc,
-                    lum * 0.97,
-                    lum * 0.99,
-                    (lum * 1.03).min(1.0),
-                    body_cov * body_alpha,
-                );
-            }
-
-            // 4. Sculpted metallic top rim ring (wraps cleanly around mouth, over paper in front).
-            let rim_thick = 0.042_f32;
-            let rim_d = well_d.abs() - rim_thick;
-            let rim_cov = (0.5 - rim_d / px_scale).clamp(0.0, 1.0);
-            if rim_cov > 1e-3 {
-                let is_front = ny >= top_y - 0.01;
-                if is_front || !full {
-                    let highlight = if is_front { 0.96 } else { 0.80 };
-                    let side_shade = (1.0 - 0.18 * (nx / top_rx).abs()).clamp(0.7, 1.0);
-                    let lum = (highlight * side_shade).clamp(0.0, 1.0);
-                    blend_over(
-                        &mut acc,
-                        lum * 0.97,
-                        lum * 0.99,
-                        (lum * 1.02).min(1.0),
-                        rim_cov,
-                    );
-                }
-            }
-
-            if acc[3] > 1e-4 {
-                let a = (acc[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-                let r = (acc[0].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
-                let g = (acc[1].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
-                let b = (acc[2].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
-                pixels[(y * size + x) as usize] =
-                    (a.min(255) << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
-            }
-        }
-    }
-
-    IconBitmap::new(size, size, pixels)
-}
-
 #[inline]
 fn sd_rounded_box_2d(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     tidal_glass::math::sdf_continuous_rect(
@@ -1354,6 +1233,9 @@ pub fn extract_path_icon_bitmap(path: &Path, is_dir: bool, size: u32) -> IconBit
         || path.extension().is_some_and(|end| {
             ["exe", "lnk", "url", "appref-ms"].iter().any(|app| end.eq_ignore_ascii_case(app))
         });
+    if is_app && let Some(bmp) = crate::custom_icons::icon_for_target(&path_str, target) {
+        return bmp;
+    }
     if is_app && let Some(bmp) = crate::app_icons::icon_of(&path_str, "", target) {
         return bmp;
     }

@@ -1,5 +1,6 @@
 //! The cities the world clock offers, each with the platform's name for its time zone, and
-//! the search that finds them by name or country in either language.
+//! the search that finds them by name or country in either language. The other languages
+//! show the English names.
 
 use crate::Language;
 
@@ -18,14 +19,14 @@ impl City {
     pub const fn name(&self, lang: Language) -> &'static str {
         match lang {
             Language::PtBr => self.name_pt,
-            Language::EnUs => self.name_en,
+            _ => self.name_en,
         }
     }
 
     pub const fn country(&self, lang: Language) -> &'static str {
         match lang {
             Language::PtBr => self.country_pt,
-            Language::EnUs => self.country_en,
+            _ => self.country_en,
         }
     }
 }
@@ -617,6 +618,11 @@ pub const CITIES: &[City] = &[
     ),
 ];
 
+/// Cities known all over, by their English names, for what is shown before any was chosen.
+pub const SAMPLE_CITIES: [&str; 4] = ["New York", "London", "Tokyo", "Paris"];
+/// And one for its weather.
+pub const SAMPLE_WEATHER_CITY: &str = "Rio de Janeiro";
+
 /// The city a world clock keeps, by its English name.
 pub fn find_city(name_en: &str) -> Option<&'static City> {
     CITIES.iter().find(|city| city.name_en == name_en)
@@ -669,7 +675,7 @@ pub fn search_cities(query: &str, lang: Language) -> Vec<&'static City> {
             } else {
                 let other = fold(match lang {
                     Language::PtBr => city.name_en,
-                    Language::EnUs => city.name_pt,
+                    _ => city.name_pt,
                 });
                 [
                     rank(&shown, &query),
@@ -706,6 +712,7 @@ mod tests {
         }
         assert_eq!(find_city("Tokyo").unwrap().name_pt, "Tóquio");
         assert!(find_city("Atlantis").is_none());
+        assert!(SAMPLE_CITIES.iter().chain([&SAMPLE_WEATHER_CITY]).all(|name| find_city(name).is_some()));
     }
 
     #[test]

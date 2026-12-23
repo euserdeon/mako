@@ -32,10 +32,10 @@ mod surface;
 mod under;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,12 +43,14 @@ use mako_chrome::TrafficLightRasterCache;
 use shell_core::tiling::TileHistory;
 use shell_core::{AccentColor, AppExe, ScreenRect, WindowButtonsPreferences, WindowId};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
     GetCurrentThreadId, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
     TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND,
@@ -69,6 +71,8 @@ use self::pointer::Held;
 use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Sink, Surface};
+use crate::comp_backdrop::Frosts;
+use crate::crew::Crew;
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::msg_wait::join_answering_messages;
 use crate::tracker::window_exe_path;
@@ -109,6 +113,19 @@ const MOST_KNOWN: usize = 48;
 const COVERED_LOOK: Duration = Duration::from_millis(220);
 const COVERED_LOOK_LATE: Duration = Duration::from_millis(1500);
 const MOST_COVERED_LOOKS: u32 = 30;
+/// How long after a click in an app its bar is looked at: soon, once what opened has come in, and once no
+/// other click comes.
+const CLICK_LOOK_MS: u64 = 100;
+const CLICK_LOOK_LATE_MS: u64 = 300;
+const CLICKS_LOOK_MS: u64 = 1200;
+/// Clicks less than this apart are in a row, and after so many of them its bar is only looked at once
+/// they are over.
+const CLICKS_IN_A_ROW: Duration = Duration::from_secs(4);
+const MOST_CLICK_LOOKS: u8 = 3;
+/// How often it is seen whether the user did something, while an app has something in place of its bar.
+const WATCH_MS: u64 = 120;
+/// How long the bar is followed as it goes or comes back: it may fade.
+const A_FADE: Duration = Duration::from_millis(600);
 /// The least between two questions about the text cursor of one app.
 const CARET_EVERY: Duration = Duration::from_millis(250);
 
@@ -414,6 +431,10 @@ enum Task {
     Read,
     /// Reads again whatever `Read` found: some apps draw themselves late.
     ReadLate,
+    /// Reads once the user left it at that.
+    ReadLast,
+    /// Sees whether the user did something that may bring back a bar that is gone.
+    Watch,
     /// Looks again at which strips are in front: Windows may tell of a new window in front while
     /// the one before still is. For all of them, as the new one may have no strip.
     /// The first time at once: a dialog brings the window under it up a moment after it is told of.
@@ -426,6 +447,8 @@ enum Task {
     /// Takes the strip back once a gesture given to the app is over.
     TakeBack,
     Tip,
+    /// The blurred band over a bar that is gone is there by now, or went again.
+    Band,
     /// Asks where the text cursor of the app is.
     Caret,
     /// Reveals a shifted popup once its app finished repositioning and painting its first frame.
@@ -493,6 +516,9 @@ struct Strips {
     actions: Sender<TitleStripAction>,
     dock: DockWakeHandle,
     strips: Vec<Strip>,
+    /// What their blurred bands are made with, once one was needed: `None` in it where Windows has none.
+    /// It goes after them.
+    frosts: Option<Option<Rc<Frosts>>>,
     due: Vec<(Instant, HWND, Task)>,
     held: Held,
     /// The strip and part the pointer is on.
@@ -526,8 +552,8 @@ struct Strips {
     known: Vec<Known>,
     /// Apps whose bar is left as it is, with the class of the window.
     alone: Vec<(AppExe, String)>,
-    /// Lazily started fixed pool that reads apps' title bars off this thread.
-    readers: Option<ReadPool>,
+    /// Reads apps' title bars off this thread.
+    readers: Crew<ReadJob>,
     /// To the thread that asks apps where their text cursor is, once one was asked.
     carets: Option<Sender<CaretOf>>,
     /// To the thread that asks them what is in their bar, and where the last press was.
@@ -563,6 +589,7 @@ impl Strips {
             actions,
             dock,
             strips: Vec::new(),
+            frosts: None,
             due: Vec::new(),
             held: Held::Nothing,
             front: HWND::default(),
@@ -586,7 +613,7 @@ impl Strips {
             lights: TrafficLightRasterCache::new(),
             known: known::load(MOST_KNOWN),
             alone: Vec::new(),
-            readers: None,
+            readers: Crew::new("mako-title-read", read_bar),
             carets: None,
             asks: None,
             cloaked_popups: Vec::new(),
@@ -1025,13 +1052,10 @@ impl Strips {
             return self.later(hwnd, Task::Read, if settling_popup { 120 } else { 60 });
         }
         strip.reading = true;
+        strip.looked_at = Instant::now();
         let (raw, shift, scale) = (strip.target.0 as isize, strip.shift, strip.scale);
         let shown = strip.shown.as_ref().map(|shown| Shown {
-            cut: shown.reading.cut(),
-            middle: shown.reading.middle,
-            height: shown.reading.height,
-            across: shown.reading.across,
-            tabs: shown.reading.tabs,
+            reading: shown.reading.clone(),
             guessed: strip.guessed,
             exact: !strip.guessed && shown.told && !shown.standard,
         });
@@ -1046,7 +1070,7 @@ impl Strips {
             undress,
             line,
         };
-        if !self.readers.get_or_insert_with(ReadPool::start).submit(job) {
+        if !self.readers.put(job, |waiting| waiting.raw == raw) {
             self.strips[index].reading = false;
         }
     }
@@ -1056,6 +1080,16 @@ impl Strips {
     fn looked(&mut self, hwnd: HWND, look: Look) {
         let own = matches!(look, Look::Own);
         self.take_look(hwnd, look);
+        if let Some(index) = self.index(hwnd) {
+            if self.strips[index].is_gone() {
+                self.later(hwnd, Task::Watch, WATCH_MS);
+            }
+            let frosts = &mut self.frosts;
+            let made = || frosts.get_or_insert_with(|| Frosts::new().ok()).clone();
+            if let Some(wait) = self.strips[index].band_over(made) {
+                self.later(hwnd, Task::Band, wait.as_millis() as u64);
+            }
+        }
         if let Some(index) = self.index(hwnd).filter(|_| !own)
             && let Some(wait) = self.strips[index].next_look()
         {
@@ -1163,7 +1197,12 @@ impl Strips {
             Verdict::Same => {
                 let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
                 let other_bar = was != probe.standard;
+                let gone = strip.is_gone();
                 strip.refresh(probe);
+                if gone != strip.is_gone() {
+                    strip.clicks = 0;
+                    strip.stir(A_FADE);
+                }
                 strip.keep_look();
                 strip.keep_reflected();
                 if strip.settled() {
@@ -1185,6 +1224,22 @@ impl Strips {
             }
             Verdict::GiveUp => strip.pending = Some(probe),
         }
+    }
+
+    /// While an app has something in place of its bar, as a picture, a key may close that and nothing
+    /// tells of it. So once the user did something the bar is looked at, and with nothing done it is
+    /// not: the app is not to draw itself for as long as it is there.
+    fn watch(&mut self, index: usize) {
+        let strip = &self.strips[index];
+        // Behind others it is looked at as it comes to the front, and goes on from there.
+        if strip.hidden || !strip.is_gone() || !(strip.in_front() || cfg!(test)) {
+            return;
+        }
+        let hwnd = strip.target;
+        if look_after_input(since_input(), strip.looked_at.elapsed()) {
+            self.read(index);
+        }
+        self.later(hwnd, Task::Watch, WATCH_MS);
     }
 
     /// The text cursor of an app moved: it may be in something that just opened over the bar, or
@@ -1253,6 +1308,11 @@ impl Strips {
     // ---- Following the windows ----------------------------------------------------------
 
     fn notice(&mut self, event: Event) {
+        if matches!(event, Event::Front(_) | Event::Shown(_))
+            && crate::trial::aside(crate::trial::Part::Marbles)
+        {
+            return;
+        }
         match event {
             Event::Front(hwnd) => {
                 self.consider(hwnd);
@@ -1301,7 +1361,24 @@ impl Strips {
                 // What was clicked in the window may have opened a page, drawn by a window of the
                 // app's that is new, and over ours.
                 if let Some(index) = self.index(hwnd) {
-                    self.strips[index].keep_catching();
+                    let strip = &mut self.strips[index];
+                    strip.keep_catching();
+                    // The page may have another header, in a window that keeps its name.
+                    let last = strip.clicked.replace(Instant::now());
+                    let in_a_row = last.is_some_and(|last| last.elapsed() < CLICKS_IN_A_ROW);
+                    strip.clicks = if in_a_row { strip.clicks.saturating_add(1) } else { 0 };
+                    let catches = strip.catches();
+                    match looks_after_click(strip.shown.as_ref(), strip.clicks) {
+                        Looks::None => {}
+                        Looks::Soon => {
+                            self.look_after(index, CLICK_LOOK_MS);
+                            if !catches {
+                                self.later(hwnd, Task::ReadLate, CLICK_LOOK_LATE_MS);
+                            }
+                            self.later(hwnd, Task::ReadLast, CLICKS_LOOK_MS);
+                        }
+                        Looks::Last => self.later(hwnd, Task::ReadLast, CLICKS_LOOK_MS),
+                    }
                 }
             }
         }
@@ -1654,7 +1731,9 @@ impl Strips {
             return;
         };
         match task {
-            Task::Read | Task::ReadLate => self.read(index),
+            Task::Read | Task::ReadLate | Task::ReadLast => self.read(index),
+            Task::Watch => self.watch(index),
+            Task::Band => self.strips[index].band_done(),
             Task::OrderSoon | Task::Order | Task::OrderLate => {}
             Task::Renew => self.strips[index].reflect(true),
             Task::Still => {
@@ -1745,15 +1824,58 @@ fn verdict(
     Verdict::GiveUp
 }
 
+/// When a bar is looked at after a click in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Looks {
+    None,
+    /// Soon, and once more with no other click.
+    Soon,
+    /// Only once no other click comes.
+    Last,
+}
+
+/// A click in the app may give its bar something else at its start, or something in place of all of it.
+/// One that Windows draws has the name of the window there, which is told of, and all of one with tabs is
+/// moved whatever is in it. As every look holds up the app for a frame or two, one that goes on being
+/// clicked with its bar staying as it is, as one that is drawn in, is only looked at once that is over:
+/// `clicks` is how many came before this one.
+fn looks_after_click(shown: Option<&Probe>, clicks: u8) -> Looks {
+    if !shown.is_some_and(|shown| !shown.standard && !shown.reading.tabs) {
+        return Looks::None;
+    }
+    if clicks < MOST_CLICK_LOOKS { Looks::Soon } else { Looks::Last }
+}
+
+/// Whether a bar that is gone is looked at now: the user last did something `input` ago, and it was last
+/// looked at `look` ago. That is right after they did, once more as what they closed has faded, and now
+/// and then while they go on, as with the pointer. Never with nothing done since.
+fn look_after_input(input: Duration, look: Duration) -> bool {
+    let ms = Duration::from_millis;
+    if look > input {
+        return input >= ms(100) || look >= ms(1000);
+    }
+    input - look < ms(350) && input >= ms(400)
+}
+
+/// How long ago the user last touched the mouse or the keyboard, wherever that was.
+fn since_input() -> Duration {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: Reads one number into a structure of the size it says, and the clock it is of.
+    let ago = unsafe {
+        if !GetLastInputInfo(&raw mut last).as_bool() {
+            return Duration::ZERO;
+        }
+        GetTickCount().wrapping_sub(last.dwTime)
+    };
+    Duration::from_millis(u64::from(ago))
+}
+
 /// The wait before the next look at a bar with something over it, after `looks` in a row that found
 /// it as it was: ever longer, and none in the end.
 fn look_under_cover(looks: u32) -> Option<Duration> {
     let longer = COVERED_LOOK * 2u32.pow(looks.min(8));
     (looks < MOST_COVERED_LOOKS).then(|| longer.min(COVERED_LOOK_LATE))
 }
-
-/// Fixed number of background title-bar reader threads (avoids spawning one OS thread per read).
-const READ_WORKERS: usize = 2;
 
 struct ReadJob {
     raw: isize,
@@ -1764,106 +1886,13 @@ struct ReadJob {
     line: Line,
 }
 
-#[derive(Default)]
-struct ReadQueue {
-    jobs: VecDeque<ReadJob>,
-    stop: bool,
-}
-
-impl ReadQueue {
-    /// Queues `job`, replacing any already-queued read for the same window so bursts coalesce.
-    fn push(&mut self, job: ReadJob) -> bool {
-        if self.stop {
-            return false;
-        }
-        if let Some(existing) = self.jobs.iter_mut().find(|queued| queued.raw == job.raw) {
-            *existing = job;
-        } else {
-            self.jobs.push_back(job);
-        }
-        true
-    }
-}
-
-struct ReadPool {
-    shared: Arc<(Mutex<ReadQueue>, Condvar)>,
-    alive: usize,
-}
-
-impl ReadPool {
-    fn start() -> Self {
-        let shared = Arc::new((Mutex::new(ReadQueue::default()), Condvar::new()));
-        let mut alive = 0;
-        for id in 0..READ_WORKERS {
-            let shared_bg = Arc::clone(&shared);
-            let spawned = std::thread::Builder::new()
-                .name(format!("mako-title-read-{id}"))
-                .spawn(move || {
-                    let (lock, wake) = &*shared_bg;
-                    loop {
-                        let job = {
-                            let mut queue = match lock.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            while queue.jobs.is_empty() && !queue.stop {
-                                queue = match wake.wait(queue) {
-                                    Ok(g) => g,
-                                    Err(p) => p.into_inner(),
-                                };
-                            }
-                            if queue.stop {
-                                break;
-                            }
-                            queue.jobs.pop_front()
-                        };
-                        let Some(job) = job else {
-                            continue;
-                        };
-                        let hwnd = window(job.raw);
-                        if !alive_or_wait_needed(hwnd) {
-                            job.line.say(Word::Looked(job.raw, None));
-                            continue;
-                        }
-                        let seen = wait_for(hwnd).map(|busy| {
-                            (look(hwnd, job.shift, job.scale, job.shown, job.undress), busy)
-                        });
-                        job.line.say(Word::Looked(job.raw, seen));
-                    }
-                });
-            if spawned.is_ok() {
-                alive += 1;
-            }
-        }
-        Self { shared, alive }
-    }
-
-    fn submit(&self, job: ReadJob) -> bool {
-        if self.alive == 0 {
-            return false;
-        }
-        let (lock, wake) = &*self.shared;
-        let Ok(mut queue) = lock.lock() else {
-            return false;
-        };
-        if !queue.push(job) {
-            return false;
-        }
-        wake.notify_one();
-        true
-    }
-}
-
-impl Drop for ReadPool {
-    fn drop(&mut self) {
-        let (lock, wake) = &*self.shared;
-        if let Ok(mut queue) = lock.lock() {
-            queue.stop = true;
-            queue.jobs.clear();
-            wake.notify_all();
-        }
-        // Workers are intentionally not joined so a hung target app cannot stall shutdown.
-    }
+/// Looks at an app's bar, for which it may have to wait: one that is starting, or hung, does not
+/// answer for a while.
+fn read_bar(job: ReadJob) {
+    let hwnd = window(job.raw);
+    let seen = alive_or_wait_needed(hwnd).then(|| wait_for(hwnd)).flatten();
+    let seen = seen.map(|busy| (look(hwnd, job.shift, job.scale, job.shown, job.undress), busy));
+    job.line.say(Word::Looked(job.raw, seen));
 }
 
 /// Whether `hwnd` is still live and on screen when a reader worker picks up its queued job.
@@ -2062,6 +2091,49 @@ mod tests {
         assert_eq!(verdict(&now, Some(&kept), None, false, &mut tries), Verdict::LookAgain);
         tries += 1;
         assert_eq!(verdict(&now, Some(&kept), Some(&now), false, &mut tries), Verdict::Show);
+    }
+
+    #[test]
+    fn a_click_is_a_reason_to_look_at_a_bar_the_app_draws() {
+        assert_eq!(looks_after_click(Some(&bar(40, false)), 0), Looks::Soon);
+        assert_eq!(looks_after_click(None, 0), Looks::None, "there is nothing on it to be in the way");
+        let standard = Probe { standard: true, ..bar(30, false) };
+        assert_eq!(looks_after_click(Some(&standard), 0), Looks::None);
+        let mut tabs = bar(40, false);
+        tabs.reading.tabs = true;
+        assert_eq!(looks_after_click(Some(&tabs), 0), Looks::None);
+        // Stroke after stroke in an app that is drawn in: not at each of them.
+        for clicks in [MOST_CLICK_LOOKS, u8::MAX] {
+            assert_eq!(looks_after_click(Some(&bar(40, false)), clicks), Looks::Last);
+        }
+    }
+
+    /// A photo is open and the user does things now and then: the bar is looked at a few times for each,
+    /// and not once more for as long as nothing is done.
+    #[test]
+    fn a_bar_that_is_gone_is_only_looked_at_after_something_was_done() {
+        let looks = |inputs: &[u64], until: u64| {
+            let mut looks = vec![0u64];
+            for now in (0..until).step_by(WATCH_MS as usize) {
+                let Some(input) = inputs.iter().rev().find(|at| **at <= now) else {
+                    continue;
+                };
+                let last = *looks.last().unwrap();
+                if look_after_input(Duration::from_millis(now - input), Duration::from_millis(now - last)) {
+                    looks.push(now);
+                }
+            }
+            looks.split_off(1)
+        };
+        // One key: at once, and as what it closed has faded.
+        let key = looks(&[5000], 600_000);
+        assert_eq!(key.len(), 2, "{key:?}");
+        assert!(key[0] - 5000 <= 250 && key[1] - 5000 <= 650, "{key:?}");
+        // The pointer goes on for ten seconds: about once in each.
+        let pointer: Vec<u64> = (5000..15_000).step_by(8).collect();
+        let moved = looks(&pointer, 600_000).len();
+        assert!((8..=13).contains(&moved), "{moved}");
+        assert!(looks(&[], 600_000).is_empty());
     }
 
     #[test]
@@ -2383,29 +2455,5 @@ mod tests {
             )
             .unwrap();
         }
-    }
-
-    #[test]
-    fn read_queue_coalesces_duplicate_windows_and_respects_stop() {
-        let (tx, _rx) = channel();
-        let line = Line { thread: 0, tx };
-        let make = |raw: isize, shift: i32| ReadJob {
-            raw,
-            shift,
-            scale: 1.0,
-            shown: None,
-            undress: false,
-            line: line.clone(),
-        };
-        let mut queue = ReadQueue::default();
-        assert!(queue.push(make(10, 40)));
-        assert!(queue.push(make(20, 40)));
-        assert!(queue.push(make(10, 64)));
-        assert_eq!(queue.jobs.len(), 2, "duplicate HWND must be coalesced");
-        assert_eq!(queue.jobs[0].raw, 10);
-        assert_eq!(queue.jobs[0].shift, 64, "latest job replaces older queued read");
-        assert_eq!(queue.jobs[1].raw, 20);
-        queue.stop = true;
-        assert!(!queue.push(make(30, 40)), "stopped queue rejects new reads");
     }
 }

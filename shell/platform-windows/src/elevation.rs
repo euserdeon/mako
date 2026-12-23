@@ -45,7 +45,7 @@ use crate::settings::user_profile::current_user_sid_string;
 use crate::tracker::{ComStaGuard, shell_parameters, to_wide_null};
 
 /// A handle of ours, closed as it goes.
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -294,29 +294,50 @@ pub fn stay_within_reach() {
 /// For what this process makes for the user's other programs to open, such as its pipes. `None`
 /// where the usual will do.
 pub(crate) fn for_the_user() -> Option<*const SECURITY_ATTRIBUTES> {
-    struct Shared(SECURITY_ATTRIBUTES);
-    // SAFETY: Written once and only read from then on; the descriptor is never freed.
-    unsafe impl Send for Shared {}
-    // SAFETY: As above.
-    unsafe impl Sync for Shared {}
-    static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
+    static SHARED: OnceLock<Option<Rights>> = OnceLock::new();
     if !is_elevated() {
         return None;
     }
-    let shared = SHARED.get_or_init(|| {
-        let descriptor = descriptor(&shared_rights(&current_user_sid_string()?))?;
-        Some(Shared(SECURITY_ATTRIBUTES {
+    let shared = SHARED.get_or_init(|| Rights::new(&shared_rights(&current_user_sid_string()?)));
+    shared.as_ref().map(|shared| &raw const shared.0)
+}
+
+/// For a pipe only programs of this user, on this computer and with the usual rights at least, may
+/// open, to ask and be answered. `None` where it could not be made: there is no doing without.
+pub(crate) fn for_this_user_alone() -> Option<*const SECURITY_ATTRIBUTES> {
+    static ALONE: OnceLock<Option<Rights>> = OnceLock::new();
+    let alone = ALONE.get_or_init(|| Rights::new(&lone_rights(&current_user_sid_string()?)));
+    alone.as_ref().map(|alone| &raw const alone.0)
+}
+
+struct Rights(SECURITY_ATTRIBUTES);
+
+// SAFETY: Written once and only read from then on; the descriptor is never freed.
+unsafe impl Send for Rights {}
+// SAFETY: As above.
+unsafe impl Sync for Rights {}
+
+impl Rights {
+    fn new(rights: &str) -> Option<Self> {
+        Some(Self(SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
+            lpSecurityDescriptor: descriptor(rights)?.0,
             bInheritHandle: false.into(),
         }))
-    });
-    shared.as_ref().map(|shared| &raw const shared.0)
+    }
 }
 
 /// This user's and no other's, from apps with the usual rights on.
 fn shared_rights(user: &str) -> String {
     format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user})S:(ML;;NW;;;ME)")
+}
+
+/// Nobody from the network, and this user no more than it takes to ask and be answered: not to
+/// make another pipe of the name, nor to change who may open this one, which its owner (`OW`) could
+/// do unasked. What is below the usual rights neither writes nor reads.
+fn lone_rights(user: &str) -> String {
+    let ask = shell_ipc::control::CLIENT_ACCESS;
+    format!("D:P(D;;GA;;;NU)(A;;RC;;;OW)(A;;{ask:#x};;;{user})S:(ML;;NWNR;;;ME)")
 }
 
 /// Kept for as long as the process runs.
@@ -345,6 +366,7 @@ mod tests {
         let user = current_user_sid_string().expect("a user");
         assert!(user.starts_with("S-1-"));
         assert!(descriptor(&shared_rights(&user)).is_some());
+        assert!(descriptor(&lone_rights(&user)).is_some());
         assert!(descriptor("D:(A;;GA;;;nobody)").is_none());
     }
 

@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2,
-    VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+    VK_F5, VK_F11, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -55,14 +55,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetWindowLongW, SetWindowLongW, WINDOWPOS, WM_WINDOWPOSCHANGING,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::app_kit::input::whole_character;
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
@@ -101,14 +105,77 @@ fn set_dwm_corner_preference(hwnd: HWND, corner_pref: DWM_WINDOW_CORNER_PREFEREN
 }
 
 /// Applies Windows 11's native rounded corners for windows using the system frame fallback.
-pub(crate) fn apply_system_rounded_corners(hwnd: HWND) {
-    set_dwm_corner_preference(hwnd, dwm_corner_preference(false));
+/// Returns the corner preference it set.
+pub(crate) fn apply_system_rounded_corners(hwnd: HWND) -> DWM_WINDOW_CORNER_PREFERENCE {
+    let corners = dwm_corner_preference(false);
+    set_dwm_corner_preference(hwnd, corners);
+    corners
+}
+
+/// The style of a window that fills its whole display: no title bar and no resize frame, which
+/// is how Windows and the shell tell a window in full screen from a maximized one. Everything
+/// else stays, the maximized state too, to be given back as it was.
+pub(crate) const fn full_screen_style(style: u32) -> u32 {
+    style & !(WS_CAPTION.0 | WS_THICKFRAME.0)
+}
+
+/// Whether a Mako app window with `style` is in full screen: otherwise it always has a title
+/// bar (`WM_NCCALCSIZE` only hides it).
+pub(crate) const fn is_full_screen_style(style: u32) -> bool {
+    style & WS_CAPTION.0 != WS_CAPTION.0
+}
+
+/// Keeps a window in full screen on `display`, all of it: whatever moves or sizes it (a change
+/// of the work area that Windows lays maximized windows out again for, Aero Snap, a shortcut)
+/// lands on the whole display again. A change of order or of the frame alone is left as it is.
+pub(crate) fn keep_on_display(pos: &mut WINDOWPOS, display: ScreenRect) {
+    let fixed = SWP_NOMOVE | SWP_NOSIZE;
+    if pos.flags & fixed == fixed || display.is_empty() {
+        return;
+    }
+    pos.x = display.x;
+    pos.y = display.y;
+    pos.cx = display.width;
+    pos.cy = display.height;
+    pos.flags &= !fixed;
+}
+
+/// The whole of the display `hwnd` is on, menu bar and Dock included.
+fn display_rect(hwnd: HWND) -> Option<ScreenRect> {
+    // SAFETY: Plain reads of the monitor the window is on.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi` is a valid, sized output struct.
+    (!hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool()).then(|| {
+        let r = mi.rcMonitor;
+        ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    })
+}
+
+fn window_style(hwnd: HWND) -> u32 {
+    // SAFETY: Plain read.
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 }
+}
+
+/// Where and how a window was before it went full screen, to be given back.
+#[derive(Clone, Copy, Debug)]
+struct BeforeFullScreen {
+    style: u32,
+    rect: ScreenRect,
 }
 
 /// Attaches Mako's Golden Gate 26dp layered shadow and disables Windows' smaller 8dp DWM
 /// non-client border, frame, and native drop shadow so the WinRT squircle clip shapes the
 /// window cleanly without a double-shadow cutout at the corners.
-pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_mode: bool) {
+/// Returns the corner preference it set.
+pub(crate) fn apply_golden_gate_frame(
+    hwnd: HWND,
+    corner_radius_dip: f32,
+    dark_mode: bool,
+) -> DWM_WINDOW_CORNER_PREFERENCE {
     let custom_shadow = std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
         && crate::settings_shadow::attach(hwnd, corner_radius_dip, dark_mode);
     if custom_shadow {
@@ -124,7 +191,8 @@ pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_m
             )
         };
     }
-    set_dwm_corner_preference(hwnd, dwm_corner_preference(custom_shadow));
+    let corners = dwm_corner_preference(custom_shadow);
+    set_dwm_corner_preference(hwnd, corners);
     let none = DWMWA_COLOR_NONE_VALUE;
     // SAFETY: Drops the 1px Win11 border that would trace the smaller system corner.
     let _ = unsafe {
@@ -135,6 +203,7 @@ pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_m
             std::mem::size_of_val(&none) as u32,
         )
     };
+    corners
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -245,6 +314,36 @@ pub enum WinCursor {
     Text,
     /// A system cursor by its `IDC_*` number, as a web page asks for one.
     System(u16),
+    /// A cursor by its handle (a web page's own picture), which stays its owner's.
+    Handle(usize),
+    /// No cursor over the window: a web page hid it (a film playing).
+    Hidden,
+}
+
+/// Puts up `shape` as the cursor now.
+fn apply_cursor(shape: WinCursor) {
+    let idc = match shape {
+        WinCursor::Hidden => {
+            // SAFETY: No cursor until the next `WM_SETCURSOR` says otherwise.
+            unsafe { SetCursor(None) };
+            return;
+        }
+        WinCursor::Handle(handle) => {
+            // SAFETY: A live cursor handle its owner keeps while it is shown.
+            unsafe { SetCursor(Some(windows::Win32::UI::WindowsAndMessaging::HCURSOR(handle as *mut core::ffi::c_void))) };
+            return;
+        }
+        WinCursor::Arrow => IDC_ARROW,
+        WinCursor::ResizeEw => IDC_SIZEWE,
+        WinCursor::ResizeNs => IDC_SIZENS,
+        WinCursor::Text => IDC_IBEAM,
+        // MAKEINTRESOURCE of the cursor's number.
+        WinCursor::System(id) => PCWSTR(std::ptr::without_provenance(id as usize)),
+    };
+    // SAFETY: A shared system cursor, set on this thread.
+    if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
+        unsafe { SetCursor(Some(cur)) };
+    }
 }
 
 /// Configuration for creating a standardized borderless `MakoAppWindow`.
@@ -574,9 +673,17 @@ pub struct MakoAppWindow {
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
     tracking_leave: bool,
+    /// The first half of a character that comes in two (`whole_character`).
+    half_typed: u16,
     show_on_loop_start: bool,
     last_system_dark_mode: bool,
     last_system_reduce_motion: bool,
+    /// The corners asked of DWM outside full screen.
+    corners: DWM_WINDOW_CORNER_PREFERENCE,
+    /// Set while the window fills its display.
+    before_full_screen: Option<BeforeFullScreen>,
+    /// Hears of what is dragged over it, when it takes drops.
+    drops: Option<crate::window_drop::DropTarget>,
     _ole: Option<OleInitGuard>,
 }
 
@@ -692,11 +799,11 @@ impl MakoAppWindow {
             (create_hwnd(Default::default(), style)?, None)
         };
 
-        if config.golden_gate_frame && host_backdrop.is_some() {
-            apply_golden_gate_frame(hwnd, mako_ui::CornerRadius::WINDOW, config.dark_mode);
+        let corners = if config.golden_gate_frame && host_backdrop.is_some() {
+            apply_golden_gate_frame(hwnd, mako_ui::CornerRadius::WINDOW, config.dark_mode)
         } else {
-            apply_system_rounded_corners(hwnd);
-        }
+            apply_system_rounded_corners(hwnd)
+        };
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC, 0, None);
         let mut win = Self {
             hwnd,
@@ -710,15 +817,22 @@ impl MakoAppWindow {
             vsync_pacer,
             anim_active: false,
             tracking_leave: false,
+            half_typed: 0,
             show_on_loop_start: show,
             last_system_dark_mode: windows_apps_use_dark_theme(),
             last_system_reduce_motion: crate::app_kit::input::system_prefers_reduced_motion(),
+            corners,
+            before_full_screen: None,
+            drops: None,
             _ole: ole,
         };
         win.set_dark_mode(config.dark_mode);
         if config.accept_drops {
-            // SAFETY: Registers HWND for Explorer drag-and-drop.
-            unsafe { DragAcceptFiles(hwnd, true) };
+            win.drops = crate::window_drop::DropTarget::register(hwnd);
+            if win.drops.is_none() {
+                // SAFETY: Files alone, the older way, when OLE is not there.
+                unsafe { DragAcceptFiles(hwnd, true) };
+            }
         }
         // Force Win32 to recompute non-client area via `WM_NCCALCSIZE` (removes native titlebar).
         // SAFETY: Standard Win32 frame refresh call.
@@ -768,6 +882,68 @@ impl MakoAppWindow {
     pub fn is_maximized(&self) -> bool {
         // SAFETY: Read-only Win32 query.
         unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    /// Whether it fills its whole display, over the menu bar and the Dock (a video in full
+    /// screen).
+    pub fn is_full_screen(&self) -> bool {
+        self.before_full_screen.is_some()
+    }
+
+    /// Where it is, or, in full screen, where it was and goes back to; none while minimized or
+    /// maximized (under a page in full screen too).
+    pub fn placed_rect(&self) -> Option<ScreenRect> {
+        if self.is_minimized() || self.is_maximized() {
+            return None;
+        }
+        Some(self.before_full_screen.map_or_else(|| self.window_rect(), |before| before.rect))
+    }
+
+    /// Fills the whole display the window is on, with no title bar or frame, so the shell takes
+    /// it for an app in full screen and its menu bar and Dock there step aside; or goes back to
+    /// the place, size and state (maximized or not) it had before. Returns whether it changed.
+    pub fn set_full_screen(&mut self, on: bool) -> bool {
+        let hwnd = self.hwnd;
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        match (on, self.before_full_screen) {
+            (true, None) => {
+                let Some(display) = display_rect(hwnd) else {
+                    return false;
+                };
+                let style = window_style(hwnd);
+                self.before_full_screen = Some(BeforeFullScreen {
+                    style,
+                    rect: self.window_rect(),
+                });
+                set_dwm_corner_preference(hwnd, DWMWCP_DONOTROUND);
+                // SAFETY: Restyles and moves this thread's own window.
+                unsafe {
+                    SetWindowLongW(hwnd, GWL_STYLE, full_screen_style(style) as i32);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        display.x,
+                        display.y,
+                        display.width,
+                        display.height,
+                        flags,
+                    );
+                }
+            }
+            (false, Some(before)) => {
+                self.before_full_screen = None;
+                let r = before.rect;
+                // SAFETY: Restyles and moves this thread's own window.
+                unsafe {
+                    SetWindowLongW(hwnd, GWL_STYLE, before.style as i32);
+                    let _ = SetWindowPos(hwnd, None, r.x, r.y, r.width, r.height, flags);
+                }
+                set_dwm_corner_preference(hwnd, self.corners);
+            }
+            _ => return false,
+        }
+        self.update_window_corners();
+        true
     }
 
     pub fn is_visible(&self) -> bool {
@@ -843,17 +1019,7 @@ impl MakoAppWindow {
     }
 
     pub fn monitor_rect(&self) -> ScreenRect {
-        // SAFETY: Queries monitor bounds containing this window.
-        let hmon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-            let r = mi.rcMonitor;
-            return ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
-        }
-        primary_monitor_metrics().screen_rect
+        display_rect(self.hwnd).unwrap_or_else(|| primary_monitor_metrics().screen_rect)
     }
 
     pub fn client_to_screen(&self, local_x: f32, local_y: f32) -> (i32, i32) {
@@ -906,9 +1072,9 @@ impl MakoAppWindow {
         if !self.golden_gate_frame {
             return;
         }
-        let maximized = self.is_maximized();
+        let square = self.is_maximized() || self.is_full_screen();
         let dpi = self.client_size_and_dpi().2;
-        let radius = if maximized {
+        let radius = if square {
             0.0
         } else {
             (mako_ui::CornerRadius::WINDOW * dpi).round()
@@ -972,8 +1138,27 @@ impl MakoAppWindow {
     }
 
     pub fn capture_pointer(&self) {
-        // SAFETY: The window belongs to the current UI thread.
-        unsafe { SetCapture(self.hwnd) };
+        // SAFETY: The window belongs to the current UI thread. Taking it again would tell the
+        // window that it lost it.
+        unsafe {
+            if GetCapture() != self.hwnd {
+                SetCapture(self.hwnd);
+            }
+        }
+    }
+
+    /// Puts up `shape` at once while the mouse is over this window, without waiting for it to
+    /// move: a page that hides the cursor while a film plays does so with the mouse still.
+    pub fn show_cursor(&self, shape: WinCursor) {
+        let mut pt = POINT::default();
+        // SAFETY: Reads where the mouse is and which window is under it.
+        let over = unsafe {
+            GetCursorPos(&mut pt).is_ok()
+                && windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) == self.hwnd
+        };
+        if over {
+            apply_cursor(shape);
+        }
     }
 
     pub fn release_pointer(&self) {
@@ -1109,6 +1294,7 @@ impl MakoAppWindow {
 impl Drop for MakoAppWindow {
     fn drop(&mut self) {
         self.set_animating(false);
+        self.drops = None;
         // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
         self.host_backdrop = None;
         self.dcomp_ctx = None;
@@ -1123,6 +1309,25 @@ impl Drop for MakoAppWindow {
 struct DynLoopContext<'a> {
     window: &'a mut MakoAppWindow,
     handler: &'a mut dyn AppWindowHandler,
+}
+
+/// Something is dragged over a window that has no answer of its own: it takes files, and the
+/// pictures of a page as files too.
+fn files_dragged(ctx: &mut DynLoopContext<'_>) -> isize {
+    use crate::window_drop::{Phase, answer_step, take_step};
+    let Some(mut step) = take_step() else {
+        return 0;
+    };
+    let taken = step.offer.has_files() && step.phase != Phase::Leave;
+    if taken && step.phase == Phase::Drop {
+        let paths = step.take_files();
+        if !paths.is_empty() {
+            ctx.handler.on_event(ctx.window, AppWindowEvent::ExternalDrop(paths));
+        }
+    }
+    step.effect = if taken { step.copies() } else { windows::Win32::System::Ole::DROPEFFECT_NONE };
+    answer_step(step);
+    1
 }
 
 pub(crate) fn current_modifiers() -> WinModifiers {
@@ -1180,8 +1385,11 @@ pub mod vk {
     pub const DELETE: u16 = VK_DELETE.0;
     pub const SPACE: u16 = VK_SPACE.0;
     pub const TAB: u16 = VK_TAB.0;
+    /// The key that opens the menu of what is chosen.
+    pub const APPS: u16 = 0x5D;
     pub const F2: u16 = VK_F2.0;
     pub const F5: u16 = VK_F5.0;
+    pub const F11: u16 = VK_F11.0;
     pub const OEM_PLUS: u16 = VK_OEM_PLUS.0;
     pub const OEM_MINUS: u16 = VK_OEM_MINUS.0;
     pub const ADD: u16 = VK_ADD.0;
@@ -1205,8 +1413,22 @@ unsafe extern "system" fn app_wnd_proc(
     // Keep attached Golden Gate shadow synchronized with this window (no-op if none attached).
     crate::settings_shadow::observe(hwnd, msg, wparam.0);
     // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
+    // In full screen it keeps to its whole display. Read from its style, not its state, which is
+    // borrowed while it is put there.
+    if msg == WM_WINDOWPOSCHANGING
+        && lparam.0 != 0
+        && is_full_screen_style(window_style(hwnd))
+        && let Some(display) = display_rect(hwnd)
+    {
+        // SAFETY: `lparam` is the `WINDOWPOS` Windows is about to apply.
+        keep_on_display(unsafe { &mut *(lparam.0 as *mut WINDOWPOS) }, display);
+    }
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
-        if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {
+        // A maximized window in full screen keeps its state but has no frame to hide.
+        if unsafe { IsZoomed(hwnd).as_bool() }
+            && !is_full_screen_style(window_style(hwnd))
+            && lparam.0 != 0
+        {
             // Inset maximized client rect by invisible sizing border so edges never clip off-screen.
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
             let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -1285,6 +1507,9 @@ unsafe extern "system" fn app_wnd_proc(
     {
         return LRESULT(answer);
     }
+    if msg == crate::window_drop::DRAGGED_OVER {
+        return LRESULT(files_dragged(ctx));
+    }
 
     if msg != 0 && msg == window_button_query_message() {
         let mut client = POINT {
@@ -1317,8 +1542,10 @@ unsafe extern "system" fn app_wnd_proc(
             let mut pt = POINT { x: sx, y: sy };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
             let hit = ctx.handler.chrome_hit_test(pt.x as f32, pt.y as f32);
-            let hit = if !ctx.window.resizable
-                && matches!(hit, ChromeHitTarget::Resize(_))
+            // In full screen it is neither resized nor dragged.
+            let fixed = !ctx.window.resizable || ctx.window.is_full_screen();
+            let hit = if fixed && matches!(hit, ChromeHitTarget::Resize(_))
+                || ctx.window.is_full_screen() && hit == ChromeHitTarget::DragArea
             {
                 ChromeHitTarget::Client
             } else {
@@ -1328,17 +1555,7 @@ unsafe extern "system" fn app_wnd_proc(
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                let idc = match ctx.handler.cursor_shape() {
-                    WinCursor::Arrow => IDC_ARROW,
-                    WinCursor::ResizeEw => IDC_SIZEWE,
-                    WinCursor::ResizeNs => IDC_SIZENS,
-                    WinCursor::Text => IDC_IBEAM,
-                    // MAKEINTRESOURCE of the cursor's number.
-                    WinCursor::System(id) => PCWSTR(std::ptr::without_provenance(id as usize)),
-                };
-                if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
-                    unsafe { SetCursor(Some(cur)) };
-                }
+                apply_cursor(ctx.handler.cursor_shape());
                 return LRESULT(1);
             }
             drop(context);
@@ -1486,7 +1703,9 @@ unsafe extern "system" fn app_wnd_proc(
                 .on_event(ctx.window, AppWindowEvent::MouseLeave);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        // The second of two quick presses comes as a double click: only the left button has one of
+        // its own, for the others it is a press like any other.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             let button = match msg {
                 WM_LBUTTONDOWN => {
                     if ctx.window.auto_capture_on_lbutton {
@@ -1496,7 +1715,7 @@ unsafe extern "system" fn app_wnd_proc(
                     }
                     0
                 }
-                WM_RBUTTONDOWN => 1,
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => 1,
                 _ => 2,
             };
             let x = signed_lo_word(lparam.0) as f32;
@@ -1546,7 +1765,7 @@ unsafe extern "system" fn app_wnd_proc(
             );
             LRESULT(0)
         }
-        WM_XBUTTONDOWN => {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xbtn == 1 { 3 } else { 4 };
             let x = signed_lo_word(lparam.0) as f32;
@@ -1632,7 +1851,7 @@ unsafe extern "system" fn app_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+            if let Some(ch) = whole_character(&mut ctx.window.half_typed, wparam.0 as u32) {
                 ctx.handler.on_event(ctx.window, AppWindowEvent::Char(ch));
             }
             LRESULT(0)
@@ -1707,6 +1926,83 @@ unsafe extern "system" fn app_wnd_proc(
             drop(context);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+#[cfg(test)]
+mod full_screen_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SET_WINDOW_POS_FLAGS, SWP_NOOWNERZORDER, WS_BORDER, WS_MAXIMIZE,
+    };
+
+    const STANDARD: u32 = WS_OVERLAPPED.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_CLIPCHILDREN.0
+        | WS_THICKFRAME.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0;
+
+    fn pos(x: i32, y: i32, cx: i32, cy: i32, flags: SET_WINDOW_POS_FLAGS) -> WINDOWPOS {
+        WINDOWPOS {
+            x,
+            y,
+            cx,
+            cy,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_screen_drops_the_title_bar_and_frame_and_keeps_the_rest() {
+        let style = full_screen_style(STANDARD);
+        assert_eq!(style & WS_CAPTION.0, 0);
+        assert_eq!(style & WS_THICKFRAME.0, 0);
+        assert_eq!(style, STANDARD & !(WS_CAPTION.0 | WS_THICKFRAME.0));
+        // A maximized window stays so, to go back to being maximized.
+        let maximized = full_screen_style(STANDARD | WS_MAXIMIZE.0);
+        assert_ne!(maximized & WS_MAXIMIZE.0, 0);
+    }
+
+    #[test]
+    fn only_a_window_without_its_title_bar_is_in_full_screen() {
+        assert!(!is_full_screen_style(STANDARD));
+        assert!(!is_full_screen_style(STANDARD | WS_MAXIMIZE.0));
+        assert!(is_full_screen_style(full_screen_style(STANDARD)));
+        assert!(is_full_screen_style(full_screen_style(STANDARD | WS_MAXIMIZE.0)));
+        // Half a caption, a border alone, is none.
+        assert!(is_full_screen_style((STANDARD & !WS_CAPTION.0) | WS_BORDER.0));
+    }
+
+    #[test]
+    fn a_window_in_full_screen_lands_on_its_whole_display_wherever_it_is_sent() {
+        let display = ScreenRect::new(-1366, 0, 1366, 768);
+        // The work area changed and Windows lays a maximized window out again below the bar.
+        let mut moved = pos(-1366, 24, 1366, 700, SWP_NOZORDER | SWP_NOACTIVATE);
+        keep_on_display(&mut moved, display);
+        assert_eq!((moved.x, moved.y, moved.cx, moved.cy), (-1366, 0, 1366, 768));
+        assert_eq!(moved.flags, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        // Sized alone, it is placed too.
+        let mut sized = pos(0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER);
+        keep_on_display(&mut sized, display);
+        assert_eq!((sized.x, sized.y, sized.cx, sized.cy), (-1366, 0, 1366, 768));
+        assert_eq!(sized.flags & SWP_NOMOVE, SET_WINDOW_POS_FLAGS(0));
+    }
+
+    #[test]
+    fn a_change_of_order_or_frame_alone_is_left_as_it_is() {
+        let display = ScreenRect::new(0, 0, 1920, 1080);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        let mut kept = pos(5, 6, 7, 8, flags);
+        keep_on_display(&mut kept, display);
+        assert_eq!((kept.x, kept.y, kept.cx, kept.cy, kept.flags), (5, 6, 7, 8, flags));
+
+        let mut nowhere = pos(5, 6, 7, 8, SWP_NOZORDER);
+        keep_on_display(&mut nowhere, ScreenRect::new(0, 0, 0, 0));
+        assert_eq!((nowhere.x, nowhere.y, nowhere.cx, nowhere.cy), (5, 6, 7, 8));
     }
 }
 

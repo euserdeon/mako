@@ -25,6 +25,14 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// A percentage, its number written already: "20%", with the space some languages put before the sign.
+pub fn format_percent(number: &str, lang: Language) -> String {
+    match lang {
+        Language::FrFr | Language::DeDe => format!("{number}\u{a0}%"),
+        _ => format!("{number}%"),
+    }
+}
+
 /// Formats a byte count in Finder's compact readable style (`"420 B"`, `"1.4 KB"`, `"120 KB"`, `"104 GB"`),
 /// using one decimal digit for values below 100 and zero decimals from 100 upward.
 pub fn format_bytes_compact(bytes: u64) -> String {
@@ -90,6 +98,31 @@ pub fn format_duration_hm(secs: u32) -> String {
     format!("{h}:{m:02}")
 }
 
+/// A day and its month as a language writes them side by side: `"7 dez"`, `"Dec 7"`, `"7. Dez"`.
+pub fn format_day_month(day: u8, month: &str, lang: Language) -> String {
+    match lang {
+        Language::EnUs => format!("{month} {day}"),
+        Language::DeDe => format!("{day}. {month}"),
+        _ => format!("{day} {month}"),
+    }
+}
+
+/// A month within a sentence: only English and German keep its capital.
+pub fn month_in_a_sentence(month: &str, lang: Language) -> String {
+    match lang {
+        Language::EnUs | Language::DeDe => month.to_string(),
+        _ => month.to_lowercase(),
+    }
+}
+
+/// `noun` within a sentence: German nouns keep their capital.
+pub fn noun_in_a_sentence(noun: &str, lang: Language) -> String {
+    match lang {
+        Language::DeDe => noun.to_string(),
+        _ => noun.to_lowercase(),
+    }
+}
+
 /// Formats a full localized date heading (e.g., `"Quarta-feira, 1 de Abril"` or `"Wednesday, April 1"`).
 pub fn format_calendar_heading(
     month: u8,
@@ -104,6 +137,9 @@ pub fn format_calendar_heading(
     match lang {
         Language::PtBr => format!("{wd}, {day}{joiner}{mo}"),
         Language::EnUs => format!("{wd}, {mo}{joiner}{day}"),
+        // Neither has a comma there.
+        Language::FrFr | Language::ItIt => format!("{wd} {day}{joiner}{}", month_in_a_sentence(mo, lang)),
+        _ => format!("{wd}, {day}{joiner}{}", month_in_a_sentence(mo, lang)),
     }
 }
 
@@ -135,6 +171,8 @@ mod tests {
         assert_eq!(format_remaining_duration(45 * 60), "45 min");
         assert_eq!(format_remaining_duration(3 * 3600 + 5 * 60), "3h 05m");
         assert_eq!(format_duration_hm(3 * 3600 + 45 * 60), "3:45");
+        assert_eq!(format_percent("20", Language::PtBr), "20%");
+        assert_eq!(format_percent("0,2", Language::FrFr), "0,2\u{a0}%");
 
         assert_eq!(
             format_calendar_heading(4, 1, 3, Language::PtBr),
@@ -144,5 +182,14 @@ mod tests {
             format_calendar_heading(4, 1, 3, Language::EnUs),
             "Wednesday, April 1"
         );
+        assert_eq!(format_calendar_heading(4, 1, 3, Language::DeDe), "Mittwoch, 1. April");
+        assert_eq!(format_calendar_heading(4, 1, 3, Language::EsEs).to_lowercase(), "mi\u{e9}rcoles, 1 de abril");
+        assert_eq!(format_calendar_heading(4, 1, 3, Language::FrFr).to_lowercase(), "mercredi 1 avril");
+        assert_eq!(format_calendar_heading(4, 1, 3, Language::ItIt).to_lowercase(), "mercoled\u{ec} 1 aprile");
+        assert_eq!(noun_in_a_sentence("Landungen", Language::DeDe), "Landungen");
+        assert_eq!(noun_in_a_sentence("Landings", Language::EnUs), "landings");
+        assert_eq!(format_day_month(7, "Dez", Language::DeDe), "7. Dez");
+        assert_eq!(format_day_month(7, "d\u{e9}c.", Language::FrFr), "7 d\u{e9}c.");
+        assert_eq!(format_day_month(7, "Dec", Language::EnUs), "Dec 7");
     }
 }

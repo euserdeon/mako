@@ -1073,7 +1073,7 @@ unsafe fn wic_source_to_scaled_bitmap_with_size(
     Ok((IconBitmap::new(dst_w, dst_h, pixels), src_w, src_h))
 }
 
-unsafe fn wic_source_to_scaled_bitmap(
+pub(crate) unsafe fn wic_source_to_scaled_bitmap(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
     max_w: u32,

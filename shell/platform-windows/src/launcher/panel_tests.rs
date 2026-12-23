@@ -5,12 +5,16 @@ use shell_core::calendar::{Date, Event};
 use shell_core::{LauncherSize, MediaPlaybackState};
 
 use super::super::{MenuPalette, PanelFonts, xrgb_to_rgb};
-use super::plan::FOOT_INSET;
+use super::plan::{FOOT_INSET, INSET};
 use super::side::{Level, Quick};
 use super::*;
 use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
 use super::super::page_turn::{PagePicture, picture_of};
+use crate::launcher::pour::CORNER;
 use crate::launcher::snapshots::{behind_in, desktop, scene, snapshot_dir, write_png};
+
+#[path = "style_tests.rs"]
+mod styles;
 
 /// A display no real Dock is on, as what the Docks say is the whole process's.
 const DISPLAY: ScreenRect = ScreenRect::new(-6000, 0, 1920, 1080);
@@ -173,10 +177,21 @@ fn places() -> Vec<(ScreenRect, f32, DockSide)> {
     all
 }
 
-/// What Settings can ask for, from everything to next to nothing.
+/// What Settings can ask for, from everything to next to nothing, in every style.
 fn choices() -> Vec<LauncherPreferences> {
     let mut all = Vec::new();
-    for size in LauncherSize::ALL {
+    for style in LauncherStyle::ALL {
+        // By itself it has one size only.
+        let sizes = if style.floats() { 1 } else { LauncherSize::ALL.len() };
+        let own = choices_as_classic(&LauncherSize::ALL[..sizes]).into_iter();
+        all.extend(own.map(|preferences| LauncherPreferences { style, ..preferences }));
+    }
+    all
+}
+
+fn choices_as_classic(sizes: &[LauncherSize]) -> Vec<LauncherPreferences> {
+    let mut all = Vec::new();
+    for &size in sizes {
         all.push(LauncherPreferences {
             size,
             ..LauncherPreferences::default()
@@ -220,15 +235,19 @@ fn it_fits_every_display_beside_its_dock_however_it_is_set_up() {
             let at = format!("{display:?} at {scale} {side:?} {:?}: {card:?}", preferences.size);
             assert!(card.x >= display.x && card.right() <= display.right(), "{at}");
             assert!(card.y >= display.y && card.bottom() <= display.bottom(), "{at}");
+            assert!(plan.apps.rows >= 1 && plan.field.w >= 200.0, "{at} {plan:?}");
+            assert!(plan.used.is_none_or(|grid| grid.rows >= 1), "{at}");
             let [dx, dy, dw, _] = dock.rest;
             let gap = match side {
                 DockSide::Bottom => dy - card.bottom() as f32,
                 DockSide::Left => card.x as f32 - (dx + dw),
                 DockSide::Right => dx - card.right() as f32,
             };
-            assert!((gap - GAP * scale).abs() <= 1.0, "{at}");
-            assert!(plan.apps.rows >= 1 && plan.field.w >= 200.0, "{at} {plan:?}");
-            assert!(plan.used.is_none_or(|grid| grid.rows >= 1), "{at}");
+            if preferences.style.floats() {
+                assert!(gap >= GAP * scale - 1.0, "clear of the Dock: {at}");
+            } else {
+                assert!((gap - GAP * scale).abs() <= 1.0, "{at}");
+            }
         }
     }
 }
@@ -243,9 +262,12 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
             let mut panel = panel_for(&opening, side);
             panel.side.play(side::playing(None));
             let mut pages: Vec<Page> = panel.choice.tabs.iter().copied().map(Page::Tab).collect();
-            pages.extend([Page::Account, Page::Confirm(PowerAction::Restart)]);
+            if !panel.plan.style.floats() {
+                pages.extend([Page::Account, Page::Confirm(PowerAction::Restart)]);
+            }
             for (page, split) in pages.into_iter().flat_map(|page| [(page, false), (page, true)]) {
                 panel.turn_to(page, 0.0);
+                panel.grown = panel.wants().map(Spring1D::new);
                 panel.set_split(split && panel.plan.power.is_some());
                 let view = panel.view_rect();
                 let (w, h) = (panel.card.width as f32, panel.card.height as f32);
@@ -254,7 +276,9 @@ fn what_can_be_pressed_is_inside_the_panel_and_never_overlaps() {
                 controls.retain(|&(control, r)| {
                     !panel.scrolls(control) || r.bottom() <= view.bottom() + 0.5
                 });
-                let field = panel.px(panel.plan.field);
+                // The tabs of one by itself are in the field, past its text.
+                let alone = panel.plan.style.floats();
+                let field = if alone { panel.text_rect() } else { panel.px(panel.plan.field) };
                 let at = format!("{page:?} {split} on {display:?} at {scale} {side:?} {preferences:?}");
                 for (i, (control, r)) in controls.iter().enumerate() {
                     assert!(r.x >= 0.0 && r.y >= 0.0, "{control:?} {at}");
@@ -281,6 +305,7 @@ fn every_raised_card_has_its_glass() {
             panel.turn_to(Page::Tab(tab), 0.0);
             let raised = panel.raised().len();
             assert!(raised <= crate::glass_menu::gpu::MAX_GLASS_CARDS, "{tab:?}: {raised}");
+            settle(&mut panel);
             assert_eq!(panel.face().count, raised);
         }
     }
@@ -571,20 +596,27 @@ fn without_animations_the_bar_changes_at_once() {
 /// Every name along the bottom is whole in its place, in every language, however narrow it gets.
 #[test]
 fn the_names_along_the_bottom_fit() {
+    // Only the classic one has them, and each is as wide wherever it is.
+    let mut widths = std::collections::HashMap::new();
+    let mut classic = choices();
+    classic.retain(|preferences| preferences.style == LauncherStyle::Classic);
     for lang in Language::ALL {
         for (display, scale, side) in places() {
-            for preferences in choices() {
+            for &preferences in &classic {
                 let mut opening = opening(display, scale, lang);
                 opening.preferences = preferences;
                 let panel = panel_for(&opening, side);
                 let at = format!("{lang:?} on {display:?} at {scale} {side:?} {preferences:?}");
                 for (name, room) in panel.foot_names() {
-                    let w = paint::foot_width(name, scale);
+                    let w = *widths
+                        .entry((name.to_string(), scale.to_bits()))
+                        .or_insert_with(|| paint::foot_width(name, scale));
                     assert!(w <= room, "{name} is {w} of {room}: {at}");
                 }
             }
         }
     }
+    assert!(!widths.is_empty(), "none was measured");
 }
 
 #[test]
@@ -1095,7 +1127,7 @@ fn light_glass_is_never_dark_nor_dark_glass_light() {
         corner_radius: 18.6,
         side: DockSide::Bottom,
     };
-    let mut glass = super::pour([60.0, 40.0, 780.0, 560.0], dock, 1.0, 1.0);
+    let mut glass = super::pour([60.0, 40.0, 780.0, 560.0], CORNER, dock, 1.0, 1.0);
     for (theme, light_text) in [(DockTheme::light(), false), (DockTheme::dark(), true)] {
         glass.fuse.light_text = light_text;
         for blur in [0.0, 1.0] {
@@ -1540,8 +1572,9 @@ fn the_search_is_on_top_and_the_account_across_from_the_tabs() {
         assert_eq!((tabs.x, tabs.bottom()), (FOOT_INSET, plan.h - FOOT_INSET));
         assert_eq!(power.right(), plan.w - FOOT_INSET);
         assert_eq!(tabs.h * 0.5 + FOOT_INSET, CORNER, "as round about that point too");
-        assert!(plan.account.right() < power.x && plan.account.x - tabs.right() >= 40.0, "{size:?}");
-        assert!(plan.account.w > plan.account.h, "the name has room at {size:?}");
+        let account = plan.account.unwrap();
+        assert!(account.right() < power.x && account.x - tabs.right() >= 40.0, "{size:?}");
+        assert!(account.w > account.h, "the name has room at {size:?}");
     }
 }
 

@@ -1,5 +1,5 @@
 use shell_core::{DockTheme, DockThemeMode, IconBitmap};
-use shell_ui::{DockRenderScene, RectF, TooltipLayout};
+use shell_ui::{DockRenderScene, RectF};
 use tidal_glass::math::{
     ColorRgb, Vec2, continuous_corner_span, sdf_continuous_rect_with_grad,
     sdf_rounded_squircle_with_grad,
@@ -77,7 +77,7 @@ impl TidalGlassDockRenderer {
         self.baked_key = None;
     }
 
-    /// Produces the CPU hit mask and the premultiplied icons, indicators and tooltip for the GPU.
+    /// Produces the CPU hit mask and the premultiplied icons and indicators for the GPU.
     pub fn render_gpu_layers<'a>(
         scene: &DockRenderScene,
         theme: &DockTheme,
@@ -373,7 +373,7 @@ fn draw_foreground_overlay<'a>(
     }
 
     for &sep in &scene.separators {
-        draw_separator(dst, w, h, sep, theme.separator_argb);
+        draw_separator(dst, w, h, sep, light_argb(theme.separator_light));
     }
 
     // Non-dragged shadows sit under all non-dragged icons, including when magnified neighbors overlap.
@@ -394,21 +394,8 @@ fn draw_foreground_overlay<'a>(
         }
         if slot.is_running && theme.show_indicators {
             let (dx, dy) = slot.dot_center;
-            draw_aa_circle(
-                dst,
-                w,
-                h,
-                dx,
-                dy + 0.5,
-                theme.dot_radius + 0.75,
-                0x54_000000,
-            );
-            let dot_argb = if slot.is_focused {
-                theme.dot_active_argb
-            } else {
-                theme.dot_running_argb
-            };
-            draw_aa_circle(dst, w, h, dx, dy, theme.dot_radius, dot_argb);
+            let dot = light_argb(theme.dot_light);
+            draw_aa_circle(dst, w, h, dx, dy, theme.dot_radius, dot);
         }
         if let Some(([bx, by], r)) = slot.attention_badge() {
             draw_aa_circle(dst, w, h, bx, by + 1.0, r + 1.3, 0x60_000000);
@@ -426,10 +413,6 @@ fn draw_foreground_overlay<'a>(
             blit_icon_bilinear_premul(dst, w, h, icon, slot.rect, slot.opacity);
         }
     }
-
-    if let Some(ref tip) = scene.tooltip {
-        draw_tooltip(dst, w, h, tip, theme);
-    }
 }
 
 fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&IconBitmap]) -> u64 {
@@ -444,8 +427,8 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
     mix(&mut h, scene.pill_rect.y.to_bits() as u64);
     mix(&mut h, scene.pill_rect.width.to_bits() as u64);
     mix(&mut h, scene.pill_rect.height.to_bits() as u64);
-    mix(&mut h, theme.dot_active_argb as u64);
-    mix(&mut h, theme.separator_argb as u64);
+    mix(&mut h, u64::from(theme.dot_light.to_bits()));
+    mix(&mut h, u64::from(theme.separator_light.to_bits()));
     mix(&mut h, (theme.mode as u64) + 1);
     mix(&mut h, u64::from(theme.show_indicators));
     for &sep in &scene.separators {
@@ -558,41 +541,25 @@ pub fn generate_fallback_icon(label: &str, size: u32) -> IconBitmap {
     IconBitmap::new(size, size, pixels)
 }
 
+/// Black or white to lay over the glass for `light` taken from it or added to it. What this renderer
+/// draws is laid over the glass later, so it is as much only over glass halfway between the two.
+fn light_argb(light: f32) -> u32 {
+    let alpha = (light.abs() * 2.0).min(1.0) * 255.0;
+    let tone = if light < 0.0 { 0x00_000000 } else { 0x00_FFFFFF };
+    (alpha.round() as u32) << 24 | tone
+}
+
 fn draw_separator(dst: &mut [u32], w: usize, h: usize, rect: RectF, argb: u32) {
     let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
     let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
-    let x_start = rect.x.floor().max(0.0) as usize;
-    let x_end = rect.right().ceil().min(w as f32) as usize;
-    let y_start = rect.y.floor().max(0.0) as usize;
-    let y_end = rect.bottom().ceil().min(h as f32) as usize;
-    let horiz = rect.width > rect.height;
-    let span = if horiz {
-        rect.width.max(1.0)
-    } else {
-        rect.height.max(1.0)
+    // How much of a pixel is between `from` and `to`.
+    let part = |at: usize, from: f32, to: f32| {
+        ((at as f32 + 1.0).min(to) - (at as f32).max(from)).clamp(0.0, 1.0)
     };
-    let center_across = if horiz {
-        rect.center_y()
-    } else {
-        rect.center_x()
-    };
-
-    for y in y_start..y_end {
-        let fy = y as f32 + 0.5;
-        for x in x_start..x_end {
-            let fx = x as f32 + 0.5;
-            let along_t = if horiz {
-                ((fx - rect.x) / span).clamp(0.0, 1.0)
-            } else {
-                ((fy - rect.y) / span).clamp(0.0, 1.0)
-            };
-            let tip_fade = (along_t * 5.0).min((1.0 - along_t) * 5.0).clamp(0.0, 1.0);
-            let across_cov = if horiz {
-                (1.0 - (fy - center_across).abs()).clamp(0.0, 1.0)
-            } else {
-                (1.0 - (fx - center_across).abs()).clamp(0.0, 1.0)
-            };
-            let a = base_a * tip_fade * across_cov;
+    for y in rect.y.floor().max(0.0) as usize..rect.bottom().ceil().min(h as f32) as usize {
+        let down = part(y, rect.y, rect.bottom());
+        for x in rect.x.floor().max(0.0) as usize..rect.right().ceil().min(w as f32) as usize {
+            let a = base_a * down * part(x, rect.x, rect.right());
             if a > 1e-3 {
                 let idx = y * w + x;
                 dst[idx] = blend_premul_over(dst[idx], pack_premul_argb(col, a));
@@ -927,31 +894,6 @@ fn draw_aa_circle(dst: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, radius:
             }
         }
     }
-}
-
-fn draw_tooltip(dst: &mut [u32], w: usize, h: usize, tip: &TooltipLayout, theme: &DockTheme) {
-    if tip.alpha <= 0.01 || tip.label.is_empty() {
-        return;
-    }
-    thread_local! {
-        static TOOLTIP_TEXT: std::cell::RefCell<mako_ui::TextEngine> =
-            std::cell::RefCell::new(mako_ui::TextEngine::default());
-    }
-    let scale = (tip.rect.height / 24.0).clamp(1.0, 2.5);
-    let tokens = mako_ui::ThemeTokens::new(theme.mode.is_dark());
-    let mut canvas = mako_ui::Canvas::new(dst, w, h);
-    TOOLTIP_TEXT.with(|engine| {
-        let mut text = engine.borrow_mut();
-        mako_ui::widgets::tooltip::draw_tooltip_with_alpha(
-            &mut canvas,
-            &mut text,
-            tip.rect,
-            &tip.label,
-            &tokens,
-            scale,
-            tip.alpha,
-        );
-    });
 }
 
 #[cfg(test)]

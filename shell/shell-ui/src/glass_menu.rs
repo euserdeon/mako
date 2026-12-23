@@ -228,6 +228,8 @@ pub enum GlassMenuIcon {
     ViewIcons,
     ViewList,
     ViewColumns,
+    /// A smiling face.
+    Emoji,
 }
 
 /// Single entry inside a shared Tidal Glass popup menu (supports shortcuts, disabled items,

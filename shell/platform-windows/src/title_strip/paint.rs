@@ -167,6 +167,24 @@ pub(super) fn over(pixel: u32, under: u32) -> u32 {
     0xFF00_0000 | channel(0) | channel(8) | channel(16)
 }
 
+/// The one colour all of these come to.
+pub(super) fn mean(ink: &[u32]) -> u32 {
+    let channel = |shift: u32| {
+        let all: u64 = ink.iter().map(|ink| u64::from((ink >> shift) & 255)).sum();
+        ((all / ink.len().max(1) as u64) as u32) << shift
+    };
+    0xFF00_0000 | channel(0) | channel(8) | channel(16)
+}
+
+/// An opaque colour with `part` of another in it.
+pub(super) fn mix(ink: u32, other: u32, part: f32) -> u32 {
+    let channel = |shift: u32| {
+        let [ink, other] = [ink, other].map(|ink| ((ink >> shift) & 255) as f32);
+        ((ink + (other - ink) * part).round() as u32) << shift
+    };
+    0xFF00_0000 | channel(0) | channel(8) | channel(16)
+}
+
 /// A premultiplied pixel at `cover` of its strength.
 fn faded(pixel: u32, cover: f32) -> u32 {
     [0, 8, 16, 24]

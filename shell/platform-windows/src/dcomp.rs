@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
     IDXGISwapChain2,
@@ -206,6 +206,14 @@ impl DCompWindowSurface {
     pub(crate) fn present_gpu(&self) -> windows::core::Result<()> {
         // SAFETY: The window thread submits the render and the flip on the same device.
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// The last present that reached the screen, and the refresh it did at: for the frame log.
+    pub(crate) fn last_shown(&self) -> Option<(u32, u32)> {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: A read-only query into a local.
+        unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.ok()?;
+        Some((stats.PresentCount, stats.PresentRefreshCount))
     }
 
     pub(crate) fn present_gpu_vsync(&self) -> windows::core::Result<()> {

@@ -2,6 +2,8 @@
 //! - Lone tap of the Windows key → Mako Launcher (in place of Windows Start)
 //! - `Win+E` → Mako Finder (in place of Windows File Explorer)
 //! - `Ctrl+Shift+Esc` → Mako Activity Monitor (in place of Windows Task Manager)
+//! - `Win+Tab` → Mission Control (in place of Windows Task View), only when asked for in Settings
+//! - `Win+.` → Mako's emojis (Windows' own stay at `Win+;`)
 //!
 //! Safety invariants:
 //! - One lightweight `WH_KEYBOARD_LL` thread handles all enabled shortcuts; when every toggle is
@@ -28,7 +30,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_E, VK_ESCAPE,
-    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG,
@@ -42,6 +44,10 @@ pub const WM_APP_LAUNCHER_KEY: u32 = 0x8000 + 57;
 pub const WM_APP_FINDER_KEY: u32 = 0x8000 + 59;
 /// Posted to the Dock's window for `Ctrl+Shift+Esc`.
 pub const WM_APP_ACTIVITY_KEY: u32 = 0x8000 + 60;
+/// Posted to the Dock's window for `Win+Tab`.
+pub const WM_APP_MISSION_KEY: u32 = 0x8000 + 61;
+/// Posted to the Dock's window for `Win+.`.
+pub const WM_APP_EMOJI_KEY: u32 = 0x8000 + 62;
 
 /// A key no keyboard has and Windows assigns to nothing (as AutoHotkey suggests for masking Win).
 const MASK_VK: u16 = 0xE8;
@@ -56,6 +62,8 @@ const RENEW_MS: u32 = 60_000;
 const FLAG_LAUNCHER_WIN_TAP: u8 = 1 << 0;
 const FLAG_FINDER_WIN_E: u8 = 1 << 1;
 const FLAG_ACTIVITY_CTRL_SHIFT_ESC: u8 = 1 << 2;
+const FLAG_MISSION_WIN_TAB: u8 = 1 << 3;
+const FLAG_EMOJI_WIN_DOT: u8 = 1 << 4;
 
 /// Which system shortcuts Mako should currently intercept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,12 +74,20 @@ pub struct ShortcutConfig {
     pub finder_win_e: bool,
     /// `Ctrl+Shift+Esc` opens Mako Activity Monitor instead of Windows Task Manager.
     pub activity_ctrl_shift_esc: bool,
+    /// `Win+Tab` opens Mission Control instead of Windows Task View.
+    pub mission_win_tab: bool,
+    /// `Win+.` opens Mako's emojis instead of Windows' panel.
+    pub emoji_win_dot: bool,
 }
 
 impl ShortcutConfig {
     /// Whether at least one shortcut is enabled and requires the low-level hook.
     pub const fn any_enabled(self) -> bool {
-        self.launcher_win_tap || self.finder_win_e || self.activity_ctrl_shift_esc
+        self.launcher_win_tap
+            || self.finder_win_e
+            || self.activity_ctrl_shift_esc
+            || self.mission_win_tab
+            || self.emoji_win_dot
     }
 
     const fn to_bits(self) -> u8 {
@@ -87,6 +103,14 @@ impl ShortcutConfig {
             FLAG_ACTIVITY_CTRL_SHIFT_ESC
         } else {
             0
+        }) | (if self.mission_win_tab {
+            FLAG_MISSION_WIN_TAB
+        } else {
+            0
+        }) | (if self.emoji_win_dot {
+            FLAG_EMOJI_WIN_DOT
+        } else {
+            0
         })
     }
 
@@ -95,6 +119,8 @@ impl ShortcutConfig {
             launcher_win_tap: (bits & FLAG_LAUNCHER_WIN_TAP) != 0,
             finder_win_e: (bits & FLAG_FINDER_WIN_E) != 0,
             activity_ctrl_shift_esc: (bits & FLAG_ACTIVITY_CTRL_SHIFT_ESC) != 0,
+            mission_win_tab: (bits & FLAG_MISSION_WIN_TAB) != 0,
+            emoji_win_dot: (bits & FLAG_EMOJI_WIN_DOT) != 0,
         }
     }
 }
@@ -126,6 +152,10 @@ pub(crate) enum ShortcutDecision {
     TriggerFinder,
     /// Suppress `Esc` down during `Ctrl+Shift+Esc` and open Activity Monitor.
     TriggerActivity,
+    /// Suppress `Tab` down during `Win+Tab` and open Mission Control (the `Win` release is masked).
+    TriggerMission,
+    /// Suppress `.` down during `Win+.` and open the emojis (the `Win` release is masked).
+    TriggerEmoji,
     /// Suppress `Win` release after an intercepted `Win+E` chord and inject a masked release so
     /// Start stays shut.
     MaskWinReleaseOnly,
@@ -141,6 +171,8 @@ pub(crate) struct ShortcutTracker {
     win_swallowed_chord: bool,
     swallowed_e: bool,
     swallowed_esc: bool,
+    swallowed_tab: bool,
+    swallowed_dot: bool,
 }
 
 impl ShortcutTracker {
@@ -149,7 +181,7 @@ impl ShortcutTracker {
     }
 
     pub(crate) const fn has_swallowed(self) -> bool {
-        self.swallowed_e || self.swallowed_esc
+        self.swallowed_e || self.swallowed_esc || self.swallowed_tab || self.swallowed_dot
     }
 
     /// Updates state for `key` under `config` and returns what the hook should do.
@@ -169,6 +201,14 @@ impl ShortcutTracker {
 
         if key.vk == VK_ESCAPE.0 {
             return self.handle_escape_key(key, config);
+        }
+
+        if key.vk == VK_TAB.0 {
+            return self.handle_tab_key(key, config);
+        }
+
+        if key.vk == VK_OEM_PERIOD.0 {
+            return self.handle_dot_key(key, config);
         }
 
         // Any other key pressed while Win is held turns it into a normal Windows shortcut.
@@ -234,6 +274,56 @@ impl ShortcutTracker {
         }
     }
 
+    fn handle_tab_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
+        if key.down {
+            if self.win_held.is_some() {
+                self.win_lone = false;
+                if config.mission_win_tab && !key.ctrl && !key.alt && !key.shift {
+                    self.win_swallowed_chord = true;
+                    if self.swallowed_tab {
+                        return ShortcutDecision::Swallow;
+                    }
+                    self.swallowed_tab = true;
+                    return ShortcutDecision::TriggerMission;
+                }
+                self.win_swallowed_chord = false;
+            }
+            // Self-heal if an earlier `Tab` key-up was lost across a secure desktop.
+            self.swallowed_tab = false;
+            ShortcutDecision::Pass
+        } else if self.swallowed_tab {
+            self.swallowed_tab = false;
+            ShortcutDecision::Swallow
+        } else {
+            ShortcutDecision::Pass
+        }
+    }
+
+    fn handle_dot_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
+        if key.down {
+            if self.win_held.is_some() {
+                self.win_lone = false;
+                if config.emoji_win_dot && !key.ctrl && !key.alt && !key.shift {
+                    self.win_swallowed_chord = true;
+                    if self.swallowed_dot {
+                        return ShortcutDecision::Swallow;
+                    }
+                    self.swallowed_dot = true;
+                    return ShortcutDecision::TriggerEmoji;
+                }
+                self.win_swallowed_chord = false;
+            }
+            // Self-heal if an earlier `.` key-up was lost across a secure desktop.
+            self.swallowed_dot = false;
+            ShortcutDecision::Pass
+        } else if self.swallowed_dot {
+            self.swallowed_dot = false;
+            ShortcutDecision::Swallow
+        } else {
+            ShortcutDecision::Pass
+        }
+    }
+
     fn handle_escape_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
         if key.down {
             if self.win_held.is_some() {
@@ -266,6 +356,11 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 /// Live bitmask of [`ShortcutConfig`] flags read inside the hook callback.
 static CONFIG_BITS: AtomicU8 = AtomicU8::new(0);
 
+/// Whether `Win+.` opens Mako's emojis now.
+pub(crate) fn emoji_key_on() -> bool {
+    ShortcutConfig::from_bits(CONFIG_BITS.load(Ordering::Acquire)).emoji_win_dot
+}
+
 thread_local! {
     static TRACKER: Cell<ShortcutTracker> = const {
         Cell::new(ShortcutTracker {
@@ -274,6 +369,8 @@ thread_local! {
             win_swallowed_chord: false,
             swallowed_e: false,
             swallowed_esc: false,
+            swallowed_tab: false,
+            swallowed_dot: false,
         })
     };
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -354,11 +451,12 @@ unsafe extern "system" fn keyboard_hook_proc(
         let relevant = is_win
             || tracker.is_win_held()
             || vk == VK_ESCAPE.0
-            || (vk == VK_E.0 && tracker.has_swallowed());
+            || ((vk == VK_E.0 || vk == VK_TAB.0 || vk == VK_OEM_PERIOD.0) && tracker.has_swallowed());
 
         if relevant {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let need_mods = down && (is_win || vk == VK_E.0 || vk == VK_ESCAPE.0);
+            let ours = [VK_E, VK_ESCAPE, VK_TAB, VK_OEM_PERIOD].iter().any(|key| key.0 == vk);
+            let need_mods = down && (is_win || ours);
             let stroke = KeyStroke {
                 vk,
                 down,
@@ -393,6 +491,14 @@ unsafe extern "system" fn keyboard_hook_proc(
                 }
                 ShortcutDecision::TriggerActivity => {
                     post_to_dock(target, WM_APP_ACTIVITY_KEY);
+                    return LRESULT(1);
+                }
+                ShortcutDecision::TriggerMission => {
+                    post_to_dock(target, WM_APP_MISSION_KEY);
+                    return LRESULT(1);
+                }
+                ShortcutDecision::TriggerEmoji => {
+                    post_to_dock(target, WM_APP_EMOJI_KEY);
                     return LRESULT(1);
                 }
             }
@@ -534,7 +640,11 @@ mod tests {
         launcher_win_tap: true,
         finder_win_e: true,
         activity_ctrl_shift_esc: true,
+        mission_win_tab: true,
+        emoji_win_dot: true,
     };
+    const KEY_TAB: u16 = VK_TAB.0;
+    const KEY_DOT: u16 = VK_OEM_PERIOD.0;
 
     fn press(vk: u16) -> KeyStroke {
         KeyStroke {
@@ -573,13 +683,17 @@ mod tests {
         for launcher in [false, true] {
             for finder in [false, true] {
                 for activity in [false, true] {
-                    let cfg = ShortcutConfig {
-                        launcher_win_tap: launcher,
-                        finder_win_e: finder,
-                        activity_ctrl_shift_esc: activity,
-                    };
-                    assert_eq!(ShortcutConfig::from_bits(cfg.to_bits()), cfg);
-                    assert_eq!(cfg.any_enabled(), launcher || finder || activity);
+                    for (mission, emoji) in [(false, false), (false, true), (true, false), (true, true)] {
+                        let cfg = ShortcutConfig {
+                            launcher_win_tap: launcher,
+                            finder_win_e: finder,
+                            activity_ctrl_shift_esc: activity,
+                            mission_win_tab: mission,
+                            emoji_win_dot: emoji,
+                        };
+                        assert_eq!(ShortcutConfig::from_bits(cfg.to_bits()), cfg);
+                        assert_eq!(cfg.any_enabled(), launcher || finder || activity || mission || emoji);
+                    }
                 }
             }
         }
@@ -609,6 +723,39 @@ mod tests {
             follow(&[press(WIN), release(WIN)], finder_only),
             [Pass, Pass]
         );
+    }
+
+    #[test]
+    fn win_tab_opens_mission_control_only_when_asked_for() {
+        use ShortcutDecision::*;
+        let keys = [press(WIN), press(KEY_TAB), repeat(KEY_TAB), release(KEY_TAB), release(WIN)];
+        assert_eq!(
+            follow(&keys, ALL),
+            [Pass, TriggerMission, Swallow, Swallow, MaskWinReleaseOnly]
+        );
+        // Off (the default): Windows' Task View, untouched; and Tab alone is only Tab.
+        let off = ShortcutConfig { mission_win_tab: false, ..ALL };
+        assert_eq!(
+            follow(&[press(WIN), press(KEY_TAB), release(KEY_TAB), release(WIN)], off),
+            [Pass, Pass, Pass, Pass]
+        );
+        assert_eq!(follow(&[press(KEY_TAB), release(KEY_TAB)], ALL), [Pass, Pass]);
+        // With Shift (Win+Shift+Tab) it stays Windows'.
+        let shifted = KeyStroke { shift: true, ..press(KEY_TAB) };
+        assert_eq!(follow(&[press(WIN), shifted], ALL), [Pass, Pass]);
+    }
+
+    #[test]
+    fn win_dot_opens_the_emojis_and_leaves_the_dot_alone_otherwise() {
+        use ShortcutDecision::*;
+        let keys = [press(WIN), press(KEY_DOT), repeat(KEY_DOT), release(KEY_DOT), release(WIN)];
+        assert_eq!(follow(&keys, ALL), [Pass, TriggerEmoji, Swallow, Swallow, MaskWinReleaseOnly]);
+        // Off: Windows' own panel; a dot by itself is a dot; with Shift it is another shortcut.
+        let off = ShortcutConfig { emoji_win_dot: false, ..ALL };
+        assert_eq!(follow(&[press(WIN), press(KEY_DOT), release(KEY_DOT), release(WIN)], off), [Pass; 4]);
+        assert_eq!(follow(&[press(KEY_DOT), release(KEY_DOT)], ALL), [Pass; 2]);
+        let shifted = KeyStroke { shift: true, ..press(KEY_DOT) };
+        assert_eq!(follow(&[press(WIN), shifted, release(KEY_DOT), release(WIN)], ALL), [Pass; 4]);
     }
 
     #[test]
@@ -714,6 +861,8 @@ mod tests {
             launcher_win_tap: true,
             finder_win_e: true,
             activity_ctrl_shift_esc: false,
+            mission_win_tab: false,
+            emoji_win_dot: false,
         };
         assert_eq!(
             follow(&[esc_cs, release(KEY_ESC)], without_activity),

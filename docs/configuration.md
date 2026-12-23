@@ -89,6 +89,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
 | `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
 | `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
+| `defaults` | `object` | see below | Which Windows apps and shortcuts Mako takes the place of (*Settings → Default Apps*). |
 | `launcher_key` | `bool` | `true` | A tap of the Windows key opens Mako's launcher out of the Dock in place of Start (`Ctrl+Esc` still opens Start). |
 | `launcher` | `object` | see below | What the launcher shows (*Settings → Launcher*). |
 | `island` | `object` | see below | The island at the top of the display (*Settings → Dynamic Island*). |
@@ -96,10 +97,21 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `dynamic_wallpaper` | `bool` | `false` | Automatically swap desktop wallpaper on Light/Dark changes (`light_wallpaper` / `dark_wallpaper`). |
 | `onboarding_completed` | `bool` | `false` (fresh) / `true` (legacy) | Whether the first-run Liquid Glass Welcome dialog has been completed. |
 
+The `defaults` object:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `finder_win_e` | `bool` | `false` | `Win+E` opens Mako Finder. |
+| `finder_for_mako_folders` | `bool` | `true` | Folders opened from Mako open in Mako Finder. |
+| `activity_ctrl_shift_esc` | `bool` | `false` | `Ctrl+Shift+Esc` opens Mako's Activity Monitor. |
+| `emoji_win_dot` | `bool` | `true` | `Win+.` opens Mako's emojis. Windows' own stay at `Win+;`. |
+| `emoji_noto` | `bool` | `true` | The emojis are Google's 3D ones, once they are downloaded. |
+
 The `launcher` object:
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `style` | `string` | `classic` | How it looks: `classic`, `bar` (everything in one row on top), `sidebar`, or by itself in the middle of the display, away from the Dock: `spotlight` (a bar that grows with what it finds) and `tahoe` (opens on the apps). These two have no column, account or power button, and one size. |
 | `tabs` | 5 × `string` or `null` | `home`, `apps`, `files`, `actions`, `null` | Its tabs in order (also `clipboard`); it opens on the first. |
 | `cards` | 5 × `string` or `null` | `clock`, `music`, `controls` | The side column's cards from the top (also `upcoming`, `levels`). Those with no room are left out, from the last. |
 | `show_column` | `bool` | `true` | Whether there is a side column. |
@@ -185,6 +197,10 @@ Persists Mako Finder preferences and window geometry (current schema version: `1
 Stores macOS-style color tags assigned to files and folders (current schema version: `1`). Supported tag colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`.
 
 ---
+
+### `%APPDATA%\MakoShell\emoji.json`
+
+What the emoji picker remembers: the last emojis used (`recent`, up to 30) and the skin tone last chosen for each (`tones`). Google's 3D ones, when downloaded, are one file in `%LOCALAPPDATA%\MakoShell\emoji\`.
 
 ### `%APPDATA%\MakoShell\desktop.json`
 

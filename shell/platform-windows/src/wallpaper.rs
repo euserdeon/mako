@@ -36,12 +36,12 @@ use windows::core::{Interface, PCWSTR, PWSTR, w};
 
 use crate::tracker::to_wide_null;
 
-struct ComApartmentGuard {
+pub(crate) struct ComApartmentGuard {
     should_uninit: bool,
 }
 
 impl ComApartmentGuard {
-    fn init() -> Result<Self, PortError> {
+    pub(crate) fn init() -> Result<Self, PortError> {
         // SAFETY: Initializes COM apartment for WIC / IDesktopWallpaper on this thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {

@@ -56,6 +56,9 @@ pub(crate) struct MenuMaterial {
     dock_optics: [f32; 4],
     dock_tint: [f32; 4],
     dock_light: [f32; 4],
+    dock_edge: [f32; 4],
+    /// The Dock's own lens and blur, and whether it is drawn with them (`with_dock_pill`).
+    dock_own: [f32; 4],
     drop_lead: [f32; 4],
     drop_tail: [f32; 4],
     drop_neck: [f32; 4],
@@ -161,6 +164,8 @@ pub(crate) struct GlassFace {
     pub(crate) blur: f32,
     /// How much of the display around the surface is blurred too, as far as its window goes.
     pub(crate) around: f32,
+    /// How far it has a tone of its own, a window's, over what is seen through it (`0`: not at all).
+    pub(crate) veil: f32,
     /// The light under the pointer: its centre, its radius and how much of it is there.
     pub(crate) glow: [f32; 4],
     /// The part of the foreground that turns as a page (left, top, right, bottom), how far right
@@ -228,6 +233,19 @@ impl GlassFace {
         }
         self
     }
+}
+
+/// The arrow of a card that points at what it is about, in the surface's pixels: a corner of a
+/// square standing on it, one glass with the card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GlassArrow {
+    /// The square's, within the card.
+    pub(crate) center: [f32; 2],
+    pub(crate) half: f32,
+    /// How round its tip is.
+    pub(crate) radius: f32,
+    /// From how far its sides curve into the card's edge.
+    pub(crate) blend: f32,
 }
 
 /// The Dock a surface has grown out of (the launcher), in the surface's pixels: the body, the
@@ -414,7 +432,16 @@ impl MenuMaterial {
     pub(crate) fn with_dock_pill(self, theme: &DockTheme, scale: f32) -> Self {
         let mut pill = self.with_dock_glass(theme, scale);
         pill.dock_pill[0] = 1.0;
+        let [wide, bend] = theme.dock_lens();
+        pill.dock_own = [wide, bend * scale, theme.dock_blur_dips() * scale, 1.0];
         pill
+    }
+
+    /// Blurs what is behind it all over as the Dock does. After `with_dock_pill`.
+    pub(crate) fn with_dock_blur(mut self, theme: &DockTheme, scale: f32) -> Self {
+        self.material[2] = theme.dock_frost();
+        self.page_fx[3] = theme.dock_blur_dips() * scale;
+        self
     }
 
     /// The lens, tint and rim light the Dock draws with `theme` (`dock_glass.hlsl`), at `scale`:
@@ -440,6 +467,7 @@ impl MenuMaterial {
             theme.flat_glass_opacity(),
             1.0,
         ];
+        self.dock_edge = theme.edge_light();
         self
     }
 
@@ -489,6 +517,17 @@ impl MenuMaterial {
         self
     }
 
+    /// It casts so much of its shadow: a small piece floats lower than a menu does.
+    pub(crate) fn with_cast(mut self, cast: f32) -> Self {
+        self.material[0] *= cast;
+        self
+    }
+
+    /// How far around this glass what is behind it is read.
+    pub(crate) fn reads_around(&self, scale: f32) -> f32 {
+        glass_reach(scale, self.wants_blur().unwrap_or(0.0))
+    }
+
     /// The foreground from `y` down is drawn without any glass under it (the name below the
     /// switcher's panel); above it, only on the glass.
     pub(crate) fn with_bare_foreground_below(mut self, y: f32) -> Self {
@@ -519,6 +558,31 @@ impl MenuMaterial {
     /// How bright it is behind the surface, which the dynamic styles of the Dock's glass follow.
     pub(crate) fn with_ambient(mut self, ambient: f32) -> Self {
         self.dock_light[3] = ambient.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Pointing at what it is about.
+    pub(crate) const fn with_arrow(mut self, arrow: GlassArrow) -> Self {
+        self.bead = [arrow.center[0], arrow.center[1], arrow.half, 2.0];
+        self.stem = [arrow.radius, 0.0, 0.0, arrow.blend];
+        self
+    }
+
+    /// Denser than a menu, as macOS' popovers are: goes with `with_text`.
+    pub(crate) const fn as_popover(mut self) -> Self {
+        self.turn_fx[1] = 1.0;
+        self
+    }
+
+    /// The foreground `zoom` times its size, with its point `at` in the middle of the body.
+    pub(crate) const fn with_zoom(mut self, at: [f32; 2], zoom: f32) -> Self {
+        self.fuse_content = [at[0], at[1], zoom, 1.0];
+        self
+    }
+
+    /// The foreground shows past the glass within `part` (left, top, right, bottom).
+    pub(crate) const fn with_loose(mut self, part: [f32; 4]) -> Self {
+        self.tip = part;
         self
     }
 
@@ -559,7 +623,9 @@ impl MenuMaterial {
             0.0,
         ];
         let [r, g, b, _] = face.dye;
-        self.aside = [0.0, r, g, b];
+        // Glass set clearer than the theme has it is veiled less too.
+        let veil = face.veil.clamp(0.0, 1.0) * (0.55 + 0.45 * SHEET.kept(theme));
+        self.aside = [veil, r, g, b];
         self.views = [
             face.view[0],
             face.view[1],
@@ -692,8 +758,9 @@ impl MenuMaterial {
     }
 
     /// Glass of this tone (`0..=1`) that blurs `blur` times as far, drawn `shown` (`0..=1`) over
-    /// something as light as `ambient`. After `with_dock_pill`.
+    /// something as light as `ambient`: a sheet of its own, not the Dock's. After `with_dock_pill`.
     fn with_tone(mut self, tone: f32, blur: f32, shown: f32, ambient: f32) -> Self {
+        self.dock_own[3] = 0.0;
         self.dock_pill[2] *= blur;
         self.dock_pill[3] = tone;
         self.morph_fx = [shown, 1.0, 0.0, 0.0];
@@ -843,6 +910,9 @@ impl GlassPane {
     }
 }
 
+impl MenuMaterial {
+}
+
 static SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob)>> = OnceLock::new();
 
 fn menu_shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
@@ -867,10 +937,19 @@ static WARM: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// Waits until the driver has what it makes of the glass. Were it to make it as a panel is first
 /// drawn, the Dock and all else that shares the device would stand still for that second or more.
 fn wait_until_warm() {
+    let _ = warm_within(Duration::from_secs(12));
+}
+
+/// Whether the driver has what it makes of the glass, waiting up to `most` for it. The first time
+/// after Mako is installed it takes seconds, for each of its programs.
+pub(super) fn warm_within(most: Duration) -> bool {
     prewarm();
     let (warm, told) = &WARM;
     let warm = warm.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = told.wait_timeout_while(warm, Duration::from_secs(12), |warm| !*warm);
+    let (warm, _) = told
+        .wait_timeout_while(warm, most, |warm| !*warm)
+        .unwrap_or_else(PoisonError::into_inner);
+    *warm
 }
 
 pub(super) fn prewarm() {
@@ -1179,10 +1258,23 @@ impl MenuShader {
     }
 
     /// Whether its window is on the screen. One that is kept for the next time, hidden, needs none
-    /// of what changes behind it: the capture follows the desktop for whoever does.
-    pub(crate) fn set_seen(&self, seen: bool) {
+    /// of what changes behind it: the capture follows the desktop for whoever does. Nor does it
+    /// keep what was behind it: shown again over something else (a game come to the front), that
+    /// would be another app's picture. The capture hands it the newest at once
+    /// (`State::take_woken`), and it is best not drawn before (`has_backdrop`): glass with no
+    /// picture is of another tone, and turning into the real one it blinks.
+    pub(crate) fn set_seen(&mut self, seen: bool) {
+        if !seen && let Some(crop) = &mut self.backdrop {
+            crop.region = ScreenRect::default();
+        }
         if let Some(capture) = &self.capture {
-            capture.set_pace(if seen { CapturePace::Live } else { CapturePace::Asleep });
+            if seen {
+                // A picture handed over while it was going away is from before too.
+                let _ = capture.with_frame(true, |_| ());
+                capture.show_again();
+            } else {
+                capture.set_pace(CapturePace::Asleep);
+            }
         }
     }
 
@@ -1394,12 +1486,80 @@ impl MenuShader {
         meter.read(&self.gpu.turn(), &crop.texture.view, area, place, sampling, self.backdrops)
     }
 
+    /// Leaves nothing drawn, for a window about to be hidden until the next time: it comes up with
+    /// the last frame it had, for as long as the GPU, busy with a game, has not got to the new one.
+    pub(crate) fn present_nothing(&self) -> Result<()> {
+        if let Some(handle) = self.waitable_handle() {
+            // SAFETY: The live swap chain's own event: this frame takes its turn as any other.
+            unsafe { WaitForSingleObject(handle, 0) };
+        }
+        let turn = self.gpu.turn();
+        // SAFETY: The surface's own target, on the device it was made with.
+        unsafe { turn.ClearRenderTargetView(&self.target, &[0.0; 4]) };
+        self.surface.present_gpu()
+    }
+
+    /// Whether there is a picture of what is behind to draw, taking the one that came if any did.
+    pub(crate) fn has_backdrop(&mut self) -> bool {
+        let _ = self.update_backdrop();
+        self.backdrop.as_ref().is_some_and(|crop| !crop.region.is_empty())
+    }
+
     /// Has what is behind before the first frame is drawn, waiting up to `most` for it: for a
     /// capture that starts with this surface.
     pub(crate) fn wait_for_backdrop(&mut self, most: Duration) {
         let start = Instant::now();
         while !matches!(self.update_backdrop(), Ok(true) | Err(_)) && start.elapsed() < most {
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The colour (`0xAARRGGBB`) the glass has of what is behind (`x`, `y`) on the screen, as the
+    /// last crop it took had it.
+    #[cfg(test)]
+    pub(crate) fn backdrop_at(&self, x: i32, y: i32) -> Option<u32> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        let crop = self.backdrop.as_ref().filter(|crop| !crop.region.is_empty())?;
+        let (lx, ly) = (x - crop.region.x, y - crop.region.y);
+        if crop.rotation != 0 || lx < 0 || ly < 0 || lx >= crop.region.width || ly >= crop.region.height {
+            return None;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        // SAFETY: A 1x1 staging texture of this device, read once below.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging)) }.ok()?;
+        let staging = staging?;
+        let turn = self.gpu.turn();
+        let texel = D3D11_BOX {
+            left: lx as u32,
+            top: ly as u32,
+            front: 0,
+            right: lx as u32 + 1,
+            bottom: ly as u32 + 1,
+            back: 1,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Copies one texel within the crop, then maps it for reading on this same turn.
+        unsafe {
+            turn.CopySubresourceRegion(&staging, 0, 0, 0, 0, &crop.texture.texture, 0, Some(&texel));
+            turn.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+            let px = *mapped.pData.cast::<u32>();
+            turn.Unmap(&staging, 0);
+            Some(px)
         }
     }
 
@@ -1612,7 +1772,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::menu_styler::MenuPalette;
     use shell_core::{AccentColor, Appearance, DockThemeMode, GlassParameter};
-    use tidal_glass::math::Vec2;
+    use tidal_glass::math::{Vec2, sdf_continuous_rect_with_grad};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -2387,7 +2547,11 @@ pub(crate) mod tests {
                     // A light menu is whiter than the Dock, which lets more through.
                     let over = parts.map(|(menu, dock)| i32::from(menu) - i32::from(dock));
                     let (least, most) = (over.iter().min().unwrap(), over.iter().max().unwrap());
-                    let near = !dark || (*least >= 10 && *most <= 45 && most - least <= 12);
+                    // With a colour of one's own the two still lean the same way, though the
+                    // Dock's glass is macOS Tahoe's and a menu's macOS 27's.
+                    let (dimmer, apart) = if glass == strong { (-8, 30) } else { (10, 12) };
+                    let near =
+                        !dark || (*least >= dimmer && *most <= 45 && most - least <= apart);
                     let whiter = dark
                         || parts
                             .iter()
@@ -2596,6 +2760,114 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// Round a corner the two fine lines of a menu's edge go on as they do along its sides. Each is
+    /// about a pixel wide, and seen only at the middles of the pixels it crosses it was there in one
+    /// and not in the next: a row of dashes, as if the edge had come off the glass.
+    #[test]
+    fn a_menus_lines_go_on_evenly_round_its_corners() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let mut told = Vec::new();
+        for theme in [DockTheme::dark(), DockTheme::light()] {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let side = (120.0 * scale) as usize;
+                let half = Vec2::new((40.0 * scale).round(), (40.0 * scale).round());
+                let middle = side as f32 / 2.0;
+                let (radius, ..) = crate::glass_menu::concentric_menu_radii(scale);
+                let menu = MenuMaterial::new(
+                    GlassShape::rounded(Vec2::new(middle, middle), half, radius, 4.0),
+                    [0.0; 4],
+                    [1.0, 1.0, 0.0, 0.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [8.0, 0.0],
+                    scale,
+                    &theme,
+                    &MenuPalette::for_dock_theme(&theme),
+                )
+                .with_text(GlassText::of_theme(&theme), &theme);
+                for behind in [0xFFFF_FFFFu32, 0xFF1E_1E1E, 0xFF5F_5F5F] {
+                    // Light glass over the dark is uneven for its silhouette alone. The dashes came
+                    // to as much as 3.8 on dark glass at 1x and 6.2 at 2x, and to 1.9 on light.
+                    let most = match (theme.mode.is_dark(), behind) {
+                        (true, _) if scale < 2.0 => 2.0,
+                        (true, _) => 3.0,
+                        (false, 0xFFFF_FFFF) => 1.15,
+                        (false, _) => 3.7,
+                    };
+                    let drawn = gpu
+                        .render(
+                            (side as u32, side as u32),
+                            &vec![behind; side * side],
+                            &vec![0; side * side],
+                            menu,
+                        )
+                        .unwrap();
+                    let seen: Vec<f32> = drawn
+                        .iter()
+                        .map(|&px| {
+                            let (_, green, _, alpha) = unpack(px);
+                            f32::from(green)
+                                + f32::from(unpack(behind).1) * (1.0 - f32::from(alpha) / 255.0)
+                        })
+                        .collect();
+                    // As an eye sees it from where a screen is: a little of each pixel in the next.
+                    let soft = |x: i32, y: i32| {
+                        let mut sum = 0.0;
+                        for (dy, down) in [(-1, 1.0), (0, 2.0), (1, 1.0)] {
+                            for (dx, across) in [(-1, 1.0), (0, 2.0), (1, 1.0)] {
+                                sum += seen[(y + dy) as usize * side + (x + dx) as usize] * down * across;
+                            }
+                        }
+                        sum / 16.0
+                    };
+                    let mut worst = 0.0f32;
+                    for beside in [-0.6 * scale, -0.2 * scale, 0.2 * scale] {
+                        const STEPS: usize = 120;
+                        const AROUND: usize = 15;
+                        let along: Vec<f32> = (0..STEPS)
+                            .map(|step| {
+                                // Out from inside the corner until `beside` pixels from its edge.
+                                let turn = step as f32 / (STEPS - 1) as f32 * std::f32::consts::FRAC_PI_2;
+                                let way = Vec2::new(turn.cos(), turn.sin());
+                                let from = Vec2::new(half.x - radius * 1.35, half.y - radius * 1.35);
+                                let (mut near, mut far) = (0.0f32, 3.0 * radius);
+                                for _ in 0..24 {
+                                    let at = (near + far) / 2.0;
+                                    let p = Vec2::new(from.x + way.x * at, from.y + way.y * at);
+                                    let (d, _) = sdf_continuous_rect_with_grad(p, half, radius);
+                                    if d < beside { near = at } else { far = at }
+                                }
+                                let x = middle + from.x + way.x * near - 0.5;
+                                let y = middle + from.y + way.y * near - 0.5;
+                                let (left, top) = (x.floor(), y.floor());
+                                let (fx, fy) = (x - left, y - top);
+                                let (left, top) = (left as i32, top as i32);
+                                (soft(left, top) * (1.0 - fx) + soft(left + 1, top) * fx) * (1.0 - fy)
+                                    + (soft(left, top + 1) * (1.0 - fx) + soft(left + 1, top + 1) * fx) * fy
+                            })
+                            .collect();
+                        // What changes slowly is the light, which is not the same all round.
+                        let off: Vec<f32> = (AROUND..STEPS - AROUND)
+                            .map(|i| {
+                                let round = &along[i - AROUND..=i + AROUND];
+                                along[i] - round.iter().sum::<f32>() / round.len() as f32
+                            })
+                            .collect();
+                        let ripple = (off.iter().map(|v| v * v).sum::<f32>() / off.len() as f32).sqrt();
+                        worst = worst.max(ripple);
+                    }
+                    told.push((worst > most, format!(
+                        "{:?} at {scale} over {behind:08X}: {worst:.2} of {most}",
+                        theme.mode
+                    )));
+                }
+            }
+        }
+        let all: Vec<&str> = told.iter().map(|(_, line)| line.as_str()).collect();
+        println!("{}", all.join("\n"));
+        assert!(told.iter().all(|(uneven, _)| !uneven), "{all:#?}");
     }
 
     /// The fine dark line around a menu is macOS 27's: the same on all four sides, half a DIP wide,

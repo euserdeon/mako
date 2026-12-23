@@ -1,5 +1,6 @@
 //! Dates and times as people read and type them, in both languages.
 
+use crate::i18n::format::month_in_a_sentence;
 use crate::{Language, UiStrings};
 
 use super::date::{Date, DateTime, TimeOfDay, Weekday, WeekdaySet};
@@ -59,11 +60,12 @@ pub fn parse_time(text: &str) -> Option<TimeOfDay> {
     (hour < 24 && minute < 60).then(|| TimeOfDay::new(hour as u8, minute as u8))
 }
 
-/// "07/12/2026" in Portuguese, "12/07/2026" in English.
+/// "07/12/2026" in Portuguese, "12/07/2026" in English, "07.12.2026" in German.
 pub fn format_date(date: Date, lang: Language) -> String {
     match lang {
-        Language::PtBr => format!("{:02}/{:02}/{}", date.day, date.month, date.year),
         Language::EnUs => format!("{:02}/{:02}/{}", date.month, date.day, date.year),
+        Language::DeDe => format!("{:02}.{:02}.{}", date.day, date.month, date.year),
+        _ => format!("{:02}/{:02}/{}", date.day, date.month, date.year),
     }
 }
 
@@ -90,8 +92,8 @@ pub fn parse_date(text: &str, lang: Language, near: Date) -> Option<Date> {
             };
             let (first, second) = (number(first)?, number(second)?);
             match lang {
-                Language::PtBr => (year, second, first),
                 Language::EnUs => (year, first, second),
+                _ => (year, second, first),
             }
         }
         _ => return None,
@@ -153,31 +155,32 @@ pub fn period_title(
 pub fn day_and_month(date: Date, ui: &UiStrings, strings: &CalendarStrings) -> String {
     let month = ui.months_full[usize::from(date.month.clamp(1, 12)) - 1];
     match strings.lang {
-        Language::PtBr => format!(
+        Language::EnUs => format!("{month}{}{}", strings.day_month_joiner, date.day),
+        lang => format!(
             "{}{}{}",
             date.day,
             strings.day_month_joiner,
-            month.to_lowercase()
+            month_in_a_sentence(month, lang)
         ),
-        Language::EnUs => format!("{month}{}{}", strings.day_month_joiner, date.day),
     }
 }
 
 /// "Segunda-feira, 7 de dezembro" / "Monday, December 7".
 pub fn long_date(date: Date, ui: &UiStrings, strings: &CalendarStrings) -> String {
-    format!(
-        "{}, {}",
-        ui.weekdays_full[usize::from(date.weekday().index())],
-        day_and_month(date, ui, strings)
-    )
+    let weekday = ui.weekdays_full[usize::from(date.weekday().index())];
+    let day = day_and_month(date, ui, strings);
+    match strings.lang {
+        Language::FrFr | Language::ItIt => format!("{weekday} {day}"),
+        _ => format!("{weekday}, {day}"),
+    }
 }
 
 /// How long, to the minute: "45 min", "7 h 12 min", "2 d 5 h" (English "7 hr 12 min").
 pub fn format_span(minutes: i64, lang: Language) -> String {
     let minutes = minutes.max(0);
     let hour = match lang {
-        Language::PtBr => "h",
         Language::EnUs => "hr",
+        _ => "h",
     };
     let (days, hours, mins) = (minutes / (24 * 60), minutes / 60 % 24, minutes % 60);
     match (days, hours, mins) {
@@ -343,6 +346,16 @@ mod tests {
             long_date(date, &STRINGS_PT_BR, &CALENDAR_PT_BR),
             "Segunda-feira, 7 de dezembro"
         );
+        for (lang, said) in [
+            (Language::FrFr, "lundi 7 décembre"),
+            (Language::ItIt, "lunedì 7 dicembre"),
+            (Language::DeDe, "Montag, 7. Dezember"),
+            (Language::EsEs, "lunes, 7 de diciembre"),
+        ] {
+            let ui = crate::i18n::ui_strings(lang);
+            let calendar = super::super::strings::calendar_strings(lang);
+            assert_eq!(long_date(date, ui, calendar).to_lowercase(), said.to_lowercase());
+        }
         assert_eq!(
             long_date(date, &STRINGS_EN_US, &CALENDAR_EN_US),
             "Monday, December 7"

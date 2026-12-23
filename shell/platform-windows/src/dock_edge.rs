@@ -5,7 +5,8 @@
 //! - `CoverWatch`: window events (front app, moves, minimize, show and hide) that may change
 //!   what lies over the Dock or whether an app went full screen, coalesced into one
 //!   `WM_APP_DOCK_COVER` until the Dock has looked.
-//! - `front_app_full_screen` and `windows_cover`, the looks themselves.
+//! - `full_screen_window` and `windows_cover`, the looks themselves. Full screen is decided for
+//!   each display by itself (`shell_core::dock_visibility::full_screen_on`).
 //!
 //! Nothing polls: with the pointer away and no window moving, none of this runs.
 
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shell_core::{DockPosition, ScreenRect};
-use shell_core::dock_visibility::{covers_dock, is_full_screen};
+use shell_core::dock_visibility::{FullScreenCandidate, covers_dock, full_screen_on};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -388,33 +389,37 @@ unsafe extern "system" fn cover_event(
 
 /// The window filling `monitor` full screen (a game, a video, a browser), if any: the app in
 /// front when it does, or `previous` while it still does with something in front on another
-/// display (a video left playing there while working on this one), Mako or the desktop.
+/// display (a video left playing there while working on this one), Mako or the desktop. Only
+/// `monitor` is asked about: a full-screen app on another display is none of its business.
 pub fn full_screen_window(monitor: ScreenRect, previous: Option<isize>) -> Option<isize> {
-    let fills = |hwnd: HWND| {
-        // SAFETY: Plain reads.
-        let (minimized, maximized) =
-            unsafe { (IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool()) };
-        window_query::alive(hwnd)
-            && !minimized
-            && window_query::window_rect(hwnd)
-                // One that fills the display from being maximized still says it is, and has no
-                // frame left.
-                .is_some_and(|rect| is_full_screen(rect, maximized && is_framed(hwnd), monitor))
-    };
     // SAFETY: Plain read.
     let front = unsafe { GetForegroundWindow() };
-    if !front.0.is_null() && !window_query::is_own_window(front) && !is_desktop(front) {
-        if fills(front) {
-            return Some(front.0 as isize);
-        }
-        if window_query::window_rect(front)
-            .is_some_and(|r| monitor.contains(r.x + r.width / 2, r.y + r.height / 2))
-        {
-            // Another app came forward on this display.
-            return None;
-        }
-    }
-    previous.filter(|&raw| fills(window_query::hwnd(raw)))
+    let front = (!front.0.is_null() && !window_query::is_own_window(front) && !is_desktop(front))
+        .then(|| full_screen_candidate(front))
+        .flatten();
+    let previous = previous.and_then(|raw| full_screen_candidate(window_query::hwnd(raw)));
+    full_screen_on(monitor, front, previous)
+}
+
+/// The class of a window `full_screen_window` told of, for the log: its handle says nothing once
+/// it is gone.
+pub fn full_screen_class(window: Option<isize>) -> String {
+    window.map(|raw| window_query::class_name(window_query::hwnd(raw))).unwrap_or_default()
+}
+
+/// What `full_screen_on` needs to know of `hwnd`: plain reads.
+fn full_screen_candidate(hwnd: HWND) -> Option<FullScreenCandidate> {
+    let rect = window_query::window_rect(hwnd)?;
+    // SAFETY: Plain reads.
+    let (minimized, maximized) = unsafe { (IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool()) };
+    Some(FullScreenCandidate {
+        id: hwnd.0 as isize,
+        rect,
+        // One that fills the display from being maximized still says it is, and has no frame
+        // left.
+        maximized: maximized && is_framed(hwnd),
+        shown: window_query::alive(hwnd) && !minimized,
+    })
 }
 
 /// Whether it has the frame of any window, shown or not.
@@ -486,5 +491,114 @@ mod tests {
         // Above Windows' own taskbar, the strip follows the Dock up.
         let above_taskbar = ScreenRect::new(0, 0, 2560, 1392);
         assert_eq!(edge_strip(above_taskbar, DockPosition::Bottom).bottom(), 1392);
+    }
+
+    /// Every display, with whether it is the main one.
+    fn displays() -> Vec<(ScreenRect, bool)> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+        unsafe extern "system" fn collect(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: `data` is the `Vec` owned by the caller for the whole enumeration.
+            let found = unsafe { &mut *(data.0 as *mut Vec<(ScreenRect, bool)>) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `monitor` comes from the enumeration; `info` is a sized MONITORINFO.
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let r = info.rcMonitor;
+                let rect = ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+                found.push((rect, info.dwFlags & MONITORINFOF_PRIMARY != 0));
+            }
+            true.into()
+        }
+        let mut found = Vec::new();
+        // SAFETY: The callback only writes into `found`, which outlives the call.
+        let _ = unsafe {
+            EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut found as isize))
+        };
+        found
+    }
+
+    /// Live, on the second display only: a borderless window over it, never activated, taken
+    /// as the one that filled it before. The main display never hears of it.
+    #[test]
+    #[ignore = "puts a window over the second display"]
+    fn full_screen_is_asked_for_each_display_live() {
+        let all = displays();
+        let (Some(&(main, _)), Some(&(second, _))) =
+            (all.iter().find(|d| d.1), all.iter().find(|d| !d.1))
+        else {
+            eprintln!("one display: nothing to tell apart");
+            return;
+        };
+        // SAFETY: A plain window of the system's own class, on this thread, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                second.x,
+                second.y,
+                second.width,
+                second.height,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("test window");
+        // SAFETY: Our own window, shown without taking the focus from anyone.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let id = Some(hwnd.0 as isize);
+        // The app in front, wherever the user is, keeps the second display only if it is there.
+        // SAFETY: Plain read.
+        let front = unsafe { GetForegroundWindow() };
+        let front_there = window_query::window_rect(front)
+            .is_some_and(|r| second.contains(r.x + r.width / 2, r.y + r.height / 2));
+        let on_main = full_screen_window(main, id);
+        let on_second = full_screen_window(second, id);
+        // SAFETY: Moves our own window, still not activating it.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                second.x,
+                second.y,
+                second.width / 2,
+                second.height / 2,
+                SWP_NOACTIVATE,
+            )
+        };
+        let after_leaving = full_screen_window(second, id);
+        // SAFETY: Our own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let after_closing = full_screen_window(second, id);
+        // The main display may have an app of its own full screen (a video there): never ours.
+        assert_ne!(
+            on_main, id,
+            "a window over the second display hid the main one"
+        );
+        if !front_there {
+            assert_eq!(
+                on_second, id,
+                "the second display missed its full-screen window"
+            );
+        }
+        assert_eq!(
+            after_leaving, None,
+            "out of full screen, the display is free"
+        );
+        assert_eq!(after_closing, None, "closed, the display is free");
     }
 }

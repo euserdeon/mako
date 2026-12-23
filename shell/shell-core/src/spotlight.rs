@@ -66,6 +66,10 @@ pub enum SpotlightAction {
     ClearClipboardHistory,
     /// Lock the Windows workstation.
     LockScreen,
+    /// Open Mission Control.
+    MissionControl,
+    /// Open the emojis over the app in front.
+    Emojis,
     /// Put the computer to sleep.
     Sleep,
 }
@@ -101,10 +105,7 @@ pub fn format_event_when(
         cal.tomorrow.to_string()
     } else {
         let mo = ui.months_short[(ev.start.date.month.saturating_sub(1) as usize) % 12];
-        match lang {
-            Language::PtBr => format!("{} {mo}", ev.start.date.day),
-            Language::EnUs => format!("{mo} {}", ev.start.date.day),
-        }
+        crate::i18n::format::format_day_month(ev.start.date.day, mo, lang)
     };
     if ev.all_day {
         format!("{day_label} · {}", cal.all_day)
@@ -716,6 +717,16 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             ui.search_action_sleep,
             SpotlightAction::Sleep,
             "sleep suspend suspender dormir",
+        ),
+        (
+            ui.search_action_mission_control,
+            SpotlightAction::MissionControl,
+            "mission control expose exposé windows janelas todas all spaces desktop mesa",
+        ),
+        (
+            ui.emoji_title,
+            SpotlightAction::Emojis,
+            "emoji emojis emoticon smiley symbols simbolos carinha figurinha symbole simboli symboles",
         ),
     ] {
         entries.push((

@@ -87,6 +87,8 @@ pub(super) fn reach_of(panel: &dyn GlassPanelController) -> Reach {
         SHEET
     } else if panel.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0 {
         TILES
+    } else if panel.is_popover() {
+        POPOVER
     } else {
         MENU
     }
@@ -148,6 +150,82 @@ pub(super) struct PanelRuntime<'a> {
     pub(super) pending_context_menu: Option<(f32, f32, Vec<GlassMenuEntry>)>,
     /// True while a child `glass_menu` popup is open so focus loss does not dismiss the panel.
     pub(super) context_menu_open: bool,
+    /// The first half of a character that comes in two (`whole_character`).
+    pub(super) half_typed: u16,
+}
+
+/// A card on its way out, shrunk towards a point (`GlassPanelController::glass_shrink`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Shrink {
+    /// In pixels from the card's top-left.
+    pub(super) to: [f32; 2],
+    pub(super) zoom: f32,
+    pub(super) alpha: f32,
+}
+
+impl Shrink {
+    /// Where `at` has gone.
+    pub(super) fn place(&self, at: [f32; 2]) -> [f32; 2] {
+        [0, 1].map(|i| self.to[i] + (at[i] - self.to[i]) * self.zoom)
+    }
+}
+
+/// What a card has besides its glass, in the window's pixels: its arrow, content past its edge,
+/// and all of it smaller as it closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Extras {
+    arrow: Option<GlassArrow>,
+    zoom: Option<([f32; 2], f32)>,
+    loose: Option<[f32; 4]>,
+    popover: bool,
+}
+
+impl Extras {
+    /// Of `panel`, whose card is `size` and at `at` of its window.
+    pub(super) fn of(panel: &dyn GlassPanelController, at: [f32; 2], size: [f32; 2]) -> Self {
+        let shrink = panel.glass_shrink();
+        let arrow = panel.glass_arrow().map(|mut arrow| {
+            if let Some(shrink) = shrink {
+                arrow.center = shrink.place(arrow.center);
+                arrow.half *= shrink.zoom;
+                arrow.radius *= shrink.zoom;
+                arrow.blend *= shrink.zoom;
+            }
+            arrow.center = [arrow.center[0] + at[0], arrow.center[1] + at[1]];
+            arrow
+        });
+        let middle = [at[0] + size[0] * 0.5, at[1] + size[1] * 0.5];
+        let loose = panel.loose_part().filter(|_| shrink.is_none());
+        Self {
+            arrow,
+            zoom: shrink.map(|shrink| (middle, shrink.zoom.max(0.001))),
+            loose: loose.map(|r| {
+                [
+                    r.x + at[0],
+                    r.y + at[1],
+                    r.right() + at[0],
+                    r.bottom() + at[1],
+                ]
+            }),
+            popover: panel.is_popover(),
+        }
+    }
+
+    pub(super) const fn on(&self, mut material: MenuMaterial) -> MenuMaterial {
+        if let Some(arrow) = self.arrow {
+            material = material.with_arrow(arrow);
+        }
+        if let Some((middle, zoom)) = self.zoom {
+            material = material.with_zoom(middle, zoom);
+        }
+        if let Some(part) = self.loose {
+            material = material.with_loose(part);
+        }
+        if self.popover {
+            material = material.as_popover();
+        }
+        material
+    }
 }
 
 /// A panel fades in as it opens and out as it closes, as the menus do.
@@ -286,18 +364,28 @@ impl PanelRuntime<'_> {
     /// The card's glass now, in the window's pixels: the rounded card, or the shape it pours
     /// out or gathers back as (`GlassPanelController::glass_body`).
     pub(super) fn body(&self) -> GlassTile {
-        match self.controller.glass_body() {
-            Some(body) => GlassTile {
-                center: [body.center[0] + self.cap_x, body.center[1] + self.cap_y],
-                ..body
-            },
-            None => GlassTile {
-                center: [self.cap_x + self.cap_w * 0.5, self.cap_y + self.cap_h * 0.5],
-                half_size: [self.cap_w * 0.5, self.cap_h * 0.5],
-                radius: self.corner_r,
-                lift: 0.0,
-            },
+        let mut body = self.controller.glass_body().unwrap_or(GlassTile {
+            center: [self.cap_w * 0.5, self.cap_h * 0.5],
+            half_size: [self.cap_w * 0.5, self.cap_h * 0.5],
+            radius: self.corner_r,
+            lift: 0.0,
+        });
+        if let Some(shrink) = self.controller.glass_shrink() {
+            body.center = shrink.place(body.center);
+            body.half_size = body.half_size.map(|half| half * shrink.zoom);
+            body.radius *= shrink.zoom;
         }
+        body.center = [body.center[0] + self.cap_x, body.center[1] + self.cap_y];
+        body
+    }
+
+    /// How opaque the panel is now.
+    fn alpha(&self) -> f32 {
+        self.fade.alpha()
+            * self
+                .controller
+                .glass_shrink()
+                .map_or(1.0, |shrink| shrink.alpha)
     }
 
     /// The glass now: the panel's card, as it is shaped now, at the fade's opacity.
@@ -309,7 +397,7 @@ impl PanelRuntime<'_> {
             body.half_size[0] * 2.0,
             body.half_size[1] * 2.0,
             body.radius.min(body.half_size[0]).min(body.half_size[1]),
-            self.fade.alpha(),
+            self.alpha(),
         )
     }
 
@@ -322,9 +410,19 @@ impl PanelRuntime<'_> {
     /// Presents the content on the glass at the fade's opacity. `upload` sends newly drawn
     /// content (full surface when `dirty_rect` is `None`, or just `dirty_rect` via `D3D11_BOX`);
     /// `vsync` queues the frame on the display's next refresh, which paces the fade.
-    pub(super) fn present_dirty(&mut self, upload: bool, dirty_rect: Option<ScreenRect>, vsync: bool) {
+    pub(super) fn present_dirty(
+        &mut self,
+        upload: bool,
+        dirty_rect: Option<ScreenRect>,
+        vsync: bool,
+    ) {
         let frame = self.morph_frame();
-        let alpha = self.fade.alpha();
+        let alpha = self.alpha();
+        let extras = Extras::of(
+            &*self.controller,
+            [self.cap_x, self.cap_y],
+            [self.cap_w, self.cap_h],
+        );
         let w = self.win_rect.width as usize;
         let h = self.win_rect.height as usize;
 
@@ -388,7 +486,7 @@ impl PanelRuntime<'_> {
                             busy: self.busy,
                             moving: false,
                         };
-                        material.with_text(text, &self.theme)
+                        extras.on(material.with_text(text, &self.theme))
                     }
                 };
                 let _ = shader.present_region(
@@ -688,7 +786,11 @@ impl PanelRuntime<'_> {
 
 /// Whether a drawing that asked about the pointer over `zones` comes out the same with the
 /// pointer at `a` as at `b`: both over the same ones of them.
-pub(super) fn hover_draws_alike(zones: &[UiRect], a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
+pub(super) fn hover_draws_alike(
+    zones: &[UiRect],
+    a: Option<(f32, f32)>,
+    b: Option<(f32, f32)>,
+) -> bool {
     let over = |pt: Option<(f32, f32)>, r: &UiRect| pt.is_some_and(|(x, y)| r.contains(x, y));
     zones.iter().all(|r| over(a, r) == over(b, r))
 }
@@ -702,6 +804,8 @@ const PANEL_TIMER_ID: usize = 99;
 /// Fetches what was read behind the panel (`PanelRuntime::follow_ink`) while it draws no frames.
 const INK_TIMER_ID: usize = 100;
 const INK_TIMER_MS: u32 = 40;
+/// The one time a panel asked for (`GlassPanelController::alarm`).
+const ALARM_TIMER_ID: usize = 101;
 /// Posted to a panel by what it watches on another thread (`PanelWake`).
 const WM_APP_PANEL_WAKE: u32 = 0x8000 + 48;
 
@@ -762,6 +866,14 @@ pub(super) fn scrub_on_move(rt: &mut PanelRuntime<'_>, msg: &MSG) {
     }
 }
 
+/// Sets the alarm the panel wants after the message it was just given, if any.
+fn set_alarm(rt: &mut PanelRuntime<'_>) {
+    if let Some(ms) = rt.controller.alarm() {
+        // SAFETY: This thread's own window; the timer ends with it.
+        let _ = unsafe { SetTimer(Some(rt.hwnd), ALARM_TIMER_ID, ms, None) };
+    }
+}
+
 pub(super) fn ensure_panel_class() {
     PANEL_CLASS_REG.get_or_init(|| {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
@@ -817,6 +929,13 @@ unsafe extern "system" fn panel_wnd_proc(
                 // SAFETY: This thread's own timer.
                 let _ = unsafe { KillTimer(Some(hwnd), INK_TIMER_ID) };
                 rt.follow_ink();
+            }
+            if wparam.0 == ALARM_TIMER_ID {
+                // SAFETY: This thread's own timer.
+                let _ = unsafe { KillTimer(Some(hwnd), ALARM_TIMER_ID) };
+                if rt.controller.on_alarm() {
+                    rt.redraw();
+                }
             }
             if wparam.0 == PANEL_TIMER_ID {
                 if rt.controller.on_timer() {
@@ -975,6 +1094,12 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.apply_action(action);
                 return LRESULT(0);
             }
+            // F10 comes as one of these: with Shift it is the menu key.
+            if vk == VK_F10.0 {
+                let action = rt.controller.on_key(vk);
+                rt.apply_action(action);
+                return LRESULT(0);
+            }
             // Let system keys (Alt+F4, Alt+Space) keep their OS defaults.
         }
         WM_KEYDOWN => {
@@ -1011,7 +1136,8 @@ unsafe extern "system" fn panel_wnd_proc(
             return LRESULT(0);
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32)
+            if let Some(ch) =
+                crate::app_kit::input::whole_character(&mut rt.half_typed, wparam.0 as u32)
                 && rt.controller.on_char(ch)
             {
                 rt.redraw();
@@ -1093,6 +1219,10 @@ pub(super) fn run_frames(
             unsafe {
                 let _ = TranslateMessage(msg);
                 DispatchMessageW(msg);
+            }
+            if open_done.is_some() {
+                // SAFETY: The window procedure's borrow has ended.
+                set_alarm(unsafe { &mut *rt_ptr });
             }
             true
         });
@@ -1421,6 +1551,7 @@ pub(super) fn run_glass_panel<'a>(
         dismissed: false,
         pending_context_menu: None,
         context_menu_open: false,
+        half_typed: 0,
     };
 
     if matches!(runtime.presenter, PanelPresenter::Layered { .. }) {
@@ -1434,9 +1565,15 @@ pub(super) fn run_glass_panel<'a>(
 
     let controller_insists = runtime.controller.insists_on_foreground();
     let rt_ptr: *mut PanelRuntime<'_> = &mut runtime;
+    // A test's window leaves the focus with what the user is at.
+    let (show, stay) = if cfg!(test) {
+        (SW_SHOWNOACTIVATE, SWP_NOACTIVATE)
+    } else {
+        (SW_SHOW, Default::default())
+    };
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt_ptr as isize);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, show);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1444,14 +1581,18 @@ pub(super) fn run_glass_panel<'a>(
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE,
+            SWP_NOMOVE | SWP_NOSIZE | stay,
         );
-        let _ = SetForegroundWindow(hwnd);
-        if controller_insists && GetForegroundWindow() != hwnd {
-            crate::tracker::take_foreground(hwnd);
+        if !cfg!(test) {
+            let _ = SetForegroundWindow(hwnd);
+            if controller_insists && GetForegroundWindow() != hwnd {
+                crate::tracker::take_foreground(hwnd);
+            }
         }
         (*rt_ptr).controller.on_shown();
-        let _ = SetFocus(Some(hwnd));
+        if !cfg!(test) {
+            let _ = SetFocus(Some(hwnd));
+        }
         if let Some(ms) = timer_ms {
             let _ = SetTimer(Some(hwnd), PANEL_TIMER_ID, ms, None);
         }
@@ -1532,6 +1673,7 @@ pub(super) fn run_glass_panel<'a>(
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            set_alarm(&mut *rt_ptr);
         }
     }
 
@@ -1572,4 +1714,3 @@ pub(super) fn run_glass_panel<'a>(
     }
     outcome
 }
-

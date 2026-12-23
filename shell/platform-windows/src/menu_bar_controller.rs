@@ -35,21 +35,23 @@ use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
 use crate::ecosystem::{CalendarCommand, spawn_calendar_command};
+use crate::emoji::{EmojiAim, keys_let_go, type_into};
 use crate::glass_menu::{
     GlassBackdropContext, GlassMenuOutcome, show_glass_menu, show_glass_menu_with_scrub,
 };
 use crate::glass_panels::{
-    ForceQuitAppEntry, LauncherOpening, PanelOutcome, PowerAction, WelcomeOutcome, show_about_mako_dialog, show_battery_panel,
-    show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
+    ForceQuitAppEntry, LauncherOpening, PanelOutcome, PowerAction, WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_battery_panel,
+    show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel, show_emoji_picker,
     show_force_quit_dialog, show_info_card_dialog, show_launcher_panel, show_live_agenda_timer_panel,
     show_network_panel, show_now_playing_panel, show_spotlight_search, show_tray_panel,
     show_welcome_dialog,
 };
 use crate::menu_bar_window::BarScrubTarget;
+use crate::system_shortcuts::emoji_key_on;
 use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
 use crate::system_status::{
     CatalogUpdates,
-    MediaCommand, WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
+    MediaCommand, WindowSnapMode, bring_app_windows_to_front, copy_text_to_clipboard, focus_window_id, hide_app_windows,
     hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
     query_battery_status_fast, query_dnd_enabled, query_system_info, quit_app_windows,
     restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
@@ -162,6 +164,7 @@ const CMD_EDIT_COPY: u32 = 403;
 const CMD_EDIT_PASTE: u32 = 404;
 const CMD_EDIT_SELECT_ALL: u32 = 405;
 const CMD_EDIT_FIND: u32 = 406;
+const CMD_EDIT_EMOJI: u32 = 407;
 
 const CMD_VIEW_ICONS: u32 = 500;
 const CMD_VIEW_LIST: u32 = 501;
@@ -222,7 +225,13 @@ pub enum TopBarEffect {
     ClearClipboardHistory,
     /// First-run Welcome dialog finished (optionally opening Mako Settings).
     WelcomeCompleted { open_settings: bool },
+    /// What the user said to tools controlling a Mako that is an administrator.
+    ToolsAllowed(bool),
     QuitMako,
+    /// Open Mission Control (Spotlight's or the launcher's action).
+    MissionControl,
+    /// Open the emojis, over the app that was in front.
+    Emojis,
 }
 
 /// Which asynchronous background refreshes should be kicked off when a top-bar item is clicked.
@@ -338,6 +347,17 @@ pub enum TopBarModalJob {
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
+    /// The emojis, beside the text cursor of the app in front.
+    Emojis {
+        aim: EmojiAim,
+        monitor: MonitorEntry,
+        theme: Box<DockTheme>,
+        lang: Language,
+        /// Google's 3D ones are wanted, once downloaded.
+        wants_pack: bool,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
     /// The launcher, out of the Dock of `monitor`.
     Launcher {
         monitor: MonitorEntry,
@@ -362,6 +382,14 @@ pub enum TopBarModalJob {
         theme: Box<DockTheme>,
         lang: Language,
         spotlight_hotkey: String,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
+    /// Whether tools may control this Mako (`control::consent`).
+    AllowTools {
+        monitor: MonitorEntry,
+        theme: Box<DockTheme>,
+        lang: Language,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -455,6 +483,19 @@ impl TopBarModalJob {
                         notify(WM_APP_MENUBAR_TRAY_SYNC, 0, 0);
                     },
                 )
+            }
+            Self::Emojis { aim, monitor, theme, lang, wants_pack, dcomp_ctx, capture_source } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: false,
+                };
+                run_emoji_picker(aim, monitor, &theme, lang, wants_pack, backdrop);
+                TopBarEffect::None
             }
             Self::Spotlight {
                 monitor,
@@ -565,6 +606,30 @@ impl TopBarModalJob {
                 TopBarEffect::WelcomeCompleted {
                     open_settings: outcome == WelcomeOutcome::OpenSettings,
                 }
+            }
+            Self::AllowTools {
+                monitor,
+                theme,
+                lang,
+                dcomp_ctx,
+                capture_source,
+            } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: false,
+                };
+                TopBarEffect::ToolsAllowed(show_allow_tools_dialog(
+                    monitor.metrics.screen_rect,
+                    &theme,
+                    monitor.metrics.dpi_scale,
+                    lang,
+                    backdrop,
+                ))
             }
         }
     }
@@ -923,7 +988,7 @@ pub fn run_top_bar_item_session(
     // else hands it back to the app, as macOS menus never took it away.
     if matches!(
         effect,
-        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_)
+        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_) | TopBarEffect::Emojis
     ) {
         let app = ctx
             .active_app
@@ -1049,6 +1114,8 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
             lock_workstation();
             TopBarEffect::None
         }
+        SpotlightAction::MissionControl => TopBarEffect::MissionControl,
+        SpotlightAction::Emojis => TopBarEffect::Emojis,
         SpotlightAction::Sleep => {
             sleep_system();
             TopBarEffect::None
@@ -1089,6 +1156,36 @@ pub fn run_spotlight_dialog(
             _ => TopBarEffect::None,
         }
     })
+}
+
+/// Opens the emojis beside the text cursor of the app in front, and types there what is picked.
+fn run_emoji_picker(
+    aim: EmojiAim,
+    monitor: MonitorEntry,
+    theme: &DockTheme,
+    lang: Language,
+    wants_pack: bool,
+    backdrop: GlassBackdropContext<'_>,
+) {
+    let (screen, scale) = (monitor.metrics.screen_rect, monitor.metrics.dpi_scale);
+    // On a thread of its own: the keys may be held for a while, and neither the Dock nor the
+    // picker on its way out waits for them.
+    let insert = |picked: String| {
+        let typed = std::thread::Builder::new().name("mako-emoji-typing".into()).spawn(move || {
+            keys_let_go();
+            hand_foreground_back(aim.app());
+            // With nowhere to type it, it is ready to be pasted.
+            if !aim.app().is_some_and(|app| type_into(app, &picked)) {
+                copy_text_to_clipboard(&picked);
+            }
+        });
+        if typed.is_err() {
+            hand_foreground_back(aim.app());
+        }
+    };
+    if !show_emoji_picker(aim.caret, screen, theme, scale, (lang, wants_pack), &insert, backdrop) {
+        hand_foreground_back(aim.app());
+    }
 }
 
 /// Opens the launcher and does what is picked in it. Closed without a choice, the app it opened
@@ -1132,7 +1229,7 @@ fn over_the_app_in_front(panel: impl FnOnce() -> TopBarEffect) -> TopBarEffect {
     });
     if matches!(
         effect,
-        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_)
+        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_) | TopBarEffect::Emojis
     ) && !parked
     {
         hand_foreground_back(previous.and_then(app_to_return_to));
@@ -1289,6 +1386,8 @@ fn build_left_menu_entries(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>)
             item(CMD_EDIT_SELECT_ALL, s.select_all, GlassMenuIcon::SelectAll, Some("Ctrl+A"), false, false),
             GlassMenuEntry::Separator,
             item(CMD_EDIT_FIND, s.find, GlassMenuIcon::Search, Some("Ctrl+F"), false, false),
+            GlassMenuEntry::Separator,
+            item(CMD_EDIT_EMOJI, s.emoji_title, GlassMenuIcon::Emoji, emoji_key_on().then_some("Win+."), false, false),
         ],
         TopBarMenuKind::View => {
             if is_finder {
@@ -1625,6 +1724,8 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             send_shortcut_to_window(target_hwnd, VK_F.0, true, false, false);
             TopBarEffect::None
         }
+
+        CMD_EDIT_EMOJI => TopBarEffect::Emojis,
 
         // --- View Menu ---
         CMD_VIEW_ICONS => send_finder_ipc_or_launch(

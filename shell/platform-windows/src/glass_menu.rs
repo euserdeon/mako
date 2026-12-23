@@ -586,9 +586,13 @@ struct GlassMenuRuntime {
     nav_horizontal: Option<i32>,
     done: Arc<AtomicBool>,
 }
-/// The longest a menu waits, before it is shown, for what is behind it: a display's worth of frames
-/// at most, where the capture starts with it.
-const FIRST_BACKDROP: Duration = Duration::from_millis(60);
+/// The longest a menu waits for the driver to have its glass ready. Only in the first seconds after
+/// Mako is installed is it not (`gpu::warm_within`): a menu asked for then comes at once on Windows'
+/// own blur, rather than seconds later on the glass.
+const GLASS_READY_WITHIN: Duration = Duration::from_millis(250);
+/// The longest a menu waits, before it is shown, for what is behind it, where the capture starts
+/// with it. It comes in some 25 ms, but for the first on a display whose wallpaper has to be read.
+pub(crate) const FIRST_BACKDROP: Duration = Duration::from_millis(250);
 const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
 
@@ -1725,7 +1729,7 @@ fn build_menu_runtime(
     let mut any_submenu = false;
     let mut layouts = Vec::with_capacity(entries.len());
     let mut cur_y = shadow_pad + inset;
-    let icon_r = 6.1 * scale;
+    let icon_r = ICON_RADIUS * scale;
     for entry in entries {
         match entry {
             GlassMenuEntry::Item {
@@ -1991,6 +1995,7 @@ fn build_menu_runtime(
             hwnd.0
         ));
         if excluded
+            && gpu::warm_within(GLASS_READY_WITHIN)
             && let Ok(mut shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
             if capture_source.is_some_and(CaptureSource::rests_unused) {
@@ -2368,7 +2373,10 @@ fn show_glass_menu_impl(
             };
             let row_screen_y = rt.window_rect.y + rt.rows[row_idx].y;
             let parent_capsule = rt.capsule_screen_rect();
+            // The submenu that goes takes the keyboard with it, and this one was opened by a key.
+            let by_keys = rt.submenu_kb_focus;
             rt.destroy_child_submenu_now();
+            rt.submenu_kb_focus = by_keys;
 
             let shared_capture = rt.shader_capture_source();
             let child_done = Arc::new(AtomicBool::new(false));
@@ -2877,6 +2885,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     {
                         rt.pending_submenu_open =
                             Some((idx, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
+                        rt.submenu_kb_focus = false;
                     }
                 } else {
                     rt.pending_submenu_open = None;
@@ -3724,7 +3733,7 @@ fn type_ahead_row<'a>(
 
 /// Bounded cross-open thread-local cache of rasterized menu icon masks (`GlyphCache<GlassMenuIcon>`).
 fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
-    let side = ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize;
+    let side = icon_side(r);
     if icon == GlassMenuIcon::None {
         return RenderedLabel {
             width: side,
@@ -3748,12 +3757,21 @@ fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     })
 }
 
+/// Half as tall as a menu row's icon looks, in DIPs.
+const ICON_RADIUS: f32 = 6.1;
+
+/// How many pixels a side the mask of a menu row's icon is.
+fn icon_side(r: f32) -> usize {
+    ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize
+}
+
 /// The alpha mask of a menu row's icon, once for each size; `r` is half as tall as it looks.
 fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     use mako_ui::cupertino as set;
-    let side = ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize;
+    let side = icon_side(r);
     let symbol = match icon {
         GlassMenuIcon::None => return RenderedLabel { width: side, height: side, alpha: vec![0; side * side] },
+        GlassMenuIcon::Emoji => return RenderedLabel { width: side, height: side, alpha: smiling_face(side, r) },
         GlassMenuIcon::Pin => set::PIN,
         GlassMenuIcon::Unpin => set::PIN_SLASH,
         GlassMenuIcon::Close | GlassMenuIcon::Quit => set::XMARK_CIRCLE,
@@ -3805,6 +3823,24 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     };
     let alpha = set::mask_at(symbol, side as u32, r * 2.35);
     RenderedLabel { width: side, height: side, alpha }
+}
+
+/// A face in a ring, `r` in radius, with the weight of the set's icons.
+fn smiling_face(side: usize, r: f32) -> Vec<u8> {
+    let (middle, line) = (side as f32 * 0.5, (r * 0.09).max(0.5));
+    let of = |i: usize| {
+        let (x, y) = ((i % side) as f32 + 0.5 - middle, (i / side) as f32 + 0.5 - middle);
+        let ring = (x.hypot(y) - (r - line)).abs() - line;
+        let eye = (x.abs() - r * 0.33).hypot(y + r * 0.22) - r * 0.13;
+        // The lower part of a circle, its ends round.
+        let (mx, my) = (x, y - r * 0.02);
+        let (bend, open) = (r * 0.5, 1.05f32);
+        let end = (mx.abs() - bend * open.sin()).hypot(my - bend * open.cos());
+        let within = mx.abs().atan2(my) < open;
+        let mouth = if within { (mx.hypot(my) - bend).abs() } else { end } - line;
+        ((0.5 - ring.min(eye).min(mouth)).clamp(0.0, 1.0) * 255.0) as u8
+    };
+    (0..side * side).map(of).collect()
 }
 
 fn rasterize_checkmark_mask(size: f32) -> RenderedLabel {
@@ -4023,12 +4059,12 @@ mod tests {
     #[ignore = "writes a PNG snapshot for manual review"]
     fn menu_icons_snapshot() {
         let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
-        let (w, h) = (48 * 12, 48 * 8);
+        let (w, h) = (48 * 12, 48 * 12);
         let mut rgb = vec![255u8; w * h * 3];
         for (half, scale) in [1.0f32, 2.0].into_iter().enumerate() {
             for (i, icon) in EVERY_ICON.into_iter().enumerate() {
                 let mask = rasterize_icon_mask(icon, 6.1 * scale);
-                let (x0, y0) = (i % 12 * 48 + 24 - mask.width / 2, (i / 12 + half * 4) * 48 + 24 - mask.height / 2);
+                let (x0, y0) = (i % 12 * 48 + 24 - mask.width / 2, (i / 12 + half * 6) * 48 + 24 - mask.height / 2);
                 for (at, &a) in mask.alpha.iter().enumerate() {
                     let px = (y0 + at / mask.width) * w + x0 + at % mask.width;
                     rgb[px * 3..][..3].fill(255 - a);

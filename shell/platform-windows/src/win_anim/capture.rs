@@ -1,8 +1,8 @@
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -31,7 +31,8 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmUnregisterThumbnail,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
+    DwmUnregisterThumbnail,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -59,6 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
 
+use crate::crew::Crew;
 use crate::dock_capture::{CaptureSource, CropLock, SharedCrop};
 use crate::dwm_capture::{
     WakeEvent, WallpaperCompositor, WallpaperGpuTexture, WallpaperLoader,
@@ -219,6 +221,11 @@ impl<T> Elsewhere<T> {
     pub(crate) fn here(self) -> T {
         self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn of(what: T) -> Self {
+        Self(what)
+    }
 }
 
 /// Active one-shot WGC capture session running asynchronously until 1 frame arrives.
@@ -357,16 +364,22 @@ impl PendingWgcSession {
     /// first frames after its window list changes show bare wallpaper where windows are. The
     /// newest early frame is kept, since a still screen sends no more.
     pub(crate) fn take_settled_frame(&self, settle: Duration) -> Option<Direct3D11CaptureFrame> {
+        self.keep_newest();
+        if self.started_at.elapsed() < settle {
+            return None;
+        }
+        self.held.borrow_mut().take()
+    }
+
+    /// Holds the newest frame and lets go of those before it. Left alone, the buffers of a window
+    /// that keeps drawing stay full of how it was when its capture began.
+    pub(crate) fn keep_newest(&self) {
         let mut held = self.held.borrow_mut();
         while let Some(frame) = self.try_take_frame() {
             if let Some(old) = held.replace(frame) {
                 let _ = old.Close();
             }
         }
-        if self.started_at.elapsed() < settle {
-            return None;
-        }
-        held.take()
     }
 }
 
@@ -388,85 +401,30 @@ impl Drop for PendingWgcSession {
 /// How long after a window is gone its capture is closed.
 const GONE_WINDOW_SETTLE: Duration = Duration::from_millis(400);
 
-/// Fixed number of background threads closing WGC sessions/pools without spawning one OS thread
-/// per capture drop. Two workers let one proceed even if a destroyed window stalls the other.
-const CLOSE_WORKERS: usize = 2;
-
 struct CloseJob {
     window: isize,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
 }
 
-struct ClosePool {
-    queue: Arc<(Mutex<VecDeque<CloseJob>>, Condvar)>,
-}
-
-impl ClosePool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<ClosePool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let queue = Arc::new((Mutex::new(VecDeque::<CloseJob>::new()), Condvar::new()));
-            for id in 0..CLOSE_WORKERS {
-                let queue_bg = Arc::clone(&queue);
-                let _ = std::thread::Builder::new()
-                    .name(format!("mako-capture-close-{id}"))
-                    .stack_size(256 * 1024)
-                    .spawn(move || {
-                        let (lock, wake) = &*queue_bg;
-                        loop {
-                            let job = {
-                                let mut pending = match lock.lock() {
-                                    Ok(g) => g,
-                                    Err(p) => p.into_inner(),
-                                };
-                                while pending.is_empty() {
-                                    pending = match wake.wait(pending) {
-                                        Ok(g) => g,
-                                        Err(p) => p.into_inner(),
-                                    };
-                                }
-                                pending.pop_front()
-                            };
-                            let Some(job) = job else {
-                                continue;
-                            };
-                            // No apartment of its own: these belong to none, and the process always
-                            // has one to use.
-                            // SAFETY: Read-only window state query.
-                            if !unsafe { IsWindow(Some(HWND(job.window as *mut c_void))) }.as_bool()
-                            {
-                                std::thread::sleep(GONE_WINDOW_SETTLE);
-                            }
-                            let _ = job.session.Close();
-                            let _ = job.pool.Close();
-                        }
-                    });
-            }
-            Self { queue }
-        })
-    }
-
-    fn enqueue(&self, job: CloseJob) {
-        let (lock, wake) = &*self.queue;
-        let mut pending = match lock.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        pending.push_back(job);
-        wake.notify_one();
-    }
-}
-
-/// Closes a window's capture off the animation thread via a bounded worker pool. Windows may take
-/// seconds over it, and when the window was destroyed a moment before it may never come back from
-/// it: the animations, and every click in the Dock that goes through them, must not wait for that.
+/// Closes a window's capture on another thread. Windows may take seconds over it, and when the
+/// window was destroyed a moment before it may never come back from it: the animations, every click
+/// in the Dock that goes through them, and the captures closed after it must not wait for that.
 fn close_apart(window: isize, session: &GraphicsCaptureSession, pool: &Direct3D11CaptureFramePool) {
-    ClosePool::global().enqueue(CloseJob {
-        window,
-        session: session.clone(),
-        pool: pool.clone(),
-    });
+    static CREW: OnceLock<Crew<CloseJob>> = OnceLock::new();
+    let job = CloseJob { window, session: session.clone(), pool: pool.clone() };
+    // With no thread to be had they are let go of as they are, which ends them as well.
+    CREW.get_or_init(|| Crew::new("mako-capture-close", close)).put(job, |_| false);
+}
+
+fn close(job: CloseJob) {
+    // No apartment of its own: these belong to none, and the process always has one to use.
+    // SAFETY: Read-only window state query.
+    if !unsafe { IsWindow(Some(HWND(job.window as *mut c_void))) }.as_bool() {
+        std::thread::sleep(GONE_WINDOW_SETTLE);
+    }
+    let _ = job.session.Close();
+    let _ = job.pool.Close();
 }
 
 /// What a live capture last saw of its window, and where the window was then (its rect and its
@@ -1432,6 +1390,9 @@ pub(crate) fn screen_crop_to_gpu(device: &ID3D11Device, rect: ScreenRect) -> Opt
     if rect.width <= 0 || rect.height <= 0 {
         return None;
     }
+    // SAFETY: Waits for DWM to show the screen without what was taken off it just now: the
+    // switcher the window was chosen in goes as this is asked for.
+    let _ = unsafe { DwmFlush() };
     let (w, h) = (rect.width, rect.height);
     let mut pixels = vec![0u32; (w as usize) * (h as usize)];
     // SAFETY: Screen DC copy into a private bitmap, read back into `pixels` (exactly `w * h`
@@ -1613,7 +1574,35 @@ pub(crate) fn create_winrt_d3d_device(dxgi: &IDXGIDevice) -> windows::core::Resu
     inspectable.cast()
 }
 
-/// Queries physical `DWMWA_EXTENDED_FRAME_BOUNDS` (falling back to `GetWindowRect`).
+/// The most a maximized window hangs over the edges of its display: the border it is resized by,
+/// at the largest scales.
+const MAXIMIZED_OVERHANG: i32 = 32;
+
+/// What is seen of a maximized window with its frame at `frame`. One that draws its own title bar
+/// may tell Windows its frame with the border it is resized by, which hangs over the `work` area on
+/// each side alike; one that covers more than that area has just what hangs over `display` left out.
+fn seen_maximized(frame: ScreenRect, display: ScreenRect, work: ScreenRect) -> ScreenRect {
+    let over = work.x - frame.x;
+    let around = ScreenRect::new(
+        work.x - over,
+        work.y - over,
+        work.width + 2 * over,
+        work.height + 2 * over,
+    );
+    if (1..=MAXIMIZED_OVERHANG).contains(&over) && frame == around {
+        return work;
+    }
+    let (left, top) = (frame.x.max(display.x), frame.y.max(display.y));
+    let (right, bottom) = (frame.right().min(display.right()), frame.bottom().min(display.bottom()));
+    let cut = [left - frame.x, top - frame.y, frame.right() - right, frame.bottom() - bottom];
+    if right <= left || bottom <= top || cut.iter().any(|&cut| cut > MAXIMIZED_OVERHANG) {
+        return frame;
+    }
+    ScreenRect::new(left, top, right - left, bottom - top)
+}
+
+/// Queries physical `DWMWA_EXTENDED_FRAME_BOUNDS` (falling back to `GetWindowRect`), of a maximized
+/// window only what is seen of it (`seen_maximized`).
 pub(crate) fn extended_frame_bounds(hwnd: HWND) -> Option<ScreenRect> {
     let mut rect = RECT::default();
     // SAFETY: Queries standard DWM extended frame bounds for `hwnd`.
@@ -1634,7 +1623,12 @@ pub(crate) fn extended_frame_bounds(hwnd: HWND) -> Option<ScreenRect> {
     if w <= 0 || h <= 0 {
         return None;
     }
-    Some(ScreenRect::new(rect.left, rect.top, w, h))
+    let frame = ScreenRect::new(rect.left, rect.top, w, h);
+    // SAFETY: Read-only window state query.
+    if !unsafe { IsZoomed(hwnd) }.as_bool() {
+        return Some(frame);
+    }
+    Some(seen_maximized(frame, monitor_bounds_for_hwnd(hwnd), work_area_for_hwnd(hwnd)))
 }
 
 pub(crate) fn raw_window_rect(hwnd: HWND) -> Option<ScreenRect> {
@@ -2168,6 +2162,26 @@ fn create_anim_backdrop_host(api: &DwmPrivateApi) -> Option<OwnedHostHwnd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maximized_window_is_what_is_seen_of_it() {
+        let display = ScreenRect::new(0, 0, 1920, 1080);
+        let work = ScreenRect::new(0, 28, 1920, 1052);
+        // Its border told as part of it, over the work area on each side alike.
+        assert_eq!(seen_maximized(ScreenRect::new(-8, 20, 1936, 1068), display, work), work);
+        // One that says just what is seen, and one that covers all of the display, stay as they are.
+        assert_eq!(seen_maximized(work, display, work), work);
+        assert_eq!(seen_maximized(display, display, work), display);
+        // More than the work area, and over the edges of the display by its border.
+        let over = ScreenRect::new(-8, -8, 1936, 1096);
+        assert_eq!(seen_maximized(over, display, work), display);
+        // On a display to the left of the first.
+        let left = ScreenRect::new(-1366, 0, 1366, 768);
+        assert_eq!(seen_maximized(ScreenRect::new(-1374, -8, 1382, 784), left, left), left);
+        // Across two displays on purpose: that is where it is.
+        let both = ScreenRect::new(-1366, 0, 3286, 1080);
+        assert_eq!(seen_maximized(both, display, work), both);
+    }
 
     #[test]
     fn crop_box_strips_invisible_win11_shadow_margins_and_texture_padding() {

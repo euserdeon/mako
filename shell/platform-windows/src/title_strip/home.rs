@@ -1,9 +1,10 @@
 //! The thread the windows of one strip live on. They belong to the app's window, so that Windows
 //! keeps them over it whatever comes forward: no frame has the app without them.
 //!
-//! That ties the input of their thread to that of the app's, and one that does not answer would
-//! hold the app up. So it does nothing but answer: all that takes time is done elsewhere, and each
-//! app has one to itself, as those that share one would be tied to each other.
+//! Windows ties the input of their thread to that of the app's as each is made, which is undone at
+//! once (`surface::part_input`). It still sends them what it sends to the app's window, and one that
+//! does not answer would hold the app up. So this thread does nothing but answer: all that takes
+//! time is done elsewhere, and each app has one to itself.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;

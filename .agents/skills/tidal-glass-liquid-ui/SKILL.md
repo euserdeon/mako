@@ -85,6 +85,6 @@ Before finishing any Liquid Glass UI edit:
 1. Keep `#![forbid(unsafe_code)]` intact in every crate except `platform-windows` and `shell-recovery`.
 2. Ensure zero heap allocations inside 120 Hz per-frame loops (reuse `frame_buf`, `DIBSection`, and
    `TidalGlass` blur scratch buffers).
-3. Verify `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+3. Run `scripts/check.ps1`: the tests of what changed, and Clippy. Not the whole workspace.
 4. Stop any running `mako-shell.exe` cleanly via `dist\shell-recovery.exe` before updating
    `dist\mako-shell.exe`, and never leave background processes running in the tool runner.

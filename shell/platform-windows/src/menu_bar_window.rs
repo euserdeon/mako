@@ -69,6 +69,7 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
 };
+use crate::dock_edge::full_screen_window;
 use crate::dock_glass::{Program, RenderCrop, Texture, compile_source, dock_tint};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -1093,6 +1094,9 @@ pub struct MonitorMenuBar {
     fg_dirty: bool,
     last_cpu_ink_quant: u8,
     last_offset_y: i32,
+    /// The app filling this bar's display full screen, as the Dock there sees it
+    /// (`full_screen_window`): one on another display hides nothing here.
+    full_screen: Option<isize>,
     fullscreen_active: bool,
     /// A window is at the top of its display.
     window_under: bool,
@@ -1228,6 +1232,7 @@ impl MonitorMenuBar {
             fg_dirty: true,
             last_cpu_ink_quant: 255,
             last_offset_y: 0,
+            full_screen: None,
             fullscreen_active: false,
             window_under: false,
             peek_dwell_start: None,
@@ -1912,7 +1917,8 @@ impl MonitorMenuBar {
         cfg: &MenuBarConfig,
         has_open_menu: bool,
     ) {
-        self.fullscreen_active = ctx.fullscreen_active;
+        self.full_screen = full_screen_window(self.monitor.metrics.screen_rect, self.full_screen);
+        self.fullscreen_active = self.full_screen.is_some();
         self.sync_kept_clear();
         self.window_under = ctx.top_window_touching;
         self.ui.set_window_touching_top(ctx.top_window_touching);

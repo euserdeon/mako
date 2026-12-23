@@ -199,6 +199,7 @@ pub(super) fn put_cover(raw: isize, renderer: &mut OverlayRenderer) -> Result<bo
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: Some(Hold {
             watch: HoldWatch::Launch,
@@ -271,6 +272,7 @@ pub(super) fn animate(
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         })
@@ -403,6 +405,7 @@ pub(super) fn pour_out(
             restore_confirmed_frames: 0,
             restore_ended_at: None,
             provisional_close_until: None,
+            glide: None,
             needs_close_cleanup: false,
             hold: None,
         })

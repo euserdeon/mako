@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTTRANSPARENT,
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
     WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -65,9 +65,9 @@ use crate::app_kit::input::to_ui_key;
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::gdi_dib::DibSurface;
-use crate::glass_ink::{Behind, GlassInk, MENU, Reach, SHEET, TILES};
+use crate::glass_ink::{Behind, GlassInk, MENU, POPOVER, Reach, SHEET, TILES};
 use crate::glass_menu::gpu::{
-    Easing, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial,
+    Easing, GlassArrow, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial,
     MenuShader, TileFlow, as_picture,
 };
 use crate::glass_menu::{
@@ -143,7 +143,6 @@ pub struct ForceQuitAppEntry {
     pub window_count: usize,
 }
 
-
 mod canvas;
 mod host;
 mod motion;
@@ -207,6 +206,15 @@ trait GlassPanelController {
     fn wants_timer_ms(&self) -> Option<u32> {
         None
     }
+    /// Asked after every message: in how many milliseconds `on_alarm` is wanted, once. A new
+    /// answer takes the place of the last one; `None` leaves it be.
+    fn alarm(&mut self) -> Option<u32> {
+        None
+    }
+    /// The time asked for with `alarm` has come; whether to redraw.
+    fn on_alarm(&mut self) -> bool {
+        false
+    }
     /// Hands the panel a way to wake itself from another thread: `on_wake` then runs on the
     /// panel's own. Panels that watch nothing ignore it.
     fn wake_with(&mut self, _wake: PanelWake) {}
@@ -239,6 +247,23 @@ trait GlassPanelController {
     /// The card's glass while it pours out or gathers back, in pixels from the card's
     /// top-left; its content is drawn only inside it. `None`, the default, is the card itself.
     fn glass_body(&self) -> Option<GlassTile> {
+        None
+    }
+    /// The arrow from the card to what it is about, in pixels from the card's top-left.
+    fn glass_arrow(&self) -> Option<GlassArrow> {
+        None
+    }
+    /// Whether its glass is a popover's, denser than a menu's.
+    fn is_popover(&self) -> bool {
+        false
+    }
+    /// How far the card has shrunk as it closes (`on_close`), its glass and all on it.
+    fn glass_shrink(&self) -> Option<Shrink> {
+        None
+    }
+    /// The part of the content that shows past the glass too (a name by the pointer), in pixels
+    /// from the card's top-left.
+    fn loose_part(&self) -> Option<UiRect> {
         None
     }
     /// The Dock this panel has grown out of and stays joined to, in pixels from the card's
@@ -321,11 +346,11 @@ trait GlassPanelController {
 }
 
 
-
 mod agenda;
 mod battery;
 mod clock;
 mod dialogs;
+mod emoji;
 mod network;
 mod now_playing;
 mod spotlight;
@@ -338,9 +363,10 @@ pub use agenda::show_live_agenda_timer_panel;
 pub use battery::show_battery_panel;
 pub use clock::show_clock_calendar_panel;
 pub use dialogs::{
-    WelcomeOutcome, show_about_mako_dialog, show_confirm_dialog, show_force_quit_dialog,
+    WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_confirm_dialog, show_force_quit_dialog,
     show_info_card_dialog, show_welcome_dialog,
 };
+pub(crate) use emoji::show_emoji_picker;
 pub use network::show_network_panel;
 pub use now_playing::show_now_playing_panel;
 pub use spotlight::show_spotlight_search;

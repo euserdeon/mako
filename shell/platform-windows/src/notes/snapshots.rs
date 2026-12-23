@@ -2,6 +2,7 @@
 //!
 //! Run with:
 //! `$env:MAKO_NOTES_SNAPSHOT_DIR = "$env:TEMP\mako-notes-snap"; cargo test -p platform-windows notes_snapshot -- --ignored`
+//! `MAKO_NOTES_SNAPSHOT_LANG=de-DE` draws every one in that language.
 
 use std::path::{Path, PathBuf};
 
@@ -26,7 +27,10 @@ fn sample_app(width: u32, height: u32, scale: f32, dark: bool, sidebar: bool, se
     fonts.bold_italic = source.load_bold_italic_font();
     fonts.mono = source.load_mono_font();
     let db = NotesDb::open_in_memory().unwrap();
-    let appearance = Appearance {
+    let lang = std::env::var("MAKO_NOTES_SNAPSHOT_LANG")
+        .ok()
+        .map_or(Language::EnUs, |tag| Language::from_locale_tag(&tag));
+    let mut appearance = Appearance {
         interface: if dark {
             InterfaceTheme::Dark
         } else {
@@ -34,7 +38,8 @@ fn sample_app(width: u32, height: u32, scale: f32, dark: bool, sidebar: bool, se
         },
         ..Appearance::default()
     };
-    let mut app = NotesApp::new_for_test(&fonts, appearance, dark, Language::EnUs, db, width, height, scale);
+    appearance.menu_bar.language = lang.into();
+    let mut app = NotesApp::new_for_test(&fonts, appearance, dark, lang, db, width, height, scale);
     app.prefs.sidebar_visible = sidebar;
 
     let now = 1_797_911_400; // 2026-12-22

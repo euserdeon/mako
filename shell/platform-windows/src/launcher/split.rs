@@ -19,20 +19,45 @@ const BEYOND: SpringParams = SpringParams { stiffness: -13.0, damping: -0.7 };
 const IN: SpringParams = SpringParams { stiffness: 250.0, damping: 31.0 };
 const POINTED: SpringParams = SpringParams { stiffness: 480.0, damping: 32.0 };
 
-// In DIPs.
-/// From one drop's middle to the next.
-const APART: f32 = 62.0;
-pub(super) const DROP_R: f32 = 23.0;
-/// The button's own, having given some of its glass away.
-const CROSS_R: f32 = 24.0;
-/// How readily drops run into each other (`GlassSplit::blend`).
-const BLEND: f32 = 8.5;
-/// The names under them.
+/// The names under the drops, in DIPs.
 const NAME_GAP: f32 = 3.0;
 pub(super) const NAME_H: f32 = 14.0;
 
-/// How far to the left of the button's right end the drops reach.
-pub(super) const REACH: f32 = DROPS as f32 * APART + 28.0 + APART * 0.5;
+/// How large the drops are, in DIPs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Drops {
+    /// From one drop's middle to the next.
+    apart: f32,
+    pub drop_r: f32,
+    /// The button's own, having given some of its glass away.
+    cross_r: f32,
+    /// How readily drops run into each other (`GlassSplit::blend`).
+    blend: f32,
+    /// Their icons' side.
+    pub icon: f32,
+    /// Each has its name under it.
+    pub named: bool,
+    /// How much whiter the button is than what it lies on, which is raised glass itself.
+    over: f32,
+}
+
+impl Drops {
+    /// In the bar along the bottom, where everything has its name.
+    pub(super) const NAMED: Self =
+        Self { apart: 62.0, drop_r: 23.0, cross_r: 24.0, blend: 8.5, icon: 22.0, named: true, over: 0.0 };
+    /// In a row of controls as tall as a toolbar's.
+    pub(super) const IN_BAR: Self =
+        Self { apart: 45.0, drop_r: 18.0, cross_r: 17.5, blend: 6.4, icon: 17.0, named: false, over: 0.0 };
+    /// At the foot of the sidebar, over its glass.
+    pub(super) const IN_SIDEBAR: Self =
+        Self { apart: 38.0, drop_r: 15.0, cross_r: 15.0, blend: 5.4, icon: 15.0, named: false, over: 0.20 };
+
+    /// How far to the left of the right end of the button, `h` tall, the drops reach.
+    pub(super) fn reach(self, h: f32) -> f32 {
+        let last = if self.named { self.apart * 0.5 } else { self.drop_r };
+        DROPS as f32 * self.apart + h * 0.5 + last
+    }
+}
 
 fn ease(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
@@ -75,15 +100,17 @@ pub(super) struct Split {
     risen: [Spring1D; DROPS + 1],
     /// It changes at once instead of moving.
     still: bool,
+    pub size: Drops,
 }
 
 impl Split {
-    pub(super) fn new(still: bool) -> Self {
+    pub(super) fn new(size: Drops, still: bool) -> Self {
         Self {
             open: false,
             out: [Spring1D::new(0.0); DROPS],
             risen: [Spring1D::new(0.0); DROPS + 1],
             still,
+            size,
         }
     }
 
@@ -169,34 +196,42 @@ impl Split {
     /// The button's middle and its radius now, `whole` being the closed one's box.
     pub(super) fn button(&self, whole: UiRect, s: f32) -> (f32, f32, f32) {
         let open = self.opened();
-        let r = mix(whole.h * 0.5, CROSS_R * s, open);
+        let r = mix(whole.h * 0.5, self.size.cross_r * s, open);
         // It swells with what is leaving it, or coming back.
         let swollen = 1.0 + 0.10 * 4.0 * open * (1.0 - open);
         let risen = 1.0 + 0.035 * self.risen[DROPS].value;
-        (whole.cx(), mix(whole.cy(), whole.y + DROP_R * s, open), r * swollen * risen)
+        (whole.cx(), mix(whole.cy(), self.row_y(whole, s), open), r * swollen * risen)
+    }
+
+    /// The middle of the drops: up where their names leave room for them.
+    fn row_y(&self, whole: UiRect, s: f32) -> f32 {
+        if self.size.named { whole.y + self.size.drop_r * s } else { whole.cy() }
     }
 
     /// Where the drop at `at` rests, with its name under it.
-    pub(super) fn place(at: usize, whole: UiRect, s: f32) -> UiRect {
-        let x = whole.cx() - (DROPS - at) as f32 * APART * s;
-        let w = (APART - 2.0) * s;
-        UiRect::new(x - w * 0.5, whole.y, w, (2.0 * DROP_R + NAME_GAP + NAME_H) * s)
+    pub(super) fn place(&self, at: usize, whole: UiRect, s: f32) -> UiRect {
+        let Drops { apart, drop_r, named, .. } = self.size;
+        let x = whole.cx() - (DROPS - at) as f32 * apart * s;
+        let w = (apart - 2.0) * s;
+        let under = if named { NAME_GAP + NAME_H } else { 0.0 };
+        let top = self.row_y(whole, s) - drop_r * s;
+        UiRect::new(x - w * 0.5, top, w, (2.0 * drop_r + under) * s)
     }
 
     /// The button once split: what closes it.
-    pub(super) fn cross(whole: UiRect, s: f32) -> UiRect {
-        let r = CROSS_R * s;
-        UiRect::new(whole.cx() - r, whole.y + (DROP_R - CROSS_R) * s, 2.0 * r, 2.0 * r)
+    pub(super) fn cross(&self, whole: UiRect, s: f32) -> UiRect {
+        let r = self.size.cross_r * s;
+        UiRect::new(whole.cx() - r, self.row_y(whole, s) - r, 2.0 * r, 2.0 * r)
     }
 
     /// Where the name under the drops is, from their tops.
-    pub(super) const fn name_top() -> f32 {
-        2.0 * DROP_R + NAME_GAP
+    pub(super) fn name_top(&self) -> f32 {
+        2.0 * self.size.drop_r + NAME_GAP
     }
 
     /// Everything that is drawn with it, from the farthest drop to the button.
-    pub(super) fn room(whole: UiRect, s: f32) -> UiRect {
-        let far = Self::place(0, whole, s);
+    pub(super) fn room(&self, whole: UiRect, s: f32) -> UiRect {
+        let far = self.place(0, whole, s);
         let x = far.x - 8.0 * s;
         let y = whole.y - 8.0 * s;
         UiRect::new(x, y, whole.right() + 6.0 * s - x, far.bottom().max(whole.bottom()) + 2.0 * s - y)
@@ -206,14 +241,14 @@ impl Split {
         let (from_x, from_y, _) = self.button(whole, s);
         std::array::from_fn(|at| {
             let out = self.out[at].value.max(0.0);
-            let there = Self::place(at, whole, s);
+            let there = self.place(at, whole, s);
             let risen = self.risen[at].value;
             let Control::Choose(action) = POWER_CHOICES[at] else { unreachable!() };
             Drop {
                 action,
                 x: mix(from_x, there.cx(), out),
-                y: mix(from_y, whole.y + DROP_R * s, out.min(1.0)),
-                r: DROP_R * s * mix(0.52, 1.0, ease(-0.1, 1.0, out)) * (1.0 + 0.05 * risen),
+                y: mix(from_y, self.row_y(whole, s), out.min(1.0)),
+                r: self.size.drop_r * s * mix(0.52, 1.0, ease(-0.1, 1.0, out)) * (1.0 + 0.05 * risen),
                 dyed: ease(0.10, 0.70, out),
                 icon: ease(0.36, 0.82, out),
                 // Nearer than their places the names would run into each other.
@@ -226,7 +261,8 @@ impl Split {
     pub(super) fn glass(&self, whole: UiRect, s: f32) -> GlassSplit {
         let mut glass = GlassSplit::default();
         let (x, y, r) = self.button(whole, s);
-        glass.lay(SplitPiece { center: [x, y], radius: r, colour: [1.0; 3], dyed: 0.0, lift: 0.30 * self.risen[DROPS].value });
+        let lift = self.size.over + 0.30 * self.risen[DROPS].value;
+        glass.lay(SplitPiece { center: [x, y], radius: r, colour: [1.0; 3], dyed: 0.0, lift });
         if self.out.iter().any(|out| out.value > 0.001) {
             for (drop, risen) in self.drops(whole, s).iter().zip(&self.risen) {
                 let (r, g, b) = colour(drop.action);
@@ -242,7 +278,7 @@ impl Split {
         // In their places they are round and apart, and all in the button there is nothing to join.
         let least = self.out.iter().fold(1.0f32, |least, out| least.min(out.value));
         let most = self.out.iter().fold(0.0f32, |most, out| most.max(out.value));
-        glass.blend = BLEND * s * (1.0 - ease(0.72, 0.985, least)) * ease(0.0, 0.06, most);
+        glass.blend = self.size.blend * s * (1.0 - ease(0.72, 0.985, least)) * ease(0.0, 0.06, most);
         glass.others = self.room_left();
         glass
     }
@@ -270,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_drops_leave_the_button_settle_in_a_row_and_come_back_into_it() {
-        let mut split = Split::new(false);
+        let mut split = Split::new(Drops::NAMED, false);
         assert!(!split.is_moving(), "nothing moves until it is pressed");
         let shut = split.glass(WHOLE, 1.0);
         assert_eq!((shut.count, shut.blend, shut.others), (1, 0.0, 1.0));
@@ -282,7 +318,7 @@ mod tests {
         let open = split.glass(WHOLE, 1.0);
         assert_eq!((open.count, open.blend, open.others), (DROPS + 1, 0.0, 0.0));
         for (at, drop) in split.drops(WHOLE, 1.0).iter().enumerate() {
-            let there = Split::place(at, WHOLE, 1.0);
+            let there = split.place(at, WHOLE, 1.0);
             assert!((drop.x - there.cx()).abs() < 0.6 && (drop.r - 23.0).abs() < 0.1, "{drop:?}");
             assert!(drop.dyed > 0.99 && drop.icon > 0.99 && drop.name > 0.99);
         }
@@ -302,7 +338,7 @@ mod tests {
     #[test]
     fn turned_back_half_way_it_goes_on_from_where_it_is() {
         for frames in [3, 12, 24, 40, 60] {
-            let mut split = Split::new(false);
+            let mut split = Split::new(Drops::NAMED, false);
             split.set_open(true);
             run(&mut split, frames);
             for open in [false, true, false] {
@@ -322,12 +358,39 @@ mod tests {
 
     #[test]
     fn without_animations_it_changes_at_once() {
-        let mut split = Split::new(true);
+        let mut split = Split::new(Drops::NAMED, true);
         split.set_open(true);
         split.point_at(Some(POWER_CHOICES[0]), false);
         assert!(!split.is_moving() && split.is_out(0));
         assert_eq!(split.glass(WHOLE, 1.0).blend, 0.0);
         split.set_open(false);
         assert!(!split.is_moving());
+    }
+
+    /// Smaller, without their names, they lie apart in one row with the button.
+    #[test]
+    fn small_drops_lie_apart_in_a_row_with_the_button() {
+        for (size, h) in [(Drops::IN_BAR, 36.0), (Drops::IN_SIDEBAR, 32.0)] {
+            let whole = UiRect::new(700.0, 14.0, h, h);
+            let mut split = Split::new(size, false);
+            split.set_open(true);
+            run(&mut split, 600);
+            let open = split.glass(whole, 1.0);
+            assert_eq!((open.count, open.blend, open.others), (DROPS + 1, 0.0, 0.0));
+            for piece in &open.pieces[..open.count] {
+                assert!((piece.center[1] - whole.cy()).abs() < 0.1, "{piece:?}");
+            }
+            for pair in open.pieces[1..open.count].windows(2) {
+                let gap = pair[1].center[0] - pair[0].center[0] - pair[0].radius - pair[1].radius;
+                assert!(gap > 6.0, "{gap} between two of {size:?}");
+            }
+            let first = open.pieces[1];
+            assert!(first.center[0] - first.radius >= whole.right() - size.reach(h) - 0.6);
+            let room = split.room(whole, 1.0);
+            assert!(room.x <= first.center[0] - first.radius && room.bottom() >= whole.bottom());
+            split.set_open(false);
+            run(&mut split, 600);
+            assert_eq!(split.glass(whole, 1.0).pieces[0].radius, h * 0.5, "whole again");
+        }
     }
 }

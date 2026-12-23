@@ -16,7 +16,8 @@ fn main() -> anyhow::Result<()> {
 
     use anyhow::Context;
     use platform_windows::{
-        SingleInstanceGuard, enable_per_monitor_v2, handle_default_apps_cli, run_settings_app,
+        SingleInstanceGuard, enable_per_monitor_v2, finish_emoji_download, handle_default_apps_cli,
+        run_settings_app,
     };
     use shell_ipc::{SettingsMessage, default_settings_pipe_name, send_settings_message};
     use shell_ports::PortError;
@@ -29,21 +30,25 @@ fn main() -> anyhow::Result<()> {
     }
 
     enable_per_monitor_v2();
-    let _instance =
-        match SingleInstanceGuard::acquire_named(r"Local\MakoSettings_SingleInstance_v1") {
-            Ok(guard) => guard,
-            Err(PortError::AlreadyRunning) => {
-                // The running instance may still be creating its pipe; give it a moment.
-                let pipe = default_settings_pipe_name();
-                for _ in 0..20 {
-                    if send_settings_message(&pipe, &SettingsMessage::Focus).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+    let instance = match SingleInstanceGuard::acquire_named(r"Local\MakoSettings_SingleInstance_v1")
+    {
+        Ok(guard) => guard,
+        Err(PortError::AlreadyRunning) => {
+            // The running instance may still be creating its pipe; give it a moment.
+            let pipe = default_settings_pipe_name();
+            for _ in 0..20 {
+                if send_settings_message(&pipe, &SettingsMessage::Focus).is_ok() {
+                    break;
                 }
-                return Ok(());
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Err(err) => return Err(err).context("acquiring the Mako Settings instance lock"),
-        };
-    run_settings_app().context("running Mako Settings")
+            return Ok(());
+        }
+        Err(err) => return Err(err).context("acquiring the Mako Settings instance lock"),
+    };
+    let ended = run_settings_app().context("running Mako Settings");
+    // A download asked for goes on with the window closed; Settings can be opened again meanwhile.
+    drop(instance);
+    finish_emoji_download();
+    ended
 }

@@ -3,9 +3,7 @@
     Builds and packages a portable Windows x64 release bundle for Mako.
 
 .DESCRIPTION
-    Compiles all six Mako Windows executables (`mako-shell.exe`, `mako-finder.exe`,
-    `mako-settings.exe`, `mako-calendar.exe`, `mako-desktop.exe`, `shell-recovery.exe`) in
-    `--release` mode,
+    Compiles the Mako Windows executables listed in `$binaries` in `--release` mode,
     stages them with documentation and license files, computes `SHA256SUMS.txt`, and
     creates `dist/mako-<Version>-windows-x64.zip`.
 
@@ -47,6 +45,7 @@ try {
         "space-bin",
         "notes-bin",
         "desktop-bin",
+        "ctl-bin",
         "shell-recovery"
     )
     $binaries = @(
@@ -58,6 +57,7 @@ try {
         "mako-space.exe",
         "mako-notes.exe",
         "mako-desktop.exe",
+        "mako-ctl.exe",
         "shell-recovery.exe"
     )
 

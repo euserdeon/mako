@@ -2468,8 +2468,9 @@ impl Scene {
         );
         let date = day_and_month(day, view.ui, view.strings);
         let date = match view.strings.lang {
-            Language::PtBr => format!("{date} de {}", day.year),
+            Language::PtBr | Language::EsEs => format!("{date} de {}", day.year),
             Language::EnUs => format!("{date}, {}", day.year),
+            _ => format!("{date} {}", day.year),
         };
         self.text.draw_text_in_rect(
             canvas,

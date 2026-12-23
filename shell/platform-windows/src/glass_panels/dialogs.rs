@@ -1001,14 +1001,20 @@ impl GlassPanelController for ConfirmPanel {
             c.text_rgb(),
             0.98,
         );
-        c.draw_text(
-            &self.body,
-            UiRect::new(pad, pad + 32.0 * s, inner_w, 42.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.92,
-        );
+        let lines = Self::body_lines(c, &self.body, inner_w);
+        let line_h = 18.0 * s;
+        let mut line_y = pad + 53.0 * s - line_h * lines.len() as f32 / 2.0;
+        for line in &lines {
+            c.draw_text(
+                line,
+                UiRect::new(pad, line_y, inner_w, line_h),
+                FontRole::Small,
+                TextAlign::Left,
+                c.muted_rgb(),
+                0.92,
+            );
+            line_y += line_h;
+        }
 
         let btn_y = 168.0 * s - 50.0 * s;
         self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
@@ -1124,19 +1130,108 @@ pub fn show_confirm_dialog(
     destructive: bool,
     backdrop: GlassBackdropContext<'_>,
 ) -> bool {
-    let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
-    let mut panel = ConfirmPanel {
-        title: title.to_string(),
-        body: body.to_string(),
-        confirm_label: confirm_label.to_string(),
-        cancel_label: cancel_label.to_string(),
-        destructive,
-        confirmed: false,
-        focus_idx: 0,
-        pressed: None,
-        ok_btn: zero,
-        cancel_btn: zero,
-    };
+    let panel = ConfirmPanel::new(title, body, confirm_label, cancel_label, destructive);
+    run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop)
+}
+
+/// Asks the user to let `mako-ctl` control this Mako, which has the rights of an administrator. It
+/// starts on the button that says no: a key meant for something else does not say yes.
+pub fn show_allow_tools_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    lang: Language,
+    backdrop: GlassBackdropContext<'_>,
+) -> bool {
+    run_confirm_panel(ConfirmPanel::allow_tools(lang), monitor_rect, theme, dpi_scale, backdrop)
+}
+
+/// Splits `text` into lines no wider than `width`, keeping its own line breaks, cutting after
+/// `most` lines.
+fn wrap(text: &str, width: f32, most: usize, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    'all: for paragraph in text.lines() {
+        let mut line = String::new();
+        // A space that does not break holds its words together ("Quitter ?").
+        let breaks = |ch: char| ch.is_whitespace() && !matches!(ch, '\u{a0}' | '\u{202f}');
+        for word in paragraph.split(breaks).filter(|word| !word.is_empty()) {
+            let joined = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if measure(&joined) <= width {
+                line = joined;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            // A word wider than the sheet (an address, a key) is cut by characters.
+            for ch in word.chars() {
+                line.push(ch);
+                if measure(&line) > width && line.chars().count() > 1 {
+                    line.pop();
+                    lines.push(std::mem::take(&mut line));
+                    line.push(ch);
+                }
+                if lines.len() > most {
+                    break 'all;
+                }
+            }
+        }
+        lines.push(line);
+        if lines.len() > most {
+            break;
+        }
+    }
+    if lines.len() > most {
+        lines.truncate(most);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    lines
+}
+
+impl ConfirmPanel {
+    /// The body in as many lines as there is room for between the title and the buttons.
+    pub(super) fn body_lines(c: &PanelCanvas<'_>, body: &str, width: f32) -> Vec<String> {
+        let mut measure = |text: &str| c.measure_text_w(text, FontRole::Small);
+        wrap(body, width, 2, &mut measure)
+    }
+
+    fn new(title: &str, body: &str, confirm: &str, cancel: &str, destructive: bool) -> Self {
+        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        Self {
+            title: title.to_string(),
+            body: body.to_string(),
+            confirm_label: confirm.to_string(),
+            cancel_label: cancel.to_string(),
+            destructive,
+            confirmed: false,
+            focus_idx: 0,
+            pressed: None,
+            ok_btn: zero,
+            cancel_btn: zero,
+        }
+    }
+
+    pub(super) fn allow_tools(lang: Language) -> Self {
+        let s = ui_strings(lang);
+        let (title, body) = (s.allow_tools_title, s.allow_tools_body);
+        let panel = Self::new(title, body, s.allow_tools_yes, s.allow_tools_no, false);
+        Self { focus_idx: 1, ..panel }
+    }
+}
+
+fn run_confirm_panel(
+    mut panel: ConfirmPanel,
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    backdrop: GlassBackdropContext<'_>,
+) -> bool {
     let _ = run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
         AnchorPlacement::Below,

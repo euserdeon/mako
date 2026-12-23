@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod display;
 pub mod dock;
 pub mod dock_visibility;
+pub mod emoji;
 pub mod error;
 pub mod hud;
 pub mod island;
@@ -15,7 +16,9 @@ pub mod i18n;
 pub mod launcher;
 pub mod lyrics;
 pub mod menu_bar;
+pub mod mission_control;
 pub mod policy;
+pub mod spaces;
 pub mod spotlight;
 pub mod started_app;
 pub mod stack;
@@ -25,16 +28,19 @@ pub mod tiling;
 pub mod tray_filter;
 pub mod window;
 pub mod window_buttons;
+pub mod window_rules;
 
 pub mod activity;
 pub mod appearance;
 pub mod calendar;
 pub mod clipboard;
 pub mod converter;
+pub mod custom_icons;
+pub mod icns;
 pub mod sonari;
 
 pub use appearance::{
-    AccentColor, Appearance, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,
+    AccentColor, Appearance, DockEdge, DockEdgeLight, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,
     InterfaceTheme, SettingsPage, WallpaperFit, WindowAnimationSettings,
 };
 pub use calendar::{
@@ -45,6 +51,7 @@ pub use clipboard::{
     ClipboardEntry, ClipboardHistory, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
 };
 pub use converter::{ConversionResult, evaluate_conversion};
+pub use custom_icons::{CustomIcon, CustomIconStore};
 pub use defaults::DefaultsPreferences;
 pub use desktop::{DesktopPreferences, DesktopSort, DesktopStackBy};
 pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};
@@ -54,6 +61,10 @@ pub use dock::{
     TRASH_UTILITY_ID, format_dock_window_label, minimized_utility_id,
 };
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
+pub use emoji::{
+    Emoji, EmojiGroup, EmojiHabits, EmojiNames, RECENT_EMOJIS, SkinTone, emoji_at, emoji_names, emoji_symbols, emojis,
+    find_emojis,
+};
 pub use error::CoreError;
 pub use hud::{
     BRIGHTNESS_STEP_PERCENT, HUD_HOLD_SECONDS, HudPhase, MEDIA_HUD_HOLD_SECONDS,
@@ -70,7 +81,8 @@ pub use i18n::{
     set_active_language, sonari_strings_in, ui_strings,
 };
 pub use launcher::{
-    AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,
+    AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherStyle,
+    LauncherTab,
 };
 pub use lyrics::{LyricLine, Lyrics, Song};
 pub use menu_bar::{
@@ -87,7 +99,18 @@ pub use menu_bar::{
     is_builtin_windows_tray_exe, is_builtin_windows_tray_item, normalize_tray_pin_key,
     sanitize_tray_tooltip, select_pinned_tray_items,
 };
+pub use mission_control::{
+    ArrowKey, CornerWatch, DesktopPeek, ExposeArea, ExposeCandidate, ExposeMotion, ExposePhase,
+    ExposeRect, ExposeScope, ExposeWindow, HotCornerAction, HotCornerWatch, HotCorners,
+    MissionControlKeys, MissionControlPreferences, PeekStep, ScreenCorner, choose_expose_windows,
+    corner_at, hit_expose, layout_expose, layout_minimized_row, reading_order, step_selection,
+    tab_selection,
+};
 pub use policy::should_show_in_dock;
+pub use spaces::{
+    SpaceId, SpaceStep, Spaces, StripHit, StripLayout, StripMotion, add_steps, hit_strip, layout_strip,
+    remove_button, remove_steps, space_key_name, steps_to, strip_band_holds,
+};
 pub use started_app::StartedApp;
 pub use spotlight::{
     SpotlightAction, SpotlightCommand, SpotlightEntry, build_open_window_spotlight_items,
@@ -99,10 +122,16 @@ pub use stack::{
     StackSortBy, StackViewMode, folder_display_name, format_stack_file_size, normalize_folder_path,
     sort_stack_entries, stack_id_for_path,
 };
-pub use switcher::{MruWindowOrder, SwitcherAppEntry, SwitcherPhase, WindowSwitcherState};
+pub use switcher::{
+    AppOnItsWay, MruWindowOrder, SwitcherAppEntry, SwitcherPhase, WindowSwitcherState,
+};
 pub use theme::{DockTheme, DockThemeMode};
 pub use tiling::{TileAction, TileHistory, compute_cross_monitor_rect, compute_tile_rect};
 pub use window_buttons::{AppExe, AppsLeftOut, WindowButtonsPreferences};
+pub use window_rules::{
+    NewWindowFacts, NewWindowSize, NewWindowVerdict, OneAppWatch, OpenWindow, WindowPreferences,
+    new_window_rect, new_window_verdict, windows_to_put_away,
+};
 pub use window::{
     IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, app_windows_all_minimized,
     app_windows_focused, display_name_from_exe, normalize_app_id, order_app_window_ids,

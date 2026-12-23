@@ -596,6 +596,9 @@ struct CaptureClient {
     frame: Option<CaptureFrame>,
     unread: bool,
     suppress_notify: bool,
+    /// Its glass came back on the screen keeping no picture from before (`DockCapture::show_again`):
+    /// the next look gives it one whether anything changed or not, of the windows now behind it.
+    woke: bool,
 }
 
 impl CaptureClient {
@@ -613,6 +616,7 @@ impl CaptureClient {
             frame: None,
             unread: false,
             suppress_notify: false,
+            woke: false,
         }
     }
 
@@ -632,7 +636,7 @@ impl CaptureClient {
     }
 }
 
-pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
+pub(crate) const MAX_CAPTURE_CLIENTS: usize = 9;
 
 /// The most textures the window-animation overlay hands its frames over in (`OverlayFeed::crop`):
 /// one shown, one being drawn from by a capture, and one to write the next into.
@@ -737,6 +741,8 @@ pub(crate) struct State {
     /// Nothing is captured while no crop is asked for, and what that takes is let go
     /// (`CaptureSource::for_menus`).
     pub(crate) rests_unused: bool,
+    /// The display the next crop is likely to be asked for on (`CaptureSource::expect_on`).
+    pub(crate) expected_on: Option<ScreenRect>,
     /// Optional one-shot GPU desktop snapshot request (`CaptureSource::snapshot_rect`).
     pub(crate) pending_snapshot: Option<SnapshotRequest>,
     /// The window the user is dragging.
@@ -764,6 +770,7 @@ impl State {
             overlay_feed: None,
             overlay_feed_serial: 0,
             rests_unused: false,
+            expected_on: None,
             pending_snapshot: None,
             dragged: None,
             drag_followed: false,
@@ -854,6 +861,37 @@ impl State {
             .map(|client| client.as_ref().map(|c| c.pace).unwrap_or_default())
     }
 
+    /// The clients whose glass came back on the screen since this was last asked
+    /// (`CaptureClient::woke`).
+    pub(crate) fn take_woken(&mut self) -> [bool; MAX_CAPTURE_CLIENTS] {
+        self.clients.each_mut().map(|client| {
+            client
+                .as_mut()
+                .is_some_and(|client| std::mem::take(&mut client.woke))
+        })
+    }
+
+    /// Sets how soon client `slot` (of `generation`) needs the desktop's changes; `kept_nothing`:
+    /// back from `CapturePace::Asleep`, it has no picture of before (`CaptureClient::woke`).
+    /// Whether that changed anything.
+    fn set_pace(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        pace: CapturePace,
+        kept_nothing: bool,
+    ) -> bool {
+        let Some(client) = self.clients[slot]
+            .as_mut()
+            .filter(|client| client.request.generation == generation && client.pace != pace)
+        else {
+            return false;
+        };
+        client.woke |= kept_nothing && client.pace == CapturePace::Asleep;
+        client.pace = pace;
+        true
+    }
+
     pub(crate) fn client_hwnds(&self) -> [Option<isize>; MAX_CAPTURE_CLIENTS] {
         self.clients
             .each_ref()
@@ -869,14 +907,19 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// A window of another app did `what` (`State::hear`).
-    pub(crate) fn hear(&self, what: WindowMove) {
-        let wake = self
-            .state
-            .lock()
-            .is_ok_and(|mut state| state.hear(what, Instant::now(), crate::dwm_capture::place_on_screen));
+    /// Whether a window that moved is behind some glass, or was.
+    pub(crate) fn hear(&self, what: WindowMove) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let before = state.refresh_epoch;
+        let wake = state.hear(what, Instant::now(), crate::dwm_capture::place_on_screen);
+        let behind_glass = state.refresh_epoch != before || state.drag_followed;
+        drop(state);
         if wake {
             self.notify();
         }
+        behind_glass
     }
 
     fn notify(&self) {
@@ -936,6 +979,18 @@ impl CaptureSource {
 
     pub(crate) fn uses_dwm_visual(&self) -> bool {
         self.0.backend == CaptureBackend::DwmVisual
+    }
+
+    /// The next menu is likely to open on the `display` at these bounds: while it rests
+    /// (`for_menus`) it is that one's wallpaper it has ready.
+    pub(crate) fn expect_on(&self, display: ScreenRect) {
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && state.expected_on.replace(display) != Some(display)
+        {
+            drop(state);
+            shared.notify();
+        }
     }
 
     pub(crate) fn request_wallpaper_refresh(&self) {
@@ -1330,13 +1385,21 @@ impl DockCapture {
     /// desktop's frames alone, at no GPU cost, while no client needs them; the newest is at hand
     /// for when one does.
     pub(crate) fn set_pace(&self, pace: CapturePace) {
+        self.pace_to(pace, false);
+    }
+
+    /// Live again, from asleep, with no picture kept of before: a glass hidden for the next time
+    /// (`MenuShader::set_seen`). It is handed one at once, of the windows now behind it, and none
+    /// of a visual built before they came there (a game brought to the front meanwhile).
+    pub(crate) fn show_again(&self) {
+        self.pace_to(CapturePace::Live, true);
+    }
+
+    fn pace_to(&self, pace: CapturePace, kept_nothing: bool) {
         let shared = &self.source.0.shared;
         if let Ok(mut state) = shared.state.lock()
-            && let Some(client) = &mut state.clients[self.slot]
-            && client.request.generation == self.generation
-            && client.pace != pace
+            && state.set_pace(self.slot, self.generation, pace, kept_nothing)
         {
-            client.pace = pace;
             drop(state);
             shared.notify();
         }
@@ -1520,6 +1583,11 @@ impl CropLane {
     pub(crate) fn clear_copied(&mut self) {
         self.copied = None;
         self.last_private = None;
+    }
+
+    /// Its next picture is handed over whether it changed or not: whoever it is for kept none.
+    pub(crate) fn look_again(&mut self) {
+        self.copied = None;
     }
 
     /// Whether it holds no picture.
@@ -2114,6 +2182,44 @@ mod tests {
             assert!(!state.hear(what(HWND(7 as *mut c_void)), Instant::now(), place));
         }
         assert_eq!((state.refresh_epoch, state.dragged, state.at_rest_at), (0, None, None));
+    }
+
+    /// A glass kept hidden for the next time (the switcher, a HUD) keeps no picture of what was
+    /// behind it then: back on the screen, it is handed the newest one at once, even if nothing
+    /// changed behind it meanwhile.
+    #[test]
+    fn a_glass_back_on_the_screen_is_handed_a_picture_once() {
+        let source = CaptureSource(Arc::new(CaptureWorker {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::new(HWND::default())),
+                wake: Condvar::new(),
+                wake_event: None,
+            }),
+            backend: CaptureBackend::DwmVisual,
+            worker: None,
+        }));
+        let glass = source.subscribe(HWND(0x55 as *mut c_void)).expect("a client");
+        let woken = || source.0.shared.state.lock().unwrap().take_woken()[glass.slot];
+        assert!(!woken(), "a new one has nothing to be handed again");
+        glass.show_again();
+        assert!(!woken(), "nor is a glass that stays on the screen");
+        glass.set_pace(CapturePace::Asleep);
+        assert!(!woken(), "hidden, it needs nothing");
+        glass.show_again();
+        assert!(woken(), "back on the screen");
+        assert!(!woken(), "once");
+        glass.set_pace(CapturePace::Asleep);
+        glass.set_pace(CapturePace::Live);
+        assert!(!woken(), "one that kept its picture (the Dock's) is told as before");
+        glass.set_pace(CapturePace::Slow);
+        glass.show_again();
+        assert!(!woken(), "a slow one was looked at all along");
+        let mut lane = CropLane {
+            copied: Some((glass.generation, ScreenRect::new(0, 0, 10, 10), 0)),
+            ..CropLane::default()
+        };
+        lane.look_again();
+        assert!(lane.copied.is_none(), "its next picture is not compared with the last");
     }
 
     #[test]

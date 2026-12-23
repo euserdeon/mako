@@ -14,11 +14,12 @@ use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionBackdropBrush, CompositionBitmapInterpolationMode, CompositionDrawingSurface,
+    CompositionBackdropBrush, CompositionBitmapInterpolationMode, CompositionColorBrush,
+    CompositionDrawingSurface,
     CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGraphicsDevice,
-    CompositionMaskBrush, CompositionPath, CompositionPathGeometry,
+    CompositionMaskBrush, CompositionObject, CompositionPath, CompositionPathGeometry,
     CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush, Compositor,
-    ContainerVisual, SpriteVisual,
+    ContainerVisual, SpriteVisual, Visual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -39,7 +40,7 @@ use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
-    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
 };
 use windows::Win32::System::WinRT::{
@@ -948,6 +949,140 @@ impl TopLayer {
     }
 }
 
+/// What the [`Frost`]s of one thread are made with.
+pub(crate) struct Frosts {
+    compositor: Compositor,
+    settings: UISettings,
+    _queue: DispatcherGuard,
+    _apartment: RoInitGuard,
+}
+
+impl Frosts {
+    /// For this thread, which has to go on taking its messages.
+    pub(crate) fn new() -> Result<Rc<Self>> {
+        let apartment = RoInitGuard::new()?;
+        let queue = DispatcherGuard::new()?;
+        Ok(Rc::new(Self {
+            compositor: Compositor::new()?,
+            settings: UISettings::new()?,
+            _queue: queue,
+            _apartment: apartment,
+        }))
+    }
+}
+
+/// When a [`Frost`] that comes is one plain colour, until when it stays so, and when it is clear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrostSteps {
+    pub plain: Duration,
+    pub held: Duration,
+    pub clear: Duration,
+}
+
+/// What is behind a window of ours, blurred, under a colour. Windows draws it, and how it comes and
+/// goes too: there is no frame of ours in it, and nobody's once it is there with nothing moving behind.
+pub(crate) struct Frost {
+    // The target and all that is in it go before what they were made with.
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    glass: SpriteVisual,
+    colour: SpriteVisual,
+    ink: CompositionColorBrush,
+    corners: CompositionRoundedRectangleGeometry,
+    of: Rc<Frosts>,
+}
+
+impl Frost {
+    /// In `hwnd`, a window of this process that shows nothing of its own. Not seen until it comes.
+    pub(crate) fn new(of: &Rc<Frosts>, hwnd: HWND) -> Result<Self> {
+        let enabled = 1i32;
+        // SAFETY: Sets one number about a window of ours.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                (&raw const enabled).cast(),
+                std::mem::size_of_val(&enabled) as u32,
+            )
+        }?;
+        let compositor = &of.compositor;
+        let root = compositor.CreateContainerVisual()?;
+        root.SetOpacity(0.0)?;
+        let behind = compositor.CreateHostBackdropBrush()?;
+        let glass = compositor.CreateSpriteVisual()?;
+        glass.SetBrush(&create_glass_brush(compositor, &behind, [0.0; 4], 5.0, 1.2, None)?)?;
+        let ink = compositor.CreateColorBrush()?;
+        let colour = compositor.CreateSpriteVisual()?;
+        colour.SetBrush(&ink)?;
+        root.Children()?.InsertAtTop(&glass)?;
+        root.Children()?.InsertAtTop(&colour)?;
+        let corners = compositor.CreateRoundedRectangleGeometry()?;
+        root.SetClip(&compositor.CreateGeometricClipWithGeometry(&corners)?)?;
+        // SAFETY: A window of ours, which outlives this.
+        let target = unsafe {
+            compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)
+        }?;
+        target.SetRoot(&root)?;
+        Ok(Self { _target: target, root, glass, colour, ink, corners, of: Rc::clone(of) })
+    }
+
+    /// Fills a window of this size, round at its two upper corners.
+    pub(crate) fn fill(&self, width: i32, height: i32, corner: i32) -> Result<()> {
+        let (size, corner) = (Vector2::new(width as f32, height as f32), corner as f32);
+        self.root.SetSize(size)?;
+        self.glass.SetSize(size)?;
+        self.colour.SetSize(size)?;
+        // The lower ones are past its end.
+        self.corners.SetSize(Vector2::new(size.x, size.y + corner))?;
+        self.corners.SetCornerRadius(Vector2::new(corner, corner))
+    }
+
+    /// Comes as one plain `colour` first, so that what is under it may change without being seen, and
+    /// then lets that through, blurred, but for a `tint` of the colour. `None` for `steps`: at once.
+    pub(crate) fn come(&self, colour: u32, tint: f32, steps: Option<FrostSteps>) -> Result<()> {
+        let [_, r, g, b] = colour.to_be_bytes();
+        self.ink.SetColor(Color { A: 255, R: r, G: g, B: b })?;
+        // With the transparency effects of Windows off there is nothing to be seen through it.
+        let clear = self.of.settings.AdvancedEffectsEnabled().unwrap_or(true);
+        self.glass.SetIsVisible(clear)?;
+        let tint = if clear { tint } else { 1.0 };
+        let Some(FrostSteps { plain, held, clear }) = steps else {
+            stay_at(&self.colour, tint)?;
+            return stay_at(&self.root, 1.0);
+        };
+        let part = |at: Duration| at.as_secs_f32() / clear.as_secs_f32();
+        self.fade(&self.root, &[(1.0, 1.0)], plain)?;
+        self.fade(&self.colour, &[(part(plain), 1.0), (part(held), 1.0), (1.0, tint)], clear)
+    }
+
+    /// Fades away from however much of it there is. `None`: at once.
+    pub(crate) fn go(&self, time: Option<Duration>) -> Result<()> {
+        match time {
+            Some(time) => self.fade(&self.root, &[(1.0, 0.0)], time),
+            None => stay_at(&self.root, 0.0),
+        }
+    }
+
+    /// From what it is now through `steps`: parts of the `time`, and how much of it is seen then.
+    fn fade(&self, what: &impl Interface, steps: &[(f32, f32)], time: Duration) -> Result<()> {
+        let compositor = &self.of.compositor;
+        let ease = compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.3, 0.0), Vector2::new(0.3, 1.0))?;
+        let fade = compositor.CreateScalarKeyFrameAnimation()?;
+        for &(at, seen) in steps {
+            fade.InsertKeyFrameWithEasingFunction(at, seen, &ease)?;
+        }
+        fade.SetDuration(windows::Foundation::TimeSpan { duration: (time.as_nanos() / 100) as i64 })?;
+        what.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from("Opacity"), &fade)
+    }
+}
+
+/// Ends any fade of `what`, with this much of it seen.
+fn stay_at(what: &impl Interface, seen: f32) -> Result<()> {
+    what.cast::<CompositionObject>()?.StopAnimation(&HSTRING::from("Opacity"))?;
+    what.cast::<Visual>()?.SetOpacity(seen)
+}
+
 struct DrawingSurface {
     surface: CompositionDrawingSurface,
     interop: ICompositionDrawingSurfaceInterop,
@@ -1178,12 +1313,20 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositorEffect_Impl {
 
     fn GetNamedPropertyMapping(
         &self,
-        _name: &PCWSTR,
-        _index: *mut u32,
-        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
     ) -> Result<()> {
-        // This static graph exposes no animatable properties.
-        Err(E_INVALIDARG.into())
+        // How far a blur reaches is all that moves here (a sheet coming into focus).
+        // SAFETY: The compositor passes a string of its own, and room for both answers.
+        unsafe {
+            if self.id != CLSID_D2D1GaussianBlur || name.to_string().ok().as_deref() != Some("BlurAmount") || index.is_null() || mapping.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            index.write(0);
+            mapping.write(GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
+        }
+        Ok(())
     }
 
     fn GetPropertyCount(&self) -> Result<u32> {

@@ -1,8 +1,8 @@
 //! Time zones by their Windows key name: how far a zone's clock is from UTC at an instant,
-//! daylight saving included. The zones are read once per thread and kept.
+//! daylight saving included. The zones are read once and kept.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use shell_core::calendar::Date;
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -17,10 +17,7 @@ pub(super) type ZoneOffset = fn(Option<&str>, u64) -> Option<i32>;
 
 const MINUTE_MS: u64 = 60_000;
 
-thread_local! {
-    static ZONES: RefCell<Option<HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION>>> =
-        const { RefCell::new(None) };
-}
+static ZONES: LazyLock<HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION>> = LazyLock::new(load_zones);
 
 /// Every zone the system has, by key name.
 fn load_zones() -> HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION> {
@@ -69,12 +66,11 @@ pub(super) fn zone_offset(zone: Option<&str>, utc_ms: u64) -> Option<i32> {
     match zone {
         // SAFETY: both pointers are valid for the duration of the call.
         None => unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.ok()?,
-        Some(key) => ZONES.with(|zones| {
-            let mut zones = zones.borrow_mut();
-            let info = zones.get_or_insert_with(load_zones).get(key)?;
+        Some(key) => {
+            let info = ZONES.get(key)?;
             // SAFETY: `info`, `utc` and `local` are valid for the duration of the call.
-            unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(info), &utc, &mut local) }.ok()
-        })?,
+            unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(info), &utc, &mut local) }.ok()?
+        }
     }
     Some((minutes_of(&local) - minutes_of(&utc)) as i32)
 }

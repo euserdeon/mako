@@ -3,16 +3,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::window::WM_APP_FRAME;
-use crate::display_clock::DisplayClock;
+use crate::display_clock::{DisplayClock, Refreshes, display_holding};
 
 #[derive(Default)]
 struct Wanted {
@@ -106,14 +105,18 @@ fn run(shared: &Shared, hub: isize) {
             wanted.place
         };
         let clock = place.and_then(DisplayClock::of);
+        // On DWM's own display its refreshes are waited for here: `DwmFlush` comes late.
+        let mut refreshes = Refreshes::default();
+        if let Some(display) = place.and_then(display_holding) {
+            refreshes.follow(display);
+        }
         while shared.wanted.lock().is_ok_and(|wanted| !wanted.stop && wanted.place == place) {
             if let Some(clock) = &clock {
                 clock.arm();
                 // SAFETY: The clock owns its event. A display being turned off may never refresh.
                 let _ = unsafe { WaitForSingleObject(clock.handle(), 100) };
-            // SAFETY: Waits for DWM's next frame.
-            } else if unsafe { DwmFlush() }.is_err() {
-                std::thread::sleep(Duration::from_millis(8));
+            } else {
+                refreshes.wait();
             }
             let now = shared.began.elapsed().as_micros() as u64;
             shared.last.store(now, Ordering::Release);

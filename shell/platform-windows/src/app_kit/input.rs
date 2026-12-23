@@ -10,6 +10,22 @@ use crate::app_window::{WinModifiers, vk};
 
 /// Whether the user has disabled client-area animations in Windows Accessibility settings
 /// (`Settings -> Accessibility -> Visual effects`).
+/// The character `unit` of a `WM_CHAR` ends, or nothing yet: an emoji comes in two halves, the first
+/// of which waits in `half`.
+pub(crate) fn whole_character(half: &mut u16, unit: u32) -> Option<char> {
+    let first = u32::from(std::mem::take(half));
+    match unit {
+        0xD800..=0xDBFF => {
+            *half = unit as u16;
+            None
+        }
+        0xDC00..=0xDFFF if first != 0 => {
+            char::from_u32(0x1_0000 + ((first - 0xD800) << 10) + (unit - 0xDC00))
+        }
+        _ => char::from_u32(unit),
+    }
+}
+
 pub fn system_prefers_reduced_motion() -> bool {
     let mut animates = windows::core::BOOL(1);
     // SAFETY: Queries a single `BOOL` flag from Win32 `SystemParametersInfoW`.
@@ -60,5 +76,28 @@ pub(crate) fn to_ui_key(key: u16) -> Key {
         KEY_V => Key::V,
         KEY_X => Key::X,
         _ => Key::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_character;
+
+    #[test]
+    fn a_character_typed_in_two_halves_arrives_whole() {
+        let mut half = 0;
+        let typed = "a\u{1F480}\u{E9}\u{1F44D}\u{1F3FD}!";
+        let heard: String = typed
+            .encode_utf16()
+            .filter_map(|unit| whole_character(&mut half, unit.into()))
+            .collect();
+        assert_eq!(heard, typed);
+        // A half on its own is nothing, and what comes after it is not lost.
+        let alone = [0xD83D, u32::from(b'a'), 0xDC80, u32::from(b'b')];
+        let heard: String = alone
+            .into_iter()
+            .filter_map(|unit| whole_character(&mut half, unit))
+            .collect();
+        assert_eq!(heard, "ab");
     }
 }

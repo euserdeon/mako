@@ -1,0 +1,62 @@
+# The tests that take more than 2 seconds, for scripts/check.ps1. It runs those under a [line] only when
+# something in one of its folders or files changed: what they are about, and what they are drawn with.
+# On 2026-12-23 these were 44 of 1380 and nine tenths of the time.
+# A name may be the start of several. A test that is not here always runs.
+#
+# To time them all: RUSTC_BOOTSTRAP=1 <the test program> -Z unstable-options --report-time
+
+# These measure words: they run when a language's file changes too.
+[shell/platform-windows/src/settings shell/platform-windows/src/ui_text.rs shell/shell-core/src/i18n]
+settings::scene::tests::every_label_fits_in_every_language
+
+[shell/platform-windows/src/launcher shell/platform-windows/src/ui_text.rs shell/shell-core/src/i18n]
+glass_panels::launcher_panel::tests::the_names_along_the_bottom_fit
+
+[shell/platform-windows/src/settings shell/platform-windows/src/app_kit shell/platform-windows/src/ui_text.rs crates/mako-ui]
+settings::scene::tests::settings_rasterizes_opaque_cards_and_a_translucent_sidebar_offscreen
+settings::tests::a_no_to_tools_turns_the_switch_back_off
+settings::tests::controls_at_work_draw_little_more_than_themselves
+settings::tests::defaults_pane_navigation_toggles_restore_and_settle_idle
+settings::tests::drawing_only_what_changed_leaves_the_window_as_drawing_it_all
+settings::tests::general_pane_toggles_and_profile_buttons_work_and_settle_idle
+settings::tests::glass_buttons_and_preset_pill_animate_and_settle_idle
+settings::tests::the_apps_open_on_a_page_of_their_own_and_desktop_and_dock_stays_as_it_is
+settings::tests::toggling_live_timer_and_spotlight_actions_animates_and_settles_to_idle
+settings::tests::toggling_system_hud_and_window_switcher_animates_and_settles_to_idle
+settings::tests::wallpaper_pane_controls_fit_mode_and_dynamic_toggle_settle_idle
+
+[shell/platform-windows/src/settings_shadow.rs]
+settings_shadow::tests::the_shadow_is_the_same_to_the_bit_as_shading_every_pixel
+
+[shell/platform-windows/src/launcher shell/platform-windows/src/glass_panels shell/platform-windows/src/menu_glass shell/platform-windows/src/ui_text.rs shell/shell-core/src/launcher.rs crates/mako-ui crates/tidal-glass]
+glass_panels::launcher_panel::tests::light_glass_is_never_dark_nor_dark_glass_light
+glass_panels::launcher_panel::tests::styles::a_calm_launcher_has_its_tone_over_anything
+glass_panels::launcher_panel::tests::the_tone_goes_from_clear_glass_to_thick
+glass_panels::launcher_panel::tests::what_can_be_pressed_is_inside_the_panel_and_never_overlaps
+
+[shell/platform-windows/src/calendar shell/platform-windows/src/app_kit shell/platform-windows/src/ui_text.rs crates/mako-ui]
+calendar::tests::a_card_grows_and_shrinks_over_the_page_drawn_once_and_lands_as_it_is_drawn
+calendar::tests::a_card_put_over_the_sidebar_covers_it_and_whatever_repaints_under_it
+calendar::tests::an_editors_buttons_repaint_only_their_card_and_match_a_whole_frame
+calendar::tests::an_editors_card_fades_in_growing_a_touch_fades_out_and_stops
+calendar::tests::every_card_is_carried_over_the_window_with_live_glass_and_stays_where_it_is_put
+
+[shell/platform-windows/src/dwm_capture.rs shell/platform-windows/src/dock_capture.rs shell/platform-windows/src/dock_glass shell/platform-windows/src/menu_glass shell/platform-windows/src/glass_ shell/platform-windows/src/gpu.rs shell/platform-windows/src/window.rs]
+dwm_capture::tests::a_change_that_finds_its_crop_taken_reaches_the_glass_once_it_is_free
+dwm_capture::tests::an_app_that_comes_up_late_never_leaves_the_one_before_in_the_glass
+dwm_capture::tests::dwm_visual_capture_keeps_wda_none_excludes_dock_and_menu_updates_live_and_idles_zero
+dwm_capture::tests::restarting_dwm_visual_capture_in_one_process
+dwm_capture::tests::the_glass_keeps_up_with_an_app_leaving_full_screen
+glass_menu::gpu::tests::what_changes_beside_what_the_island_reads_shows_nowhere_on_it
+
+[shell/platform-windows/src/title_strip]
+title_strip::read::tests::the_buttons_are_known_by_how_they_lie
+
+[shell/platform-windows/src/win_anim]
+win_anim::watchdog::tests::a_stuck_round_is_reported_once_and_a_quick_one_never
+
+[shell/platform-windows/src/control shell/shell-ipc]
+control::tests::a_client_that_says_nothing_holds_nobody_up_for_long
+
+[shell/platform-windows/src/island shell/shell-core/src/island]
+island::lyrics::tests::without_words_by_its_name_it_is_looked_for_in_other_ways_and_then_there_are_none

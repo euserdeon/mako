@@ -204,6 +204,7 @@ fn anim(kind: AnimKind, hwnd: isize, tex: GpuTexture, display: ScreenRect, src: 
         restore_confirmed_frames: 0,
         restore_ended_at: None,
         provisional_close_until: None,
+        glide: None,
         needs_close_cleanup: false,
         hold: None,
     }
@@ -350,7 +351,7 @@ fn comes_back(kind: AnimKind, asleep: bool, slow: Duration) -> Vec<String> {
     show(window, true);
     redraw(true);
     std::thread::sleep(Duration::from_millis(100));
-    look_before_activation(raw, src, &winrt, &wake, &mut cache, &cached, &r);
+    look_before_activation(raw, src, None, &winrt, &wake, &mut cache, &cached, &r);
     let from_before = cache.peek(raw).expect("a picture of the window").texture.clone();
     let activates = kind == AnimKind::ScaleActivate;
     if activates {
@@ -374,7 +375,7 @@ fn comes_back(kind: AnimKind, asleep: bool, slow: Duration) -> Vec<String> {
     let started = Instant::now();
     let mut shown_at = None;
     if activates {
-        let look = look_before_activation(raw, src, &winrt, &wake, &mut cache, &cached, &r);
+        let look = look_before_activation(raw, src, None, &winrt, &wake, &mut cache, &cached, &r);
         let mut a = anim(kind, raw, cache.peek(raw).unwrap().texture.clone(), display, src);
         a.backdrop_tex = Some(picture(&r, GREEN));
         a.backdrop_rect = src;
@@ -468,4 +469,63 @@ fn a_window_that_comes_back_undrawn_is_never_seen_so() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How long the first frame of a window that comes forward waits for its picture: with the capture
+/// begun as it is asked for, and begun while it was only chosen in the switcher.
+#[test]
+#[ignore = "live: two windows on the second display"]
+fn a_window_chosen_before_comes_forward_sooner_live() {
+    use super::ahead::Ahead;
+    use super::capture::PendingWgcSession;
+    let Some((_, _, display)) = second_display() else { return };
+    let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+    let _dq = crate::dwm_capture::DispatcherGuard::new().unwrap();
+    let src = ScreenRect::new(display.x + 160, display.y + 80, 640, 400);
+    let window = colour_window(w!("MakoAheadChosen"), MAGENTA, src);
+    let other = colour_window(w!("MakoAheadOther"), GREEN, src);
+    let raw = window.0 as isize;
+    let r = OverlayRenderer::new().expect("renderer");
+    let winrt = create_winrt_d3d_device(&r.dcomp().dxgi_device().unwrap()).unwrap();
+    let wake = Arc::new(WakeEvent::new().unwrap());
+    let (mut cache, cached) = (SnapshotCache::default(), Default::default());
+    show(window, true);
+    show(other, true);
+    let mut medians = Vec::new();
+    for held in [None, Some(30u64), Some(120)] {
+        let mut took = Vec::new();
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(60));
+            let mut ahead: Ahead<PendingWgcSession> = Ahead::default();
+            if let Some(held) = held {
+                let chosen = Instant::now();
+                while chosen.elapsed() < Duration::from_millis(held) {
+                    ahead.tend(Some(raw), |_| Some(PendingWgcSession::start_apart(&winrt, window, &wake)));
+                    if let Some(session) = ahead.session() {
+                        session.keep_newest();
+                    }
+                    pump();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let asked = Instant::now();
+            let look = look_before_activation(
+                raw, src, ahead.take(raw), &winrt, &wake, &mut cache, &cached, &r,
+            );
+            took.push(asked.elapsed().as_secs_f64() * 1e3);
+            assert!(look.session.is_some(), "it is not followed");
+        }
+        took.sort_by(f64::total_cmp);
+        eprintln!(
+            "chosen {} before: median {:.1} ms, worst {:.1} ms",
+            held.map_or("not".into(), |held| format!("{held} ms")), took[6], took[11]
+        );
+        medians.push(took[6]);
+    }
+    // SAFETY: Test-owned windows.
+    unsafe {
+        let _ = DestroyWindow(window);
+        let _ = DestroyWindow(other);
+    }
+    assert!(medians[2] < medians[0] / 2.0, "{medians:?}");
 }

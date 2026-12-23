@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WM_ACTIVATE, WM_DESTROY, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGED,
+    GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WM_ACTIVATE,
+    WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGED,
 };
 use windows::core::w;
 
@@ -113,9 +113,13 @@ fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
         update(a);
         // SAFETY: Read-only queries on this thread's own window.
         let frame = unsafe {
+            // Maximized or in full screen, it has no edge to cast a shadow from.
+            let full_screen =
+                crate::app_window::is_full_screen_style(GetWindowLongW(owner, GWL_STYLE) as u32);
             let shown = IsWindowVisible(owner).as_bool()
                 && !IsIconic(owner).as_bool()
-                && !IsZoomed(owner).as_bool();
+                && !IsZoomed(owner).as_bool()
+                && !full_screen;
             let mut rc = RECT::default();
             (shown && GetWindowRect(owner, &mut rc).is_ok())
                 .then(|| ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))

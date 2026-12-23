@@ -20,16 +20,12 @@ use desktop_ui::{
 };
 use mako_ui::{RectF, TextEngine};
 use shell_core::{
-    Appearance, DesktopPreferences, DockConfig, DockTheme, IconBitmap, ScreenRect, SettingsPage,
+    Appearance, DesktopPreferences, DockConfig, DockTheme, ScreenRect, SettingsPage,
     set_active_language,
 };
 use shell_ipc::{DesktopMessage, FinderMessage};
 use shell_ports::{FilesystemPort, FontSourcePort, PortError};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
-};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -37,11 +33,10 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, ReleaseCapture, SetCapture, SetFocus,
 };
-use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    GetForegroundWindow, GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
+    EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, KillTimer, MSG, OBJID_WINDOW,
+    PostMessageW, PostQuitMessage, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
 };
 
 use super::explorer_icons::ExplorerIconsHidden;
@@ -62,7 +57,7 @@ use crate::finder_fs::{Win32DirWatcher, Win32Filesystem, local_utc_offset_secs};
 use crate::finder_ipc::DesktopIpcServer;
 use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
 use crate::glass_menu::{AnchorPlacement, GlassBackdropContext, show_glass_menu};
-use crate::ole_drag::{OleInitGuard, start_ole_drag_dressed};
+use crate::ole_drag::{OleInitGuard, dress, start_ole_drag_dressed};
 use crate::single_instance::SingleInstanceGuard;
 use crate::tracker::spawn_open_settings_page;
 
@@ -90,6 +85,8 @@ pub(super) enum Input {
     ShutDown,
     /// Another window came to the front.
     Foreground,
+    /// Windows hid a window, as it does to all of a desktop's when another comes in front.
+    Cloaked,
     /// A window is to show its picture, which Windows also says when the graphics card is lost.
     Paint,
     Quit,
@@ -303,65 +300,6 @@ fn run_drag(paths: &[PathBuf]) {
     });
 }
 
-/// Puts a picture on a drag, for every window it passes over.
-fn dress(data: &IDataObject, picture: &IconBitmap, hot: (i32, i32)) {
-    let (width, height) = (picture.width as i32, picture.height as i32);
-    let about = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            // From the top down.
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    // SAFETY: The bitmap has as many pixels as the picture, which is checked; the helper takes
-    // the bitmap over when it succeeds, and it is freed here when it does not.
-    unsafe {
-        let Ok(bitmap) = CreateDIBSection(None, &raw const about, DIB_RGB_COLORS, &mut bits, None, 0)
-        else {
-            return;
-        };
-        if bits.is_null() || !picture.is_valid() {
-            free(bitmap);
-            return;
-        }
-        std::ptr::copy_nonoverlapping(
-            picture.bgra_premul.as_ptr(),
-            bits.cast::<u32>(),
-            (width * height) as usize,
-        );
-        let image = SHDRAGIMAGE {
-            sizeDragImage: SIZE {
-                cx: width,
-                cy: height,
-            },
-            ptOffset: POINT { x: hot.0, y: hot.1 },
-            hbmpDragImage: bitmap,
-            ..Default::default()
-        };
-        let taken = CoCreateInstance::<_, IDragSourceHelper>(
-            &CLSID_DragDropHelper,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-        .and_then(|helper| helper.InitializeFromBitmap(&raw const image, data));
-        if taken.is_err() {
-            free(bitmap);
-        }
-    }
-}
-
-unsafe fn free(bitmap: HBITMAP) {
-    // SAFETY: The caller owns the bitmap and does not use it again.
-    let _ = unsafe { DeleteObject(bitmap.into()) };
-}
-
 /// A menu about to open.
 struct MenuReady {
     menu: DesktopMenu,
@@ -442,9 +380,11 @@ struct App {
     surfaces: Vec<Option<Surface>>,
     frames: Frames,
     gpu: Option<std::sync::Arc<DCompContext>>,
-    /// What the menus' glass sees what is behind through, as Finder's. It takes 50 MB, and there is
-    /// none until the first menu.
+    /// What the menus' glass sees what is behind through, as Finder's. It takes some 20 MB, and
+    /// there is none until the pointer moves over the desktop: the first menu finds it there.
     menu_capture: Option<MenuCapture>,
+    /// The display the pointer was last over, and where.
+    pointer_on: Option<(usize, (i32, i32))>,
     hidden: Option<ExplorerIconsHidden>,
     captured: bool,
     /// The display of the last press.
@@ -477,6 +417,7 @@ impl App {
                 self.ui.pointer_down(display, at, mods, clicks)
             }
             Input::Move(display, at) => {
+                self.expect_menu(display, at);
                 let at = self.points(display, at);
                 self.ui.pointer_move(display, at)
             }
@@ -562,6 +503,12 @@ impl App {
             }
             Input::Foreground => {
                 self.foreground_changed();
+                Vec::new()
+            }
+            Input::Cloaked => {
+                // Many come at once: they are looked at together.
+                self.stack_checks = 0;
+                self.set_timer(TIMER_STACK, STACK_CHECKS_MS[0]);
                 Vec::new()
             }
             Input::ShutDown => {
@@ -1180,6 +1127,22 @@ impl App {
         self.menu_capture.clone()
     }
 
+    /// The pointer moved over the desktop, where a right click may come next: what a menu's glass
+    /// needs is made ready, with the wallpaper of that display. Windows also tells of a move as a
+    /// window comes under a pointer that is still, which starts nothing.
+    fn expect_menu(&mut self, display: usize, at: (i32, i32)) {
+        let before = self.pointer_on.replace((display, at));
+        if before.is_none_or(|before| before == (display, at)) {
+            return;
+        }
+        let Some(rect) = self.windows.get(display).map(|window| window.rect) else {
+            return;
+        };
+        if let Some(Some(capture)) = self.start_menu_capture().as_ref().and_then(|made| made.get()) {
+            capture.expect_on(rect);
+        }
+    }
+
     fn send_frames(&mut self) -> bool {
         let Some(gpu) = self.gpu.clone() else {
             return false;
@@ -1263,6 +1226,20 @@ unsafe extern "system" fn on_foreground(
     _time: u32,
 ) {
     input(Input::Foreground);
+}
+
+unsafe extern "system" fn on_cloaked(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object == OBJID_WINDOW.0 {
+        input(Input::Cloaked);
+    }
 }
 
 /// Ends the desktop when the Dock that started it is gone, however it went.
@@ -1407,6 +1384,7 @@ pub fn run_desktop_app() -> Result<(), PortError> {
         windows: Vec::new(),
         surfaces: Vec::new(),
         menu_capture: None,
+        pointer_on: None,
         gpu,
         hidden: None,
         captured: false,
@@ -1449,6 +1427,21 @@ pub fn run_desktop_app() -> Result<(), PortError> {
             WINEVENT_OUTOFCONTEXT,
         )
     };
+    // SAFETY: As above.
+    let cloak_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_CLOAKED,
+            None,
+            Some(on_cloaked),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    // What the driver makes of the glass it keeps, for each program apart: the first time after an
+    // install that takes seconds, which the first menu would wait for.
+    crate::glass_menu::prewarm_shader();
     trim_process_working_set();
 
     let mut message = MSG::default();
@@ -1459,6 +1452,7 @@ pub fn run_desktop_app() -> Result<(), PortError> {
             DispatchMessageW(&raw const message);
         }
         let _ = UnhookWinEvent(hook);
+        let _ = UnhookWinEvent(cloak_hook);
     }
     // The windows go while OLE is still there, and another desktop may begin.
     drop(APP.take());

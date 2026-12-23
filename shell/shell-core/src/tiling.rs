@@ -114,20 +114,24 @@ pub fn compute_tile_rect(
             ScreenRect::new(right_half_x, bottom_half_y, right_half_w, bottom_half_h)
         }
         TileAction::Center => {
-            let nearly_full = current_rect.width >= inner_w - 24 && current_rect.height >= inner_h - 24;
-            let w = if nearly_full || current_rect.width <= 120 {
-                ((inner_w as f32) * 0.72).round() as i32
+            // The window keeps its size, up to a share of the display that fits it (72% wide
+            // and 78% high): on a small display a large window is brought down to it.
+            let inner = ScreenRect::new(inner_x, inner_y, inner_w, inner_h);
+            let (share_w, share_h) = crate::window_rules::mako_size(
+                inner,
+                crate::window_rules::WindowPreferences::DEFAULT_SIZE_PERCENT,
+            );
+            let w = if current_rect.width <= 120 {
+                share_w
             } else {
-                current_rect.width.min(inner_w)
+                current_rect.width.min(share_w)
             };
-            let h = if nearly_full || current_rect.height <= 120 {
-                ((inner_h as f32) * 0.78).round() as i32
+            let h = if current_rect.height <= 120 {
+                share_h
             } else {
-                current_rect.height.min(inner_h)
+                current_rect.height.min(share_h)
             };
-            let x = inner_x + (inner_w - w) / 2;
-            let y = inner_y + (inner_h - h) / 2;
-            ScreenRect::new(x, y, w, h)
+            crate::window_rules::centered_in(inner, w, h)
         }
         TileAction::Maximize => work_area,
         TileAction::Restore => current_rect,
@@ -230,6 +234,12 @@ mod tests {
 
         let from_max = compute_tile_rect(TileAction::Center, WORK, WORK, 8);
         assert!(from_max.width < WORK.width && from_max.height < WORK.height);
+
+        // On a small display a large window comes down to the share that fits it.
+        let small = ScreenRect::new(0, 30, 1366, 738);
+        let large = ScreenRect::new(20, 40, 1300, 700);
+        let fitted = compute_tile_rect(TileAction::Center, small, large, 8);
+        assert_eq!((fitted.width, fitted.height), (972, 563));
 
         let second = ScreenRect::new(1920, 28, 2560, 1412);
         let moved = compute_cross_monitor_rect(

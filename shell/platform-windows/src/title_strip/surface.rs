@@ -1,7 +1,7 @@
 //! The windows Mako lays over another app's title bar, and what the pointer does on them.
 //!
-//! They belong to Mako alone. The app's window is never their owner: Windows would join the
-//! input of both, and a hitch in Mako would hold back the app's clicks.
+//! They belong to the app's window where it takes them, so that Windows keeps them over it. That
+//! also joins the input of both, which is undone at once ([`part_input`]).
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -25,14 +25,14 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE,
-    GetMessagePos, GetWindow, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, SWP_HIDEWINDOW,
+    GetMessagePos, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOZORDER,
     SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_CHILD, WS_CLIPSIBLINGS,
@@ -198,6 +198,8 @@ pub(super) enum Kind {
     Label,
     /// Shows a live piece of another window.
     Mirror,
+    /// Shows what is behind it, blurred. The pointer always goes through.
+    Veil,
     /// Inside of the app's window, over its bar, and not to be seen: it has the pointer there. To
     /// the app the pointer is then on its own window, and it does not take it for gone.
     Catcher,
@@ -234,6 +236,26 @@ impl Backdrop {
             front,
             round,
         })
+    }
+}
+
+/// Parts the input of this thread from that of `owner`'s, which Windows joined as a window of this
+/// one was made to belong to it. Joined, the app has its clicks and keys from a queue that Mako
+/// shares, and where Mako runs as administrator and the app does not, Windows keeps from the app
+/// what the mouse and the keyboard do: Parsec's own menu never opened. The window belongs to the
+/// other as before, and each one made joins them once more.
+///
+/// # Safety
+///
+/// On the thread of a window that was just made with `owner`.
+unsafe fn part_input(owner: HWND) {
+    // SAFETY: Plain reads, and what is undone is of this thread. Where the two are of one thread,
+    // or nothing was joined, nothing changes.
+    unsafe {
+        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(owner, None));
+        if there != 0 && there != here {
+            let _ = AttachThreadInput(here, there, false);
+        }
     }
 }
 
@@ -371,6 +393,7 @@ impl Surface {
                 Kind::Painted => WS_EX_LAYERED,
                 Kind::Label => WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 Kind::Mirror => WS_EX_NOREDIRECTIONBITMAP,
+                Kind::Veil => WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 Kind::Catcher => WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
             };
             let (style, frame) = if kind == Kind::Catcher {
@@ -393,9 +416,16 @@ impl Surface {
                 None,
             )
             .ok()?;
+            if let Some(owner) = owner {
+                part_input(owner);
+            }
             if kind == Kind::Catcher {
                 // Seen by nobody, yet there for the pointer: what is not there at all lets it by.
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+            }
+            if kind == Kind::Veil {
+                // Until it is told how much of it is seen, one of this kind is not at all.
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
             let off = BOOL_TRUE;
             let _ = DwmSetWindowAttribute(
@@ -592,7 +622,75 @@ impl Drop for Mirror {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, GW_OWNER, GetAncestor};
+
+    use super::super::window;
     use super::*;
+
+    /// Parsec, and any app that asks Windows what the mouse does, heard nothing of it with a strip
+    /// over its window: Windows had joined its input to that of Mako, an administrator's. None of
+    /// these windows is ever shown, and the focus here is that of a queue behind.
+    #[test]
+    fn a_strip_belongs_to_the_apps_window_and_leaves_its_input_alone() {
+        let app = Home::start(Sink::new()).expect("the app's thread");
+        let home = Arc::new(Home::start(Sink::new()).expect("the strip's thread"));
+        let made = app.ask(|| Surface::create(Kind::Painted, None).map(|hwnd| hwnd.0 as isize));
+        let raw = made.flatten().expect("the app's window");
+        let joined = || {
+            // SAFETY: The window is of that thread.
+            app.ask(move || unsafe {
+                let _ = SetFocus(None);
+                let _ = SetFocus(Some(window(raw)));
+            });
+            // SAFETY: Plain read.
+            home.ask(|| unsafe { GetFocus() }.0 as isize) == Some(raw)
+        };
+        assert!(!joined(), "two threads with nothing to do with each other");
+        // SAFETY: A window that is never shown, gone on the thread that made it.
+        let plain = home.ask(move || unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                Some(window(raw)),
+                None,
+                None,
+                None,
+            )
+            .map(|hwnd| hwnd.0 as isize)
+        });
+        let plain = plain.expect("an answer").expect("a window that belongs to the app's");
+        assert!(joined(), "Windows joins them, or this measures nothing");
+        // SAFETY: Made above on that thread.
+        home.ask(move || unsafe { DestroyWindow(window(plain)) });
+        assert!(!joined(), "and parts them with the window");
+        for kind in [Kind::Painted, Kind::Mirror, Kind::Label, Kind::Veil, Kind::Catcher] {
+            let Some(strip) = Surface::of(window(raw), &home, kind) else {
+                // Windows makes it only for a program that says it knows of such windows inside of
+                // others, as Mako's manifest does and that of the tests does not.
+                assert_eq!(kind, Kind::Catcher, "a window of the strip");
+                continue;
+            };
+            assert!(!joined(), "{kind:?}: the app's input is its own again");
+            // SAFETY: Plain reads.
+            let over = unsafe {
+                if kind == Kind::Catcher {
+                    GetAncestor(strip.hwnd(), GA_PARENT)
+                } else {
+                    GetWindow(strip.hwnd(), GW_OWNER).unwrap_or_default()
+                }
+            };
+            assert_eq!(over, window(raw), "Windows still keeps it over the app");
+        }
+        // SAFETY: Made above on that thread.
+        app.ask(move || unsafe { DestroyWindow(window(raw)) });
+    }
 
     #[test]
     fn where_a_message_happened_is_read_left_of_and_above_the_main_display_too() {

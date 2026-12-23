@@ -75,6 +75,8 @@ const WM_HUD_MEDIA_CHANGED: u32 = WM_APP + 64;
 
 const SPI_SETWORKAREA: usize = 0x2F;
 const HUD_PLAIN_BLUR: f32 = 8.0;
+/// The longest the HUD waits, before it is shown, for what is behind it.
+const FIRST_BACKDROP: Duration = Duration::from_millis(12);
 /// `GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS` (`{aded5e82-b909-4619-9949-f5d71dac0bcb}`):
 /// fires `WM_POWERBROADCAST(PBT_POWERSETTINGCHANGE)` whenever laptop/system display brightness changes.
 const GUID_VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
@@ -474,9 +476,13 @@ impl HudWindow {
         })
     }
 
-    fn set_seen(&self, seen: bool) {
-        if let HudGlass::Shader(shader) = &self.glass {
+    fn set_seen(&mut self, seen: bool) {
+        if let HudGlass::Shader(shader) = &mut self.glass {
             shader.set_seen(seen);
+            if seen {
+                // Drawn with what is behind it from its first frame, or it changes tone as it comes.
+                shader.wait_for_backdrop(FIRST_BACKDROP);
+            }
         }
     }
 

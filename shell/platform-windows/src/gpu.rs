@@ -1,17 +1,19 @@
 //! The graphics device, one for all of a process that is shown by the same adapter.
 //!
 //! A device costs some 16 threads of the driver's, 550 handles and 16 MB, three times that once it
-//! draws, however little that is. So the Docks, the panels, the island, `Alt+Tab` and what captures
+//! draws, however little that is. So the Docks, the panels, the island and what captures
 //! the desktop for their glass share one, each on its own thread.
 //!
 //! Drawing is many calls in a row that mean something only together, so one thread does all of its
 //! own before another begins: there is no way to the context but through a [`Turn`]. One is held for
 //! a frame, never while something is waited for: what waits for the GPU, as the window animations do
-//! to look at a picture, has a device of its own ([`Gpu::alone`]).
+//! to look at a picture, has a device of its own ([`Gpu::alone`]). So has `Alt+Tab`, which answers the
+//! keyboard: with a game keeping the GPU busy, a turn of somebody else's lasted up to 300 ms.
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 
 use windows::Win32::Graphics::Direct3D::{
@@ -55,6 +57,9 @@ unsafe impl Sync for Device {}
 pub(crate) struct Gpu(Arc<Device>);
 
 static SHARED: Mutex<Vec<(AdapterId, Weak<Device>)>> = Mutex::new(Vec::new());
+
+/// A turn waited for, or kept, as long as this is written down: whoever waited stood still.
+const SLOW_TURN: Duration = Duration::from_millis(40);
 
 impl Gpu {
     /// The one everybody draws with on `adapter`, or on the first there is.
@@ -142,13 +147,15 @@ impl Gpu {
     /// Waits until nobody else draws, and keeps it so until what it gives is dropped. It begins
     /// with nothing bound, whatever was drawn before. One taken within another is the same one.
     pub(crate) fn turn(&self) -> Turn<'_> {
+        let asked = Instant::now();
         // SAFETY: Left in `Turn::drop`, on this same thread as it cannot leave it.
         unsafe { self.0.turns.Enter() };
+        let came = Instant::now();
         if self.0.within.fetch_add(1, Ordering::Relaxed) == 0 {
             // SAFETY: Nobody else draws now.
             unsafe { self.0.context.ClearState() };
         }
-        Turn { of: self, _here: std::marker::PhantomData }
+        Turn { of: self, waited: came - asked, came, _here: std::marker::PhantomData }
     }
 
     /// What `query` found, once it is there: never waits, and is asked without a turn.
@@ -187,6 +194,8 @@ impl Gpu {
 /// The context, for as long as it is this thread's to draw with.
 pub(crate) struct Turn<'a> {
     of: &'a Gpu,
+    waited: Duration,
+    came: Instant,
     /// It ends on the thread it began on.
     _here: std::marker::PhantomData<*const ()>,
 }
@@ -202,8 +211,19 @@ impl Deref for Turn<'_> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.of.0.within.fetch_sub(1, Ordering::Relaxed);
+        let kept = self.came.elapsed();
         // SAFETY: Entered in `Gpu::turn`, on this thread.
         unsafe { self.of.0.turns.Leave() };
+        // Only now: nobody waits for the writing. One waited for that nobody kept was held by a call
+        // of Windows' own.
+        if self.of.0.by_many && self.waited.max(kept) >= SLOW_TURN {
+            crate::shell_diag(&format!(
+                "gpu: {} waited {} ms for its turn and kept it {} ms",
+                std::thread::current().name().unwrap_or("a thread"),
+                self.waited.as_millis(),
+                kept.as_millis()
+            ));
+        }
     }
 }
 

@@ -247,6 +247,8 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
     match id.as_str() {
         "mako-finder" => "Finder".to_string(),
         "mako-calendar" => "Calendar".to_string(),
+        // Its window is titled after the page in front, never after itself.
+        "mako-sonari" => "Sonari".to_string(),
         "mako-notes" => "Notes".to_string(),
         "explorer" => "Explorer".to_string(),
         "msedge" => "Microsoft Edge".to_string(),
@@ -313,6 +315,14 @@ mod tests {
         let long = "Setup - Fixture with a long name version 1.2.3";
         assert_eq!(display_name_from_exe(unpacked, long), "Setup");
         assert_eq!(display_name_from_exe(r"C:\Downloads\fixture.exe", long), "Fixture");
+    }
+
+    #[test]
+    fn sonari_keeps_its_own_name_whatever_page_is_open() {
+        let exe = r"C:\Program Files\Mako\mako-sonari.exe";
+        for title in ["YouTube", "Release TikTok-Now v2.2.0 \u{b7} a title longer than a name", ""] {
+            assert_eq!(display_name_from_exe(exe, title), "Sonari");
+        }
     }
 
     #[test]

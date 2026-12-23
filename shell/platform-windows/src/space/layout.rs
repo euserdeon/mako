@@ -10,6 +10,8 @@ use mako_chrome::{
 use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::widgets::chrome::NavButton;
+use shell_core::active_language;
+use shell_core::i18n::format::noun_in_a_sentence;
 use shell_core::i18n::{SpaceStrings, fill};
 use space_core::{Launch, LaunchFilter, SpaceViewRoute, format_iso_duration, format_utc_datetime};
 
@@ -1410,7 +1412,7 @@ fn build_detail_sections(
         if let Some(landings) = rc.successful_landings
             && landings > 0
         {
-            summary.push_str(&format!(" · {landings} {}", strings.field_landings_record.to_lowercase()));
+            summary.push_str(&format!(" · {landings} {}", noun_in_a_sentence(strings.field_landings_record, active_language())));
         }
         rocket_items.push(PendingRow::SuccessBar {
             title: strings.bento_success_rate.into(),

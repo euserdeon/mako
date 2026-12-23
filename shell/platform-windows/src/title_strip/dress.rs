@@ -27,6 +27,8 @@ pub(super) struct Dress {
     /// The lights over the bar, `shift` wide, and the bar behind the window's buttons.
     pub lights: Vec<u32>,
     pub ink: Vec<u32>,
+    /// The colours from end to end of what covers all of the bar, or nothing where nothing does.
+    pub band: Vec<u32>,
 }
 
 static WORN: Mutex<Option<HashMap<isize, Dress>>> = Mutex::new(None);
@@ -58,6 +60,22 @@ impl Dress {
         let rim = self.outline.rim;
         let (top, corner) = (rim, self.outline.corner.max(rim).min(self.height));
         let mut patches = Vec::new();
+        if !self.band.is_empty() {
+            let rows = (top..corner).map(|y| (y, y + 1, self.outline.inset(y)));
+            for (from, to, inset) in rows.chain([(corner, self.height, rim)]) {
+                if from < to && width > inset * 2 {
+                    let last = self.band.len() - 1;
+                    let row = (inset..width - inset).map(|x| self.band[(x as usize).min(last)] | 0xFF00_0000);
+                    let row: Vec<u32> = row.collect();
+                    patches.push(Patch {
+                        x: inset,
+                        y: from,
+                        width: width - inset * 2,
+                        pixels: row.repeat((to - from) as usize),
+                    });
+                }
+            }
+        }
         // The moved piece starts a little after the lights: the bar goes on until there.
         let wide = (self.shift + if self.cut > 0 { self.edge } else { 0 }).min(width);
         let light = |x: i32, y: i32| {
@@ -175,6 +193,7 @@ mod tests {
             outline: Outline::new(1, true, 1.0),
             lights: vec![0x11; 70 * 30],
             ink: vec![0xFF00_0022; 30],
+            band: Vec::new(),
         };
         let patches = dress.patches(800);
         let places: Vec<_> = patches.iter().map(|p| (p.x, p.y, p.width, p.pixels.len() as i32 / p.width)).collect();
@@ -192,6 +211,33 @@ mod tests {
         assert_eq!(places, [(0, 0, 70), (662, 0, 138)]);
     }
 
+    /// With a picture over all of the window its animations have the marbles on the same blurred band as
+    /// on the screen.
+    #[test]
+    fn what_covers_all_of_the_bar_goes_from_end_to_end_under_the_lights() {
+        let dress = Dress {
+            height: 30,
+            shift: 70,
+            cut: 0,
+            edge: 2,
+            buttons: 0,
+            outline: Outline::new(0, false, 1.0),
+            lights: vec![0x11; 70 * 30],
+            ink: vec![0xFF00_0022; 30],
+            band: (0..800).collect(),
+        };
+        let patches = dress.patches(800);
+        let places: Vec<_> = patches.iter().map(|p| (p.x, p.y, p.width, p.pixels.len())).collect();
+        assert_eq!(places, [(0, 0, 800, 800 * 30), (0, 0, 70, 70 * 30)]);
+        assert_eq!(patches[0].pixels[800 * 9 + 500], 0xFF00_0000 | 500);
+        // In a picture of another width there is no end to it, and at a round corner it is not seen.
+        let round = Dress { outline: Outline::new(1, true, 1.0), ..dress };
+        let patches = round.patches(900);
+        let band: Vec<_> = patches.iter().filter(|p| p.width > 70).collect();
+        assert!(band.iter().all(|p| p.x * 2 + p.width == 900 && p.pixels.iter().all(|ink| ink >> 24 == 0xFF)));
+        assert!(band[0].x > 1 && band[band.len() - 1].x == 1);
+    }
+
     #[test]
     fn narrow_window_never_produces_negative_button_patch() {
         let dress = Dress {
@@ -203,6 +249,7 @@ mod tests {
             outline: Outline::new(1, true, 1.0),
             lights: vec![0x11; 70 * 30],
             ink: vec![0xFF00_0022; 30],
+            band: Vec::new(),
         };
         let patches = dress.patches(50);
         assert!(patches.iter().all(|p| p.width > 0 && p.x >= 0 && p.x + p.width <= 50));

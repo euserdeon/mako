@@ -85,12 +85,16 @@ pub(crate) struct Reach {
     /// bright for it); only a tone past the default fills it with the theme's light, and its text is
     /// the theme's once it is more than half filled.
     clear: bool,
+    /// Denser than a menu, as macOS' popovers are (`menu_glass.hlsl`'s `popover_glass`).
+    popover: bool,
 }
 
 /// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true, clear: false };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false, clear: true };
-pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false, clear: false };
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: true, clear: false, popover: false };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false, clear: true, popover: false };
+pub(crate) const SHEET: Reach = Reach { floor: [0.62, 0.34], thick: true, night: false, clear: false, popover: false };
+/// A popover's.
+pub(crate) const POPOVER: Reach = Reach { popover: true, ..MENU };
 
 impl Reach {
     /// Whether its text is light over anything at the tone of `theme`: clear glass, not yet half
@@ -115,6 +119,11 @@ fn night_glass(luma: f32) -> f32 {
     let lit = 0.19 + 0.58 * luma;
     let off = lit - 0.46;
     0.5 * (lit + 0.46 - (off * off + 0.003).sqrt())
+}
+
+/// How bright a popover is over something as bright as `luma` (`menu_glass.hlsl`'s `popover_glass`).
+fn popover_glass(luma: f32, dark: bool) -> f32 {
+    if dark { 0.073 + 0.329 * luma } else { 0.695 + 0.304 * luma }
 }
 
 /// How bright glass over something as bright as `luma` is once brought within reach of its text
@@ -169,7 +178,9 @@ impl GlassInk {
         let dark = theme.mode.is_dark();
         let mut seen = behind.colors.map(|color| {
             let own = luma(through_glass(color, theme));
-            let reached = if dark && reach.night {
+            let reached = if reach.popover {
+                popover_glass(own, dark)
+            } else if dark && reach.night {
                 night_glass(own)
             } else {
                 within_reach(own, dark, reach.floor)

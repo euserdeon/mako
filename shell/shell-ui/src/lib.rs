@@ -2,12 +2,16 @@
 //! Dock layout, parabolic macOS magnification curve, spring animations, and hit testing.
 
 pub mod dock_layout;
+pub mod dock_name;
 pub mod glass_menu;
 pub mod menu_bar_layout;
 
+pub use dock_name::{
+    NAME_HEIGHT_DIP, NAME_MAX_TEXT_DIP, NAME_SHADOW_DIP, NAME_TEXT_DIP, NameBubble, NamePose, name_stage,
+};
 pub use dock_layout::{
     DOCK_SHADOW_PAD_BOTTOM, DOCK_SHADOW_PAD_X, DRAG_THRESHOLD_PX, DockDragOutcome, DockRenderScene,
-    DockUiState, HitResult, HoverBlobLayout, IconSlotLayout, RectF, TooltipLayout,
+    DockUiState, HitResult, HoverBlobLayout, IconSlotLayout, RectF,
 };
 pub use glass_menu::{
     AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS,

@@ -103,6 +103,54 @@ impl LauncherSize {
     }
 }
 
+/// What the launcher looks like. The pages are the same in all of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherStyle {
+    /// The search on top, the tabs, the account and the power button in a bar below.
+    #[default]
+    Classic,
+    /// All of it in one row on top, as in a window's toolbar.
+    Bar,
+    /// The tabs with their names, the account and the power button in a sidebar.
+    Sidebar,
+    /// Only the search, in the middle of the display; it grows with what is found.
+    Spotlight,
+    /// The same, opened on the apps.
+    Tahoe,
+}
+
+impl LauncherStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::Bar,
+        Self::Sidebar,
+        Self::Spotlight,
+        Self::Tahoe,
+    ];
+
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Classic => t.launcher_style_classic,
+            Self::Bar => t.launcher_style_bar,
+            Self::Sidebar => t.launcher_style_sidebar,
+            Self::Spotlight => t.launcher_style_spotlight,
+            Self::Tahoe => t.launcher_style_tahoe,
+        }
+    }
+
+    /// Whether it stands by itself in the middle of the display instead of coming out of the Dock.
+    /// Its size is its own, and it has no side column, account or power button.
+    pub const fn floats(self) -> bool {
+        matches!(self, Self::Spotlight | Self::Tahoe)
+    }
+
+    /// Whether its glass is calm, as a window's: what is behind it only gives it its colour.
+    pub const fn is_calm(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+}
+
 /// How many places there are for tabs, and for cards.
 pub const LAUNCHER_PLACES: usize = 5;
 
@@ -110,6 +158,7 @@ pub const LAUNCHER_PLACES: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherPreferences {
+    pub style: LauncherStyle,
     /// Its tabs in order, empty places left out. The first is what it opens with.
     pub tabs: [Option<LauncherTab>; LAUNCHER_PLACES],
     /// The side column's cards from the top, empty places left out.
@@ -132,6 +181,7 @@ pub struct LauncherPreferences {
 impl Default for LauncherPreferences {
     fn default() -> Self {
         Self {
+            style: LauncherStyle::Classic,
             // The clipboard is there for who wants it.
             tabs: [
                 Some(LauncherTab::Home),
@@ -405,6 +455,19 @@ mod tests {
         assert!(!p.show_most_used && p.show_recent_files);
         p.toggle_recent_files();
         assert!(p.show_most_used && !p.show_recent_files);
+    }
+
+    #[test]
+    fn a_saved_launcher_keeps_its_look_until_another_is_chosen() {
+        // Written before there were styles.
+        let p: LauncherPreferences = serde_json::from_str(r#"{"size":"large"}"#).unwrap();
+        assert_eq!((p.style, p.size), (LauncherStyle::Classic, LauncherSize::Large));
+        for style in LauncherStyle::ALL {
+            let chosen = LauncherPreferences { style, ..p };
+            let saved = serde_json::to_string(&chosen).unwrap();
+            assert_eq!(serde_json::from_str::<LauncherPreferences>(&saved).unwrap(), chosen);
+            assert_eq!(chosen.sanitize().style, style);
+        }
     }
 
     #[test]

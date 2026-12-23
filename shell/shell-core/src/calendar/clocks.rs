@@ -23,8 +23,8 @@ pub fn format_countdown(ms: u64) -> String {
 /// it passes an hour.
 pub fn format_stopwatch(ms: u64, lang: Language) -> String {
     let mark = match lang {
-        Language::PtBr => ',',
         Language::EnUs => '.',
+        _ => ',',
     };
     let hundredths = ms / 10;
     let (hours, minutes, seconds, rest) = (
@@ -44,8 +44,8 @@ pub fn format_stopwatch(ms: u64, lang: Language) -> String {
 /// "1 hr 30 min", "45 sec").
 pub fn format_duration(ms: u64, lang: Language) -> String {
     let (hour, second) = match lang {
-        Language::PtBr => ("h", "s"),
         Language::EnUs => ("hr", "sec"),
+        _ => ("h", "s"),
     };
     let total = ms.div_ceil(1000);
     let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
@@ -140,9 +140,11 @@ fn by_units(text: &str) -> Option<u64> {
         let unit = match word.as_str() {
             "" if seen_unit => next_unit,
             "" => return None,
-            "h" | "hr" | "hrs" | "hora" | "horas" | "hour" | "hours" => 3_600_000.0,
-            "m" | "min" | "mins" | "minuto" | "minutos" | "minute" | "minutes" => 60_000.0,
-            "s" | "seg" | "sec" | "secs" | "segundo" | "segundos" | "second" | "seconds" => 1_000.0,
+            "h" | "hr" | "hrs" | "hora" | "horas" | "hour" | "hours" | "heure" | "heures" | "std"
+            | "stunde" | "stunden" | "ora" | "ore" => 3_600_000.0,
+            "m" | "min" | "mins" | "minuto" | "minutos" | "minute" | "minutes" | "minuten" | "minuti" => 60_000.0,
+            "s" | "seg" | "sec" | "secs" | "segundo" | "segundos" | "second" | "seconds" | "seconde"
+            | "secondes" | "sek" | "sekunde" | "sekunden" | "secondo" | "secondi" => 1_000.0,
             _ => return None,
         };
         next_unit = if unit >= 3_600_000.0 {
@@ -162,9 +164,9 @@ pub fn format_offset(minutes: i64, lang: Language) -> String {
     let sign = if minutes < 0 { '\u{2212}' } else { '+' };
     let (hours, rest) = (minutes.abs() / 60, minutes.abs() % 60);
     let hour = match (lang, hours) {
-        (Language::PtBr, _) => "h",
         (Language::EnUs, 1) => "hr",
         (Language::EnUs, _) => "hrs",
+        _ => "h",
     };
     match (hours, rest) {
         (0, rest) => format!("{sign}{rest} min"),

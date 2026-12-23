@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_EX_TRANSPARENT,
 };
 
 pub(crate) fn hwnd(raw: isize) -> HWND {
@@ -123,6 +123,14 @@ pub(crate) fn shown_with_places(
             shows.then_some((raw, place))
         })
         .collect()
+}
+
+/// Whether the window lets the pointer through, or never takes the keyboard: what floats over the
+/// apps, and is none itself.
+pub(crate) fn floats_over_apps(raw: isize) -> bool {
+    // SAFETY: Plain read, 0 for a window already gone.
+    let ex = unsafe { GetWindowLongW(HWND(raw as *mut std::ffi::c_void), GWL_EXSTYLE) } as u32;
+    ex & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0
 }
 
 /// A window the user thinks of as an app window: visible, top-level, unowned, not a tool

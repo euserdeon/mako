@@ -2,7 +2,7 @@
 // A steep meniscus drives refraction near the lip of the pill.
 cbuffer Glass : register(b0) {
     float4 pill;       // center.xy, half-size.xy in the Dock canvas
-    float4 geometry;   // radius, smoothing, DPI scale, lens travel
+    float4 geometry;   // radius, smoothing, DPI scale, how far the lip of the lens looks in (px)
     float4 optics;     // refractive index, dispersion, blur spread, tint level
     float4 lighting;   // direction.xy, specular strength, shadow opacity
     float4 tint;       // neutral RGB, mix
@@ -11,11 +11,12 @@ cbuffer Glass : register(b0) {
     float4 hover;      // pointer in pill-normalized xy, spring amount, spring speed
     float4 cursor;     // excluded embedded cursor: left, top, right, bottom in canvas pixels
     float4 appearance; // dark palette, luminance available, transition fraction, fallback opacity
-    float4 material;   // bevel width (DIPs), saturation multiplier, reserved
+    float4 material;   // how wide the lens is (DIPs), saturation multiplier, reserved
     float4 frost;      // how much of what is behind is blurred, how far (a deviation, px), from its pixels to `blurred`'s place
     float4 pour_body;  // the launcher pouring out of it: center.xy, half-size.xy in the Dock canvas
     float4 pour_neck;  // the neck it hangs on, the same
     float4 pour_fx;    // their corners, how far they and the Dock run into one (0: apart), unused
+    float4 dock_edge;  // the light on its edge: where it falls (0 top and foot, 1 all round, 2 nowhere), how bright, how wide (DIPs), the rim light setting
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -26,10 +27,10 @@ SamplerState bilinear : register(s0);
 SamplerState icon_sampler : register(s1);
 
 cbuffer OverlayQuad : register(b1) {
-    float4 quad_canvas; // inv_w, inv_h, mode (0=icon, 1=shadow, 2=dot, 3=separator), pad_px
+    float4 quad_canvas; // inv_w, inv_h, mode (0=icon, 1=shadow, 2=badge, 3=light), pad_px
     float4 quad_rect;   // x, y, width, height in canvas pixels
-    float4 quad_color;  // RGBA color (dot/separator) or (texel_dx, texel_dy, shadow_alpha, 0)
-    float4 quad_extra;  // dot: (shadow_offset_y, shadow_radius_add, shadow_alpha, dot_radius)
+    float4 quad_color;  // RGBA color (badge), light (light) or (texel_dx, texel_dy, shadow_alpha, 0)
+    float4 quad_extra;  // badge: (shadow_offset_y, shadow_radius_add, shadow_alpha, radius); light: (0, 0, 0, radius)
 };
 
 struct QuadOut {
@@ -79,7 +80,7 @@ float4 dock_quad_pixel(QuadOut i) : SV_Target {
         return float4(0.0, 0.0, 0.0, sh_a);
     }
     if (mode == 2) {
-        // Running indicator dot: soft drop shadow + crisp AA foreground circle.
+        // Attention badge: soft drop shadow + crisp AA foreground circle.
         float2 center = quad_rect.xy + quad_rect.zw * 0.5;
         float r = quad_extra.w;
         float sh_d = length(i.px - (center + float2(0.0, quad_extra.x))) - (r + quad_extra.y);
@@ -91,19 +92,16 @@ float4 dock_quad_pixel(QuadOut i) : SV_Target {
         float4 fg = float4(quad_color.rgb * fg_a, fg_a);
         return fg + sh * (1.0 - fg.a);
     }
-    // mode == 3: Vertical or horizontal separator with smooth faded tips and 1px AA.
-    bool horiz = quad_rect.z > quad_rect.w;
-    float along_t = horiz
-        ? saturate((i.px.x - quad_rect.x) / max(quad_rect.z, 1.0))
-        : saturate((i.px.y - quad_rect.y) / max(quad_rect.w, 1.0));
-    float tip_fade = saturate(min(along_t * 5.0, (1.0 - along_t) * 5.0));
-    float center_across = horiz
-        ? (quad_rect.y + quad_rect.w * 0.5)
-        : (quad_rect.x + quad_rect.z * 0.5);
-    float across_px = horiz ? i.px.y : i.px.x;
-    float across_cov = saturate(1.0 - abs(across_px - center_across));
-    float a = quad_color.a * tip_fade * across_cov;
-    return float4(quad_color.rgb * a, a);
+    // mode == 3: light added to what is there already, or taken from it (which one is the blend
+    // state's to say): the line between two parts of the Dock or, with a radius, a running app's dot.
+    float cover;
+    if (quad_extra.w > 0.0) {
+        cover = saturate(0.5 + quad_extra.w - length(i.px - (quad_rect.xy + quad_rect.zw * 0.5)));
+    } else {
+        float2 within = min(i.px + 0.5, quad_rect.xy + quad_rect.zw) - max(i.px - 0.5, quad_rect.xy);
+        cover = saturate(within.x) * saturate(within.y);
+    }
+    return float4(quad_color.rgb * cover, 0.0);
 }
 
 float4 dock_vertex(uint vertex : SV_VertexID) : SV_Position {
@@ -295,13 +293,16 @@ float3 sample_blurred(float2 p) {
     return blurred.SampleLevel(bilinear, desktop_place(p) * frost.zw, 0.0).rgb;
 }
 
-// How far (pixels) the glass bends what is seen through it, `depth` DIPs in from its edge, as
-// measured on macOS 27's Dock: at its rim what is behind is looked for 13.5 DIPs further in, less and
-// less so to nothing 7.5 DIPs in, at the default bevel, refraction and index (1.52; `dock_lens` in
-// `menu_glass.hlsl`). Seen sharp, squeezed as it bends: it is not smeared along.
-float lens_of(float depth) {
-    float u = saturate(1.0 - depth / (1.25 * material.x));
-    return 0.84 * geometry.w * (optics.x - 1.0) / 0.52 * pow(u, 1.3);
+// How far (pixels) the Dock's glass bends what is seen through it, `depth` DIPs in from its edge, as
+// measured on macOS Tahoe's Dock: its edge is a quarter of a circle 20 DIPs wide, whose lip looks 60
+// further in and whose foot looks straight through (`DockTheme::dock_lens`). `slope`: how much what is
+// seen is squeezed there, in pixels to the pixel.
+float lens_of(float depth, out float slope) {
+    float wide = max(min(material.x, min(pill.z, pill.w) / geometry.z), 0.01);
+    float u = min(saturate(1.0 - depth / wide), 0.998);
+    float rise = sqrt(1.0 - u * u);
+    slope = geometry.w / (wide * geometry.z) * u / rise;
+    return geometry.w * (1.0 - rise);
 }
 
 // What is behind at `center`, blurred far and wide (`smeared` in `menu_glass.hlsl`).
@@ -392,6 +393,25 @@ float3 glass_face(float3 c, bool dark, float level, float4 colour) {
     return lerp(lerp(c, face, much), colour.rgb, over);
 }
 
+// The Dock's glass, as measured on macOS Tahoe's: it draws what is behind it together, up to a light
+// grey in light and down in dark, as much in every colour, and leaves its colours nearly as strong as
+// they are. `c` is a quarter more colourful than what is behind. Its settings do what they do to
+// every other glass (`glass_face`).
+float3 dock_face(float3 c, bool dark, float level, float4 colour) {
+    float own = dark ? 0.055 : 0.12;
+    float much = saturate(level / own);
+    float over = saturate((level - own) / (1.0 - own));
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (dark) {
+        // A chosen colour weighs as much here as in the other glass.
+        float3 deep = 0.719 * luma + 0.738 * (c - luma) + 0.0165 + 0.049 * colour.rgb / 0.055;
+        return saturate(lerp(lerp(c, deep, much), colour.rgb, max(over, colour.a)));
+    }
+    float3 veil = colour.rgb / 0.97;
+    float3 face = (0.652 * luma + 0.2286 + 0.733 * (c - luma)) * lerp(1.0, veil, 0.55);
+    return saturate(lerp(lerp(c, face, much), colour.rgb, over));
+}
+
 // The light on the edge of a pane, `depth` DIPs in from where it faces `normal`, as on macOS: it
 // falls from straight above and leaves straight below, a line about one DIP wide of what is seen
 // through the glass, much lighter, which dies away around the corners; a little of it runs some DIPs
@@ -413,13 +433,36 @@ float contact(float2 normal, float d, float around) {
     return 0.49 * side * saturate(1.0 - abs(d - 0.25) / 0.60);
 }
 
+// The light on the edge of the Dock, `inside` pixels in from where it faces `normal`, as the edge
+// settings have it (`dock_edge`: where it falls, how bright, how wide in DIPs, the rim light setting).
+// All round it is as measured on macOS Tahoe's Dock: a line a point wide of light added to what is
+// seen there, as much to each colour: in light a third of what is missing to white, in `dark` about
+// half as much, and nearly as much whatever is behind. It comes from above on the
+// left: a little more of it there, a little less across, and next to none at the other two corners.
+float3 dock_rim(float3 color, float2 normal, float inside, float dpi, float much, bool dark) {
+    if (dock_edge.x > 1.5) {
+        return color;
+    }
+    if (dock_edge.x < 0.5) {
+        float depth = inside / (dpi * max(dock_edge.z, 0.1));
+        return edge_light(color, normal, depth, much * dock_edge.y, 0.0);
+    }
+    float toward = dot(normal, float2(-0.70711, -0.70711));
+    float lit = 0.33 * smoothstep(0.3, 0.7, abs(toward)) + 0.03 * toward;
+    float there = saturate(dock_edge.z * dpi - inside + 0.5);
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float room = dark ? 0.43 - 0.21 * luma : 1.0 - luma;
+    return saturate(color + max(lit, 0.0) * there * dock_edge.y * dock_edge.w * room);
+}
+
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float2 normal;
     float d = liquid_distance(position.xy - pill.xy, normal);
     float coverage = saturate(0.5 - d);
     float dpi = geometry.z;
     float shadow = saturate(1.0 - max(0.0, d / dpi - normal.y * 4.0) / 24.0);
-    shadow = (0.34 * lighting.w * shadow * shadow * shadow + contact(normal, d / dpi, 0.0)) * (1.0 - coverage);
+    float dark_line = dock_edge.x < 0.5 ? contact(normal, d / dpi, 0.0) : 0.0;
+    shadow = (0.34 * lighting.w * shadow * shadow * shadow + dark_line) * (1.0 - coverage);
     if (pour_fx.z > 0.5) {
         // One piece of glass has no edge, and casts no shadow, where it goes on.
         d = poured_distance(position.xy, d, normal);
@@ -428,7 +471,9 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        // Wider as more of it is asked for: past the default it is more than a hairline.
+        // macOS Tahoe's Dock keeps its colours together, and so does the setting's default: past that
+        // they come apart, further in the more of it is asked for.
+        float apart = max(optics.y - 0.18, 0.0);
         float prism_width = 5.88 * max(1.0, optics.y / 0.18);
         bool light = appearance.x <= 0.5;
         bool adaptive = appearance.y > 0.5;
@@ -455,13 +500,15 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 float compression = light ? lerp(0.36, 0.14, brightness) : lerp(0.22, 0.60, brightness);
                 contrast -= min(level, 0.55) * compression;
             }
-            float2 offset = -normal * lens_of(depth);
+            float squeezed;
+            float2 offset = -normal * lens_of(depth, squeezed);
+            // Next to clear glass would show what it squeezes in broken bits.
+            blur_spread = max(blur_spread, 0.35 * min(squeezed, 8.0));
             float2 center = position.xy + offset;
             float2 split = float2(0.0, 0.0);
-            if (depth < prism_width) {
+            if (apart > 0.0 && depth < prism_width) {
                 float u = depth / prism_width;
-                // So narrow a bevel has little to take apart: past the default there is more of it.
-                split = (offset * optics.y - normal * max(optics.y - 0.18, 0.0) * 20.0 * dpi) * (1.0 - u * u);
+                split = -normal * apart * 36.0 * dpi * (1.0 - u * u);
             }
             float3 refracted = 0.0;
             // Where the wide blur covers it whole, nothing of this one would be seen.
@@ -472,15 +519,15 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 refracted = lerp(refracted, smeared(center, float2(0.0, 0.0), split), frost.x);
             }
             float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
-            refracted = saturate(lerp(luminance, refracted, 1.25 * material.y));
+            refracted = lerp(luminance, refracted, 1.25 * material.y);
             if (adaptive) {
                 refracted = lerp(ambient, refracted, contrast);
             }
-            base = glass_face(refracted, !light, level, tint);
+            base = dock_face(refracted, !light, level, tint);
         }
         // Deeper in no light of the rim is left.
         [branch] if (depth < 16.0) {
-            base = edge_light(base, normal, depth, lighting.z, 0.0);
+            base = dock_rim(base, normal, depth * dpi, dpi, lighting.z, !light);
         }
         glass.rgb = base * (coverage * opacity);
         glass.a += coverage * opacity;

@@ -26,6 +26,7 @@ members = [
     "shell/space-bin",
     "shell/settings-bin",
     "shell/sonari-bin",
+    "shell/ctl-bin",
     "tools/shell-recovery",
 ]
 

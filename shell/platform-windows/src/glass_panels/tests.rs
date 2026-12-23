@@ -771,6 +771,7 @@ use super::tray::*;
             Some((index, dye)) => material.with_dye(index, dye),
             None => material,
         };
+        let material = Extras::of(panel, [margin; 2], [cw, ch]).on(material);
         let out = gpu.render((w, h), backdrop, &foreground, material).unwrap();
         out.iter()
             .zip(backdrop)
@@ -1121,6 +1122,16 @@ use super::tray::*;
                         "tray-empty",
                         Box::new(TrayPanel::new(Vec::new(), Vec::new(), lang, scale, None)),
                     ),
+                    (
+                        "custom-icon-error",
+                        Box::new(custom_icon_error(Language::EnUs)),
+                    ),
+                    (
+                        "custom-icon-error-pt",
+                        Box::new(custom_icon_error(Language::PtBr)),
+                    ),
+                    ("allow-tools", Box::new(ConfirmPanel::allow_tools(Language::EnUs))),
+                    ("allow-tools-pt", Box::new(ConfirmPanel::allow_tools(Language::PtBr))),
                 ];
                 for (name, panel) in &mut panels {
                     let (w, h, rgb) = render(panel.as_mut(), dark, scale);
@@ -1131,6 +1142,25 @@ use super::tray::*;
                     .unwrap();
                 }
             }
+        }
+    }
+
+    /// The glass error of a picture that cannot be an app's icon (`custom_icons`).
+    fn custom_icon_error(lang: Language) -> ConfirmPanel {
+        let s = shell_core::ui_strings(lang);
+        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        ConfirmPanel {
+            // A long name, cut as the Dock cuts it.
+            title: shell_core::i18n::fill(s.custom_icon_error_title, &[&"A Picture With A Long…"]),
+            body: s.custom_icon_error_unreadable.into(),
+            confirm_label: s.ok_btn.into(),
+            cancel_label: String::new(),
+            destructive: false,
+            confirmed: false,
+            focus_idx: 0,
+            pressed: None,
+            ok_btn: zero,
+            cancel_btn: zero,
         }
     }
 
@@ -1718,6 +1748,53 @@ use super::tray::*;
             panel.on_release(panel.ok_btn.cx(), panel.ok_btn.cy()),
             PanelAction::Close(PanelOutcome::Closed)
         ));
+        assert!(panel.confirmed);
+    }
+
+    /// What the user says yes to is all there to be read, in every language and at every scale.
+    #[test]
+    fn letting_tools_in_is_explained_in_full() {
+        for lang in Language::ALL {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let mut fonts = PanelFonts::new(scale);
+                let canvas = PanelCanvas {
+                    buf: &mut [],
+                    w: 0,
+                    h: 0,
+                    ox: 0.0,
+                    oy: 0.0,
+                    scale,
+                    dark: true,
+                    fonts: &mut fonts,
+                    accent: (10, 132, 255),
+                    ink: 1.0,
+                    clip: None,
+                    hot: Vec::new(),
+                };
+                let panel = ConfirmPanel::allow_tools(lang);
+                let lines = ConfirmPanel::body_lines(&canvas, &panel.body, 320.0 * scale);
+                assert_eq!(lines.join(" "), panel.body, "{lang:?} at {scale}");
+                let fits = |text: &str, role, width: f32| {
+                    canvas.measure_text_w(text, role) <= width * scale
+                };
+                assert!(fits(&panel.title, FontRole::Title, 320.0), "{lang:?} at {scale}");
+                assert!(fits(&panel.confirm_label, FontRole::Semibold, 116.0));
+                assert!(fits(&panel.cancel_label, FontRole::Regular, 98.0));
+            }
+        }
+    }
+
+    /// A key meant for the app that was in front does not let anybody in.
+    #[test]
+    fn letting_tools_in_takes_more_than_a_stray_key() {
+        for key in [VK_RETURN.0, VK_SPACE.0, VK_ESCAPE.0] {
+            let mut panel = ConfirmPanel::allow_tools(Language::EnUs);
+            assert!(matches!(panel.on_key(key), PanelAction::Close(PanelOutcome::Closed)));
+            assert!(!panel.confirmed);
+        }
+        let mut panel = ConfirmPanel::allow_tools(Language::EnUs);
+        let _ = panel.on_key(VK_TAB.0);
+        let _ = panel.on_key(VK_RETURN.0);
         assert!(panel.confirmed);
     }
 

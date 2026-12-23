@@ -109,6 +109,24 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Clears a rounded rectangle to fully transparent, its edge anti-aliased: what lies under a
+    /// panel of glass (its own shadow, a veil) does not show through it.
+    pub fn clear_rounded_rect(&mut self, rect: RectF, radius: f32) {
+        let area = ClipRect::from_rect_f(rect).intersect(self.clip);
+        if area.is_empty() {
+            return;
+        }
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+                let kept = ((d + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
+                let px = &mut self.pixels[y as usize * self.width + x as usize];
+                let pair = |two: u32| (((two & 0x00FF_00FF) * kept) >> 8) & 0x00FF_00FF;
+                *px = pair(*px) | (pair(*px >> 8) << 8);
+            }
+        }
+    }
+
     /// Fills an axis-aligned rectangle with straight-alpha `argb` (`0xAARRGGBB`).
     pub fn fill_rect(&mut self, rect: RectF, argb: u32) {
         let a = (argb >> 24) & 0xFF;

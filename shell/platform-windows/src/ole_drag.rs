@@ -11,14 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use shell_core::IconBitmap;
 use shell_ports::PortError;
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
     DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GlobalFree, HGLOBAL,
-    OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE, S_OK,
+    OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE, S_OK, SIZE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
 use windows::Win32::System::Com::{
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
     IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -26,16 +30,18 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
-    CF_UNICODETEXT,    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+    CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
     IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    SHCreateDataObject,
-    BHID_DataObject, DROPFILES, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists,
-    SHDoDragDrop, SHParseDisplayName,
+    BHID_DataObject, CLSID_DragDropHelper, DROPFILES, IDragSourceHelper, ILFree, IShellItemArray,
+    SHCreateDataObject, SHCreateShellItemArrayFromIDLists, SHDRAGIMAGE, SHDoDragDrop, SHParseDisplayName,
 };
+#[cfg(test)]
+use windows::Win32::UI::Shell::{FD_FILESIZE, FD_LINKUI, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW};
 use windows::core::{BOOL, Error, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
 const CF_HDROP_ID: u16 = 15;
@@ -555,26 +561,147 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
     start_ole_drag_dressed(paths, copy_mode, |_| {})
 }
 
+/// Puts `bytes` into `data` as `format`.
+fn give(data: &IDataObject, format: &FORMATETC, bytes: &[u8]) -> WinResult<()> {
+    let hglobal = build_bytes_hglobal(bytes)?;
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: hglobal },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: The data keeps what it is given, which is freed here when it does not take it.
+    unsafe {
+        data.SetData(format, &medium, true).inspect_err(|_| {
+            let _ = GlobalFree(Some(hglobal));
+        })
+    }
+}
+
+/// The number Windows has for the format called `name`.
+#[cfg(test)]
+fn format_named(name: PCWSTR) -> u16 {
+    // SAFETY: The name is a text of the program's own.
+    unsafe { RegisterClipboardFormatW(name) as u16 }
+}
+
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// `text`, as an app gives what is marked in it.
+pub(crate) fn text_data(text: &str) -> WinResult<IDataObject> {
+    // SAFETY: An empty object of the shell's, on a thread with OLE.
+    let data: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
+    give(&data, &hglobal_format(CF_UNICODETEXT.0), &wide(text))?;
+    Ok(data)
+}
+
+/// Puts in `data` a file that is on no disk yet: its name and what is in it, as browsers do.
+#[cfg(test)]
+fn give_file(data: &IDataObject, name: &str, content: &[u8]) -> WinResult<()> {
+    let mut called = [0u16; 260];
+    for (to, unit) in called[..259].iter_mut().zip(name.encode_utf16()) {
+        *to = unit;
+    }
+    let about = FILEDESCRIPTORW {
+        dwFlags: (FD_FILESIZE.0 | FD_LINKUI.0 | FD_UNICODE.0) as u32,
+        nFileSizeLow: content.len() as u32,
+        cFileName: called,
+        ..Default::default()
+    };
+    let files = FILEGROUPDESCRIPTORW { cItems: 1, fgd: [about] };
+    // SAFETY: A plain structure of the shell's, read as the bytes it is made of.
+    let files = unsafe {
+        std::slice::from_raw_parts((&raw const files).cast::<u8>(), size_of::<FILEGROUPDESCRIPTORW>())
+    };
+    give(data, &hglobal_format(format_named(w!("FileGroupDescriptorW"))), files)?;
+    give(data, &FORMATETC { lindex: 0, ..hglobal_format(format_named(w!("FileContents"))) }, content)
+}
+
+/// A file that is on no disk yet, alone.
+#[cfg(test)]
+pub(crate) fn file_data(name: &str, content: &[u8]) -> WinResult<IDataObject> {
+    // SAFETY: An empty object of the shell's, on a thread with OLE.
+    let data: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
+    give_file(&data, name, content)?;
+    Ok(data)
+}
+
+/// Whether one of the buttons something is dragged with is down.
+pub(crate) fn drag_button_is_down() -> bool {
+    // SAFETY: Plain read.
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
+/// Drags `data` until it is let go, and says what was done with it. On a thread with OLE.
+pub(crate) fn drag_data(data: &IDataObject, allowed: DROPEFFECT) -> WinResult<DROPEFFECT> {
+    let source: IDropSource = MakoDropSource.into();
+    // SAFETY: Both live until the drag is over, which is when this returns.
+    unsafe { SHDoDragDrop(None, data, Some(&source), allowed) }
+}
+
 /// Drags `text` out, as an app does with what is marked in it.
 pub(crate) fn start_ole_text_drag(text: &str) -> WinResult<()> {
-    let wide: Vec<u8> =
-        text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    // SAFETY: The data keeps what it is given, which is freed here when it does not take it; the
-    // drag is on an OLE-initialized thread and returns once it is over.
+    drag_data(&text_data(text)?, DROPEFFECT_COPY).map(|_| ())
+}
+
+/// Puts a picture on a drag, for every window it passes over.
+pub(crate) fn dress(data: &IDataObject, picture: &IconBitmap, hot: (i32, i32)) {
+    let (width, height) = (picture.width as i32, picture.height as i32);
+    let about = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // From the top down.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: The bitmap has as many pixels as the picture, which is checked; the helper takes
+    // the bitmap over when it succeeds, and it is freed here when it does not.
     unsafe {
-        let data: IDataObject = SHCreateDataObject(None, None, None)?;
-        let medium = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: build_bytes_hglobal(&wide)? },
-            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        let Ok(bitmap) = CreateDIBSection(None, &raw const about, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            return;
         };
-        if let Err(error) = data.SetData(&hglobal_format(CF_UNICODETEXT.0), &medium, true) {
-            let _ = GlobalFree(Some(medium.u.hGlobal));
-            return Err(error);
+        if bits.is_null() || !picture.is_valid() {
+            free(bitmap);
+            return;
         }
-        let source: IDropSource = MakoDropSource.into();
-        SHDoDragDrop(None, &data, Some(&source), DROPEFFECT_COPY).map(|_| ())
+        std::ptr::copy_nonoverlapping(
+            picture.bgra_premul.as_ptr(),
+            bits.cast::<u32>(),
+            (width * height) as usize,
+        );
+        let image = SHDRAGIMAGE {
+            sizeDragImage: SIZE {
+                cx: width,
+                cy: height,
+            },
+            ptOffset: POINT { x: hot.0, y: hot.1 },
+            hbmpDragImage: bitmap,
+            ..Default::default()
+        };
+        let taken = CoCreateInstance::<_, IDragSourceHelper>(
+            &CLSID_DragDropHelper,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|helper| helper.InitializeFromBitmap(&raw const image, data));
+        if taken.is_err() {
+            free(bitmap);
+        }
     }
+}
+
+unsafe fn free(bitmap: HBITMAP) {
+    // SAFETY: The caller owns the bitmap and does not use it again.
+    let _ = unsafe { DeleteObject(bitmap.into()) };
 }
 
 /// `start_ole_file_drag`, with `dress` given the data before the drag starts, to put a picture

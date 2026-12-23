@@ -352,6 +352,15 @@ pub fn spawn_notify_settings(appearance: Appearance) {
     });
 }
 
+/// Fire and forget: with no Settings running there is nobody to tell.
+pub fn spawn_tell_settings(message: SettingsMessage) {
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-settings".into())
+        .spawn(move || {
+            let _ = send_settings_message(&default_settings_pipe_name(), &message);
+        });
+}
+
 /// Opens Mako Calendar: hands `message` to the running instance over its pipe (which brings
 /// it forward), or launches `mako-calendar.exe` from the Dock's own folder and hands it over
 /// once the new instance listens. Runs on a detached worker.
@@ -1309,6 +1318,10 @@ unsafe extern "system" fn win_event_proc(
     // lists nor the windows behind the glass.
     if !is_system_ev && is_child_window(hwnd) {
         return;
+    }
+    // An app's new window may open in the middle of its display (`window_rules`).
+    if !is_system_ev {
+        crate::window_rules::heard(event, hwnd);
     }
     // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
     // to only wake on the active foreground window's title change.

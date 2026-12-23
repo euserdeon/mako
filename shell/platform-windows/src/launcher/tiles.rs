@@ -14,7 +14,7 @@ use super::{
     Control, LauncherPanel, PanelCanvas, PanelGlyph, TextAlign, UiRect, mix_rgb,
     prebake_rounded_bitmap,
 };
-use crate::icons::generate_mako_trash_icon;
+use crate::trash_icon::generate_mako_trash_icon;
 use crate::panel_glyphs::bell;
 
 const ORANGE: Rgb = (255, 149, 0);

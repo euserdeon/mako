@@ -650,6 +650,27 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "live: times what is asked of the windows open now, and changes nothing"]
+    fn what_a_new_front_window_costs_live() {
+        let mut registry = KnownWindowRegistry::new(0);
+        let ms = |at: Instant| at.elapsed().as_secs_f64() * 1e3;
+        // SAFETY: Read-only foreground lookup.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        eprintln!("{} windows, {} known", top_level_windows().len(), registry.windows.len());
+        for _ in 0..4 {
+            let at = Instant::now();
+            registry.look_at_order();
+            let order = ms(at);
+            let at = Instant::now();
+            registry.refresh_if_eligible(front);
+            let refresh = ms(at);
+            let at = Instant::now();
+            let bounds = extended_frame_bounds(front);
+            eprintln!("order {order:.2} refresh {refresh:.2} bounds {:.2} ms {bounds:?}", ms(at));
+        }
+    }
+
+    #[test]
     fn a_window_is_covered_by_one_over_a_noticeable_part_of_it_alone() {
         let window = ScreenRect::new(100, 100, 1000, 500);
         assert!(covers(ScreenRect::new(0, 0, 1920, 1080), window), "a maximized one");

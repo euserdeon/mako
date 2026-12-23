@@ -199,7 +199,7 @@ fn read(file: &Path, side: u32) -> Option<IconBitmap> {
 
 /// An icon drawn on Apple's grid has a tile of 824 pixels in 1024, which is smaller than the tiles
 /// of Finder and the Dock's own icons: what is empty around it goes, up to their size.
-fn without_margin(icon: IconBitmap) -> IconBitmap {
+pub(crate) fn without_margin(icon: IconBitmap) -> IconBitmap {
     const FAINT: u32 = 12;
     let side = icon.width as usize;
     let cut = side * 43 / 1000;

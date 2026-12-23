@@ -92,11 +92,14 @@ impl SwitcherLayout {
         let strip_w = visible_slots as f32 * tile + visible_slots.saturating_sub(1) as f32 * gap;
         let card_w = (strip_w + pad * 2.0).min(max_card_w);
         let card_h = pad * 2.0 + tile;
-        let rest_w = card_w + shadow_pad * 2.0;
+        // As wide for one app as for as many as fit: the window, its glass and its place in the
+        // capture are made once, and not again each time an app opens or closes.
+        let widest = max_fit as f32 * tile + (max_fit - 1) as f32 * gap + pad * 2.0;
+        let rest_w = widest.min(max_card_w) + shadow_pad * 2.0;
         let room = (CAPTION_ROOM_DIP * s).round().min(work.width as f32);
         // Widened by whole pixels on each side, so the panel stays on the pixel grid.
         let side = ((room - rest_w) * 0.5).max(0.0).floor();
-        let card_x = shadow_pad + side;
+        let card_x = (shadow_pad + side + (rest_w - shadow_pad * 2.0 - card_w) * 0.5).round();
         let strip_x = card_x + (card_w - strip_w) * 0.5;
         let strip = RectF::new(strip_x, shadow_pad + pad, strip_w, tile);
 
@@ -120,6 +123,11 @@ impl SwitcherLayout {
             corner_radius: ((LENS_RADIUS_DIP * s).round() + pad).min((card_h * 0.5).floor()),
             scale: s,
         }
+    }
+
+    /// Whether a window made for `self` will do for `other` as well.
+    pub(crate) fn fits_window_of(&self, other: &Self) -> bool {
+        self.win_rect == other.win_rect && self.scale == other.scale
     }
 
     /// The top of the name's line under the panel.
@@ -270,6 +278,7 @@ pub(crate) fn switcher_material(
         &MenuPalette::for_dock_theme(theme),
     )
     .with_dock_pill(&pill, scale)
+    .with_dock_blur(&pill, scale)
     .with_bare_foreground_below(layout.card.bottom() + 1.0)
     .with_drop(drop, scale, theme)
 }

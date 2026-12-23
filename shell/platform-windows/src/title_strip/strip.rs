@@ -1,5 +1,6 @@
 //! The traffic lights over one window, and all that goes with them.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ use super::read::{Reading, Room, lets_through};
 use super::under::{self, Under};
 use super::home::Home;
 use super::surface::{Backdrop, Kind, Mirror, Sink, Surface};
+use crate::app_kit::input::system_prefers_reduced_motion;
+use crate::comp_backdrop::{Frost, FrostSteps, Frosts};
 use crate::dpi::monitor_metrics_at;
 use crate::window_query::{alive, class_name, frame_rect, is_cloaked, window_rect};
 
@@ -57,6 +60,66 @@ const GROWS: f32 = 1200.0;
 
 /// How many live pieces are in the window of the moved one; the others are over the buttons.
 const IN_MOVED: usize = 3;
+
+/// How the blurred band comes over the bar of an app with something in place of it: as the bar itself
+/// from end to end, under which the pieces of ours go, and then clear.
+const BAND_COMES: FrostSteps = FrostSteps {
+    plain: Duration::from_millis(130),
+    held: Duration::from_millis(210),
+    clear: Duration::from_millis(430),
+};
+
+/// When it is one plain colour, a few frames to either side.
+const BAND_COVERS: Duration = Duration::from_millis(170);
+
+/// How long it takes to go.
+const BAND_GOES: Duration = Duration::from_millis(220);
+
+/// How much of the colour of the bar there is in it.
+const BAND_TINT: f32 = 0.45;
+
+/// Whether that band is over the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Band {
+    No,
+    /// On its way, with the pieces of ours still under it.
+    Comes,
+    Yes,
+    /// They are there again, and it fades off them.
+    Goes,
+    /// Windows does not draw it here.
+    Never,
+}
+
+impl Band {
+    /// What it does next, if anything, with the bar `gone` from end to end or not.
+    fn next(self, gone: bool) -> Option<Self> {
+        match (self, gone) {
+            (Self::No | Self::Goes, true) => Some(Self::Comes),
+            (Self::Comes | Self::Yes, false) => Some(Self::Goes),
+            _ => None,
+        }
+    }
+
+    /// Once it had the time for what it did.
+    fn done(self) -> Self {
+        match self {
+            Self::Comes => Self::Yes,
+            Self::Goes => Self::No,
+            other => other,
+        }
+    }
+
+    /// At which ends the pieces of ours are to go, where the bar is `gone`: with a band to cover all of
+    /// it not before that is there.
+    fn clears(self, gone: [bool; 2]) -> [bool; 2] {
+        if gone == [true; 2] && !matches!(self, Self::Yes | Self::Never) { [false; 2] } else { gone }
+    }
+
+    fn is_seen(self) -> bool {
+        !matches!(self, Self::No | Self::Never)
+    }
+}
 
 /// How an app is told of a press on the piece that moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +217,12 @@ pub(super) struct Strip {
     /// after a resize gives one that does not last.
     pub pending: Option<Probe>,
     pub tries: u8,
+    /// When the app was last clicked, and how many clicks came one soon after the other with its bar
+    /// staying as it is.
+    pub clicked: Option<Instant>,
+    pub clicks: u8,
+    /// When its bar was last looked at.
+    pub looked_at: Instant,
     pub reading: bool,
     /// When something last happened that may change the bar, and until when it is looked at for
     /// that: apps draw in their own time, and nothing tells when they have.
@@ -214,6 +283,12 @@ pub(super) struct Strip {
     overrun: bool,
     /// What Windows draws behind the app's bar, and behind ours.
     backdrop: Option<Backdrop>,
+    /// Over all of the bar and under the lights, while the app has something in place of it.
+    veil: Surface,
+    frost: Option<Frost>,
+    /// The size and the corners it was last given.
+    frosted: (i32, i32, i32),
+    band: Band,
     lights: Surface,
     /// Inside of the app's window, it has the pointer over the bar of an app that is told where it
     /// is: see [`Kind::Catcher`]. What is over it lets the pointer through.
@@ -284,7 +359,7 @@ fn deepest_at<T: Copy>(candidates: &[(T, u32, ScreenRect)], at: POINT) -> Option
 }
 
 /// The thread the windows of a strip live on, when they belong to the app's.
-fn home_of(surfaces: Option<&[Option<Surface>; 5]>) -> Option<Arc<Home>> {
+fn home_of(surfaces: Option<&[Option<Surface>; 6]>) -> Option<Arc<Home>> {
     surfaces?.iter().flatten().find_map(Surface::home)
 }
 
@@ -304,8 +379,14 @@ impl Strip {
             maximizable: style & WS_MAXIMIZEBOX.0 != 0,
             resizable: true,
         });
-        let kinds =
-            [Kind::Painted, Kind::Mirror, Kind::Painted, Kind::Mirror, Kind::Painted];
+        let kinds = [
+            Kind::Painted,
+            Kind::Mirror,
+            Kind::Painted,
+            Kind::Mirror,
+            Kind::Veil,
+            Kind::Painted,
+        ];
         // Where the app does not take windows of ours, they go after it on their own.
         let its_own = Home::start(sink.clone()).map(Arc::new).and_then(|home| {
             // One that does not take the first, or does not answer, is not asked for the others.
@@ -328,7 +409,7 @@ impl Strip {
             .and_then(|(home, drawing)| Surface::inside(drawing, &home));
         let input = drawing.filter(|_| catcher.is_some()).unwrap_or(target);
         let reach = if catcher.is_some() { Reach::Messages } else { Reach::of(&class_name(target)) };
-        let [ground, moved, patch, cover, lights] =
+        let [ground, moved, patch, cover, veil, lights] =
             its_own.unwrap_or_else(|| kinds.map(Surface::new));
         if catcher.is_some()
             && let (Some(ground), Some(moved)) = (&ground, &moved)
@@ -355,6 +436,9 @@ impl Strip {
             caret: None,
             pending: None,
             tries: 0,
+            clicked: None,
+            clicks: 0,
+            looked_at: Instant::now(),
             reading: false,
             stirred: Instant::now(),
             pressed_at: None,
@@ -389,6 +473,10 @@ impl Strip {
             stood_in: None,
             overrun: false,
             backdrop: None,
+            veil: veil?,
+            frost: None,
+            frosted: (0, 0, 0),
+            band: Band::No,
             lights: lights?,
             catcher,
             caught: None,
@@ -575,7 +663,7 @@ impl Strip {
             return;
         };
         // What Windows draws is not inside of the window, and what is gone need not be covered.
-        if shown.standard || shown.bare {
+        if shown.standard || shown.bare || shown.reading.gone[1] {
             return;
         }
         let reading = &shown.reading;
@@ -601,6 +689,68 @@ impl Strip {
     /// Whether its own buttons are gone.
     pub fn is_bare(&self) -> bool {
         self.shown.as_ref().is_some_and(|shown| shown.bare)
+    }
+
+    /// Whether the app shows something in place of its bar, at the left end or over its buttons.
+    pub fn is_gone(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.reading.gone.contains(&true))
+    }
+
+    /// At which ends nothing of ours stands for the bar.
+    fn cleared(&self) -> [bool; 2] {
+        self.band.clears(self.shown.as_ref().map_or([false; 2], |shown| shown.reading.gone))
+    }
+
+    /// Has the blurred band come over a bar that is gone from end to end, or go again: how long until
+    /// [`band_done`](Self::band_done) is due, if it does.
+    pub fn band_over(&mut self, frosts: impl FnOnce() -> Option<Rc<Frosts>>) -> Option<Duration> {
+        let gone = self.shown.as_ref().is_some_and(|shown| shown.reading.gone == [true; 2]);
+        let next = self.band.next(gone)?;
+        if next == Band::Comes && self.frost.is_none() {
+            self.frost = frosts().and_then(|frosts| Frost::new(&frosts, self.veil.hwnd()).ok());
+            self.frosted = (0, 0, 0);
+        }
+        let Some(frost) = &self.frost else {
+            self.band = Band::Never;
+            self.clear();
+            return None;
+        };
+        let colour = self.shown.as_ref().map_or(0, |shown| paint::mean(&shown.reading.left_ink));
+        let moves = !system_prefers_reduced_motion();
+        let (drawn, wait) = if next == Band::Comes {
+            (frost.come(colour, BAND_TINT, moves.then_some(BAND_COMES)), BAND_COVERS)
+        } else {
+            (frost.go(moves.then_some(BAND_GOES)), BAND_GOES + CATCHES_UP / 4)
+        };
+        if drawn.is_err() {
+            self.frost = None;
+            self.band = if next == Band::Comes { Band::Never } else { Band::No };
+            self.clear();
+            return None;
+        }
+        self.band = next;
+        self.place();
+        if !moves {
+            self.band_done();
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// It covers the bar by now, and the pieces under it go; or it is gone itself.
+    pub fn band_done(&mut self) {
+        let done = self.band.done();
+        if done != self.band {
+            self.band = done;
+            self.clear();
+        }
+    }
+
+    /// Puts what stands for the bar where it is to be by now, or takes it away.
+    fn clear(&mut self) {
+        self.repaint();
+        self.place();
+        self.reflect(false);
     }
 
     /// Whether something of ours is inside of the window, and would be in a picture of it.
@@ -708,6 +858,8 @@ impl Strip {
         let width = self.frame.width;
         let buttons = (width - (reading.width - reading.buttons)).max(0);
         let cut = match reading.room {
+            // What is there is no piece of the bar: it stays where the app has it.
+            _ if self.cleared()[0] => 0,
             Room::Free => 0,
             Room::Piece(cut) => cut.min(buttons),
             Room::Whole => buttons,
@@ -735,14 +887,18 @@ impl Strip {
     }
 
     /// Shows a new reading.
-    pub fn adopt(&mut self, probe: Probe) {
+    pub fn adopt(&mut self, mut probe: Probe) {
         self.has_told |= probe.told;
+        if let Some(shown) = &self.shown {
+            probe.reading.recall(&shown.reading);
+        }
         let old = self.shown.replace(probe);
         self.pending = None;
         self.guessed = false;
         self.over = None;
         self.items = None;
         self.tries = 0;
+        self.clicks = 0;
         self.ensure_catcher();
         let first = old.is_none();
         self.repaint();
@@ -751,7 +907,10 @@ impl Strip {
     }
 
     /// Takes the colours and places of a reading with the same shape.
-    pub fn refresh(&mut self, probe: Probe) {
+    pub fn refresh(&mut self, mut probe: Probe) {
+        if let Some(shown) = &self.shown {
+            probe.reading.recall(&shown.reading);
+        }
         self.pending = None;
         self.guessed = false;
         self.tries = 0;
@@ -766,10 +925,13 @@ impl Strip {
                 && shown.bare == probe.bare
                 && shown.reading.plain() == probe.reading.plain()
                 && shown.reading.across == probe.reading.across
+                && shown.reading.under_lights == probe.reading.under_lights
+                && shown.reading.frosted == probe.reading.frosted
         });
+        let gone = self.shown.as_ref().is_some_and(|shown| shown.reading.gone != probe.reading.gone);
         let bare = self.is_bare() != probe.bare;
-        if self.over.take().is_some() || bare || attached {
-            // What lay over the bar is gone, or the buttons that were covered.
+        if self.over.take().is_some() || bare || attached || gone {
+            // What lay over the bar is gone, or the buttons that were covered, or the bar itself.
             self.shown = Some(probe);
             self.items = None;
             self.repaint();
@@ -868,8 +1030,14 @@ impl Strip {
         let (Some(shown), Some(shape)) = (&self.shown, self.shape()) else {
             return;
         };
+        let reading = &shown.reading;
+        let band = if self.band == Band::Yes { &reading.frosted[..] } else { &[] };
+        let tint = paint::mean(&reading.left_ink);
+        let band: Vec<u32> = band.iter().map(|ink| paint::mix(*ink, tint, BAND_TINT)).collect();
         for (n, pixel) in lights.iter_mut().enumerate() {
-            let ink = shown.reading.left_ink[n / self.shift as usize];
+            let behind = band.get(n % self.shift as usize).copied();
+            let ink = behind.or_else(|| reading.under_lights.get(n).copied());
+            let ink = ink.unwrap_or(reading.left_ink[n / self.shift as usize]);
             *pixel = paint::over(*pixel, ink);
         }
         let dress = Dress {
@@ -877,10 +1045,11 @@ impl Strip {
             shift: self.shift,
             cut: shape.cut,
             edge: self.moved_from(),
-            buttons: if shown.bare { 0 } else { shape.own },
+            buttons: if shown.bare || self.cleared()[1] { 0 } else { shape.own },
             outline: self.outline,
             lights,
-            ink: shown.reading.right_ink.clone(),
+            ink: reading.right_ink.clone(),
+            band,
         };
         dress::wear(self.target.0 as isize, dress);
     }
@@ -954,7 +1123,7 @@ impl Strip {
     fn covered(&self) -> Option<(i32, i32)> {
         let reading = &self.shown.as_ref()?.reading;
         let [left, right] = reading.live;
-        if self.backdrop.is_some() {
+        if self.backdrop.is_some() || self.cleared()[1] {
             return None;
         }
         if reading.even && left.is_some() {
@@ -1091,27 +1260,33 @@ impl Strip {
         }
         let inside = self.is_covered_inside();
         // With no buttons there is nothing to cover.
-        let bare = self.is_bare();
-        let live = !bare && !inside && (self.covered().is_some() || self.backdrop.is_some());
+        let covers = !self.is_bare() && !inside;
+        let live = self.covered().is_some() || self.backdrop.is_some();
+        let gone = self.shown.as_ref().is_some_and(|shown| shown.reading.gone[0]);
+        let pieces = pieces(self.aside != Aside::Menu, covers, live, gone, self.cleared(), self.band);
+        let across = (self.frame.width - 2 * self.outline.rim).max(1);
+        let filled = (across, height - self.outline.rim, (self.outline.corner - self.outline.rim).max(0));
+        if let Some(frost) = self.frost.as_ref().filter(|_| self.frosted != filled)
+            && frost.fill(filled.0, filled.1, filled.2).is_ok()
+        {
+            self.frosted = filled;
+        }
         let (rim, wide) = (self.outline.rim, (self.patched - self.outline.rim).max(1));
-        let shown = |piece: HWND| {
-            let all = self.aside != Aside::Menu;
-            let cover = piece == self.cover.hwnd();
-            let patch = piece == self.patch.hwnd();
-            let there = if cover { live } else { !(patch && (inside || bare)) && (all || patch) };
-            if show && there { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
-        };
         let sized = SET_WINDOW_POS_FLAGS(0);
         let right = self.frame.right() - self.patched;
-        let mut moves = Vec::with_capacity(5);
-        for (window, (left, top), flags, (width, height)) in [
+        let mut moves = Vec::with_capacity(6);
+        for ((window, (left, top), flags, (width, height)), there) in [
             (self.ground.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
             (self.moved.hwnd(), (x + rim, y + rim), sized, (solid - rim, height - rim)),
             (self.patch.hwnd(), (right, y), SWP_NOSIZE, (0, 0)),
             (self.cover.hwnd(), (right, y + rim), sized, (wide, height - rim)),
+            (self.veil.hwnd(), (x + rim, y + rim), sized, (across, height - rim)),
             (self.lights.hwnd(), (x, y), SWP_NOSIZE, (0, 0)),
-        ] {
-            let show = shown(window);
+        ]
+        .into_iter()
+        .zip(pieces)
+        {
+            let show = if show && there { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
             // SAFETY: Plain read.
             let seen = unsafe { IsWindowVisible(window) }.as_bool();
             // One that is where it is to be would only hold up the others.
@@ -1148,7 +1323,7 @@ impl Strip {
             // own where it shows it. It goes with the window by itself, so it is only put again
             // when the bar changes.
             let over = ScreenRect::new(x + rim, y + rim, solid - rim, height - rim);
-            let there = show && self.aside == Aside::No;
+            let there = show && self.aside == Aside::No && !gone;
             if self.caught != Some((over, there)) {
                 self.caught = Some((over, there));
                 catcher.put_inside(self.input, over, there);
@@ -1187,12 +1362,13 @@ impl Strip {
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: The app's window goes where the user drags it; the rest are ours.
         unsafe {
-            let Ok(mut batch) = BeginDeferWindowPos(6) else {
+            let Ok(mut batch) = BeginDeferWindowPos(7) else {
                 return;
             };
-            let ours = [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights]
+            let ours = self
+                .back_to_front()
                 .into_iter()
-                .filter_map(|surface| Some((surface.hwnd(), window_rect(surface.hwnd())?)));
+                .filter_map(|surface| Some((surface, window_rect(surface)?)));
             for (window, rect) in std::iter::once((self.target, outer)).chain(ours) {
                 match DeferWindowPos(batch, window, None, rect.x + dx, rect.y + dy, 0, 0, flags) {
                     Ok(next) => batch = next,
@@ -1216,8 +1392,9 @@ impl Strip {
     }
 
     /// Its windows, from the back to the front.
-    pub fn back_to_front(&self) -> [HWND; 5] {
-        [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights].map(Surface::hwnd)
+    pub fn back_to_front(&self) -> [HWND; 6] {
+        [&self.ground, &self.moved, &self.patch, &self.cover, &self.veil, &self.lights]
+            .map(Surface::hwnd)
     }
 
     /// The lowest of its windows: what stands in for the window goes right under it.
@@ -1226,8 +1403,10 @@ impl Strip {
     }
 
     /// From the front to the back.
-    fn layers(&self) -> [HWND; 5] {
-        [&self.lights, &self.cover, &self.patch, &self.moved, &self.ground].map(Surface::hwnd)
+    fn layers(&self) -> [HWND; 6] {
+        let mut layers = self.back_to_front();
+        layers.reverse();
+        layers
     }
 
     /// Whether `rect` overlaps the strip's title bar area.
@@ -1422,9 +1601,9 @@ impl Strip {
         true
     }
 
-    fn follow_each_other(after: HWND, layers: [HWND; 5]) -> bool {
+    fn follow_each_other(after: HWND, layers: [HWND; 6]) -> bool {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        // SAFETY: All five layers are top-level windows of this strip. Inserting back-to-front
+        // SAFETY: All six layers are top-level windows of this strip. Inserting back-to-front
         // directly after `after` in one `DeferWindowPos` batch commits the whole stack atomically
         // in a single DWM frame so `lights` never drops behind `ground` or `moved`.
         let batched = unsafe {
@@ -1496,10 +1675,19 @@ impl Strip {
         self.mirrors.clear();
         self.mirrored.clear();
         self.hide_all();
+        // What is shown next is of another look at the app.
+        if self.band.is_seen() {
+            self.band = Band::No;
+            if let Some(frost) = &self.frost {
+                let _ = frost.go(None);
+            }
+        }
     }
 
     fn hide_all(&mut self) {
-        for surface in [&self.ground, &self.moved, &self.patch, &self.cover, &self.lights] {
+        for surface in
+            [&self.ground, &self.moved, &self.patch, &self.cover, &self.veil, &self.lights]
+        {
             surface.hide();
         }
         if let Some(catcher) = &self.catcher {
@@ -1592,6 +1780,13 @@ impl Strip {
             shown.reading.left_ink = ink;
             other = true;
         }
+        // It is over the bar, which is there then.
+        if let Some(shown) = self.shown.as_mut().filter(|shown| shown.reading.gone != [false; 2]) {
+            shown.reading.gone = [false; 2];
+            shown.reading.under_lights.clear();
+            shown.reading.frosted.clear();
+            other = true;
+        }
         if other {
             self.over = Some(from);
             self.items = None;
@@ -1607,6 +1802,24 @@ impl Drop for Strip {
         dress::take_off(self.target.0 as isize);
         bare::dress(self.target);
     }
+}
+
+/// Which of the windows of a strip are seen: the ground, the moved piece, what is painted over the app's
+/// buttons, what is live there, the blurred band, and the lights. `all` but what is over the buttons goes
+/// while the app has its menu open, that `covers` them unless they went or are covered from inside, and
+/// `live` is whether there is something to show so. Where the bar is `cleared`, at its left end or over
+/// the buttons, nothing stands for it. Where the bar is `gone` with the `band` still to cover that, the
+/// piece that moved is one of what the app has there by now, and goes at once.
+fn pieces(
+    all: bool,
+    covers: bool,
+    live: bool,
+    gone: bool,
+    cleared: [bool; 2],
+    band: Band,
+) -> [bool; 6] {
+    let (start, end) = (all && !cleared[0], covers && !cleared[1]);
+    [start, start && !gone, end, end && live, band.is_seen(), all]
 }
 
 fn is_top(window: HWND) -> bool {
@@ -1675,6 +1888,65 @@ pub(super) struct Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a photo open over all of an app, a piece of its bar was seen at each end of that.
+    #[test]
+    fn nothing_of_the_bar_is_seen_where_it_is_gone() {
+        let (yes, no) = (true, false);
+        let seen = |all, covers, live, cleared: [bool; 2]| {
+            pieces(all, covers, live, cleared[0], cleared, Band::No)
+        };
+        assert_eq!(seen(yes, yes, yes, [no; 2]), [yes, yes, yes, yes, no, yes]);
+        assert_eq!(seen(yes, yes, yes, [no, yes]), [yes, yes, no, no, no, yes]);
+        // Its own buttons are covered while the app has its menu open, which is where the rest is.
+        assert_eq!(seen(no, yes, yes, [no; 2]), [no, no, yes, yes, no, no]);
+        // They went, or are covered from inside of the window.
+        assert_eq!(seen(yes, no, yes, [no; 2]), [yes, yes, no, no, no, yes]);
+        assert_eq!(seen(yes, yes, no, [no; 2]), [yes, yes, yes, no, no, yes]);
+        // With all of it gone there is the band and the lights on it, or the lights alone.
+        assert_eq!(pieces(yes, yes, yes, yes, [yes; 2], Band::Yes), [no, no, no, no, yes, yes]);
+        assert_eq!(pieces(yes, yes, yes, yes, [yes; 2], Band::Never), [no, no, no, no, no, yes]);
+        // Until the band is there what is painted stays, and nothing of the picture is moved aside.
+        for band in [Band::No, Band::Comes] {
+            let seen = pieces(yes, yes, no, yes, [no; 2], band);
+            assert_eq!(seen, [yes, no, yes, no, band == Band::Comes, yes]);
+        }
+    }
+
+    /// The pieces went and came all at once, on the picture itself.
+    #[test]
+    fn the_pieces_of_the_bar_only_go_and_come_under_the_band() {
+        let gone = [true; 2];
+        let mut band = Band::No;
+        for step in 0..3 {
+            assert_eq!(band.clears(gone), [false; 2], "nothing covers them yet: {step}");
+            band = band.next(true).unwrap();
+            assert_eq!((band, band.clears(gone)), (Band::Comes, [false; 2]));
+            assert!(band.is_seen() && band.next(true).is_none(), "it is on its way");
+            if step == 1 {
+                // The picture closes before the band is there.
+                band = band.next(false).unwrap();
+                assert_eq!(band, Band::Goes);
+                continue;
+            }
+            band = band.done();
+            assert_eq!((band, band.clears(gone)), (Band::Yes, gone));
+            assert_eq!(band.next(true), None);
+            // They are there again before it fades.
+            assert_eq!(band.clears([false; 2]), [false; 2]);
+            band = band.next(false).unwrap();
+            assert!(band.is_seen());
+            if step == 2 {
+                band = band.done();
+            }
+        }
+        assert_eq!(band, Band::No);
+        assert!(!band.is_seen() && band.next(false).is_none() && band.done() == Band::No);
+        // With the bar gone at one end alone there is no band, nor where Windows does not draw one.
+        assert_eq!(Band::No.clears([false, true]), [false, true]);
+        assert_eq!((Band::Never.clears(gone), Band::Never.next(true)), (gone, None));
+        assert!(BAND_COMES.plain < BAND_COVERS && BAND_COVERS < BAND_COMES.held);
+    }
 
     #[test]
     fn a_strip_goes_between_two_windows_on_top_and_never_over_an_animation() {

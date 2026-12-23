@@ -5,6 +5,10 @@
 //! as the two refreshes drift past each other one frame is skipped here and two there, so a
 //! steady motion goes 14, 5, 18 and 4 px. There, one frame is drawn for each of its own
 //! refreshes instead.
+//!
+//! `DwmFlush` is no steady clock where DWM's is the display's own either: with an app busy
+//! drawing it comes back late, by up to four refreshes that DWM did compose, or twice in one. The
+//! display's refresh is waited for there too, and then for DWM to be done with it.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -17,9 +21,11 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::PCWSTR;
 
 use crate::dwm_capture::WakeEvent;
+use crate::glass_menu::HighResTimer;
 
 /// Whether a display at `hz` needs a clock of its own next to DWM's: not for 59.94 against 60.
 fn differs_from_dwm(hz: f64, dwm_hz: f64) -> bool {
@@ -88,7 +94,15 @@ fn own_rate(display: HMONITOR) -> Option<f64> {
     differs_from_dwm(hz, dwm_hz()?).then_some(hz)
 }
 
-fn output_of(display: HMONITOR) -> Option<IDXGIOutput> {
+/// How long after a refresh of the display DWM's clock is the one of a frame is due. DWM puts
+/// the screen together first: a frame that comes meanwhile is in it one time and not the next, and
+/// a steady motion trembles. Of those handed over at 3.3 ms of 8.3 up to one in ten was never seen,
+/// at half the refresh next to none (`pace_live_tests`).
+fn after_dwm(period: Duration) -> Duration {
+    period / 2
+}
+
+pub(crate) fn output_of(display: HMONITOR) -> Option<IDXGIOutput> {
     // SAFETY: Enumerates the adapters' outputs and copies their descriptions.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -99,13 +113,23 @@ fn output_of(display: HMONITOR) -> Option<IDXGIOutput> {
     }
 }
 
-/// Waits for the refreshes of one display at a time: by DWM's clock where that is the display's
-/// own.
+/// The display `Refreshes` follows.
+#[derive(Clone, Copy, PartialEq)]
+struct Followed {
+    display: isize,
+    /// Its rate, if Windows says.
+    hz: Option<f64>,
+    /// DWM's clock is this display's.
+    with_dwm: bool,
+}
+
+/// Waits for the refreshes of one display at a time.
 #[derive(Default)]
 pub(crate) struct Refreshes {
-    /// The display followed, and its rate if it is not DWM's.
-    display: Option<(isize, Option<f64>)>,
+    followed: Option<Followed>,
     output: Option<IDXGIOutput>,
+    /// Waits for DWM to be done with a refresh.
+    settle: Option<HighResTimer>,
     last: Option<Instant>,
 }
 
@@ -113,25 +137,37 @@ impl Refreshes {
     /// Follows `display` (an `HMONITOR`) as it is now.
     pub(crate) fn follow(&mut self, display: isize) {
         let handle = HMONITOR(display as *mut _);
-        let hz = own_rate(handle);
+        let hz = display_hz(handle);
+        let with_dwm = hz
+            .zip(dwm_hz())
+            .is_none_or(|(hz, dwm_hz)| !differs_from_dwm(hz, dwm_hz));
+        let followed = Some(Followed { display, hz, with_dwm });
         self.last = None;
-        if self.display != Some((display, hz)) || (hz.is_some() && self.output.is_none()) {
-            self.display = Some((display, hz));
+        if self.followed != followed || (hz.is_some() && self.output.is_none()) {
+            self.followed = followed;
             self.output = hz.and_then(|_| output_of(handle));
+        }
+        if with_dwm && self.settle.is_none() {
+            self.settle = HighResTimer::new();
         }
     }
 
-    /// How long this display shows a frame, if it has a clock of its own.
-    fn period(&self) -> Option<Duration> {
-        let hz = self.display?.1?;
-        self.output
-            .is_some()
-            .then(|| Duration::from_secs_f64(1.0 / hz))
+    /// How long the display shows a frame, if its refreshes can be waited for, and how long after
+    /// one a frame is due.
+    fn pace(&self) -> Option<(Duration, Duration)> {
+        let followed = self.followed?;
+        self.output.as_ref()?;
+        let period = Duration::from_secs_f64(1.0 / followed.hz?);
+        if !followed.with_dwm {
+            return Some((period, Duration::ZERO));
+        }
+        // Without the timer, DWM's own clock is the one that comes after it.
+        self.settle.as_ref().map(|_| (period, after_dwm(period)))
     }
 
     /// Returns at the next refresh.
     pub(crate) fn wait(&mut self) {
-        if let Some(period) = self.period() {
+        if let Some((period, settle)) = self.pace() {
             // SAFETY: A plain blocking wait on this thread's own output.
             let waited = self
                 .output
@@ -144,6 +180,12 @@ impl Refreshes {
                 .is_some_and(|last| now.saturating_duration_since(last) < period / 4);
             if waited && !too_soon {
                 self.last = Some(now);
+                if !settle.is_zero()
+                    && let Some(done) = self.settle.as_ref().and_then(|timer| timer.arm(settle))
+                {
+                    // SAFETY: This thread's own timer, armed just now; no longer than a refresh.
+                    let _ = unsafe { WaitForSingleObject(done, period.as_millis() as u32 + 1) };
+                }
                 return;
             }
             if !waited {
@@ -316,7 +358,7 @@ fn run_clock(shared: &ClockShared, refreshes: &mut Refreshes) {
 }
 
 /// The display all of `rect` is on, if it is on one.
-fn display_holding(rect: ScreenRect) -> Option<isize> {
+pub(crate) fn display_holding(rect: ScreenRect) -> Option<isize> {
     let bounds = RECT {
         left: rect.x,
         top: rect.y,
@@ -345,6 +387,51 @@ mod tests {
         assert!(!differs_from_dwm(120.0, 119.88));
         assert!(!differs_from_dwm(59.0, 59.94), "59 is how 59.94 reads");
         assert!(!differs_from_dwm(60.0, 0.0), "no telling");
+    }
+
+    #[test]
+    fn a_frame_is_due_after_dwm_and_with_time_left_to_draw_it() {
+        for hz in [60.0, 120.0, 144.0, 240.0] {
+            let period = Duration::from_secs_f64(1.0 / hz);
+            assert!(after_dwm(period) >= period * 9 / 20, "{hz}");
+            assert!(period - after_dwm(period) >= period * 9 / 20, "{hz}");
+        }
+    }
+
+    #[test]
+    #[ignore = "live: waits on the first display's refreshes for 20 s, and shows nothing"]
+    fn refreshes_keep_their_step_live() {
+        // SAFETY: A pure query for the primary display.
+        let display = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST) };
+        let period = Duration::from_secs_f64(1.0 / display_hz(display).unwrap());
+        let mut refreshes = Refreshes::default();
+        refreshes.follow(display.0 as isize);
+        assert!(refreshes.pace().is_some());
+        let mut last = None;
+        let mut steps = Vec::new();
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            refreshes.wait();
+            let now = Instant::now();
+            if let Some(last) = last.replace(now) {
+                steps.push(now - last);
+            }
+        }
+        steps.sort();
+        let at = |share: f64| steps[((steps.len() - 1) as f64 * share) as usize].as_secs_f64() * 1e3;
+        let late = steps.iter().filter(|step| **step > period * 3 / 2).count();
+        eprintln!(
+            "{:.1} a second, p1 {:.2} p50 {:.2} p99 {:.2} most {:.2} ms, {late} late",
+            steps.len() as f64 / 20.0, at(0.01), at(0.5), at(0.99), at(1.0)
+        );
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_waited_for_goes_by_dwm() {
+        let mut refreshes = Refreshes::default();
+        assert!(refreshes.pace().is_none(), "none followed");
+        refreshes.followed = Some(Followed { display: 1, hz: Some(120.0), with_dwm: true });
+        assert!(refreshes.pace().is_none(), "no output of it");
     }
 
     #[test]

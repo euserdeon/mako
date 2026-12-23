@@ -62,7 +62,9 @@ use crate::glass_menu::{
 use crate::glass_panels::{PanelOutcome, show_stack_panel};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
-use crate::system_shortcuts::{WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY};
+use crate::system_shortcuts::{
+    WM_APP_ACTIVITY_KEY, WM_APP_EMOJI_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY, WM_APP_MISSION_KEY,
+};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
     TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, WM_APP_MENUBAR_SET_THEME,
@@ -203,6 +205,10 @@ pub enum DockWindowEvent {
     FinderKey,
     /// `Ctrl+Shift+Esc` intercepted to open Mako Activity Monitor (`system_shortcuts::SystemShortcuts`).
     ActivityKey,
+    /// `Win+Tab` intercepted to open Mission Control (`system_shortcuts::SystemShortcuts`).
+    MissionKey,
+    /// `Win+.` intercepted to open the emojis (`system_shortcuts::SystemShortcuts`).
+    EmojiKey,
     /// Global `Ctrl+Alt+...` window tiling shortcut triggered via `WM_HOTKEY`.
     TilingHotkey(TileAction),
     ClockMinuteTick,
@@ -305,6 +311,10 @@ pub enum ContextMenuAction {
     StackOpenInFinder,
     StackRemove,
     AddFolderToDock,
+    /// Gives the app another icon, chosen with Windows' file picker.
+    ChangeIcon,
+    /// Gives the app its own icon back.
+    RestoreIcon,
     ToggleTheme,
     OpenSettings,
     ToggleReplaceTaskbar,
@@ -326,6 +336,8 @@ pub struct ContextMenuState {
     pub stack_state: Option<PinnedStack>,
     /// `Some(window)` when right-clicked on a minimized window's tile.
     pub minimized_window: Option<WindowId>,
+    /// Whether the right-clicked app has an icon given to it (`custom_icons`).
+    pub item_has_custom_icon: bool,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
     pub lang: Language,
@@ -509,6 +521,15 @@ struct VsyncPacerState {
     state: Mutex<(bool, bool)>,
     cv: Condvar,
     pending: AtomicBool,
+    ticked: Mutex<Option<TickClock>>,
+}
+
+/// When the last tick was posted, for the frame log to tell a late clock from a busy thread.
+#[derive(Debug, Clone, Copy)]
+pub struct TickClock {
+    pub posted: Instant,
+    /// The longest the clock took to come round since the tick before it.
+    pub refresh_gap: Duration,
 }
 
 /// Posts a message at each refresh of a window's own display (`display_clock::Refreshes`:
@@ -526,6 +547,7 @@ impl DwmVsyncPacer {
             state: Mutex::new((false, false)),
             cv: Condvar::new(),
             pending: AtomicBool::new(false),
+            ticked: Mutex::new(None),
         });
         let bg = Arc::clone(&shared);
         let hwnd_raw = hwnd.0 as isize;
@@ -539,6 +561,8 @@ impl DwmVsyncPacer {
                 }
                 let mut refreshes = Refreshes::default();
                 let mut following = false;
+                let mut refreshed = Instant::now();
+                let mut refresh_gap = Duration::ZERO;
                 loop {
                     {
                         let Ok(mut guard) = bg.state.lock() else {
@@ -563,8 +587,13 @@ impl DwmVsyncPacer {
                             // SAFETY: Plain lookup; the nearest display is always a valid one.
                             unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
                         }));
+                        refreshed = Instant::now();
+                        refresh_gap = Duration::ZERO;
                     }
                     refreshes.wait();
+                    let now = Instant::now();
+                    refresh_gap = refresh_gap.max(now - refreshed);
+                    refreshed = now;
 
                     let still_active = bg.state.lock().is_ok_and(|g| g.0 && !g.1);
                     if !still_active {
@@ -576,6 +605,10 @@ impl DwmVsyncPacer {
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
+                        if let Ok(mut ticked) = bg.ticked.lock() {
+                            *ticked = Some(TickClock { posted: now, refresh_gap });
+                        }
+                        refresh_gap = Duration::ZERO;
                         let h = HWND(hwnd_raw as *mut c_void);
                         // SAFETY: Posts coalesced VSync animation tick to our own window.
                         if unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(0)) }.is_err()
@@ -606,6 +639,10 @@ impl DwmVsyncPacer {
 
     pub(crate) fn clear_pending(&self) {
         self.shared.pending.store(false, Ordering::Release);
+    }
+
+    fn last_tick(&self) -> Option<TickClock> {
+        self.shared.ticked.lock().ok().and_then(|ticked| *ticked)
     }
 }
 
@@ -1531,6 +1568,21 @@ impl LayeredDockWindow {
 
     /// Wakes/parks the display's VSync pacer so springs run at exact monitor Hz (120/144 Hz)
     /// while animating and sleep at 0.00% CPU when settled.
+    /// The frames of the glass let go since the last call, for the frame log.
+    pub fn take_unshown_frames(&mut self) -> u32 {
+        self.gpu_glass.as_mut().map_or(0, |glass| glass.take_unshown())
+    }
+
+    /// The Dock's last frame that reached the screen, and the refresh it did at.
+    pub fn last_shown_frame(&self) -> Option<(u32, u32)> {
+        self.gpu_glass.as_ref().and_then(|glass| glass.last_shown())
+    }
+
+    /// The tick being handled, as its clock posted it.
+    pub fn tick_clock(&self) -> Option<TickClock> {
+        self.vsync_pacer.last_tick()
+    }
+
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
         self.refresh_pacer();
@@ -1863,6 +1915,8 @@ impl PendingContextMenu {
         const CMD_MINIMIZE_SINGLE: u32 = 1063;
         const CMD_OPEN_ITEM: u32 = 1064;
         const CMD_REMOVE_RECENT: u32 = 1065;
+        const CMD_CHANGE_ICON: u32 = 1066;
+        const CMD_RESTORE_ICON: u32 = 1067;
         const CMD_WINDOW_BASE: u32 = 2000;
         let s = ui_strings(state.lang);
         let state_minimized = state.minimized_window;
@@ -2108,6 +2162,27 @@ impl PendingContextMenu {
                     });
                 }
             }
+            // As on macOS, where a picture pasted on an app's icon becomes its icon.
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_CHANGE_ICON,
+                label: s.dock_menu_change_icon.to_string(),
+                icon: GlassMenuIcon::Appearance,
+                shortcut_text: None,
+                checked: false,
+                destructive: false,
+                enabled: true,
+            });
+            if state.item_has_custom_icon {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_RESTORE_ICON,
+                    label: s.dock_menu_restore_icon.to_string(),
+                    icon: GlassMenuIcon::Undo,
+                    shortcut_text: None,
+                    checked: false,
+                    destructive: false,
+                    enabled: true,
+                });
+            }
             if is_running {
                 if listed_windows.len() >= 2 {
                     entries.push(GlassMenuEntry::Item {
@@ -2267,6 +2342,8 @@ impl PendingContextMenu {
             CMD_CLOSE_ALL_WINDOWS => Some(ContextMenuAction::CloseAllWindows),
             CMD_OPEN_ITEM => Some(ContextMenuAction::OpenItem),
             CMD_REMOVE_RECENT => Some(ContextMenuAction::RemoveRecent),
+            CMD_CHANGE_ICON => Some(ContextMenuAction::ChangeIcon),
+            CMD_RESTORE_ICON => Some(ContextMenuAction::RestoreIcon),
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
@@ -3114,6 +3191,20 @@ unsafe extern "system" fn dock_wnd_proc(
             if hwnd == ctx.window.hwnd {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::ActivityKey);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_MISSION_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::MissionKey);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_EMOJI_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::EmojiKey);
             }
             return LRESULT(0);
         }

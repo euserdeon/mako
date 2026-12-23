@@ -2,6 +2,8 @@
 //! Minimal Dock <-> Finder <-> Settings <-> Calendar IPC contract and newline-delimited JSON
 //! transport over per-user Windows named pipes
 //! (`\\.\pipe\mako-{finder,dock,settings,calendar}-<user>`).
+//!
+//! What tools may ask of the Dock goes over another, with rules of its own ([`control`]).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -12,6 +14,8 @@ use shell_core::activity::ActivityTab;
 use shell_core::calendar::{Date, DateTime, ItemId, Section, TimeOfDay};
 use shell_core::{Appearance, DesktopPreferences, Language, ScreenRect, SettingsPage};
 use thiserror::Error;
+
+pub mod control;
 
 /// Errors returned by IPC message framing or pipe client I/O.
 #[derive(Debug, Error)]
@@ -39,6 +43,8 @@ pub enum IpcThemeMode {
 /// Messages sent from the Dock / Top Menu Bar (or secondary Finder instances) to the primary Finder process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum DockMessage {
     OpenAt { path: PathBuf },
     /// Open `path`'s parent folder and highlight `path` (e.g. "Show in folder" / `/select,<path>`).
@@ -74,6 +80,11 @@ pub enum FinderMessage {
     SetRunAsAdmin {
         enabled: bool,
     },
+    /// Whether tools may control the shell (`control`), from Settings -> General. A shell that is
+    /// an administrator asks the user itself before it lets them.
+    SetToolControl {
+        enabled: bool,
+    },
     /// Dynamic Light/Dark desktop wallpaper preferences from Settings -> Wallpaper.
     SetDynamicWallpaper {
         enabled: bool,
@@ -99,6 +110,9 @@ pub enum FinderMessage {
     SetIslandLyrics {
         on: bool,
     },
+    /// Apps' own icons changed elsewhere (Settings gave them theirs back): the Dock reads the
+    /// list again.
+    CustomIconsChanged,
 }
 
 /// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
@@ -113,6 +127,12 @@ pub enum SettingsMessage {
     ShowPage { page: SettingsPage },
     /// The Dock changed the appearance itself (for example from its context menu).
     AppearanceChanged { appearance: Appearance },
+    /// An app was given another icon, or its own back, in the Dock: the list is read again.
+    CustomIconsChanged,
+    /// Whether tools may control the shell: what came of asking the user.
+    ToolControlChanged { enabled: bool },
+    /// Close the window.
+    Close,
 }
 
 /// Messages sent to the Space app (`\\.\pipe\mako-space-<user>`).
@@ -130,6 +150,8 @@ pub enum SpaceMessage {
 /// Messages sent to the Calendar app (`\\.\pipe\mako-calendar-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub enum CalendarMessage {
     /// Bring the existing Calendar window forward (single instance).
     Focus,
@@ -470,6 +492,8 @@ mod tests {
                 page: SettingsPage::MenuBar,
             },
             SettingsMessage::AppearanceChanged { appearance },
+            SettingsMessage::ToolControlChanged { enabled: true },
+            SettingsMessage::Close,
         ] {
             let line = encode_line(&msg).unwrap();
             assert_eq!(decode_line::<SettingsMessage>(&line).unwrap(), msg);
@@ -555,6 +579,16 @@ mod tests {
         let chosen = FinderMessage::SetIslandLyrics { on: true };
         let line = encode_line(&chosen).unwrap();
         assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), chosen);
+        let line = encode_line(&FinderMessage::CustomIconsChanged).unwrap();
+        assert_eq!(
+            decode_line::<FinderMessage>(&line).unwrap(),
+            FinderMessage::CustomIconsChanged
+        );
+        let line = encode_line(&SettingsMessage::CustomIconsChanged).unwrap();
+        assert_eq!(
+            decode_line::<SettingsMessage>(&line).unwrap(),
+            SettingsMessage::CustomIconsChanged
+        );
         assert_eq!(
             desktop_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-desktop-deon_m"
@@ -667,6 +701,7 @@ mod tests {
                 mode: IpcThemeMode::Light,
             },
             FinderMessage::Pong,
+            FinderMessage::SetToolControl { enabled: true },
         ];
         for msg in cases {
             let line = encode_line(&msg).expect("serialize FinderMessage");

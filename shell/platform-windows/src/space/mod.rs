@@ -502,6 +502,7 @@ impl SpaceApp {
 
     fn rebuild_layout(&mut self) {
         let lang = self.language();
+        shell_core::set_active_language(lang);
         let strings = space_strings(lang);
         let ui = ui_strings(lang);
         let layout = build_layout(
