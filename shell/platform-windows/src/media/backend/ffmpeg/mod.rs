@@ -18,4 +18,5 @@
 
 pub(crate) mod demuxer;
 pub(crate) mod ffi;
+pub(crate) mod video_decoder;
 pub(crate) mod wrappers;
