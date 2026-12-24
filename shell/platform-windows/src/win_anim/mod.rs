@@ -17,7 +17,7 @@ mod watchdog;
 #[cfg(test)]
 mod genie_geometry;
 mod capture;
-mod gaps;
+pub(crate) mod gaps;
 mod glass_feed;
 mod hooks;
 mod launch;

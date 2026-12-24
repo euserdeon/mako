@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 /// What the animations' thread does between two frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Part {
+pub(crate) enum Part {
     /// Waiting for the time of the next frame.
     Wait,
     /// What was told and asked of it: messages, commands, what other windows did.
@@ -32,7 +32,7 @@ const PARTS: [(Part, &str); 6] = [
 type Spent = [Duration; PARTS.len()];
 
 #[derive(Default)]
-struct Gaps {
+pub(crate) struct Gaps {
     marked: Option<Instant>,
     spent: Spent,
     last: Option<Instant>,
@@ -42,17 +42,17 @@ struct Gaps {
 }
 
 impl Gaps {
-    fn starting(now: Instant) -> Self {
+    pub(crate) fn starting(now: Instant) -> Self {
         Self { marked: Some(now), ..Self::default() }
     }
 
-    fn spend(&mut self, part: Part, now: Instant) {
+    pub(crate) fn spend(&mut self, part: Part, now: Instant) {
         if let Some(marked) = self.marked.replace(now) {
             self.spent[part as usize] += now.saturating_duration_since(marked);
         }
     }
 
-    fn present(&mut self, now: Instant) {
+    pub(crate) fn present(&mut self, now: Instant) {
         self.presents += 1;
         let spent = std::mem::take(&mut self.spent);
         if let Some(last) = self.last.replace(now) {
@@ -64,7 +64,7 @@ impl Gaps {
     }
 
     /// "N presents, worst gap M ms (waited W, drew D)", with what took a millisecond or more.
-    fn told(&self) -> String {
+    pub(crate) fn told(&self) -> String {
         let ms = |time: Duration| time.as_secs_f32() * 1000.0;
         let parts: Vec<String> = PARTS
             .iter()

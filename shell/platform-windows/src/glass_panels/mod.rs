@@ -95,6 +95,7 @@ use crate::system_tray::{
     TrayAction, invoke_tray_icon, open_native_tray_overflow, query_tray_icons,
 };
 use crate::tracker::Front;
+use crate::win_anim::gaps::{Gaps, Part};
 use crate::ui_text::{self, Align, TextStyle};
 
 #[path = "../page_turn.rs"]

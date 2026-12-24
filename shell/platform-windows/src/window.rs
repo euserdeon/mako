@@ -1624,6 +1624,14 @@ impl LayeredDockWindow {
         }
     }
 
+    /// A popup opened or closed on this thread. Its frames are this thread's from here on, so the
+    /// priority goes with it: left for the Dock's next event to raise, a panel opened with a key
+    /// played its first frames, or all of them, at the priority of any program.
+    fn set_popup(&mut self, popup: PopupOpen) {
+        self.popup = popup;
+        self.refresh_pacer();
+    }
+
     fn refresh_pacer(&mut self) {
         let animating = self.scene_animating
             || self
@@ -1798,18 +1806,16 @@ impl LayeredDockWindow {
                     let theme_update = Rc::new(RefCell::new(None));
                     {
                         let mut context = ctx.borrow_mut();
-                        context.window.popup = PopupOpen::OfTheDock;
+                        context.window.set_popup(PopupOpen::OfTheDock);
                         context.window.menu_theme_update = Some(theme_update.clone());
-                        context.window.refresh_pacer();
                     }
                     // The popup pumps messages from this thread. Run it with no handler or window
                     // borrow held so Dock animation/input can still process queued messages.
                     let action = menu.show(&theme_update);
                     let mut context = ctx.borrow_mut();
                     let WndProcContext { window, handler } = &mut *context;
-                    window.popup = PopupOpen::None;
+                    window.set_popup(PopupOpen::None);
                     window.menu_theme_update = None;
-                    window.refresh_pacer();
                     if let Some(action) = action {
                         handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                     }
@@ -1820,9 +1826,8 @@ impl LayeredDockWindow {
                     let stack_id = popup.stack.id.clone();
                     {
                         let mut context = ctx.borrow_mut();
-                        context.window.popup = PopupOpen::OfTheDock;
+                        context.window.set_popup(PopupOpen::OfTheDock);
                         context.window.active_stack_popup_id = Some(stack_id.clone());
-                        context.window.refresh_pacer();
                     }
                     let view_override = RefCell::new(None);
                     let backdrop = GlassBackdropContext {
@@ -1849,9 +1854,8 @@ impl LayeredDockWindow {
                     let view_mode_changed = view_override.into_inner();
                     let mut context = ctx.borrow_mut();
                     let WndProcContext { window, handler } = &mut *context;
-                    window.popup = PopupOpen::None;
+                    window.set_popup(PopupOpen::None);
                     window.active_stack_popup_id = None;
-                    window.refresh_pacer();
                     handler.on_event(
                         window,
                         DockWindowEvent::StackPanelFinished {
@@ -1870,11 +1874,11 @@ impl LayeredDockWindow {
                     {
                         let job = handler.take_top_bar_modal(window);
                         if let Some(job) = &job {
-                            window.popup = if job.comes_out_of_the_dock() {
+                            window.set_popup(if job.comes_out_of_the_dock() {
                                 PopupOpen::OfTheDock
                             } else {
                                 PopupOpen::Elsewhere
-                            };
+                            });
                         }
                         job
                     } else {
@@ -1889,7 +1893,7 @@ impl LayeredDockWindow {
                 let effect = job.run();
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
-                window.popup = PopupOpen::None;
+                window.set_popup(PopupOpen::None);
                 handler.finish_top_bar_modal(window, effect);
             }
         }
@@ -3299,6 +3303,14 @@ mod tests {
         assert!(!context_menu_still_wanted(asked, after(10_000)));
         // A clock that reads earlier than the click still counts as at once.
         assert!(context_menu_still_wanted(after(5), asked));
+    }
+
+    #[test]
+    fn a_popup_takes_the_priority_with_it() {
+        // Said anywhere but in `set_popup`, the priority waited for the Dock's next event, and with
+        // the Dock at rest a panel opened with a key played all its frames without it.
+        let said = concat!(".popup", " = ");
+        assert_eq!(include_str!("window.rs").matches(said).count(), 1);
     }
 
     #[test]

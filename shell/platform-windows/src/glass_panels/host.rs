@@ -1236,8 +1236,7 @@ pub(super) fn run_frames(
 ) {
     let started = Instant::now();
     let mut last = started;
-    let mut frames = 0u32;
-    let mut worst_gap = Duration::ZERO;
+    let mut gaps = Gaps::starting(started);
     // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
     let fading_at_start = unsafe {
         (*rt_ptr).in_frames = true;
@@ -1270,6 +1269,7 @@ pub(super) fn run_frames(
             }
             true
         });
+        gaps.spend(Part::Asked, Instant::now());
         if pumped == Pump::Quit {
             if let Some(done) = open_done {
                 done.store(true, Ordering::Release);
@@ -1313,6 +1313,7 @@ pub(super) fn run_frames(
                     || wait == WAIT_OBJECT_0
                         // SAFETY: As for `take_turn`.
                         && (clock.is_some() || unsafe { (*rt_ptr).presenter.turn_came() });
+                gaps.spend(Part::Wait, Instant::now());
                 continue;
             }
         } else if waitable.is_none() {
@@ -1344,8 +1345,8 @@ pub(super) fn run_frames(
         }
         frame_slot = waitable.is_none();
         let now = Instant::now();
+        gaps.spend(Part::Wait, now);
         let dt = (now - last).as_secs_f32().min(0.025);
-        worst_gap = worst_gap.max(now - last);
         last = now;
         // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
         let runtime = unsafe { &mut *rt_ptr };
@@ -1357,21 +1358,18 @@ pub(super) fn run_frames(
             ContentDirty::None
         };
         let dirty = std::mem::replace(&mut runtime.dirty, ContentDirty::None).merge(anim_dirty);
-        match dirty {
-            ContentDirty::None => {
-                runtime.present_dirty(false, None, true);
-            }
-            ContentDirty::Rect(r) => {
-                let upload_rect = runtime.draw_content_region(Some(r));
-                runtime.present_dirty(true, upload_rect, true);
-            }
-            ContentDirty::All => {
-                runtime.draw_content();
-                runtime.present_dirty(true, None, true);
-            }
-        }
-        frames += 1;
+        let upload_rect = match dirty {
+            ContentDirty::None => None,
+            ContentDirty::Rect(r) => runtime.draw_content_region(Some(r)),
+            ContentDirty::All => runtime.draw_content_region(None),
+        };
+        gaps.spend(Part::Draw, Instant::now());
+        runtime.present_dirty(dirty.is_dirty(), upload_rect, true);
+        let shown = Instant::now();
+        gaps.spend(Part::Present, shown);
+        gaps.present(shown);
         runtime.follow_ink();
+        gaps.spend(Part::Rest, Instant::now());
         let settled = if open_done.is_some() {
             !fading
                 && !runtime.controller.is_animating()
@@ -1381,19 +1379,19 @@ pub(super) fn run_frames(
             !fading
         };
         if settled {
-            crate::probe_dwm_visual::capture_log(&format!(
-                "panel_frames: {} in {frames} frames, {:.0} ms, worst gap {:.1} ms",
-                match (open_done.is_some(), fading_at_start) {
-                    (false, _) => "fade out",
-                    (true, true) => "fade in",
-                    (true, false) => "animation",
-                },
-                started.elapsed().as_secs_f32() * 1000.0,
-                worst_gap.as_secs_f32() * 1000.0
-            ));
             break;
         }
     }
+    crate::probe_dwm_visual::capture_log(&format!(
+        "panel_frames: {} {:.0} ms, {}",
+        match (open_done.is_some(), fading_at_start) {
+            (false, _) => "fade out",
+            (true, true) => "fade in",
+            (true, false) => "animation",
+        },
+        started.elapsed().as_secs_f32() * 1000.0,
+        gaps.told(),
+    ));
     // SAFETY: As above; the loop's borrow has ended.
     let runtime = unsafe { &mut *rt_ptr };
     runtime.in_frames = false;
