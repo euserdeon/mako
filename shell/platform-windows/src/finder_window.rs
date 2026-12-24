@@ -143,6 +143,7 @@ pub enum FinderMenuAction {
     GoToFolder,
     NewTab,
     ToggleTag(u8),
+    SelectPickerFilter(usize),
 }
 
 /// Configuration for building the Finder Tidal Glass popup menu.
@@ -171,6 +172,8 @@ pub struct FinderMenuSpec {
     pub glass_appearance: Option<(Appearance, bool)>,
     /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
     pub active_tags_mask: u8,
+    /// Non-empty when showing the modal Picker extension-filter dropdown menu: `(label, checked)`.
+    pub picker_filters: Vec<(String, bool)>,
 }
 
 /// Callback handler implemented by `finder-bin` to drive `FinderWindow` without `unsafe`.
@@ -494,6 +497,7 @@ impl PendingFinderMenu {
         const ID_ADD_SIDEBAR: u32 = 126;
         const ID_REMOVE_SIDEBAR: u32 = 127;
         const ID_TAG_BASE: u32 = 200;
+        const ID_PICKER_FILTER_BASE: u32 = 300;
 
         let t = finder_strings();
         // In the order of `active_tags_mask`.
@@ -530,7 +534,24 @@ impl PendingFinderMenu {
         };
 
         let mut entries = Vec::with_capacity(16);
-        if spec.is_toolbar_tags_only {
+        let placement = if !spec.picker_filters.is_empty() {
+            AnchorPlacement::Above
+        } else {
+            placement
+        };
+        if !spec.picker_filters.is_empty() {
+            for (i, (label, checked)) in spec.picker_filters.iter().enumerate() {
+                entries.push(GlassMenuEntry::Item {
+                    id: ID_PICKER_FILTER_BASE + i as u32,
+                    label: label.clone(),
+                    icon: GlassMenuIcon::None,
+                    shortcut_text: None,
+                    checked: *checked,
+                    destructive: false,
+                    enabled: true,
+                });
+            }
+        } else if spec.is_toolbar_tags_only {
             entries.extend(build_tag_items());
         } else if spec.is_sidebar_favorite_menu {
             entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
@@ -891,6 +912,13 @@ impl PendingFinderMenu {
             ID_NEW_TAB => Some(FinderMenuAction::NewTab),
             id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
                 Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
+            }
+            id if id >= ID_PICKER_FILTER_BASE
+                && ((id - ID_PICKER_FILTER_BASE) as usize) < spec.picker_filters.len() =>
+            {
+                Some(FinderMenuAction::SelectPickerFilter(
+                    (id - ID_PICKER_FILTER_BASE) as usize,
+                ))
             }
             _ => None,
         }

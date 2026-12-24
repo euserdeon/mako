@@ -29,8 +29,9 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore, UndoAction,
-        compute_duplicate_name, expand_folder_input, unix_secs_to_local_datetime,
+        FinderThemeMode, LocalDateTime, PickerMode, PickerRequest, PickerResult, PickerState,
+        QuickLookContent, TagColor, TagStore, UndoAction, compute_duplicate_name,
+        expand_folder_input, unix_secs_to_local_datetime,
     };
     use finder_render::{
         FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, frame_image_thumbnail,
@@ -81,6 +82,8 @@ mod windows_finder {
         smoke_test_ms: Option<u32>,
         perf_trace: bool,
         perf_trace_file: Option<PathBuf>,
+        picker_request: Option<PathBuf>,
+        picker_result: Option<PathBuf>,
     }
 
     fn is_virtual_shell_target(raw: &str) -> bool {
@@ -153,6 +156,16 @@ mod windows_finder {
                     "--smoke-test-ms" => {
                         if let Some(ms) = it.next().and_then(|v| v.parse::<u32>().ok()) {
                             out.smoke_test_ms = Some(ms.clamp(50, 30_000));
+                        }
+                    }
+                    "--picker-request" => {
+                        if let Some(p) = it.next() {
+                            out.picker_request = Some(PathBuf::from(p));
+                        }
+                    }
+                    "--picker-result" => {
+                        if let Some(p) = it.next() {
+                            out.picker_result = Some(PathBuf::from(p));
                         }
                     }
                     "--select" => {
@@ -256,6 +269,15 @@ mod windows_finder {
     }
 
     fn window_title(model: &FinderModel) -> String {
+        if let Some(ref picker) = model.picker {
+            let t = finder_strings();
+            let prefix = picker.title.as_deref().unwrap_or(match picker.mode {
+                PickerMode::OpenFile => t.picker_open_title,
+                PickerMode::SaveFile => t.picker_save_title,
+                PickerMode::PickFolder => t.picker_choose_folder_title,
+            });
+            return format!("{prefix} — {}", model.active_tab().title());
+        }
         fill(finder_strings().window_title, &[&model.active_tab().title()])
     }
 
@@ -1420,9 +1442,28 @@ mod windows_finder {
         animating: bool,
         system_reduce_motion: bool,
         wallpaper: WallpaperProbe,
+        picker_result_path: Option<PathBuf>,
+        picker_result_written: bool,
+    }
+
+    impl Drop for FinderApp {
+        fn drop(&mut self) {
+            if !self.picker_result_written {
+                self.write_picker_result(None);
+            }
+        }
     }
 
     impl FinderApp {
+        fn write_picker_result(&mut self, chosen: Option<PathBuf>) {
+            if let Some(ref dest) = self.picker_result_path {
+                let res = PickerResult { chosen };
+                if let Ok(json) = serde_json::to_string(&res) {
+                    let _ = std::fs::write(dest, json);
+                }
+                self.picker_result_written = true;
+            }
+        }
         fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
             let frame = window.window_rect();
             let sb_w = (self.controller.layout.sidebar_rect.right().round() as i32)
@@ -1456,6 +1497,9 @@ mod windows_finder {
             self.controller.mark_dirty(DirtyRegion::FULL);
         }
         fn save_config(&mut self, window: &MakoAppWindow) {
+            if self.controller.model.picker.is_some() {
+                return;
+            }
             if !window.is_maximized() {
                 self.controller.model.config.window_rect = Some(window.window_rect());
             }
@@ -1902,6 +1946,17 @@ mod windows_finder {
                     FinderEffect::ToggleMaximizeWindow => window.toggle_maximize(),
                     FinderEffect::CloseWindow => {
                         self.save_config(window);
+                        if !self.picker_result_written {
+                            self.write_picker_result(None);
+                        }
+                        window.request_close();
+                    }
+                    FinderEffect::PickerConfirm(path) => {
+                        self.write_picker_result(Some(path));
+                        window.request_close();
+                    }
+                    FinderEffect::PickerCancel => {
+                        self.write_picker_result(None);
                         window.request_close();
                     }
                     FinderEffect::SaveConfig => {
@@ -1924,6 +1979,7 @@ mod windows_finder {
             let can_paste = self.controller.current_writable_dir().is_some()
                 && self.fs.clipboard_get_files().ok().flatten().is_some();
             let can_create = self.controller.current_writable_dir().is_some();
+            let mut picker_filters: Vec<(String, bool)> = Vec::new();
             let (
                 is_item_menu,
                 is_single_item,
@@ -1935,6 +1991,27 @@ mod windows_finder {
                 active_tags,
                 target_paths,
             ) = match &kind {
+                ContextMenuKind::PickerFilters { active_index } => {
+                    if let Some(ref picker) = self.controller.model.picker {
+                        picker_filters = picker
+                            .filters
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| (f.display_label(), i == *active_index))
+                            .collect();
+                    }
+                    (
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                }
                 ContextMenuKind::Item {
                     paths,
                     is_single_dir,
@@ -2051,6 +2128,7 @@ mod windows_finder {
                     None
                 },
                 active_tags_mask: mask,
+                picker_filters,
             };
 
             if window.queue_context_menu(wx, wy, spec) {
@@ -2271,6 +2349,9 @@ mod windows_finder {
                         effects.push(FinderEffect::SaveTags);
                     }
                 }
+                FinderMenuAction::SelectPickerFilter(idx) => {
+                    self.controller.set_picker_filter(idx);
+                }
             }
             self.dispatch_effects(window, effects);
             self.render_if_dirty(window);
@@ -2367,6 +2448,8 @@ mod windows_finder {
                                     tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
                                     streamed_tab_needs_sort = None;
                                 }
+                                let picker_ref = self.controller.model.picker.clone();
+                                tab.rebuild_visible_indices_for_picker(picker_ref.as_ref());
                                 tab.finish_streaming_load(free_bytes);
                                 if let Some(target_path) = self.pending_select_and_rename.take()
                                     && let Some(vis_idx) = tab
@@ -2464,6 +2547,8 @@ mod windows_finder {
                                 tab.load_error = Some(friendly_location_error(&location, &err_msg));
                             } else {
                                 tab.set_entries(domain_entries, sc, so, ff, free_bytes);
+                                let picker_ref = self.controller.model.picker.clone();
+                                tab.rebuild_visible_indices_for_picker(picker_ref.as_ref());
                                 if let Some(target_path) = self.pending_select_and_rename.take()
                                     && let Some(vis_idx) = tab
                                         .visible_indices
@@ -2620,6 +2705,8 @@ mod windows_finder {
                 let ff = self.controller.model.config.folders_first;
                 if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                    let picker_ref = self.controller.model.picker.clone();
+                    tab.rebuild_visible_indices_for_picker(picker_ref.as_ref());
                 }
                 self.controller.recompute_layout();
                 self.controller
@@ -2859,6 +2946,9 @@ mod windows_finder {
                 }
                 FinderWindowEvent::SmokeTimeout | FinderWindowEvent::CloseRequested => {
                     self.save_config(window);
+                    if !self.picker_result_written {
+                        self.write_picker_result(None);
+                    }
                     window.request_close();
                 }
                 FinderWindowEvent::ExternalDrop(paths) => {
@@ -3075,57 +3165,84 @@ mod windows_finder {
             return Ok(());
         }
 
+        let picker_request = match cli.picker_request.as_ref() {
+            Some(req_path) => {
+                let raw = std::fs::read_to_string(req_path)
+                    .with_context(|| format!("failed to read picker request {}", req_path.display()))?;
+                let parsed: PickerRequest = serde_json::from_str(&raw)
+                    .with_context(|| format!("failed to parse picker request {}", req_path.display()))?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let is_picker = picker_request.is_some();
+
         let fallback_home = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let (target_dir, initial_reveal) = match cli.target {
-            Some(LaunchTarget::Reveal(path)) => {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| fallback_home.clone());
-                (Some(parent), Some(path))
+        let (target_dir, initial_reveal) = if let Some(ref req) = picker_request {
+            let dir = req
+                .initial_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .cloned();
+            (dir, None)
+        } else {
+            match cli.target {
+                Some(LaunchTarget::Reveal(path)) => {
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| fallback_home.clone());
+                    (Some(parent), Some(path))
+                }
+                Some(LaunchTarget::OpenDir(path)) if path.is_file() => {
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| fallback_home.clone());
+                    (Some(parent), Some(path))
+                }
+                Some(LaunchTarget::OpenDir(path)) if path.exists() => (Some(path), None),
+                _ => (None, None),
             }
-            Some(LaunchTarget::OpenDir(path)) if path.is_file() => {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty() && p.exists())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| fallback_home.clone());
-                (Some(parent), Some(path))
-            }
-            Some(LaunchTarget::OpenDir(path)) if path.exists() => (Some(path), None),
-            _ => (None, None),
         };
 
         // Acquire the single-instance lock BEFORE reading configs or enumerating known folders so
         // secondary invocations ("Show in folder", Win+E) hand off to the running Finder in <2ms.
-        let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
-            Ok(guard) => guard,
-            Err(PortError::AlreadyRunning) => {
-                allow_foreground_handoff();
-                let pipe = default_pipe_name();
-                let nav_msg = match initial_reveal {
-                    Some(path) => DockMessage::RevealPath { path },
-                    None => DockMessage::OpenAt {
-                        path: target_dir.unwrap_or(fallback_home),
-                    },
-                };
-                let _ = once_it_listens(std::time::Duration::from_millis(500), || {
-                    send_dock_message(&pipe, &nav_msg).map(|_| ())
-                });
-                if let Some(dark) = cli.glass_theme_override {
-                    let mode = if dark {
-                        IpcThemeMode::Dark
-                    } else {
-                        IpcThemeMode::Light
+        // Modal file/folder pickers bypass single-instance handoff so they coexist cleanly with an
+        // already-open Finder window.
+        let _instance_guard = if is_picker {
+            None
+        } else {
+            match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
+                Ok(guard) => Some(guard),
+                Err(PortError::AlreadyRunning) => {
+                    allow_foreground_handoff();
+                    let pipe = default_pipe_name();
+                    let nav_msg = match initial_reveal {
+                        Some(path) => DockMessage::RevealPath { path },
+                        None => DockMessage::OpenAt {
+                            path: target_dir.unwrap_or(fallback_home),
+                        },
                     };
-                    let _ = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode });
+                    let _ = once_it_listens(std::time::Duration::from_millis(500), || {
+                        send_dock_message(&pipe, &nav_msg).map(|_| ())
+                    });
+                    if let Some(dark) = cli.glass_theme_override {
+                        let mode = if dark {
+                            IpcThemeMode::Dark
+                        } else {
+                            IpcThemeMode::Light
+                        };
+                        let _ = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode });
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Err(e) => return Err(anyhow::anyhow!(e)),
             }
-            Err(e) => return Err(anyhow::anyhow!(e)),
         };
 
         enable_per_monitor_v2();
@@ -3162,16 +3279,21 @@ mod windows_finder {
         let initial_location = FinderLocation::Directory(start_dir.clone());
 
         let monitor = primary_monitor_metrics();
-        let default_w = 1140;
-        let default_h = 700;
-        let win_rect = config.window_rect.filter(|r| r.width >= 680 && r.height >= 420).unwrap_or_else(|| {
-            ScreenRect::new(
-                monitor.work_area.x + (monitor.work_area.width - default_w) / 2,
-                monitor.work_area.y + (monitor.work_area.height - default_h) / 2,
-                default_w,
-                default_h,
-            )
-        });
+        let (default_w, default_h) = if is_picker { (940, 620) } else { (1140, 700) };
+        let centered_rect = ScreenRect::new(
+            monitor.work_area.x + (monitor.work_area.width - default_w) / 2,
+            monitor.work_area.y + (monitor.work_area.height - default_h) / 2,
+            default_w,
+            default_h,
+        );
+        let win_rect = if is_picker {
+            centered_rect
+        } else {
+            config
+                .window_rect
+                .filter(|r| r.width >= 680 && r.height >= 420)
+                .unwrap_or(centered_rect)
+        };
 
         let mut model = FinderModel::new(
             config,
@@ -3179,6 +3301,9 @@ mod windows_finder {
             initial_location.clone(),
             local_utc_offset_secs(),
         );
+        if let Some(req) = picker_request {
+            model.picker = Some(PickerState::from_request(req));
+        }
         let mut glass = GlassProfile::default();
         if let Some((appearance, os_dark)) = load_global_dock_glass(&base_dir) {
             model.apply_appearance(appearance, os_dark);
@@ -3215,8 +3340,17 @@ mod windows_finder {
         let (ipc_tx, ipc_rx) = mpsc::channel();
         // Register with Windows' `IShellWindows` right after window creation so cold-start
         // `SHOpenFolderAndSelectItems` callers immediately discover Finder and deliver `SelectItem`.
-        let shell_window = window.register_shell_window(Some(&start_dir), ipc_tx.clone());
-        let _ipc_server = FinderIpcServer::start(ipc_tx, wake);
+        // Modal picker windows skip shell registration and IPC so they never hijack normal Finder.
+        let shell_window = if is_picker {
+            None
+        } else {
+            window.register_shell_window(Some(&start_dir), ipc_tx.clone())
+        };
+        let _ipc_server = if is_picker {
+            None
+        } else {
+            Some(FinderIpcServer::start(ipc_tx, wake))
+        };
         let (fs_tx, fs_rx) = mpsc::channel();
         let (icon_tx, icon_rx) = mpsc::channel();
         let search_gen = Arc::new(AtomicU64::new(0));
@@ -3288,6 +3422,8 @@ mod windows_finder {
             animating: false,
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
+            picker_result_path: cli.picker_result,
+            picker_result_written: false,
         };
         {
             let wake_handle = app.wake;
@@ -3325,6 +3461,16 @@ mod windows_finder {
                     r"C:\Users\Daniel\Downloads\report.pdf"
                 )))
             );
+
+            let picker = CliArgs::parse_from([
+                "--picker-request",
+                r"C:\Temp\req.json",
+                "--picker-result",
+                r"C:\Temp\res.json",
+            ]);
+            assert_eq!(picker.picker_request, Some(PathBuf::from(r"C:\Temp\req.json")));
+            assert_eq!(picker.picker_result, Some(PathBuf::from(r"C:\Temp\res.json")));
+            assert_eq!(picker.target, None);
 
             let split_select =
                 CliArgs::parse_from(["/select,", r"C:\Users\Daniel\My Docs\notes.txt"]);
