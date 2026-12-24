@@ -331,6 +331,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
 
 ### Fixed
+- **Closing a tab while its page opens another no longer ends Sonari:** WebView2 is handed the new page and the one that asked for it, and it fell over when the second had just closed. Sonari now checks that both are there; if not, the new tab goes to its address by itself.
 - **Sonari's Downloads page follows a file as it comes.** It stood still until something else drew the window again, and then jumped to the end.
 - **Sonari goes on when the graphics card's driver is updated or starts again:** it takes the new device and draws its window again, with the pages as they were. It used to open a plainer window and load every tab again, and there a page could stay over the new tabs, which seemed not to open. Mako's own app windows recover the same way.
 - **Typing in Sonari's address field with the mouse lying still over the list no longer chooses the line under it:** Return opens what was typed. The mouse chooses only once it is really moved, and typing takes the choice back. The same goes for AutoFill's list, the Favorites, Downloads and site popovers, and all of Mako's menus.

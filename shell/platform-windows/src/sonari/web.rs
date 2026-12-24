@@ -222,12 +222,21 @@ pub(super) struct Popup {
     pub(super) user: bool,
     /// Asked for by the middle button on a link: a tab behind this one.
     pub(super) middle: bool,
+    /// The page that asks. Its tab may close before the new one is made.
+    asker: Option<ICoreWebView2>,
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
 }
 
 /// How long after the middle button comes up a page's new window is that click's.
 const MIDDLE_LASTS: Duration = Duration::from_millis(1000);
+
+/// Where a new page goes by itself when the page that asked for it closed first: only to the web, as
+/// nobody checks any more what a page may open.
+fn goes_alone(url: &str) -> &str {
+    let web = |scheme: &str| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme));
+    if web("https://") || web("http://") { url } else { "about:blank" }
+}
 
 /// How a page starts.
 enum Start {
@@ -2193,10 +2202,15 @@ impl Web {
                 }
                 Start::Popup(popup) => {
                     self.give(giver, view, &popup.url);
-                    let _ = popup.args.SetNewWindow(view);
+                    // The engine compares the profiles of the two pages. A closed one has none, and
+                    // the engine reads it all the same: all of Sonari would end there.
+                    let both = profile_of(view).is_some() && popup.asker.as_ref().and_then(profile_of).is_some();
+                    if both {
+                        let _ = popup.args.SetNewWindow(view);
+                    }
                     let _ = popup.args.SetHandled(true);
                     let _ = popup.deferral.Complete();
-                    Ok(())
+                    if both { Ok(()) } else { view.Navigate(&HSTRING::from(goes_alone(&popup.url))) }
                 }
                 Start::Post(post) => self
                     .send(view, &post)
@@ -2761,7 +2775,7 @@ impl Web {
                     };
                     let url = read(|out| args.Uri(out));
                     let user = read_bool(|out| args.IsUserInitiated(out));
-                    let from = sender.map(|v| read(|out| v.Source(out))).unwrap_or_default();
+                    let from = sender.as_ref().map(|v| read(|out| v.Source(out))).unwrap_or_default();
                     // An ad in a window of its own opens on a click meant for something else.
                     if way.owner().kept_out.borrow().stops_window(&url, &from) {
                         let _ = args.SetHandled(true);
@@ -2784,6 +2798,7 @@ impl Web {
                             url,
                             user,
                             middle: way.owner().middle.get().is_some_and(|at| at.elapsed() < MIDDLE_LASTS),
+                            asker: sender,
                             args,
                             deferral,
                         }));
@@ -4524,6 +4539,16 @@ pub(super) fn engine_version() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_left_alone_goes_only_to_the_web() {
+        for web in ["https://a.com/x?y=1#z", "http://a.com/", "HTTPS://a.com/"] {
+            assert_eq!(goes_alone(web), web);
+        }
+        for other in ["", "about:blank", "file:///C:/a.html", "edge://settings", "mako://start", "javascript:alert(1)", "data:text/html,a", "httpsé"] {
+            assert_eq!(goes_alone(other), "about:blank");
+        }
+    }
 
     #[test]
     fn a_private_windows_engine_differs_only_where_the_cookies_do() {
