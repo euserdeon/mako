@@ -7,9 +7,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shell_ipc::{
-    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, NotesMessage,
-    SettingsMessage, SpaceMessage, default_activity_pipe_name, default_calendar_pipe_name,
-    default_desktop_pipe_name, default_dock_pipe_name, default_notes_pipe_name, default_pipe_name,
+    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, MediaMessage,
+    NotesMessage, SettingsMessage, SpaceMessage, default_activity_pipe_name,
+    default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name,
+    default_media_pipe_name, default_notes_pipe_name, default_pipe_name,
     default_settings_pipe_name, default_space_pipe_name,
 };
 
@@ -197,6 +198,24 @@ impl ActivityIpcServer {
     pub fn start(tx: Sender<ActivityMessage>, wake: AppWakeHandle) -> Option<Self> {
         let hear = hand_over(tx, move || wake.wake());
         let listener = PipeListener::start(&default_activity_pipe_name(), hear, capture_log)?;
+        Some(Self { _listener: listener })
+    }
+}
+
+/// Listens on `\\.\pipe\mako-media-<user>` for Mako Media.
+pub struct MediaIpcServer {
+    _listener: PipeListener,
+}
+
+impl MediaIpcServer {
+    pub fn start(tx: Sender<MediaMessage>, wake: AppWakeHandle) -> Option<Self> {
+        let hear = move |line: &[u8]| {
+            if let Ok(msg) = MediaMessage::decode(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        };
+        let listener = PipeListener::start(&default_media_pipe_name(), hear, capture_log)?;
         Some(Self { _listener: listener })
     }
 }

@@ -463,6 +463,22 @@ impl AppWindowConfig {
             capabilities: WindowCapabilities::STANDARD,
         }
     }
+
+    /// Preset for Mako Media (`MakoMediaWindow`).
+    pub(crate) fn media(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoMediaWindow".to_string(),
+            title: "Mako Media".to_string(),
+            initial_rect: rect,
+            min_size: (640, 400),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: true,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
 }
 
 /// Converts a minimum window size in DIPs into physical pixels at `dpi`.
