@@ -1,0 +1,1547 @@
+//! Native Windows 11 Media Foundation decoder backend (`mfplat.dll` + `mfreadwrite.dll`).
+//!
+//! Provides zero-external-dependency playback for standard Windows media containers and codecs
+//! (`.mp4`, `.m4v`, `.mov`, `.wmv`, `.avi`, `.mp3`, `.m4a`, `.aac`, `.wav`, `.flac`, `.alac`,
+//! `.wma`, `.opus`, and Windows-codec `.mkv`) whenever shared FFmpeg 8.x DLLs are not bundled
+//! alongside `mako-media.exe`.
+//!
+//! Outputs `NV12` video frames directly into [`DecodedVideoFrame`] (consumed by
+//! [`crate::media::VideoPresenter`]) and `f32` interleaved PCM through
+//! [`crate::media::AudioDspPipeline`] into the lock-free [`crate::media::AudioRingProducer`]
+//! feeding [`crate::media::WasapiAudioSink`].
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use media_core::{
+    AudioFormat, AudioTrackInfo, BackendEvent, ColorDescriptor, ColorPrimaries, ColorRange,
+    ColorSpace, ColorTransfer, DecodeLimits, DecoderMode, MediaBackend, MediaError, MediaMetadata,
+    MediaOpenResult, PixelFormat, PlaybackSpeed, SeekGeneration, TrackId, TrackInventory,
+    VideoFrameMeta, VideoTrackInfo,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_Float, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12,
+};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::core::{GUID, Interface, PCWSTR};
+
+use super::ffmpeg::{DecodedVideoFrame, WakeCallback};
+use crate::media::audio_dsp::AudioDspPipeline;
+use crate::media::audio_ring::{AudioClockShared, AudioRingProducer};
+use crate::tracker::to_wide_null;
+
+const MAX_BUFFERED_VIDEO_FRAMES: usize = 8;
+const AUDIO_BACKPRESSURE_POLL: Duration = Duration::from_millis(4);
+const STREAM_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const STREAM_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const STREAM_ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+const STREAM_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
+
+struct ComMtaGuard;
+
+impl ComMtaGuard {
+    fn init() -> Self {
+        // SAFETY: Balanced with `CoUninitialize` in `Drop` on the same worker thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        // SAFETY: Balances `CoInitializeEx` on this worker thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct MfSessionGuard;
+
+impl MfSessionGuard {
+    fn startup() -> Result<Self, MediaError> {
+        // SAFETY: Standard Windows Media Foundation reference-counted initialization.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| {
+            MediaError::OpenFailed {
+                detail: format!("MFStartup failed: {e}"),
+            }
+        })?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MfSessionGuard {
+    fn drop(&mut self) {
+        // SAFETY: Balances `MFStartup`.
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+#[derive(Default)]
+struct PendingCommands {
+    seek: Option<(i64, SeekGeneration)>,
+    step_forward: u32,
+    pending_audio_output: Option<Option<(AudioRingProducer, AudioFormat)>>,
+}
+
+struct MfControl {
+    stop: AtomicBool,
+    playing: AtomicBool,
+    generation: AtomicU64,
+    speed_bits: AtomicU64,
+    drift_bits: AtomicU64,
+    has_audio_output: AtomicBool,
+    audio_clock: Mutex<Option<Arc<AudioClockShared>>>,
+    pending: Mutex<PendingCommands>,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+    events: Mutex<VecDeque<BackendEvent>>,
+    video_frames: Mutex<VecDeque<DecodedVideoFrame>>,
+    event_waker: Option<WakeCallback>,
+}
+
+impl MfControl {
+    fn new(
+        generation: SeekGeneration,
+        speed: PlaybackSpeed,
+        drift_ratio: f64,
+        event_waker: Option<WakeCallback>,
+    ) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            playing: AtomicBool::new(false),
+            generation: AtomicU64::new(generation.as_u64()),
+            speed_bits: AtomicU64::new((speed.as_f32() as f64).to_bits()),
+            drift_bits: AtomicU64::new(drift_ratio.to_bits()),
+            has_audio_output: AtomicBool::new(false),
+            audio_clock: Mutex::new(None),
+            pending: Mutex::new(PendingCommands::default()),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            events: Mutex::new(VecDeque::new()),
+            video_frames: Mutex::new(VecDeque::new()),
+            event_waker,
+        }
+    }
+
+    fn current_generation(&self) -> SeekGeneration {
+        SeekGeneration::new(self.generation.load(Ordering::Acquire))
+    }
+
+    fn speed(&self) -> PlaybackSpeed {
+        PlaybackSpeed::new(f64::from_bits(self.speed_bits.load(Ordering::Acquire)) as f32)
+    }
+
+    fn drift_ratio(&self) -> f64 {
+        f64::from_bits(self.drift_bits.load(Ordering::Acquire))
+    }
+
+    fn wake(&self) {
+        let _guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.wake_cv.notify_all();
+    }
+
+    fn push_event(&self, event: BackendEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(event);
+        if let Some(waker) = &self.event_waker {
+            waker();
+        }
+    }
+
+    fn push_video_frame(&self, frame: DecodedVideoFrame) {
+        let mut q = self
+            .video_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if q.len() >= MAX_BUFFERED_VIDEO_FRAMES * 2 {
+            q.pop_front();
+        }
+        q.push_back(frame);
+        drop(q);
+        if let Some(waker) = &self.event_waker {
+            waker();
+        }
+    }
+
+    fn clear_video_frames(&self) {
+        self.video_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn video_queue_len(&self) -> usize {
+        self.video_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+struct ActiveMfSession {
+    control: Arc<MfControl>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ActiveMfSession {
+    fn shutdown(&mut self) {
+        self.control.stop.store(true, Ordering::Release);
+        self.control.wake();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Native Windows 11 Media Foundation implementation of [`MediaBackend`].
+pub struct MediaFoundationBackend {
+    event_waker: Option<WakeCallback>,
+    staged_events: VecDeque<BackendEvent>,
+    staged_audio_output: Option<(AudioRingProducer, AudioFormat)>,
+    speed: PlaybackSpeed,
+    drift_ratio: f64,
+    active_generation: SeekGeneration,
+    active: Option<ActiveMfSession>,
+}
+
+impl Default for MediaFoundationBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaFoundationBackend {
+    pub fn new() -> Self {
+        Self {
+            event_waker: None,
+            staged_events: VecDeque::new(),
+            staged_audio_output: None,
+            speed: PlaybackSpeed::NORMAL,
+            drift_ratio: 1.0,
+            active_generation: SeekGeneration::INITIAL,
+            active: None,
+        }
+    }
+
+    pub fn with_event_waker(mut self, waker: WakeCallback) -> Self {
+        self.event_waker = Some(waker);
+        self
+    }
+
+    pub fn set_audio_producer(&mut self, producer: AudioRingProducer, format: AudioFormat) {
+        if let Some(active) = &self.active {
+            let clock = Arc::clone(producer.shared());
+            *active
+                .control
+                .audio_clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(clock);
+            active
+                .control
+                .has_audio_output
+                .store(true, Ordering::Release);
+            {
+                let mut pending = active
+                    .control
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                pending.pending_audio_output = Some(Some((producer, format)));
+            }
+            active.control.wake();
+        } else {
+            self.staged_audio_output = Some((producer, format));
+        }
+    }
+
+    pub fn clear_audio_producer(&mut self) {
+        self.staged_audio_output = None;
+        if let Some(active) = &self.active {
+            active
+                .control
+                .has_audio_output
+                .store(false, Ordering::Release);
+            *active
+                .control
+                .audio_clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            {
+                let mut pending = active
+                    .control
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                pending.pending_audio_output = Some(None);
+            }
+            active.control.wake();
+        }
+    }
+
+    pub fn set_drift_ratio(&mut self, relative_ratio: f64) {
+        let ratio = if relative_ratio.is_finite() {
+            relative_ratio.clamp(0.95, 1.05)
+        } else {
+            1.0
+        };
+        self.drift_ratio = ratio;
+        if let Some(active) = &self.active {
+            active
+                .control
+                .drift_bits
+                .store(ratio.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn peek_video_frame_meta(&self) -> Option<VideoFrameMeta> {
+        self.active.as_ref().and_then(|active| {
+            active
+                .control
+                .video_frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .front()
+                .map(|f| f.meta)
+        })
+    }
+
+    pub fn pop_video_frame(&mut self) -> Option<DecodedVideoFrame> {
+        let frame = self.active.as_ref().and_then(|active| {
+            active
+                .control
+                .video_frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        });
+        if frame.is_some()
+            && let Some(active) = &self.active
+        {
+            active.control.wake();
+        }
+        frame
+    }
+
+    fn stop_active(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            active.shutdown();
+            let mut evs = active
+                .control
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            evs.clear();
+        }
+    }
+}
+
+impl Drop for MediaFoundationBackend {
+    fn drop(&mut self) {
+        self.stop_active();
+    }
+}
+
+impl MediaBackend for MediaFoundationBackend {
+    fn open(&mut self, path: &Path, generation: SeekGeneration, limits: &DecodeLimits) {
+        self.stop_active();
+        self.active_generation = generation;
+        if !path.is_file() {
+            self.staged_events.push_back(BackendEvent::Error {
+                generation,
+                error: MediaError::NotFound {
+                    path: path.to_string_lossy().into_owned(),
+                },
+            });
+            if let Some(waker) = &self.event_waker {
+                waker();
+            }
+            return;
+        }
+
+        let control = Arc::new(MfControl::new(
+            generation,
+            self.speed,
+            self.drift_ratio,
+            self.event_waker.clone(),
+        ));
+        if let Some((prod, fmt)) = self.staged_audio_output.take() {
+            let clock = Arc::clone(prod.shared());
+            *control
+                .audio_clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(clock);
+            control.has_audio_output.store(true, Ordering::Release);
+            control
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_audio_output = Some(Some((prod, fmt)));
+        }
+
+        let path_owned = path.to_path_buf();
+        let limits_owned = *limits;
+        let ctrl_worker = Arc::clone(&control);
+        let thread = thread::Builder::new()
+            .name("mako-media-mf".into())
+            .spawn(move || {
+                run_mf_worker(path_owned, generation, limits_owned, ctrl_worker);
+            })
+            .ok();
+
+        if thread.is_none() {
+            self.staged_events.push_back(BackendEvent::Error {
+                generation,
+                error: MediaError::OpenFailed {
+                    detail: "failed to spawn Media Foundation worker thread".to_string(),
+                },
+            });
+            if let Some(waker) = &self.event_waker {
+                waker();
+            }
+            return;
+        }
+
+        self.active = Some(ActiveMfSession { control, thread });
+    }
+
+    fn play(&mut self) {
+        if let Some(active) = &self.active {
+            active.control.playing.store(true, Ordering::Release);
+            active.control.wake();
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(active) = &self.active {
+            active.control.playing.store(false, Ordering::Release);
+            active.control.wake();
+        }
+    }
+
+    fn close(&mut self) {
+        self.stop_active();
+    }
+
+    fn seek(&mut self, target_us: i64, generation: SeekGeneration) {
+        self.active_generation = generation;
+        if let Some(active) = &self.active {
+            active
+                .control
+                .generation
+                .store(generation.as_u64(), Ordering::Release);
+            active.control.clear_video_frames();
+            {
+                let mut pending = active
+                    .control
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                pending.seek = Some((target_us, generation));
+                pending.step_forward = 0;
+            }
+            active.control.wake();
+        }
+    }
+
+    fn step_frame(&mut self, forward: bool) {
+        if !forward {
+            return;
+        }
+        if let Some(active) = &self.active {
+            active.control.playing.store(false, Ordering::Release);
+            {
+                let mut pending = active
+                    .control
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                pending.step_forward = pending.step_forward.saturating_add(1);
+            }
+            active.control.wake();
+        }
+    }
+
+    fn set_speed(&mut self, speed: PlaybackSpeed) {
+        self.speed = speed;
+        if let Some(active) = &self.active {
+            active
+                .control
+                .speed_bits
+                .store((speed.as_f32() as f64).to_bits(), Ordering::Release);
+        }
+    }
+
+    fn select_audio_track(&mut self, _track: Option<TrackId>) {}
+
+    fn select_subtitle_track(&mut self, _track: Option<TrackId>) {}
+
+    fn poll_events(&mut self, out: &mut Vec<BackendEvent>) {
+        while let Some(ev) = self.staged_events.pop_front() {
+            out.push(ev);
+        }
+        if let Some(active) = &self.active {
+            let mut q = active
+                .control
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while let Some(ev) = q.pop_front() {
+                out.push(ev);
+            }
+        }
+    }
+}
+
+struct VideoStreamInfo {
+    width: u32,
+    height: u32,
+    stride: i32,
+    sar_num: u32,
+    sar_den: u32,
+    fps_num: u32,
+    fps_den: u32,
+    color: ColorDescriptor,
+}
+
+struct AudioStreamInfo {
+    sample_rate: u32,
+    channels: u16,
+}
+
+fn unpack_u64_pair(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+}
+
+/// Converts Windows Media Foundation color attributes into Mako's [`ColorDescriptor`].
+pub(crate) fn map_mf_color_descriptor(
+    yuv_matrix: Option<u32>,
+    primaries: Option<u32>,
+    transfer: Option<u32>,
+    nominal_range: Option<u32>,
+    width: u32,
+    height: u32,
+) -> ColorDescriptor {
+    let is_hd = width >= 1280 || height >= 720;
+    // MFVideoTransferMatrix: 1 = BT709, 2 = BT601, 4 = BT2020_10, 5 = BT2020_12.
+    let space = match yuv_matrix {
+        Some(1) => ColorSpace::Bt709,
+        Some(2) => ColorSpace::Bt601,
+        Some(4 | 5) => ColorSpace::Bt2020Ncl,
+        _ => {
+            if is_hd {
+                ColorSpace::Bt709
+            } else {
+                ColorSpace::Bt601
+            }
+        }
+    };
+    // MFVideoPrimaries: 2 = BT709, 4 = BT470_2_SysBG (PAL), 5 = SMPTE170M (NTSC), 9 = BT2020.
+    let prim = match primaries {
+        Some(2) => ColorPrimaries::Bt709,
+        Some(4) => ColorPrimaries::Bt601Pal,
+        Some(5) => ColorPrimaries::Bt601Ntsc,
+        Some(9) => ColorPrimaries::Bt2020,
+        _ => {
+            if is_hd {
+                ColorPrimaries::Bt709
+            } else {
+                ColorPrimaries::Bt601Ntsc
+            }
+        }
+    };
+    // MFVideoTransferFunction: 5 = 709, 15 = 2084 (PQ), 16 = HLG.
+    let xfer = match transfer {
+        Some(15) => ColorTransfer::Smpte2084Pq,
+        Some(16) => ColorTransfer::AribStdB67Hlg,
+        _ => ColorTransfer::Bt709,
+    };
+    // MFNominalRange: 1 = 0..255 (Full), 2 = 16..235 (Limited).
+    let range = match nominal_range {
+        Some(1) => ColorRange::Full,
+        _ => ColorRange::Limited,
+    };
+    ColorDescriptor {
+        space,
+        primaries: prim,
+        transfer: xfer,
+        range,
+        bit_depth: 8,
+        hdr_metadata: None,
+    }
+}
+
+fn read_video_info(mt: &IMFMediaType) -> Option<VideoStreamInfo> {
+    // SAFETY: Standard Media Foundation read-only attribute queries on a valid `IMFMediaType`.
+    let packed_size = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
+    let (width, height) = unpack_u64_pair(packed_size);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .ok()
+        .map(|raw| raw as i32)
+        .filter(|&s| s != 0)
+        .unwrap_or(width as i32);
+    let (fps_num, fps_den) = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE) }
+        .ok()
+        .map(unpack_u64_pair)
+        .filter(|&(n, d)| n > 0 && d > 0)
+        .unwrap_or((30, 1));
+    let (sar_num, sar_den) = unsafe { mt.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) }
+        .ok()
+        .map(unpack_u64_pair)
+        .filter(|&(n, d)| n > 0 && d > 0)
+        .unwrap_or((1, 1));
+    let yuv_matrix = unsafe { mt.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+    let primaries = unsafe { mt.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+    let transfer = unsafe { mt.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok();
+    let nominal_range = unsafe { mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+    let color = map_mf_color_descriptor(
+        yuv_matrix,
+        primaries,
+        transfer,
+        nominal_range,
+        width,
+        height,
+    );
+    Some(VideoStreamInfo {
+        width,
+        height,
+        stride,
+        sar_num,
+        sar_den,
+        fps_num,
+        fps_den,
+        color,
+    })
+}
+
+fn configure_video_stream(reader: &IMFSourceReader) -> Option<VideoStreamInfo> {
+    // Probe whether a video stream exists.
+    // SAFETY: Queries native media type of the first video stream.
+    let _native = unsafe { reader.GetNativeMediaType(STREAM_VIDEO, 0) }.ok()?;
+    // SAFETY: Selects the first video stream and requests NV12 output.
+    unsafe {
+        let _ = reader.SetStreamSelection(STREAM_VIDEO, true);
+        let target = MFCreateMediaType().ok()?;
+        target.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+        target.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok()?;
+        reader
+            .SetCurrentMediaType(STREAM_VIDEO, None, &target)
+            .ok()?;
+        let negotiated = reader.GetCurrentMediaType(STREAM_VIDEO).ok()?;
+        read_video_info(&negotiated)
+    }
+}
+
+fn configure_audio_stream(reader: &IMFSourceReader) -> Option<AudioStreamInfo> {
+    // SAFETY: Queries native media type of the first audio stream and configures IEEE float PCM.
+    let native = unsafe { reader.GetNativeMediaType(STREAM_AUDIO, 0) }.ok()?;
+    let native_rate = unsafe { native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
+        .unwrap_or(48_000)
+        .clamp(8_000, 192_000);
+    let native_channels = unsafe { native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
+        .unwrap_or(2)
+        .clamp(1, 2);
+
+    unsafe {
+        let _ = reader.SetStreamSelection(STREAM_AUDIO, true);
+        let target = MFCreateMediaType().ok()?;
+        target.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+        target.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).ok()?;
+        let _ = target.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+        let _ = target.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, native_channels);
+        let _ = target.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, native_rate);
+        if reader
+            .SetCurrentMediaType(STREAM_AUDIO, None, &target)
+            .is_err()
+        {
+            // Fallback: let MF choose its preferred float channel count & sample rate.
+            let loose = MFCreateMediaType().ok()?;
+            loose.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+            loose.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).ok()?;
+            reader
+                .SetCurrentMediaType(STREAM_AUDIO, None, &loose)
+                .ok()?;
+        }
+        let negotiated = reader.GetCurrentMediaType(STREAM_AUDIO).ok()?;
+        let sample_rate = unsafe_get_u32(&negotiated, &MF_MT_AUDIO_SAMPLES_PER_SECOND)
+            .unwrap_or(native_rate)
+            .clamp(8_000, 192_000);
+        let channels = unsafe_get_u32(&negotiated, &MF_MT_AUDIO_NUM_CHANNELS)
+            .unwrap_or(native_channels)
+            .clamp(1, 8) as u16;
+        Some(AudioStreamInfo {
+            sample_rate,
+            channels,
+        })
+    }
+}
+
+fn unsafe_get_u32(mt: &IMFMediaType, key: &GUID) -> Option<u32> {
+    // SAFETY: Standard read-only attribute query on a live `IMFMediaType`.
+    unsafe { mt.GetUINT32(key) }.ok()
+}
+
+fn query_duration_us(reader: &IMFSourceReader) -> Option<i64> {
+    // SAFETY: Queries `MF_PD_DURATION` (100-ns ticks) from the source presentation descriptor.
+    let pv = unsafe { reader.GetPresentationAttribute(STREAM_SOURCE, &MF_PD_DURATION) }.ok()?;
+    let ticks = u64::try_from(&pv)
+        .ok()
+        .or_else(|| i64::try_from(&pv).ok().and_then(|v| u64::try_from(v).ok()))?;
+    if ticks == 0 {
+        None
+    } else {
+        Some((ticks / 10) as i64)
+    }
+}
+
+fn open_source_reader(path: &Path) -> Result<IMFSourceReader, MediaError> {
+    let mut attrs: Option<IMFAttributes> = None;
+    // SAFETY: Allocates an `IMFAttributes` store for configuring the MF source reader.
+    unsafe { MFCreateAttributes(&raw mut attrs, 2) }.map_err(|e| MediaError::OpenFailed {
+        detail: format!("MFCreateAttributes failed: {e}"),
+    })?;
+    let attrs = attrs.ok_or_else(|| MediaError::OpenFailed {
+        detail: "MFCreateAttributes returned null".to_string(),
+    })?;
+    // Enable Media Foundation's built-in video processor so any supported codec outputs NV12.
+    // SAFETY: Sets a standard UINT32 attribute on `attrs`.
+    let _ = unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) };
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the `MFCreateSourceReaderFromURL` call.
+    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(&attrs)) }
+        .map_err(|e| MediaError::OpenFailed {
+            detail: format!("Media Foundation could not open `{}`: {e}", path.display()),
+        })?;
+    // Deselect all streams initially so only the first video & audio streams are decoded.
+    // SAFETY: Standard stream selection call on a newly created `IMFSourceReader`.
+    let _ = unsafe { reader.SetStreamSelection(STREAM_ALL, false) };
+    Ok(reader)
+}
+
+fn extract_nv12_frame(
+    sample: &IMFSample,
+    info: &VideoStreamInfo,
+    pts_us: i64,
+    duration_us: Option<i64>,
+    generation: SeekGeneration,
+) -> Option<DecodedVideoFrame> {
+    // SAFETY: Converts sample buffers into a single contiguous `IMFMediaBuffer`.
+    let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
+    let width = info.width;
+    let height = info.height;
+    let half_h = height.div_ceil(2);
+
+    // Prefer `IMF2DBuffer::Lock2D` to obtain the exact surface pitch.
+    if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+        let mut scanline0: *mut u8 = std::ptr::null_mut();
+        let mut pitch: i32 = 0;
+        // SAFETY: Locks the 2D NV12 buffer; unlocked unconditionally before returning.
+        if unsafe { buf2d.Lock2D(&raw mut scanline0, &raw mut pitch) }.is_ok() {
+            let result = if !scanline0.is_null() && pitch != 0 {
+                let row_bytes = width as usize;
+                let out_stride = row_bytes;
+                let y_bytes = out_stride * height as usize;
+                let uv_bytes = out_stride * half_h as usize;
+                let mut out = vec![0u8; y_bytes + uv_bytes];
+                let abs_pitch = pitch.unsigned_abs() as usize;
+                if abs_pitch >= row_bytes {
+                    if pitch > 0 {
+                        let total_rows = height as usize + half_h as usize;
+                        // SAFETY: Locked NV12 surface has `height` Y rows followed by `half_h` UV rows.
+                        let src = unsafe {
+                            std::slice::from_raw_parts(scanline0, abs_pitch * total_rows)
+                        };
+                        for r in 0..height as usize {
+                            let s = r * abs_pitch;
+                            let d = r * out_stride;
+                            out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                        }
+                        let src_uv = height as usize * abs_pitch;
+                        for r in 0..half_h as usize {
+                            let s = src_uv + r * abs_pitch;
+                            let d = y_bytes + r * out_stride;
+                            out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                        }
+                    } else {
+                        // Bottom-up stride (rare for NV12, handled safely).
+                        for r in 0..height as usize {
+                            // SAFETY: Negative pitch walks backward from `scanline0`.
+                            let row_ptr =
+                                unsafe { scanline0.offset(-(r as isize * abs_pitch as isize)) };
+                            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
+                            let d = r * out_stride;
+                            out[d..d + row_bytes].copy_from_slice(src_row);
+                        }
+                        for r in 0..half_h as usize {
+                            let row_idx = height as usize + r;
+                            // SAFETY: Continues into UV rows using negative pitch.
+                            let row_ptr = unsafe {
+                                scanline0.offset(-(row_idx as isize * abs_pitch as isize))
+                            };
+                            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
+                            let d = y_bytes + r * out_stride;
+                            out[d..d + row_bytes].copy_from_slice(src_row);
+                        }
+                    }
+                    Some(DecodedVideoFrame::from_nv12(
+                        VideoFrameMeta {
+                            pts_us,
+                            duration_us,
+                            width,
+                            height,
+                            format: PixelFormat::Nv12,
+                            color: info.color,
+                            generation,
+                        },
+                        out,
+                        out_stride as u32,
+                        y_bytes,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // SAFETY: Balances `Lock2D`.
+            let _ = unsafe { buf2d.Unlock2D() };
+            if result.is_some() {
+                return result;
+            }
+        }
+    }
+
+    // Fallback: linear `IMFMediaBuffer::Lock`.
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len: u32 = 0;
+    // SAFETY: Locks buffer memory; unlocked immediately after copying.
+    unsafe { buffer.Lock(&raw mut ptr, None, Some(&raw mut cur_len)) }.ok()?;
+    let result = if !ptr.is_null() && cur_len > 0 {
+        let src_stride = info.stride.unsigned_abs().max(width) as usize;
+        let needed = src_stride.saturating_mul(height as usize + half_h as usize);
+        if (cur_len as usize) >= needed {
+            // SAFETY: `ptr` points to `cur_len` valid readable bytes while locked.
+            let raw = unsafe { std::slice::from_raw_parts(ptr, needed) };
+            let y_bytes = src_stride * height as usize;
+            Some(DecodedVideoFrame::from_nv12(
+                VideoFrameMeta {
+                    pts_us,
+                    duration_us,
+                    width,
+                    height,
+                    format: PixelFormat::Nv12,
+                    color: info.color,
+                    generation,
+                },
+                raw.to_vec(),
+                src_stride as u32,
+                y_bytes,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: Balances `buffer.Lock`.
+    let _ = unsafe { buffer.Unlock() };
+    result
+}
+
+fn extract_audio_f32_into(
+    sample: &IMFSample,
+    out: &mut Vec<f32>,
+    src_channels: u16,
+    dst_channels: u16,
+) {
+    out.clear();
+    // SAFETY: Converts sample into a contiguous buffer for linear read.
+    let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+        return;
+    };
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len: u32 = 0;
+    // SAFETY: Locks buffer for read; unlocked immediately after copying.
+    if unsafe { buffer.Lock(&raw mut ptr, None, Some(&raw mut cur_len)) }.is_err() {
+        return;
+    }
+    if !ptr.is_null() && cur_len >= 4 {
+        // SAFETY: `ptr` points to `cur_len` valid readable bytes while locked.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+        let src_ch = src_channels.max(1) as usize;
+        let dst_ch = dst_channels.max(1) as usize;
+        if src_ch == dst_ch {
+            out.reserve(bytes.len() / 4);
+            for chunk in bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        } else {
+            // Simple downmix / mono-to-stereo conversion when stream channel count differs.
+            let frame_bytes = src_ch * 4;
+            let frames = bytes.len() / frame_bytes;
+            out.reserve(frames * dst_ch);
+            for frame in bytes.chunks_exact(frame_bytes) {
+                let mut ch_vals = [0.0f32; 8];
+                for (i, c) in frame.chunks_exact(4).take(8).enumerate() {
+                    ch_vals[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+                match dst_ch {
+                    1 => {
+                        let sum: f32 = ch_vals[..src_ch.min(8)].iter().sum();
+                        out.push(sum / src_ch.min(8) as f32);
+                    }
+                    2 => {
+                        if src_ch == 1 {
+                            out.push(ch_vals[0]);
+                            out.push(ch_vals[0]);
+                        } else {
+                            out.push(ch_vals[0]);
+                            out.push(ch_vals[1]);
+                        }
+                    }
+                    _ => {
+                        for i in 0..dst_ch {
+                            out.push(ch_vals[i.min(src_ch.min(8) - 1)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: Balances `buffer.Lock`.
+    let _ = unsafe { buffer.Unlock() };
+}
+
+fn push_audio_with_backpressure(
+    producer: &mut AudioRingProducer,
+    samples: &[f32],
+    pts_us: i64,
+    channels: usize,
+    sample_rate: u32,
+    control: &MfControl,
+    generation: SeekGeneration,
+) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let ch = channels.max(1);
+    let total_frames = samples.len() / ch;
+    let total_dur_us = (total_frames as i64) * 1_000_000 / sample_rate.max(1) as i64;
+    let end_pts_us = pts_us.saturating_add(total_dur_us);
+    let mut offset_frames = 0usize;
+    while offset_frames < total_frames {
+        if control.stop.load(Ordering::Acquire) || control.current_generation() != generation {
+            return false;
+        }
+        let slice = &samples[offset_frames * ch..total_frames * ch];
+        let pushed_frames = producer.push_interleaved(slice, end_pts_us);
+        if pushed_frames > 0 {
+            offset_frames += pushed_frames;
+        } else {
+            // Wait briefly for WASAPI to drain samples without spinning.
+            let guard = control
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = control.wake_cv.wait_timeout(guard, AUDIO_BACKPRESSURE_POLL);
+        }
+    }
+    true
+}
+
+fn run_mf_worker(
+    path: std::path::PathBuf,
+    initial_gen: SeekGeneration,
+    limits: DecodeLimits,
+    control: Arc<MfControl>,
+) {
+    let _com = ComMtaGuard::init();
+    let _mf = match MfSessionGuard::startup() {
+        Ok(g) => g,
+        Err(error) => {
+            control.push_event(BackendEvent::Error {
+                generation: initial_gen,
+                error,
+            });
+            return;
+        }
+    };
+
+    let reader = match open_source_reader(&path) {
+        Ok(r) => r,
+        Err(error) => {
+            control.push_event(BackendEvent::Error {
+                generation: initial_gen,
+                error,
+            });
+            return;
+        }
+    };
+
+    let mut video_info = configure_video_stream(&reader);
+    if let Some(vi) = &video_info
+        && !limits.accepts_dimensions(vi.width, vi.height)
+    {
+        control.push_event(BackendEvent::Error {
+            generation: initial_gen,
+            error: MediaError::StreamLimitExceeded {
+                detail: format!(
+                    "video {}x{} exceeds limit {}x{}",
+                    vi.width, vi.height, limits.max_width, limits.max_height
+                ),
+            },
+        });
+        return;
+    }
+
+    let mut audio_info = configure_audio_stream(&reader);
+    if video_info.is_none() && audio_info.is_none() {
+        control.push_event(BackendEvent::Error {
+            generation: initial_gen,
+            error: MediaError::UnsupportedFormat {
+                detail: format!("no playable video or audio stream in `{}`", path.display()),
+            },
+        });
+        return;
+    }
+
+    let duration_us = query_duration_us(&reader);
+    let mut tracks = TrackInventory::default();
+    if let Some(vi) = &video_info {
+        let fps = (vi.fps_num as f32) / (vi.fps_den.max(1) as f32);
+        tracks.video.push(VideoTrackInfo {
+            id: TrackId(0),
+            codec: "mf".to_string(),
+            width: vi.width,
+            height: vi.height,
+            frame_rate_fps: if fps.is_finite() && fps > 0.0 {
+                Some(fps)
+            } else {
+                None
+            },
+            sar_num: vi.sar_num,
+            sar_den: vi.sar_den,
+            color: vi.color,
+            title: None,
+            is_default: true,
+        });
+    }
+    if let Some(ai) = &audio_info {
+        tracks.audio.push(AudioTrackInfo {
+            id: TrackId(1),
+            codec: "mf".to_string(),
+            language: None,
+            title: None,
+            sample_rate: ai.sample_rate,
+            channels: ai.channels.clamp(1, 2),
+            is_default: true,
+        });
+    }
+
+    let metadata = MediaMetadata {
+        title: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string),
+        duration_us,
+        has_video: video_info.is_some(),
+        has_audio: audio_info.is_some(),
+        ..MediaMetadata::default()
+    };
+
+    let video_color = video_info.as_ref().map(|vi| vi.color);
+
+    control.push_event(BackendEvent::Opened(Box::new(MediaOpenResult {
+        generation: initial_gen,
+        metadata,
+        tracks,
+        decoder_mode: DecoderMode::SoftwareConfigured,
+        video_color,
+    })));
+
+    let mut active_gen = initial_gen;
+    let mut video_eos = video_info.is_none();
+    let mut audio_eos = audio_info.is_none();
+    let mut eos_emitted = false;
+    let mut need_initial_video_frame = video_info.is_some();
+    let mut last_video_pts_us: i64 = 0;
+
+    let mut audio_output: Option<(AudioRingProducer, AudioFormat)> = None;
+    let mut dsp: Option<AudioDspPipeline> = None;
+    let mut pcm_scratch: Vec<f32> = Vec::new();
+    let mut dsp_out: Vec<f32> = Vec::new();
+
+    while !control.stop.load(Ordering::Acquire) {
+        // 1. Drain pending control commands (audio producer swap, seek, step).
+        let (pending_seek, step_forward) = {
+            let mut pending = control
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(swap) = pending.pending_audio_output.take() {
+                audio_output = swap;
+                dsp = audio_output.as_ref().zip(audio_info.as_ref()).and_then(
+                    |((_, out_fmt), ai)| {
+                        AudioDspPipeline::new(ai.sample_rate, out_fmt.sample_rate, out_fmt.channels)
+                            .ok()
+                    },
+                );
+            }
+            let seek = pending.seek.take();
+            let step = if pending.step_forward > 0 {
+                pending.step_forward -= 1;
+                true
+            } else {
+                false
+            };
+            (seek, step)
+        };
+
+        if let Some((target_us, seek_gen)) = pending_seek {
+            active_gen = seek_gen;
+            let clamped_us = match duration_us {
+                Some(dur) if dur > 0 => target_us.clamp(0, dur),
+                _ => target_us.max(0),
+            };
+            let ticks = clamped_us.saturating_mul(10);
+            let pos_var = PROPVARIANT::from(ticks);
+            // SAFETY: Seeks `IMFSourceReader` to `pos_var` (100-ns ticks, `GUID_NULL` time format).
+            let seek_res = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_var) };
+            control.clear_video_frames();
+            if let Some((prod, _)) = audio_output.as_mut() {
+                prod.request_flush();
+            }
+            if let Some(pipeline) = dsp.as_mut() {
+                pipeline.reset();
+            }
+            video_eos = video_info.is_none();
+            audio_eos = audio_info.is_none();
+            eos_emitted = false;
+            need_initial_video_frame = video_info.is_some();
+            let _ = &mut last_video_pts_us;
+            last_video_pts_us = clamped_us;
+
+            match seek_res {
+                Ok(()) => {
+                    control.push_event(BackendEvent::SeekCompleted {
+                        generation: seek_gen,
+                        position_us: clamped_us,
+                    });
+                }
+                Err(e) => {
+                    control.push_event(BackendEvent::Error {
+                        generation: seek_gen,
+                        error: MediaError::SeekFailed {
+                            detail: format!("Media Foundation seek failed: {e}"),
+                        },
+                    });
+                }
+            }
+            continue;
+        }
+
+        let is_playing = control.playing.load(Ordering::Acquire);
+        let want_video = !video_eos
+            && (need_initial_video_frame
+                || step_forward
+                || (is_playing && control.video_queue_len() < MAX_BUFFERED_VIDEO_FRAMES));
+        let want_audio = !audio_eos
+            && is_playing
+            && audio_output
+                .as_ref()
+                .is_some_and(|(prod, _)| prod.available_frames() > 512);
+
+        if !want_video && !want_audio {
+            if is_playing && video_eos && audio_eos && !eos_emitted {
+                eos_emitted = true;
+                control.push_event(BackendEvent::EndOfStream {
+                    generation: active_gen,
+                });
+            }
+            let guard = control
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if is_playing && (!video_eos || !audio_eos) {
+                let _ = control.wake_cv.wait_timeout(guard, AUDIO_BACKPRESSURE_POLL);
+            } else {
+                // 0% CPU while paused or at EOS until woken by Play/Seek/Step/Stop.
+                drop(control.wake_cv.wait(guard));
+            }
+            continue;
+        }
+
+        // 2. Decode one video frame if needed.
+        if want_video {
+            let mut flags = 0u32;
+            let mut timestamp_100ns = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            // SAFETY: Reads next decoded NV12 video sample from the first video stream.
+            let hr = unsafe {
+                reader.ReadSample(
+                    STREAM_VIDEO,
+                    0,
+                    None,
+                    Some(&raw mut flags),
+                    Some(&raw mut timestamp_100ns),
+                    Some(&raw mut sample_opt),
+                )
+            };
+            if let Err(e) = hr {
+                control.push_event(BackendEvent::Error {
+                    generation: active_gen,
+                    error: MediaError::DecodeFailed {
+                        detail: format!("Media Foundation video decode failed: {e}"),
+                    },
+                });
+                video_eos = true;
+            } else {
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
+                    && let Ok(mt) = unsafe { reader.GetCurrentMediaType(STREAM_VIDEO) }
+                    && let Some(updated) = read_video_info(&mt)
+                {
+                    video_info = Some(updated);
+                }
+                if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                    video_eos = true;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                    video_eos = true;
+                    need_initial_video_frame = false;
+                } else if let Some(sample) = sample_opt
+                    && let Some(vi) = &video_info
+                {
+                    let pts_us = (timestamp_100ns / 10).max(0);
+                    let dur_us = unsafe { sample.GetSampleDuration() }
+                        .ok()
+                        .map(|d| (d / 10).max(0));
+                    if let Some(frame) = extract_nv12_frame(&sample, vi, pts_us, dur_us, active_gen)
+                    {
+                        last_video_pts_us = pts_us;
+                        need_initial_video_frame = false;
+                        control.push_video_frame(frame);
+                        if step_forward {
+                            control.push_event(BackendEvent::PositionUpdated {
+                                generation: active_gen,
+                                position_us: pts_us,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Decode one audio sample if playing and ring has room.
+        if want_audio {
+            let mut flags = 0u32;
+            let mut timestamp_100ns = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            // SAFETY: Reads next decoded IEEE float audio sample from the first audio stream.
+            let hr = unsafe {
+                reader.ReadSample(
+                    STREAM_AUDIO,
+                    0,
+                    None,
+                    Some(&raw mut flags),
+                    Some(&raw mut timestamp_100ns),
+                    Some(&raw mut sample_opt),
+                )
+            };
+            if let Err(e) = hr {
+                control.push_event(BackendEvent::Error {
+                    generation: active_gen,
+                    error: MediaError::DecodeFailed {
+                        detail: format!("Media Foundation audio decode failed: {e}"),
+                    },
+                });
+                audio_eos = true;
+            } else {
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
+                    && let Ok(mt) = unsafe { reader.GetCurrentMediaType(STREAM_AUDIO) }
+                {
+                    let sr = unsafe_get_u32(&mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                        .unwrap_or(48_000)
+                        .clamp(8_000, 192_000);
+                    let ch = unsafe_get_u32(&mt, &MF_MT_AUDIO_NUM_CHANNELS)
+                        .unwrap_or(2)
+                        .clamp(1, 8) as u16;
+                    audio_info = Some(AudioStreamInfo {
+                        sample_rate: sr,
+                        channels: ch,
+                    });
+                    if let Some((_, out_fmt)) = &audio_output {
+                        dsp = AudioDspPipeline::new(sr, out_fmt.sample_rate, out_fmt.channels).ok();
+                    }
+                }
+                if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                    audio_eos = true;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                    audio_eos = true;
+                } else if let Some(sample) = sample_opt
+                    && let Some(ai) = &audio_info
+                    && let Some((prod, out_fmt)) = audio_output.as_mut()
+                {
+                    let pts_us = (timestamp_100ns / 10).max(0);
+                    extract_audio_f32_into(
+                        &sample,
+                        &mut pcm_scratch,
+                        ai.channels,
+                        out_fmt.channels,
+                    );
+                    if !pcm_scratch.is_empty() {
+                        let out_ch = out_fmt.channels as usize;
+                        let out_slice: &[f32] = if let Some(pipeline) = dsp.as_mut() {
+                            let speed = control.speed();
+                            let drift = control.drift_ratio();
+                            pipeline.set_speed(speed);
+                            pipeline.set_drift_ratio(drift);
+                            dsp_out.clear();
+                            if pipeline.process(&pcm_scratch, &mut dsp_out).is_ok() {
+                                &dsp_out
+                            } else {
+                                &pcm_scratch
+                            }
+                        } else {
+                            &pcm_scratch
+                        };
+                        if !push_audio_with_backpressure(
+                            prod,
+                            out_slice,
+                            pts_us,
+                            out_ch,
+                            out_fmt.sample_rate,
+                            &control,
+                            active_gen,
+                        ) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a single downscaled RGBA/BGRA thumbnail at `pts_us` via Windows Media Foundation for
+/// hover scrub previews when FFmpeg DLLs are not bundled.
+pub(crate) fn decode_mf_thumbnail_bgra(
+    path: &Path,
+    pts_us: i64,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !path.is_file() {
+        return None;
+    }
+    let _com = ComMtaGuard::init();
+    let _mf = MfSessionGuard::startup().ok()?;
+    let reader = open_source_reader(path).ok()?;
+    let info = configure_video_stream(&reader)?;
+    let ticks = pts_us.max(0).saturating_mul(10);
+    let pos_var = PROPVARIANT::from(ticks);
+    // SAFETY: Seeks temporary reader to requested thumbnail timestamp.
+    let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_var) };
+
+    let mut flags = 0u32;
+    let mut sample_opt: Option<IMFSample> = None;
+    // SAFETY: Reads one NV12 video frame for thumbnail generation.
+    unsafe {
+        reader.ReadSample(
+            STREAM_VIDEO,
+            0,
+            None,
+            Some(&raw mut flags),
+            None,
+            Some(&raw mut sample_opt),
+        )
+    }
+    .ok()?;
+    let sample = sample_opt?;
+    let frame = extract_nv12_frame(&sample, &info, pts_us, None, SeekGeneration::INITIAL)?;
+    let surface = frame.as_surface()?;
+    let crate::media::video_pipeline::VideoFrameSurface::SoftwarePlanes {
+        plane0,
+        stride0,
+        plane1: Some(plane1),
+        stride1,
+        width,
+        height,
+        ..
+    } = surface
+    else {
+        return None;
+    };
+    let (tw, th) = media_core::fit_thumbnail_dimensions(width, height, max_w, max_h);
+    let mut bgra = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for y in 0..th {
+        let sy = ((y as u64 * height as u64) / th.max(1) as u64)
+            .min(height.saturating_sub(1) as u64) as usize;
+        let uv_row = (sy / 2) * stride1 as usize;
+        let y_row = sy * stride0 as usize;
+        for x in 0..tw {
+            let sx = ((x as u64 * width as u64) / tw.max(1) as u64)
+                .min(width.saturating_sub(1) as u64) as usize;
+            let luma = plane0.get(y_row + sx).copied().unwrap_or(16) as f32;
+            let uv_idx = uv_row + (sx & !1);
+            let cb = plane1.get(uv_idx).copied().unwrap_or(128) as f32 - 128.0;
+            let cr = plane1.get(uv_idx + 1).copied().unwrap_or(128) as f32 - 128.0;
+            let y_norm = (luma - 16.0).max(0.0) * 1.164_383_6;
+            let r = (y_norm + 1.792_741_1 * cr).clamp(0.0, 255.0) as u8;
+            let g = (y_norm - 0.213_248_6 * cb - 0.532_909_3 * cr).clamp(0.0, 255.0) as u8;
+            let b = (y_norm + 2.112_401_8 * cb).clamp(0.0, 255.0) as u8;
+            let dst = ((y * tw + x) * 4) as usize;
+            bgra[dst] = b;
+            bgra[dst + 1] = g;
+            bgra[dst + 2] = r;
+            bgra[dst + 3] = 255;
+        }
+    }
+    Some((tw, th, bgra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mf_color_mapping_selects_bt601_bt709_bt2020_and_range() {
+        let sd = map_mf_color_descriptor(None, None, None, None, 640, 480);
+        assert_eq!(sd.space, ColorSpace::Bt601);
+        assert_eq!(sd.range, ColorRange::Limited);
+
+        let hd = map_mf_color_descriptor(None, None, None, None, 1920, 1080);
+        assert_eq!(hd.space, ColorSpace::Bt709);
+        assert_eq!(hd.primaries, ColorPrimaries::Bt709);
+
+        let hdr = map_mf_color_descriptor(Some(4), Some(9), Some(15), Some(1), 3840, 2160);
+        assert_eq!(hdr.space, ColorSpace::Bt2020Ncl);
+        assert_eq!(hdr.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(hdr.transfer, ColorTransfer::Smpte2084Pq);
+        assert_eq!(hdr.range, ColorRange::Full);
+    }
+
+    #[test]
+    fn mf_backend_starts_idle_and_reports_missing_file() {
+        let mut backend = MediaFoundationBackend::new();
+        let missing =
+            std::env::temp_dir().join(format!("mako-mf-missing-{}.mp4", std::process::id()));
+        backend.open(&missing, SeekGeneration::new(1), &DecodeLimits::default());
+        let mut events = Vec::new();
+        backend.poll_events(&mut events);
+        assert!(matches!(
+            events.first(),
+            Some(BackendEvent::Error {
+                error: MediaError::NotFound { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mf_backend_opens_and_decodes_real_wav_audio_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("mako-mf-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("tone.wav");
+
+        // Build a valid 0.2 s 48 kHz stereo 16-bit PCM WAV file in pure Rust.
+        let sample_rate = 48_000u32;
+        let channels = 2u16;
+        let num_frames = 9_600usize;
+        let data_bytes = (num_frames * channels as usize * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_frames {
+            let phase = (i as f32 * 440.0 * std::f32::consts::TAU) / sample_rate as f32;
+            let sample = (phase.sin() * 12_000.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).expect("write temp wav");
+
+        let fmt = AudioFormat {
+            sample_rate,
+            channels,
+        };
+        let (prod, mut cons, _shared) =
+            crate::media::audio_ring_channel(fmt, crate::media::DEFAULT_RING_CAPACITY_MS);
+        let mut backend = MediaFoundationBackend::new();
+        backend.set_audio_producer(prod, fmt);
+        backend.open(&wav_path, SeekGeneration::new(1), &DecodeLimits::default());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut opened = false;
+        let mut eos = false;
+        let mut decoded_frames = 0usize;
+        let mut drain_buf = vec![0.0f32; 2048];
+        while std::time::Instant::now() < deadline && !eos {
+            let mut evs = Vec::new();
+            backend.poll_events(&mut evs);
+            for ev in evs {
+                match ev {
+                    BackendEvent::Opened(res) => {
+                        assert!(res.metadata.has_audio);
+                        assert!(!res.metadata.has_video);
+                        opened = true;
+                        backend.play();
+                    }
+                    BackendEvent::EndOfStream { .. } => {
+                        eos = true;
+                    }
+                    BackendEvent::Error { error, .. } => {
+                        panic!("unexpected MF error: {error:?}");
+                    }
+                    _ => {}
+                }
+            }
+            let read_frames = cons.read_into_interleaved(&mut drain_buf);
+            decoded_frames += read_frames;
+            if read_frames == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        backend.close();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(opened, "Media Foundation backend must emit Opened for WAV");
+        assert!(
+            decoded_frames > 1_000,
+            "expected decoded PCM frames from WAV, got {decoded_frames}"
+        );
+        assert!(eos, "Media Foundation backend must emit EndOfStream");
+    }
+}
