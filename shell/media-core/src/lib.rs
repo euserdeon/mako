@@ -3,11 +3,16 @@
 //!
 //! Zero OS, zero windowing, zero GPU, and zero native decoder dependencies.
 
+pub mod clock;
 pub mod error;
 pub mod metadata;
 pub mod playback;
 pub mod playlist;
 
+pub use clock::{
+    ClockSnapshot, FrameDecision, FrameScheduler, MasterClock, SchedulerConfig, SyncSource,
+    SyncTelemetry,
+};
 pub use error::MediaError;
 pub use metadata::{CHAPTER_REWIND_THRESHOLD_US, Chapter, MediaId, MediaMetadata};
 pub use playback::{
