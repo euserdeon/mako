@@ -3,12 +3,14 @@
 //! - [`audio_dsp`]: Drift resampling (`rubato`) and pitch-preserving speed (`wsola`).
 //! - [`audio_ring`]: Lock-free SPSC audio ring buffer and [`media_core::MasterClock`] bridge.
 //! - [`audio_sink`]: Event-driven WASAPI output sink with live default-device hot-swap.
+//! - [`backend`]: Decoder backends (FFmpeg 8.x + `D3D11VA` zero-copy with software fallback).
 //! - [`shader`]: HLSL compilation (`video_present.hlsl`) and YUV/P010/HDR constant-buffer math.
 //! - [`video_pipeline`]: D3D11 flip-model video presenter with zero-copy D3D11VA and software upload.
 
 pub mod audio_dsp;
 pub mod audio_ring;
 pub mod audio_sink;
+pub mod backend;
 pub mod shader;
 pub mod video_pipeline;
 
