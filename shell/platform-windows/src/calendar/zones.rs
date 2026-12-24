@@ -19,6 +19,12 @@ const MINUTE_MS: u64 = 60_000;
 
 static ZONES: LazyLock<HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION>> = LazyLock::new(load_zones);
 
+/// Reads the zones on a thread of its own, which takes some tens of milliseconds: before a window
+/// that shows other cities' time is drawn.
+pub(super) fn read_ahead() {
+    let _ = std::thread::Builder::new().name("time-zones".into()).spawn(|| LazyLock::force(&ZONES).len());
+}
+
 /// Every zone the system has, by key name.
 fn load_zones() -> HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION> {
     let mut zones = HashMap::new();

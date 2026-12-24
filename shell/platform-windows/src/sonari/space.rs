@@ -51,6 +51,11 @@ impl Space {
         Self { dir, tx, rx, wake, busy: false }
     }
 
+    /// The window is another one now.
+    pub(super) fn wakes(&mut self, wake: AppWakeHandle) {
+        self.wake = wake;
+    }
+
     /// The picture kept from last time, if any.
     pub(super) fn kept(&self) -> Option<Picture> {
         let raw = std::fs::read_to_string(self.dir.join("space.json")).ok()?;

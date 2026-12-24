@@ -117,7 +117,8 @@ pub(super) fn geometry(text: &mut TextEngine, t: &SonariStrings, page: RectF, s:
     let step = (28.0 * s).round();
     let next = RectF::new(done.x - 6.0 * s - step, bar.y + (height - step) * 0.5, step, step);
     let previous = RectF::new(next.x - step, next.y, step, step);
-    let count_w = (96.0 * s).round();
+    let none = text.measure_width(t.find_none, FontFace::Regular, size) + 8.0 * s;
+    let count_w = (96.0 * s).max(none).round();
     let count = RectF::new(previous.x - 6.0 * s - count_w, bar.y, count_w, height);
     let field_x = bar.x + pad + 24.0 * s;
     let field = RectF::new(field_x, bar.y + 5.0 * s, (count.x - 4.0 * s - field_x).max(40.0 * s), height - 10.0 * s);
@@ -143,11 +144,6 @@ pub(super) fn draw(
     palette: &ThemeTokens,
     s: f32,
 ) {
-    let dark = palette.dark;
-    let radius = (geom.bar.height * 0.5).round();
-    super::glass::panel_shadow(canvas, geom.bar, radius, dark, s);
-    canvas.fill_rounded_rect(geom.bar, radius, super::glass::popover_fill(dark));
-    canvas.stroke_rounded_rect_specular(geom.bar, radius, palette.panel_rim, palette.panel_rim_low);
     let size = (Typography::BODY * s).round();
     let ink = palette.primary;
     // The magnifier.
@@ -174,7 +170,7 @@ pub(super) fn draw(
         let pill = RectF::new(geom.done.x - 4.0 * s, geom.done.y + 8.0 * s, geom.done.width + 8.0 * s, geom.done.height - 16.0 * s);
         canvas.fill_rounded_rect(pill, (7.0 * s).round(), with_alpha(ink, 0.10));
     }
-    text.draw_text_centered(canvas, t.find_done, geom.done, FontFace::Semibold, size, palette.blue);
+    text.draw_text_centered(canvas, t.find_done, geom.done, FontFace::Semibold, size, palette.primary);
 }
 
 #[cfg(test)]

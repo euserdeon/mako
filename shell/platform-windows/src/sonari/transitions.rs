@@ -21,6 +21,16 @@ const GLIDE: SpringSpec = SpringSpec {
     vel_eps: 4.0,
 };
 
+/// `spring` heads for `target`; without `animate` it is there at once, unless it is on its way
+/// there already.
+pub(super) fn head_for(spring: &mut DampedSpring, target: f32, animate: bool) {
+    if animate || (spring.is_moving() && spring.target == target) {
+        spring.set_target(target);
+    } else {
+        spring.snap(target);
+    }
+}
+
 /// How far open each sliding part is (0 closed, 1 open).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Slide {
@@ -58,18 +68,15 @@ impl Transitions {
         }
     }
 
-    /// Heads for `to`, or goes there at once when `animate` is false.
+    /// Heads for `to`, or goes there at once when `animate` is false. What is on its way there
+    /// goes on in either case: a layout done for something else does not cut it short.
     pub(super) fn aim(&mut self, to: Slide, animate: bool) {
         for (spring, target) in [
             (&mut self.sidebar, to.sidebar),
             (&mut self.strip, to.strip),
             (&mut self.favorites, to.favorites),
         ] {
-            if animate {
-                spring.set_target(target);
-            } else {
-                spring.snap(target);
-            }
+            head_for(spring, target, animate);
         }
     }
 
@@ -80,13 +87,8 @@ impl Transitions {
             let start = if animate { 0.0 } else { width };
             (DampedSpring::new(x, GLIDE), DampedSpring::new(start, GLIDE))
         });
-        if animate {
-            left.set_target(x);
-            wide.set_target(width);
-        } else {
-            left.snap(x);
-            wide.snap(width);
-        }
+        head_for(left, x, animate);
+        head_for(wide, width, animate);
         (left.value, wide.value.max(0.0))
     }
 
@@ -96,9 +98,28 @@ impl Transitions {
         self.tabs.get(&id).map(|(x, w)| (x.value, w.value.max(0.0)))
     }
 
+    /// Puts tab `id` at `x` now, its target unchanged: a tab let go glides home from where the
+    /// pointer left it.
+    pub(super) fn place(&mut self, id: u64, x: f32) {
+        if let Some((left, _)) = self.tabs.get_mut(&id) {
+            left.value = x;
+            left.velocity = 0.0;
+        }
+    }
+
     /// Forgets tabs that are gone.
     pub(super) fn keep_tabs(&mut self, ids: &[u64]) {
         self.tabs.retain(|id, _| ids.contains(id));
+    }
+
+    /// Whether the parts that change where the page is (the sidebar, the bars) are sliding.
+    pub(super) fn sliding(&self) -> bool {
+        self.sidebar.is_moving() || self.strip.is_moving() || self.favorites.is_moving()
+    }
+
+    /// Whether the sidebar is sliding: what is at the toolbar's start moves with it.
+    pub(super) fn sidebar_sliding(&self) -> bool {
+        self.sidebar.is_moving()
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -144,6 +165,28 @@ mod tests {
         assert!(!t.moving(), "settled");
         assert!((24..120).contains(&frames), "quick: {frames} frames");
         assert_eq!(t.slide(), OPEN);
+    }
+
+    #[test]
+    fn a_layout_in_passing_does_not_cut_a_slide_short() {
+        let mut t = Transitions::default();
+        t.aim(OPEN, true);
+        t.step(1.0 / 120.0, MotionPreference::Full);
+        let under_way = t.slide();
+        assert!(under_way.strip > 0.0 && under_way.strip < 1.0);
+        // Something else had the window laid out again: what slides goes on from where it is.
+        t.aim(OPEN, false);
+        assert_eq!(t.slide(), under_way);
+        assert!(t.moving());
+        // Somewhere else, it is there at once.
+        t.aim(Slide::default(), false);
+        assert!(!t.moving());
+        assert_eq!(t.slide(), Slide::default());
+        // And so is a tab of the drops.
+        t.tab(1, 10.0, 200.0, false);
+        t.tab(1, 50.0, 200.0, true);
+        assert_eq!(t.tab(1, 50.0, 200.0, false).0, 10.0, "still on its way");
+        assert_eq!(t.tab(1, 90.0, 200.0, false).0, 90.0);
     }
 
     #[test]

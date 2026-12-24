@@ -9,10 +9,13 @@
 //!   `DIBSection` + `BitBlt` fallback
 //! - Coalesced hardware-VSync animation pacer (`DwmVsyncPacer`) and thread-safe wake handle
 
+pub(crate) mod hosted;
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mako_chrome::{
     ChromeHitTarget, ChromeLayout, ResizeEdge, TrafficLightKind, TrafficLightMetrics,
@@ -56,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
@@ -67,10 +70,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::app_kit::input::whole_character;
-use crate::comp_backdrop::HostBackdrop;
+use crate::comp_backdrop::{HostBackdrop, says_gone};
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
 use crate::gdi_dib::DibSurface;
+use crate::gpu::Gone;
 use crate::ole_drag::OleInitGuard;
 use crate::tracker::to_wide_null;
 use crate::window::DwmVsyncPacer;
@@ -211,6 +215,14 @@ pub const WM_APP_WINDOW_WAKE: u32 = 0x8000 + 24;
 const WM_APP_WINDOW_VSYNC: u32 = 0x8000 + 25;
 const WM_APP_FOCUS_RESTORE: u32 = 0x8000 + 26;
 const SMOKE_TIMER_ID: usize = 2;
+/// The driver took the graphics device away.
+const WM_APP_DEVICE_GONE: u32 = 0x8000 + 0x6E;
+const RENEW_TIMER_ID: usize = 3;
+/// A driver being updated leaves no device to be had for some seconds: another is asked for this
+/// often.
+const RENEW_EVERY: Duration = Duration::from_millis(500);
+/// After so long without one the window is left to do without.
+const LONGEST_WITHOUT: Duration = Duration::from_secs(60);
 
 /// A window button drawn by one of Mako's own apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,6 +672,40 @@ impl AppWakeHandle {
     }
 }
 
+/// The device a window with glass is drawn with, as it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Device {
+    There,
+    /// The driver took it away, and another took its place just now: nothing drawn before is left.
+    Anew,
+    /// It is gone, and there is no other yet. The window is painted again when there may be.
+    Awaited,
+    /// It is gone, and none came for too long.
+    Missing,
+}
+
+/// How a window waits for a device.
+#[derive(Clone, Copy, Debug)]
+struct Awaiting {
+    since: Instant,
+    /// When one was asked for last.
+    asked: Option<Instant>,
+}
+
+impl Awaiting {
+    /// What to do about it at `now`: ask (`None`), or what there is to say meanwhile.
+    fn answer(self, now: Instant) -> Option<Device> {
+        // A bit early is on time: the timer's own steps are 16 ms.
+        let soon = self.asked.is_some_and(|asked| now.duration_since(asked) + Duration::from_millis(20) < RENEW_EVERY);
+        soon.then(|| self.without(now))
+    }
+
+    /// What there is to say while there is none.
+    fn without(self, now: Instant) -> Device {
+        if now.duration_since(self.since) >= LONGEST_WITHOUT { Device::Missing } else { Device::Awaited }
+    }
+}
+
 /// Standardized native borderless Win32 window host for Mako desktop applications.
 pub struct MakoAppWindow {
     hwnd: HWND,
@@ -670,6 +716,11 @@ pub struct MakoAppWindow {
     dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
     dcomp_ctx: Option<Arc<DCompContext>>,
+    /// Hears of the driver taking the device of the glass away.
+    gone: Option<Gone>,
+    awaiting: Option<Awaiting>,
+    /// How many devices took the place of the first.
+    renewals: u32,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
     tracking_leave: bool,
@@ -684,6 +735,10 @@ pub struct MakoAppWindow {
     before_full_screen: Option<BeforeFullScreen>,
     /// Hears of what is dragged over it, when it takes drops.
     drops: Option<crate::window_drop::DropTarget>,
+    /// One of several on this thread (`hosted.rs`): its end is not the thread's.
+    hosted: bool,
+    /// Asked to close, when `hosted`: it goes as soon as its loop is between two messages.
+    leaving: Cell<bool>,
     _ole: Option<OleInitGuard>,
 }
 
@@ -813,6 +868,9 @@ impl MakoAppWindow {
             resizable: config.capabilities.resizable,
             dib: None,
             host_backdrop,
+            gone: None,
+            awaiting: None,
+            renewals: 0,
             dcomp_ctx,
             vsync_pacer,
             anim_active: false,
@@ -824,8 +882,11 @@ impl MakoAppWindow {
             corners,
             before_full_screen: None,
             drops: None,
+            hosted: false,
+            leaving: Cell::new(false),
             _ole: ole,
         };
+        win.hear_of_device();
         win.set_dark_mode(config.dark_mode);
         if config.accept_drops {
             win.drops = crate::window_drop::DropTarget::register(hwnd);
@@ -862,6 +923,57 @@ impl MakoAppWindow {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+
+    /// Has the window told when its glass loses the device it is drawn with.
+    fn hear_of_device(&mut self) {
+        let ctx = self.dcomp_ctx.as_ref().filter(|_| self.host_backdrop.is_some());
+        self.gone = ctx.and_then(|ctx| ctx.gpu().tell_when_gone(self.hwnd, WM_APP_DEVICE_GONE));
+    }
+
+    /// Sees to it that the glass is drawn with a device that works. The driver takes them all away
+    /// when it is updated or starts again; the window, and what others show in it, live on.
+    fn keep_device(&mut self) -> Device {
+        let Some(backdrop) = &mut self.host_backdrop else {
+            return Device::There;
+        };
+        let now = Instant::now();
+        let mut awaiting = match self.awaiting {
+            Some(awaiting) => awaiting,
+            None if self.dcomp_ctx.as_ref().is_none_or(|ctx| ctx.gpu().works()) => return Device::There,
+            None => Awaiting { since: now, asked: None },
+        };
+        if let Some(answer) = awaiting.answer(now) {
+            return answer;
+        }
+        awaiting.asked = Some(now);
+        self.awaiting = Some(awaiting);
+        let made = DCompContext::new().filter(|ctx| {
+            ctx.gpu().works() && ctx.dxgi_device().and_then(|dxgi| backdrop.renew(&dxgi)).is_ok()
+        });
+        let made = made.map(Arc::new);
+        let Some(ctx) = made else {
+            let answer = awaiting.without(now);
+            // After too long it is asked for only as the window is used.
+            if answer == Device::Awaited {
+                // SAFETY: A timer of this thread's own window.
+                let _ = unsafe { SetTimer(Some(self.hwnd), RENEW_TIMER_ID, RENEW_EVERY.as_millis() as u32, None) };
+            }
+            return answer;
+        };
+        self.dcomp_ctx = Some(ctx);
+        self.awaiting = None;
+        self.renewals += 1;
+        self.hear_of_device();
+        crate::shell_diag(&format!("window: another graphics device after {} ms", now.duration_since(awaiting.since).as_millis()));
+        Device::Anew
+    }
+
+    /// How many times the glass was given another device: whatever was drawn on the layers over the
+    /// window before the last is gone. Gives it one now, if it is time to.
+    pub(crate) fn renewals(&mut self) -> u32 {
+        self.keep_device();
+        self.renewals
     }
 
     pub(crate) fn ensure_dcomp_ctx(&mut self) -> Option<Arc<DCompContext>> {
@@ -985,6 +1097,16 @@ impl MakoAppWindow {
         self.host_backdrop.as_ref()?.add_top_layer().ok()
     }
 
+    /// A layer for a sheet over the window, above everything it shows now.
+    pub(crate) fn sheet_layer(&self) -> Option<crate::comp_backdrop::SheetLayer> {
+        self.host_backdrop.as_ref()?.add_sheet_layer().ok()
+    }
+
+    /// A layer for a welcome screen over the window, under `over`.
+    pub(crate) fn welcome_layer(&self, over: Option<&crate::comp_backdrop::TopLayer>) -> Option<crate::comp_backdrop::WelcomeLayer> {
+        self.host_backdrop.as_ref()?.add_welcome_layer(over).ok()
+    }
+
     /// Gives this window the keyboard back from a child that holds it (a web page).
     pub(crate) fn take_keyboard_focus(&self) {
         // SAFETY: Focuses this thread's own window.
@@ -1020,6 +1142,14 @@ impl MakoAppWindow {
 
     pub fn monitor_rect(&self) -> ScreenRect {
         display_rect(self.hwnd).unwrap_or_else(|| primary_monitor_metrics().screen_rect)
+    }
+
+    /// Puts the window at `rect`, as big as that.
+    pub(crate) fn move_to(&self, rect: ScreenRect) {
+        // SAFETY: Moves this thread's own window.
+        let _ = unsafe {
+            SetWindowPos(self.hwnd, None, rect.x, rect.y, rect.width, rect.height, SWP_NOZORDER | SWP_NOACTIVATE)
+        };
     }
 
     pub fn client_to_screen(&self, local_x: f32, local_y: f32) -> (i32, i32) {
@@ -1173,6 +1303,12 @@ impl MakoAppWindow {
     }
 
     pub fn request_close(&self) {
+        if self.hosted {
+            self.leaving.set(true);
+            // SAFETY: Has the loop come round, to see it.
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+            return;
+        }
         // SAFETY: Posts quit message to end the blocking `GetMessageW` loop cleanly.
         unsafe { PostQuitMessage(0) };
     }
@@ -1203,14 +1339,8 @@ impl MakoAppWindow {
             return Ok(());
         }
         self.update_window_corners();
-        if let Some(ref mut hb) = self.host_backdrop {
-            let rect = ScreenRect::new(0, 0, width as i32, height as i32);
-            return hb
-                .present_overlay_solid_mask(rect, pixels, dirty_rects)
-                .map_err(|e| PortError::OsError {
-                    op: "HostBackdrop::present",
-                    message: e.to_string(),
-                });
+        if self.host_backdrop.is_some() {
+            return self.present_on_glass(ScreenRect::new(0, 0, width as i32, height as i32), pixels, dirty_rects);
         }
         let needs_alloc = match self.dib {
             Some(ref d) => d.width() != width || d.height() != height,
@@ -1238,6 +1368,29 @@ impl MakoAppWindow {
         }
         // SAFETY: Releases DC acquired from `GetDC`.
         let _ = unsafe { ReleaseDC(Some(self.hwnd), hdc) };
+        Ok(())
+    }
+
+    /// Presents over the glass, whose device may be lost at any time. While there is none to be had
+    /// nothing is shown, and that is no failure: all of it is painted again once there is.
+    fn present_on_glass(&mut self, rect: ScreenRect, pixels: &[u32], dirty_rects: &[ScreenRect]) -> Result<(), PortError> {
+        // The second time only for a device lost while it was drawn with.
+        for again in [false, true] {
+            if self.keep_device() == Device::Awaited {
+                return Ok(());
+            }
+            let Some(backdrop) = &mut self.host_backdrop else {
+                break;
+            };
+            let Err(error) = backdrop.present_overlay_solid_mask(rect, pixels, dirty_rects) else {
+                return Ok(());
+            };
+            if again || !says_gone(&error) && self.dcomp_ctx.as_ref().is_some_and(|ctx| ctx.gpu().works()) {
+                return Err(PortError::OsError { op: "HostBackdrop::present", message: error.to_string() });
+            }
+            // One whose device says nothing of it is let go of too.
+            self.awaiting.get_or_insert(Awaiting { since: Instant::now(), asked: None });
+        }
         Ok(())
     }
 
@@ -1295,6 +1448,7 @@ impl Drop for MakoAppWindow {
     fn drop(&mut self) {
         self.set_animating(false);
         self.drops = None;
+        self.gone = None;
         // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
         self.host_backdrop = None;
         self.dcomp_ctx = None;
@@ -1412,6 +1566,7 @@ unsafe extern "system" fn app_wnd_proc(
 ) -> LRESULT {
     // Keep attached Golden Gate shadow synchronized with this window (no-op if none attached).
     crate::settings_shadow::observe(hwnd, msg, wparam.0);
+    crate::sonari::glass_layer::observe(hwnd, msg);
     // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
     // In full screen it keeps to its whole display. Read from its style, not its state, which is
     // borrowed while it is put there.
@@ -1896,6 +2051,16 @@ unsafe extern "system" fn app_wnd_proc(
                 ctx.handler
                     .on_event(ctx.window, AppWindowEvent::SmokeTimeout);
             }
+            if wparam.0 == RENEW_TIMER_ID {
+                // SAFETY: This window's own timer.
+                let _ = unsafe { KillTimer(Some(hwnd), RENEW_TIMER_ID) };
+                ctx.handler.on_event(ctx.window, AppWindowEvent::PaintRequested);
+            }
+            LRESULT(0)
+        }
+        // What the window showed went with the device: all of it is drawn again.
+        WM_APP_DEVICE_GONE => {
+            ctx.handler.on_event(ctx.window, AppWindowEvent::PaintRequested);
             LRESULT(0)
         }
         WM_APP_FOCUS_RESTORE => {
@@ -1917,6 +2082,10 @@ unsafe extern "system" fn app_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if ctx.window.hosted {
+                ctx.window.leaving.set(true);
+                return LRESULT(0);
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -2255,6 +2424,49 @@ mod theme_tests {
             unsafe { GetCapture() }.is_invalid(),
             "closing a window during a press must not leave the hidden HWND capturing the mouse"
         );
+    }
+
+    #[test]
+    fn a_window_whose_device_is_gone_is_drawn_with_another_and_stays() {
+        let cfg = AppWindowConfig::settings(ScreenRect::new(0, 0, 680, 420), false, true);
+        let mut window = MakoAppWindow::create_hidden(&cfg).expect("create hidden unified host");
+        if !window.has_glass_backdrop() {
+            return;
+        }
+        let (width, height, _) = window.client_size_and_dpi();
+        let frame = vec![0xFF_E9EAED; width as usize * height as usize];
+        let patch = ScreenRect::new(24, 25, 12, 12);
+        window.present_rects(width, height, &frame, &[patch]).unwrap();
+        assert_eq!(window.renewals(), 0, "one that works is kept");
+        let page = window.content_visual().expect("a visual over the window");
+        let hwnd = window.hwnd;
+
+        window.awaiting = Some(Awaiting { since: Instant::now(), asked: None });
+        window.present_rects(width, height, &frame, &[patch]).unwrap();
+        assert_eq!(window.renewals(), 1);
+        assert!(window.awaiting.is_none() && window.gone.is_some());
+        assert_eq!(window.hwnd, hwnd);
+        assert!(page.Parent().is_ok(), "what others show in the window is where it was");
+        window.present_rects(width, height, &frame, &[patch]).unwrap();
+        assert_eq!(window.renewals(), 1, "only once");
+    }
+
+    #[test]
+    fn a_device_is_asked_for_now_and_then_and_not_for_ever() {
+        let since = Instant::now();
+        let at = |ms: u64| since + Duration::from_millis(ms);
+        let first = Awaiting { since, asked: None };
+        assert_eq!(first.answer(since), None, "at once");
+        let asked = Awaiting { since, asked: Some(since) };
+        assert_eq!(asked.answer(at(100)), Some(Device::Awaited), "not with every frame");
+        assert_eq!(asked.answer(at(490)), None, "the timer rings a bit early");
+        assert_eq!(asked.answer(at(59_000)), None);
+        assert_eq!(asked.without(at(59_000)), Device::Awaited);
+        // Too long: said to be missing, and still asked for when the window is used again.
+        assert_eq!(asked.answer(since + LONGEST_WITHOUT), None);
+        assert_eq!(asked.without(since + LONGEST_WITHOUT), Device::Missing);
+        let late = Awaiting { since, asked: Some(since + LONGEST_WITHOUT) };
+        assert_eq!(late.answer(since + LONGEST_WITHOUT + Duration::from_millis(100)), Some(Device::Missing));
     }
 
     #[test]

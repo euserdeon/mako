@@ -1662,6 +1662,7 @@ pub(super) fn run_glass_panel<'a>(
                 menu_backdrop,
                 &[],
                 None,
+                false,
             );
             let left = left_from_menu(picked, Front::now());
             unsafe {

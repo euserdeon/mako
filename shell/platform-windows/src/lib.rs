@@ -84,6 +84,7 @@ mod foreign_window;
 mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;
+mod glass_plate;
 #[cfg(windows)]
 mod glyph_fallback;
 #[cfg(windows)]
@@ -122,6 +123,8 @@ mod msg_wait;
 pub mod ole_drag;
 #[cfg(windows)]
 mod panel_glyphs;
+#[cfg(windows)]
+mod pointer_rest;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]

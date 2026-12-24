@@ -58,7 +58,7 @@ impl SonariApp {
     /// Tells every store page that an extension came or went.
     pub(super) fn store_event(&self, event: &str, info: Value) {
         let message = json!({"sonari": "store", "event": event, "info": info}).to_string();
-        for tab in self.tabs.all().iter().filter(|t| t.url.starts_with("https://chromewebstore.google.com/")) {
+        for tab in self.tabs.everything().filter(|t| t.url.starts_with("https://chromewebstore.google.com/")) {
             self.web.post_json(tab.id, &message);
         }
     }

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Sonari",
+  "version": "1.0",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "declarative_net_request": {
+    "rule_resources": [
+      {"id": "list", "enabled": true, "path": "rules.json"},
+      {"id": "sites", "enabled": true, "path": "sites.json"}
+    ]
+  },
+  "web_accessible_resources": [
+    {"resources": ["stand-ins/*"], "matches": ["<all_urls>"], "use_dynamic_url": true}
+  ]
+}

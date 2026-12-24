@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW,
+    RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
@@ -688,9 +688,285 @@ pub fn handle_default_apps_cli(args: &[String]) -> Option<Result<(), String>> {
     Some(apply_taskmgr_default_direct(cmd.enabled, &backup_path))
 }
 
+/// Registered application name under `HKCU\Software\RegisteredApplications` for Sonari.
+pub const SONARI_APP_NAME: &str = "Sonari";
+/// `ms-settings:` deep link that opens Windows 11 Default Apps directly on Sonari's page.
+pub const SONARI_DEFAULT_APPS_URI: &str = "ms-settings:defaultapps?registeredAppUser=Sonari";
+const SONARI_CAPABILITIES_PATH: &str = r"Software\Clients\StartMenuInternet\Sonari\Capabilities";
+const SONARI_CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\Sonari";
+const SONARI_PROGRAM_KEY: &str = r"Software\Classes\Applications\mako-sonari.exe";
+const SONARI_AUMID: &str = "Mako.Sonari";
+const SONARI_HTML_PROGID: &str = "SonariHTML";
+const SONARI_URL_PROGID: &str = "SonariURL";
+
+const SONARI_URL_ASSOCIATIONS: &[(&str, &str)] = &[
+    ("http", SONARI_URL_PROGID),
+    ("https", SONARI_URL_PROGID),
+];
+
+const SONARI_FILE_ASSOCIATIONS: &[(&str, &str)] = &[
+    (".htm", SONARI_HTML_PROGID),
+    (".html", SONARI_HTML_PROGID),
+    (".shtml", SONARI_HTML_PROGID),
+    (".xht", SONARI_HTML_PROGID),
+    (".xhtml", SONARI_HTML_PROGID),
+    (".svg", SONARI_HTML_PROGID),
+    (".webp", SONARI_HTML_PROGID),
+    (".pdf", SONARI_HTML_PROGID),
+];
+
+/// Formats the shell open command used for Sonari URL/HTML handlers.
+pub fn sonari_open_command(exe: &Path) -> String {
+    format!("\"{}\" \"%1\"", exe.display())
+}
+
+/// Formats the `DefaultIcon` / `ApplicationIcon` value pointing at resource icon 0 of `exe`.
+pub fn sonari_icon_ref(exe: &Path) -> String {
+    format!("{},0", exe.display())
+}
+
+fn set_hkcu_str(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+    let subkey_w = to_wide_null(subkey);
+    let mut raw = HKEY::default();
+    // SAFETY: Creates or opens a per-user `HKCU` subkey with `KEY_SET_VALUE`.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &raw mut raw,
+            None,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("RegCreateKeyExW({subkey}) failed: {e}"))?;
+    let key = OwnedRegKey(raw);
+    match name {
+        Some(n) => {
+            let name_w = to_wide_null(n);
+            write_reg_sz(key.0, PCWSTR(name_w.as_ptr()), value)
+        }
+        None => write_reg_sz(key.0, PCWSTR::null(), value),
+    }
+}
+
+/// Registers `exe` (`mako-sonari.exe`) per-user under `HKCU` as a Windows web browser
+/// (`StartMenuInternet`, `RegisteredApplications`, `SonariHTML`/`SonariURL` ProgIDs, and
+/// `Applications\mako-sonari.exe`) so it appears in Windows Settings -> Default apps with a
+/// one-click "Set default" button. Requires no administrator privileges.
+pub fn register_sonari_browser(exe: &Path) -> Result<(), String> {
+    register_sonari_under("", exe)?;
+    notify_shell_associations_changed();
+    Ok(())
+}
+
+/// Takes back what [`register_sonari_browser`] wrote, when it was for this `exe`: another Sonari's
+/// registration stays. Windows then asks which browser to use, if Sonari was the one.
+pub fn unregister_sonari_browser(exe: &Path) {
+    if unregister_sonari_under("", exe) {
+        notify_shell_associations_changed();
+    }
+}
+
+/// Whether there was a registration of this `exe` below `root`, now gone.
+fn unregister_sonari_under(root: &str, exe: &Path) -> bool {
+    let command = format!(r"{root}Software\Classes\{SONARI_HTML_PROGID}\shell\open\command");
+    if !hkcu_str(&command, None).is_some_and(|found| found.eq_ignore_ascii_case(&sonari_open_command(exe))) {
+        return false;
+    }
+    let keys = [
+        format!(r"Software\Classes\{SONARI_HTML_PROGID}"),
+        format!(r"Software\Classes\{SONARI_URL_PROGID}"),
+        SONARI_PROGRAM_KEY.to_string(),
+        SONARI_CLIENT_KEY.to_string(),
+    ];
+    for key in keys {
+        let key = to_wide_null(&format!("{root}{key}"));
+        // SAFETY: Deletes a key only Sonari writes, with what is below it.
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+    }
+    let list = to_wide_null(&format!(r"{root}Software\RegisteredApplications"));
+    let name = to_wide_null(SONARI_APP_NAME);
+    // SAFETY: Deletes Sonari's own line of the list.
+    let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(list.as_ptr()), PCWSTR(name.as_ptr())) };
+    true
+}
+
+/// Where Sonari's installer says what it installed, for Windows' list of apps.
+const SONARI_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MakoSonari";
+
+/// Has Windows' list of apps say `version` of the installed Sonari, when that is `exe`: one that
+/// updated itself is not the one its installer wrote there.
+pub fn refresh_sonari_entry(exe: &Path, version: &str) {
+    refresh_entry(SONARI_ENTRY, exe, version);
+}
+
+fn refresh_entry(entry: &str, exe: &Path, version: &str) {
+    let folder = hkcu_str(entry, Some("InstallLocation"));
+    let here = folder.is_some_and(|folder| {
+        exe.parent().is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(folder.trim_end_matches('\\')))
+    });
+    if here && hkcu_str(entry, Some("DisplayVersion")).as_deref() != Some(version) {
+        let _ = set_hkcu_str(entry, Some("DisplayVersion"), version);
+    }
+}
+
+/// A text below `HKCU`, `None` when there is none.
+fn hkcu_str(subkey: &str, name: Option<&str>) -> Option<String> {
+    let subkey = to_wide_null(subkey);
+    let mut raw = HKEY::default();
+    // SAFETY: Read-only open of a per-user key, closed when dropped.
+    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), None, KEY_QUERY_VALUE, &raw mut raw) }.ok().ok()?;
+    let key = OwnedRegKey(raw);
+    let name = name.map(to_wide_null);
+    read_reg_sz(key.0, name.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr())))
+}
+
+fn register_sonari_under(root: &str, exe: &Path) -> Result<(), String> {
+    let set_hkcu_str = |subkey: &str, name: Option<&str>, value: &str| set_hkcu_str(&format!("{root}{subkey}"), name, value);
+    let open_cmd = sonari_open_command(exe);
+    let launch_cmd = format!("\"{}\"", exe.display());
+    let icon = sonari_icon_ref(exe);
+
+    for (progid, label, is_url) in [
+        (SONARI_HTML_PROGID, "Sonari HTML Document", false),
+        (SONARI_URL_PROGID, "Sonari URL", true),
+    ] {
+        let base = format!(r"Software\Classes\{progid}");
+        set_hkcu_str(&base, None, label)?;
+        set_hkcu_str(&base, Some("AppUserModelId"), SONARI_AUMID)?;
+        if is_url {
+            set_hkcu_str(&base, Some("URL Protocol"), "")?;
+        }
+        set_hkcu_str(&format!(r"{base}\DefaultIcon"), None, &icon)?;
+        set_hkcu_str(&format!(r"{base}\Application"), Some("ApplicationName"), SONARI_APP_NAME)?;
+        set_hkcu_str(
+            &format!(r"{base}\Application"),
+            Some("ApplicationDescription"),
+            "Mako Liquid Glass web browser",
+        )?;
+        set_hkcu_str(&format!(r"{base}\Application"), Some("ApplicationIcon"), &icon)?;
+        set_hkcu_str(&format!(r"{base}\Application"), Some("AppUserModelID"), SONARI_AUMID)?;
+        set_hkcu_str(&format!(r"{base}\shell\open\command"), None, &open_cmd)?;
+    }
+
+    let app_key = SONARI_PROGRAM_KEY;
+    set_hkcu_str(app_key, Some("FriendlyAppName"), SONARI_APP_NAME)?;
+    set_hkcu_str(&format!(r"{app_key}\DefaultIcon"), None, &icon)?;
+    set_hkcu_str(&format!(r"{app_key}\shell\open\command"), None, &open_cmd)?;
+
+    let client = SONARI_CLIENT_KEY;
+    set_hkcu_str(client, None, SONARI_APP_NAME)?;
+    set_hkcu_str(&format!(r"{client}\DefaultIcon"), None, &icon)?;
+    set_hkcu_str(&format!(r"{client}\shell\open\command"), None, &launch_cmd)?;
+
+    set_hkcu_str(SONARI_CAPABILITIES_PATH, Some("ApplicationName"), SONARI_APP_NAME)?;
+    set_hkcu_str(
+        SONARI_CAPABILITIES_PATH,
+        Some("ApplicationDescription"),
+        "Mako Liquid Glass web browser",
+    )?;
+    set_hkcu_str(SONARI_CAPABILITIES_PATH, Some("ApplicationIcon"), &icon)?;
+    set_hkcu_str(
+        &format!(r"{SONARI_CAPABILITIES_PATH}\Startmenu"),
+        Some("StartMenuInternet"),
+        SONARI_APP_NAME,
+    )?;
+
+    let url_key = format!(r"{SONARI_CAPABILITIES_PATH}\URLAssociations");
+    for (scheme, progid) in SONARI_URL_ASSOCIATIONS {
+        set_hkcu_str(&url_key, Some(scheme), progid)?;
+    }
+
+    let file_key = format!(r"{SONARI_CAPABILITIES_PATH}\FileAssociations");
+    for (ext, progid) in SONARI_FILE_ASSOCIATIONS {
+        set_hkcu_str(&file_key, Some(ext), progid)?;
+    }
+
+    set_hkcu_str(
+        r"Software\RegisteredApplications",
+        Some(SONARI_APP_NAME),
+        SONARI_CAPABILITIES_PATH,
+    )?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys of this test's own, gone when it ends.
+    struct TestRoot(String);
+
+    impl TestRoot {
+        fn new(name: &str) -> Self {
+            Self(format!(r"Software\MakoShell-test-{name}-{}\", std::process::id()))
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let key = to_wide_null(self.0.trim_end_matches('\\'));
+            // SAFETY: Deletes the key this test made.
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+        }
+    }
+
+    #[test]
+    fn a_sonari_takes_back_its_own_registration_and_no_other() {
+        let test = TestRoot::new("browser");
+        let root = test.0.as_str();
+        let (mine, other) = (Path::new(r"C:\Sonari\mako-sonari.exe"), Path::new(r"D:\Mako\mako-sonari.exe"));
+        assert!(!unregister_sonari_under(root, mine), "there is none yet");
+        register_sonari_under(root, mine).unwrap();
+        let program = format!(r"{root}{SONARI_PROGRAM_KEY}\shell\open\command");
+        let listed = format!(r"{root}Software\RegisteredApplications");
+        assert_eq!(hkcu_str(&program, None), Some(sonari_open_command(mine)));
+        assert_eq!(hkcu_str(&listed, Some(SONARI_APP_NAME)).as_deref(), Some(SONARI_CAPABILITIES_PATH));
+        assert!(!unregister_sonari_under(root, other), "it is another's");
+        assert!(hkcu_str(&program, None).is_some());
+        assert!(unregister_sonari_under(root, Path::new(r"c:\sonari\MAKO-SONARI.exe")));
+        assert_eq!(hkcu_str(&program, None), None);
+        assert_eq!(hkcu_str(&listed, Some(SONARI_APP_NAME)), None);
+        assert_eq!(hkcu_str(&format!("{root}{SONARI_CLIENT_KEY}"), None), None);
+    }
+
+    #[test]
+    fn the_list_of_apps_hears_of_an_update_of_the_installed_sonari_alone() {
+        let test = TestRoot::new("entry");
+        let entry = format!("{}Entry", test.0);
+        let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\Sonari\mako-sonari.exe");
+        refresh_entry(&entry, exe, "0.2.0");
+        assert_eq!(hkcu_str(&entry, Some("DisplayVersion")), None, "never installed: nothing is made");
+        set_hkcu_str(&entry, Some("InstallLocation"), r"C:\Users\me\AppData\Local\Programs\Sonari\").unwrap();
+        set_hkcu_str(&entry, Some("DisplayVersion"), "0.1.0").unwrap();
+        refresh_entry(&entry, Path::new(r"D:\dist\mako-sonari.exe"), "0.3.0");
+        assert_eq!(hkcu_str(&entry, Some("DisplayVersion")).as_deref(), Some("0.1.0"), "that one is another");
+        refresh_entry(&entry, exe, "0.2.0");
+        assert_eq!(hkcu_str(&entry, Some("DisplayVersion")).as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn formats_sonari_browser_registration_values() {
+        let exe = Path::new(r"C:\Users\Deon\AppData\Local\Programs\Sonari\mako-sonari.exe");
+        assert_eq!(
+            sonari_open_command(exe),
+            r#""C:\Users\Deon\AppData\Local\Programs\Sonari\mako-sonari.exe" "%1""#
+        );
+        assert_eq!(
+            sonari_icon_ref(exe),
+            r"C:\Users\Deon\AppData\Local\Programs\Sonari\mako-sonari.exe,0"
+        );
+        assert!(SONARI_URL_ASSOCIATIONS.iter().any(|(s, _)| *s == "http"));
+        assert!(SONARI_URL_ASSOCIATIONS.iter().any(|(s, _)| *s == "https"));
+        assert!(SONARI_FILE_ASSOCIATIONS.iter().any(|(e, _)| *e == ".html"));
+        assert!(SONARI_DEFAULT_APPS_URI.contains(SONARI_APP_NAME));
+    }
 
     #[test]
     fn formats_and_recognizes_mako_finder_folder_command() {

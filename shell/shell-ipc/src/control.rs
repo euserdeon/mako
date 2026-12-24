@@ -477,8 +477,8 @@ mod tests {
 
     #[test]
     fn each_session_of_a_user_has_a_pipe_of_its_own() {
-        assert_eq!(control_pipe_name_for("Ada L", 3), r"\\.\pipe\mako-control-ada_l-3");
-        assert_ne!(control_pipe_name_for("ada", 1), control_pipe_name_for("ada", 2));
+        assert_eq!(control_pipe_name_for("Deon M", 3), r"\\.\pipe\mako-control-deon_m-3");
+        assert_ne!(control_pipe_name_for("deon", 1), control_pipe_name_for("deon", 2));
         // A name cannot lead the pipe to another computer.
         assert_eq!(
             control_pipe_name_for(r"..\..\host\pipe\x", 1),

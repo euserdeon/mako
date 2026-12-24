@@ -19,6 +19,13 @@ pub(super) enum Pick {
     Folder,
     /// A picture for behind the Start Page.
     StartPicture,
+    /// One for behind the page in front only; a widget's; a folder of them.
+    PagePicture,
+    Photo,
+    Pictures,
+    /// A page of widgets to write, and one to read.
+    SavePage,
+    OpenPage,
 }
 
 /// What the confirmation says an extension may do, one line each.
@@ -82,14 +89,38 @@ impl SonariApp {
         self.web.extensions(ExtensionOp::List);
         let t = self.strings();
         self.elsewhere = extensions::installed_elsewhere();
-        self.about.elsewhere = self
-            .elsewhere
-            .iter()
-            .map(|e| format!("{} ({})", e.manifest.name, browser_name(t, e.browser)))
-            .collect();
+        self.offer_elsewhere();
         if self.private {
             self.about.extension_status = t.ext_private.to_string();
         }
+    }
+
+    /// What the other browsers' extensions show: their icons (read once), what they do, the
+    /// browsers with them, and whether Sonari has each already.
+    fn offer_elsewhere(&mut self) {
+        let t = self.strings();
+        let side = (34.0 * self.scale).round() as u32;
+        let here: Vec<String> = self.engine_extensions.iter().map(|e| e.name.to_lowercase()).collect();
+        let mut rows = Vec::with_capacity(self.elsewhere.len());
+        for found in &self.elsewhere {
+            let key = format!("from:{}", found.dir.display());
+            if !self.ext_icons.contains_key(&key)
+                && let Some(icon) = found.manifest.icon.as_ref().and_then(|path| {
+                    let bytes = std::fs::read(found.dir.join(path)).ok()?;
+                    super::image::decode_bytes(&bytes, side)
+                })
+            {
+                self.ext_icons.insert(key.clone(), icon);
+            }
+            rows.push(super::prefs::OfferRow {
+                name: found.manifest.name.clone(),
+                description: found.manifest.description.clone(),
+                browsers: found.browsers.iter().map(|b| browser_name(t, *b).to_string()).collect(),
+                icon: key,
+                added: here.contains(&found.manifest.name.to_lowercase()),
+            });
+        }
+        self.about.elsewhere = rows;
     }
 
     /// The engine said which extensions it has.
@@ -97,10 +128,12 @@ impl SonariApp {
         // Only what was added here: the engine's own (its PDF viewer, its clipboard) stay out.
         list.retain(|e| extensions::folder_of(&e.id).is_some());
         list.sort_by_key(|e| e.name.to_lowercase());
+        let mut proxied = false;
         self.about.extensions = list
             .iter()
             .map(|e| {
                 let manifest = extensions::folder_of(&e.id).and_then(|f| extensions::read_manifest(&f));
+                proxied |= e.enabled && manifest.as_ref().is_some_and(|m| m.proxies);
                 ExtensionRow {
                     id: e.id.clone(),
                     title: match &manifest {
@@ -109,13 +142,19 @@ impl SonariApp {
                     },
                     description: manifest.as_ref().map(|m| m.description.clone()).unwrap_or_default(),
                     enabled: e.enabled,
+                    can: manifest.as_ref().map(|m| permission_lines(self.strings(), m)).unwrap_or_default(),
                     page: manifest.is_some_and(|m| m.popup.is_some() || m.options.is_some()),
                 }
             })
             .collect();
+        if !self.private {
+            self.web.set_proxied(proxied);
+        }
         let had = !self.engine_extensions.is_empty();
         self.engine_extensions = list;
         self.load_extension_icons();
+        // One added from another browser shows as added there.
+        self.offer_elsewhere();
         if had == self.engine_extensions.is_empty() {
             // The corner's button comes or goes.
             self.relayout();
@@ -160,6 +199,8 @@ impl SonariApp {
         self.about.extension_status = t.ext_working.to_string();
         self.notice = Some((t.ext_working, std::time::Instant::now()));
         self.installer.start(job);
+        // The other offers wait while this one is on its way.
+        self.about.adding = true;
         self.damage.mark(super::Damage::Full);
     }
 
@@ -184,6 +225,7 @@ impl SonariApp {
         let Some(done) = self.installer.take() else {
             return;
         };
+        self.about.adding = false;
         let t = self.strings();
         match done {
             Ok(staged) => {
@@ -201,6 +243,7 @@ impl SonariApp {
                     message: confirmation(t, &staged.manifest),
                 };
                 self.pending_install = Some(staged);
+                self.about.adding = true;
                 self.ask(window, ask);
             }
             Err(failure) => {
@@ -223,6 +266,8 @@ impl SonariApp {
         let Some(staged) = self.pending_install.take() else {
             return;
         };
+        self.about.adding = false;
+        self.damage.mark(super::Damage::Full);
         self.store_answered(add, None);
         if !add {
             extensions::discard(&staged);
@@ -256,10 +301,12 @@ impl SonariApp {
         self.damage.mark(super::Damage::Full);
     }
 
-    /// Opening the Extensions section reads it afresh.
+    /// Opening the Extensions section reads it afresh; the Updates one looks for them.
     pub(super) fn entered_pane(&mut self, pane: Pane) {
-        if pane == Pane::Extensions {
-            self.refresh_extensions();
+        match pane {
+            Pane::Extensions => self.refresh_extensions(),
+            Pane::Updates => self.entered_updates(),
+            _ => {}
         }
     }
 }

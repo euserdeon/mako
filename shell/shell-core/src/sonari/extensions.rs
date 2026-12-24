@@ -18,6 +18,8 @@ pub struct Manifest {
     pub options: Option<String>,
     /// The largest icon's file.
     pub icon: Option<String>,
+    /// It may choose the browser's way out to the network, as a VPN's does.
+    pub proxies: bool,
 }
 
 /// Reads `manifest.json`. `messages` is the `messages.json` of its default language, which names
@@ -62,6 +64,7 @@ pub fn parse_manifest(json: &str, messages: Option<&str>) -> Option<Manifest> {
             .max_by_key(|(size, _)| *size)
             .map(|(_, path)| path)
     });
+    let proxies = permissions.iter().chain(&strings("optional_permissions")).any(|p| p == "proxy");
     let name = said("name");
     (!name.is_empty()).then(|| Manifest {
         name,
@@ -72,6 +75,7 @@ pub fn parse_manifest(json: &str, messages: Option<&str>) -> Option<Manifest> {
         popup: page(action.and_then(|a| a.get("default_popup"))),
         options,
         icon,
+        proxies,
     })
 }
 
@@ -259,9 +263,39 @@ pub fn version_key(folder: &str) -> Vec<u64> {
         .collect()
 }
 
+/// The ids a browser's profile marks as its own parts (Chromium's component locations, 5 and
+/// 10), from its `Preferences` or `Secure Preferences`: they are no extension of the user's.
+pub fn built_in_ids(prefs_json: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(prefs_json.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let Some(settings) = root.pointer("/extensions/settings").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    settings
+        .iter()
+        .filter(|(_, v)| matches!(v.get("location").and_then(Value::as_u64), Some(5 | 10)))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browsers_own_parts_are_told_from_the_users_extensions() {
+        let json = r#"{"extensions":{"settings":{
+            "jmjflgjpcpepeafmmgdpfkogkghcpiha":{"location":10,"was_installed_by_default":true},
+            "ghbmnnjooekpmoecnnnilnnbdlolhkhi":{"location":6,"was_installed_by_default":true},
+            "iikmkjmpaadaobahmlepeloendndfphd":{"location":1},
+            "mhjfbmdgcfjbbpaeojofohoefgiehjai":{"location":5}}}}"#;
+        let mut ids = built_in_ids(json);
+        ids.sort();
+        assert_eq!(ids, ["jmjflgjpcpepeafmmgdpfkogkghcpiha", "mhjfbmdgcfjbbpaeojofohoefgiehjai"]);
+        assert!(built_in_ids("not json").is_empty());
+        assert!(built_in_ids("{}").is_empty());
+    }
 
     #[test]
     fn a_manifest_is_read_with_its_names_in_its_language() {
@@ -293,8 +327,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.permissions, ["cookies"]);
+        assert!(!m.proxies);
         assert_eq!(m.hosts, ["<all_urls>"]);
         assert_eq!(m.popup.as_deref(), Some("p.html"));
+    }
+
+    #[test]
+    fn an_extension_that_may_choose_the_way_out_is_known() {
+        for key in ["permissions", "optional_permissions"] {
+            let json = format!(r#"{{"manifest_version":3,"name":"Vpn","{key}":["storage","proxy"]}}"#);
+            assert!(parse_manifest(&json, None).unwrap().proxies, "{key}");
+        }
     }
 
     #[test]

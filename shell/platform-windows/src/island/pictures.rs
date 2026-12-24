@@ -37,6 +37,11 @@ fn names_format() -> FORMATETC {
     format(w!("FileGroupDescriptorW"), -1, TYMED_HGLOBAL.0)
 }
 
+/// The names a browser gives to what it has no files of.
+pub(crate) fn file_names(data: &IDataObject) -> Vec<String> {
+    names(data).into_iter().map(|(_, name)| name).collect()
+}
+
 /// The names of the files in it, each where it is in the list.
 fn names(data: &IDataObject) -> Vec<(i32, String)> {
     // SAFETY: What is given is read within its size and let go of.
@@ -217,7 +222,7 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let picture = crate::ole_drag::file_data("a cat.png", b"the picture").unwrap();
         assert!(has_pictures(&picture));
-        assert_eq!(names(&picture), [(0, "a cat.png".to_string())]);
+        assert_eq!(file_names(&picture), ["a cat.png"]);
         let saved = saved_in(&folder, &picture);
         assert_eq!(saved, [folder.join("a cat.png")]);
         assert_eq!(fs::read(&saved[0]).unwrap(), b"the picture");

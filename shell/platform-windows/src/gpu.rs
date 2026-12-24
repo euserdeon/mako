@@ -16,17 +16,22 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device4, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{Interface, Result};
 
 use crate::dock_glass::Program;
@@ -179,9 +184,36 @@ impl Gpu {
     }
 
     /// Whether the driver still has it: one that was reset or updated takes its devices along.
-    fn works(&self) -> bool {
+    pub(crate) fn works(&self) -> bool {
         // SAFETY: Plain query of a live device.
         unsafe { self.0.device.GetDeviceRemovedReason() }.is_ok()
+    }
+
+    /// Has window `hwnd` told `msg` once the driver takes the device away, until what it gives is
+    /// dropped: a window that draws nothing would not know, and what it showed is gone.
+    pub(crate) fn tell_when_gone(&self, hwnd: HWND, msg: u32) -> Option<Gone> {
+        let device: ID3D11Device4 = self.0.device.cast().ok()?;
+        let whom = Box::new((hwnd.0 as isize, msg));
+        // SAFETY: An event of our own, closed in `Gone::drop`.
+        let event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let mut gone = Gone { device, cookie: None, wait: None, event, whom };
+        let mut wait = HANDLE::default();
+        // SAFETY: `whom` is on the heap and outlives the wait, which ends in `Gone::drop`; so does
+        // the event outlive both.
+        unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait,
+                event,
+                Some(tell_gone),
+                Some((&raw const *gone.whom).cast()),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+            .ok()?;
+            gone.wait = Some(wait);
+            gone.cookie = Some(gone.device.RegisterDeviceRemovedEvent(event).ok()?);
+        }
+        Some(gone)
     }
 
     pub(crate) fn adapter(&self) -> Result<IDXGIAdapter> {
@@ -190,6 +222,40 @@ impl Gpu {
     }
 }
 
+
+/// Waits for the driver to take a device away ([`Gpu::tell_when_gone`]). Nothing runs meanwhile.
+pub(crate) struct Gone {
+    device: ID3D11Device4,
+    cookie: Option<u32>,
+    wait: Option<HANDLE>,
+    event: HANDLE,
+    /// The window, and what it is told.
+    whom: Box<(isize, u32)>,
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        // SAFETY: What `tell_when_gone` made, each once. Nobody is told after `UnregisterWaitEx`,
+        // which waits for one being told now: that only posts a message.
+        unsafe {
+            if let Some(cookie) = self.cookie {
+                self.device.UnregisterDeviceRemoved(cookie);
+            }
+            if let Some(wait) = self.wait {
+                let _ = UnregisterWaitEx(wait, Some(INVALID_HANDLE_VALUE));
+            }
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+/// The device is gone: its window is told, on a thread of Windows' own.
+unsafe extern "system" fn tell_gone(whom: *mut core::ffi::c_void, _late: u8) {
+    // SAFETY: `Gone::whom`, there for as long as the wait is.
+    let (hwnd, msg) = unsafe { *whom.cast::<(isize, u32)>() };
+    // SAFETY: Posting is for any thread; a window that is gone only refuses it.
+    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0)) };
+}
 
 /// The context, for as long as it is this thread's to draw with.
 pub(crate) struct Turn<'a> {

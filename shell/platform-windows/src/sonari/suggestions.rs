@@ -1,5 +1,6 @@
-//! The list under the Smart Search field while someone types, as Safari shows it: the Top Hit,
-//! the search engine's suggestions, then Bookmarks and History. It is drawn into a layer of its
+//! The list under the Smart Search field while someone types, as Safari shows it: the Top Hit, what
+//! was typed with the engine that would look for it, that engine's suggestions, then Bookmarks and
+//! History. The line that Enter opens is lit from the start. It is drawn into a layer of its
 //! own above the page, and the engine's suggestions are asked for off the window's thread.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -15,12 +16,14 @@ use shell_core::sonari::display_address;
 use shell_core::sonari::library::Library;
 use shell_core::sonari::settings::SearchEngine;
 use shell_core::sonari::suggest::{
-    MOST_SUGGESTIONS, SuggestionKind, parse_engine_suggestions, split_https, suggest,
+    SuggestionKind, parse_engine_suggestions, split_https, suggest,
 };
 use shell_core::{IconBitmap, SonariStrings};
 
+use super::menu_look;
 use super::scene::Scene;
 use crate::app_window::AppWakeHandle;
+use crate::pointer_rest::PointerRest;
 use crate::web::{Answer, get};
 
 /// The engine's suggestions for what was typed, asked for on a thread of their own.
@@ -40,6 +43,11 @@ impl Fetcher {
             wake,
             asked: 0,
         }
+    }
+
+    /// The window is another one now.
+    pub(super) fn wakes(&mut self, wake: AppWakeHandle) {
+        self.wake = wake;
     }
 
     /// Asks `engine` about `words`; any answer to an earlier question is thrown away.
@@ -84,6 +92,7 @@ impl Fetcher {
 /// A line of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Line {
+    pub group: Group,
     pub kind: SuggestionKind,
     pub title: String,
     /// The page to open; for a search, the words.
@@ -94,17 +103,15 @@ pub(super) struct Line {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     TopHit,
+    /// What was typed: to open, or to look for with the engine. It has no heading.
+    Typed,
     Engine,
     Library,
 }
 
-fn group_of(kind: SuggestionKind) -> Group {
-    match kind {
-        SuggestionKind::TopHit => Group::TopHit,
-        SuggestionKind::Search | SuggestionKind::Address => Group::Engine,
-        SuggestionKind::Favorite | SuggestionKind::History => Group::Library,
-    }
-}
+/// The most searches of the engine's, and the most pages of Bookmarks and History.
+const MOST_SEARCHES: usize = 5;
+const MOST_PAGES: usize = 4;
 
 /// The lines for `typed`: Sonari's own (Top Hit, Favorites, History) when `ours`, and the
 /// engine's searches.
@@ -121,9 +128,10 @@ pub(super) fn lines(
     }
     let local = suggest(typed, library, looks_like_address);
     let mut out: Vec<Line> = Vec::new();
-    let push = |out: &mut Vec<Line>, kind, title: &str, target: &str| {
+    let push = |out: &mut Vec<Line>, group, kind, title: &str, target: &str| {
         if !out.iter().any(|l: &Line| l.kind == kind && l.target.eq_ignore_ascii_case(target)) {
             out.push(Line {
+                group,
                 kind,
                 title: title.to_string(),
                 target: target.to_string(),
@@ -132,15 +140,15 @@ pub(super) fn lines(
     };
     if ours {
         for s in local.iter().filter(|s| s.kind == SuggestionKind::TopHit) {
-            push(&mut out, s.kind, &s.title, &s.target);
+            push(&mut out, Group::TopHit, s.kind, &s.title, &s.target);
         }
     }
     for s in local.iter().filter(|s| s.kind == SuggestionKind::Address) {
-        push(&mut out, s.kind, &s.title, &s.target);
+        push(&mut out, Group::Typed, s.kind, &s.title, &s.target);
     }
-    push(&mut out, SuggestionKind::Search, typed, typed);
-    for words in engine.iter().take(5) {
-        push(&mut out, SuggestionKind::Search, words, words);
+    push(&mut out, Group::Typed, SuggestionKind::Search, typed, typed);
+    for words in engine.iter().filter(|w| !w.eq_ignore_ascii_case(typed)).take(MOST_SEARCHES) {
+        push(&mut out, Group::Engine, SuggestionKind::Search, words, words);
     }
     if ours {
         let top = out
@@ -151,13 +159,21 @@ pub(super) fn lines(
             .iter()
             .filter(|s| matches!(s.kind, SuggestionKind::Favorite | SuggestionKind::History))
             .filter(|s| Some(&s.target) != top.as_ref())
-            .take(4)
+            .take(MOST_PAGES)
         {
-            push(&mut out, s.kind, &s.title, &s.target);
+            push(&mut out, Group::Library, s.kind, &s.title, &s.target);
         }
     }
-    out.truncate(MOST_SUGGESTIONS + 4);
     out
+}
+
+/// The line Enter opens before one is chosen: the Top Hit when the field was `completed` with it,
+/// or what was typed.
+pub(super) fn first(lines: &[Line], completed: bool) -> Option<usize> {
+    match lines.first()?.group {
+        Group::TopHit if completed => Some(0),
+        _ => lines.iter().position(|l| l.group == Group::Typed),
+    }
 }
 
 /// Where the list and its lines go, in the window's pixels.
@@ -171,32 +187,34 @@ pub(super) struct ListGeom {
     pub rows: Vec<RectF>,
 }
 
-const ROW_H: f32 = 30.0;
-const HEADING_H: f32 = 24.0;
+const ROW_H: f32 = menu_look::ROW;
+const HEADING_H: f32 = menu_look::HEADING;
 const SHADOW: f32 = super::glass::SHADOW_PAD;
 
 pub(super) fn geometry(field: RectF, window_w: f32, s: f32, lines: &[Line]) -> ListGeom {
     let width = field.width.max(440.0 * s).min(window_w - 16.0 * s).round();
     let x = field.x.min(window_w - width - 8.0 * s).max(8.0 * s).round();
     let top = (field.bottom() + 6.0 * s).round();
-    let mut y = top + 6.0 * s;
+    let (_, inset, _) = menu_look::radii(s);
+    let mut y = top + inset;
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     let mut last = None;
     for line in lines {
-        let group = group_of(line.kind);
-        if last != Some(group) {
-            if last.is_some() {
+        if last != Some(line.group) {
+            if last.is_some() && line.group != Group::Typed {
                 y += 4.0 * s;
             }
-            headings.push((group, RectF::new(x + 14.0 * s, y, width - 28.0 * s, HEADING_H * s)));
-            y += HEADING_H * s;
-            last = Some(group);
+            if line.group != Group::Typed {
+                headings.push((line.group, RectF::new(x + inset + 10.0 * s, y, width - (inset + 10.0 * s) * 2.0, HEADING_H * s)));
+                y += HEADING_H * s;
+            }
+            last = Some(line.group);
         }
-        rows.push(RectF::new(x + 6.0 * s, y, width - 12.0 * s, (ROW_H * s).round()));
+        rows.push(RectF::new(x + inset, y, width - inset * 2.0, (ROW_H * s).round()));
         y += (ROW_H * s).round();
     }
-    let panel = RectF::new(x, top, width, (y + 6.0 * s - top).round());
+    let panel = RectF::new(x, top, width, (y + inset - top).round());
     let pad = (SHADOW * s).round();
     ListGeom {
         panel,
@@ -209,6 +227,12 @@ pub(super) fn geometry(field: RectF, window_w: f32, s: f32, lines: &[Line]) -> L
 impl ListGeom {
     pub(super) fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         self.rows.iter().position(|r| r.contains(x, y))
+    }
+
+    /// The line chosen once Windows says the pointer is at `(x, y)`, `chosen` being so before. Off
+    /// the lines, the last one stays.
+    pub(super) fn pointed(&self, (x, y): (f32, f32), pointer: &PointerRest, chosen: Option<usize>) -> Option<usize> {
+        pointer.choose(self.row_at(x, y), chosen).or(chosen)
     }
 }
 
@@ -225,22 +249,17 @@ impl Scene {
         strings: &SonariStrings,
         site_icons: &std::collections::HashMap<String, IconBitmap>,
         palette: &Palette,
-        dark: bool,
         s: f32,
     ) {
         let (w, h) = (geom.canvas.width as usize, geom.canvas.height as usize);
         pixels.fill(0);
         let mut canvas = Canvas::new(pixels, w, h);
         let shift = |r: RectF| RectF::new(r.x - geom.canvas.x, r.y - geom.canvas.y, r.width, r.height);
-        let panel = shift(geom.panel);
-        let radius = (14.0 * s).round();
-        super::glass::panel_shadow(&mut canvas, panel, radius, dark, s);
-        canvas.fill_rounded_rect(panel, radius, super::glass::popover_fill(dark));
-        canvas.stroke_rounded_rect_specular(panel, radius, palette.panel_rim, palette.panel_rim_low);
         for &(group, rect) in &geom.headings {
             let title = match group {
                 Group::TopHit => strings.suggest_top_hit.to_string(),
-                Group::Engine => fill(strings.suggest_engine, &[&engine]),
+                Group::Typed => continue,
+                Group::Engine => fill(strings.suggest_from, &[&engine]),
                 Group::Library => strings.suggest_library.to_string(),
             };
             self.text.draw_text_in_rect(
@@ -253,11 +272,13 @@ impl Scene {
             );
         }
         let size = (Typography::BODY * s).round();
+        let (_, _, pill) = menu_look::radii(s);
+        let with = format!("\u{2014} {}", fill(strings.suggest_engine, &[&engine]));
         for (n, (line, &rect)) in lines.iter().zip(&geom.rows).enumerate() {
             let rect = shift(rect);
             let on = selected == Some(n);
             if on {
-                canvas.fill_rounded_rect(rect, (7.0 * s).round(), palette.blue);
+                canvas.fill_rounded_rect(rect, pill, palette.blue);
             }
             let ink = if on { 0xFF_FFFFFF } else { palette.primary };
             let soft = if on { with_alpha(0xFF_FFFFFF, 0.8) } else { palette.secondary };
@@ -275,19 +296,24 @@ impl Scene {
             }
             let x = icon.right() + 10.0 * s;
             let room = rect.right() - x - 10.0 * s;
-            match line.kind {
-                SuggestionKind::Search | SuggestionKind::Address => {
-                    self.text.draw_text_in_rect(&mut canvas, &line.title, RectF::new(x, rect.y, room, rect.height), FontFace::Regular, size, ink);
-                }
-                _ => {
-                    // The page's title, then its site, softer.
-                    let title_w = self.text.measure_width(&line.title, FontFace::Regular, size).min(room * 0.65);
-                    self.text.draw_text_in_rect(&mut canvas, &line.title, RectF::new(x, rect.y, title_w + 2.0, rect.height), FontFace::Regular, size, ink);
-                    let site = format!("\u{2014} {}", display_address(&line.target));
-                    let sx = x + title_w + 8.0 * s;
-                    self.text.draw_text_in_rect(&mut canvas, &site, RectF::new(sx, rect.y, (rect.right() - sx - 10.0 * s).max(4.0), rect.height), FontFace::Regular, size, soft);
-                }
-            }
+            // What it opens, softer: the engine that looks for what was typed, or the page's site.
+            let after = match (line.kind, line.group) {
+                (SuggestionKind::Search, Group::Typed) => Some(with.clone()),
+                (SuggestionKind::Search | SuggestionKind::Address, _) => None,
+                _ => Some(format!("\u{2014} {}", display_address(&line.target))),
+            };
+            let Some(after) = after else {
+                self.text.draw_text_in_rect(&mut canvas, &line.title, RectF::new(x, rect.y, room, rect.height), FontFace::Regular, size, ink);
+                continue;
+            };
+            let gap = 6.0 * s;
+            let after_w = self.text.measure_width(&after, FontFace::Regular, size) + 2.0;
+            // The words keep their room before a site does; the engine's name is always whole.
+            let kept = if line.group == Group::Typed { room - after_w - gap } else { (room * 0.65).max(room - after_w - gap) };
+            let title_w = self.text.measure_width(&line.title, FontFace::Regular, size).min(kept.max(0.0));
+            self.text.draw_text_in_rect(&mut canvas, &line.title, RectF::new(x, rect.y, title_w + 2.0, rect.height), FontFace::Regular, size, ink);
+            let sx = x + title_w + gap;
+            self.text.draw_text_in_rect(&mut canvas, &after, RectF::new(sx, rect.y, (rect.right() - sx - 10.0 * s).max(4.0), rect.height), FontFace::Regular, size, soft);
         }
     }
 }
@@ -310,14 +336,71 @@ mod tests {
         let engine = vec!["git commands".to_string(), "github copilot".to_string()];
         let l = lines("git", &library(), false, true, &engine);
         assert_eq!(l[0].kind, SuggestionKind::TopHit);
-        assert_eq!(l[1], Line { kind: SuggestionKind::Search, title: "git".into(), target: "git".into() });
+        assert_eq!(l[1], Line { group: Group::Typed, kind: SuggestionKind::Search, title: "git".into(), target: "git".into() });
         assert_eq!(l[2].target, "git commands");
         assert!(l.iter().any(|x| x.target == "https://gitlab.com/explore"));
         assert_eq!(l.iter().filter(|x| x.target == "https://github.com").count(), 1, "the Top Hit is not listed again");
-        let groups: Vec<Group> = l.iter().map(|x| group_of(x.kind)).collect();
-        let mut sorted = groups.clone();
-        sorted.dedup();
-        assert_eq!(sorted, [Group::TopHit, Group::Engine, Group::Library], "one run per section");
+        let mut runs: Vec<Group> = l.iter().map(|x| x.group).collect();
+        runs.dedup();
+        assert_eq!(runs, [Group::TopHit, Group::Typed, Group::Engine, Group::Library], "one run per section");
+    }
+
+    #[test]
+    fn what_was_typed_is_not_among_the_suggestions_again() {
+        let engine = ["Fala", "fala pessoal", "fala meme", "fala bebe", "fala um", "fala dois", "fala tres"].map(String::from);
+        let l = lines("fala", &Library::default(), false, true, &engine);
+        assert_eq!(l.iter().filter(|x| x.target.eq_ignore_ascii_case("fala")).count(), 1);
+        assert_eq!(l.iter().filter(|x| x.group == Group::Engine).count(), MOST_SEARCHES);
+    }
+
+    /// The list came up under the mouse, and Return opened the line there and not what was typed.
+    #[test]
+    fn return_opens_what_was_typed_until_the_mouse_moves_over_the_list() {
+        let l = lines("git", &library(), false, true, &["git commands".into(), "github copilot".into()]);
+        let geom = geometry(RectF::new(300.0, 10.0, 500.0, 30.0), 1200.0, 1.0, &l);
+        let on = |n: usize| (geom.rows[n].center_x(), geom.rows[n].center_y());
+        // The window is somewhere on the screen, and its places with it.
+        let screen = |(x, y): (f32, f32)| (x as i32 - 1366, y as i32 + 40);
+        let reach = 4.0;
+        let mut pointer = PointerRest::default();
+        assert!(pointer.told(screen(on(2)), reach));
+
+        // Typed: the list opens under it, and Windows tells the same place, more than once.
+        pointer.rest(screen(on(2)));
+        let mut chosen = None;
+        for _ in 0..3 {
+            pointer.told(screen(on(2)), reach);
+            chosen = geom.pointed(on(2), &pointer, chosen);
+            assert_eq!(chosen, None);
+        }
+        // A click opens the line it lies on all the same.
+        assert_eq!(geom.row_at(on(2).0, on(2).1), Some(2));
+
+        // Really moved, it chooses; off the lines, the last one stays.
+        pointer.told(screen(on(3)), reach);
+        chosen = geom.pointed(on(3), &pointer, chosen);
+        assert_eq!(chosen, Some(3));
+        pointer.told(screen((geom.panel.x + 1.0, on(3).1)), reach);
+        assert_eq!(geom.pointed((geom.panel.x + 1.0, on(3).1), &pointer, chosen), Some(3));
+
+        // Typed again, it is the keyboard's: the mouse lies there until it moves once more.
+        pointer.rest(screen(on(3)));
+        pointer.told(screen(on(3)), reach);
+        assert_eq!(geom.pointed(on(3), &pointer, None), None);
+        // The arrows' line is not taken back either.
+        assert_eq!(geom.pointed(on(3), &pointer, Some(1)), Some(1));
+        pointer.told(screen(on(4)), reach);
+        assert_eq!(geom.pointed(on(4), &pointer, Some(1)), Some(4));
+    }
+
+    #[test]
+    fn the_line_enter_opens_is_lit_before_one_is_chosen() {
+        let l = lines("git", &library(), false, true, &[]);
+        assert_eq!(first(&l, true), Some(0), "the Top Hit the field was completed with");
+        assert_eq!(first(&l, false), Some(1), "the search, once the completion was refused");
+        let address = lines("example.com", &Library::default(), true, true, &[]);
+        assert_eq!(first(&address, false).map(|n| address[n].kind), Some(SuggestionKind::Address));
+        assert_eq!(first(&[], true), None);
     }
 
     #[test]
@@ -349,17 +432,10 @@ mod tests {
             let g = geometry(field, 640.0 * scale, scale, &l);
             let (w, h) = (g.canvas.width as usize, g.canvas.height as usize);
             let mut px = vec![0u32; w * h];
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
-            scene.draw_suggestions(&mut px, &g, &l, Some(2), "Google", sonari_strings_in(Language::PtBr), &Default::default(), &palette, dark, scale);
-            let back = if dark { 30u32 } else { 236 };
-            let rgb: Vec<u8> = px
-                .iter()
-                .flat_map(|&p| {
-                    let a = p >> 24;
-                    let mix = |c: u32| (c + back * (255 - a) / 255).min(255) as u8;
-                    [mix((p >> 16) & 255), mix((p >> 8) & 255), mix(p & 255)]
-                })
-                .collect();
+            let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
+            scene.draw_suggestions(&mut px, &g, &l, first(&l, true), "Google", sonari_strings_in(Language::PtBr), &Default::default(), &palette, scale);
+            let glass = super::super::glass::panel_glass(g.panel, g.canvas, super::super::menu_look::radii(scale).0);
+            let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, scale);
             let name = format!("sonari-suggestions-{}-{}x.png", if dark { "dark" } else { "light" }, scale);
             std::fs::write(dir.join(name), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
         }
@@ -373,7 +449,7 @@ mod tests {
         let g = geometry(field, 1200.0, 1.0, &l);
         assert!(g.panel.y > field.bottom());
         assert_eq!(g.rows.len(), l.len());
-        assert_eq!(g.headings.len(), 3);
+        assert_eq!(g.headings.len(), 3, "what was typed has none");
         assert!(g.canvas.x < g.panel.x && g.canvas.right() > g.panel.right(), "room for the shadow");
         let r = g.rows[1];
         assert_eq!(g.row_at(r.center_x(), r.center_y()), Some(1));

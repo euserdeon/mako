@@ -18,7 +18,7 @@
 //! - **What you typed**: going to it as an address (1203 when it reads as one), and searching it
 //!   (1300 for words, 1150 when it reads as an address), as Chrome's verbatim matches.
 
-use super::library::{Library, Visit};
+use super::library::{Library, Visit, page_key};
 
 /// The relevance of the history match the field completes (`kScoreForBestInlineableResult`).
 pub const INLINE: i32 = 1413;
@@ -250,12 +250,13 @@ fn quick(input: &str, library: &Library, now: i64) -> Vec<Scored> {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let favorites = library.favorite_keys();
     for visit in &library.history {
         let topical = topicality(&terms, &visit.url, &visit.title);
         if topical == 0.0 || !significant(visit, now) {
             continue;
         }
-        let bookmarked = library.is_favorite(&visit.url);
+        let bookmarked = favorites.contains(&page_key(&visit.url));
         out.push(Scored {
             source: Source::History,
             title: visit.label(),
@@ -264,7 +265,7 @@ fn quick(input: &str, library: &Library, now: i64) -> Vec<Scored> {
             inline: false,
         });
     }
-    for mark in &library.favorites {
+    for mark in library.favorite_pages() {
         let topical = topicality(&terms, &mark.url, &mark.title);
         if topical == 0.0 {
             continue;

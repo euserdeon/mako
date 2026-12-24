@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn sonari_keeps_its_own_name_whatever_page_is_open() {
-        let exe = r"C:\Program Files\Mako\mako-sonari.exe";
+        let exe = r"C:\Users\me\AppData\Local\Programs\Sonari\mako-sonari.exe";
         for title in ["YouTube", "Release TikTok-Now v2.2.0 \u{b7} a title longer than a name", ""] {
             assert_eq!(display_name_from_exe(exe, title), "Sonari");
         }

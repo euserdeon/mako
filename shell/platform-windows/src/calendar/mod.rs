@@ -88,6 +88,19 @@ use self::timers::{
 use self::world::{CityPicker, PickerOutcome, WorldHit, WorldNow};
 use self::zones::ZoneOffset;
 
+/// Reads the time zones ahead of being asked for [`city_now`].
+pub(crate) fn read_zones_ahead() {
+    zones::read_ahead();
+}
+
+/// The time in the zone `zone` now, its day from the local one (-1 yesterday, 1 tomorrow) and how
+/// many minutes ahead of the local clock it is.
+pub(crate) fn city_now(zone: &str) -> Option<(shell_core::calendar::DateTime, i64, i64)> {
+    let utc_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    let time = WorldNow { utc_ms, zones: zones::zone_offset }.city(zone)?;
+    Some((time.at, time.day, time.diff))
+}
+
 /// The Liquid Glass switch's springs: "all day" in the event editor, each alarm's, and the
 /// alarm editor's snooze. One moves at a time.
 type SwitchPhysics = switch::SwitchPhysics<Toggle>;

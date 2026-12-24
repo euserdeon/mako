@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::reader::ReaderSettings;
 use super::{BLANK_URL, START_URL, encode_query};
+use crate::i18n::{Language, LanguagePreference};
 
 /// How a window opens when Sonari starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +308,8 @@ pub enum TabLayout {
     Separate,
     /// The tabs and the address field in one row: the tab in front is the address field.
     Compact,
+    /// The tabs as drops on a glass island under the toolbar, a site's tabs stacked in one.
+    Drops,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,16 +478,25 @@ pub struct SiteSettings {
     pub pop_ups: Option<PopUps>,
     pub auto_play: Option<AutoPlay>,
     pub sensors: Option<Permission>,
-    pub auto_downloads: Option<Permission>,
+    pub downloads: Option<Permission>,
     pub file_editing: Option<Permission>,
     pub clipboard: Option<Permission>,
     pub local_fonts: Option<Permission>,
     pub midi: Option<Permission>,
     pub window_management: Option<Permission>,
+    /// The kinds of app links (`roblox-player`) the site may open without asking.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
+    /// The site may load trackers, though they are kept out everywhere else.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_trackers: bool,
+    /// Its pages that can be read open in the Reader by themselves, or never do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader: Option<bool>,
 }
 
 impl SiteSettings {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
@@ -494,7 +507,7 @@ impl SiteSettings {
             PermissionKind::Location => &mut self.location,
             PermissionKind::Notifications => &mut self.notifications,
             PermissionKind::Sensors => &mut self.sensors,
-            PermissionKind::AutoDownloads => &mut self.auto_downloads,
+            PermissionKind::Downloads => &mut self.downloads,
             PermissionKind::FileEditing => &mut self.file_editing,
             PermissionKind::Clipboard => &mut self.clipboard,
             PermissionKind::LocalFonts => &mut self.local_fonts,
@@ -528,6 +541,12 @@ pub struct SonariSettings {
     pub open_safe_downloads: bool,
     // Tabs
     pub tab_layout: TabLayout,
+    /// A Sonari of a few hours, in which Drops was the default, moved this file to it once.
+    #[serde(default)]
+    pub drops_offered: bool,
+    /// The glass tab row was shown: a file moved to Drops by that Sonari comes back to it once.
+    #[serde(default)]
+    pub glass_tabs: bool,
     pub pages_in_tabs: PagesInTabs,
     pub ctrl_click_opens_tab: bool,
     pub new_tab_comes_forward: bool,
@@ -544,7 +563,6 @@ pub struct SonariSettings {
     pub custom_engine: Option<usize>,
     pub engine_suggestions: bool,
     pub sonari_suggestions: bool,
-    pub preload_top_hit: bool,
     pub show_favorites_in_search: bool,
     // Security
     pub fraud_warning: bool,
@@ -552,6 +570,10 @@ pub struct SonariSettings {
     // Privacy
     pub tracking: TrackingLevel,
     pub third_party_cookies: ThirdPartyCookies,
+    /// Requests to known trackers are stopped, and counted in the Privacy Report.
+    pub block_trackers: bool,
+    /// Requests for ads are stopped, and the places they leave empty are hidden.
+    pub block_ads: bool,
     // Security
     /// Always use secure connections: an `http://` address is tried over HTTPS first.
     pub https_first: bool,
@@ -563,7 +585,12 @@ pub struct SonariSettings {
     // Downloads
     pub downloads_ask: bool,
     pub downloads_show_done: bool,
-    // Languages; empty is Mako's own.
+    /// Large files come over several connections, from the sites that allow it.
+    pub downloads_in_parts: bool,
+    // Languages
+    /// The language Sonari itself speaks; none is Mako's.
+    pub language: Option<LanguagePreference>,
+    /// The one pages are asked in; empty is Sonari's own.
     pub page_language: String,
     // System
     pub hardware_acceleration: bool,
@@ -571,7 +598,7 @@ pub struct SonariSettings {
     pub user_agent: UserAgent,
     // Websites: what Chrome lists besides the camera and the rest.
     pub sensors: Permission,
-    pub auto_downloads: Permission,
+    pub downloads: Permission,
     pub file_editing: Permission,
     pub clipboard: Permission,
     pub local_fonts: Permission,
@@ -587,6 +614,7 @@ pub struct SonariSettings {
     pub notifications: Permission,
     pub pop_ups: PopUps,
     pub auto_play: AutoPlay,
+    pub reader: ReaderSettings,
     pub sites: BTreeMap<String, SiteSettings>,
     // Advanced
     pub show_full_address: bool,
@@ -595,6 +623,10 @@ pub struct SonariSettings {
     pub show_develop: bool,
     // View
     pub favorites_bar: bool,
+    /// The toolbar has a button with the Favorites under it.
+    pub favorites_button: bool,
+    /// The Privacy Report's shield shows before the address field.
+    pub privacy_button: bool,
     pub status_bar: bool,
     pub sidebar: bool,
     // Start Page
@@ -605,12 +637,64 @@ pub struct SonariSettings {
     pub start_soft: bool,
     /// The Start Page shows what Sonari takes of the computer.
     pub start_monitor: bool,
+    /// Its pages of widgets, once the user has moved something there.
+    #[serde(deserialize_with = "super::start::read_pages")]
+    pub start_pages: super::start::StartPages,
     // Accessibility
     /// Sonari moves as little as it can, whatever Windows and Mako say.
     pub reduce_motion: bool,
+    /// The welcome screen was gone through, or is not for this profile: only one made new has it
+    /// to come ([`SonariSettings::first_run`]).
+    pub welcomed: bool,
+    // Updates
+    /// Sonari looks for new versions of itself and gets them ready.
+    pub auto_update: bool,
 }
 
 impl SonariSettings {
+    /// Whether the Start Page has Sonari Now: the page in front, for who has pages of their own.
+    pub fn shows_start_monitor(&self) -> bool {
+        self.start_pages.page().map_or(self.start_monitor, |page| page.has(super::start::Kind::Monitor))
+    }
+
+    /// Puts Sonari Now on the Start Page (on the page in front, where there is room), or takes it
+    /// away.
+    pub fn show_start_monitor(&mut self, on: bool) {
+        self.start_monitor = on;
+        let id = self.start_pages.next_id();
+        if let Some(page) = self.start_pages.page_mut() {
+            page.show_monitor(id, on);
+        }
+    }
+
+    /// What a profile that has nothing yet starts with: the welcome screen to come and, where
+    /// Mako has no language of its own to take, the language Windows is in.
+    pub fn first_run(mako_here: bool) -> Self {
+        Self {
+            language: (!mako_here).then_some(LanguagePreference::Auto),
+            welcomed: false,
+            ..Self::default()
+        }
+    }
+
+    /// What Sonari can speak, as a list has it: Mako's language, Windows', then each of them.
+    pub fn languages() -> Vec<Option<LanguagePreference>> {
+        let own = Language::ALL.into_iter().map(|lang| Some(LanguagePreference::from(lang)));
+        [None, Some(LanguagePreference::Auto)].into_iter().chain(own).collect()
+    }
+
+    /// Every setting as it came, but the language, as a reset is not to be read in another one, and
+    /// the Start Page's pages, which have a reset of their own.
+    pub fn reset(&mut self) {
+        let start_pages = std::mem::take(&mut self.start_pages);
+        *self = Self { language: self.language, start_pages, ..Self::default() };
+    }
+
+    /// The language Sonari speaks, where Mako speaks `mako` and Windows is in `windows`.
+    pub fn spoken(&self, mako: LanguagePreference, windows: Language) -> Language {
+        self.language.unwrap_or(mako).resolve(windows)
+    }
+
     /// The engine added by the user that is searched with, when one is.
     pub fn chosen_custom(&self) -> Option<&CustomEngine> {
         self.custom_engine.and_then(|n| self.custom_engines.get(n))
@@ -655,6 +739,8 @@ impl Default for SonariSettings {
             downloads_kept: DownloadsKept::AfterOneDay,
             open_safe_downloads: true,
             tab_layout: TabLayout::Separate,
+            drops_offered: false,
+            glass_tabs: true,
             pages_in_tabs: PagesInTabs::Automatically,
             ctrl_click_opens_tab: true,
             new_tab_comes_forward: false,
@@ -668,23 +754,26 @@ impl Default for SonariSettings {
             custom_engine: None,
             engine_suggestions: true,
             sonari_suggestions: true,
-            preload_top_hit: true,
             show_favorites_in_search: true,
             fraud_warning: true,
             javascript: true,
             tracking: TrackingLevel::Balanced,
             third_party_cookies: ThirdPartyCookies::BlockInPrivate,
+            block_trackers: true,
+            block_ads: true,
             https_first: false,
             theme: ThemeChoice::Device,
             show_home_button: false,
             memory_saver: MemorySaver::Balanced,
             downloads_ask: false,
             downloads_show_done: true,
+            downloads_in_parts: true,
+            language: None,
             page_language: String::new(),
             hardware_acceleration: true,
             user_agent: UserAgent::Default,
             sensors: Permission::Allow,
-            auto_downloads: Permission::Ask,
+            downloads: Permission::Ask,
             file_editing: Permission::Ask,
             clipboard: Permission::Ask,
             local_fonts: Permission::Ask,
@@ -699,18 +788,24 @@ impl Default for SonariSettings {
             notifications: Permission::Ask,
             pop_ups: PopUps::BlockAndNotify,
             auto_play: AutoPlay::StopMediaWithSound,
+            reader: ReaderSettings::default(),
             sites: BTreeMap::new(),
             show_full_address: false,
             color_in_tab_bar: true,
             show_develop: false,
             favorites_bar: false,
+            favorites_button: true,
+            privacy_button: true,
             status_bar: false,
             sidebar: false,
             start_background: StartBackground::Wallpaper,
             start_picture: String::new(),
             start_soft: true,
             start_monitor: true,
+            start_pages: super::start::StartPages::default(),
             reduce_motion: false,
+            welcomed: true,
+            auto_update: true,
         }
     }
 }
@@ -742,6 +837,7 @@ impl SonariSettings {
             self.user_agent = UserAgent::Default;
         }
         self.page_zoom = clamp_zoom(self.page_zoom);
+        self.reader.sanitize();
         for site in self.sites.values_mut() {
             site.zoom = site.zoom.map(clamp_zoom);
         }
@@ -776,6 +872,43 @@ impl SonariSettings {
         }
     }
 
+    /// Whether `url`'s site may open `scheme`'s app without asking.
+    pub fn opens_app(&self, url: &str, scheme: &str) -> bool {
+        self.site(url).is_some_and(|s| s.apps.iter().any(|a| a.eq_ignore_ascii_case(scheme)))
+    }
+
+    /// Lets `url`'s site open `scheme`'s app without asking from now on.
+    pub fn allow_app(&mut self, url: &str, scheme: &str) {
+        let scheme = scheme.to_ascii_lowercase();
+        self.edit_site(url, |site| {
+            if !site.apps.contains(&scheme) {
+                site.apps.push(scheme);
+            }
+        });
+    }
+
+    /// Whether `url`'s site was let load trackers.
+    pub fn trackers_allowed(&self, url: &str) -> bool {
+        self.site(url).is_some_and(|s| s.allow_trackers)
+    }
+
+    /// The sites let load trackers, in order.
+    pub fn sites_with_trackers(&self) -> impl Iterator<Item = &str> {
+        self.sites.iter().filter(|(_, site)| site.allow_trackers).map(|(key, _)| key.as_str())
+    }
+
+    /// Whether `url`'s pages that can be read open in the Reader by themselves.
+    pub fn reader_for(&self, url: &str) -> bool {
+        self.site(url).and_then(|s| s.reader).unwrap_or(self.reader.always)
+    }
+
+    /// Has `url`'s pages open in the Reader by themselves, or not: kept only where it is not what
+    /// every other site does.
+    pub fn read_site(&mut self, url: &str, on: bool) {
+        let always = self.reader.always;
+        self.edit_site(url, |site| site.reader = (on != always).then_some(on));
+    }
+
     pub fn zoom_for(&self, url: &str) -> f64 {
         self.site(url)
             .and_then(|s| s.zoom)
@@ -807,7 +940,7 @@ impl SonariSettings {
             PermissionKind::Location => self.location,
             PermissionKind::Notifications => self.notifications,
             PermissionKind::Sensors => self.sensors,
-            PermissionKind::AutoDownloads => self.auto_downloads,
+            PermissionKind::Downloads => self.downloads,
             PermissionKind::FileEditing => self.file_editing,
             PermissionKind::Clipboard => self.clipboard,
             PermissionKind::LocalFonts => self.local_fonts,
@@ -824,7 +957,7 @@ pub enum PermissionKind {
     Location,
     Notifications,
     Sensors,
-    AutoDownloads,
+    Downloads,
     FileEditing,
     Clipboard,
     LocalFonts,
@@ -839,7 +972,7 @@ impl PermissionKind {
         Self::Location,
         Self::Notifications,
         Self::Clipboard,
-        Self::AutoDownloads,
+        Self::Downloads,
         Self::FileEditing,
         Self::Sensors,
         Self::LocalFonts,
@@ -850,6 +983,23 @@ impl PermissionKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_site_may_be_let_open_an_app_and_forgets_it_on_reset() {
+        use super::*;
+        let mut set = SonariSettings::default();
+        assert!(!set.opens_app("https://www.roblox.com/games/1", "roblox-player"));
+        set.allow_app("https://www.roblox.com/games/1", "Roblox-Player");
+        assert!(set.opens_app("https://roblox.com/", "roblox-player"));
+        assert!(!set.opens_app("https://roblox.com/", "zoommtg"));
+        assert!(!set.opens_app("https://example.com/", "roblox-player"));
+        let json = serde_json::to_string(&set).unwrap();
+        let back: SonariSettings = serde_json::from_str(&json).unwrap();
+        assert!(back.opens_app("https://roblox.com/", "roblox-player"));
+        set.edit_site("https://roblox.com/", |site| site.apps.clear());
+        assert!(!set.opens_app("https://roblox.com/", "roblox-player"));
+        assert!(set.site("https://roblox.com/").is_none(), "a site with nothing of its own is forgotten");
+    }
+
     #[test]
     fn every_permission_can_be_set_for_one_site() {
         let mut set = SonariSettings::default();
@@ -917,6 +1067,22 @@ mod tests {
     }
 
     #[test]
+    fn a_site_opens_in_the_reader_when_told_and_is_forgotten_when_it_is_as_the_rest() {
+        let mut s = SonariSettings::default();
+        assert!(!s.reader_for("https://a.com/x"));
+        s.read_site("https://www.a.com/x", true);
+        assert!(s.reader_for("https://a.com/y") && !s.reader_for("https://b.com"));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<SonariSettings>(&text).unwrap(), s);
+        s.read_site("https://a.com", false);
+        assert!(s.sites.is_empty());
+        s.reader.always = true;
+        assert!(s.reader_for("https://b.com"));
+        s.read_site("https://b.com", false);
+        assert!(!s.reader_for("https://b.com") && s.reader_for("https://c.com"));
+    }
+
+    #[test]
     fn zoom_walks_the_steps_and_stops_at_the_ends() {
         assert_eq!(zoom_step(1.0, true), 1.15);
         assert_eq!(zoom_step(1.0, false), 0.85);
@@ -970,5 +1136,70 @@ mod tests {
         assert_eq!(old.tracking, TrackingLevel::Balanced, "what the file does not say keeps its default");
         assert_eq!(MemorySaver::Maximum.minutes(), Some(5));
         assert!(UserAgent::Default.string().is_none() && UserAgent::Safari.string().is_some());
+    }
+
+    #[test]
+    fn a_site_let_load_trackers_is_kept_and_forgotten_once_it_is_not() {
+        let mut set = SonariSettings::default();
+        assert!(set.block_trackers && set.block_ads && set.privacy_button, "on from the start");
+        set.edit_site("https://www.shop.example/cart", |site| site.allow_trackers = true);
+        assert!(set.trackers_allowed("https://shop.example/") && !set.trackers_allowed("https://news.example/"));
+        assert_eq!(set.sites_with_trackers().collect::<Vec<_>>(), ["shop.example"]);
+        let kept = serde_json::to_string(&set).unwrap();
+        let mut back: SonariSettings = serde_json::from_str(&kept).unwrap();
+        back.sanitize();
+        assert_eq!(back, set);
+        back.edit_site("https://shop.example/", |site| site.allow_trackers = false);
+        assert!(back.sites.is_empty());
+        let old: SonariSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.block_trackers && old.block_ads, "a file from before has them on");
+    }
+
+    #[test]
+    fn a_start_page_gone_wrong_does_not_take_the_other_settings() {
+        let raw = r#"{"homepage":"https://a.com","start_soft":false,"start_pages":{"pages":7,"current":"x"}}"#;
+        let set: SonariSettings = serde_json::from_str(raw).unwrap();
+        assert_eq!((set.homepage.as_str(), set.start_soft), ("https://a.com", false));
+        assert_eq!(set.start_pages, Default::default());
+        // A file from before there were widgets.
+        let old: SonariSettings = serde_json::from_str(r#"{"start_monitor":false}"#).unwrap();
+        assert!(old.start_pages.pages.is_empty() && !old.start_monitor);
+    }
+
+    #[test]
+    fn a_profile_from_before_the_welcome_screen_is_not_welcomed_and_speaks_as_mako() {
+        use super::*;
+        let old: SonariSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.welcomed);
+        assert_eq!(old.language, None);
+        assert_eq!(old.spoken(LanguagePreference::PtBr, Language::FrFr), Language::PtBr);
+        assert_eq!(old.spoken(LanguagePreference::Auto, Language::FrFr), Language::FrFr);
+
+        let new = SonariSettings::first_run(true);
+        assert!(!new.welcomed && new.language.is_none());
+        let alone = SonariSettings::first_run(false);
+        assert_eq!(alone.spoken(LanguagePreference::EnUs, Language::ItIt), Language::ItIt, "Windows' own");
+        // It is kept from one run to the next.
+        let again: SonariSettings = serde_json::from_str(&serde_json::to_string(&alone).unwrap()).unwrap();
+        assert_eq!(again, alone);
+    }
+
+    #[test]
+    fn a_reset_leaves_the_language_and_does_not_bring_the_welcome_back() {
+        use super::*;
+        let mut set = SonariSettings { language: Some(LanguagePreference::DeDe), favorites_bar: false, ..SonariSettings::default() };
+        set.reset();
+        assert_eq!(set, SonariSettings { language: Some(LanguagePreference::DeDe), ..SonariSettings::default() });
+        assert!(set.welcomed);
+        assert_eq!(set.spoken(LanguagePreference::EnUs, Language::FrFr), Language::DeDe);
+    }
+
+    #[test]
+    fn every_language_can_be_chosen_once() {
+        use super::*;
+        let all = SonariSettings::languages();
+        assert_eq!(all[..2], [None, Some(LanguagePreference::Auto)]);
+        let spoken: Vec<Language> = all[2..].iter().map(|choice| choice.unwrap().resolve(Language::default())).collect();
+        assert_eq!(spoken, Language::ALL);
     }
 }

@@ -1,0 +1,2 @@
+# The public half of the key Sonari's releases are signed with (ECDSA P-256, x and y in hexadecimal).
+# scripts/sonari-update-key.ps1 writes it here. The private half is never in this repository.

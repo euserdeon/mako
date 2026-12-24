@@ -1,0 +1,25 @@
+! Sonari's own short list, written for Mako (GPL-3.0-only): well-known trackers of advertising
+! networks, which EasyPrivacy leaves to EasyList, and the marks campaigns leave on links. It is read
+! after easyprivacy.txt, in the same syntax, and that list's exceptions count here too.
+||a.quora.com^$third-party
+||ad.doubleclick.net/activity$third-party
+||adsrvr.org^$third-party
+||cm.g.doubleclick.net^$third-party
+||eyeota.net^$third-party
+||id5-sync.com^$third-party
+||liadm.com^$third-party
+||px.ads.linkedin.com^$third-party
+||q.quora.com^$third-party
+||redditstatic.com/ads/pixel.js$third-party
+||rlcdn.com^$third-party
+||sc-static.net/scevent.min.js$third-party
+||snap.licdn.com^$third-party
+||static.ads-twitter.com^$third-party
+||stats.g.doubleclick.net^$third-party
+||ws.zoominfo.com^$third-party
+$removeparam=utm_campaign
+$removeparam=utm_content
+$removeparam=utm_id
+$removeparam=utm_medium
+$removeparam=utm_source
+$removeparam=utm_term

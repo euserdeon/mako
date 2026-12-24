@@ -16,6 +16,8 @@ pub(crate) mod pictures;
 mod sound;
 mod stats;
 
+pub(crate) use stats::{cpu_times, memory_used, share_busy};
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;

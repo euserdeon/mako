@@ -62,7 +62,7 @@ pub(super) fn draw(
     let radius = (6.0 * s).round();
     canvas.drop_shadow(pill, radius, 6.0 * s, 1.5 * s, 0x40_000000);
     canvas.fill_rounded_rect(pill, radius, if palette.dark { 0xF2_2C2C2F } else { 0xF5_F6F6F8 });
-    canvas.stroke_rounded_rect_specular(pill, radius, palette.panel_rim, palette.panel_rim_low);
+    super::glass::panel_edge(&mut canvas, pill, radius, palette.dark, s);
     let line = RectF::new(pill.x + inside, pill.y, pill.width - inside * 2.0 + 4.0, pill.height);
     text.draw_text_in_rect(&mut canvas, &shown, line, FontFace::Regular, px, palette.primary);
     layer

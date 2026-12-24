@@ -6,7 +6,7 @@ use mako_ui::widgets::text_field::FieldEvent;
 use shell_core::i18n::sonari_strings_in;
 
 use super::find::{self, FindBar, Part};
-use super::{Damage, SonariApp, Surface, tokens};
+use super::{Damage, SonariApp, Surface};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
@@ -140,9 +140,10 @@ impl SonariApp {
     /// Draws the bar in its layer, or hides the layer.
     pub(super) fn show_find(&mut self) {
         let front = self.tabs.active_id();
-        let visible = self.surface() == Surface::Web && self.find.as_ref().is_some_and(|b| Some(b.tab) == front);
-        let dark = self.dark();
-        let palette = tokens(&self.appearance, dark);
+        // The report and the welcome are of the window itself, under every panel.
+        let covered = self.privacy.report_open() || self.welcome.open();
+        let visible = !covered && self.surface() == Surface::Web && self.find.as_ref().is_some_and(|b| Some(b.tab) == front);
+        let palette = self.tokens_on(self.find_layer.as_ref());
         let Some(layer) = self.find_layer.as_mut() else {
             return;
         };

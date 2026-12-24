@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shell_core::IconBitmap;
+use shell_core::sonari::links::{Link, clipboard_html, link_html, shortcut_file, shortcut_name};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
@@ -37,11 +38,10 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, CLSID_DragDropHelper, DROPFILES, IDragSourceHelper, ILFree, IShellItemArray,
-    SHCreateDataObject, SHCreateShellItemArrayFromIDLists, SHDRAGIMAGE, SHDoDragDrop, SHParseDisplayName,
+    BHID_DataObject, CLSID_DragDropHelper, DROPFILES, FD_FILESIZE, FD_LINKUI, FD_UNICODE,
+    FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, IDragSourceHelper, ILFree, SHCreateDataObject, SHDRAGIMAGE, IShellItemArray, SHCreateShellItemArrayFromIDLists,
+    SHDoDragDrop, SHParseDisplayName,
 };
-#[cfg(test)]
-use windows::Win32::UI::Shell::{FD_FILESIZE, FD_LINKUI, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW};
 use windows::core::{BOOL, Error, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
 const CF_HDROP_ID: u16 = 15;
@@ -578,10 +578,32 @@ fn give(data: &IDataObject, format: &FORMATETC, bytes: &[u8]) -> WinResult<()> {
 }
 
 /// The number Windows has for the format called `name`.
-#[cfg(test)]
-fn format_named(name: PCWSTR) -> u16 {
+pub(crate) fn format_named(name: PCWSTR) -> u16 {
     // SAFETY: The name is a text of the program's own.
     unsafe { RegisterClipboardFormatW(name) as u16 }
+}
+
+/// The wide text `data` holds as `format`, up to its end.
+pub(crate) fn text_in(data: &IDataObject, format: u16) -> Option<String> {
+    /// Nothing dragged here is worth more.
+    const LONGEST: usize = 1 << 20;
+    // SAFETY: What is given is read within its size and let go of.
+    unsafe {
+        let mut medium = data.GetData(&hglobal_format(format)).ok()?;
+        let mut text = None;
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let held = medium.u.hGlobal;
+            let at = GlobalLock(held).cast::<u16>();
+            if !at.is_null() {
+                let all = std::slice::from_raw_parts(at, (GlobalSize(held) / 2).min(LONGEST));
+                let end = all.iter().position(|unit| *unit == 0).unwrap_or(all.len());
+                text = Some(String::from_utf16_lossy(&all[..end]));
+            }
+            let _ = GlobalUnlock(held);
+        }
+        ReleaseStgMedium(&mut medium);
+        text
+    }
 }
 
 fn wide(text: &str) -> Vec<u8> {
@@ -597,7 +619,6 @@ pub(crate) fn text_data(text: &str) -> WinResult<IDataObject> {
 }
 
 /// Puts in `data` a file that is on no disk yet: its name and what is in it, as browsers do.
-#[cfg(test)]
 fn give_file(data: &IDataObject, name: &str, content: &[u8]) -> WinResult<()> {
     let mut called = [0u16; 260];
     for (to, unit) in called[..259].iter_mut().zip(name.encode_utf16()) {
@@ -624,6 +645,23 @@ pub(crate) fn file_data(name: &str, content: &[u8]) -> WinResult<IDataObject> {
     // SAFETY: An empty object of the shell's, on a thread with OLE.
     let data: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
     give_file(&data, name, content)?;
+    Ok(data)
+}
+
+/// `link`, as browsers give one: a shortcut file for a folder, an address for another browser, a
+/// link for a text with formats, and its address for everything else.
+pub(crate) fn link_data(link: &Link) -> WinResult<IDataObject> {
+    let mut narrow = link.url.clone().into_bytes();
+    narrow.push(0);
+    let mut html = clipboard_html(&link_html(link)).into_bytes();
+    html.push(0);
+    let data = text_data(&link.url)?;
+    give_file(&data, &shortcut_name(link), shortcut_file(&link.url).as_bytes())?;
+    let named = |name: PCWSTR, bytes: &[u8]| give(&data, &hglobal_format(format_named(name)), bytes);
+    named(w!("text/x-moz-url"), &wide(&format!("{}\n{}", link.url, link.title)))?;
+    named(w!("UniformResourceLocatorW"), &wide(&link.url))?;
+    named(w!("UniformResourceLocator"), &narrow)?;
+    named(w!("HTML Format"), &html)?;
     Ok(data)
 }
 
@@ -760,6 +798,34 @@ mod tests {
     use super::*;
 
     const CF_UNICODETEXT_ID: u16 = 13;
+
+    #[test]
+    fn a_link_let_go_on_a_folder_is_a_shortcut_there() {
+        use windows::Win32::System::Ole::IDropTarget;
+        use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
+        let _ole = OleInitGuard::init();
+        let folder = std::env::temp_dir().join(format!("mako-link-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let link = Link { url: "https://a.com/?b=1".into(), title: "A page".into() };
+        let data = link_data(&link).unwrap();
+        let name = windows::core::HSTRING::from(folder.as_os_str());
+        // SAFETY: The shell's own target of a folder of this test, told of a drag as OLE would.
+        let effect = unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(&name, None).unwrap();
+            let target: IDropTarget = item.BindToHandler(None, &BHID_SFUIObject).unwrap();
+            let mut effect = DROPEFFECT_COPY | DROPEFFECT_LINK;
+            let at = windows::Win32::Foundation::POINTL::default();
+            target.DragEnter(&data, MK_LBUTTON, at, &mut effect).unwrap();
+            effect = DROPEFFECT_COPY | DROPEFFECT_LINK;
+            target.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect).unwrap();
+            effect
+        };
+        let made = folder.join("A page.url");
+        let content = std::fs::read_to_string(&made);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_ne!(effect, DROPEFFECT_NONE);
+        assert_eq!(content.unwrap(), shortcut_file(&link.url));
+    }
 
     #[test]
     fn normalize_shell_path_strips_verbatim_prefixes() {

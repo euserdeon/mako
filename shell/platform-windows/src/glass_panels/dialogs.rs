@@ -1146,59 +1146,11 @@ pub fn show_allow_tools_dialog(
     run_confirm_panel(ConfirmPanel::allow_tools(lang), monitor_rect, theme, dpi_scale, backdrop)
 }
 
-/// Splits `text` into lines no wider than `width`, keeping its own line breaks, cutting after
-/// `most` lines.
-fn wrap(text: &str, width: f32, most: usize, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    'all: for paragraph in text.lines() {
-        let mut line = String::new();
-        // A space that does not break holds its words together ("Quitter ?").
-        let breaks = |ch: char| ch.is_whitespace() && !matches!(ch, '\u{a0}' | '\u{202f}');
-        for word in paragraph.split(breaks).filter(|word| !word.is_empty()) {
-            let joined = if line.is_empty() {
-                word.to_string()
-            } else {
-                format!("{line} {word}")
-            };
-            if measure(&joined) <= width {
-                line = joined;
-                continue;
-            }
-            if !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
-            }
-            // A word wider than the sheet (an address, a key) is cut by characters.
-            for ch in word.chars() {
-                line.push(ch);
-                if measure(&line) > width && line.chars().count() > 1 {
-                    line.pop();
-                    lines.push(std::mem::take(&mut line));
-                    line.push(ch);
-                }
-                if lines.len() > most {
-                    break 'all;
-                }
-            }
-        }
-        lines.push(line);
-        if lines.len() > most {
-            break;
-        }
-    }
-    if lines.len() > most {
-        lines.truncate(most);
-        if let Some(last) = lines.last_mut() {
-            last.push('…');
-        }
-    }
-    lines
-}
-
 impl ConfirmPanel {
     /// The body in as many lines as there is room for between the title and the buttons.
     pub(super) fn body_lines(c: &PanelCanvas<'_>, body: &str, width: f32) -> Vec<String> {
         let mut measure = |text: &str| c.measure_text_w(text, FontRole::Small);
-        wrap(body, width, 2, &mut measure)
+        crate::sonari::dialog::wrap(body, width, 2, &mut measure)
     }
 
     fn new(title: &str, body: &str, confirm: &str, cancel: &str, destructive: bool) -> Self {

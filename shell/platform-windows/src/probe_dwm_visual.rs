@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,12 +60,26 @@ use windows_numerics::Vector2;
 use crate::logs::{self, Log};
 
 const WCA_EXCLUDED_FROM_LIVEPREVIEW: u32 = 13;
-const PROBE_WIN_X: i32 = 80;
-const PROBE_WIN_Y: i32 = 80;
-const PROBE_WIN_W: i32 = 96;
-const PROBE_WIN_H: i32 = 96;
-const BG_WIN_W: i32 = 320;
-const BG_WIN_H: i32 = 240;
+// The windows of the probe are on the screen for about a second, and somebody who just installed
+// Sonari or Mako is looking: they are as small as still tells one from another.
+const PROBE_WIN_X: i32 = 24;
+const PROBE_WIN_Y: i32 = 16;
+const PROBE_WIN_W: i32 = 24;
+const PROBE_WIN_H: i32 = 24;
+const BG_WIN_W: i32 = 64;
+const BG_WIN_H: i32 = 48;
+
+/// What a program that answers it is started with, alone, to try the capture and say by how it ends
+/// whether it works.
+pub(crate) const PROBE_ARG: &str = "--probe-dwm-visual";
+
+/// Whether this program answers [`PROBE_ARG`].
+static ANSWERS: AtomicBool = AtomicBool::new(false);
+
+/// Says that this program answers [`PROBE_ARG`], whatever its file is called. The shell always does.
+pub(crate) fn answers_probe() {
+    ANSWERS.store(true, Ordering::Release);
+}
 
 const IID_INTEROP_COMPOSITOR_FACTORY_PARTNER: GUID =
     GUID::from_u128(0x2211_8adf_23f1_4801_bcfa_66cb_f48c_c51b);
@@ -321,19 +335,19 @@ fn write_probe_cache(path: &Path, build: &str, passed: bool) {
     let _ = std::fs::write(path, body);
 }
 
-/// Whether a process of its own got through it. `None` when it could not be tried: only the shell
-/// knows how to, and what another app of Mako's has to do without says nothing of Windows.
+/// Whether a process of its own got through it. `None` when it could not be tried: only the shell and
+/// Sonari know how to, and what another app of Mako's has to do without says nothing of Windows.
 fn run_isolated_probe_child() -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
     let is_mako_shell = exe
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("mako-shell"));
-    if !is_mako_shell {
+    if !is_mako_shell && !ANSWERS.load(Ordering::Acquire) {
         return None;
     }
     let mut child = Command::new(exe)
-        .arg("--probe-dwm-visual")
+        .arg(PROBE_ARG)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -681,7 +695,7 @@ pub fn run_probe_dwm_visual() -> Result<(), String> {
         lines.push(msg);
     };
 
-    let result = run_probe_inner(&mut log);
+    let result = run_probe_inner(&mut log, (0, 0));
 
     // Also persist the diagnostic trace to `%LOCALAPPDATA%\MakoShell\probe-dwm-visual.log`.
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -699,7 +713,8 @@ pub fn run_probe_dwm_visual() -> Result<(), String> {
     result
 }
 
-fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
+/// `at` is where on the desktop its windows go.
+fn run_probe_inner(log: &mut impl FnMut(String), at: (i32, i32)) -> Result<(), String> {
     let _ro = RoGuard::new().map_err(|e| format!("Step 0 (RoInitialize): {e}"))?;
     let _dq = DispatcherGuard::new().map_err(|e| format!("Step 0 (DispatcherQueue): {e}"))?;
 
@@ -729,7 +744,7 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
     //   there is guaranteed real desktop content beneath the sentinel.
     // - `sentinel_hwnd`: topmost magenta (#FF00FF) window in WDA_NONE + WCA_EXCLUDED_FROM_LIVEPREVIEW
     //   + phwndsExclude (must NOT leak into capture).
-    // - `host_hwnd`: 320x240 WS_EX_NOREDIRECTIONBITMAP host for the DWM shared visual target.
+    // - `host_hwnd`: a WS_EX_NOREDIRECTIONBITMAP host for the DWM shared visual target.
     // SAFETY: Standard Win32 window class & popup creation with WS_EX_NOACTIVATE (zero focus steal).
     let (mon_w, mon_h, _bg_hwnd, bg_raw, sentinel_hwnd, host_hwnd) = unsafe {
         let mon_w = GetSystemMetrics(SM_CXSCREEN).max(320);
@@ -761,8 +776,8 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
             bg_class,
             w!("MakoProbeBackdrop"),
             WS_POPUP,
-            0,
-            0,
+            at.0,
+            at.1,
             BG_WIN_W,
             BG_WIN_H,
             None,
@@ -779,8 +794,8 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
             class_name,
             w!("MakoProbeSentinel"),
             WS_POPUP,
-            PROBE_WIN_X,
-            PROBE_WIN_Y,
+            at.0 + PROBE_WIN_X,
+            at.1 + PROBE_WIN_Y,
             PROBE_WIN_W,
             PROBE_WIN_H,
             None,
@@ -795,8 +810,8 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
             class_name,
             w!("MakoProbeHost"),
             WS_POPUP,
-            0,
-            0,
+            at.0,
+            at.1,
             BG_WIN_W,
             BG_WIN_H,
             None,
@@ -917,12 +932,12 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         .CreateContainerVisual()
         .map_err(|e| format!("Step 2d (CreateContainerVisual): {e}"))?;
     capture_root
-        .SetSize(Vector2::new(320.0, 240.0))
+        .SetSize(Vector2::new(BG_WIN_W as f32, BG_WIN_H as f32))
         .map_err(|e| format!("Step 2d (capture_root.SetSize): {e}"))?;
 
     let direct_wuc_visual: Option<Visual> = match dcomp_visual2.cast::<Visual>() {
         Ok(v) => {
-            let set_sz = v.SetSize(Vector2::new(320.0, 240.0));
+            let set_sz = v.SetSize(Vector2::new(BG_WIN_W as f32, BG_WIN_H as f32));
             let ins = capture_root.Children().and_then(|c| c.InsertAtTop(&v));
             log(format!(
                 "Step 2d OK: IDCompositionVisual2 QI -> Visual succeeded (SetSize={set_sz:?}, InsertAtTop={ins:?})"
@@ -979,13 +994,13 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
 
     let excluded = [sentinel_hwnd.0, host_hwnd.0];
     let mut rc_source = RECT {
-        left: 0,
-        top: 0,
-        right: 320,
-        bottom: 240,
+        left: at.0,
+        top: at.1,
+        right: at.0 + BG_WIN_W,
+        bottom: at.1 + BG_WIN_H,
     };
-    let mut dst_size = SIZE { cx: 320, cy: 240 };
-    // SAFETY: Valid thumbnail handle, excluded HWNDs, 320x240 ROI covering sentinel (80..176), dwFlags = 1.
+    let mut dst_size = SIZE { cx: BG_WIN_W, cy: BG_WIN_H };
+    // SAFETY: Valid thumbnail handle, excluded HWNDs, a ROI covering the sentinel, dwFlags = 1.
     let hr_update = unsafe {
         update_visual_fn(
             raw_thumb,
@@ -1319,5 +1334,31 @@ mod tests {
         write_probe_cache(&path, &key, false);
         assert_eq!(read_probe_cache(&path, &key), Some(false));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_a_program_that_answers_the_probe_is_started_for_it() {
+        // This one is a test program: it would run all the tests again.
+        assert_eq!(run_isolated_probe_child(), None);
+    }
+
+    /// Shows the probe's little windows for a second, on the display furthest to the left that is
+    /// not the main one: `cargo test -p platform-windows --lib the_probe_passes_here -- --ignored`.
+    #[test]
+    #[ignore = "shows windows"]
+    fn the_probe_passes_here() {
+        let Some(display) = crate::dpi::all_monitors_metrics()
+            .into_iter()
+            .filter(|monitor| !monitor.is_primary)
+            .min_by_key(|monitor| monitor.metrics.screen_rect.x)
+        else {
+            eprintln!("there is no second display");
+            return;
+        };
+        let at = (display.metrics.screen_rect.x, display.metrics.screen_rect.y);
+        let mut said = Vec::new();
+        let passed = run_probe_inner(&mut |line| said.push(line), at);
+        assert!(passed.is_ok(), "{passed:?} at {at:?}: {said:#?}");
+        println!("{said:#?}");
     }
 }

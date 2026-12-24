@@ -3,6 +3,11 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod sheet;
+mod welcome;
+pub(crate) use sheet::{Edge, Sheet, SheetLayer};
+pub(crate) use welcome::{Slide, WelcomeLayer, WelcomePanel};
+
 use shell_core::{DockThemeMode, GlassProfile, ScreenRect};
 use windows::Foundation::{IPropertyValue, PropertyValue, TypedEventHandler};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
@@ -22,7 +27,9 @@ use windows::UI::Composition::{
     ContainerVisual, SpriteVisual, Visual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BORDER_MODE_HARD, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_END_CLOSED,
@@ -35,9 +42,13 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISurface2};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, IDXGIDevice, IDXGISurface, IDXGISurface2,
+};
 use windows::Win32::System::WinRT::Composition::{
-    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
+    ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop, ICompositorDesktopInterop,
+    ICompositorInterop,
 };
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
@@ -636,6 +647,7 @@ impl HostBackdrop {
             compositor: self.compositor.clone(),
             shown: false,
             animated: true,
+            grows: true,
         })
     }
 
@@ -649,6 +661,17 @@ impl HostBackdrop {
 
     pub(crate) fn set_opacity(&self, opacity: f32) -> Result<()> {
         self.root.SetOpacity(opacity.clamp(0.0, 1.0))
+    }
+
+    /// The driver took away the device it was drawn with: from now on it is with `dxgi`. The visuals
+    /// stay, and what others show in them. Every surface is empty until it is drawn again: the
+    /// window's own with the next frame, those of the layers over it by whoever has them.
+    pub(crate) fn renew(&mut self, dxgi: &IDXGIDevice) -> Result<()> {
+        let interop = self.graphics.cast::<ICompositionGraphicsDeviceInterop>()?;
+        // SAFETY: A live device of ours, BGRA as the one whose place it takes.
+        unsafe { interop.SetRenderingDevice(dxgi) }?;
+        (self.mask_ready, self.overlay_ready) = (false, false);
+        Ok(())
     }
 
     pub(crate) fn present_overlay(&mut self, rect: ScreenRect, overlay: &[u32]) -> Result<()> {
@@ -807,6 +830,7 @@ pub(crate) struct TopLayer {
     compositor: Compositor,
     shown: bool,
     animated: bool,
+    grows: bool,
 }
 
 /// Where the glass goes within a layer: the panel, its corners' radius.
@@ -823,6 +847,11 @@ impl TopLayer {
     /// Opening and closing move (off for reduced motion).
     pub(crate) fn set_animated(&mut self, animated: bool) {
         self.animated = animated;
+    }
+
+    /// Whether it grows as it comes, or only fades in.
+    pub(crate) fn set_grows(&mut self, grows: bool) {
+        self.grows = grows;
     }
 
     /// Shows premultiplied-BGRA `pixels` (`width` × `height`) at `(x, y)` of the window.
@@ -894,7 +923,9 @@ impl TopLayer {
         grow.SetDuration(time)?;
         for v in visuals {
             v.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
-            v.StartAnimation(&HSTRING::from("Scale"), &grow)?;
+            if self.grows {
+                v.StartAnimation(&HSTRING::from("Scale"), &grow)?;
+            }
         }
         Ok(())
     }
@@ -921,6 +952,16 @@ impl TopLayer {
 
     /// Hides the layer: it fades out (and its glass with it), then shows nothing.
     pub(crate) fn hide(&mut self) {
+        self.leave(1_100_000);
+    }
+
+    /// Hides the layer at once to the eye, as what turns from it comes over it.
+    pub(crate) fn give_way(&mut self) {
+        self.leave(600_000);
+    }
+
+    /// Fades out in `time` (100 ns).
+    fn leave(&mut self, time: i64) {
         if !self.shown {
             return;
         }
@@ -934,7 +975,7 @@ impl TopLayer {
                 .CreateCubicBezierEasingFunction(Vector2::new(0.4, 0.0), Vector2::new(1.0, 1.0))?;
             let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
             fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-            fade.SetDuration(windows::Foundation::TimeSpan { duration: 1_100_000 })?;
+            fade.SetDuration(windows::Foundation::TimeSpan { duration: time })?;
             for v in std::iter::once(&self.visual).chain(self.glass.iter()) {
                 v.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
             }
@@ -1179,6 +1220,18 @@ impl DrawingSurface {
         copy.map_err(|error| draw_error("UploadDrawingSurface", error))
             .and(end)
     }
+}
+
+/// Whether `error` says that the device is gone, and another is to take its place.
+pub(crate) fn says_gone(error: &Error) -> bool {
+    [
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        D2DERR_RECREATE_TARGET,
+    ]
+    .contains(&error.code())
 }
 
 fn draw_error(operation: &str, error: Error) -> Error {

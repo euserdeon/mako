@@ -12,6 +12,11 @@ settings::scene::tests::every_label_fits_in_every_language
 [shell/platform-windows/src/launcher shell/platform-windows/src/ui_text.rs shell/shell-core/src/i18n]
 glass_panels::launcher_panel::tests::the_names_along_the_bottom_fit
 
+[shell/platform-windows/src/sonari shell/platform-windows/src/ui_text.rs shell/shell-core/src/i18n]
+sonari::fits::the_settings
+sonari::welcome::tests::every_page_fits_in_every_language
+sonari::widgets::rows::tests::no_words_of_the_panel_are_cut_short
+
 [shell/platform-windows/src/settings shell/platform-windows/src/app_kit shell/platform-windows/src/ui_text.rs crates/mako-ui]
 settings::scene::tests::settings_rasterizes_opaque_cards_and_a_translucent_sidebar_offscreen
 settings::tests::a_no_to_tools_turns_the_switch_back_off
@@ -48,6 +53,16 @@ dwm_capture::tests::dwm_visual_capture_keeps_wda_none_excludes_dock_and_menu_upd
 dwm_capture::tests::restarting_dwm_visual_capture_in_one_process
 dwm_capture::tests::the_glass_keeps_up_with_an_app_leaving_full_screen
 glass_menu::gpu::tests::what_changes_beside_what_the_island_reads_shows_nowhere_on_it
+
+[shell/platform-windows/src/sonari shell/platform-windows/src/ui_text.rs shell/shell-core/src/sonari crates/mako-ui]
+sonari::guard::tests::a_private_page_is_kept_from_the_same_unless_its_site_is_let_through
+sonari::guard::tests::a_private_window_leaves_the_extension_as_it_is
+sonari::guard::tests::the_lists_make_rules_the_engine_has_room_for
+sonari::guard::tests::what_the_engine_is_given_is_whole_and_made_once
+sonari::menu_marks::tests::every_mark_keeps_its_place_and_its_size_at_every_scale_and_weight
+sonari::start_slide::tests::kept_the_page_looks_as_it_does_drawn_again
+sonari::update::tests::a_look_that_fails_says_why_and_leaves_what_was_ready
+sonari::widgets::sample::tests::every_kind_is_drawn_as_wide_and_as_low_as_it_can_be_pulled
 
 [shell/platform-windows/src/title_strip]
 title_strip::read::tests::the_buttons_are_known_by_how_they_lie

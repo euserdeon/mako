@@ -16,7 +16,7 @@ use super::extensions;
 use super::menu_look::{self, HEADING, Pill, ROW, SEPARATOR};
 use super::scene::Scene;
 use super::web::{Bounds, ExtensionInfo};
-use super::{SonariApp, tokens};
+use super::SonariApp;
 
 const WIDTH: f32 = 288.0;
 const SHADOW: f32 = 44.0;
@@ -138,11 +138,7 @@ pub(super) fn draw(
     palette: &ThemeTokens,
     s: f32,
 ) {
-    let dark = palette.dark;
-    let (radius, _, pill_radius) = menu_look::radii(s);
-    super::glass::panel_shadow(canvas, geom.panel, radius, dark, s);
-    canvas.fill_rounded_rect(geom.panel, radius, super::glass::popover_fill(dark));
-    canvas.stroke_rounded_rect_specular(geom.panel, radius, palette.panel_rim, palette.panel_rim_low);
+    let (_, _, pill_radius) = menu_look::radii(s);
     pill.draw(canvas, pill_radius, palette.blue);
     let ink = palette.primary;
     let body = (Typography::BODY * s).round();
@@ -228,18 +224,25 @@ impl SonariApp {
     /// A press on the corner. True when it was on it (or closed it).
     pub(super) fn corner_press(&mut self, window: &mut crate::app_window::MakoAppWindow, x: f32, y: f32) -> bool {
         // A click outside the floating popup closes it, as Chrome's does.
+        let on_button = self.layout.extensions.is_some_and(|r| r.contains(x, y));
         if let Some(popup) = self.web.overlay()
             && !popup.contains(x as i32, y as i32)
-            && !self.layout.extensions.is_some_and(|r| r.contains(x, y))
         {
             self.web.close_overlay();
+            // The button it hangs from only closes it.
+            if on_button {
+                self.focus_page(window);
+                return true;
+            }
         }
         let Some(geom) = self.corner_geom.clone() else {
             return false;
         };
         if !geom.contains(x, y) {
-            let on_button = self.layout.extensions.is_some_and(|r| r.contains(x, y));
             self.close_corner();
+            if on_button {
+                self.focus_page(window);
+            }
             return on_button;
         }
         match geom.part_at(x, y) {
@@ -305,7 +308,7 @@ impl SonariApp {
         }
         self.load_extension_icons();
         let t = shell_core::i18n::sonari_strings_in(self.lang);
-        let palette = tokens(&self.appearance, self.dark());
+        let palette = self.tokens_on(self.top_layer.as_ref());
         let button = self.layout.extensions.unwrap_or_default();
         let geom = geometry(self.engine_extensions.len(), button, self.layout.width, self.scale);
         let (w, h) = (geom.layer.width as usize, geom.layer.height as usize);

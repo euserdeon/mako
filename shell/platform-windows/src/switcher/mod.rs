@@ -24,13 +24,13 @@ use shell_core::{
     SwitcherPhase, WindowId, WindowInfo, WindowSwitcherState,
 };
 use windows::Win32::Foundation::{
-    HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -49,6 +49,7 @@ use crate::glass_menu::gpu::MenuShader;
 use crate::glass_menu::HighResTimer;
 use crate::icons::{WM_APP_ICON_READY, Win32IconProvider, downscale_area_premul};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
+use crate::pointer_rest::{POINTER_REACH_DIP, PointerRest, pointer_at};
 use crate::tracker::ComStaGuard;
 use crate::win_anim::NextForward;
 use crate::window::DockWakeHandle;
@@ -209,47 +210,15 @@ enum PointerEvent {
     Wheel(i32),
 }
 
-/// How far (DIPs) the pointer has to go before it means something: more than a mouse that is only
-/// nudged, or touched to be held.
-const POINTER_REACH_DIP: f32 = 4.0;
-
-/// Where the pointer was left, while it is only lying there. The switcher opens under it, and its
-/// icons move under it, and Windows reports both as the pointer moving: an app would be chosen
-/// that nobody pointed at. It counts again once it has really been moved.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct PointerRest {
-    at: Option<(i32, i32)>,
-    /// Moved since the switcher opened: until then its buttons and wheel do nothing either.
-    used: bool,
-}
-
+/// The switcher opens under the pointer, and its icons move under it: until it is moved, its buttons
+/// and wheel do nothing either.
 impl PointerRest {
-    fn opened(at: (i32, i32)) -> Self {
-        Self {
-            at: Some(at),
-            used: false,
-        }
-    }
-
-    /// A key chose the app: the pointer, wherever it lies, does not take that back.
-    fn rest(&mut self, at: (i32, i32)) {
-        self.at = Some(at);
-    }
-
     /// Whether `ev` is the user's doing, with the pointer at `at` (screen pixels).
     fn counts(&mut self, ev: &PointerEvent, at: (i32, i32), reach: f32) -> bool {
-        if let Some((x, y)) = self.at {
-            let far = ((at.0 - x) as f32).hypot((at.1 - y) as f32);
-            if far >= reach {
-                *self = Self {
-                    at: None,
-                    used: true,
-                };
-            }
-        }
+        let chooses = self.told(at, reach);
         match ev {
-            PointerEvent::Move(..) => self.at.is_none(),
-            _ => self.used,
+            PointerEvent::Move(..) => chooses,
+            _ => self.used(),
         }
     }
 }
@@ -267,14 +236,6 @@ fn open_monitor() -> MonitorMetrics {
         return on;
     }
     pointer_monitor_metrics()
-}
-
-/// The pointer's place on the screen.
-fn pointer_at() -> (i32, i32) {
-    let mut at = POINT::default();
-    // SAFETY: Read-only cursor query into a local.
-    let _ = unsafe { GetCursorPos(&mut at) };
-    (at.x, at.y)
 }
 
 const WAKE_DISPLAY: u32 = 1;

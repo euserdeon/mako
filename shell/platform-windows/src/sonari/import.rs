@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use shell_core::sonari::import::{
     Imported, chromium_bookmarks, chromium_last_profile, chromium_time, html_bookmarks,
 };
-use shell_core::sonari::library::{Bookmark, Visit};
+use shell_core::sonari::library::{Bookmark, MOST_DEPTH, Visit};
 
 use crate::app_window::AppWakeHandle;
 
@@ -116,9 +116,15 @@ impl Importer {
         }
     }
 
+    /// The window is another one now.
+    pub(super) fn wakes(&mut self, wake: AppWakeHandle) {
+        self.wake = wake;
+    }
+
     /// Reads `found`'s bookmarks and history.
-    pub(super) fn start_browser(&mut self, found: Found) {
-        self.run(move || read_browser(&found));
+    /// `other` names the folder for what was outside its bookmarks bar.
+    pub(super) fn start_browser(&mut self, found: Found, other: &'static str) {
+        self.run(move || read_browser(&found, other));
     }
 
     /// Reads a bookmarks HTML file.
@@ -158,10 +164,10 @@ impl Importer {
     }
 }
 
-fn read_browser(found: &Found) -> Outcome {
+fn read_browser(found: &Found, other: &str) -> Outcome {
     let from = Some(found.browser);
     let read = if found.browser == Browser::Firefox {
-        read_firefox(&found.profile)
+        read_firefox(&found.profile, other)
     } else {
         read_chromium(&found.profile)
     };
@@ -218,26 +224,10 @@ fn read_chromium(profile: &Path) -> Option<(Imported, bool)> {
 }
 
 /// Firefox: bookmarks and history are both in `places.sqlite`.
-fn read_firefox(profile: &Path) -> Option<(Imported, bool)> {
+fn read_firefox(profile: &Path, other: &str) -> Option<(Imported, bool)> {
     let places = profile.join("places.sqlite");
     let imported = with_copy(&places, |db| {
-        let mut marks = db
-            .prepare(
-                "SELECT b.title, p.url FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id \
-                 WHERE b.type = 1 AND p.url NOT LIKE 'place:%' ORDER BY b.parent, b.position",
-            )
-            .ok()?;
-        let favorites = marks
-            .query_map([], |row| {
-                Ok(Bookmark {
-                    title: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    url: row.get(1)?,
-                })
-            })
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|b| b.url.starts_with("http"))
-            .collect();
+        let favorites = firefox_favorites(db, other)?;
         let mut visits = db
             .prepare(
                 "SELECT url, title, visit_count, last_visit_date, typed FROM moz_places \
@@ -265,6 +255,66 @@ fn read_firefox(profile: &Path) -> Option<(Imported, bool)> {
         Some(Imported { favorites, history })
     })?;
     Some((imported, false))
+}
+
+/// A row of Firefox's bookmarks.
+struct Mark {
+    id: i64,
+    parent: i64,
+    guid: String,
+    title: String,
+    /// None for a folder.
+    url: Option<String>,
+}
+
+/// Firefox's bookmarks with their folders: its toolbar's first, then its menu's, the other ones
+/// and the phone's together in a folder called `other`. Tags are kept as folders too: not taken.
+fn firefox_favorites(db: &Connection, other: &str) -> Option<Vec<Bookmark>> {
+    let mut query = db
+        .prepare(
+            "SELECT b.id, b.parent, b.guid, b.title, b.type, p.url FROM moz_bookmarks b \
+             LEFT JOIN moz_places p ON b.fk = p.id WHERE b.type IN (1, 2) ORDER BY b.parent, b.position",
+        )
+        .ok()?;
+    let marks: Vec<Mark> = query
+        .query_map([], |row| {
+            let folder = row.get::<_, i64>(4)? == 2;
+            Ok(Mark {
+                id: row.get(0)?,
+                parent: row.get(1)?,
+                guid: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                url: if folder { None } else { Some(row.get::<_, Option<String>>(5)?.unwrap_or_default()) },
+            })
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    // What the folder `parent` holds. A folder inside itself, in a broken file, ends here too.
+    fn inside(marks: &[Mark], parent: i64, depth: usize) -> Vec<Bookmark> {
+        marks
+            .iter()
+            .filter(|m| m.parent == parent && m.id != parent)
+            .filter_map(|m| match &m.url {
+                Some(url) => url.starts_with("http").then(|| Bookmark::page(&m.title, url)),
+                None if depth < MOST_DEPTH => Some(Bookmark::folder(&m.title, inside(marks, m.id, depth + 1))),
+                None => None,
+            })
+            .collect()
+    }
+    let root = |guid: &str| {
+        marks
+            .iter()
+            .find(|m| m.guid == guid)
+            .map(|m| inside(&marks, m.id, 0))
+            .unwrap_or_default()
+    };
+    let mut favorites = root("toolbar_____");
+    let rest: Vec<Bookmark> = ["menu________", "unfiled_____", "mobile______"].into_iter().flat_map(root).collect();
+    if !rest.is_empty() {
+        favorites.push(Bookmark::folder(other, rest));
+    }
+    Some(favorites)
 }
 
 /// Runs `read` on a copy of the database at `path` (and of its journal), so a browser that has
@@ -342,18 +392,32 @@ mod tests {
                 "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, \
                    hidden INTEGER, last_visit_date INTEGER, typed INTEGER);
                  CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, \
-                   position INTEGER, title TEXT);
+                   position INTEGER, title TEXT, guid TEXT);
+                 INSERT INTO moz_places VALUES (3, 'https://news.com/', 'News', 1, 1, NULL, 0);
+                 INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 0, '', 'root________');
+                 INSERT INTO moz_bookmarks VALUES (2, 2, NULL, 1, 0, 'menu', 'menu________');
+                 INSERT INTO moz_bookmarks VALUES (3, 2, NULL, 1, 1, 'toolbar', 'toolbar_____');
+                 INSERT INTO moz_bookmarks VALUES (4, 2, NULL, 1, 2, 'tags', 'tags________');
+                 INSERT INTO moz_bookmarks VALUES (5, 2, NULL, 1, 3, 'unfiled', 'unfiled_____');
+                 INSERT INTO moz_bookmarks VALUES (10, 2, NULL, 3, 0, 'Dev', 'aaaaaaaaaaaa');
+                 INSERT INTO moz_bookmarks VALUES (11, 1, 1, 10, 0, 'Rust Lang', 'aaaaaaaaaaab');
+                 INSERT INTO moz_bookmarks VALUES (12, 1, 2, 3, 1, 'Recent', 'aaaaaaaaaaac');
+                 INSERT INTO moz_bookmarks VALUES (13, 1, 3, 5, 0, 'News', 'aaaaaaaaaaad');
+                 INSERT INTO moz_bookmarks VALUES (14, 2, NULL, 4, 0, 'a tag', 'aaaaaaaaaaae');
+                 INSERT INTO moz_bookmarks VALUES (15, 1, 1, 14, 0, NULL, 'aaaaaaaaaaaf');
                  INSERT INTO moz_places VALUES (1, 'https://rust-lang.org/', 'Rust', 4, 0, 1700000000000000, 1);
-                 INSERT INTO moz_places VALUES (2, 'place:sort=8', NULL, 0, 0, NULL, 0);
-                 INSERT INTO moz_bookmarks VALUES (1, 1, 1, 3, 0, 'Rust Lang');
-                 INSERT INTO moz_bookmarks VALUES (2, 1, 2, 3, 1, 'Recent');",
+                 INSERT INTO moz_places VALUES (2, 'place:sort=8', NULL, 0, 0, NULL, 0);",
             )
             .unwrap();
         }
-        let (imported, locked) = read_firefox(&dir).expect("read");
+        let (imported, locked) = read_firefox(&dir, "Others").expect("read");
         assert!(!locked);
-        assert_eq!(imported.favorites.len(), 1);
-        assert_eq!(imported.favorites[0].title, "Rust Lang");
+        let [dev, others] = imported.favorites.as_slice() else {
+            panic!("the toolbar's folder and the others': {:?}", imported.favorites);
+        };
+        assert_eq!((dev.title.as_str(), dev.items()[0].title.as_str()), ("Dev", "Rust Lang"));
+        assert_eq!((others.title.as_str(), others.items()[0].title.as_str()), ("Others", "News"));
+        assert_eq!(others.items().len(), 1, "no tag, no list Firefox makes itself");
         assert_eq!(imported.history.len(), 1);
         assert_eq!(imported.history[0].last, 1_700_000_000);
         let _ = std::fs::remove_dir_all(&dir);

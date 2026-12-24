@@ -692,7 +692,9 @@ pub fn run_top_bar_item_session(
         on_theme(mode);
     };
     let mut first_popup = true;
+    let mut glided = false;
     while let Some(item_id) = current.take() {
+        let follows_pointer = std::mem::take(&mut glided);
         let theme = live_theme.borrow().clone();
         let ctx = &TopBarSessionContext {
             theme: &theme,
@@ -726,9 +728,11 @@ pub fn run_top_bar_item_session(
                     backdrop,
                     &scrub_targets,
                     Some(item_id),
+                    follows_pointer,
                 );
                 match outcome {
                     GlassMenuOutcome::ScrubTo(next_id) => {
+                        glided = true;
                         current = Some(next_id);
                     }
                     GlassMenuOutcome::NavigateHorizontal(delta) => {
@@ -965,6 +969,7 @@ pub fn run_top_bar_item_session(
                 };
                 match outcome {
                     PanelOutcome::ScrubTo(next_id) => {
+                        glided = true;
                         current = Some(next_id);
                     }
                     PanelOutcome::NavigateHorizontal(delta) => {

@@ -72,13 +72,12 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    #[cfg(test)]
-    pub(crate) fn here(port: u16) -> Self {
-        Self { host: "127.0.0.1".to_string(), port, secure: false }
-    }
-
     pub(crate) fn https(host: &str) -> Self {
         Self { host: host.to_string(), port: INTERNET_DEFAULT_HTTPS_PORT, secure: true }
+    }
+
+    pub(crate) fn here(port: u16) -> Self {
+        Self { host: "127.0.0.1".to_string(), port, secure: false }
     }
 }
 

@@ -90,6 +90,14 @@ Optional Windows installer (Inno Setup 6):
 iscc /DMyAppVersion=0.1.0 installer\mako.iss
 ```
 
+Sonari alone, with its installer (NSIS 3) and what it updates itself with:
+
+```powershell
+.\scripts\package-sonari.ps1 -Unsigned
+```
+
+Its version is its own, in `shell/sonari-bin/Cargo.toml`. For a release, make the key once with `scripts/sonari-update-key.ps1` and leave `-Unsigned` out: Sonari only takes updates signed with it.
+
 Keep all ten executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-sonari.exe`, `mako-ctl.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 
 ## Running & Essential Shortcuts
@@ -146,3 +154,7 @@ Licensed under the [GNU General Public License v3.0](LICENSE).
 The interface's icons are [Cupertino Icons](https://pub.dev/packages/cupertino_icons), © 2016 Vladimir Kharlampidi, under the [MIT License](crates/mako-ui/assets/cupertino/LICENSE).
 
 The emojis' list, names and search words are from the [Unicode CLDR](https://cldr.unicode.org), © Unicode, Inc., under the [Unicode License v3](shell/shell-core/src/i18n/emoji/LICENSE). The emojis themselves are the ones in Windows. The 3D ones offered in their place are Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the [SIL Open Font License 1.1](https://github.com/googlefonts/noto-emoji/blob/3f09871afd5de7289104b2feb6192f5c196af32a/3D/fonts/LICENSE): they are not part of Mako, which downloads them from Google's repository when asked to.
+
+Sonari recognizes trackers with [EasyPrivacy](shell/platform-windows/src/sonari/easyprivacy.txt), by [the EasyList authors](https://easylist.to), under the [GNU General Public License v3.0 or later](https://easylist.to/pages/licence.html). It recognizes ads with [EasyList](shell/platform-windows/src/sonari/blocklists/easylist.txt), by the same authors; with [uBlock filters](https://github.com/uBlockOrigin/uAssets), by Raymond Hill and the uBlock Origin contributors (GPL-3.0); and with the [AdGuard Spanish/Portuguese filter](https://github.com/AdguardTeam/AdguardFilters), by AdGuard (GPL-3.0). The page scripts and stand-ins those lists name are [uBlock Origin](https://github.com/gorhill/uBlock)'s (GPL-3.0-or-later).
+
+Sonari's downloads in several parts follow the engine of [AB Download Manager](https://github.com/amir1376/ab-download-manager), by amir1376 and its contributors ([Apache-2.0](https://github.com/amir1376/ab-download-manager/blob/master/LICENSE)), written anew in Rust.

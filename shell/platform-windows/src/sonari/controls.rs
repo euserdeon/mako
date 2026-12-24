@@ -36,6 +36,22 @@ impl Controls {
         self.list.as_ref().is_some_and(PopupList::is_open)
     }
 
+    /// The open list goes, with nothing chosen.
+    pub(super) fn close_list(&mut self, now: Instant) {
+        if let Some(list) = self.list.as_mut() {
+            list.close(now);
+        }
+    }
+
+    /// The line of the page's list whose control is held or open.
+    pub(super) fn of_line(&self) -> Option<usize> {
+        let held = self.switches.control.filter(|_| self.switches.pressed);
+        match self.list.as_ref().map(|list| list.id).or(held) {
+            Some(Key::Line(n)) => Some(n),
+            _ => None,
+        }
+    }
+
     /// Leaving the page: nothing stays held or open.
     pub(super) fn reset(&mut self) {
         *self = Self::default();
@@ -55,20 +71,32 @@ pub(super) fn rail(control: RectF, s: f32) -> RectF {
 }
 
 /// The step of `count` nearest `x` along `rail`.
-fn step_at(rail: RectF, x: f32, count: usize) -> usize {
+pub(super) fn step_at(rail: RectF, x: f32, count: usize) -> usize {
     let t = ((x - rail.x) / rail.width.max(1.0)).clamp(0.0, 1.0);
     (t * count.saturating_sub(1) as f32).round() as usize
 }
 
 impl SonariApp {
+    /// Turns a switch of the settings, wherever it is. One that puts a widget on the Start Page, or
+    /// takes it from there, can be undone there.
+    pub(super) fn turn_switch(&mut self, key: Key, on: bool) {
+        if self.turn_line(key, on) {
+            return;
+        }
+        let before = self.prefs.settings.start_pages.clone();
+        prefs::set_toggle(&mut self.prefs.settings, key, on);
+        self.page_steps.done(before, &self.prefs.settings.start_pages);
+    }
+
     /// The row of the settings page showing `key`.
-    fn pref_row(&self, key: Key) -> Option<prefs::Row> {
-        self.prefs_groups().into_iter().flat_map(|g| g.rows).find(|r| r.key == key)
+    fn pref_row(&mut self, key: Key) -> Option<prefs::Row> {
+        let t = self.strings();
+        self.prefs_page().row(key, t)
     }
 
     fn pref_rect(&mut self, key: Key) -> Option<RectF> {
-        let groups = self.prefs_groups();
-        self.prefs_geom(&groups).control(key)
+        let page = self.prefs_page();
+        self.prefs_geom(&page).control(key)
     }
 
     fn redraw_controls(&mut self) {
@@ -89,15 +117,12 @@ impl SonariApp {
             self.redraw_controls();
             return true;
         }
-        let groups = self.prefs_groups();
-        let geom = self.prefs_geom(&groups);
-        let Some(PrefHit::Control(key)) = geom.hit(x, y) else {
+        let page = self.prefs_page();
+        let geom = self.prefs_geom(&page);
+        let Some(PrefHit::Control(key)) = geom.hit_on(&page, self.prefs_nav.state.choosing, x, y) else {
             return false;
         };
-        let (Some(row), Some(rect)) = (
-            groups.iter().flat_map(|g| &g.rows).find(|r| r.key == key),
-            geom.control(key),
-        ) else {
+        let (Some(row), Some(rect)) = (page.row(key, self.strings()), geom.control(key)) else {
             return false;
         };
         let reduced = self.reduced_motion();
@@ -109,16 +134,12 @@ impl SonariApp {
                 false
             }
             Control::Choice(choices, current) => {
-                let widest = choices
-                    .iter()
-                    .map(|c| popup::label_width(&mut self.scene.text, c, self.scale))
-                    .fold(0.0, f32::max);
-                let items: Vec<PopupItem> = choices.iter().map(|c| PopupItem::label(c.clone())).collect();
-                let mut list = PopupList::open(key, rect, items, Some(*current), widest, self.layout.page, self.scale, now);
-                list.set_reduced_motion(reduced);
-                list.press(x, y, true, now);
-                self.controls.list = Some(list);
-                self.redraw_controls();
+                self.prefs_nav.leave_fields();
+                self.prefs_search_focused = false;
+                self.open_list_of(key, rect, choices, *current);
+                if let Some(list) = self.controls.list.as_mut() {
+                    list.press(x, y, true, now);
+                }
                 true
             }
             Control::Slider { count, .. } => {
@@ -130,6 +151,46 @@ impl SonariApp {
             }
             _ => false,
         }
+    }
+
+    fn open_list_of(&mut self, key: Key, rect: RectF, choices: &[String], current: usize) {
+        let widest = choices.iter().map(|c| popup::label_width(&mut self.scene.text, c, self.scale)).fold(0.0, f32::max);
+        let items: Vec<PopupItem> = choices.iter().map(|c| PopupItem::label(c.clone())).collect();
+        let mut list = PopupList::open(key, rect, items, Some(current), widest, self.layout.page, self.scale, Instant::now());
+        list.set_reduced_motion(self.reduced_motion());
+        self.controls.list = Some(list);
+        self.redraw_controls();
+    }
+
+    /// The keyboard opens the list of `key`, or has its switch start on its way. False when it is
+    /// no list: what a click does is still to be done.
+    pub(super) fn open_control(&mut self, key: Key) -> bool {
+        match (self.pref_row(key).map(|row| row.control), self.pref_rect(key)) {
+            (Some(Control::Choice(choices, current)), Some(rect)) => {
+                self.open_list_of(key, rect, &choices, current);
+                true
+            }
+            (Some(Control::Toggle(on)), _) => {
+                let reduced = self.reduced_motion();
+                self.controls.switches.set_reduced_motion(reduced);
+                self.controls.switches.begin(key, on);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The arrows on a slider: a step up or down. False when `key` is none.
+    pub(super) fn nudge_slider(&mut self, window: &mut MakoAppWindow, key: Key, up: bool) -> bool {
+        let Some(Control::Slider { index, count, .. }) = self.pref_row(key).map(|row| row.control) else {
+            return false;
+        };
+        let to = index.saturating_add_signed(if up { 1 } else { -1 }).min(count.saturating_sub(1));
+        if to != index && self.choose_pref(key, to) {
+            self.settings_changed(window);
+        }
+        self.damage.mark(Damage::Full);
+        true
     }
 
     /// The pointer moved on the settings page.
@@ -165,8 +226,9 @@ impl SonariApp {
             match list.release(x, y, now) {
                 Release::Choose(index) => {
                     list.close(now);
-                    prefs::set_choice(&mut self.prefs.settings, key, index);
-                    self.settings_changed(window);
+                    if self.choose_pref(key, index) {
+                        self.settings_changed(window);
+                    }
                 }
                 Release::Dismiss => list.close(now),
                 Release::Keep => {}
@@ -176,6 +238,7 @@ impl SonariApp {
         }
         if self.controls.dragging.take().is_some() {
             self.controls.knob.pointer = None;
+            self.follow_zooms();
             self.persist(window);
             self.redraw_controls();
             return true;
@@ -185,13 +248,9 @@ impl SonariApp {
             let dragged = self.controls.switches.release();
             self.redraw_controls();
             if let (Some(key), Some(on)) = (key, dragged) {
-                match key {
-                    Key::ExtEnabled(n) => self.set_extension_enabled(n, on),
-                    _ => {
-                        prefs::set_toggle(&mut self.prefs.settings, key, on);
-                        self.settings_changed(window);
-                    }
-                }
+                self.prefs_nav.pressed = None;
+                self.turn_switch(key, on);
+                self.settings_changed(window);
                 return true;
             }
         }
@@ -204,8 +263,8 @@ impl SonariApp {
         if key == Key::PageZoom && ZOOM_STEPS.get(index).is_some_and(|z| (z - before).abs() < 0.001) {
             return;
         }
-        prefs::set_choice(&mut self.prefs.settings, key, index);
-        self.web.set_settings(&self.prefs.settings);
+        self.choose_pref(key, index);
+        self.web.set_settings(&self.engine_settings());
         self.damage.mark(Damage::Full);
     }
 
@@ -222,15 +281,19 @@ impl SonariApp {
             vk::DOWN => {
                 list.step_highlight(true);
             }
-            vk::ENTER => {
+            vk::ENTER | vk::SPACE => {
                 let chosen = list.highlighted().map(|i| (list.id, i));
                 list.close(now);
-                if let Some((id, index)) = chosen {
-                    prefs::set_choice(&mut self.prefs.settings, id, index);
+                if let Some((id, index)) = chosen
+                    && self.choose_pref(id, index)
+                {
                     self.settings_changed(window);
                 }
             }
-            vk::ESCAPE => list.close(now),
+            vk::HOME | vk::END => {
+                list.step_to_edge(key == vk::END);
+            }
+            vk::ESCAPE | vk::TAB => list.close(now),
             _ => {}
         }
         self.redraw_controls();
@@ -296,5 +359,18 @@ mod tests {
         assert_eq!(step_at(r, r.x - 50.0, 9), 0);
         assert_eq!(step_at(r, r.right() + 50.0, 9), 8);
         assert_eq!(step_at(r, r.x + r.width * 0.5, 9), 4);
+    }
+
+    #[test]
+    fn a_list_closes_when_the_window_is_left() {
+        let (now, page) = (Instant::now(), RectF::new(0.0, 0.0, 800.0, 600.0));
+        let mut controls = Controls::default();
+        controls.close_list(now);
+        let items = vec![PopupItem::label("Google".to_string()), PopupItem::label("DuckDuckGo".to_string())];
+        let list = PopupList::open(Key::SearchEngine, RectF::new(300.0, 200.0, 160.0, 24.0), items, Some(0), 120.0, page, 1.0, now);
+        controls.list = Some(list);
+        assert!(controls.listing());
+        controls.close_list(now);
+        assert!(!controls.listing());
     }
 }

@@ -9,8 +9,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use sha2::{Digest, Sha256};
 use shell_core::sonari::extensions::{
-    Manifest, base64, crx3_keys, default_locale, id_from_hash, manifest_with_key, parse_manifest,
-    version_key, zip_offset,
+    Manifest, base64, built_in_ids, crx3_keys, default_locale, id_from_hash, manifest_with_key,
+    parse_manifest, version_key, zip_offset,
 };
 
 use super::import::{self, Browser};
@@ -135,10 +135,10 @@ pub(super) fn read_manifest(dir: &Path) -> Option<Manifest> {
     let own: &[&str] = match shell_core::i18n::active_language() {
         shell_core::Language::PtBr => &["pt_BR", "pt", "pt_PT"],
         shell_core::Language::EnUs => &["en_US", "en"],
-        shell_core::Language::EsEs => &["es", "es_419"],
-        shell_core::Language::FrFr => &["fr"],
-        shell_core::Language::DeDe => &["de"],
-        shell_core::Language::ItIt => &["it"],
+        shell_core::Language::EsEs => &["es", "es_ES", "es_419"],
+        shell_core::Language::FrFr => &["fr", "fr_FR"],
+        shell_core::Language::DeDe => &["de", "de_DE"],
+        shell_core::Language::ItIt => &["it", "it_IT"],
     };
     let messages = own
         .iter()
@@ -284,36 +284,61 @@ pub(super) fn forget(id: &str) {
     }
 }
 
-/// An extension another browser on this PC has.
+/// An extension the other browsers on this PC have: the newest copy, and every browser with it.
 #[derive(Clone, Debug)]
 pub(super) struct Elsewhere {
-    pub browser: Browser,
+    pub browsers: Vec<Browser>,
     pub dir: PathBuf,
     pub manifest: Manifest,
 }
 
-/// The extensions of the other Chromium browsers, the newest version of each.
+/// The extensions of the other Chromium browsers, the newest version of each, one entry for an
+/// extension more than one has. The browsers' own parts (their PDF viewer, Edge's text helpers)
+/// stay out.
 pub(super) fn installed_elsewhere() -> Vec<Elsewhere> {
-    let mut out = Vec::new();
+    let mut out: Vec<Elsewhere> = Vec::new();
     for found in import::find_all().into_iter().filter(|f| f.browser != Browser::Firefox) {
         let Ok(ids) = std::fs::read_dir(found.profile.join("Extensions")) else {
             continue;
         };
+        let files = [found.profile.join("Secure Preferences"), found.profile.join("Preferences")];
+        let own: Vec<String> = files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|json| built_in_ids(&json))
+            .collect();
         for id in ids.filter_map(Result::ok) {
+            if own.iter().any(|o| *o == id.file_name().to_string_lossy()) {
+                continue;
+            }
             let newest = std::fs::read_dir(id.path()).ok().and_then(|versions| {
                 versions
                     .filter_map(Result::ok)
                     .filter(|v| v.path().join("manifest.json").is_file())
                     .max_by_key(|v| version_key(&v.file_name().to_string_lossy()))
             });
-            if let Some(version) = newest
-                && let Some(manifest) = read_manifest(&version.path())
-            {
-                out.push(Elsewhere {
-                    browser: found.browser,
+            let Some(version) = newest else {
+                continue;
+            };
+            let Some(manifest) = read_manifest(&version.path()) else {
+                continue;
+            };
+            let name = manifest.name.to_lowercase();
+            match out.iter_mut().find(|e| e.manifest.name.to_lowercase() == name) {
+                Some(seen) => {
+                    if !seen.browsers.contains(&found.browser) {
+                        seen.browsers.push(found.browser);
+                    }
+                    if version_key(&manifest.version) > version_key(&seen.manifest.version) {
+                        seen.dir = version.path();
+                        seen.manifest = manifest;
+                    }
+                }
+                None => out.push(Elsewhere {
+                    browsers: vec![found.browser],
                     dir: version.path(),
                     manifest,
-                });
+                }),
             }
         }
     }
@@ -338,6 +363,11 @@ impl Installer {
             wake,
             busy: false,
         }
+    }
+
+    /// The window is another one now.
+    pub(super) fn wakes(&mut self, wake: AppWakeHandle) {
+        self.wake = wake;
     }
 
     pub(super) fn start(&mut self, job: Job) {

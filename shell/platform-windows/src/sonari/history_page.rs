@@ -19,7 +19,7 @@ use mako_ui::widgets::segmented::{Segment, draw_segmented_sized};
 use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
 use shell_core::calendar::text::{format_time, long_date};
 use shell_core::calendar::{CalendarStrings, Date, TimeOfDay};
-use shell_core::i18n::{UiStrings, fill};
+use shell_core::i18n::{UiStrings, counted, fill};
 use shell_core::sonari::display_address;
 use shell_core::sonari::history::{Line, Period, Row, rows};
 use shell_core::sonari::library::Visit;
@@ -271,7 +271,7 @@ pub(super) fn chosen(line: &Line, history: &[Visit]) -> Option<(String, i64)> {
 }
 
 /// A colour of a site's own, for the tile that stands in for its icon.
-fn tile_color(site: &str) -> u32 {
+pub(super) fn tile_color(site: &str) -> u32 {
     const COLORS: [u32; 6] = [0xFF_0A84FF, 0xFF_30B0C7, 0xFF_34C759, 0xFF_FF9F0A, 0xFF_FF375F, 0xFF_BF5AF2];
     let n = site.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
     COLORS[n as usize % COLORS.len()]
@@ -313,9 +313,9 @@ impl Scene {
         self.text.draw_text_in_rect(&mut canvas, t.history_title, g.title, FontFace::Semibold, (28.0 * s).round(), palette.primary);
         let selecting = !view.selected.is_empty();
         let summary = if selecting {
-            fill(t.history_selected, &[&view.selected.len()])
+            counted(view.selected.len(), t.history_selected_one, t.history_selected)
         } else {
-            fill(t.history_summary, &[&view.listing.lines.len()])
+            counted(view.listing.lines.len(), t.history_summary_one, t.history_summary)
         };
         self.text.draw_text_in_rect(&mut canvas, &summary, g.summary, FontFace::Regular, size, if selecting { palette.blue } else { palette.secondary });
         let buttons: Vec<(HistoryItem, RectF, &str, bool)> = if selecting {

@@ -1,0 +1,678 @@
+//! The welcome screen over the window: shown the first time Sonari opens and from the settings
+//! after that. What it chooses are the settings themselves, taken up as they are chosen, and what
+//! it brings over goes through the settings' own import.
+
+use std::time::{Duration, Instant};
+
+use mako_ui::canvas::Canvas;
+use mako_ui::geom::RectF;
+use mako_ui::widgets::switch::{SwitchMotion, SwitchPhysics, TRAVEL};
+use shell_core::Language;
+use shell_core::i18n::{LanguagePreference, sonari_strings_in};
+use shell_core::sonari::settings::{SearchEngine, SonariSettings, TabLayout, ThemeChoice};
+use shell_core::sonari::{OwnPage, START_URL};
+
+use super::glass_layer::GlassLayer;
+use super::import::{Browser, Outcome};
+use super::language::language_name;
+use super::prefs::{self, Key};
+use super::welcome::{self, Bringing, Geom, Look, Page, Part, Step};
+use super::{Damage, SonariApp, apps, browser_name, tokens};
+use crate::app_window::{MakoAppWindow, WinModifiers, vk};
+use crate::comp_backdrop::{Slide, WelcomeLayer, WelcomePanel};
+
+/// How much black goes over the window behind the panel.
+const SHADE: f32 = 0.22;
+/// Its layer is let go once it has faded away.
+const GONE: Duration = Duration::from_millis(260);
+/// The sides of the browsers' icons and of Sonari's own, in DIPs.
+const BROWSER_ICON: f32 = 24.0;
+const APP_ICON: f32 = 56.0;
+
+/// What a picture of the panel depends on besides what is on its page.
+#[derive(Clone, Copy, PartialEq)]
+struct Ground {
+    panel: WelcomePanel,
+    dark: bool,
+    accent: u32,
+    lang: Language,
+    /// Whether Sonari's own icon is here.
+    icon: bool,
+}
+
+struct Guide {
+    step: Step,
+    /// Asked for from the settings: the end goes to the Start Page.
+    again: bool,
+    languages: Vec<Option<LanguagePreference>>,
+    /// The other browsers' programs, for their icons.
+    programs: Vec<(Browser, String)>,
+    hover: Option<Part>,
+    pressed: Option<Part>,
+    focus: Option<Part>,
+    scroll: f32,
+    slide: Slide,
+    switches: SwitchPhysics<Key>,
+    motion: Option<SwitchMotion<Key>>,
+    /// What is on the layer now, and where its parts are.
+    shown: Option<(Ground, Page, Geom)>,
+}
+
+#[derive(Default)]
+pub(super) struct Welcome {
+    guide: Option<Guide>,
+    layer: Option<WelcomeLayer>,
+    /// Since when the layer is fading away.
+    going: Option<Instant>,
+    /// What is being brought over from here (none is the bookmarks file), and what came.
+    bringing: Option<Option<Browser>>,
+    brought: Vec<Browser>,
+    pixels: Vec<u32>,
+}
+
+impl Welcome {
+    pub(super) fn open(&self) -> bool {
+        self.guide.is_some()
+    }
+
+    /// Whether `(x, y)` is on the panel, whatever is under it.
+    pub(super) fn covers(&self, x: f32, y: f32) -> bool {
+        self.at(x, y).is_some()
+    }
+
+    /// `(x, y)` in the panel, when it is there.
+    fn at(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (ground, ..) = self.guide.as_ref()?.shown.as_ref()?;
+        let rect = ground.panel.rect;
+        rect.contains(x, y).then_some((x - rect.x, y - rect.y))
+    }
+
+    fn part_at(&self, x: f32, y: f32) -> Option<Part> {
+        let (x, y) = self.at(x, y)?;
+        let (_, page, geom) = self.guide.as_ref()?.shown.as_ref()?;
+        geom.part_at(page, x, y)
+    }
+
+    pub(super) fn moving(&self) -> bool {
+        self.going.is_some() || self.guide.as_ref().is_some_and(|guide| guide.switches.is_moving())
+    }
+
+    /// The pointer was taken away: nothing stays held.
+    pub(super) fn let_go(&mut self) {
+        if let Some(guide) = self.guide.as_mut() {
+            guide.pressed = None;
+            guide.switches.cancel();
+        }
+    }
+
+    /// The window has another surface, with no layers: the screen waits for the next time.
+    pub(super) fn lose_layer(&mut self) {
+        (self.guide, self.layer, self.going) = (None, None, None);
+    }
+
+    /// The device what it shows was drawn with is gone: all of it is drawn again.
+    pub(super) fn draw_again(&mut self) {
+        if let Some(guide) = self.guide.as_mut() {
+            guide.shown = None;
+        }
+    }
+
+    /// An import ended, wherever it was asked for.
+    pub(super) fn came(&mut self, outcome: &Outcome) {
+        self.bringing = None;
+        // One whose history was in use is offered again, as its message says.
+        if let Outcome::Read { from: Some(browser), history_locked: false, .. } = outcome
+            && !self.brought.contains(browser)
+        {
+            self.brought.push(*browser);
+        }
+    }
+}
+
+/// The program of `browser`, by what Windows opens its files with.
+fn program(browser: Browser) -> Option<String> {
+    let kind = match browser {
+        Browser::Chrome => "ChromeHTML",
+        Browser::Edge => "MSEdgeHTM",
+        Browser::Brave => "BraveHTML",
+        Browser::Vivaldi => "VivaldiHTM",
+        Browser::Opera => "OperaStable",
+        // Named after the folder it is installed in; this is the usual one.
+        Browser::Firefox => "FirefoxHTML-308046B0AF4A39CB",
+    };
+    apps::program(kind).map(|exe| exe.to_string_lossy().into_owned())
+}
+
+fn own_program() -> Option<String> {
+    std::env::current_exe().ok().map(|exe| exe.to_string_lossy().into_owned())
+}
+
+/// Empties `pixels` to a picture of that size and draws on it.
+fn paint(pixels: &mut Vec<u32>, (w, h): (f32, f32), draw: impl FnOnce(&mut Canvas<'_>)) -> (usize, usize) {
+    let (w, h) = (w.max(1.0) as usize, h.max(1.0) as usize);
+    pixels.clear();
+    pixels.resize(w * h, 0);
+    draw(&mut Canvas::new(pixels, w, h));
+    (w, h)
+}
+
+impl SonariApp {
+    /// Opens the welcome screen: `again` from the settings, else because the profile is new. A
+    /// window without a compositor has no place for it, and leaves it for another time.
+    pub(super) fn open_welcome(&mut self, window: &mut MakoAppWindow, again: bool) {
+        if self.welcome.open() {
+            return;
+        }
+        let Some(mut layer) = window.welcome_layer(self.top_layer.as_ref().map(GlassLayer::plain)) else {
+            return;
+        };
+        layer.set_animated(!self.reduced_motion());
+        self.close_popovers();
+        self.close_card();
+        self.controls.reset();
+        self.blur_address();
+        self.find_browsers();
+        if !self.importer.busy {
+            self.about.import_status.clear();
+        }
+        let mako = self.settings().language.is_none();
+        let languages = SonariSettings::languages().into_iter().filter(|choice| mako || choice.is_some()).collect();
+        let programs: Vec<(Browser, String)> =
+            self.browsers.iter().filter_map(|found| Some((found.browser, program(found.browser)?))).collect();
+        let side = |dip: f32| (dip * self.scale).round() as u32;
+        let (small, large) = (side(BROWSER_ICON), side(APP_ICON));
+        self.file_icons.ask(programs.iter().map(|(_, exe)| exe.clone()), small);
+        self.file_icons.ask(own_program(), large);
+        self.welcome.layer = Some(layer);
+        self.welcome.going = None;
+        self.welcome.guide = Some(Guide {
+            step: Step::default(),
+            again,
+            languages,
+            programs,
+            hover: None,
+            pressed: None,
+            focus: None,
+            scroll: 0.0,
+            slide: Slide::Stay,
+            switches: SwitchPhysics::default(),
+            motion: None,
+            shown: None,
+        });
+        self.take_keyboard(window);
+        self.leave_controls();
+        self.list_dirty = true;
+        self.mark_chrome();
+    }
+
+    /// Puts the screen away for good: gone through (`done`), or left for later.
+    fn end_welcome(&mut self, window: &mut MakoAppWindow, done: bool) {
+        let Some(guide) = self.welcome.guide.take() else {
+            return;
+        };
+        if let Some(layer) = self.welcome.layer.as_mut() {
+            layer.hide();
+            self.welcome.going = Some(Instant::now());
+        }
+        self.welcome.pixels = Vec::new();
+        self.popover_panel = None;
+        self.list_dirty = true;
+        self.mark_chrome();
+        if !self.settings().welcomed {
+            self.prefs.settings.welcomed = true;
+            self.settings_changed(window);
+        }
+        if done && guide.again {
+            self.open_own(window, START_URL, |page| matches!(page, OwnPage::NewTab));
+        } else {
+            self.focus_page(window);
+        }
+    }
+
+    /// The page as it is now.
+    fn welcome_page(&self, guide: &Guide) -> Page {
+        let set = self.settings();
+        let t = self.strings();
+        let busy = self.importer.busy;
+        let bringing = |what: Option<Browser>| match self.welcome.bringing {
+            Some(now) if busy && now == what => Bringing::Busy,
+            _ if what.is_some_and(|browser| self.welcome.brought.contains(&browser)) => Bringing::Brought,
+            // One at a time, and none into a private window.
+            _ if busy || self.private => Bringing::Waiting,
+            _ => Bringing::Offered,
+        };
+        let place = |theme: bool| match theme {
+            true => [ThemeChoice::Device, ThemeChoice::Light, ThemeChoice::Dark].iter().position(|&c| c == set.theme),
+            false => [TabLayout::Separate, TabLayout::Compact, TabLayout::Drops].iter().position(|&l| l == set.tab_layout),
+        };
+        Page {
+            step: guide.step,
+            languages: guide.languages.iter().map(|&choice| language_name(choice, t)).collect(),
+            language: guide.languages.iter().position(|&choice| choice == set.language).unwrap_or(0),
+            theme: place(true).unwrap_or(0),
+            layout: place(false).unwrap_or(0),
+            browsers: self
+                .browsers
+                .iter()
+                .map(|found| (found.browser, browser_name(t, found.browser), bringing(Some(found.browser))))
+                .collect(),
+            file: bringing(None),
+            status: match self.private {
+                true => t.welcome_import_private.to_string(),
+                false => self.about.import_status.clone(),
+            },
+            engine: match set.custom_engine {
+                Some(_) => None,
+                None => SearchEngine::ALL.iter().position(|&engine| engine == set.search_engine),
+            },
+            color_in_tab_bar: set.color_in_tab_bar,
+            block_trackers: set.block_trackers,
+            save_passwords: set.save_passwords,
+            icons: guide.programs.iter().filter(|(_, exe)| self.file_icons.get(exe).is_some()).count(),
+            hover: guide.hover,
+            pressed: guide.pressed,
+            focus: guide.focus,
+            scroll: guide.scroll,
+            motion: guide.motion,
+        }
+    }
+
+    /// Draws what changed of the screen into its layer. False when it is not open.
+    pub(super) fn show_welcome(&mut self) -> bool {
+        let Some(mut guide) = self.welcome.guide.take() else {
+            return false;
+        };
+        let mut pixels = std::mem::take(&mut self.welcome.pixels);
+        self.draw_welcome(&mut guide, &mut pixels);
+        self.welcome.pixels = pixels;
+        self.welcome.guide = Some(guide);
+        true
+    }
+
+    fn draw_welcome(&mut self, guide: &mut Guide, pixels: &mut Vec<u32>) {
+        let (w, h, s, dark) = (self.width as f32, self.height as f32, self.scale, self.dark());
+        let palette = tokens(&self.appearance, dark);
+        let t = sonari_strings_in(self.lang);
+        let own = own_program();
+        let app = own.as_ref().and_then(|exe| self.file_icons.get(exe));
+        let ground = Ground {
+            panel: WelcomePanel {
+                rect: welcome::panel(w, h, s),
+                radius: (welcome::RADIUS * s).round(),
+                pad: (super::glass::SHADOW_PAD * s).round(),
+                window: (w, h),
+                shade: SHADE,
+                scale: s,
+            },
+            dark,
+            accent: palette.blue,
+            lang: self.lang,
+            icon: app.is_some(),
+        };
+        let mut page = self.welcome_page(guide);
+        let fresh = guide.shown.as_ref().is_none_or(|(before, ..)| *before != ground);
+        if !fresh && guide.shown.as_ref().is_some_and(|(_, before, _)| *before == page) {
+            return;
+        }
+        let rect = ground.panel.rect;
+        let geom = welcome::geometry(&mut self.scene.text, &page, t, rect.width, rect.height, s);
+        page.scroll = page.scroll.clamp(0.0, geom.most_scroll());
+        guide.scroll = page.scroll;
+        let icon_of = |browser: Browser| {
+            let exe = guide.programs.iter().find(|(b, _)| *b == browser).map(|(_, exe)| exe)?;
+            self.file_icons.get(exe)
+        };
+        let look = Look {
+            palette,
+            glass: self.appearance.glass,
+            s,
+            app,
+            icons: page.browsers.iter().map(|(browser, ..)| icon_of(*browser)).collect(),
+        };
+        let Some(layer) = self.welcome.layer.as_mut() else {
+            return;
+        };
+        if fresh {
+            let pad = ground.panel.pad;
+            let body = RectF::new(pad, pad, rect.width, rect.height);
+            let size = paint(pixels, (rect.width + pad * 2.0, rect.height + pad * 2.0), |canvas| welcome::draw_body(canvas, body, &palette, s));
+            let _ = layer.show(ground.panel, size, pixels);
+        }
+        let before = guide.shown.as_ref().map(|(_, page, _)| page).filter(|_| !fresh);
+        if before.is_none_or(|before| before.above() != page.above()) {
+            let scene = &mut self.scene;
+            let size = paint(pixels, (rect.width, geom.foot), |canvas| {
+                welcome::draw_page(canvas, &mut scene.text, &mut scene.glyphs, &page, &geom, t, &look);
+            });
+            let _ = layer.page(size, pixels, std::mem::replace(&mut guide.slide, Slide::Stay));
+        }
+        if before.is_none_or(|before| before.below() != page.below()) {
+            let text = &mut self.scene.text;
+            let size = paint(pixels, (rect.width, geom.height - geom.foot), |canvas| welcome::draw_foot(canvas, text, &page, &geom, t, &look));
+            let _ = layer.foot((0.0, geom.foot), size, pixels);
+        }
+        guide.shown = Some((ground, page, geom));
+    }
+
+    /// The screen covers the window: what hung over the page gives way to it.
+    pub(super) fn under_welcome(&mut self) {
+        self.list = None;
+        self.popover_panel = Some(RectF::new(0.0, 0.0, self.width as f32, self.height as f32));
+        self.show_status();
+    }
+
+    /// Whether what the pointer and the keys do is the screen's. A question of Sonari's own is
+    /// over it.
+    fn welcome_answers(&self) -> bool {
+        self.welcome.open() && self.front_sheet().is_none()
+    }
+
+    pub(super) fn welcome_hover(&mut self, x: f32, y: f32) -> bool {
+        if !self.welcome_answers() {
+            return false;
+        }
+        let part = self.welcome.part_at(x, y);
+        let s = self.scale;
+        if let Some(guide) = self.welcome.guide.as_mut() {
+            if guide.switches.pressed {
+                self.list_dirty |= guide.switches.drag(x, TRAVEL * s, s);
+            }
+            self.list_dirty |= std::mem::replace(&mut guide.hover, part) != part;
+        }
+        true
+    }
+
+    pub(super) fn welcome_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
+        if !self.welcome_answers() {
+            return false;
+        }
+        // The marbles go on working beside the panel.
+        if !self.welcome.covers(x, y) && self.layout.has_chrome() && self.layout.lights.hit_button(x, y).is_some() {
+            return false;
+        }
+        let part = self.welcome.part_at(x, y);
+        let reduced = self.reduced_motion();
+        let on = self.welcome_switch(part);
+        if let Some(guide) = self.welcome.guide.as_mut() {
+            guide.pressed = part;
+            guide.hover = part;
+            guide.focus = None;
+            if let Some((key, on)) = on {
+                guide.switches.set_reduced_motion(reduced);
+                guide.switches.press(key, on, Some(x));
+            }
+        }
+        window.capture_pointer();
+        self.list_dirty = true;
+        true
+    }
+
+    pub(super) fn welcome_release(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
+        if !self.welcome_answers() || self.chrome_state.is_capturing() {
+            return false;
+        }
+        window.release_pointer();
+        let over = self.welcome.part_at(x, y);
+        let Some(guide) = self.welcome.guide.as_mut() else {
+            return true;
+        };
+        self.list_dirty = true;
+        let pressed = guide.pressed.take();
+        let dragged = if guide.switches.pressed { guide.switches.release() } else { None };
+        match (pressed, dragged) {
+            // Dragged to one side: it stays there, wherever the pointer is let go.
+            (Some(Part::Switch(key)), Some(on)) => {
+                prefs::set_toggle(&mut self.prefs.settings, key, on);
+                self.settings_changed(window);
+            }
+            (Some(part), _) if over == pressed => self.welcome_act(window, part),
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn welcome_wheel(&mut self, by: f32) -> bool {
+        if !self.welcome_answers() {
+            return false;
+        }
+        self.welcome_scroll(by);
+        true
+    }
+
+    fn welcome_scroll(&mut self, by: f32) {
+        if let Some(guide) = self.welcome.guide.as_mut()
+            && !guide.switches.pressed
+            && let Some((_, _, geom)) = guide.shown.as_ref()
+        {
+            let to = (guide.scroll + by).clamp(0.0, geom.most_scroll());
+            self.list_dirty |= std::mem::replace(&mut guide.scroll, to) != to;
+        }
+    }
+
+    /// The switch `part` is, and whether it is on.
+    fn welcome_switch(&self, part: Option<Part>) -> Option<(Key, bool)> {
+        let Some(Part::Switch(key)) = part else {
+            return None;
+        };
+        let guide = self.welcome.guide.as_ref()?;
+        Some((key, self.welcome_page(guide).switch(key)?))
+    }
+
+    /// Keys while the screen is open: Tab goes through what answers, the arrows through a set of
+    /// choices, Return goes on, Escape leaves it for later.
+    pub(super) fn welcome_key(&mut self, window: &mut MakoAppWindow, key: u16, mods: WinModifiers) -> bool {
+        if !self.welcome_answers() {
+            return false;
+        }
+        let Some(guide) = self.welcome.guide.as_ref() else {
+            return true;
+        };
+        let (page, focus) = (self.welcome_page(guide), guide.focus);
+        let room = guide.shown.as_ref().map_or(0.0, |(_, _, geom)| geom.view.height * 0.8);
+        match key {
+            vk::TAB if !mods.ctrl && !mods.alt => self.welcome_focus(page.cycle(focus, mods.shift)),
+            vk::LEFT if mods.alt => self.welcome_go(page.step.back()),
+            vk::RIGHT if mods.alt => self.welcome_go(page.step.next()),
+            vk::OEM_OPEN_BRACKET if mods.ctrl => self.welcome_go(page.step.back()),
+            vk::OEM_CLOSE_BRACKET if mods.ctrl => self.welcome_go(page.step.next()),
+            vk::BROWSER_BACK => self.welcome_go(page.step.back()),
+            vk::BROWSER_FORWARD => self.welcome_go(page.step.next()),
+            vk::LEFT | vk::UP | vk::RIGHT | vk::DOWN if !mods.ctrl && !mods.alt => {
+                if let Some(part) = page.arrow(focus, matches!(key, vk::LEFT | vk::UP)) {
+                    self.welcome_focus(Some(part));
+                    self.welcome_act(window, part);
+                }
+            }
+            vk::PAGE_UP => self.welcome_scroll(-room),
+            vk::PAGE_DOWN => self.welcome_scroll(room),
+            vk::SPACE => {
+                if let Some(part) = focus {
+                    if let Some((key, on)) = self.welcome_switch(focus) {
+                        let reduced = self.reduced_motion();
+                        if let Some(guide) = self.welcome.guide.as_mut() {
+                            guide.switches.set_reduced_motion(reduced);
+                            guide.switches.begin(key, on);
+                        }
+                    }
+                    self.welcome_act(window, part);
+                }
+            }
+            vk::ENTER => {
+                let button = focus.filter(|part| part.is_button());
+                self.welcome_act(window, button.unwrap_or(Part::Next));
+            }
+            vk::ESCAPE => self.end_welcome(window, false),
+            _ => {}
+        }
+        true
+    }
+
+    /// The keyboard's focus goes to `part`, scrolled to where it is seen.
+    fn welcome_focus(&mut self, part: Option<Part>) {
+        let s = self.scale;
+        if let Some(guide) = self.welcome.guide.as_mut() {
+            guide.focus = part;
+            if let Some(part) = part
+                && let Some((_, _, geom)) = guide.shown.as_ref()
+            {
+                guide.scroll = geom.reveal(part, guide.scroll, s);
+            }
+            self.list_dirty = true;
+        }
+    }
+
+    /// The mouse's own buttons for back and forward.
+    pub(super) fn welcome_side(&mut self, forward: bool) {
+        if self.welcome_answers()
+            && let Some(step) = self.welcome.guide.as_ref().map(|guide| guide.step)
+        {
+            self.welcome_go(if forward { step.next() } else { step.back() });
+        }
+    }
+
+    fn welcome_go(&mut self, to: Option<Step>) {
+        let Some((guide, to)) = self.welcome.guide.as_mut().zip(to) else {
+            return;
+        };
+        guide.slide = if to.index() > guide.step.index() { Slide::Forward } else { Slide::Back };
+        guide.step = to;
+        guide.scroll = 0.0;
+        // The keyboard stays on the button it pressed, where the next page has it too.
+        guide.focus = guide.focus.filter(|&part| part == Part::Next || (part == Part::Back && to.back().is_some()) || (part == Part::Later && to.next().is_some()));
+        guide.hover = None;
+        self.list_dirty = true;
+    }
+
+    /// Does what `part` says.
+    fn welcome_act(&mut self, window: &mut MakoAppWindow, part: Part) {
+        let Some(guide) = self.welcome.guide.as_ref() else {
+            return;
+        };
+        let step = guide.step;
+        match part {
+            Part::Language(n) => {
+                let Some(&choice) = guide.languages.get(n) else {
+                    return;
+                };
+                self.prefs.settings.language = choice;
+                self.settings_changed(window);
+            }
+            Part::Theme(n) => {
+                prefs::set_choice(&mut self.prefs.settings, Key::Theme, n);
+                self.settings_changed(window);
+                self.damage.mark(Damage::Full);
+            }
+            Part::Layout(n) => {
+                prefs::set_choice(&mut self.prefs.settings, Key::TabLayout, n);
+                self.settings_changed(window);
+            }
+            Part::Engine(n) => {
+                prefs::set_choice(&mut self.prefs.settings, Key::SearchEngine, n);
+                self.settings_changed(window);
+            }
+            Part::Switch(key) => {
+                if let Some((key, on)) = self.welcome_switch(Some(Part::Switch(key))) {
+                    prefs::set_toggle(&mut self.prefs.settings, key, !on);
+                    self.settings_changed(window);
+                }
+            }
+            Part::Import(n) => {
+                if let Some(found) = self.browsers.get(n).filter(|_| !self.importer.busy) {
+                    self.welcome.bringing = Some(Some(found.browser));
+                    self.import_browser(n);
+                }
+            }
+            Part::ImportFile => {
+                self.welcome.bringing = Some(None);
+                self.pending_import_file = true;
+            }
+            Part::DefaultBrowser => super::input::make_default_browser(),
+            Part::Back => self.welcome_go(step.back()),
+            Part::Later => self.end_welcome(window, false),
+            Part::Next => match step.next() {
+                Some(next) => self.welcome_go(Some(next)),
+                None => self.end_welcome(window, true),
+            },
+        }
+        self.list_dirty = true;
+    }
+
+    /// One frame of what moves in the screen itself; its pages are the compositor's to move.
+    pub(super) fn step_welcome(&mut self, now: Instant) {
+        if self.welcome.going.is_some_and(|since| since.elapsed() >= GONE) {
+            (self.welcome.layer, self.welcome.going) = (None, None);
+        }
+        let Some(key) = self.welcome.guide.as_ref().and_then(|guide| guide.switches.control) else {
+            return;
+        };
+        let on = self.welcome_switch(Some(Part::Switch(key))).map(|(_, on)| on);
+        if let Some(guide) = self.welcome.guide.as_mut() {
+            let moved = guide.switches.step(now, on);
+            let motion = guide.switches.motion();
+            if moved || motion != guide.motion {
+                guide.motion = motion;
+                self.list_dirty = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guide() -> Guide {
+        Guide {
+            step: Step::default(),
+            again: false,
+            languages: Vec::new(),
+            programs: Vec::new(),
+            hover: None,
+            pressed: None,
+            focus: None,
+            scroll: 0.0,
+            slide: Slide::Stay,
+            switches: SwitchPhysics::default(),
+            motion: None,
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn it_asks_for_frames_only_while_a_switch_moves_or_it_goes_away() {
+        let mut welcome = Welcome::default();
+        assert!(!welcome.open() && !welcome.moving() && !welcome.covers(10.0, 10.0));
+        welcome.guide = Some(guide());
+        assert!(welcome.open() && !welcome.moving(), "open and still");
+        let mut now = Instant::now();
+        if let Some(guide) = welcome.guide.as_mut() {
+            guide.switches.begin(Key::BlockTrackers, false);
+        }
+        assert!(welcome.moving());
+        for _ in 0..600 {
+            now += Duration::from_millis(16);
+            if let Some(guide) = welcome.guide.as_mut() {
+                guide.switches.step(now, Some(true));
+            }
+        }
+        assert!(!welcome.moving(), "the switch settles");
+        (welcome.guide, welcome.going) = (None, Some(now));
+        assert!(welcome.moving() && !welcome.open(), "until its layer is gone");
+        welcome.lose_layer();
+        assert!(!welcome.moving());
+    }
+
+    #[test]
+    fn what_was_brought_over_is_marked_unless_its_history_was_in_use() {
+        let read = |from, history_locked| Outcome::Read { from, imported: Default::default(), history_locked };
+        let mut welcome = Welcome { bringing: Some(Some(Browser::Chrome)), ..Welcome::default() };
+        welcome.came(&read(Some(Browser::Chrome), true));
+        assert!(welcome.brought.is_empty() && welcome.bringing.is_none());
+        for _ in 0..2 {
+            welcome.came(&read(Some(Browser::Chrome), false));
+        }
+        welcome.came(&read(None, false));
+        welcome.came(&Outcome::Failed(Some(Browser::Edge)));
+        assert_eq!(welcome.brought, [Browser::Chrome]);
+    }
+}

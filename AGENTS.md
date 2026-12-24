@@ -37,11 +37,12 @@ left out or not verified; never drop it silently.
 - No DWM injection and no injecting into other apps.
 - **0% GPU at idle**: animations must settle and stop requesting frames.
 - **One menu, Mako's**: every list of commands (a right click, a button's menu, a submenu) goes
-  through `show_glass_menu` with `GlassMenuEntry`. Never draw another,
+  through `show_glass_menu` with `GlassMenuEntry`; in Sonari, `menus::Builder`. Never draw another,
   not even one that looks alike: it lacks the Dock's glass, and the user sees it. What a row lacks
   (an icon, a value) is added to that menu.
 - **One glass, the Dock's**: a panel that hangs over a window (a popover, a list, an alert, a
   tooltip) is on the Dock's glass too, never on Windows' blur with a painted fill, shadow and edge.
+  In Sonari that is `sonari/glass_layer.rs`: draw only what lies on the panel and give it the rect.
 - Tests must not be intrusive: no real windows or focus stealing in unit tests.
 - Never run `cargo fmt --all`. Format only the files you touched, if at all.
 - Never commit secrets.

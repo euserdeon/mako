@@ -13,6 +13,8 @@
 *.mov
 *.png
 *.jpg
+# What Sonari answers in place of an ad.
+!/shell/platform-windows/src/sonari/blocklists/stand-ins/*
 docs/implementation-plan.txt
 
 # Editor / OS

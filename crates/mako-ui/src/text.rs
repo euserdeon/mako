@@ -33,8 +33,8 @@ pub struct SpanDecoration {
     pub highlight_argb: Option<u32>,
 }
 
-/// The largest text drawn, in pixels: the launcher's clock on a display at 300%.
-const MAX_TEXT_PX: f32 = 240.0;
+/// The largest text drawn, in pixels: a clock of Sonari's as wide as its page at 200%.
+const MAX_TEXT_PX: f32 = 480.0;
 const GLYPH_CACHE_INITIAL_CAP: usize = 128;
 const GLYPH_CACHE_MAX_ENTRIES: usize = 2048;
 const GLYPH_CACHE_SHRINK_CAP: usize = 256;

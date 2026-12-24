@@ -2,8 +2,6 @@
 //! is coming and what came, the files downloading now as large cards with their progress,
 //! speed and time left, then the rest by day, each with its own actions.
 
-use std::collections::HashMap;
-
 use mako_ui::canvas::Canvas;
 use mako_ui::color::with_alpha;
 use mako_ui::cupertino as cup;
@@ -11,25 +9,14 @@ use mako_ui::geom::RectF;
 use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
-use shell_core::i18n::fill;
+use shell_core::i18n::{counted, fill};
 use shell_core::sonari::display_address;
 use shell_core::sonari::downloads::{Download, DownloadState, format_size};
-use shell_core::{IconBitmap, SonariStrings};
+use shell_core::SonariStrings;
 
-use super::downloads_view::{duration, status};
+use super::opener::FileIcons;
+use super::downloads_view::{Part, Shown, duration, glyph, is_failed, parts_of, status, still_among};
 use super::scene::Scene;
-
-/// A button of a download's line or card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Part {
-    Body,
-    Pause,
-    Cancel,
-    Show,
-    Retry,
-    Copy,
-    Remove,
-}
 
 /// Something clickable on the Downloads page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +60,6 @@ pub(super) fn matching<'a>(items: &'a [Download], query: &str) -> Vec<&'a Downlo
         .collect()
 }
 
-/// A download as laid out: its id, its card or line, and its buttons.
-pub(super) type Shown = (u64, RectF, Vec<(Part, RectF)>);
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct PageGeom {
     pub title: RectF,
@@ -95,14 +79,14 @@ const CARD_H: f32 = 104.0;
 const ROW_H: f32 = 64.0;
 const BUTTON: f32 = 28.0;
 
-/// The buttons of a download, by what it is now.
-pub(super) fn parts_of(d: &Download) -> Vec<Part> {
-    match d.state {
-        DownloadState::InProgress => vec![Part::Pause, Part::Cancel],
-        DownloadState::Paused => vec![Part::Retry, Part::Cancel],
-        DownloadState::Interrupted | DownloadState::Canceled => vec![Part::Retry, Part::Copy, Part::Remove],
-        DownloadState::Completed => vec![Part::Show, Part::Copy, Part::Remove],
+/// The buttons of a file's card or line: the popover's, with room for its address too.
+fn page_parts(d: &Download) -> Vec<Part> {
+    let mut parts = parts_of(d);
+    if !d.is_active() {
+        parts.retain(|part| *part != Part::Remove);
+        parts.extend([Part::Copy, Part::Remove]);
     }
+    parts
 }
 
 /// Lays the page out in `area`, scrolled by `scroll`. `width_of` measures a button's caption.
@@ -135,7 +119,7 @@ pub(super) fn geometry(
     y += 34.0 * s + 22.0 * s;
     let button = (BUTTON * s).round();
     let buttons_for = |rect: RectF, d: &Download| {
-        let parts = parts_of(d);
+        let parts = page_parts(d);
         let mut x = rect.right() - 16.0 * s;
         let cy = rect.center_y();
         let mut out: Vec<(Part, RectF)> = parts
@@ -187,6 +171,14 @@ pub(super) fn geometry(
 }
 
 impl PageGeom {
+    /// What `item` is now that the files changed: `None` when it is gone.
+    pub(super) fn still(&self, item: PageItem) -> Option<PageItem> {
+        match item {
+            PageItem::Item(id, part) => still_among(&self.items, id, part).map(|part| PageItem::Item(id, part)),
+            other => Some(other),
+        }
+    }
+
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<PageItem> {
         if !self.content.contains(x, y) {
             return None;
@@ -214,18 +206,6 @@ impl PageGeom {
     }
 }
 
-fn part_glyph(part: Part) -> char {
-    match part {
-        Part::Pause => cup::PAUSE_FILL,
-        Part::Cancel => cup::XMARK,
-        Part::Show => cup::FOLDER,
-        Part::Retry => cup::ARROW_CLOCKWISE,
-        Part::Copy => cup::DOC_ON_DOC,
-        Part::Remove => cup::TRASH,
-        Part::Body => cup::DOC,
-    }
-}
-
 pub(super) struct PageView<'a> {
     pub items: &'a [&'a Download],
     pub all: &'a [Download],
@@ -233,7 +213,7 @@ pub(super) struct PageView<'a> {
     pub hovered: Option<PageItem>,
     pub search: &'a TextField,
     pub search_focused: bool,
-    pub icons: &'a HashMap<String, IconBitmap>,
+    pub icons: &'a FileIcons,
     pub strings: &'a SonariStrings,
 }
 
@@ -262,7 +242,7 @@ impl Scene {
         if coming > 0 {
             parts.push(fill(t.downloads_summary_active, &[&coming]));
         }
-        parts.push(fill(t.downloads_summary_done, &[&done]));
+        parts.push(counted(done, t.downloads_summary_done_one, t.downloads_summary_done));
         if bytes > 0 {
             parts.push(format_size(bytes, mark));
         }
@@ -348,7 +328,7 @@ impl Scene {
             let buttons_x = parts.first().map_or(rect.right() - 16.0 * s, |(_, r)| r.x);
             let room = (buttons_x - x - 12.0 * s).max(4.0);
             let name_y = if card { rect.y + 16.0 * s } else { rect.y + 11.0 * s };
-            let done = d.state == DownloadState::Completed;
+            let done = d.state == DownloadState::Completed && !d.missing;
             self.text.draw_text_in_rect(
                 &mut canvas,
                 &d.name,
@@ -364,7 +344,8 @@ impl Scene {
                 canvas.fill_rounded_rect(bar, bar.height * 0.5, with_alpha(palette.primary, 0.10));
                 if let Some(f) = d.fraction() {
                     let w = (bar.width * f).max(bar.height);
-                    canvas.fill_rounded_gradient(RectF::new(bar.x, bar.y, w, bar.height), bar.height * 0.5, with_alpha(palette.blue, 0.85), palette.blue);
+                    let ink = if d.state == DownloadState::Paused { with_alpha(palette.primary, 0.35) } else { palette.blue };
+                    canvas.fill_rounded_gradient(RectF::new(bar.x, bar.y, w, bar.height), bar.height * 0.5, with_alpha(ink, if ink == palette.blue { 0.85 } else { 0.35 }), ink);
                 }
                 let mut line = status(d, t);
                 if d.state == DownloadState::InProgress && d.speed > 1.0 {
@@ -381,7 +362,7 @@ impl Scene {
                 }
                 self.text.draw_text_in_rect(&mut canvas, &line, RectF::new(x, bar.bottom() + 6.0 * s, room, 18.0 * s), FontFace::Regular, small, palette.secondary);
             } else {
-                let failed = matches!(d.state, DownloadState::Interrupted);
+                let failed = is_failed(d);
                 let line = if site.is_empty() { status(d, t) } else { format!("{} \u{00B7} {site}", status(d, t)) };
                 self.text.draw_text_in_rect(
                     &mut canvas,
@@ -397,7 +378,9 @@ impl Scene {
                 for &(part, r) in parts {
                     let lit = view.hovered == Some(PageItem::Item(*id, part));
                     canvas.fill_rounded_rect(r, (r.height * 0.5).round(), with_alpha(palette.primary, if lit { 0.16 } else { 0.07 }));
-                    let mask = self.glyphs.mask(part_glyph(part), (12.0 * s).round() as u32);
+                    // A line's own trash can, not to be taken for a card's cancel.
+                    let glyph = if part == Part::Remove { cup::TRASH } else { glyph(part).0 };
+                    let mask = self.glyphs.mask(glyph, (12.0 * s).round() as u32);
                     let ink = if part == Part::Cancel || part == Part::Remove { palette.secondary } else { palette.primary };
                     canvas.blit_centered_mask(mask, r.center_x(), r.center_y(), ink);
                 }

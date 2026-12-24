@@ -1,0 +1,3 @@
+! Sonari's own (GPL-3.0-only). A stand-in tells what it stood in for by asking for an address here.
+! There is no such place, and the request is always stopped: that is what the engine's log then says.
+||stopped.sonari.invalid^$important

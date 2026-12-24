@@ -12,6 +12,7 @@ use mako_ui::geom::RectF;
 use mako_ui::glass_surface::glass_panel;
 use mako_ui::sdf::rounded_rect_sdf;
 use shell_core::GlassProfile;
+use tidal_glass::math::Vec2;
 
 /// An item's height and a lone button's width, in DIPs.
 pub(super) const ITEM: f32 = 36.0;
@@ -40,7 +41,6 @@ struct Look {
     bottom_glow: u32,
     selected: u32,
     divider: u32,
-    ink: u32,
 }
 
 impl Look {
@@ -57,7 +57,6 @@ impl Look {
                 bottom_glow: 0x10_FFFFFF,
                 selected: 0x1C_FFFFFF,
                 divider: 0x4C_FFFFFF,
-                ink: 0xFF_FFFFFF,
             }
         } else {
             Self {
@@ -71,16 +70,49 @@ impl Look {
                 bottom_glow: 0x00_FFFFFF,
                 selected: 0x1A_000000,
                 divider: 0x10_000000,
-                ink: 0xFF_1D1D22,
             }
         }
     }
 }
 
-/// The ink of a toolbar symbol, full or as a disabled button shows it.
-pub(super) fn ink(dark: bool, enabled: bool) -> u32 {
-    let ink = Look::of(dark).ink;
-    if enabled { ink } else { with_alpha(ink, 0.3) }
+/// How strong a toolbar symbol is. Safari has two: the sidebar's, Back, Forward and New Tab are not
+/// as strong as the others in light, and a little stronger in dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Weight {
+    Full,
+    Soft,
+}
+
+/// The ink of a toolbar symbol, which lets a little of the glass through: Safari's own for a button
+/// that is `enabled` or not, in a window that is in `front` or behind.
+pub(super) fn ink(dark: bool, weight: Weight, enabled: bool, front: bool) -> u32 {
+    let much = match (dark, front, enabled) {
+        (false, true, true) if weight == Weight::Full => 0.87,
+        (false, true, true) => 0.70,
+        (false, true, false) => 0.25,
+        (false, false, true) => 0.26,
+        (false, false, false) => 0.10,
+        (true, true, true) if weight == Weight::Full => 0.85,
+        (true, true, true) => 0.905,
+        (true, true, false) => 0.34,
+        (true, false, true) if weight == Weight::Full => 0.26,
+        (true, false, true) => 0.32,
+        (true, false, false) => 0.19,
+    };
+    with_alpha(if dark { 0xFF_FFFFFF } else { 0xFF_000000 }, much)
+}
+
+/// The ink of the symbols in the address field, Safari's own too. They stay as they are while the
+/// window is behind.
+pub(super) fn field_ink(dark: bool) -> u32 {
+    if dark { with_alpha(0xFF_FFFFFF, 0.865) } else { with_alpha(0xFF_000000, 0.49) }
+}
+
+/// The ink of a symbol in the sidebar, stronger than the toolbar's as in Safari, and of the small
+/// chevron at the end of a line.
+pub(super) fn side_ink(dark: bool) -> (u32, u32) {
+    let whole = if dark { 0xFF_FFFFFF } else { 0xFF_000000 };
+    (with_alpha(whole, 0.92), with_alpha(whole, 0.53))
 }
 
 /// The glass of a toolbar item over `rect` (a capsule when `radius` is half its height).
@@ -183,6 +215,17 @@ pub(super) fn well(canvas: &mut Canvas<'_>, cell: RectF, hover: f32, press: f32,
     }
 }
 
+/// The light under one of the two controls that share a capsule: all of `cell`, with no room left
+/// round it, as Safari has them (5% of black under the pointer, 10% pressed or with its menu open).
+pub(super) fn whole_well(canvas: &mut Canvas<'_>, cell: RectF, hover: f32, press: f32, dark: bool) {
+    let amount = (0.5 * hover.clamp(0.0, 1.0) + press.clamp(0.0, 1.0)).min(1.0);
+    if amount <= 0.001 {
+        return;
+    }
+    let radius = cell.width.min(cell.height) * 0.5;
+    canvas.fill_rounded_rect(cell, radius, with_alpha(Look::of(dark).selected, amount));
+}
+
 /// The line between two cells, at `x`, centred on `cy`.
 pub(super) fn divider(canvas: &mut Canvas<'_>, x: f32, cy: f32, dark: bool, s: f32) {
     let h = (DIVIDER * s).round();
@@ -193,6 +236,14 @@ pub(super) fn divider(canvas: &mut Canvas<'_>, x: f32, cy: f32, dark: bool, s: f
 /// A floating panel's own colour over its glass: what is behind shows through, blurred.
 pub(super) fn popover_fill(dark: bool) -> u32 {
     if dark { 0xB8_26262A } else { 0xC4_FAFAFC }
+}
+
+/// A floating panel with no glass of the Dock's under it (`GlassLayer`), over the system's blur.
+pub(super) fn panel_body(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, s: f32) {
+    panel_shadow(canvas, rect, radius, dark, s);
+    canvas.clear_rounded_rect(rect, radius);
+    canvas.fill_rounded_rect(rect, radius, popover_fill(dark));
+    panel_edge(canvas, rect, radius, dark, s);
 }
 
 /// The glass under `panel` (in the window) of a layer drawn at `layer` (in the window).
@@ -209,12 +260,96 @@ pub(super) fn panel_glass(panel: RectF, layer: RectF, radius: f32) -> crate::com
 /// The margin a floating panel's layer keeps around it for its shadow, in DIPs.
 pub(super) const SHADOW_PAD: f32 = 44.0;
 
-/// The shadow under a floating panel (an alert, a popover): the one Mako's own pop-up lists
-/// cast, so every floating thing on the screen is shaded alike.
+/// The shadow under a floating panel (an alert, a popover): on a dark one what Mako's own pop-up
+/// lists cast, on a light one what Safari's popovers do, light enough for the line round them to
+/// be seen.
 pub(super) fn panel_shadow(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, s: f32) {
-    let (wide, contact) = if dark { (0x58_000000, 0x40_000000) } else { (0x2E_000000, 0x1C_000000) };
-    canvas.drop_shadow(rect, radius, 26.0 * s, 8.0 * s, wide);
-    canvas.drop_shadow(rect, radius, 5.0 * s, 1.0 * s, contact);
+    if dark {
+        canvas.drop_shadow(rect, radius, 26.0 * s, 8.0 * s, 0x58_000000);
+        canvas.drop_shadow(rect, radius, 5.0 * s, 1.0 * s, 0x40_000000);
+        return;
+    }
+    let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+    let radius = radius.clamp(0.0, half.x.min(half.y));
+    let (reach, drop) = (LIGHT_REACH * s, LIGHT_DROP * s);
+    let room = RectF::new(rect.x - reach, rect.y - reach, rect.width + reach * 2.0, rect.height + reach * 2.0 + drop);
+    let clip = ClipRect::from_rect_f(room).intersect(canvas.clip);
+    let away = |x: f32, y: f32| tidal_glass::math::sdf_continuous_rect_with_grad(Vec2::new(x, y), half, radius).0;
+    for y in clip.y0..clip.y1 {
+        let py = y as f32 + 0.5 - rect.center_y();
+        let mut x = clip.x0;
+        while x < clip.x1 {
+            let px = x as f32 + 0.5 - rect.center_x();
+            // None under the glass itself, which it would darken.
+            if px.abs() < half.x - radius * 2.0 - 1.0 && py.abs() < half.y - 1.0 {
+                x = ((rect.center_x() + half.x - radius * 2.0 - 1.0).floor() as i32).max(x + 1);
+                continue;
+            }
+            let outside = (away(px, py) + 0.5).clamp(0.0, 1.0);
+            if outside > 0.0 {
+                let near = (1.0 - away(px, py - drop) / reach).clamp(0.0, 1.0 + LIGHT_DROP / LIGHT_REACH);
+                let much = LIGHT_SHADE * near * near * outside;
+                if much > 0.002 {
+                    canvas.blend_pixel(x, y, straight_to_premul(with_alpha(0xFF_000000, much)));
+                }
+            }
+            x += 1;
+        }
+    }
+}
+
+/// How dark a light panel's shadow is at its sides, how far it reaches and how much lower than the
+/// panel it lies, in DIPs.
+const LIGHT_SHADE: f32 = 0.115;
+const LIGHT_REACH: f32 = 17.0;
+const LIGHT_DROP: f32 = 3.9;
+
+/// What the edge of a floating panel lays on a pixel `d` out from it, as measured on Safari's
+/// popovers and macOS 27's menus: how much black, in one fine line all round it, and how much
+/// white, in the light just inside.
+pub(super) fn edge_at(d: f32, dark: bool, s: f32) -> (f32, f32) {
+    let band = |from: f32, to: f32| ((d + 0.5).min(to) - (d - 0.5).max(from)).clamp(0.0, 1.0);
+    let fine = (0.5 * s).round().max(1.0);
+    let line = band(0.0, fine) * if dark { 0.80 } else { 0.29 };
+    // One bright pixel and a softer one on light glass; one fainter on dark glass.
+    let one = s.round().max(1.0);
+    let lit = if dark { 0.30 * band(-one, 0.0) } else { 0.45 * band(-one, 0.0) + 0.22 * band(-2.0 * one, -one) };
+    (line, lit)
+}
+
+/// The edge of a floating panel, over its fill: a dark line around it and light inside it, which
+/// set it off from whatever is behind, white or black.
+pub(super) fn panel_edge(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, s: f32) {
+    let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+    let radius = radius.clamp(0.0, half.x.min(half.y));
+    let near = 2.0 * s.round().max(1.0) + 1.0;
+    let span = tidal_glass::math::continuous_corner_span(half, radius).max(near);
+    let clip = ClipRect::from_rect_f(RectF::new(rect.x - near, rect.y - near, rect.width + near * 2.0, rect.height + near * 2.0)).intersect(canvas.clip);
+    for y in clip.y0..clip.y1 {
+        let py = y as f32 + 0.5 - rect.center_y();
+        let mut x = clip.x0;
+        while x < clip.x1 {
+            let px = x as f32 + 0.5 - rect.center_x();
+            // Nothing lies on the middle of it: on to where its other side begins.
+            if px.abs() < half.x - span && py.abs() < half.y - near {
+                x = ((rect.center_x() + half.x - span).floor() as i32).max(x + 1);
+                continue;
+            }
+            let (d, _) = tidal_glass::math::sdf_continuous_rect_with_grad(Vec2::new(px, py), half, radius);
+            lay_edge(canvas, x, y, d, dark, s);
+            x += 1;
+        }
+    }
+}
+
+/// The edge of a panel at one pixel, `d` out from it.
+pub(super) fn lay_edge(canvas: &mut Canvas<'_>, x: i32, y: i32, d: f32, dark: bool, s: f32) {
+    let (line, lit) = edge_at(d, dark, s);
+    for (rgb, much) in [(0xFF_000000, line), (0xFF_FFFFFF, lit)] {
+        if much > 0.002 {
+            canvas.blend_pixel(x, y, straight_to_premul(with_alpha(rgb, much)));
+        }
+    }
 }
 
 /// Toolbar symbols drawn with their ink a set size, as the Finder measures them.
@@ -240,6 +375,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_toolbar_symbol_fades_when_it_is_disabled_or_the_window_is_behind() {
+        for dark in [false, true] {
+            for weight in [Weight::Full, Weight::Soft] {
+                let much = |enabled, front| ink(dark, weight, enabled, front) >> 24;
+                assert!(much(true, true) > much(false, true) * 2, "disabled: {dark} {weight:?}");
+                assert!(much(true, true) > much(true, false) * 2, "behind: {dark} {weight:?}");
+                assert!(much(true, false) > much(false, false), "both: {dark} {weight:?}");
+            }
+        }
+        // Over Safari's own capsules: 33 and 76 on white, 222 and 238 on its dark grey.
+        let over = |ink: u32, under: f32| {
+            let a = (ink >> 24) as f32 / 255.0;
+            (ink & 0xFF) as f32 * a + under * (1.0 - a)
+        };
+        for (dark, weight, under, safari) in [
+            (false, Weight::Full, 255.0, 33.0),
+            (false, Weight::Soft, 255.0, 76.0),
+            (true, Weight::Full, 40.0, 222.0),
+            (true, Weight::Soft, 40.0, 235.0),
+        ] {
+            let ours = over(ink(dark, weight, true, true), under);
+            assert!((ours - safari).abs() <= 3.0, "{dark} {weight:?}: {ours} for {safari}");
+        }
+    }
+
+    #[test]
     fn a_panels_shadow_fades_smoothly_and_reaches_no_further() {
         let (w, h) = (200usize, 200usize);
         let mut px = vec![0u32; w * h];
@@ -256,6 +417,61 @@ mod tests {
         }
         assert!(alpha(100, 122) > 40, "dark by the panel: {}", alpha(100, 122));
         assert!(alpha(100, 190) < 8, "gone by the margin: {}", alpha(100, 190));
+    }
+
+    #[test]
+    fn a_light_panels_shadow_is_safaris() {
+        let (w, h) = (300usize, 300usize);
+        let mut px = vec![0u32; w * h];
+        let rect = RectF::new(60.0, 60.0, 180.0, 180.0);
+        {
+            let mut canvas = Canvas::new(&mut px, w, h);
+            panel_shadow(&mut canvas, rect, 20.0, false, 1.0);
+        }
+        let dark = |x: usize, y: usize| (px[y * w + x] >> 24) as f32 / 255.0;
+        // What Safari's leaves of a light page 1, 5 and 10 points out: at its side, over it and
+        // under it (where the line is, the first is a point further).
+        for (at, want) in [
+            ([dark(59, 150), dark(55, 150), dark(50, 150)], [0.103, 0.062, 0.021]),
+            ([dark(150, 59), dark(150, 55), dark(150, 50)], [0.063, 0.027, 0.008]),
+            ([dark(150, 240), dark(150, 244), dark(150, 249)], [0.158, 0.112, 0.051]),
+        ] {
+            for (at, want) in at.into_iter().zip(want) {
+                assert!((at - want).abs() < 0.012, "{at} for {want}");
+            }
+        }
+        assert_eq!(dark(150, 150), 0.0, "and none under the glass");
+        assert_eq!(dark(150, 238), 0.0);
+    }
+
+    #[test]
+    fn a_panel_stands_out_on_white_and_on_black_as_safaris_do() {
+        // What Safari's popover reads across its left side over a light page: the line, then the
+        // light inside; and the same on each of the four sides.
+        for (dark, page, line) in [(false, 0xFF_D9D8CDu32, 0x9A), (true, 0xFF_3A3A3Cu32, 0x0C)] {
+            let (w, h) = (120usize, 100usize);
+            let mut px = vec![page; w * h];
+            let rect = RectF::new(20.0, 20.0, 80.0, 60.0);
+            let fill = if dark { 0xFF_2A2A2E } else { 0xFF_EFF5F3 };
+            {
+                let mut canvas = Canvas::new(&mut px, w, h);
+                canvas.fill_rounded_rect(rect, 16.0, fill);
+                panel_edge(&mut canvas, rect, 16.0, dark, 1.0);
+            }
+            let red = |x: usize, y: usize| ((px[y * w + x] >> 16) & 0xFF) as i32;
+            let inside = (fill >> 16 & 0xFF) as i32;
+            for (out, first, second) in [
+                (red(19, 50), red(20, 50), red(23, 50)),
+                (red(100, 50), red(99, 50), red(96, 50)),
+                (red(60, 19), red(60, 20), red(60, 23)),
+                (red(60, 80), red(60, 79), red(60, 76)),
+            ] {
+                assert!((out - line).abs() <= 3, "the dark line: {out} for {line}");
+                assert!(first > inside + 5, "light inside it: {first} on {inside}");
+                assert_eq!(second, inside, "and nothing further in");
+            }
+            assert_eq!(px[50 * w + 17], page, "nor further out");
+        }
     }
 
     #[test]

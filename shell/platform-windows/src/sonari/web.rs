@@ -4,13 +4,21 @@
 //! into a visual of the window's own (visual hosting): it sits above the drawn chrome, inside the
 //! window's squircle, and Sonari hands it its mouse. Without one, the page is a child window.
 //!
+//! With visual hosting the engine still keeps a top-level window of its own where the page is.
+//! It has no owner, so Windows shows it on every desktop: while the window is on a desktop not
+//! in front, its pages are hidden as when it is minimized, or that window would stay over the
+//! desktop in front and take its clicks.
+//!
 //! WebView2 calls back on this thread from inside the message loop. The callbacks only queue a
 //! [`Note`] and wake the window: the app reads them when it is not borrowed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -21,7 +29,9 @@ use webview2_com::{
     CapturePreviewCompletedHandler, DownloadStartingEventHandler, StateChangedEventHandler,
     ContainsFullScreenElementChangedEventHandler, FaviconChangedEventHandler,
     GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ZoomFactorChangedEventHandler,
+    IsDefaultDownloadDialogOpenChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ZoomFactorChangedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
@@ -32,18 +42,30 @@ use webview2_com::{
     take_pwstr,
 };
 use shell_core::IconBitmap;
+use shell_core::sonari::downloads::Stopped;
 use shell_core::sonari::settings::{
-    AutoPlay, Permission, PermissionKind, PopUps, SonariSettings, ThemeChoice, ThirdPartyCookies,
-    TrackingLevel, site_key,
+    AutoPlay, MemorySaver, Permission, PermissionKind, PopUps, SonariSettings, ThemeChoice,
+    ThirdPartyCookies, TrackingLevel, site_key,
 };
 use windows::UI::Composition::ContainerVisual;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_NONE};
 use windows_core_wv::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use windows_wv::Win32::Foundation::{HWND as WvHwnd, POINT as WvPoint, RECT as WvRect};
 
+use self::files::Place;
+pub(super) use self::files::Again;
+use super::cloak::CloakWatch;
+use super::cursor::{self, CursorAsk, Said};
 use super::dialog::{Answer, Ask, AskKind};
+use super::block_lists;
+use super::guard::{self, Blocked, Guard, Heard, Instead, MAY_BE_A_FILE, Ready, Upset, Wanted};
+use super::page_looks::{self, Born, Giver, Shared};
 use super::image;
+use super::picture::{self, Picture, Want};
+use super::site_data::{self, SiteAsk};
 use crate::app_window::{AppWakeHandle, WinModifiers};
+use crate::window_drop::{Phase, Step};
 
 /// What a page says its colour is: its `theme-color`, else what is behind its top.
 const TINT_SCRIPT: &str = "(() => { const m = document.querySelector('meta[name=\"theme-color\"]'); \
@@ -84,6 +106,8 @@ pub(super) enum Note {
     Key { vk: u16, mods: WinModifiers },
     /// The page asks for another mouse cursor.
     Cursor,
+    /// Page `id`, asked while it hid the mouse, says what is under it now.
+    CursorSaid { id: u64, said: Said },
     Favicon { id: u64, icon: Option<IconBitmap> },
     Audio { id: u64, playing: bool },
     /// The page's zoom changed (Ctrl and the wheel, Ctrl and +).
@@ -92,14 +116,24 @@ pub(super) enum Note {
     Preview { id: u64, image: Option<IconBitmap> },
     /// A pop-up window the page asked for was blocked.
     PopupBlocked,
+    /// An address for a new tab, which comes forward with `front`.
+    Beside { url: String, front: bool },
     /// The Chrome Web Store's page called one of the functions Sonari gives it (as JSON).
     Store { id: u64, message: String },
+    /// AutoFill's or sign-in's script in page `id` (at `source`) said something (as JSON).
+    Page { id: u64, source: String, message: String },
+    /// A file at `url` is about to come, from page `id` while it showed `page`: it waits, as question
+    /// `request`, to be let.
+    Coming { id: u64, request: u64, page: String, url: String },
     /// The page asked for `kind` (whatever the answer).
     PermissionSeen { id: u64, kind: PermissionKind },
     /// Site `id`'s cookies were counted.
     SiteCookies { id: u64, count: usize },
     /// Site `id`'s cookies and data were cleared.
     SiteCleared { id: u64 },
+    /// What `site` keeps on this PC was counted, or cleared (see `site_data.rs`).
+    SiteKeeps { site: String, cookies: usize, bytes: u64 },
+    SiteEmptied { site: String },
     /// The search found `count` matches of its term, `active` the one in front.
     FindCount { id: u64, count: i32, active: i32 },
     /// The extensions the engine has, after asking or changing them.
@@ -119,20 +153,44 @@ pub(super) enum Note {
     /// The floating popup closed itself.
     OverlayClosed,
     /// The page was right-clicked: its menu, waiting for the choice.
-    ContextMenu { request: u64, tab: u64, items: Vec<PageMenuItem> },
-    /// The page's process ended.
-    Crashed { id: u64 },
+    ContextMenu { request: u64, tab: u64, items: Vec<PageMenuItem>, target: MenuTarget },
+    /// A picture asked of a page (`source` there), or none when it could not be read.
+    Picture { id: u64, source: String, want: Want, picture: Option<Picture> },
+    /// The page wants to open an app with a link (`roblox-player:…`): `origin` the site asking.
+    /// The engine's own dialog is not shown; Sonari asks, and opens it.
+    OpenApp { id: u64, uri: String, origin: String },
+    /// The page's process ended; `engine` when the engine's own (the browser process) did, which
+    /// takes every page with it.
+    Crashed { id: u64, engine: bool },
     /// The page's own colour (its `theme-color`, else its background), for the toolbar.
     Tint { id: u64, color: Option<u32> },
+    /// Another page took page `id`'s place: nothing of the last one's is on it.
+    Began { id: u64 },
+    /// The page asked for something of a tracker or for an ad, and it was stopped.
+    Blocked { id: u64, what: Blocked },
+    /// The page is built, its pictures and the rest may still be coming.
+    Built { id: u64 },
+    /// Whether the page can be read in the Reader, and whether it is now.
+    Reader { id: u64, can: bool, open: bool },
+    /// The engine keeps out what it was asked to, or does not (`on` false).
+    Guarding { on: bool, wanted: Wanted },
     /// A file started coming; Sonari's list shows it instead of the engine's.
     DownloadStarted {
         key: u64,
+        /// The page it came from.
+        page: u64,
         url: String,
         path: String,
         total: Option<u64>,
     },
     DownloadProgress { key: u64, received: u64 },
     DownloadState { key: u64, state: DownloadEnd },
+    /// Its name was taken by the time it was in: it is at `path`.
+    DownloadMoved { key: u64, path: String },
+    /// Its site gives it in parts no longer: it is to be asked for again.
+    DownloadElsewhere { key: u64 },
+    /// Where to put the file `page` was about to give was asked, and the question dismissed.
+    DownloadRefused { page: u64 },
     EnvironmentMade(Option<ICoreWebView2Environment>),
     PageMade {
         id: u64,
@@ -145,23 +203,46 @@ pub(super) enum Note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DownloadEnd {
     Completed,
-    Interrupted,
+    /// It stopped by itself; `live` when the engine can go on from where it is.
+    Interrupted { why: Stopped, live: bool },
+    Paused,
+    Canceled,
     Resumed,
+    /// Sonari brings it in parts, and what comes is kept for another day; or it does not any more.
+    Kept(bool),
 }
 
 /// A page's request for a new one, held open until its tab's page exists.
 pub(super) struct Popup {
+    /// The tab whose page asks.
+    pub(super) tab: u64,
     pub(super) url: String,
     /// Asked for by a click (a link to a new window), not by a script on its own.
     pub(super) user: bool,
+    /// Asked for by the middle button on a link: a tab behind this one.
+    pub(super) middle: bool,
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
 }
+
+/// How long after the middle button comes up a page's new window is that click's.
+const MIDDLE_LASTS: Duration = Duration::from_millis(1000);
 
 /// How a page starts.
 enum Start {
     Url(String),
     Popup(Popup),
+    /// Something sent to an address, whose answer is the page.
+    Post(Post),
+}
+
+/// What is sent to an address, as a form sends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Post {
+    pub url: String,
+    /// The body's `Content-Type`.
+    pub kind: String,
+    pub body: Vec<u8>,
 }
 
 /// A question the engine is holding a page on, until it is answered.
@@ -170,6 +251,9 @@ enum Pending {
     Script(ICoreWebView2ScriptDialogOpeningEventArgs, ICoreWebView2Deferral),
     SignIn(ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
     Menu(ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral),
+    /// Whether a file may come is being asked, then where it goes: see [`Web::answer`] and
+    /// [`Web::start_chosen`].
+    Download(ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral),
 }
 
 #[derive(Default)]
@@ -229,6 +313,10 @@ impl Pending {
                     }
                     let _ = deferral.Complete();
                 }
+                Self::Download(args, deferral) => {
+                    let _ = args.SetCancel(true);
+                    let _ = deferral.Complete();
+                }
             }
         }
     }
@@ -237,6 +325,8 @@ impl Pending {
 /// One entry of the page's context menu, as the engine offers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PageMenuItem {
+    /// The engine's own name for it (`copy`, `saveImageAs`, `inspectElement`…).
+    pub name: String,
     pub label: String,
     pub command: i32,
     pub enabled: bool,
@@ -244,6 +334,58 @@ pub(super) struct PageMenuItem {
     pub separator: bool,
     pub shortcut: String,
     pub children: Vec<PageMenuItem>,
+}
+
+/// What a right click was on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TargetKind {
+    #[default]
+    Page,
+    Image,
+    Text,
+    Media,
+}
+
+/// Where a right click landed: a link, a picture or a sound or film, a selection, a field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MenuTarget {
+    pub kind: TargetKind,
+    pub link: Option<String>,
+    pub link_text: String,
+    pub source: Option<String>,
+    pub selection: Option<String>,
+    pub editable: bool,
+    pub page: String,
+}
+
+/// Reads where a right click landed.
+unsafe fn menu_target(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> MenuTarget {
+    // SAFETY: The caller's event owns its target.
+    let Ok(target) = (unsafe { args.ContextMenuTarget() }) else {
+        return MenuTarget::default();
+    };
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+    // SAFETY: Reads of the same target.
+    unsafe {
+        let _ = target.Kind(&mut kind);
+        // The engine gives a picture's address while its `HasSourceUri` says there is none: what
+        // is there is what it hands over.
+        let some = |text: String| (!text.is_empty()).then_some(text);
+        MenuTarget {
+            kind: match kind {
+                COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE => TargetKind::Image,
+                COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT => TargetKind::Text,
+                COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO | COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO => TargetKind::Media,
+                _ => TargetKind::Page,
+            },
+            link: some(read(|out| target.LinkUri(out))),
+            link_text: read(|out| target.LinkText(out)),
+            source: some(read(|out| target.SourceUri(out))),
+            selection: some(read(|out| target.SelectionText(out))),
+            editable: read_bool(|out| target.IsEditable(out)),
+            page: read(|out| target.PageUri(out)),
+        }
+    }
 }
 
 /// The engine's labels without their access-key marks (`&Copy` is `Copy`, `&&` is `&`).
@@ -288,6 +430,7 @@ unsafe fn menu_items(list: &ICoreWebView2ContextMenuItemCollection, depth: u8) -
                     Vec::new()
                 };
                 Some(PageMenuItem {
+                    name: read(|out| item.Name(out)),
                     label: plain_label(&read(|out| item.Label(out))),
                     command,
                     enabled: read_bool(|out| item.IsEnabled(out)),
@@ -299,6 +442,25 @@ unsafe fn menu_items(list: &ICoreWebView2ContextMenuItemCollection, depth: u8) -
             }
         })
         .collect()
+}
+
+/// What is behind a page in every browser: one that says no colour of its own counts on it, and
+/// writes in black. One made for the dark says so, and the engine then has a dark one.
+const PAGE_WHITE: u32 = 0xFF_FFFFFF;
+
+/// Whether a tab at `url` has nothing to read, so that the interface's colour can show there. A
+/// `popup` may be written in by the page that opened it, whatever its address.
+fn is_bare(url: &str, popup: bool) -> bool {
+    !popup && url.split('#').next() == Some(shell_core::sonari::BLANK_URL)
+}
+
+/// Has `argb` show wherever the page of `controller` draws nothing.
+fn put_behind(controller: &ICoreWebView2Controller, argb: u32) {
+    if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+        let color = COREWEBVIEW2_COLOR { A: 255, R: (argb >> 16) as u8, G: (argb >> 8) as u8, B: argb as u8 };
+        // SAFETY: A setting of this thread's page.
+        let _ = unsafe { c2.SetDefaultBackgroundColor(color) };
+    }
 }
 
 /// Asks the page its colour. `early` (the page just built) says nothing when it has none yet, so
@@ -320,13 +482,25 @@ fn read_tint(view: &ICoreWebView2, tell: impl Fn(Note) + Clone + 'static, id: u6
     };
 }
 
+/// Takes a page out of full screen, if it is in.
+const EXIT_FULL_SCREEN_SCRIPT: &str = include_str!("exit_full_screen.js");
+
 /// What runs on every page, and does something only on the Chrome Web Store's.
 const STORE_SCRIPT: &str = include_str!("store.js");
+
+/// Sonari's AutoFill and sign-in, in every page (see `autofill.rs` and `signin.rs`).
+const AUTOFILL_SCRIPT: &str = include_str!("autofill.js");
+/// A page's `<select>` lists, shown in Sonari's own menu.
+const SELECT_SCRIPT: &str = include_str!("select.js");
+/// Finds a page's article and shows it by itself (see `reader_ui.rs`).
+const READER_SCRIPT: &str = include_str!("reader.js");
+/// The name of the world it runs in, where the page's own scripts do not reach it.
+const READER_WORLD: &str = "reader";
 /// The store's pages, the only ones heard.
 const STORE_ORIGIN: &str = "https://chromewebstore.google.com/";
 
 /// Runs DevTools method `method` with `params` (JSON) on `view`, then `done`.
-fn devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnOnce() + 'static) {
+pub(super) fn devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnOnce() + 'static) {
     let mut done = Some(done);
     let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
         if let Some(done) = done.take() {
@@ -339,7 +513,7 @@ fn devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnOnce(
 }
 
 /// Calls a DevTools method on `view` and hands `done` its answer (empty when it failed).
-fn ask_devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnOnce(String) + 'static) {
+pub(super) fn ask_devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnOnce(String) + 'static) {
     let mut done = Some(done);
     let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
         if let Some(done) = done.take() {
@@ -349,6 +523,157 @@ fn ask_devtools(view: &ICoreWebView2, method: &str, params: &str, done: impl FnO
     }));
     // SAFETY: A DevTools method on this thread's page.
     let _ = unsafe { view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) };
+}
+
+/// What is asked of the Reader in a page.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ReaderAsk {
+    /// Whether the page can be read, once it has been still for this long (in milliseconds).
+    Look(u32),
+    /// Shows its article dressed so ([`ReaderSettings::look`]).
+    ///
+    /// [`ReaderSettings::look`]: shell_core::sonari::reader::ReaderSettings::look
+    Open(String),
+    /// Dresses it another way.
+    Dress(String),
+    /// Goes back to the page, with no motion when it is `still`.
+    Close { still: bool },
+}
+
+impl ReaderAsk {
+    /// The script that does it, whether `reader.js` has run in the page or not.
+    fn script(&self) -> String {
+        let call = match self {
+            Self::Look(after) => format!("look({after})"),
+            Self::Open(look) => format!("open({look})"),
+            Self::Dress(look) => format!("style({look})"),
+            Self::Close { still } => format!("close({still})"),
+        };
+        format!("{READER_SCRIPT};sonariReader.{call}")
+    }
+}
+
+/// Whether the page in front is, or can be, read in the Reader: some keys are its then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reading {
+    #[default]
+    No,
+    Can,
+    Open,
+}
+
+/// What `reader.js` answered, through the engine's: whether the page can be read, and is.
+fn reader_said(json: &str) -> Option<(bool, bool)> {
+    let said: serde_json::Value = serde_json::from_str(json).ok()?;
+    let value = said.get("result")?.get("value")?;
+    Some((value.get("can")?.as_bool()?, value.get("open")?.as_bool()?))
+}
+
+/// The kinds of request a private window answers itself, and the names its rules know them by.
+const ANSWERED: [(COREWEBVIEW2_WEB_RESOURCE_CONTEXT, &str); 8] = [
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, "script"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, "image"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, "xmlhttprequest"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, "xmlhttprequest"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, "ping"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, "media"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, "sub_frame"),
+    (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER, "other"),
+];
+
+/// Answers a request in place of its server, so it never leaves the computer.
+fn answer(
+    environment: &ICoreWebView2Environment,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    with: Instead,
+) -> windows_core_wv::Result<()> {
+    let file = if let Instead::StandIn(file) = with { block_lists::stand_in(file) } else { None };
+    // Nobody reads the status line's words, but without any the engine takes the answer for none:
+    // it holds the request, and with it the page, and lets it go when the page closes.
+    let (status, reason, headers, body) = match file {
+        Some((bytes, kind)) => {
+            let headers = format!("Content-Type: {kind}\r\nAccess-Control-Allow-Origin: *");
+            (200, "OK", headers, image::stream_of(bytes).and_then(|stream| image::to_wv(&stream)))
+        }
+        None => (403, "blocked", String::new(), None),
+    };
+    // SAFETY: An answer to a request of this thread's page.
+    unsafe {
+        args.SetResponse(&environment.CreateWebResourceResponse(body.as_ref(), status, &HSTRING::from(reason), &HSTRING::from(headers))?)
+    }
+}
+
+/// Whether `request`, for a document, says it is for one in a frame of the page.
+fn for_a_frame(request: &ICoreWebView2WebResourceRequest) -> bool {
+    // SAFETY: Reads a request of this thread's page.
+    let said = unsafe { request.Headers() }.map(|headers| read(|out| unsafe { headers.GetHeader(windows_core_wv::w!("Sec-Fetch-Dest"), out) }));
+    said.is_ok_and(|said| matches!(said.as_str(), "iframe" | "frame"))
+}
+
+/// Hears DevTools event `event` of `view`, for as long as the receiver is kept: `hear` gets what it
+/// says and the session it is from, which has no name when that is the page's own.
+fn on_devtools(view: &ICoreWebView2, event: &str, hear: impl Fn(String, String) + 'static) -> Option<ICoreWebView2DevToolsProtocolEventReceiver> {
+    let handler = webview2_com::DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            // SAFETY: Reads what the engine handed this callback.
+            let from = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>().map(|args| read(|out| unsafe { args.SessionId(out) }));
+            // SAFETY: As above.
+            hear(read(|out| unsafe { args.ParameterObjectAsJson(out) }), from.unwrap_or_default());
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: An event registration on this thread's page.
+    unsafe {
+        let receiver = view.GetDevToolsProtocolEventReceiver(&HSTRING::from(event)).ok()?;
+        receiver.add_DevToolsProtocolEventReceived(&handler, &mut token).ok()?;
+        Some(receiver)
+    }
+}
+
+/// Calls a DevTools method on the frame or worker of `view` that `session` is about, and `done` once
+/// it answered.
+pub(super) fn frame_devtools(view: &ICoreWebView2, session: &str, method: &str, params: &str, done: impl FnOnce() + 'static) {
+    let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
+        done();
+        Ok(())
+    }));
+    if let Ok(view) = view.cast::<ICoreWebView2_11>() {
+        let (session, method, params) = (HSTRING::from(session), HSTRING::from(method), HSTRING::from(params));
+        // SAFETY: A DevTools method on this thread's page.
+        let _ = unsafe { view.CallDevToolsProtocolMethodForSession(&session, &method, &params, &handler) };
+    }
+}
+
+/// Has the engine get `url` as `frame` of `view` would, its cookies and cache included, and hands
+/// `done` the bytes.
+fn get_again(view: &ICoreWebView2, frame: &str, url: &str, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    let params = serde_json::json!({
+        "frameId": frame, "url": url, "options": {"disableCache": false, "includeCredentials": true},
+    });
+    let again = view.clone();
+    ask_devtools(view, "Network.loadNetworkResource", &params.to_string(), move |answer| match picture::stream(&answer) {
+        Some(handle) => pull(&again, handle, Vec::new(), Box::new(done)),
+        None => done(None),
+    });
+}
+
+/// Reads the rest of DevTools' stream `handle` onto `have`, then `done`.
+fn pull(view: &ICoreWebView2, handle: String, mut have: Vec<u8>, done: Box<dyn FnOnce(Option<Vec<u8>>)>) {
+    let again = view.clone();
+    let params = serde_json::json!({"handle": handle, "size": 1 << 20}).to_string();
+    ask_devtools(view, "IO.read", &params, move |answer| {
+        let part = picture::part(&answer);
+        let more = part.as_ref().is_some_and(|(_, last)| !last) && have.len() < picture::MOST;
+        if let Some((bytes, _)) = &part {
+            have.extend_from_slice(bytes);
+        }
+        if more {
+            return pull(&again, handle, have, done);
+        }
+        devtools(&again, "IO.close", &serde_json::json!({"handle": handle}).to_string(), || ());
+        done((part.is_some() && !have.is_empty() && have.len() <= picture::MOST).then_some(have));
+    });
 }
 
 /// Sizes an extension's popup to its page, and again as the page changes.
@@ -405,12 +730,20 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Zoom { id, .. }
         | Note::Preview { id, .. }
         | Note::Store { id, .. }
+        | Note::Page { id, .. }
         | Note::PermissionSeen { id, .. }
+        | Note::Coming { id, .. }
         | Note::SiteCookies { id, .. }
         | Note::SiteCleared { id }
         | Note::FindCount { id, .. }
         | Note::Status { id, .. }
-        | Note::Crashed { id }
+        | Note::Crashed { id, .. }
+        | Note::OpenApp { id, .. }
+        | Note::Picture { id, .. }
+        | Note::Began { id }
+        | Note::Blocked { id, .. }
+        | Note::Built { id }
+        | Note::Reader { id, .. }
         | Note::Tint { id, .. } => Some(*id),
         Note::Ask(ask) => Some(ask.tab),
         Note::ContextMenu { tab, .. } => Some(*tab),
@@ -532,18 +865,249 @@ fn run_extension(profile: ICoreWebView2Profile7, op: ExtensionOp, tell: impl Fn(
     }
 }
 
+/// Has the engine keep trackers out as `ready` says, and `tell` whether it does.
+fn run_guard(profile: ICoreWebView2Profile7, ready: Ready, tell: impl Fn(bool) + Clone + 'static) {
+    if !ready.written {
+        return tell(false);
+    }
+    let again = profile.clone();
+    with_extensions(&profile, move |all| {
+        let kept = guard::installed(&ready.folder);
+        let ours = kept.and_then(|(id, mark)| Some((all.into_iter().find(|e| extension_info(e).id == id)?, mark)));
+        match ours {
+            None if !ready.on() => tell(false),
+            Some((item, mark)) if !ready.on() || mark == ready.mark => switch(&item, ready.on(), tell),
+            // Not there yet, or made of other rules: the engine reads the folder again.
+            _ => {
+                let failed = tell.clone();
+                let path = HSTRING::from(ready.folder.as_os_str());
+                let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, added| {
+                    match result.ok().and(added) {
+                        Some(item) => {
+                            guard::set_installed(&ready, &extension_info(&item).id);
+                            switch(&item, true, tell.clone());
+                        }
+                        None => tell(false),
+                    }
+                    Ok(())
+                }));
+                // SAFETY: Hands this thread's profile a folder.
+                if unsafe { again.AddBrowserExtension(&path, &handler) }.is_err() {
+                    failed(false);
+                }
+            }
+        }
+    });
+}
+
+/// Turns the extension `item` on or off, and tells whether it is on then.
+fn switch(item: &ICoreWebView2BrowserExtension, on: bool, tell: impl Fn(bool) + Clone + 'static) {
+    let is_on = extension_info(item).enabled;
+    if is_on == on {
+        return tell(on);
+    }
+    let failed = tell.clone();
+    let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+        tell(if result.is_ok() { on } else { is_on });
+        Ok(())
+    }));
+    // SAFETY: Turns this thread's extension on or off.
+    if unsafe { item.Enable(on, &handler) }.is_err() {
+        failed(is_on);
+    }
+}
+
 /// The site `url` is on, as a question names it.
 fn origin_of(url: &str) -> String {
     site_key(url).unwrap_or_else(|| url.to_string())
 }
 
+/// What the pages of every window of one Sonari share, so that one can go to another window with
+/// what it has going.
+#[derive(Clone, Default)]
+pub(super) struct Common {
+    /// Questions pages are waiting on.
+    asks: Rc<RefCell<Asks>>,
+    /// The files coming, by the key their notes carry.
+    downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    /// The objects a download had before its connection was lost and the engine went on with
+    /// another. Kept as long as it is: let go, the engine says nothing more of the new one either.
+    outlived: Rc<RefCell<HashMap<u64, Vec<ICoreWebView2DownloadOperation>>>>,
+    /// Which page each download came from.
+    download_pages: Rc<RefCell<HashMap<u64, u64>>>,
+    next_download: Rc<RefCell<u64>>,
+    /// The files whose sites are being asked for them in parts, by the same key.
+    waiting: Rc<RefCell<HashMap<u64, files::Waiting>>>,
+    /// The files Sonari brings itself, and what is said of them.
+    own: Rc<RefCell<HashMap<u64, files::Own>>>,
+    post: Arc<super::in_parts::Post>,
+    /// The pages that opened a tab whose address came as a file, by that tab.
+    senders: Rc<RefCell<HashMap<u64, String>>>,
+    /// The files asked for again, by the page that asks.
+    again: Rc<RefCell<HashMap<u64, files::Again>>>,
+    /// The sites that did not keep their word on giving files in parts.
+    refusing: Rc<RefCell<std::collections::HashSet<String>>>,
+    /// Whether an extension may choose the engine's way out to the network.
+    proxied: Rc<Cell<bool>>,
+    /// The engine the windows already open run on, private ones apart.
+    engines: Rc<RefCell<HashMap<bool, ICoreWebView2Environment>>>,
+    /// The settings the first of them started with. The engine takes its options once: another
+    /// one asked for with others, while it runs, is refused.
+    started: Rc<RefCell<Option<SonariSettings>>>,
+}
+
+#[path = "web_files.rs"]
+mod files;
+
+/// The window a page is in now, as its handlers reach it.
+#[derive(Clone)]
+struct Owner {
+    hwnd: HWND,
+    notes: Rc<RefCell<VecDeque<Note>>>,
+    wake: AppWakeHandle,
+    policy: Rc<RefCell<SonariSettings>>,
+    http_allowed: Rc<RefCell<std::collections::HashSet<String>>>,
+    middle: Rc<Cell<Option<Instant>>>,
+    chosen: Arc<Mutex<Vec<Chosen>>>,
+    kept_out: Rc<RefCell<Wanted>>,
+    cut: Rc<RefCell<HashMap<u64, String>>>,
+    backdrop: Rc<Cell<u32>>,
+}
+
+/// Where the file of the download asked about goes; `None` when the question was dismissed.
+type Chosen = (u64, Option<String>);
+
+/// A page's way to its window. The handlers hold this, not the window: a page that goes to another
+/// one is told of it here.
+#[derive(Clone)]
+struct Line(Rc<RefCell<Owner>>);
+
+impl Line {
+    fn new(owner: Owner) -> Self {
+        Self(Rc::new(RefCell::new(owner)))
+    }
+
+    /// The window as it is now, with nothing left borrowed.
+    fn owner(&self) -> Owner {
+        self.0.borrow().clone()
+    }
+
+    fn goes_to(&self, owner: Owner) {
+        *self.0.borrow_mut() = owner;
+    }
+
+    fn tell(&self, note: Note) {
+        let owner = self.owner();
+        owner.notes.borrow_mut().push_back(note);
+        owner.wake.wake();
+    }
+
+    fn teller(&self) -> impl Fn(Note) + Clone + 'static + use<> {
+        let line = self.clone();
+        move |note: Note| line.tell(note)
+    }
+
+    /// Reads the settings of the page's window.
+    fn policy<T>(&self, read: impl FnOnce(&SonariSettings) -> T) -> T {
+        let policy = self.owner().policy;
+        let policy = policy.borrow();
+        read(&policy)
+    }
+}
+
+/// A live page between two windows: its scripts, its film and what was typed in it go on. One that
+/// no window takes in ends when this is dropped.
+pub(super) struct Parcel {
+    id: u64,
+    /// `None` once taken in.
+    page: Option<Page>,
+    lean: bool,
+    /// Kept only for the files still coming to it.
+    parked: bool,
+}
+
+impl Parcel {
+    /// Of a window that closed: hidden from here on, and there only for its files.
+    pub(super) fn kept_for_files(mut self) -> Self {
+        self.parked = true;
+        self
+    }
+}
+
+impl Drop for Parcel {
+    fn drop(&mut self) {
+        if let Some(page) = self.page.take() {
+            Web::release(page);
+        }
+    }
+}
+
+/// Whether a page stays as it is for now, last told it was `seen` (none when it has to be told
+/// again). Telling one its place costs the window a good part of a frame's time, so while a bar
+/// slides only the page in `front` follows it: a hidden one waits for the end.
+fn waits(seen: Option<bool>, front: bool, sliding: bool) -> bool {
+    sliding && !front && seen == Some(false)
+}
+
+/// Whether a page last told it was `seen`, and no longer in `front`, is told so later: the engine
+/// takes several frames' time to hide one, and the new page is coming just then. Only one with another
+/// `instead` of it, which is out of the window's picture without the engine.
+fn told_later(seen: Option<bool>, front: bool, instead: bool) -> bool {
+    instead && !front && seen == Some(true)
+}
+
+/// How long a page has been out of the picture when the engine is told: the one that took its place
+/// is there by then, and tabs gone through in a row are told once, together.
+const LATE: Duration = Duration::from_millis(500);
+
 struct Page {
+    line: Line,
     controller: ICoreWebView2Controller,
     composition: Option<ICoreWebView2CompositionController>,
     view: ICoreWebView2,
     /// Its own place in the window's visual tree (visual hosting only).
     visual: Option<ContainerVisual>,
-    cursor: u16,
+    /// Where the engine was last told it is, and whether it is seen: telling it again costs a
+    /// call into its process.
+    placed: Cell<Option<(WvRect, bool)>>,
+    /// The last cursor it showed.
+    cursor: PageCursor,
+    /// Whether it hides the cursor now (`cursor: none`).
+    cursor_hidden: bool,
+    cursor_ask: CursorAsk,
+    /// What its log and its frames' are heard by.
+    _log: Vec<ICoreWebView2DevToolsProtocolEventReceiver>,
+    /// What it was kept from, and what gives it what the lists say of its site. Sonari's own have
+    /// neither.
+    heard: Heard,
+    giver: Option<Giver>,
+    /// What its keys go by, with the page wherever it goes.
+    reading: Rc<Cell<Reading>>,
+    /// It has no page yet, or an empty one: the interface's colour shows there.
+    bare: Rc<Cell<bool>>,
+}
+
+/// The cursor a page asks for: a system one, a picture of its own (kept as a copy, as the engine
+/// may free its handle).
+#[derive(Debug)]
+enum PageCursor {
+    System(u16),
+    Own(OwnCursor),
+}
+
+/// A copy of a page's own cursor, let go with it.
+#[derive(Debug)]
+struct OwnCursor(usize);
+
+impl Drop for OwnCursor {
+    fn drop(&mut self) {
+        // SAFETY: The copy `CopyIcon` made for this page, no longer shown.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DestroyCursor(windows::Win32::UI::WindowsAndMessaging::HCURSOR(
+                self.0 as *mut core::ffi::c_void,
+            ))
+        };
+    }
 }
 
 /// Where the mouse is with respect to the page in front.
@@ -568,6 +1132,192 @@ impl Bounds {
     }
 }
 
+/// Shows `composition`'s page in a visual of its own at the top of `host`.
+fn hang(
+    composition: &ICoreWebView2CompositionController,
+    host: &ContainerVisual,
+) -> windows_core_wv::Result<ContainerVisual> {
+    let refused = || windows_core_wv::Error::from_hresult(windows_core_wv::HRESULT(0x8000_4005_u32 as i32));
+    let visual = host.Compositor().and_then(|c| c.CreateContainerVisual()).map_err(|_| refused())?;
+    let _ = host.Children().and_then(|kids| kids.InsertAtTop(&visual));
+    let raw = windows::core::Interface::as_raw(&visual);
+    // SAFETY: The same COM object, seen through the other `windows` version's `IUnknown`;
+    // borrowing adds no reference, `cloned` adds one for the page.
+    let unknown = unsafe { windows_core_wv::IUnknown::from_raw_borrowed(&raw) }.cloned().ok_or_else(refused)?;
+    // SAFETY: Gives this thread's page somewhere to draw.
+    if let Err(error) = unsafe { composition.SetRootVisualTarget(&unknown) } {
+        unhang(&visual);
+        return Err(error);
+    }
+    Ok(visual)
+}
+
+/// Takes `visual` out of the window it is in.
+fn unhang(visual: &ContainerVisual) {
+    if let Ok(parent) = visual.Parent()
+        && let Ok(kids) = parent.Children()
+    {
+        let _ = kids.Remove(visual);
+    }
+}
+
+/// A page made after its window had gone: nobody shows it.
+fn close_unseen(controller: Option<ICoreWebView2Controller>) -> windows_core_wv::Result<()> {
+    if let Some(controller) = controller {
+        // SAFETY: Releases a page of this thread's.
+        let _ = unsafe { controller.Close() };
+    }
+    Ok(())
+}
+
+/// Where to save the file `args` tells of is asked on a thread of its own, with the download waiting,
+/// so that the other windows go on.
+fn ask_where(id: u64, args: ICoreWebView2DownloadStartingEventArgs, deferral: ICoreWebView2Deferral, line: &Line, common: &Common) {
+    // SAFETY: Reads the event's own arguments, on this thread.
+    let suggested = read(|out| unsafe { args.ResultFilePath(out) });
+    let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral));
+    let Owner { hwnd, wake, chosen, .. } = line.owner();
+    super::dialogs::ask(hwnd, wake, move |owner| {
+        let path = super::dialogs::save_file(owner, &suggested);
+        if let Ok(mut chosen) = chosen.lock() {
+            chosen.push((request, path));
+        }
+    });
+}
+
+/// The download `args` tells of starts: Sonari's own list shows it, not the engine's panel, in the
+/// window page `id` is in as it comes. With a `key`, the list has it already.
+fn begin_download(id: u64, key: Option<u64>, args: &ICoreWebView2DownloadStartingEventArgs, line: &Line, common: &Common) {
+    // SAFETY: The event's own arguments, and the download it starts, on this thread.
+    unsafe {
+        let Ok(op) = args.DownloadOperation() else {
+            return;
+        };
+        let _ = args.SetHandled(true);
+        let known = key.is_some();
+        let before = gone_on(&op, common).filter(|_| !known);
+        if let Some((_, path)) = &before {
+            // The engine would give what is left a name of its own, as if it were another file.
+            let _ = args.SetResultFilePath(&HSTRING::from(path.as_str()));
+        }
+        let key = key.or(before.as_ref().map(|(key, _)| *key)).unwrap_or_else(|| common.next_key());
+        let url = read(|out| op.Uri(out));
+        let path = read(|out| args.ResultFilePath(out));
+        let mut total = 0i64;
+        let _ = op.TotalBytesToReceive(&mut total);
+        let mut token = 0i64;
+        let progress = line.teller();
+        let _ = op.add_BytesReceivedChanged(
+            &BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(op) = sender {
+                    let mut got = 0i64;
+                    if op.BytesReceived(&mut got).is_ok() {
+                        progress(Note::DownloadProgress { key, received: got.max(0) as u64 });
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        let changed = line.teller();
+        let _ = op.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(op) = sender {
+                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                    if op.State(&mut state).is_ok() {
+                        let state = match state {
+                            COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => DownloadEnd::Completed,
+                            COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => stopped(&op),
+                            _ => DownloadEnd::Resumed,
+                        };
+                        changed(Note::DownloadState { key, state });
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        if let Some(old) = common.downloads.borrow_mut().insert(key, op) {
+            common.outlived.borrow_mut().entry(key).or_default().push(old);
+        }
+        if before.is_some() {
+            return line.tell(Note::DownloadState { key, state: DownloadEnd::Resumed });
+        }
+        common.download_pages.borrow_mut().insert(key, id);
+        if known {
+            return;
+        }
+        line.tell(Note::DownloadStarted { key, page: id, url, path, total: (total > 0).then_some(total as u64) });
+    }
+}
+
+/// The download `op` goes on with after its connection was lost, by its key, and where its file is
+/// to be. The engine goes on by itself, but with another object: the first one stays as it was when
+/// the connection went, "in progress" for good, and what comes of the file is told to the new one.
+fn gone_on(op: &ICoreWebView2DownloadOperation, common: &Common) -> Option<(u64, String)> {
+    let broke = |op: &ICoreWebView2DownloadOperation| {
+        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+        // SAFETY: Reads a download of this thread's.
+        let _ = unsafe { op.InterruptReason(&mut reason) };
+        reason
+    };
+    // SAFETY: As above.
+    let address = |op: &ICoreWebView2DownloadOperation| read(|out| unsafe { op.Uri(out) });
+    let reason = broke(op);
+    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
+        return None;
+    }
+    let url = address(op);
+    let ops = common.downloads.borrow();
+    let same = ops.iter().filter(|(_, old)| *old != op && address(old) == url);
+    let (key, old) = same.max_by_key(|(key, old)| (broke(old) == reason, **key))?;
+    // SAFETY: As above.
+    Some((*key, read(|out| unsafe { old.ResultFilePath(out) })))
+}
+
+/// How `op`, which the engine calls interrupted, stopped: a pause is one to it too.
+fn stopped(op: &ICoreWebView2DownloadOperation) -> DownloadEnd {
+    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+    // SAFETY: Reads a download of this thread's.
+    let _ = unsafe { op.InterruptReason(&mut reason) };
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED => DownloadEnd::Paused,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => DownloadEnd::Canceled,
+        _ => DownloadEnd::Interrupted { why: why(reason), live: goes_on(op) },
+    }
+}
+
+fn why(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> Stopped {
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH => Stopped::Connection,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => Stopped::Space,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => Stopped::Permission,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => Stopped::Blocked,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT => Stopped::Refused,
+        _ => Stopped::Unknown,
+    }
+}
+
+/// Whether the engine can go on with `op`, which stopped, from where it is.
+fn goes_on(op: &ICoreWebView2DownloadOperation) -> bool {
+    let mut can = BOOL::default();
+    // SAFETY: Reads a download of this thread's.
+    unsafe { op.CanResume(&mut can) }.is_ok() && can.as_bool()
+}
+
 /// All of a window's pages.
 pub(super) struct Web {
     hwnd: HWND,
@@ -575,6 +1325,11 @@ pub(super) struct Web {
     environment: Option<ICoreWebView2Environment>,
     failed: bool,
     pages: HashMap<u64, Page>,
+    /// The pages told to keep little in memory: every one not in front.
+    lean: RefCell<std::collections::HashSet<u64>>,
+    /// Since when a page out of the picture is still to be told it is hidden
+    /// ([`Web::tell_hidden`]).
+    late: Cell<Option<Instant>>,
     /// Pages asked for before the engine or their controller was there.
     waiting: HashMap<u64, Start>,
     notes: Rc<RefCell<VecDeque<Note>>>,
@@ -584,7 +1339,17 @@ pub(super) struct Web {
     bounds: Bounds,
     scale: f32,
     shown: bool,
+    /// Whether a bar is sliding, the pages not in front waiting for its end.
+    sliding: bool,
+    /// Windows hides the window (`DWMWA_CLOAKED`): it is on a desktop not in front.
+    away: bool,
+    /// Hears Windows hide the window and show it again.
+    cloak: Option<CloakWatch>,
+    /// The page asked to have the keyboard while away: it gets it once shown again.
+    refocus: std::cell::Cell<Option<u64>>,
     pointer: Pointer,
+    /// The page something dragged is over.
+    dragged_over: Option<u64>,
     /// The pages' language, to start the engine again with.
     language: String,
     /// Whether the engine is asked to run extensions: not when another window of the same profile
@@ -602,29 +1367,57 @@ pub(super) struct Web {
     on_overlay: bool,
     /// What to do with extensions once a page (and so the profile) is there.
     extension_queue: Vec<ExtensionOp>,
-    /// Questions pages are waiting on.
-    asks: Rc<RefCell<Asks>>,
+    /// What is asked about sites until a page comes to ask through.
+    site_queue: Vec<SiteAsk>,
+    common: Common,
+    /// Where the files asked about go, answered on a thread of its own.
+    chosen: Arc<Mutex<Vec<Chosen>>>,
+    /// The window is gone: a page made after that is let go at once.
+    gone: Rc<Cell<bool>>,
     /// Pages of a private window: nothing they do is kept.
     private: bool,
     /// What the pages are allowed, read by the callbacks that must answer at once.
     policy: Rc<RefCell<SonariSettings>>,
+    /// When the middle button last came up over a page.
+    middle: Rc<Cell<Option<Instant>>>,
     /// Whether the profile (tracking prevention, downloads) has been set up.
     profiled: bool,
     /// Hosts that answered over HTTPS with an error: they are let through on `http://`.
     http_allowed: Rc<RefCell<std::collections::HashSet<String>>>,
-    /// The colour pages show before they draw.
-    backdrop: std::cell::Cell<u32>,
+    /// The interface's colour, which a tab shows until it has a page.
+    backdrop: Rc<Cell<u32>>,
     /// Chrome's User-Agent for this engine, and the DevTools parameters for its client hints.
     chrome: (String, String),
     /// The engine's own user agent, before any setting changed it.
     default_agent: RefCell<Option<String>>,
-    /// The files coming, by the key their notes carry.
-    downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
-    next_download: Rc<RefCell<u64>>,
+    /// Pages closed while a file of theirs was still coming (a tab opened only for a download
+    /// closes at once): kept hidden, as the engine stops telling how a closed page's downloads
+    /// go, until those are done.
+    parked: RefCell<HashMap<u64, Page>>,
+    /// The pages' pictures, decoded on threads of their own.
+    previews: Arc<Mutex<Vec<(u64, IconBitmap)>>>,
+    /// The page in front was taken out of the picture: true once the screen shows it so.
+    covered: Option<Arc<AtomicBool>>,
+    /// The page in front, closed: let go once something else is in its place.
+    closing: Option<Page>,
+    /// Keeps trackers out: its rules being written, then waiting for a page's profile.
+    guard: Guard,
+    guard_ready: Option<Ready>,
+    upset: Upset,
+    /// Where the pages that wait for the rules are to start.
+    held: HashMap<u64, Start>,
+    /// Where the pages whose connection was cut were going, until that is looked at.
+    cut: Rc<RefCell<HashMap<u64, String>>>,
+    /// What the pages are kept from, once it is so.
+    kept_out: Rc<RefCell<Wanted>>,
+    /// What the lists say of each site.
+    looks: Shared,
+    /// What the pages and their frames say the browser is.
+    says: page_looks::Says,
 }
 
 /// `%LOCALAPPDATA%\MakoShell\Sonari`: the pages' cookies, cache and storage.
-fn data_folder() -> PathBuf {
+pub(super) fn data_folder() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -632,11 +1425,49 @@ fn data_folder() -> PathBuf {
         .join("Sonari")
 }
 
+/// The engine's own options for what `set` says, as its command line has them.
+fn engine_flags(set: &SonariSettings, private: bool) -> String {
+    let policy = match set.auto_play {
+        AutoPlay::AllowAll => "no-user-gesture-required",
+        AutoPlay::StopMediaWithSound | AutoPlay::NeverAutoPlay => "document-user-activation-required",
+    };
+    let mut flags = vec![format!("--autoplay-policy={policy}")];
+    if !set.hardware_acceleration {
+        flags.push("--disable-gpu".to_string());
+    }
+    let block_cookies = match set.third_party_cookies {
+        ThirdPartyCookies::Block => true,
+        ThirdPartyCookies::BlockInPrivate => private,
+        ThirdPartyCookies::Allow => false,
+    };
+    if block_cookies {
+        flags.push("--test-third-party-cookie-phaseout".to_string());
+    }
+    // Memory Saver: no renderer kept warm for the next site, and at its most, no page kept alive
+    // behind the one in front for Back.
+    let mut off = Vec::new();
+    if set.memory_saver != MemorySaver::Off {
+        off.push("SpareRendererForSitePerProcess");
+    }
+    if set.memory_saver == MemorySaver::Maximum {
+        off.push("BackForwardCache");
+    }
+    if !off.is_empty() {
+        flags.push(format!("--disable-features={}", off.join(",")));
+    }
+    flags.join(" ")
+}
+
+/// What `set` has pages say the browser is, when that is `chrome`, by its client hints too.
+fn said_by(set: &SonariSettings, chrome: &(String, String)) -> Option<Rc<str>> {
+    set.user_agent.is_chrome().then(|| Rc::from(chrome.1.as_str()))
+}
+
 fn wv_hwnd(hwnd: HWND) -> WvHwnd {
     WvHwnd(hwnd.0)
 }
 
-fn read(get: impl FnOnce(&mut PWSTR) -> windows_core_wv::Result<()>) -> String {
+pub(super) fn read(get: impl FnOnce(&mut PWSTR) -> windows_core_wv::Result<()>) -> String {
     let mut text = PWSTR::null();
     if get(&mut text).is_ok() && !text.is_null() {
         take_pwstr(text)
@@ -657,8 +1488,11 @@ fn modifiers_now() -> WinModifiers {
 impl Web {
     /// Starts the engine for the pages of `hwnd`. `host` is the window's own visual for visual
     /// hosting, `language` the pages' (`en-US`), and `claims` which keys the app keeps even
-    /// while a page has the keyboard.
+    /// while a page has the keyboard. The first window of a Sonari starts the engine; the others
+    /// run on the same one, through `common`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
+        common: Common,
         hwnd: HWND,
         host: Option<ContainerVisual>,
         wake: AppWakeHandle,
@@ -667,12 +1501,16 @@ impl Web {
         private: bool,
         settings: &SonariSettings,
     ) -> Self {
+        // One engine for all the windows of a kind.
+        let environment = common.engines.borrow().get(&private).cloned();
+        let chrome = shell_core::sonari::settings::chrome_identity(&engine_version());
         let mut web = Self {
             hwnd,
             host,
-            environment: None,
             failed: false,
             pages: HashMap::new(),
+            lean: RefCell::default(),
+            late: Cell::new(None),
             waiting: HashMap::new(),
             notes: Rc::default(),
             wake,
@@ -681,11 +1519,18 @@ impl Web {
             bounds: Bounds::default(),
             scale: 1.0,
             shown: true,
+            sliding: false,
+            away: crate::window_query::is_cloaked(hwnd),
+            cloak: CloakWatch::new(hwnd, wake),
+            refocus: std::cell::Cell::new(None),
             pointer: Pointer::default(),
-            asks: Rc::default(),
+            dragged_over: None,
+            chosen: Arc::default(),
+            gone: Rc::default(),
             language: language.to_string(),
             extensions_on: true,
             extension_queue: Vec::new(),
+            site_queue: Vec::new(),
             overlay: None,
             overlay_url: String::new(),
             overlay_for: None,
@@ -694,15 +1539,31 @@ impl Web {
             on_overlay: false,
             private,
             policy: Rc::new(RefCell::new(settings.clone())),
+            middle: Rc::default(),
             profiled: false,
             http_allowed: Rc::default(),
             default_agent: RefCell::new(None),
-            chrome: shell_core::sonari::settings::chrome_identity(&engine_version()),
-            backdrop: std::cell::Cell::new(0xFF_1C1C1E),
-            downloads: Rc::default(),
-            next_download: Rc::default(),
+            says: Rc::new(RefCell::new(said_by(settings, &chrome))),
+            chrome,
+            backdrop: Rc::new(Cell::new(0xFF_1C1C1E)),
+            parked: RefCell::default(),
+            environment,
+            common,
+            previews: Arc::default(),
+            covered: None,
+            closing: None,
+            guard: Guard::default(),
+            guard_ready: None,
+            upset: Upset::default(),
+            held: HashMap::new(),
+            cut: Rc::default(),
+            kept_out: Rc::default(),
+            looks: Rc::default(),
         };
-        if web.create_environment().is_err() {
+        web.common.post.window_opens(wake, private);
+        if web.environment.is_some() {
+            web.push(Note::Engine(true));
+        } else if web.create_environment().is_err() {
             web.failed = true;
             web.push(Note::Engine(false));
         }
@@ -717,30 +1578,15 @@ impl Web {
     fn create_environment(&self) -> windows_core_wv::Result<()> {
         let language = self.language.as_str();
         let options = CoreWebView2EnvironmentOptions::default();
+        let set = self.common.started.borrow_mut().get_or_insert_with(|| self.policy.borrow().clone()).clone();
+        let flags = engine_flags(&set, self.private);
+        // One folder has one engine, with one set of options. A private window keeps nothing in it.
+        let folder = if flags == engine_flags(&set, false) { data_folder() } else { data_folder().with_file_name("SonariPrivate") };
         // SAFETY: Plain settings on an options object nobody else holds yet.
         unsafe {
             options.set_language(language.to_string());
             options.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
-            let policy = match self.policy.borrow().auto_play {
-                AutoPlay::AllowAll => "no-user-gesture-required",
-                AutoPlay::StopMediaWithSound | AutoPlay::NeverAutoPlay => {
-                    "document-user-activation-required"
-                }
-            };
-            let set = self.policy.borrow();
-            let mut flags = vec![format!("--autoplay-policy={policy}")];
-            if !set.hardware_acceleration {
-                flags.push("--disable-gpu".to_string());
-            }
-            let block_cookies = match set.third_party_cookies {
-                ThirdPartyCookies::Block => true,
-                ThirdPartyCookies::BlockInPrivate => self.private,
-                ThirdPartyCookies::Allow => false,
-            };
-            if block_cookies {
-                flags.push("--test-third-party-cookie-phaseout".to_string());
-            }
-            options.set_additional_browser_arguments(flags.join(" "));
+            options.set_additional_browser_arguments(flags);
             if !set.page_language.is_empty() {
                 options.set_language(set.page_language.clone());
             }
@@ -760,7 +1606,7 @@ impl Web {
                 Ok(())
             },
         ));
-        let folder = HSTRING::from(data_folder().as_os_str());
+        let folder = HSTRING::from(folder.as_os_str());
         // SAFETY: Asks the runtime Windows installed for an engine; it answers on this thread.
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
@@ -782,6 +1628,19 @@ impl Web {
         self.begin(id, Start::Url(url.to_string()));
     }
 
+    /// Asks for the file at `url` with a page nobody sees. Returns its number: what comes of it is
+    /// told of that page, which goes once its file is in ([`Web::close`]). `again` says where the
+    /// file was going.
+    pub(super) fn fetch(&mut self, url: &str, again: Option<Again>) -> u64 {
+        // Far from the numbers of the tabs.
+        let id = (1 << 62) | self.common.next_key();
+        if let Some(again) = again {
+            self.common.again.borrow_mut().insert(id, again);
+        }
+        self.begin(id, Start::Url(url.to_string()));
+        id
+    }
+
     fn cookie_manager(&self, id: u64) -> Option<ICoreWebView2CookieManager> {
         // SAFETY: Asks this thread's page for its cookies.
         unsafe { self.view(id)?.cast::<ICoreWebView2_2>().and_then(|v| v.CookieManager()).ok() }
@@ -792,7 +1651,7 @@ impl Web {
         let Some(manager) = self.cookie_manager(id) else {
             return self.push(Note::SiteCookies { id, count: 0 });
         };
-        let tell = self.teller();
+        let tell = self.teller_of(id);
         let handler = webview2_com::GetCookiesCompletedHandler::create(Box::new(move |result, list| {
             let mut count = 0u32;
             if result.is_ok()
@@ -802,6 +1661,37 @@ impl Web {
                 let _ = unsafe { list.Count(&mut count) };
             }
             tell(Note::SiteCookies { id, count: count as usize });
+            Ok(())
+        }));
+        // SAFETY: Asks this thread's profile.
+        let _ = unsafe { manager.GetCookies(&HSTRING::from(url), &handler) };
+    }
+
+    /// The cookies the profile of page `id` holds for `url`, as a `Cookie` header's value.
+    pub(super) fn cookies(&self, id: u64, url: &str, done: impl FnOnce(String) + 'static) {
+        let Some(manager) = self.cookie_manager(id) else {
+            return done(String::new());
+        };
+        let mut done = Some(done);
+        let handler = webview2_com::GetCookiesCompletedHandler::create(Box::new(move |result, list| {
+            let mut pairs = Vec::new();
+            if result.is_ok()
+                && let Some(list) = list
+            {
+                let mut count = 0u32;
+                // SAFETY: The list the engine gave.
+                unsafe {
+                    let _ = list.Count(&mut count);
+                    for n in 0..count {
+                        if let Ok(cookie) = list.GetValueAtIndex(n) {
+                            pairs.push(format!("{}={}", read(|out| cookie.Name(out)), read(|out| cookie.Value(out))));
+                        }
+                    }
+                }
+            }
+            if let Some(done) = done.take() {
+                done(pairs.join("; "));
+            }
             Ok(())
         }));
         // SAFETY: Asks this thread's profile.
@@ -841,7 +1731,7 @@ impl Web {
             let _ = unsafe { manager.GetCookies(&HSTRING::from(url), &handler) };
         }
         let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
-        let tell = self.teller();
+        let tell = self.teller_of(id);
         devtools(view, "Storage.clearDataForOrigin", &params, move || tell(Note::SiteCleared { id }));
     }
 
@@ -853,23 +1743,13 @@ impl Web {
         }
     }
 
-    /// The colour every page shows before it draws (the interface's background).
+    /// The colour every tab shows until it has a page (the interface's background).
     pub(super) fn set_backdrop(&self, argb: u32) {
         if self.backdrop.replace(argb) == argb {
             return;
         }
-        for page in self.pages.values() {
-            if let Ok(c2) = page.controller.cast::<ICoreWebView2Controller2>() {
-                // SAFETY: A setting of this thread's page.
-                let _ = unsafe {
-                    c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                        A: 255,
-                        R: (argb >> 16) as u8,
-                        G: (argb >> 8) as u8,
-                        B: argb as u8,
-                    })
-                };
-            }
+        for page in self.pages.values().filter(|page| page.bare.get()) {
+            put_behind(&page.controller, argb);
         }
     }
 
@@ -1023,7 +1903,28 @@ impl Web {
         }
     }
 
+    /// Asks what a site keeps, or clears it. False in a private window, whose pages have a
+    /// profile of their own: what they keep goes with it.
+    pub(super) fn ask_site(&mut self, ask: SiteAsk) -> bool {
+        if self.private {
+            return false;
+        }
+        match self.pages.values().next() {
+            Some(page) => site_data::run(&page.view, ask, self.teller()),
+            None => {
+                self.site_queue.push(ask);
+                if self.waiting.is_empty() {
+                    self.open(SERVICE_PAGE, "about:blank");
+                }
+            }
+        }
+        true
+    }
+
     fn run_extension_queue(&mut self, view: &ICoreWebView2) {
+        for ask in std::mem::take(&mut self.site_queue) {
+            site_data::run(view, ask, self.teller());
+        }
         if self.extension_queue.is_empty() {
             return;
         }
@@ -1034,7 +1935,227 @@ impl Web {
         }
     }
 
-    fn teller(&self) -> impl Fn(Note) + Clone + 'static {
+    /// Has the pages kept from what `wanted` says; [`Note::Guarding`] tells when they are.
+    pub(super) fn keep_out(&mut self, wanted: Wanted) {
+        self.guard.want(wanted, self.private, self.wake);
+        if !self.private {
+            self.guard.look_after_lists(self.wake);
+        }
+    }
+
+    /// Has the app told of what page `id` is kept from, and the page and its frames given what the
+    /// lists say of their sites. The page's own log says what was stopped, and that of each frame
+    /// of another site, which the engine runs apart.
+    fn hear_trackers(&self, id: u64, view: &ICoreWebView2, line: &Line) -> (Vec<ICoreWebView2DevToolsProtocolEventReceiver>, Heard, Option<Giver>) {
+        let heard = Heard::default();
+        if id == SERVICE_PAGE || id == OVERLAY {
+            return (Vec::new(), heard, None);
+        }
+        let giver = Giver::new(self.looks.clone(), self.says.clone());
+        let mut token = 0i64;
+        // SAFETY: Event registrations on this thread's page.
+        unsafe {
+            let (tell, begun, gives) = (line.teller(), heard.clone(), giver.clone());
+            let _ = view.add_ContentLoading(
+                &webview2_com::ContentLoadingEventHandler::create(Box::new(move |view, _| {
+                    begun.clear();
+                    if let Some(view) = view {
+                        gives.begins(&view);
+                    }
+                    tell(Note::Began { id });
+                    Ok(())
+                })),
+                &mut token,
+            );
+            let gives = giver.clone();
+            let _ = view.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |view, args| {
+                    if let (Some(view), Some(args)) = (view, args) {
+                        gives.sets_off(&view, &read(|out| args.Uri(out)));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+            let gives = giver.clone();
+            let _ = view.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |view, args| {
+                    if let (Some(view), Some(args)) = (view, args) {
+                        gives.frame_sets_off(&view, &read(|out| args.Uri(out)));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        let private = self.private;
+        let mut kept = Vec::new();
+        if private {
+            self.answer_trackers(id, view, heard.clone(), line);
+        } else {
+            let (tell, log) = (line.teller(), heard.clone());
+            kept.extend(on_devtools(view, "Log.entryAdded", move |json, _| {
+                if let Some(what) = log.stopped(&json) {
+                    tell(Note::Blocked { id, what });
+                }
+            }));
+            devtools(view, "Log.enable", "{}", || {});
+        }
+        let (frames, gives) = (view.clone(), giver.clone());
+        kept.extend(on_devtools(view, "Target.attachedToTarget", move |json, from| {
+            if let Some(session) = guard::session(&json) {
+                match page_looks::born(&json) {
+                    Born::Frame => {
+                        if !private {
+                            frame_devtools(&frames, &session, "Log.enable", "{}", || {});
+                        }
+                        gives.frame_born(&frames, &session);
+                    }
+                    Born::Worker => gives.worker_born(&frames, &session),
+                    Born::Other => return page_looks::let_pass(&frames, &from, &session),
+                }
+                page_looks::let_go(&frames, &session, gives.has_any());
+            }
+        }));
+        let gives = giver.clone();
+        kept.extend(on_devtools(view, "Target.detachedFromTarget", move |json, _| {
+            if let Some(session) = guard::session(&json) {
+                gives.frame_gone(&session);
+            }
+        }));
+        page_looks::hear_born(view, giver.has_any());
+        (kept, heard, Some(giver))
+    }
+
+    /// Answers what a private page asks of trackers and for ads.
+    fn answer_trackers(&self, id: u64, view: &ICoreWebView2, heard: Heard, line: &Line) {
+        let (Some(environment), Ok(filters)) = (self.environment.clone(), view.cast::<ICoreWebView2_22>()) else {
+            return;
+        };
+        let (line, tell) = (line.clone(), line.teller());
+        let mut token = 0i64;
+        // A page itself is never stopped, only its frames. The engine asks for a frame's document
+        // even as the frame is told not to go there, and the request says what it is for only when
+        // it is a secure one: so what was stopped here is kept for when it comes.
+        let (way, tells, log) = (line.clone(), line.teller(), heard.clone());
+        let stopped = Rc::new(RefCell::new(None::<String>));
+        let frame_stopped = stopped.clone();
+        let frame = NavigationStartingEventHandler::create(Box::new(move |view, args| {
+            if let (Some(view), Some(args)) = (view, args) {
+                // SAFETY: Reads and answers what the engine handed this callback.
+                unsafe {
+                    let (url, page) = (read(|out| args.Uri(out)), read(|out| view.Source(out)));
+                    if way.owner().kept_out.borrow().stops(&url, &page, "sub_frame").is_some() && args.SetCancel(true).is_ok() {
+                        if let Some(what) = log.what(&url) {
+                            tells(Note::Blocked { id, what });
+                        }
+                        frame_stopped.replace(Some(url));
+                    }
+                }
+            }
+            Ok(())
+        }));
+        // SAFETY: Resource filters and handlers on this thread's page.
+        unsafe {
+            let _ = view.add_FrameNavigationStarting(&frame, &mut token);
+            for (kind, _) in ANSWERED {
+                let _ = filters.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    windows_core_wv::w!("*"),
+                    kind,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                );
+            }
+            let _ = view.add_WebResourceRequested(
+                &webview2_com::WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(view), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let request = args.Request();
+                    let url = request.as_ref().map(|request| read(|out| request.Uri(out))).unwrap_or_default();
+                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                    let _ = args.ResourceContext(&mut context);
+                    let Some((_, kind)) = ANSWERED.into_iter().find(|(theirs, _)| *theirs == context) else {
+                        return Ok(());
+                    };
+                    // As the window it is in by now has it.
+                    let kept_out = line.owner().kept_out;
+                    if kind == "sub_frame" {
+                        let told = stopped.borrow_mut().take_if(|theirs| *theirs == url).is_some();
+                        if told || request.is_ok_and(|request| for_a_frame(&request)) && kept_out.borrow().stops(&url, &read(|out| view.Source(out)), kind).is_some() {
+                            let _ = answer(&environment, &args, Instead::Nothing);
+                        }
+                        return Ok(());
+                    }
+                    let page = read(|out| view.Source(out));
+                    if let Some(with) = kept_out.borrow().stops(&url, &page, kind)
+                        && answer(&environment, &args, with).is_ok()
+                        && let Some(what) = heard.what(&url)
+                    {
+                        tell(Note::Blocked { id, what });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+    }
+
+    /// Hands the engine the rules that are ready, once there is a page (`view`, or one of those
+    /// open) to tell the profile by.
+    fn run_guard(&mut self, view: Option<&ICoreWebView2>) {
+        if let Some(mut ready) = self.guard.ready(self.private, self.wake) {
+            self.looks.replace(ready.table.take().map(Rc::new));
+            for page in self.pages.values() {
+                if let Some(giver) = &page.giver {
+                    giver.table_changed(&page.view);
+                    page_looks::hear_born(&page.view, giver.has_any());
+                }
+            }
+            self.kept_out.replace(ready.wanted.clone());
+            if self.private {
+                // The engine runs no extension in private pages: their requests are answered here.
+                self.push(Note::Guarding { on: ready.on(), wanted: ready.wanted });
+                return;
+            }
+            self.guard_ready = Some(ready);
+        }
+        if self.guard_ready.is_none() {
+            return;
+        }
+        let profile = view.or_else(|| self.pages.values().next().map(|p| &p.view)).and_then(profile_of);
+        if let Some(profile) = profile
+            && let Some(ready) = self.guard_ready.take()
+        {
+            self.upset.begins();
+            let tell = self.teller();
+            let wanted = ready.wanted.clone();
+            run_guard(profile, ready, move |on| tell(Note::Guarding { on, wanted: wanted.clone() }));
+        }
+    }
+
+    /// This window, for its pages to reach.
+    fn owner(&self) -> Owner {
+        Owner {
+            hwnd: self.hwnd,
+            notes: self.notes.clone(),
+            wake: self.wake,
+            policy: self.policy.clone(),
+            http_allowed: self.http_allowed.clone(),
+            backdrop: self.backdrop.clone(),
+            middle: self.middle.clone(),
+            chosen: self.chosen.clone(),
+            kept_out: self.kept_out.clone(),
+            cut: self.cut.clone(),
+        }
+    }
+
+    /// Tells what page `id` answers later to the window it is in by then.
+    fn teller_of(&self, id: u64) -> impl Fn(Note) + Clone + 'static + use<> {
+        let line = self.pages.get(&id).map_or_else(|| Line::new(self.owner()), |page| page.line.clone());
+        line.teller()
+    }
+
+    fn teller(&self) -> impl Fn(Note) + Clone + 'static + use<> {
         let notes = self.notes.clone();
         let wake = self.wake;
         move |note: Note| {
@@ -1046,6 +2167,112 @@ impl Web {
     /// Opens page `id` as the one `popup` asked for.
     pub(super) fn open_popup(&mut self, id: u64, popup: Popup) {
         self.begin(id, Start::Popup(popup));
+    }
+
+    /// Page `id`, just opened, starts with `post` in place of its address.
+    pub(super) fn send_first(&mut self, id: u64, post: Post) {
+        if let Some(start) = self.waiting.get_mut(&id).or_else(|| self.held.get_mut(&id)) {
+            *start = Start::Post(post);
+        }
+    }
+
+    /// Sends the new page `view` where it is to start.
+    fn go(&self, view: &ICoreWebView2, giver: Option<&Giver>, start: Start) -> windows_core_wv::Result<()> {
+        // SAFETY: Navigates this thread's page, or hands it to the page that asked for it.
+        unsafe {
+            match start {
+                Start::Url(url) => {
+                    self.give(giver, view, &url);
+                    view.Navigate(&HSTRING::from(url.as_str()))
+                }
+                Start::Popup(popup) => {
+                    self.give(giver, view, &popup.url);
+                    let _ = popup.args.SetNewWindow(view);
+                    let _ = popup.args.SetHandled(true);
+                    let _ = popup.deferral.Complete();
+                    Ok(())
+                }
+                Start::Post(post) => self
+                    .send(view, &post)
+                    .ok_or_else(|| windows_core_wv::Error::from_hresult(windows_core_wv::HRESULT(0x8000_4005_u32 as i32))),
+            }
+        }
+    }
+
+    /// Has `view` given what is its at `url` before it sets off: in a new page the engine says so
+    /// too late.
+    fn give(&self, giver: Option<&Giver>, view: &ICoreWebView2, url: &str) {
+        if let Some(giver) = giver {
+            giver.sets_off(view, url);
+        }
+    }
+
+    /// Sends `post` from `view`, which shows the answer.
+    fn send(&self, view: &ICoreWebView2, post: &Post) -> Option<()> {
+        let stream = image::stream_of(&post.body)?;
+        let body = image::to_wv(&stream)?;
+        let environment: ICoreWebView2Environment2 = self.environment.as_ref()?.cast().ok()?;
+        let headers = HSTRING::from(format!("Content-Type: {}", post.kind));
+        // SAFETY: A request made by this thread's engine, for its own page.
+        unsafe {
+            let request = environment
+                .CreateWebResourceRequest(&HSTRING::from(post.url.as_str()), windows_core_wv::w!("POST"), &body, &headers)
+                .ok()?;
+            view.cast::<ICoreWebView2_2>().ok()?.NavigateWithWebResourceRequest(&request).ok()
+        }
+    }
+
+    /// Has the address one step back (or `forward`) in page `id`'s history come as
+    /// [`Note::Beside`].
+    pub(super) fn ask_step(&self, id: u64, forward: bool, front: bool) {
+        let Some(view) = self.view(id) else {
+            return;
+        };
+        let tell = self.teller_of(id);
+        ask_devtools(view, "Page.getNavigationHistory", "{}", move |answer| {
+            if let Some(url) = super::middle::step_address(&answer, forward) {
+                tell(Note::Beside { url, front });
+            }
+        });
+    }
+
+    /// Reads the picture at `source` as page `id` already has it; it comes as [`Note::Picture`].
+    pub(super) fn read_picture(&self, id: u64, source: &str, want: Want) {
+        let tell = self.teller_of(id);
+        let source = source.to_string();
+        if let Some(found) = picture::from_data(&source) {
+            return tell(Note::Picture { id, source, want, picture: Some(found) });
+        }
+        let Some(view) = self.view(id).cloned() else {
+            return tell(Note::Picture { id, source, want, picture: None });
+        };
+        let asked = source.clone();
+        // The page's own copy, through DevTools' Page domain: on only for as long as it takes.
+        let again = view.clone();
+        ask_devtools(&view, "Page.enable", "{}", move |_| {
+            let last = again.clone();
+            ask_devtools(&again, "Page.getResourceTree", "{}", move |tree| {
+                let done = move |bytes: Option<Vec<u8>>, mime: String| {
+                    let picture = bytes.map(|bytes| Picture { mime: picture::kind_of(&bytes, &mime), bytes });
+                    tell(Note::Picture { id, source, want, picture });
+                };
+                let Some((frame, mime)) = picture::find(&tree, &asked) else {
+                    devtools(&last, "Page.disable", "{}", || ());
+                    return done(None, String::new());
+                };
+                let params = serde_json::json!({"frameId": frame, "url": asked}).to_string();
+                let end = last.clone();
+                ask_devtools(&last, "Page.getResourceContent", &params, move |answer| {
+                    devtools(&end, "Page.disable", "{}", || ());
+                    match picture::content(&answer) {
+                        Some(bytes) => done(Some(bytes), mime),
+                        // Not kept: the engine gets it again, as the page would.
+                        None if asked.starts_with("http") => get_again(&end, &frame, &asked, move |bytes| done(bytes, mime)),
+                        None => done(None, mime),
+                    }
+                });
+            });
+        });
     }
 
     fn begin(&mut self, id: u64, start: Start) {
@@ -1065,12 +2292,16 @@ impl Web {
         };
         let notes = self.notes.clone();
         let wake = self.wake;
+        let gone = self.gone.clone();
         let parent = wv_hwnd(self.hwnd);
         let asked = if self.host.is_some() {
             let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(
                 Box::new(move |result, composition: Option<ICoreWebView2CompositionController>| {
                     let composition = result.ok().and(composition);
-                    let controller = composition.as_ref().and_then(|c| c.cast().ok());
+                    let controller: Option<ICoreWebView2Controller> = composition.as_ref().and_then(|c| c.cast().ok());
+                    if gone.get() {
+                        return close_unseen(controller);
+                    }
                     notes.borrow_mut().push_back(Note::PageMade {
                         id,
                         controller,
@@ -1098,6 +2329,9 @@ impl Web {
             let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |result, controller| {
                     let controller = result.ok().and(controller);
+                    if gone.get() {
+                        return close_unseen(controller);
+                    }
                     notes.borrow_mut().push_back(Note::PageMade {
                         id,
                         controller,
@@ -1141,7 +2375,17 @@ impl Web {
 
     /// What the pages said since the last time, with the engine's own work done first.
     pub(super) fn take_notes(&mut self) -> Vec<Note> {
+        if self.cloak.as_ref().is_some_and(CloakWatch::heard) {
+            self.sync_away();
+        }
+        self.start_chosen();
+        self.start_offered();
+        self.run_guard(None);
         let mut out = Vec::new();
+        self.take_own_news(&mut out);
+        if let Ok(mut previews) = self.previews.lock() {
+            out.extend(previews.drain(..).map(|(id, image)| Note::Preview { id, image: Some(image) }));
+        }
         loop {
             let Some(note) = self.notes.borrow_mut().pop_front() else {
                 break;
@@ -1180,6 +2424,9 @@ impl Web {
                 }
                 Note::EnvironmentMade(environment) => {
                     let ok = environment.is_some();
+                    if let Some(made) = &environment {
+                        self.common.engines.borrow_mut().insert(self.private, made.clone());
+                    }
                     self.environment = environment;
                     self.failed = !ok;
                     if ok {
@@ -1216,7 +2463,71 @@ impl Web {
                     self.refresh_cursor();
                     out.push(Note::Cursor);
                 }
+                Note::CursorSaid { id, said } => {
+                    if let Some(page) = self.pages.get_mut(&id).filter(|page| page.cursor_hidden) {
+                        match said {
+                            Said::Shown => {
+                                page.cursor_hidden = false;
+                                out.push(Note::Cursor);
+                            }
+                            Said::InFrame => page.cursor_ask.ask_frames(),
+                        }
+                    }
+                }
+                Note::Starting { id } => {
+                    self.upset.forget(id);
+                    out.push(Note::Starting { id });
+                }
+                Note::Finished { id, ok, status } => {
+                    let url = self.cut.borrow_mut().remove(&id);
+                    if url.is_some_and(|url| self.upset.cut(id, url)) {
+                        let wake = self.wake;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(MAY_BE_A_FILE);
+                            wake.wake();
+                        });
+                    } else {
+                        out.push(Note::Finished { id, ok, status });
+                    }
+                }
+                Note::Coming { id, request, ref url, .. } if self.upset.is_twice(id, url, Instant::now()) => {
+                    self.answer(request, Answer::Cancel);
+                }
+                Note::Coming { id, .. } | Note::DownloadStarted { page: id, .. } => {
+                    // What was cut came, as a file: asked for again it would come twice.
+                    if self.upset.forget(id) {
+                        let status = COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED.0;
+                        out.push(Note::Finished { id, ok: false, status });
+                    }
+                    out.push(note);
+                }
+                Note::Guarding { wanted, on } => {
+                    self.upset.ends();
+                    if !on && wanted.on() && !self.private {
+                        self.guard.refused(self.wake);
+                    }
+                    // The answer to an earlier wish says nothing: a later one is on its way.
+                    if self.guard.answered(&wanted) {
+                        out.push(Note::Guarding { wanted, on });
+                    }
+                }
                 other => out.push(other),
+            }
+        }
+        for (id, page) in &self.pages {
+            out.extend(page.heard.late().into_iter().map(|what| Note::Blocked { id: *id, what }));
+        }
+        for (id, url) in self.upset.due(Instant::now()) {
+            // Its tab may be closed by now: that is no reason to open it again.
+            if self.pages.contains_key(&id) {
+                self.navigate(id, &url);
+            }
+        }
+        if !self.guard.holds_pages() {
+            for (id, start) in std::mem::take(&mut self.held) {
+                if self.pages.get(&id).is_some_and(|page| self.go(&page.view, page.giver.as_ref(), start).is_err()) {
+                    out.push(Note::Failed { id });
+                }
             }
         }
         out
@@ -1232,23 +2543,7 @@ impl Web {
         // SAFETY: Every call below is on the controller WebView2 just made on this thread.
         let view = unsafe { controller.CoreWebView2() }?;
         let visual = match (&composition, &self.host) {
-            (Some(composition), Some(host)) => {
-                let visual = host.Compositor().and_then(|c| c.CreateContainerVisual());
-                let Ok(visual) = visual else {
-                    return Err(windows_core_wv::Error::from_hresult(
-                        windows_core_wv::HRESULT(0x8000_4005_u32 as i32),
-                    ));
-                };
-                let _ = host.Children().and_then(|kids| kids.InsertAtTop(&visual));
-                let raw = windows::core::Interface::as_raw(&visual);
-                // SAFETY: The same COM object, seen through the other `windows` version's
-                // `IUnknown`; borrowing adds no reference, `cloned` adds one for the page.
-                let unknown = unsafe { windows_core_wv::IUnknown::from_raw_borrowed(&raw) }.cloned();
-                if let Some(unknown) = unknown {
-                    unsafe { composition.SetRootVisualTarget(&unknown) }?;
-                }
-                Some(visual)
-            }
+            (Some(composition), Some(host)) => Some(hang(composition, host)?),
             _ => None,
         };
         if visual.is_some()
@@ -1259,9 +2554,16 @@ impl Web {
                 let _ = scaled.SetRasterizationScale(f64::from(self.scale));
             }
         }
-        self.wire(id, &controller, composition.as_ref(), &view)?;
+        let line = Line::new(self.owner());
+        let reading = Rc::new(Cell::new(Reading::No));
+        self.wire(id, &line, &controller, composition.as_ref(), &view, reading.clone())?;
+        let bare = self.keep_behind(&line, &controller, &view, matches!(start, Start::Popup(_)));
+        let (log, heard, giver) = self.hear_trackers(id, &view, &line);
+        let tell = line.teller();
+        let cursor_ask = CursorAsk::new(&view, move || tell(Note::CursorSaid { id, said: Said::Shown }));
         self.run_extension_queue(&view);
-        self.apply_to(&controller, &view);
+        self.run_guard(Some(&view));
+        self.apply_to(&view);
         self.block_images(&view);
         // Sound off for every site: new pages start muted.
         if !self.policy.borrow().sound
@@ -1277,57 +2579,85 @@ impl Web {
         unsafe {
             let _ = controller.SetIsVisible(false);
         }
-        match start {
-            Start::Url(url) => {
-                let url = HSTRING::from(url.as_str());
-                unsafe { view.Navigate(&url) }?;
-            }
-            Start::Popup(popup) => unsafe {
-                let _ = popup.args.SetNewWindow(&view);
-                let _ = popup.args.SetHandled(true);
-                let _ = popup.deferral.Complete();
-            },
+        // The page that asked for this one waits for it: it goes on at once.
+        if self.guard.holds_pages() && !matches!(start, Start::Popup(_)) {
+            self.held.insert(id, start);
+        } else {
+            self.go(&view, giver.as_ref(), start)?;
         }
-        self.pages.insert(
+        let before = self.pages.insert(
             id,
             Page {
+                line,
                 controller,
                 composition,
                 view,
                 visual,
-                cursor: 32512, // IDC_ARROW
+                placed: Cell::new(None),
+                cursor: PageCursor::System(32512), // IDC_ARROW
+                cursor_hidden: false,
+                cursor_ask,
+                _log: log,
+                heard,
+                giver,
+                reading,
+                bare,
             },
         );
+        // Only let go of, it would stay in the window for good, over whatever comes.
+        if let Some(before) = before {
+            Self::release(before);
+        }
         self.place();
         Ok(())
+    }
+
+    /// Has the right colour show behind what `view` shows, from now on; says whether that is the
+    /// interface's (see [`is_bare`]).
+    fn keep_behind(&self, line: &Line, controller: &ICoreWebView2Controller, view: &ICoreWebView2, popup: bool) -> Rc<Cell<bool>> {
+        let bare = Rc::new(Cell::new(!popup));
+        put_behind(controller, if popup { PAGE_WHITE } else { self.backdrop.get() });
+        let (way, now, controller) = (line.clone(), bare.clone(), controller.clone());
+        let mut token = 0i64;
+        // SAFETY: An event registration on this thread's page.
+        let _ = unsafe {
+            view.add_ContentLoading(
+                &webview2_com::ContentLoadingEventHandler::create(Box::new(move |view, _| {
+                    let empty = view.is_some_and(|view| is_bare(&read(|out| view.Source(out)), popup));
+                    if now.replace(empty) != empty {
+                        put_behind(&controller, if empty { way.owner().backdrop.get() } else { PAGE_WHITE });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        bare
     }
 
     /// Has the page's events reach the app as notes.
     fn wire(
         &self,
         id: u64,
+        line: &Line,
         controller: &ICoreWebView2Controller,
         composition: Option<&ICoreWebView2CompositionController>,
         view: &ICoreWebView2,
+        reading: Rc<Cell<Reading>>,
     ) -> windows_core_wv::Result<()> {
-        let note = {
-            let notes = self.notes.clone();
-            let wake = self.wake;
-            move |note: Note| {
-                notes.borrow_mut().push_back(note);
-                wake.wake();
-            }
-        };
+        let note = line.teller();
         let mut token = 0i64;
         // SAFETY: Event registrations on this thread's page; the handlers live as long as it.
         unsafe {
             let tell = note.clone();
-            let policy = self.policy.clone();
-            let allowed = self.http_allowed.clone();
+            let way = line.clone();
             // The engine reports a navigation it gave up (a redirect, another one over it) as
             // failed: only the latest one's end counts.
             let latest = Rc::new(std::cell::Cell::new(0u64));
             let started = latest.clone();
+            // Where it is going, unless it takes a form's data along: that is not to be sent twice.
+            let going = Rc::new(RefCell::new(None));
+            let goes = going.clone();
             view.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = &args {
@@ -1335,12 +2665,14 @@ impl Web {
                         if args.NavigationId(&mut navigation).is_ok() {
                             started.set(navigation);
                         }
+                        let form = args.RequestHeaders().is_ok_and(|h| read_bool(|out| h.Contains(windows_core_wv::w!("Content-Type"), out)));
+                        goes.replace((!form).then(|| read(|out| args.Uri(out))));
                     }
                     if let Some(args) = &args
-                        && policy.borrow().https_first
+                        && way.policy(|set| set.https_first)
                     {
                         let url = read(|out| args.Uri(out));
-                        if let Some(https) = https_upgrade(&url, &allowed.borrow()) {
+                        if let Some(https) = https_upgrade(&url, &way.owner().http_allowed.borrow()) {
                             let _ = args.SetCancel(true);
                             tell(Note::Upgrade { id, http: url, https });
                             return Ok(());
@@ -1352,6 +2684,7 @@ impl Web {
                 &mut token,
             )?;
             let tell = note.clone();
+            let way = line.clone();
             view.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(a) = &args {
@@ -1365,6 +2698,12 @@ impl Web {
                         let _ = a.WebErrorStatus(&mut status);
                         read_bool(|out| a.IsSuccess(out))
                     });
+                    if !ok
+                        && status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                        && let Some(url) = going.take()
+                    {
+                        way.owner().cut.borrow_mut().insert(id, url);
+                    }
                     tell(Note::Finished { id, ok, status: status.0 });
                     if let Some(view) = sender {
                         read_tint(&view, tell.clone(), id, false);
@@ -1408,7 +2747,7 @@ impl Web {
                 &mut token,
             )?;
             let tell = note.clone();
-            let policy = self.policy.clone();
+            let way = line.clone();
             view.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     let Some(args) = args else {
@@ -1417,11 +2756,17 @@ impl Web {
                     let url = read(|out| args.Uri(out));
                     let user = read_bool(|out| args.IsUserInitiated(out));
                     let from = sender.map(|v| read(|out| v.Source(out))).unwrap_or_default();
-                    let allowed = user || policy.borrow().pop_ups_for(&from) == PopUps::Allow;
+                    // An ad in a window of its own opens on a click meant for something else.
+                    if way.owner().kept_out.borrow().stops_window(&url, &from) {
+                        let _ = args.SetHandled(true);
+                        tell(Note::Blocked { id, what: Blocked::Ad });
+                        return Ok(());
+                    }
+                    let allowed = user || way.policy(|set| set.pop_ups_for(&from)) == PopUps::Allow;
                     if !allowed {
                         // Blocked: no window, and Sonari says so when asked to notify.
                         let _ = args.SetHandled(true);
-                        if policy.borrow().pop_ups_for(&from) == PopUps::BlockAndNotify {
+                        if way.policy(|set| set.pop_ups_for(&from)) == PopUps::BlockAndNotify {
                             tell(Note::PopupBlocked);
                         }
                         return Ok(());
@@ -1429,8 +2774,10 @@ impl Web {
                     if let Ok(deferral) = args.GetDeferral() {
                         let _ = args.SetHandled(true);
                         tell(Note::Popup(Popup {
+                            tab: id,
                             url,
                             user,
+                            middle: way.owner().middle.get().is_some_and(|at| at.elapsed() < MIDDLE_LASTS),
                             args,
                             deferral,
                         }));
@@ -1439,8 +2786,25 @@ impl Web {
                 })),
                 &mut token,
             )?;
-            let policy = self.policy.clone();
-            let asks = self.asks.clone();
+            if let Ok(view18) = view.cast::<ICoreWebView2_18>() {
+                let tell = note.clone();
+                view18.add_LaunchingExternalUriScheme(
+                    &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        // Sonari asks in its own sheet, and opens the app itself.
+                        let _ = args.SetCancel(true);
+                        let uri = read(|out| args.Uri(out));
+                        let origin = read(|out| args.InitiatingOrigin(out));
+                        tell(Note::OpenApp { id, uri, origin });
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+            let way = line.clone();
+            let asks = self.common.asks.clone();
             let tell = note.clone();
             view.add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -1457,7 +2821,7 @@ impl Web {
                         COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => PermissionKind::Location,
                         COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => PermissionKind::Notifications,
                         COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => PermissionKind::Sensors,
-                        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => PermissionKind::AutoDownloads,
+                        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => PermissionKind::Downloads,
                         COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => PermissionKind::FileEditing,
                         COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => PermissionKind::Clipboard,
                         COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => PermissionKind::LocalFonts,
@@ -1466,13 +2830,18 @@ impl Web {
                         _ => return Ok(()),
                     };
                     let url = read(|out| args.Uri(out));
-                    tell(Note::PermissionSeen { id, kind: which });
+                    // Several files at once: each is asked about as it comes, if it has to be.
+                    let each = which == PermissionKind::Downloads;
+                    if !each {
+                        tell(Note::PermissionSeen { id, kind: which });
+                    }
                     // Sonari keeps what was answered; the engine does not keep its own list.
                     if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
                         let _ = args3.SetSavesInProfile(false);
                     }
-                    let state = match policy.borrow().permission_for(&url, which) {
+                    let state = match way.policy(|set| set.permission_for(&url, which)) {
                         Permission::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                        Permission::Ask if each => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
                         Permission::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
                         Permission::Ask => {
                             if let Ok(deferral) = args.GetDeferral() {
@@ -1494,7 +2863,7 @@ impl Web {
                 })),
                 &mut token,
             )?;
-            let asks = self.asks.clone();
+            let asks = self.common.asks.clone();
             let tell = note.clone();
             view.add_ScriptDialogOpening(
                 &ScriptDialogOpeningEventHandler::create(Box::new(move |_, args| {
@@ -1540,6 +2909,7 @@ impl Web {
                         if let Some(view) = sender {
                             read_tint(&view, tell.clone(), id, true);
                         }
+                        tell(Note::Built { id });
                         Ok(())
                     })),
                     &mut token,
@@ -1574,6 +2944,14 @@ impl Web {
                 &HSTRING::from(STORE_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
             );
+            let _ = view.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(AUTOFILL_SCRIPT),
+                &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
+            let _ = view.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(SELECT_SCRIPT),
+                &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
             let tell = note.clone();
             view.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
@@ -1587,6 +2965,15 @@ impl Web {
                         if let Some((width, height)) = popup_size(&message) {
                             tell(Note::OverlaySize { width, height });
                         }
+                        return Ok(());
+                    }
+                    if let Some(said) = cursor::said(&message) {
+                        tell(Note::CursorSaid { id, said });
+                        return Ok(());
+                    }
+                    // AutoFill's and sign-in's script, from any web page.
+                    if id != OVERLAY && message.starts_with("{\"sonari\":") && (source.starts_with("https://") || source.starts_with("http://")) {
+                        tell(Note::Page { id, source, message });
                         return Ok(());
                     }
                     if !source.starts_with(STORE_ORIGIN) {
@@ -1612,7 +2999,7 @@ impl Web {
                 )?;
             }
             if let Ok(view11) = view.cast::<ICoreWebView2_11>() {
-                let asks = self.asks.clone();
+                let asks = self.common.asks.clone();
                 let tell = note.clone();
                 view11.add_ContextMenuRequested(
                     &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
@@ -1626,11 +3013,12 @@ impl Web {
                         if items.is_empty() {
                             return Ok(());
                         }
+                        let target = menu_target(&args);
                         if let Ok(deferral) = args.GetDeferral() {
                             // Sonari shows it: the engine's own menu stays closed.
                             let _ = args.SetHandled(true);
                             let request = asks.borrow_mut().keep(id, Pending::Menu(args, deferral));
-                            tell(Note::ContextMenu { request, tab: id, items });
+                            tell(Note::ContextMenu { request, tab: id, items, target });
                         }
                         Ok(())
                     })),
@@ -1638,7 +3026,7 @@ impl Web {
                 )?;
             }
             if let Ok(view10) = view.cast::<ICoreWebView2_10>() {
-                let asks = self.asks.clone();
+                let asks = self.common.asks.clone();
                 let tell = note.clone();
                 view10.add_BasicAuthenticationRequested(
                     &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
@@ -1679,7 +3067,8 @@ impl Web {
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                         || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     {
-                        tell(Note::Crashed { id });
+                        let engine = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                        tell(Note::Crashed { id, engine });
                     }
                     Ok(())
                 })),
@@ -1714,87 +3103,43 @@ impl Web {
                     &mut token,
                 )?;
             }
+            if let Ok(view9) = view.cast::<ICoreWebView2_9>() {
+                // Sonari's list shows downloads; the engine's own panel opens all the same on some
+                // runtimes, empty: it is closed the moment it opens.
+                view9.add_IsDefaultDownloadDialogOpenChanged(
+                    &IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(view) = sender.and_then(|v| v.cast::<ICoreWebView2_9>().ok()) {
+                            let mut open = BOOL::default();
+                            if view.IsDefaultDownloadDialogOpen(&mut open).is_ok() && open.as_bool() {
+                                let _ = view.CloseDefaultDownloadDialog();
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             if let Ok(view4) = view.cast::<ICoreWebView2_4>() {
-                let tell = note.clone();
-                let ops = self.downloads.clone();
-                let next = self.next_download.clone();
-                let ask_where = self.policy.clone();
-                let parent_hwnd = self.hwnd;
+                let way = line.clone();
+                let common = self.common.clone();
                 view4.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    &DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                         let Some(args) = args else {
                             return Ok(());
                         };
-                        let Ok(op) = args.DownloadOperation() else {
+                        let op = args.DownloadOperation();
+                        // One that goes on after its connection was lost was let come already.
+                        if !op.as_ref().is_ok_and(|op| gone_on(op, &common).is_some())
+                            && let Ok(deferral) = args.GetDeferral()
+                        {
+                            let _ = args.SetHandled(true);
+                            let url = op.map(|op| read(|out| op.Uri(out))).unwrap_or_default();
+                            let page = sender.map(|view| read(|out| view.Source(out))).unwrap_or_default();
+                            let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral));
+                            way.tell(Note::Coming { id, request, page, url });
                             return Ok(());
-                        };
-                        // Ask where to save each file, when the settings say so.
-                        if ask_where.borrow().downloads_ask {
-                            let suggested = read(|out| args.ResultFilePath(out));
-                            match super::dialogs::save_file(parent_hwnd, &suggested) {
-                                Some(path) => {
-                                    let path = HSTRING::from(path.as_str());
-                                    let _ = args.SetResultFilePath(&path);
-                                }
-                                None => {
-                                    let _ = args.SetCancel(true);
-                                    return Ok(());
-                                }
-                            }
                         }
-                        // Sonari's own list shows it, not the engine's panel.
-                        let _ = args.SetHandled(true);
-                        let key = {
-                            let mut n = next.borrow_mut();
-                            *n += 1;
-                            *n
-                        };
-                        let url = read(|out| op.Uri(out));
-                        let path = read(|out| args.ResultFilePath(out));
-                        let mut total = 0i64;
-                        let _ = op.TotalBytesToReceive(&mut total);
-                        let mut token = 0i64;
-                        let progress = tell.clone();
-                        let _ = op.add_BytesReceivedChanged(
-                            &BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
-                                if let Some(op) = sender {
-                                    let mut got = 0i64;
-                                    if op.BytesReceived(&mut got).is_ok() {
-                                        progress(Note::DownloadProgress {
-                                            key,
-                                            received: got.max(0) as u64,
-                                        });
-                                    }
-                                }
-                                Ok(())
-                            })),
-                            &mut token,
-                        );
-                        let changed = tell.clone();
-                        let _ = op.add_StateChanged(
-                            &StateChangedEventHandler::create(Box::new(move |sender, _| {
-                                if let Some(op) = sender {
-                                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                                    if op.State(&mut state).is_ok() {
-                                        let state = match state {
-                                            COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => DownloadEnd::Completed,
-                                            COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => DownloadEnd::Interrupted,
-                                            _ => DownloadEnd::Resumed,
-                                        };
-                                        changed(Note::DownloadState { key, state });
-                                    }
-                                }
-                                Ok(())
-                            })),
-                            &mut token,
-                        );
-                        ops.borrow_mut().insert(key, op);
-                        tell(Note::DownloadStarted {
-                            key,
-                            url,
-                            path,
-                            total: (total > 0).then_some(total as u64),
-                        });
+                        begin_download(id, None, &args, &way, &common);
                         Ok(())
                     })),
                     &mut token,
@@ -1872,7 +3217,7 @@ impl Web {
                         || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
                     let mods = modifiers_now();
                     let vk = vk as u16;
-                    if down && claims(vk, mods) {
+                    if down && (claims(vk, mods) || super::reader_ui::claims(reading.get(), vk, mods)) {
                         let _ = args.SetHandled(true);
                         tell(Note::Key { vk, mods });
                     }
@@ -1896,42 +3241,107 @@ impl Web {
 
     fn refresh_cursor(&mut self) {
         for page in self.pages.values_mut() {
-            if let Some(composition) = &page.composition {
-                let mut id = 0u32;
-                // SAFETY: Reads the cursor the page asks for.
-                if unsafe { composition.SystemCursorId(&mut id) }.is_ok() && id != 0 {
-                    page.cursor = id as u16;
-                }
+            let Some(composition) = &page.composition else {
+                continue;
+            };
+            let mut handle = windows_wv::Win32::UI::WindowsAndMessaging::HCURSOR::default();
+            // SAFETY: Reads the cursor the page asks for.
+            if unsafe { composition.Cursor(&mut handle) }.is_err() {
+                continue;
+            }
+            // `cursor: none`: no cursor at all.
+            page.cursor_hidden = handle.0.is_null();
+            if page.cursor_hidden {
+                continue;
+            }
+            let mut id = 0u32;
+            // SAFETY: Reads the same cursor's system number, if it is a system one.
+            if unsafe { composition.SystemCursorId(&mut id) }.is_ok() && id != 0 {
+                page.cursor = PageCursor::System(id as u16);
+                continue;
+            }
+            // A picture of the page's own (`cursor: url(…)`): kept as a copy.
+            // SAFETY: Copies a live cursor the engine just gave.
+            if let Ok(copy) = unsafe { windows::Win32::UI::WindowsAndMessaging::CopyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(handle.0)) } {
+                page.cursor = PageCursor::Own(OwnCursor(copy.0 as usize));
             }
         }
     }
 
     /// The cursor the page in front asks for, while the mouse is over it.
-    pub(super) fn cursor(&self) -> Option<u16> {
+    pub(super) fn cursor(&self) -> Option<crate::app_window::WinCursor> {
+        use crate::app_window::WinCursor;
         let page = self.pages.get(&self.front?)?;
-        (self.pointer.inside && page.composition.is_some()).then_some(page.cursor)
+        let shape = match &page.cursor {
+            _ if page.cursor_hidden => WinCursor::Hidden,
+            PageCursor::System(id) => WinCursor::System(*id),
+            PageCursor::Own(own) => WinCursor::Handle(own.0),
+        };
+        (self.pointer.inside && page.composition.is_some()).then_some(shape)
+    }
+
+    /// Whether a page is in the window's picture, one just closed included.
+    pub(super) fn shows_page(&self) -> bool {
+        self.front.is_some() || self.closing.is_some()
     }
 
     /// Shows page `id` (the tab in front) and hides the others.
     pub(super) fn bring_to_front(&mut self, id: Option<u64>) {
-        if self.front != id {
+        let covered = self.covered.take().is_some();
+        if self.front != id || covered {
             self.front = id;
             self.pointer = Pointer::default();
             self.place();
         }
+        if let Some(page) = self.closing.take() {
+            Self::release(page);
+        }
+    }
+
+    /// Takes the page in front out of the window's picture together with what was just drawn
+    /// under it: hidden by the engine, which answers to nobody's frame, it would leave the window
+    /// empty for a moment. The window is woken once that is on screen ([`Self::is_covered`]);
+    /// false when there is nothing to wait for.
+    pub(super) fn cover(&mut self) -> bool {
+        let page = self.closing.as_ref().or_else(|| self.pages.get(&self.front?));
+        let Some(visual) = page.and_then(|page| page.visual.as_ref()) else {
+            return false;
+        };
+        let shown = Arc::new(AtomicBool::new(false));
+        let (tell, wake) = (shown.clone(), self.wake);
+        let asked = visual
+            .SetIsVisible(false)
+            .and_then(|()| visual.Compositor())
+            .and_then(|compositor| compositor.RequestCommitAsync())
+            .and_then(|commit| {
+                commit.when(move |_| {
+                    tell.store(true, Ordering::Release);
+                    wake.wake();
+                })
+            });
+        self.covered = Some(shown);
+        asked.is_ok()
+    }
+
+    /// Whether the screen shows the window without the page [`Self::cover`] took out.
+    pub(super) fn is_covered(&self) -> bool {
+        self.covered.as_ref().is_none_or(|shown| shown.load(Ordering::Acquire))
     }
 
     /// Puts the pages in `bounds` at `scale`; `shown` is false while the window is minimized.
-    pub(super) fn set_bounds(&mut self, bounds: Bounds, scale: f32, shown: bool) {
+    /// While a bar slides (`sliding`) the pages not in front wait for the end of it.
+    pub(super) fn set_bounds(&mut self, bounds: Bounds, scale: f32, shown: bool, sliding: bool) {
         let rescale = (scale - self.scale).abs() > f32::EPSILON;
-        if bounds == self.bounds && !rescale && shown == self.shown {
+        if bounds == self.bounds && !rescale && shown == self.shown && sliding == self.sliding {
             return;
         }
+        self.sliding = sliding;
         self.bounds = bounds;
         self.scale = scale;
         self.shown = shown;
         if rescale {
             for page in self.pages.values() {
+                page.placed.set(None);
                 if page.visual.is_some()
                     && let Ok(scaled) = page.controller.cast::<ICoreWebView2Controller3>()
                 {
@@ -1943,7 +3353,61 @@ impl Web {
         self.place();
     }
 
+    /// The pages not in front keep little in memory, and every page while the window is
+    /// minimized or on another desktop; the one in front, what it needs. Told only when that
+    /// changes.
+    fn lean_pages(&self, all: bool) {
+        let mut lean = self.lean.borrow_mut();
+        lean.retain(|id| self.pages.contains_key(id));
+        for (&id, page) in &self.pages {
+            let want = (Some(id) != self.front || !self.visible()) && id != OVERLAY;
+            if want == lean.contains(&id) || !all && self.leaves_later(id, page) {
+                continue;
+            }
+            let level = if want {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            // SAFETY: A setting on this thread's page.
+            if let Ok(view) = page.view.cast::<ICoreWebView2_19>()
+                && unsafe { view.SetMemoryUsageTargetLevel(level) }.is_ok()
+            {
+                if want {
+                    lean.insert(id);
+                } else {
+                    lean.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// Whether page `id` went to the back so lately that the engine is told later.
+    fn leaves_later(&self, id: u64, page: &Page) -> bool {
+        let instead = page.visual.is_some() && self.front.is_some() && self.visible();
+        id != OVERLAY && told_later(page.placed.get().map(|(_, seen)| seen), Some(id) == self.front, instead)
+    }
+
+    /// Whether a page that went to the back has not been told so yet.
+    pub(super) fn tells_later(&self) -> bool {
+        self.late.get().is_some()
+    }
+
+    /// The pages that went to the back a while ago are told they are hidden.
+    pub(super) fn tell_hidden(&self) {
+        if self.late.get().is_some_and(|since| since.elapsed() >= LATE) {
+            self.place_pages(true);
+        }
+    }
+
     fn place(&self) {
+        self.place_pages(false);
+    }
+
+    /// Puts each page where it goes, `all` of them told so at once.
+    fn place_pages(&self, all: bool) {
+        let since = self.late.take();
+        self.lean_pages(all);
         let b = self.bounds;
         let rect = WvRect {
             left: b.x,
@@ -1954,18 +3418,31 @@ impl Web {
         for (&id, page) in &self.pages {
             let (front, b, rect) = match self.overlay.filter(|_| id == OVERLAY) {
                 Some(o) => (
-                    self.shown && self.overlay_ready,
+                    self.visible() && self.overlay_ready,
                     o,
                     WvRect { left: o.x, top: o.y, right: o.x + o.width.max(0), bottom: o.y + o.height.max(0) },
                 ),
-                None => (Some(id) == self.front && self.shown, b, rect),
+                None => (Some(id) == self.front && self.visible(), b, rect),
             };
+            // The popup is measured before it is shown: it never waits.
+            if id != OVERLAY && waits(page.placed.get().map(|(_, seen)| seen), front, self.sliding) {
+                continue;
+            }
+            if !all && self.leaves_later(id, page) {
+                if let Some(visual) = &page.visual {
+                    let _ = visual.SetIsVisible(false);
+                }
+                self.late.set(since.or_else(|| Some(Instant::now())));
+                continue;
+            }
             if let Some(visual) = &page.visual {
                 let _ = visual.SetOffset(windows_numerics::Vector3::new(b.x as f32, b.y as f32, 0.0));
                 let _ = visual.SetSize(windows_numerics::Vector2::new(
                     b.width.max(0) as f32,
                     b.height.max(0) as f32,
                 ));
+                // Taken out of the picture already, it does not come back for being placed again.
+                let _ = visual.SetIsVisible(front && (id == OVERLAY || self.covered.is_none()));
                 if id == OVERLAY {
                     round_corners(visual, b.width as f32, b.height as f32, 12.0 * self.scale);
                 }
@@ -1974,8 +3451,31 @@ impl Web {
             // window, visual hosting or not: the engine places its own pop-ups (a `<select>`'s
             // list, autofill) from them, while the visual's offset places the pixels.
             unsafe {
-                let _ = page.controller.SetBounds(rect);
-                let _ = page.controller.SetIsVisible(front);
+                let before = page.placed.replace(Some((rect, front)));
+                if before.is_none_or(|(at, _)| at != rect) {
+                    let _ = page.controller.SetBounds(rect);
+                }
+                if before.is_none_or(|(_, seen)| seen != front) {
+                    let _ = page.controller.SetIsVisible(front);
+                }
+            }
+        }
+    }
+
+    /// Whether the pages can be seen: the window is neither minimized nor on another desktop.
+    fn visible(&self) -> bool {
+        self.shown && !self.away
+    }
+
+    /// Windows hid the window or showed it again. Hidden, it is on a desktop not in front: its
+    /// pages go hidden as when it is minimized, and with them the engine's own window.
+    fn sync_away(&mut self) {
+        let away = crate::window_query::is_cloaked(self.hwnd);
+        if away != self.away {
+            self.away = away;
+            self.place();
+            if !away && let Some(id) = self.refocus.take() {
+                self.focus(id);
             }
         }
     }
@@ -1990,6 +3490,12 @@ impl Web {
 
     /// Gives page `id` the keyboard.
     pub(super) fn focus(&self, id: u64) {
+        if self.away {
+            // Back on its desktop, the window may be given the keyboard before Sonari hears it
+            // shown again, while its page is still hidden: the page has it once shown.
+            self.refocus.set(Some(id));
+            return;
+        }
         if let Some(page) = self.pages.get(&id) {
             // SAFETY: Moves the keyboard into this thread's page.
             let _ = unsafe {
@@ -2004,7 +3510,9 @@ impl Web {
     }
 
     pub(super) fn navigate(&mut self, id: u64, url: &str) {
-        if let Some(view) = self.view(id) {
+        if let Some(start) = self.held.get_mut(&id) {
+            *start = Start::Url(url.to_string());
+        } else if let Some(view) = self.view(id) {
             let url = HSTRING::from(url);
             // SAFETY: Navigates this thread's page.
             let _ = unsafe { view.Navigate(&url) };
@@ -2030,6 +3538,58 @@ impl Web {
         }
     }
 
+    /// Whether tab `id` has a page in the engine, or one on its way.
+    pub(super) fn has_page(&self, id: u64) -> bool {
+        self.pages.contains_key(&id) || self.waiting.contains_key(&id)
+    }
+
+    /// Whether tab `id`'s page is made and alive in the engine (not one still on its way).
+    pub(super) fn has_made_page(&self, id: u64) -> bool {
+        self.pages.contains_key(&id)
+    }
+
+    /// The engine's own process ended and every page with it: they are let go, and a new engine
+    /// is asked for. Pages opened from now on wait for it.
+    pub(super) fn engine_lost(&mut self) {
+        self.overlay = None;
+        self.on_overlay = false;
+        // Gone with the engine, their downloads too.
+        for page in self.parked.borrow_mut().drain().map(|(_, page)| page).chain(self.closing.take()) {
+            Self::release(page);
+        }
+        for (_, page) in self.pages.drain() {
+            Self::release(page);
+        }
+        self.waiting.clear();
+        self.held.clear();
+        self.lean.borrow_mut().clear();
+        self.front = None;
+        self.pointer = Pointer::default();
+        self.environment = None;
+        // The new one is told anew where files go, and what is kept out.
+        self.profiled = false;
+        self.common.engines.borrow_mut().remove(&self.private);
+        self.lose_waiting();
+        if self.create_environment().is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Takes page `id` out of full screen, as Esc in it does.
+    pub(super) fn exit_full_screen(&self, id: u64) {
+        let Some(view) = self.view(id) else {
+            return;
+        };
+        let script = HSTRING::from(EXIT_FULL_SCREEN_SCRIPT);
+        // SAFETY: Runs a script on this thread's page.
+        let _ = unsafe {
+            view.ExecuteScript(
+                &script,
+                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+        };
+    }
+
     pub(super) fn reload(&self, id: u64) {
         if let Some(view) = self.view(id) {
             // SAFETY: Reloads this thread's page.
@@ -2047,15 +3607,21 @@ impl Web {
     /// The settings changed: every page follows them.
     pub(super) fn set_settings(&mut self, settings: &SonariSettings) {
         *self.policy.borrow_mut() = settings.clone();
+        let said = self.says.replace(said_by(settings, &self.chrome));
+        let changed = said != *self.says.borrow();
         for page in self.pages.values() {
-            self.apply_to(&page.controller, &page.view);
+            self.apply_to(&page.view);
+            if let Some(giver) = page.giver.as_ref().filter(|_| changed) {
+                giver.says_changed(&page.view);
+                page_looks::hear_born(&page.view, giver.has_any());
+            }
         }
         if let Some(page) = self.pages.values().next() {
             self.apply_profile(&page.view);
         }
     }
 
-    fn apply_to(&self, controller: &ICoreWebView2Controller, view: &ICoreWebView2) {
+    fn apply_to(&self, view: &ICoreWebView2) {
         let policy = self.policy.borrow();
         // SAFETY: Settings of this thread's page.
         unsafe {
@@ -2097,19 +3663,7 @@ impl Web {
                 // The client hints say Chrome too: the string alone leaves `Sec-CH-UA` and
                 // `navigator.userAgentData` saying "Microsoft Edge WebView2", which sites that
                 // check the browser (Google's sign-in, the Chrome Web Store) go by.
-                if policy.user_agent.is_chrome() {
-                    devtools(view, "Emulation.setUserAgentOverride", &self.chrome.1, || {});
-                }
-            }
-            // What shows before the page draws: the interface's colour, never the engine's white.
-            if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-                let argb = self.backdrop.get();
-                let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                    A: 255,
-                    R: (argb >> 16) as u8,
-                    G: (argb >> 8) as u8,
-                    B: argb as u8,
-                });
+                page_looks::say(view, None, policy.user_agent.is_chrome().then_some(self.chrome.1.as_str()));
             }
         }
     }
@@ -2162,6 +3716,50 @@ impl Web {
         if let Some(view) = self.view(id).and_then(|v| v.cast::<ICoreWebView2_8>().ok()) {
             // SAFETY: Sound of this thread's page.
             let _ = unsafe { view.SetIsMuted(muted) };
+        }
+    }
+
+    /// Asks the Reader something in page `id`; the answer comes as [`Note::Reader`]. A page that is
+    /// gone, or went on to another, answers nothing.
+    pub(super) fn reader(&self, id: u64, ask: &ReaderAsk) {
+        let Some(view) = self.view(id).cloned() else {
+            return;
+        };
+        let tell = self.teller_of(id);
+        let script = ask.script();
+        // The engine's own answer only: the page has no way to know that it was asked.
+        ask_devtools(&view.clone(), "Page.getFrameTree", "{}", move |tree| {
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap_or_default();
+            let Some(frame) = tree["frameTree"]["frame"]["id"].as_str() else {
+                return;
+            };
+            let world = serde_json::json!({ "frameId": frame, "worldName": READER_WORLD }).to_string();
+            ask_devtools(&view.clone(), "Page.createIsolatedWorld", &world, move |made| {
+                let made: serde_json::Value = serde_json::from_str(&made).unwrap_or_default();
+                let Some(context) = made["executionContextId"].as_i64() else {
+                    return;
+                };
+                let run = serde_json::json!({ "expression": script, "contextId": context, "returnByValue": true, "awaitPromise": true });
+                ask_devtools(&view, "Runtime.evaluate", &run.to_string(), move |said| {
+                    if let Some((can, open)) = reader_said(&said) {
+                        tell(Note::Reader { id, can, open });
+                    }
+                });
+            });
+        });
+    }
+
+    /// Says how page `id` stands with the Reader, for its keys.
+    pub(super) fn set_reading(&self, id: u64, reading: Reading) {
+        if let Some(page) = self.pages.get(&id) {
+            page.reading.set(reading);
+        }
+    }
+
+    /// Loads page `id` again, with nothing of what was kept of it.
+    pub(super) fn reload_anew(&self, id: u64) {
+        if let Some(view) = self.view(id) {
+            devtools(view, "Page.reload", &serde_json::json!({ "ignoreCache": true }).to_string(), || {});
         }
     }
 
@@ -2244,12 +3842,21 @@ impl Web {
         let Some(wv) = image::to_wv(&stream) else {
             return;
         };
-        let notes = self.notes.clone();
+        let previews = self.previews.clone();
         let wake = self.wake;
+        // It comes while the tabs still glide, and takes about a frame to decode: not here.
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
-            let image = result.ok().and_then(|()| image::decode(&stream, PREVIEW_MOST));
-            notes.borrow_mut().push_back(Note::Preview { id, image });
-            wake.wake();
+            if let Some(bytes) = result.ok().and_then(|()| image::bytes_of(&stream)) {
+                let _ = std::thread::Builder::new().name("sonari-preview".into()).spawn(move || {
+                    if let Some(image) = image::decode_away(&bytes, PREVIEW_MOST)
+                        && let Ok(mut previews) = previews.lock()
+                    {
+                        previews.push((id, image));
+                        drop(previews);
+                        wake.wake();
+                    }
+                });
+            }
             Ok(())
         }));
         // SAFETY: The page writes a PNG of itself into a stream of ours.
@@ -2313,13 +3920,11 @@ impl Web {
             let _ = view.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE);
             let _ = view.add_WebResourceRequested(
                 &webview2_com::WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        // The status line's words, which no one reads.
-                        let reason = HSTRING::from("blocked");
-                        let headers = HSTRING::new();
-                        if let Ok(response) = environment.CreateWebResourceResponse(None, 403, &reason, &headers) {
-                            let _ = args.SetResponse(&response);
-                        }
+                    let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                    // Other handlers' filters bring their requests here too.
+                    let picture = |a: &ICoreWebView2WebResourceRequestedEventArgs| a.ResourceContext(&mut kind).is_ok() && kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE;
+                    if let Some(args) = args.filter(picture) {
+                        let _ = answer(&environment, &args, Instead::Nothing);
                     }
                     Ok(())
                 })),
@@ -2333,60 +3938,108 @@ impl Web {
         self.http_allowed.borrow_mut().insert(host.to_ascii_lowercase());
     }
 
-    /// Puts page `id` to sleep when it is in the back (Memory Saver); it wakes when shown.
-    pub(super) fn suspend(&self, id: u64) {
-        if self.front == Some(id) {
-            return;
-        }
-        if let Some(view) = self.view(id).and_then(|v| v.cast::<ICoreWebView2_3>().ok()) {
-            // SAFETY: Asks this thread's hidden page to sleep; the answer is not needed.
-            let _ = unsafe {
-                view.TrySuspend(&webview2_com::TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))))
-            };
-        }
-    }
-
-    /// Stops download `key` for good.
+    /// Stops download `key` for good, and what came of it goes.
     pub(super) fn cancel_download(&self, key: u64) {
-        if let Some(op) = self.downloads.borrow_mut().remove(&key) {
+        self.cancel_own(key);
+        let op = self.common.downloads.borrow_mut().remove(&key);
+        if let Some(op) = op {
             // SAFETY: Cancels a download of this thread's pages.
             let _ = unsafe { op.Cancel() };
         }
+        self.common.outlived.borrow_mut().remove(&key);
+        self.settle_parked();
     }
 
-    pub(super) fn pause_download(&self, key: u64, pause: bool) {
-        if let Some(op) = self.downloads.borrow().get(&key) {
-            // SAFETY: Pauses or resumes a download of this thread's pages.
-            let _ = unsafe {
-                if pause {
-                    op.Pause()
-                } else {
-                    let mut can = BOOL::default();
-                    let _ = op.CanResume(&mut can);
-                    if can.as_bool() { op.Resume() } else { Ok(()) }
-                }
-            };
+    pub(super) fn pause_download(&self, key: u64) {
+        if self.rest_own(key, true) {
+            return;
         }
+        // Its answer comes at once, as a note: nothing is left borrowed.
+        let op = self.common.downloads.borrow().get(&key).cloned();
+        if let Some(op) = op {
+            // SAFETY: Pauses a download of this thread's pages.
+            let _ = unsafe { op.Pause() };
+        }
+    }
+
+    /// Goes on with download `key` from where it is. False when the engine cannot.
+    pub(super) fn resume_download(&self, key: u64) -> bool {
+        if self.rest_own(key, false) {
+            return true;
+        }
+        let op = self.common.downloads.borrow().get(&key).cloned();
+        // SAFETY: Goes on with a download of this thread's pages.
+        op.is_some_and(|op| goes_on(&op) && unsafe { op.Resume() }.is_ok())
     }
 
     /// A finished download is forgotten by the engine side.
     pub(super) fn forget_download(&self, key: u64) {
-        self.downloads.borrow_mut().remove(&key);
+        self.common.own.borrow_mut().remove(&key);
+        self.common.downloads.borrow_mut().remove(&key);
+        self.common.outlived.borrow_mut().remove(&key);
+        self.settle_parked();
     }
 
-    /// Closes page `id` for good.
+    /// Whether a file of page `id` is still coming, or can go on: it stops for good with its page.
+    fn downloading(&self, id: u64) -> bool {
+        if self.common.waits_with(id) {
+            return true;
+        }
+        let ops = self.common.downloads.borrow();
+        self.common.download_pages.borrow().iter().any(|(key, page)| {
+            *page == id
+                && ops.get(key).is_some_and(|op| {
+                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                    // SAFETY: Reads a download's state on this thread.
+                    unsafe { op.State(&mut state) }.is_ok()
+                        && (state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS || (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && goes_on(op)))
+                })
+        })
+    }
+
+    /// Lets go of the pages kept for their downloads once none of theirs is still coming.
+    pub(super) fn settle_parked(&self) {
+        let done: Vec<u64> = self.parked.borrow().keys().copied().filter(|id| !self.downloading(*id)).collect();
+        for id in done {
+            if let Some(page) = self.parked.borrow_mut().remove(&id) {
+                Self::release(page);
+            }
+            self.common.download_pages.borrow_mut().retain(|_, page| *page != id);
+        }
+    }
+
     /// Answers the question `request` and lets its page go on.
     pub(super) fn answer(&self, request: u64, answer: Answer) {
-        let pending = self.asks.borrow_mut().pending.remove(&request);
-        if let Some((_, pending)) = pending {
-            pending.answer(answer);
+        let pending = self.common.asks.borrow_mut().pending.remove(&request);
+        match pending {
+            Some((id, Pending::Download(args, deferral))) if answer == Answer::Allow => {
+                let line = self.pages.get(&id).map_or_else(|| Line::new(self.owner()), |page| page.line.clone());
+                let again = self.common.again.borrow_mut().remove(&id);
+                match again {
+                    Some(again) => self.bring(id, args, deferral, Place::Before(again), &line),
+                    None if line.policy(|set| set.downloads_ask) => ask_where(id, args, deferral, &line, &self.common),
+                    None => self.bring(id, args, deferral, Place::Suggested, &line),
+                }
+            }
+            Some((_, pending)) => pending.answer(answer),
+            None => {}
         }
+    }
+
+    /// The page that question `request` is about, while the engine still waits for its answer.
+    pub(super) fn asking(&self, request: u64) -> Option<u64> {
+        self.common.asks.borrow().pending.get(&request).map(|(id, _)| *id)
+    }
+
+    /// Whether page `id` is waiting for an answer.
+    pub(super) fn waits_for_answer(&self, id: u64) -> bool {
+        self.common.asks.borrow().pending.values().any(|(page, _)| *page == id)
     }
 
     /// Lets go of every question of tab `id`: its page is closing or moving on.
     fn drop_asks(&self, id: u64) {
         let gone: Vec<Pending> = {
-            let mut asks = self.asks.borrow_mut();
+            let mut asks = self.common.asks.borrow_mut();
             let ids: Vec<u64> = asks.pending.iter().filter(|(_, (tab, _))| *tab == id).map(|(n, _)| *n).collect();
             ids.into_iter().filter_map(|n| asks.pending.remove(&n)).map(|(_, p)| p).collect()
         };
@@ -2395,11 +4048,25 @@ impl Web {
         }
     }
 
+    /// Closes page `id` for good.
     pub(super) fn close(&mut self, id: u64) {
         self.drop_asks(id);
+        self.common.again.borrow_mut().remove(&id);
+        self.common.senders.borrow_mut().remove(&id);
         self.waiting.remove(&id);
+        self.held.remove(&id);
         if let Some(page) = self.pages.remove(&id) {
-            Self::release(page);
+            if self.downloading(id) {
+                // SAFETY: Hides this thread's page; it stays until its files are in.
+                let _ = unsafe { page.controller.SetIsVisible(false) };
+                self.parked.borrow_mut().insert(id, page);
+            } else if self.front == Some(id) && page.visual.is_some() {
+                if let Some(before) = self.closing.replace(page) {
+                    Self::release(before);
+                }
+            } else {
+                Self::release(page);
+            }
         }
         if self.front == Some(id) {
             self.front = None;
@@ -2410,21 +4077,245 @@ impl Web {
     fn release(page: Page) {
         // SAFETY: Ends this thread's page; its visual leaves the window's tree.
         let _ = unsafe { page.controller.Close() };
-        if let Some(visual) = page.visual
-            && let Ok(parent) = visual.Parent()
-            && let Ok(kids) = parent.Children()
+        if let Some(visual) = page.visual {
+            unhang(&visual);
+        }
+    }
+
+    /// Takes page `id` out of this window alive, for another's [`Web::take_in`]: its scripts, its
+    /// film and what was typed in it go on. `None` when it has no page made.
+    pub(super) fn hand_over(&mut self, id: u64) -> Option<Parcel> {
+        let parked = !self.pages.contains_key(&id);
+        let page = self.pages.remove(&id).or_else(|| self.parked.borrow_mut().remove(&id))?;
+        // It waits for this window's rules no longer.
+        if let Some(start) = self.held.remove(&id) {
+            let _ = self.go(&page.view, page.giver.as_ref(), start);
+        }
+        let lean = self.lean.borrow_mut().remove(&id);
+        if self.front == Some(id) {
+            self.front = None;
+            self.pointer = Pointer::default();
+        }
+        if self.dragged_over == Some(id) {
+            self.dragged_over = None;
+        }
+        if self.refocus.get() == Some(id) {
+            self.refocus.set(None);
+        }
+        // No longer drawn here; not told it is hidden, as it is about to be seen again.
+        if let Some(visual) = &page.visual {
+            unhang(visual);
+        }
+        Some(Parcel { id, page: Some(page), lean, parked })
+    }
+
+    /// Takes in a page another window handed over, as the one in front or behind it. False when it
+    /// cannot go on here, and it ended. The bounds are to be right by then: it takes them at once.
+    pub(super) fn take_in(&mut self, mut parcel: Parcel, front: bool) -> bool {
+        let (id, lean, parked) = (parcel.id, parcel.lean, parcel.parked);
+        let Some(mut page) = parcel.page.take() else {
+            return false;
+        };
+        let hung = match (&page.composition, &self.host) {
+            (Some(composition), Some(host)) => hang(composition, host).ok().map(Some),
+            (None, None) => Some(None),
+            // Drawn in a visual there and in a window of its own here, or the other way about.
+            _ => None,
+        };
+        let Some(visual) = hung else {
+            Self::release(page);
+            return false;
+        };
+        page.visual = visual;
+        // Where it was is where it was in the other window.
+        page.placed.set(None);
+        // SAFETY: This thread's page goes to another window of this thread's.
+        if unsafe { page.controller.SetParentWindow(wv_hwnd(self.hwnd)) }.is_err() {
+            Self::release(page);
+            return false;
+        }
+        if page.visual.is_some()
+            && let Ok(scaled) = page.controller.cast::<ICoreWebView2Controller3>()
         {
-            let _ = kids.Remove(&visual);
+            // SAFETY: Tells this thread's page its new window's scale.
+            let _ = unsafe { scaled.SetRasterizationScale(f64::from(self.scale)) };
+        }
+        page.line.goes_to(self.owner());
+        if let Some(giver) = &page.giver {
+            giver.moves_to(&page.view, self.looks.clone(), self.says.clone());
+            page_looks::hear_born(&page.view, giver.has_any());
+        }
+        if parked {
+            // SAFETY: It stays hidden until its files are in.
+            let _ = unsafe { page.controller.SetIsVisible(false) };
+            self.parked.borrow_mut().insert(id, page);
+            return true;
+        }
+        if lean {
+            self.lean.borrow_mut().insert(id);
+        }
+        let view = page.view.clone();
+        self.pages.insert(id, page);
+        self.run_extension_queue(&view);
+        // It is never hidden on its way: a film would stop, a call would go black.
+        if front {
+            self.front = Some(id);
+            // One on its way out does not take this one with it.
+            self.covered = None;
+            self.pointer = Pointer::default();
+        }
+        self.place();
+        true
+    }
+
+    /// The pages here with files still coming, closed or not.
+    pub(super) fn downloading_pages(&self) -> Vec<u64> {
+        let parked = self.parked.borrow();
+        self.pages.keys().chain(parked.keys()).copied().filter(|id| self.downloading(*id)).collect()
+    }
+
+    /// The downloads that came from page `id`, by the key their notes carry.
+    pub(super) fn downloads_of(&self, id: u64) -> Vec<u64> {
+        self.common.download_pages.borrow().iter().filter(|(_, page)| **page == id).map(|(key, _)| *key).collect()
+    }
+
+    /// The downloads whose place was chosen start there, or not at all.
+    fn start_chosen(&mut self) {
+        let chosen = self.chosen.lock().map(|mut chosen| std::mem::take(&mut *chosen)).unwrap_or_default();
+        for (request, path) in chosen {
+            let asked = self.common.asks.borrow_mut().pending.remove(&request);
+            // Gone with its tab meanwhile.
+            let Some((id, Pending::Download(args, deferral))) = asked else {
+                continue;
+            };
+            // SAFETY: The event's own arguments and deferral, on this thread.
+            unsafe {
+                if let Some(path) = path {
+                    let line = self.pages.get(&id).map_or_else(|| Line::new(self.owner()), |page| page.line.clone());
+                    self.bring(id, args, deferral, Place::Chosen(path), &line);
+                } else {
+                    let _ = args.SetCancel(true);
+                    self.push(Note::DownloadRefused { page: id });
+                    let _ = deferral.Complete();
+                }
+            }
         }
     }
 
     /// Closes every page before the window goes.
     pub(super) fn close_all(&mut self) {
-        for (_, page) in self.pages.drain() {
+        self.gone.set(true);
+        self.common.post.window_goes(self.wake);
+        // What was said to it and not heard is another's to hear.
+        if let Some(window) = self.common.post.hearer(self.wake, self.private) {
+            window.wake();
+        }
+        // One made since the notes were last read has no other owner.
+        for note in self.notes.borrow_mut().drain(..) {
+            if let Note::PageMade { controller, .. } = note {
+                let _ = close_unseen(controller);
+            }
+        }
+        for page in self.pages.drain().map(|(_, page)| page).chain(self.closing.take()) {
+            Self::release(page);
+        }
+        for (_, page) in self.parked.borrow_mut().drain() {
             Self::release(page);
         }
         self.waiting.clear();
+        self.held.clear();
         self.front = None;
+    }
+
+    /// Whether the page in front is at `(x, y)` and hears of drags (visual hosting only: a page in
+    /// a window of its own hears of them by itself).
+    pub(super) fn takes_drags_at(&self, x: i32, y: i32) -> bool {
+        let popup = self.overlay.is_some_and(|o| o.contains(x, y));
+        self.shown
+            && !popup
+            && self.bounds.contains(x, y)
+            && self.front.and_then(|id| self.pages.get(&id)).is_some_and(|page| page.composition.is_some())
+    }
+
+    /// Hands the page in front a step of a drag. Returns what letting go there would do, which the
+    /// page says.
+    pub(super) fn drag_over_page(&mut self, step: &Step) -> DROPEFFECT {
+        let (x, y) = step.at;
+        let front = self.front;
+        if self.dragged_over != front {
+            self.drag_left_page();
+        }
+        let page = front.and_then(|id| self.pages.get(&id)).and_then(|page| page.composition.as_ref());
+        let (Some(id), Some(data), Some(target)) = (
+            front,
+            step.data.as_ref(),
+            page.and_then(|composition| composition.cast::<ICoreWebView2CompositionController3>().ok()),
+        ) else {
+            return DROPEFFECT_NONE;
+        };
+        let raw = windows::core::Interface::as_raw(data);
+        // SAFETY: The same COM object, seen through the other `windows` version; borrowed for the
+        // calls below, which take a reference of their own if they keep it.
+        let Some(data) = (unsafe { windows_wv::Win32::System::Com::IDataObject::from_raw_borrowed(&raw) }) else {
+            return DROPEFFECT_NONE;
+        };
+        let at = WvPoint { x: x - self.bounds.x, y: y - self.bounds.y };
+        let mut effect = step.effect.0;
+        // SAFETY: Steps of the drag going on, told to this thread's page in the order they come: it
+        // is entered before it hears of anything else.
+        let told = unsafe {
+            let entered = self.dragged_over == front;
+            if !entered {
+                self.dragged_over = Some(id);
+                let first = target.DragEnter(data, step.keys, at, &mut effect);
+                if step.phase != Phase::Drop {
+                    first
+                } else {
+                    effect = step.effect.0;
+                    target.Drop(data, step.keys, at, &mut effect)
+                }
+            } else if step.phase == Phase::Drop {
+                target.Drop(data, step.keys, at, &mut effect)
+            } else {
+                target.DragOver(step.keys, at, &mut effect)
+            }
+        };
+        if step.phase == Phase::Drop {
+            self.dragged_over = None;
+        }
+        if told.is_ok() { DROPEFFECT(effect) } else { DROPEFFECT_NONE }
+    }
+
+    /// The drag left the page it was over, if it was over one.
+    pub(super) fn drag_left_page(&mut self) {
+        let page = self.dragged_over.take().and_then(|id| self.pages.get(&id));
+        if let Some(target) = page
+            .and_then(|page| page.composition.as_ref())
+            .and_then(|composition| composition.cast::<ICoreWebView2CompositionController3>().ok())
+        {
+            // SAFETY: The page was entered, and is left once.
+            let _ = unsafe { target.DragLeave() };
+        }
+    }
+
+    /// Whether the mouse is on a page, no button held there.
+    pub(super) fn has_mouse(&self) -> bool {
+        self.shown && self.pointer.inside && !self.pointer.captured
+    }
+
+    /// The page at `at` of the window, an extension's popup over the one in front, and its frames.
+    pub(super) fn under_mouse(&self, at: (f32, f32)) -> Option<(ICoreWebView2, Vec<ICoreWebView2Frame2>)> {
+        let popup = self.overlay.is_some_and(|o| o.contains(at.0 as i32, at.1 as i32));
+        let page = popup.then(|| self.pages.get(&OVERLAY)).flatten().or_else(|| self.pages.get(&self.front?))?;
+        Some((page.view.clone(), page.cursor_ask.frames()))
+    }
+
+    /// The process of the engine the page in front is in.
+    pub(super) fn engine_process(&self) -> Option<u32> {
+        let mut process = 0;
+        // SAFETY: Reads a number of this thread's page.
+        unsafe { self.pages.get(&self.front?)?.view.BrowserProcessId(&mut process) }.ok()?;
+        (process != 0).then_some(process)
     }
 
     /// Hands a mouse message over the page in front to it (visual hosting only). Returns the
@@ -2485,7 +4376,9 @@ impl Web {
         let b = if target == OVERLAY { self.overlay.unwrap_or(self.bounds) } else { self.bounds };
         match msg {
             WM_MOUSELEAVE => {
-                if self.pointer.inside {
+                // Not while a button pressed on the page is held: a page told that the mouse left
+                // forgets the press, and with it a drag about to start. It hears of it on release.
+                if self.pointer.inside && !self.pointer.captured {
                     self.pointer.inside = false;
                     send(WM_MOUSELEAVE, 0, 0, 0, 0);
                 }
@@ -2529,6 +4422,9 @@ impl Web {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
                 );
                 let up = matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP);
+                if down || msg == WM_MBUTTONUP {
+                    self.middle.set((msg == WM_MBUTTONUP).then(Instant::now));
+                }
                 if down {
                     self.pointer.captured = true;
                     // SAFETY: Keeps the mouse while a button pressed on the page is held.
@@ -2542,10 +4438,28 @@ impl Web {
                     0
                 };
                 send(msg, wparam, data, x - b.x, y - b.y);
+                if msg == WM_MOUSEMOVE
+                    && let Some(page) = self.pages.get_mut(&target).filter(|page| page.cursor_hidden)
+                {
+                    page.cursor_ask.ask(&page.view, std::time::Instant::now());
+                }
                 if up && (wparam & 0x73) == 0 {
                     self.pointer.captured = false;
-                    // SAFETY: Lets the mouse go once no button is held.
-                    let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+                    // SAFETY: Lets the mouse go once no button is held, only when this window has
+                    // it: a menu that opened from the press (a `<select>`'s list) keeps it.
+                    unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+                        if GetCapture() == self.hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    if inside {
+                        // A leave that came while it was held was not passed on: ask again.
+                        track_leave(self.hwnd);
+                    } else if self.pointer.inside {
+                        self.pointer.inside = false;
+                        send(WM_MOUSELEAVE, 0, 0, 0, 0);
+                    }
                 }
                 if down {
                     // The page takes the keyboard; it says so with `Note::Focused`.
@@ -2606,6 +4520,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_private_windows_engine_differs_only_where_the_cookies_do() {
+        let with = |cookies| SonariSettings { third_party_cookies: cookies, ..SonariSettings::default() };
+        let same = |set: &SonariSettings| engine_flags(set, true) == engine_flags(set, false);
+        assert!(same(&with(ThirdPartyCookies::Allow)) && same(&with(ThirdPartyCookies::Block)));
+        let apart = with(ThirdPartyCookies::BlockInPrivate);
+        assert!(!same(&apart));
+        assert!(engine_flags(&apart, true).contains("third-party-cookie"));
+        assert!(!engine_flags(&apart, false).contains("third-party-cookie"));
+    }
+
+    #[test]
+    fn only_an_empty_tab_has_the_interfaces_colour_behind() {
+        assert!(is_bare("about:blank", false) && is_bare("about:blank#top", false));
+        for page in ["https://a.com/", "http://127.0.0.1:8080/x", "file:///C:/a.html", "data:text/html,a", "chrome-extension://abc/popup.html", "about:blankets"] {
+            assert!(!is_bare(page, false), "{page} is read on white");
+        }
+        assert!(!is_bare("about:blank", true), "a page writes in the one it opened");
+    }
+
+    #[test]
     fn plain_http_is_tried_over_https_except_where_it_cannot_be() {
         let none = std::collections::HashSet::new();
         assert_eq!(https_upgrade("http://example.com/a?b", &none).as_deref(), Some("https://example.com/a?b"));
@@ -2627,5 +4561,35 @@ mod menu_tests {
         assert_eq!(plain_label("&Copiar"), "Copiar");
         assert_eq!(plain_label("Vo&ltar"), "Voltar");
         assert_eq!(plain_label("A && B"), "A & B");
+    }
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::{told_later, waits};
+
+    #[test]
+    fn only_the_page_seen_follows_a_sliding_bar() {
+        // Hidden before and still: it waits for the end, and only for as long as a bar slides.
+        assert!(waits(Some(false), false, true));
+        assert!(!waits(Some(false), false, false));
+        // The one in front follows every step.
+        assert!(!waits(Some(true), true, true));
+        // Tabs switched in the middle of it: the one leaving is hidden, the other one comes.
+        assert!(!waits(Some(true), false, true));
+        assert!(!waits(Some(false), true, true));
+        // New, from another window or with a new scale: told, whatever goes on.
+        assert!(!waits(None, false, true));
+    }
+
+    #[test]
+    fn a_page_gone_to_the_back_is_told_once_another_took_its_place() {
+        assert!(told_later(Some(true), false, true));
+        // The one in front, one hidden already and one never told are not waited with.
+        assert!(!told_later(Some(true), true, true));
+        assert!(!told_later(Some(false), false, true));
+        assert!(!told_later(None, false, true));
+        // Nor any when nothing takes its place, or the window itself is out of sight.
+        assert!(!told_later(Some(true), false, false));
     }
 }

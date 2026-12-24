@@ -1,14 +1,29 @@
 //! Sonari, Mako's web browser: its tabs, what the address field means and what it keeps between
 //! runs. No window, web engine or system call lives here.
 
+pub mod autofill;
 pub mod downloads;
+pub mod drops;
 pub mod extensions;
+pub mod favorites;
+pub mod fedcm;
+pub mod groups;
 pub mod history;
 pub mod import;
 pub mod library;
+pub mod links;
+pub mod lists;
+pub mod looks;
 pub mod omnibox;
+pub mod parts;
+pub mod privacy;
+pub mod reader;
 pub mod settings;
+pub mod site_list;
+pub mod start;
 pub mod suggest;
+pub mod trackers;
+pub mod update;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +39,8 @@ pub const SETTINGS_URL: &str = "mako://settings";
 pub const DOWNLOADS_URL: &str = "mako://downloads";
 /// Sonari's History page.
 pub const HISTORY_URL: &str = "mako://history";
+/// Sonari's Favorites page; a folder's number follows a slash (`mako://favorites/12`).
+pub const FAVORITES_URL: &str = "mako://favorites";
 
 const OWN: &str = "mako://";
 
@@ -35,6 +52,8 @@ pub enum OwnPage<'a> {
     Settings(Option<&'a str>),
     Downloads,
     History,
+    /// The Favorites, at a folder when one is named.
+    Favorites(Option<&'a str>),
 }
 
 /// Whether `url` is one of Sonari's own pages, which no engine loads.
@@ -58,6 +77,7 @@ pub fn own_page(url: &str) -> Option<OwnPage<'_>> {
         "settings" | "preferences" => Some(OwnPage::Settings(section)),
         "downloads" => Some(OwnPage::Downloads),
         "history" => Some(OwnPage::History),
+        "favorites" | "bookmarks" => Some(OwnPage::Favorites(section)),
         _ => None,
     }
 }
@@ -74,13 +94,14 @@ pub fn internal_address(url: &str) -> Option<String> {
     if page == "extensions" && matches!(scheme, "mako" | "sonari" | "chrome" | "edge" | "about") {
         return Some(format!("{SETTINGS_URL}/extensions"));
     }
-    let ours = matches!(page, "newtab" | "start" | "settings" | "preferences" | "downloads" | "history" | "");
+    let ours = matches!(page, "newtab" | "start" | "settings" | "preferences" | "downloads" | "history" | "favorites" | "bookmarks" | "");
     // One name for each page.
     let canonical = || {
         let tail = &rest[page.len()..];
         let name = match page {
             "start" | "" => "newtab",
             "preferences" => "settings",
+            "bookmarks" => "favorites",
             other => other,
         };
         format!("{OWN}{name}{tail}")
@@ -319,6 +340,10 @@ pub struct Tab {
     pub pinned: bool,
     pub playing_audio: bool,
     pub muted: bool,
+    /// What it stacks with in the Drops layout.
+    pub stack: drops::StackMark,
+    /// Its number in its Tab Group, 0 in none.
+    pub key: u64,
 }
 
 impl Tab {
@@ -333,6 +358,8 @@ impl Tab {
             pinned: false,
             playing_audio: false,
             muted: false,
+            stack: drops::StackMark::Auto,
+            key: 0,
         }
     }
 
@@ -354,19 +381,43 @@ impl Tab {
 /// The most closed tabs kept for Reopen.
 const CLOSED_KEPT: usize = 20;
 
-/// A window's tabs, in order, and which one is in front.
+/// A tab closed: its address, and where it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub url: String,
+    /// The Tab Group it was in, `None` for the window's own tabs.
+    pub group: Option<groups::GroupId>,
+    pub at: usize,
+}
+
+/// A window's tabs, in order, and which one is in front. With a Tab Group in front ([`groups`]) the
+/// others wait behind: the order, the places and the one in front are of those in front, and a tab
+/// is found by its number wherever it is.
 #[derive(Clone, Debug, Default)]
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
-    closed: Vec<String>,
+    closed: Vec<Closed>,
+    group: Option<groups::GroupId>,
+    behind: Vec<groups::TabSet>,
+    /// What was last known of the address of each tab of a group.
+    heard: std::collections::HashMap<u64, groups::Address>,
 }
 
 impl Tabs {
     pub fn new() -> Self {
         Self {
             next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    /// No tabs yet, the first to come numbered `first`: windows that hand tabs to one another
+    /// number theirs apart.
+    pub fn numbered_from(first: u64) -> Self {
+        Self {
+            next_id: first.max(1),
             ..Self::default()
         }
     }
@@ -396,26 +447,26 @@ impl Tabs {
     }
 
     pub fn get(&self, id: u64) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| tab.id == id)
+        self.everything().find(|tab| tab.id == id)
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|tab| tab.id == id)
+        self.tabs.iter_mut().chain(self.behind.iter_mut().flat_map(|s| s.all_mut())).find(|tab| tab.id == id)
     }
 
     pub fn index_of(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
-    /// Opens a tab on `url` right after the one in front (at the end when there is none), and
-    /// brings it to the front if `activate`. Returns its id.
+    /// Opens a tab on `url` right after the one in front (at the end when there is none), but never
+    /// among the pinned ones, and brings it to the front if `activate`. Returns its id.
     pub fn open(&mut self, url: &str, activate: bool) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         let at = if self.tabs.is_empty() {
             0
         } else {
-            self.active + 1
+            (self.active + 1).max(self.pinned_count())
         };
         self.tabs.insert(at, Tab::new(id, url));
         if activate || self.tabs.len() == 1 {
@@ -430,36 +481,71 @@ impl Tabs {
     /// last, as in Safari. Returns whether it was there.
     pub fn close(&mut self, id: u64) -> bool {
         let Some(at) = self.index_of(id) else {
-            return false;
+            return self.close_behind(id);
         };
         let tab = self.tabs.remove(at);
-        if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case(BLANK_URL) && !is_own_page(&tab.url)
-        {
-            self.closed.push(tab.url);
-            if self.closed.len() > CLOSED_KEPT {
-                self.closed.remove(0);
-            }
-        }
+        self.heard.remove(&id);
+        self.remember_closed(tab, self.group, at);
         if at < self.active || (at == self.active && self.active >= self.tabs.len()) {
             self.active = self.active.saturating_sub(1);
         }
         true
     }
 
+    fn remember_closed(&mut self, tab: Tab, group: Option<groups::GroupId>, at: usize) {
+        if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case(BLANK_URL) && !is_own_page(&tab.url) {
+            self.closed.push(Closed { url: tab.url, group, at });
+            if self.closed.len() > CLOSED_KEPT {
+                self.closed.remove(0);
+            }
+        }
+    }
+
+    /// Takes tab `id` out for another window: gone from here, and not among the closed ones. The
+    /// tab in front after it is the one [`Tabs::close`] leaves.
+    pub fn take(&mut self, id: u64) -> Option<Tab> {
+        let mut tab = self.get(id)?.clone();
+        tab.key = 0;
+        let closed = std::mem::take(&mut self.closed);
+        self.close(id);
+        self.closed = closed;
+        Some(tab)
+    }
+
+    /// Puts `tab`, taken out of another window, in the `at`th place, with the pinned ones first,
+    /// and brings it to the front if `activate`. Returns where it is.
+    pub fn put(&mut self, tab: Tab, at: usize, activate: bool) -> usize {
+        let pinned = self.pinned_count();
+        let at = if tab.pinned { at.min(pinned) } else { at.clamp(pinned, self.tabs.len()) };
+        let first = self.tabs.is_empty();
+        self.tabs.insert(at, tab);
+        if activate || first {
+            self.active = at;
+        } else if at <= self.active {
+            self.active += 1;
+        }
+        at
+    }
+
     /// The addresses of the tabs closed lately, the last one first.
     pub fn closed(&self) -> impl Iterator<Item = &str> {
-        self.closed.iter().rev().map(String::as_str)
+        self.closed.iter().rev().map(|c| c.url.as_str())
     }
 
     /// Takes `url` off the closed tabs (it was opened again).
     pub fn forget_closed(&mut self, url: &str) {
-        if let Some(at) = self.closed.iter().rposition(|u| u == url) {
+        if let Some(at) = self.closed.iter().rposition(|c| c.url == url) {
             self.closed.remove(at);
         }
     }
 
     /// The address of the last tab closed, taken off the list.
     pub fn take_closed(&mut self) -> Option<String> {
+        self.closed.pop().map(|c| c.url)
+    }
+
+    /// The last tab closed, taken off the list, with where it was.
+    pub fn take_closed_tab(&mut self) -> Option<Closed> {
         self.closed.pop()
     }
 
@@ -563,6 +649,10 @@ pub struct SonariPreferences {
     pub pinned: Vec<String>,
     /// The other tabs open when Sonari last quit, for "opens with all windows from last session".
     pub session: Vec<String>,
+    /// What each of those stacked with, in the same order (none in files of older Sonaris).
+    pub session_stacks: Vec<drops::StackMark>,
+    /// The Tab Group in front of the window that closed last, `None` for its own tabs.
+    pub session_group: Option<groups::GroupId>,
 }
 
 impl SonariPreferences {
@@ -570,6 +660,14 @@ impl SonariPreferences {
         // A file saved by Notepad starts with a byte-order mark.
         let mut prefs: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
         prefs.settings.sanitize();
+        // The tab row is the default again: a file the Sonari of Drops-by-default moved there comes
+        // back once; a choice made after that is kept.
+        if !prefs.settings.glass_tabs {
+            if prefs.settings.drops_offered && prefs.settings.tab_layout == settings::TabLayout::Drops {
+                prefs.settings.tab_layout = settings::TabLayout::Separate;
+            }
+            prefs.settings.glass_tabs = true;
+        }
         Some(prefs)
     }
 
@@ -585,6 +683,78 @@ mod tests {
     const GOOGLE: &str = "https://www.google.com/search?q=";
 
     #[test]
+    fn a_new_tab_comes_after_all_the_pinned_ones() {
+        let mut tabs = Tabs::new();
+        for url in ["https://a.com/", "https://b.com/", "https://c.com/"] {
+            let id = tabs.open(url, true);
+            tabs.set_pinned(id, url != "https://c.com/");
+        }
+        // As Sonari opens: the first pinned one in front.
+        tabs.select(0);
+        let behind = tabs.open("https://d.com/", false);
+        assert_eq!((tabs.pinned_count(), tabs.index_of(behind)), (2, Some(2)));
+        assert_eq!(tabs.active().map(|t| t.url.as_str()), Some("https://a.com/"), "still in front");
+        let front = tabs.open("https://e.com/", true);
+        assert_eq!((tabs.pinned_count(), tabs.active_id()), (2, Some(front)));
+    }
+
+    #[test]
+    fn a_tab_goes_to_another_window_with_its_number_and_leaves_no_trace_behind() {
+        let mut from = Tabs::new();
+        let ids: Vec<u64> = ["https://a.com/", "https://b.com/", "https://c.com/"].iter().map(|u| from.open(u, true)).collect();
+        from.select(1);
+        let mut to = Tabs::numbered_from(1 << 32);
+        let there = to.open("https://z.com/", true);
+        to.set_pinned(there, true);
+        assert!(there > 1 << 31, "numbered apart from the other window's");
+
+        let tab = from.take(ids[1]).unwrap();
+        assert_eq!(from.active_id(), Some(ids[2]), "the next one comes forward");
+        assert_eq!(from.closed().count(), 0, "it was not closed");
+        assert!(from.take(ids[1]).is_none());
+
+        // Never before the pinned ones, and in front.
+        assert_eq!(to.put(tab, 0, true), 1);
+        assert_eq!(to.active_id(), Some(ids[1]));
+        // In the back, the same one stays in front.
+        let tab = from.take(ids[0]).unwrap();
+        assert_eq!(to.put(tab, 1, false), 1);
+        assert_eq!(to.active_id(), Some(ids[1]));
+        let last = from.take(ids[2]).unwrap();
+        assert!(from.is_empty());
+        assert_eq!(to.put(last, 99, false), 3);
+        assert_eq!(to.all().iter().map(|t| t.id).collect::<Vec<_>>(), [there, ids[0], ids[1], ids[2]]);
+    }
+
+    #[test]
+    fn the_tab_row_is_the_default_and_a_file_moved_to_drops_comes_back_once() {
+        use settings::TabLayout;
+        assert_eq!(SonariPreferences::default().settings.tab_layout, TabLayout::Separate);
+        // A file of before Drops keeps its choice.
+        let old = SonariPreferences::from_json(r#"{"settings":{"tab_layout":"Compact"}}"#).unwrap();
+        assert_eq!(old.settings.tab_layout, TabLayout::Compact);
+        // One moved to Drops by the Sonari of Drops-by-default comes back to the row, once.
+        let moved = SonariPreferences::from_json(r#"{"settings":{"tab_layout":"Drops","drops_offered":true}}"#).unwrap();
+        assert_eq!(moved.settings.tab_layout, TabLayout::Separate);
+        assert!(moved.settings.glass_tabs);
+        let mut chosen = moved.clone();
+        chosen.settings.tab_layout = TabLayout::Drops;
+        let again = SonariPreferences::from_json(&chosen.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(again.settings.tab_layout, TabLayout::Drops, "Drops chosen in Settings stays");
+    }
+
+    #[test]
+    fn session_stacks_round_trip_and_old_files_load() {
+        let old = SonariPreferences::from_json(r#"{"session":["https://a.com/"]}"#).unwrap();
+        assert_eq!(old.session, ["https://a.com/"]);
+        assert!(old.session_stacks.is_empty());
+        let mut prefs = old;
+        prefs.session_stacks = vec![drops::StackMark::With(3)];
+        let back = SonariPreferences::from_json(&prefs.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(back.session_stacks, [drops::StackMark::With(3)]);
+    }
+
+    #[test]
     fn internal_addresses_lead_to_sonaris_pages_or_the_engines() {
         let open = |text: &str| resolve_input(text).unwrap();
         assert_eq!(open("mako://settings"), "mako://settings");
@@ -592,6 +762,10 @@ mod tests {
         assert_eq!(open("edge://settings"), "mako://settings");
         assert_eq!(open("chrome://downloads"), "mako://downloads");
         assert_eq!(open("chrome://history"), "mako://history");
+        assert_eq!(open("chrome://bookmarks"), "mako://favorites");
+        assert_eq!(open("edge://favorites"), "mako://favorites");
+        assert_eq!(own_page("mako://favorites"), Some(OwnPage::Favorites(None)));
+        assert_eq!(own_page("mako://favorites/12"), Some(OwnPage::Favorites(Some("12"))));
         assert_eq!(open("chrome://extensions"), "mako://settings/extensions");
         assert_eq!(open("chrome://newtab"), "mako://newtab");
         assert_eq!(open("sonari:start"), "mako://newtab");

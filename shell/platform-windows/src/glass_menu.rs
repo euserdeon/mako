@@ -55,6 +55,8 @@ use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::logs::{self, Log};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
+use crate::pointer_rest::{POINTER_REACH_DIP, PointerRest, is_modifier, pointer_at};
+use crate::sonari::menu_marks;
 use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
 use mako_ui::sdf::GlyphCache;
@@ -582,6 +584,9 @@ struct GlassMenuRuntime {
     submenu_waitable: Option<HANDLE>,
     submenu_owner_row: Option<usize>,
     submenu_kb_focus: bool,
+    /// Whether the mouse has a say: not while it lies where it was when the menu opened, or when a
+    /// key was typed.
+    pointer: PointerRest,
     pending_submenu_open: Option<(usize, Instant)>,
     pending_submenu_close_at: Option<Instant>,
     scrub_targets: Vec<crate::menu_bar_window::BarScrubTarget>,
@@ -1644,6 +1649,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
         },
         &[],
         None,
+        false,
         Some(update),
     ) {
         GlassMenuOutcome::Selected(id) => Some(id),
@@ -2133,6 +2139,7 @@ fn build_menu_runtime(
         submenu_waitable: None,
         submenu_owner_row: None,
         submenu_kb_focus: false,
+        pointer: PointerRest::default(),
         pending_submenu_open: None,
         pending_submenu_close_at: None,
         scrub_targets: Vec::new(),
@@ -2191,6 +2198,7 @@ pub fn show_glass_menu(
         backdrop,
         &[],
         None,
+        false,
         None,
     ) {
         GlassMenuOutcome::Selected(id) => Some(id),
@@ -2199,6 +2207,7 @@ pub fn show_glass_menu(
 }
 
 /// Shows a Tidal Glass dropdown menu with live top-bar horizontal menu scrubbing & keyboard switching.
+/// `glided`: the pointer opened it by going along the bar, and goes on choosing.
 #[allow(clippy::too_many_arguments)]
 pub fn show_glass_menu_with_scrub(
     anchor: (i32, i32),
@@ -2210,6 +2219,7 @@ pub fn show_glass_menu_with_scrub(
     backdrop: GlassBackdropContext<'_>,
     scrub_targets: &[crate::menu_bar_window::BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
+    glided: bool,
 ) -> GlassMenuOutcome {
     show_glass_menu_impl(
         anchor,
@@ -2221,6 +2231,7 @@ pub fn show_glass_menu_with_scrub(
         backdrop,
         scrub_targets,
         scrub_current,
+        glided,
         None,
     )
 }
@@ -2250,6 +2261,7 @@ fn show_glass_menu_impl(
     backdrop: GlassBackdropContext<'_>,
     scrub_targets: &[crate::menu_bar_window::BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
+    glided: bool,
     update: Option<&RefCell<Option<DockTheme>>>,
 ) -> GlassMenuOutcome {
     if entries.is_empty() {
@@ -2261,6 +2273,11 @@ fn show_glass_menu_impl(
     let hands_back_foreground = backdrop.hands_back_foreground;
 
     let t_open_start = Instant::now();
+    let pointer = if glided {
+        PointerRest::default()
+    } else {
+        PointerRest::opened(pointer_at())
+    };
     let _prio_guard = ThreadPriorityGuard::boost_above_normal();
     let frame_period = primary_refresh_period();
     let frame_period_us = frame_period.as_micros().max(1000) as u32;
@@ -2291,6 +2308,7 @@ fn show_glass_menu_impl(
     let frame_wait_ms = if clock.is_some() { 100 } else { INFINITE };
     runtime.scrub_targets = scrub_targets.to_vec();
     runtime.scrub_current = scrub_current;
+    runtime.pointer = pointer;
     if backdrop.instant_open && !runtime.liquid_droplet {
         runtime.morph_settled = true;
     }
@@ -2827,6 +2845,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = rt.window_rect.x + lx;
             let sy = rt.window_rect.y + ly;
+            if !rt.pointer.told((sx, sy), POINTER_REACH_DIP * rt.scale) {
+                return LRESULT(0);
+            }
 
             // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
             //    immediately without requiring an extra click.
@@ -2935,6 +2956,10 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     rt.saw_lbutton_down = true;
                     child.saw_lbutton_down = true;
                     child.pressed_row = child.hit_row(clx, cly);
+                    // Clicked without having moved, it was not lit yet.
+                    if child.pressed_row.is_some() {
+                        child.set_hovered_row(child.pressed_row);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -2944,6 +2969,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             } else {
                 rt.saw_lbutton_down = true;
                 rt.pressed_row = rt.hit_row(lx, ly);
+                if rt.pressed_row.is_some() {
+                    rt.set_hovered_row(rt.pressed_row);
+                }
                 if let Some(idx) = rt.pressed_row
                     && matches!(
                         &rt.rows[idx].entry,
@@ -3080,6 +3108,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 return LRESULT(0);
             }
             let vk = wparam.0 as u16;
+            if !is_modifier(vk) {
+                rt.pointer.rest(pointer_at());
+            }
             let child_open = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
             if vk == VK_ESCAPE.0 {
                 if child_open && rt.submenu_kb_focus {
@@ -3751,7 +3782,7 @@ fn type_ahead_row<'a>(
 
 /// Bounded cross-open thread-local cache of rasterized menu icon masks (`GlyphCache<GlassMenuIcon>`).
 fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
-    let side = icon_side(r);
+    let side = icon_side(icon, r);
     if icon == GlassMenuIcon::None {
         return RenderedLabel {
             width: side,
@@ -3779,15 +3810,21 @@ fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
 const ICON_RADIUS: f32 = 6.1;
 
 /// How many pixels a side the mask of a menu row's icon is.
-fn icon_side(r: f32) -> usize {
-    ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize
+fn icon_side(icon: GlassMenuIcon, r: f32) -> usize {
+    match icon {
+        GlassMenuIcon::Web(_) => menu_marks::room(r / ICON_RADIUS),
+        _ => ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize,
+    }
 }
 
 /// The alpha mask of a menu row's icon, once for each size; `r` is half as tall as it looks.
 fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     use mako_ui::cupertino as set;
-    let side = icon_side(r);
+    let side = icon_side(icon, r);
     let symbol = match icon {
+        GlassMenuIcon::Web(mark) => {
+            return RenderedLabel { width: side, height: side, alpha: menu_marks::mask(mark, menu_marks::Weight::Menu, r / ICON_RADIUS) };
+        }
         GlassMenuIcon::None => return RenderedLabel { width: side, height: side, alpha: vec![0; side * side] },
         GlassMenuIcon::Emoji => return RenderedLabel { width: side, height: side, alpha: smiling_face(side, r) },
         GlassMenuIcon::Pin => set::PIN,
@@ -3836,6 +3873,7 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
         GlassMenuIcon::Center => set::SQUARE_SPLIT_2X1,
         GlassMenuIcon::Help => set::QUESTION_CIRCLE,
         GlassMenuIcon::ViewIcons => set::SQUARE_GRID_2X2,
+        GlassMenuIcon::TabGroup => set::RECTANGLE_ON_RECTANGLE,
         GlassMenuIcon::ViewList => set::LIST_BULLET,
         GlassMenuIcon::ViewColumns => set::RECTANGLE_SPLIT_3X1,
     };
@@ -4059,7 +4097,7 @@ mod tests {
         (size, crate::launcher::snapshots::over(&desktop, &glass))
     }
 
-    const EVERY_ICON: [GlassMenuIcon; 46] = {
+    const EVERY_ICON: [GlassMenuIcon; 47] = {
         use GlassMenuIcon as I;
         [
             I::Pin, I::Unpin, I::Close, I::Taskbar, I::Autostart, I::Appearance, I::Open, I::QuickLook, I::NewFolder,
@@ -4067,7 +4105,7 @@ mod tests {
             I::NewTab, I::Folder, I::File, I::Settings, I::ForceQuit, I::Sleep, I::Restart, I::Shutdown, I::Lock,
             I::Hide, I::ShowAll, I::Undo, I::Redo, I::SelectAll, I::Search, I::Home, I::Downloads, I::Computer,
             I::Minimize, I::Maximize, I::TileLeft, I::TileRight, I::Center, I::Help, I::ViewIcons, I::ViewList,
-            I::ViewColumns,
+            I::ViewColumns, I::TabGroup,
         ]
     };
 
@@ -4226,6 +4264,8 @@ mod tests {
         // Normal press inside menu then release outside dismisses; release on same row activates.
         assert!(should_dismiss_on_lbutton_up(true, false));
         assert!(should_activate_on_lbutton_up(true, Some(1), Some(1), 1));
+        // Also with the mouse still since the menu opened: nothing is lit, and the click counts.
+        assert!(should_activate_on_lbutton_up(true, Some(1), None, 1));
         assert!(!should_activate_on_lbutton_up(true, Some(1), Some(2), 2));
     }
 

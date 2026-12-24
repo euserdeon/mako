@@ -685,10 +685,7 @@ fn switcher_over_a_game_live() {
 
     // 4. The pointer over it, going from app to app at each frame, as a hand on the mouse does.
     let opened = open(&mut rt);
-    rt.pointer = PointerRest {
-        at: None,
-        used: true,
-    };
+    rt.pointer = PointerRest::default();
     let layout = rt.window.as_ref().unwrap().layout;
     let mut slot = 0usize;
     let mut frames = Vec::new();

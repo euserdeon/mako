@@ -1,21 +1,25 @@
 //! The Start Page as a workspace: what it shows behind (the wallpaper, the space picture of the
 //! day, a picture of the user's own, or none, softly out of focus or sharp), the system monitor,
-//! the Customize menu, the shortcut added from it and its Settings button.
+//! the shortcut added from it and its Settings button.
 
-use shell_core::IconBitmap;
+use std::collections::HashMap;
 use shell_core::i18n::fill;
 use shell_core::sonari::display_address;
-use shell_core::sonari::settings::StartBackground;
+use shell_core::sonari::settings::{NewPage, StartBackground};
+use shell_core::sonari::start::{Kind, PageBackground};
+use mako_ui::geom::RectF;
 
 use super::dialog::{Ask, AskKind};
-use super::menus::{Action, Builder};
-use super::pages::{MonitorView, StartWork};
+use super::start_backdrop::{BackdropKey, CoverKey, Glass, SOFT};
+use super::start_slide::{Painter, ShotKey, StartShot, drawn_on};
+use super::widgets::draw::PageLook;
+use super::widgets::{StartData, StartGeom, View};
 use super::{Surface, SonariApp, now_secs};
 use crate::app_window::MakoAppWindow;
-use shell_ui::AnchorPlacement;
 
-/// The largest the backdrop's picture is decoded, on a side.
-const MOST_SIDE: u32 = 3840;
+/// How much of the Start Page is drawn ahead at once: these rows, until this long has passed.
+const ROWS_AT_ONCE: usize = 48;
+const AHEAD_FOR: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Where the backdrop's picture comes from, to know when it must be made again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,40 +27,41 @@ pub(super) struct SourceKey {
     pub background: Option<StartBackground>,
     pub path: String,
     pub stamp: i64,
+    /// Two colours in place of a picture, the page's top and its foot.
+    pub colors: Option<(u32, u32)>,
 }
 
-/// The Customize menu: what is behind the page, whether it is soft, and the monitor.
-pub(super) fn start_menu(t: &shell_core::SonariStrings, set: &shell_core::sonari::settings::SonariSettings) -> Builder {
-    let mut b = Builder::default();
-    let icon = shell_ui::GlassMenuIcon::None;
-    for (background, label) in [
-        (StartBackground::Wallpaper, t.start_bg_wallpaper),
-        (StartBackground::Space, t.start_bg_space),
-        (StartBackground::Picture, t.start_bg_picture),
-        (StartBackground::Plain, t.start_bg_plain),
-    ] {
-        let action = if background == StartBackground::Picture {
-            Action::StartPicture
-        } else {
-            Action::StartBackground(background)
-        };
-        b.item_with(label, icon, None, action, set.start_background == background, true);
-    }
-    b.separator();
-    b.item_with(t.start_soft, icon, None, Action::StartSoft, set.start_soft, set.start_background != StartBackground::Plain);
-    b.item_with(t.start_monitor, icon, None, Action::StartMonitor, set.start_monitor, true);
-    b
+/// What is behind the page in front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Background {
+    pub from: StartBackground,
+    pub path: String,
+    pub colors: Option<(u32, u32)>,
+    /// How far out of focus and how much dimmed, in hundredths.
+    pub blur: u8,
+    pub dim: u8,
+}
+
+/// Whether what is behind the Start Page changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Behind {
+    Same,
+    /// Only the glass did, there.
+    Parts(Vec<RectF>),
+    New,
+    /// It is still being made.
+    NotYet,
+}
+
+/// How the Start Page's middle was brought up to date: how far it is moved from where it is kept,
+/// where on it something changed, and whether all of it was drawn.
+pub(super) struct Kept {
+    pub by: (f32, f32),
+    pub parts: Vec<RectF>,
+    pub anew: bool,
 }
 
 impl SonariApp {
-    pub(super) fn open_start_menu(&mut self) {
-        let Some(button) = self.surfaces.start.as_ref().map(|(_, g)| g.customize) else {
-            return;
-        };
-        let builder = start_menu(self.strings(), self.settings());
-        self.pending_menu = Some(builder.pending((button.x, button.bottom()), AnchorPlacement::Below));
-    }
-
     /// Asks a shortcut's address and name, to add it to Favorites.
     pub(super) fn ask_shortcut(&mut self, window: &mut MakoAppWindow) {
         let Some(tab) = self.tabs.active_id() else {
@@ -73,8 +78,9 @@ impl SonariApp {
         self.ask(window, ask);
     }
 
-    /// Asks a search engine's address and name, to add it and search with it.
-    pub(super) fn ask_engine(&mut self, window: &mut MakoAppWindow) {
+    /// Asks a search engine's address and name, to add it and search with it, or to change the one
+    /// listed `n`th.
+    pub(super) fn ask_engine(&mut self, window: &mut MakoAppWindow, n: Option<usize>) {
         let Some(tab) = self.tabs.active_id() else {
             return;
         };
@@ -83,20 +89,26 @@ impl SonariApp {
             tab,
             url: String::new(),
             origin: String::new(),
-            kind: AskKind::Engine,
+            kind: AskKind::Engine(n.and_then(|n| self.settings().custom_engines.get(n).cloned())),
             message: String::new(),
         };
         self.ask(window, ask);
     }
 
-    /// The engine asked for is added and searched with from now on.
-    pub(super) fn add_engine(&mut self, window: &mut MakoAppWindow, name: &str, address: &str) {
+    /// The engine asked for is added and searched with from now on; the one there `was` is changed
+    /// where it is.
+    pub(super) fn add_engine(&mut self, window: &mut MakoAppWindow, was: Option<&shell_core::sonari::settings::CustomEngine>, name: &str, address: &str) {
         let Some(engine) = shell_core::sonari::settings::CustomEngine::new(name, address) else {
             return;
         };
         let set = &mut self.prefs.settings;
-        set.custom_engines.push(engine);
-        set.custom_engine = Some(set.custom_engines.len() - 1);
+        match was.and_then(|was| set.custom_engines.iter().position(|known| known == was)) {
+            Some(n) => set.custom_engines[n] = engine,
+            None => {
+                set.custom_engines.push(engine);
+                set.custom_engine = Some(set.custom_engines.len() - 1);
+            }
+        }
         self.settings_changed(window);
         self.damage.mark(super::Damage::Full);
     }
@@ -124,10 +136,17 @@ impl SonariApp {
 
     /// The Start Page's settings changed: its picture is made again.
     pub(super) fn start_changed(&mut self, window: &mut MakoAppWindow) {
-        self.start_backdrop = None;
-        self.start_source = None;
+        self.forget_source();
         self.settings_changed(window);
         self.damage.mark(super::Damage::Full);
+    }
+
+    /// Where the picture behind the page comes from is looked at again; the one there stays until
+    /// another takes its place.
+    pub(super) fn forget_source(&mut self) {
+        if let Some((key, _)) = &mut self.start_backdrop {
+            key.cover.source.background = None;
+        }
     }
 
     /// The picture chosen for behind the Start Page.
@@ -136,28 +155,60 @@ impl SonariApp {
         self.set_start_background(window, StartBackground::Picture);
     }
 
-    /// Where the picture behind the Start Page comes from now. The space picture is looked for
-    /// when the kept one is old.
-    fn source_key(&mut self, width: u32, height: u32) -> SourceKey {
+    /// What is behind the page in front: what that page says, else what Settings does.
+    pub(super) fn background_now(&self) -> Background {
         let set = self.settings();
-        let (background, soft, picture) = (set.start_background, set.start_soft, set.start_picture.clone());
+        let page = self.board();
+        let own = page.and_then(|p| p.background.as_ref());
+        let (from, path, colors) = match own {
+            Some(PageBackground::Wallpaper) => (StartBackground::Wallpaper, String::new(), None),
+            Some(PageBackground::Space) => (StartBackground::Space, String::new(), None),
+            Some(PageBackground::Picture { path }) => (StartBackground::Picture, path.clone(), None),
+            Some(PageBackground::Plain) => (StartBackground::Plain, String::new(), None),
+            Some(PageBackground::Colors { top, bottom }) => (StartBackground::Plain, String::new(), Some((*top, *bottom))),
+            None => (set.start_background, set.start_picture.clone(), None),
+        };
+        // Softly out of focus, as Safari's background picture behind the Start Page; sharp, it is
+        // only veiled enough for what is over it to read.
+        let (blur, dim) = match (set.start_soft, self.dark()) {
+            (true, true) => (SOFT, 50),
+            (true, false) => (SOFT, 40),
+            (false, true) => (0, 31),
+            (false, false) => (0, 22),
+        };
+        Background {
+            from,
+            path,
+            colors,
+            blur: page.and_then(|p| p.blur).unwrap_or(blur),
+            // Colours were chosen to be seen.
+            dim: page.and_then(|p| p.dim).unwrap_or(if colors.is_some() { 0 } else { dim }),
+        }
+    }
+
+    /// Where the picture behind the Start Page comes from now. The space picture is looked for
+    /// when the kept one is old and the page is `shown`.
+    pub(super) fn source_key(&mut self, behind: &Background, width: u32, height: u32, shown: bool) -> SourceKey {
+        let (background, picture) = (behind.from, behind.path.clone());
         match background {
             // Soft, a small picture is enough: it is blurred anyway.
             StartBackground::Wallpaper => SourceKey {
                 background: Some(background),
                 path: String::new(),
-                stamp: if soft { 0 } else { i64::from(width) << 32 | i64::from(height) },
+                stamp: if behind.blur >= SOFT { 0 } else { i64::from(width) << 32 | i64::from(height) },
+                colors: None,
             },
             StartBackground::Space => {
                 let now = now_secs();
                 let kept = self.space.kept();
-                if kept.as_ref().is_none_or(|p| !p.is_fresh(now)) && !self.private {
+                if shown && kept.as_ref().is_none_or(|p| !p.is_fresh(now)) && !self.private {
                     self.space.fetch(now);
                 }
                 let key = SourceKey {
                     background: Some(background),
                     path: kept.as_ref().map(|p| p.path.to_string_lossy().into_owned()).unwrap_or_default(),
                     stamp: kept.as_ref().map_or(0, |p| p.fetched),
+                    colors: None,
                 };
                 self.space_picture = kept;
                 key
@@ -170,37 +221,17 @@ impl SonariApp {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64),
                 path: picture,
+                colors: None,
             },
-            StartBackground::Plain => SourceKey { background: Some(background), ..SourceKey::default() },
+            StartBackground::Plain => SourceKey { background: Some(background), colors: behind.colors, ..SourceKey::default() },
         }
-    }
-
-    /// Decodes the picture behind the Start Page when where it comes from changed; kept decoded,
-    /// so a resize does not decode it again.
-    pub(super) fn ensure_start_source(&mut self, width: u32, height: u32) {
-        let key = self.source_key(width, height);
-        if self.start_source.as_ref().is_some_and(|(k, _)| *k == key) {
-            return;
-        }
-        let most = width.max(height).clamp(320, MOST_SIDE);
-        let decode = |path: &str| std::fs::read(path).ok().and_then(|b| super::image::decode_bytes(&b, most));
-        let bitmap = match key.background {
-            Some(StartBackground::Wallpaper) if key.stamp == 0 => self.wallpaper.thumbnail(160, 90),
-            Some(StartBackground::Wallpaper) => self.wallpaper.thumbnail(width.max(1), height.max(1)),
-            Some(StartBackground::Space | StartBackground::Picture) if !key.path.is_empty() => decode(&key.path),
-            _ => None,
-        };
-        // The wallpaper may not be known yet: it is asked again then.
-        let known = bitmap.is_some() || !matches!(key.background, Some(StartBackground::Wallpaper));
-        self.start_source = known.then(|| (key, bitmap.unwrap_or_else(|| IconBitmap::new(1, 1, vec![0]))));
     }
 
     /// The space picture came (or there was none to get): the Start Page shows it.
     pub(super) fn space_arrived(&mut self) {
         if let Some(got) = self.space.take() {
             if got.is_some() {
-                self.start_backdrop = None;
-                self.start_source = None;
+                self.forget_source();
             }
             if self.surface() == Surface::Start {
                 self.damage.mark(super::Damage::Full);
@@ -208,12 +239,280 @@ impl SonariApp {
         }
     }
 
-    /// The monitor measures while the Start Page shows it, and not otherwise.
-    pub(super) fn sync_monitor(&mut self, window: &MakoAppWindow) {
-        let on = self.surface() == Surface::Start && self.settings().start_monitor && !window.is_minimized() && !self.closing;
-        self.monitor.set_on(on);
-        if !on {
-            self.monitor_stats = None;
+    /// The Start Page's background, made on its own thread for the window's size and the theme as
+    /// they are, with the glass of a page of `area` laid out as `geom`. With the page `shown` the
+    /// first is waited for; one that takes the place of another comes when it is there, the one
+    /// before being shown until then.
+    pub(super) fn refresh_start_backdrop(&mut self, area: RectF, geom: &StartGeom, data: &StartData, shown: bool) -> Behind {
+        let whole = self.start_whole();
+        let (width, height) = (whole.width as u32, whole.height as u32);
+        let page = (area.width as u32, area.height as u32);
+        if width == 0 || height == 0 || page.0 == 0 || page.1 == 0 {
+            return Behind::Same;
+        }
+        let dark = self.dark();
+        let glass = Glass { pieces: geom.pieces(data), scale: self.scale, look: self.appearance };
+        let behind = self.background_now();
+        // The one there is, while nothing it is made from changed: a file is not looked at each
+        // time a widget moves.
+        let source = match &self.start_backdrop {
+            Some((had, _)) if had.cover.source.is_of(&behind) && (had.cover.width, had.cover.height) == (width, height) => had.cover.source.clone(),
+            _ => self.source_key(&behind, width, height, shown),
+        };
+        let cover = CoverKey { source, width, height, page, dark, blur: behind.blur, dim: behind.dim };
+        let key = BackdropKey { cover, glass };
+        // What was asked for and came: the one with the glass, or on another picture.
+        let came = self.start_wanted.as_ref() == Some(&key);
+        if came
+            && let Some(Some(made)) = self.backdrops.take(&key, false)
+        {
+            return self.put_backdrop(key, made);
+        }
+        let mut wait = shown;
+        if let Some((had, made)) = &mut self.start_backdrop {
+            let same = had.cover == key.cover;
+            if same && had.glass == key.glass {
+                // One made before the glass was ready gives way to the one with it.
+                if !made.glassy {
+                    self.start_wanted = Some(key);
+                }
+                return Behind::Same;
+            }
+            if !same {
+                self.backdrops.ask(&key);
+                self.start_wanted = Some(key.clone());
+            }
+            // Of the same size and theme, the one before does until then.
+            let does = had.cover.page == key.cover.page && had.cover.dark == dark;
+            if does && !made.glassy {
+                had.glass = key.glass.clone();
+                if same {
+                    self.backdrops.ask(&key);
+                    self.start_wanted = Some(key);
+                }
+                return Behind::Same;
+            }
+            if does
+                && let Some(parts) = self.backdrops.redraw(&mut made.picture, &had.cover, &had.glass, &key.glass)
+            {
+                had.glass = key.glass;
+                return Behind::Parts(parts);
+            }
+            wait &= same || !does;
+        }
+        self.backdrops.ask(&key);
+        match self.backdrops.take(&key, wait) {
+            Some(Some(made)) => self.put_backdrop(key, made),
+            // Not known yet: the wallpaper is still read.
+            Some(None) => Behind::Same,
+            None => {
+                self.start_wanted = Some(key);
+                Behind::NotYet
+            }
+        }
+    }
+
+    fn put_backdrop(&mut self, key: BackdropKey, made: super::start_backdrop::Backdrop) -> Behind {
+        // One without the glass is followed by one with it.
+        self.start_wanted = (!made.glassy).then(|| key.clone());
+        self.start_backdrop = Some((key, made));
+        self.start_pictures += 1;
+        Behind::New
+    }
+
+    /// All the Start Page's middle is drawn from now besides what it shows, on a page of `area`.
+    pub(super) fn shot_key(&self, area: RectF) -> ShotKey {
+        ShotKey {
+            width: area.width,
+            height: area.height,
+            scale: self.scale,
+            scroll: self.start_scroll,
+            dark: self.dark(),
+            look: self.appearance,
+            lang: self.lang,
+            picture: self.start_pictures,
+            icons: self.icons_seen,
+        }
+    }
+
+    /// Has the Start Page's middle kept as it is to be, showing `data` laid out as `geom`: drawn
+    /// where something changed, or, not `shown`, only got ready to be drawn.
+    pub(super) fn keep_shot(&mut self, data: &StartData, geom: &StartGeom, shown: bool) -> Option<Kept> {
+        let (area, there, by) = drawn_on(self.start_whole(), self.layout.page, geom, data, self.start_scroll, self.scale)?;
+        let mut parts = match self.refresh_start_backdrop(area, &there, data, shown) {
+            Behind::Parts(parts) => parts,
+            Behind::NotYet if !shown => return None,
+            _ => Vec::new(),
+        };
+        parts.extend(self.read_inks(&there, data));
+        let key = self.shot_key(area);
+        let mut shot = match self.start_shot.take() {
+            Some(mut shot) if shot.key == key => {
+                parts.extend(shot.take(data, there));
+                shot
+            }
+            before => {
+                parts.clear();
+                StartShot::new(key, data.clone(), there, before)
+            }
+        };
+        let parts = super::widgets::joined(parts);
+        let anew = !shot.is_whole();
+        if !parts.is_empty() || (anew && shown) {
+            // What is not drawn yet will be with the rest.
+            let drawn = RectF::new(0.0, 0.0, area.width, shot.drawn as f32);
+            let strings = self.strings();
+            let (palette, credit) = (self.palette(), self.space_credit());
+            let mut painter = Painter {
+                scene: &mut self.scene,
+                picture: self.start_backdrop.as_ref().map(|b| &b.1.picture),
+                look: PageLook {
+                    strings,
+                    palette: &palette,
+                    scale: self.scale,
+                    icons: &self.site_icons,
+                    pictures: self.live.pictures(),
+                    cover: self.live.cover(),
+                    credit: credit.as_deref(),
+                    glassy: self.start_backdrop.as_ref().is_some_and(|b| b.1.glassy),
+                    inks: Some(&self.start_inks),
+                },
+                credit: 0.0,
+            };
+            for &part in parts.iter().filter(|p| p.y < drawn.height) {
+                painter.draw_part(&mut shot, RectF { height: part.height.min(drawn.height - part.y), ..part });
+            }
+            if shown {
+                painter.draw_rows(&mut shot, usize::MAX);
+            }
+        }
+        self.start_shot = Some(shot);
+        Some(Kept { by, parts, anew })
+    }
+
+    /// Looks at what is behind each widget for the words on it to be read: where they change, in
+    /// the pixels of the picture.
+    fn read_inks(&mut self, there: &StartGeom, data: &StartData) -> Vec<RectF> {
+        let dark = self.dark();
+        let mut inks = HashMap::with_capacity(data.items.len());
+        let mut changed = Vec::new();
+        if let Some((_, made)) = self.start_backdrop.as_ref().filter(|(_, made)| made.glassy) {
+            let rects: Vec<_> = there.panels.iter().map(|p| (p.rect, self.start_inks.get(&p.id).map(|u| u.light))).collect();
+            let unders = super::widgets::draw::unders(&made.picture, &rects, dark);
+            for ((panel, item), now) in there.panels.iter().zip(&data.items).zip(unders) {
+                let were = self.start_inks.get(&item.id);
+                if were.is_none_or(|were| were.light != now.light || (item.kind == Kind::Date && were.level != now.level)) {
+                    changed.push(panel.rect);
+                }
+                inks.insert(item.id, now);
+            }
+        }
+        self.start_inks = inks;
+        changed
+    }
+
+    /// The widgets show what they do now: where the window has to be drawn for it, in pixels.
+    /// `None` when all of it does.
+    pub(super) fn renew_widgets(&mut self) -> Option<Vec<RectF>> {
+        self.widgets_due = false;
+        let (mut data, was) = self.surfaces.start.take()?;
+        let arranging = self.editing.is_some();
+        if arranging {
+            self.rearrange(&mut data);
+        } else {
+            self.refresh_views(&mut data);
+        }
+        let geom = self.start_geom(&data);
+        let kept = self.keep_shot(&data, &geom, true);
+        let page = self.layout.page;
+        let mut parts: Option<Vec<RectF>> = kept.filter(|k| !k.anew).map(|k| {
+            let moved = |r: &RectF| RectF::new(r.x + k.by.0, r.y + k.by.1, r.width, r.height);
+            k.parts.iter().map(moved).filter_map(|r| super::widgets::meet(r, page)).collect()
+        });
+        if arranging {
+            let (now, s) = (self.overlay(&data, &geom), self.scale);
+            if let (Some(editing), Some(parts)) = (&self.editing, &mut parts) {
+                parts.extend(super::widgets::over::changed(&editing.shown, &now, s).into_iter().filter_map(|r| super::widgets::meet(r, page)));
+            }
+            if let Some(editing) = &mut self.editing {
+                editing.shown = now;
+            }
+        }
+        let same = (arranging || was.height == geom.height) && was.dots == geom.dots && was.credit == geom.credit;
+        self.surfaces.start = Some((data, geom));
+        parts.filter(|_| same).map(super::widgets::joined)
+    }
+
+    /// The words of the Space picture's credit, when that is behind.
+    pub(super) fn space_credit(&self) -> Option<String> {
+        let t = self.strings();
+        self.space_behind().then(|| match &self.space_picture {
+            Some(p) if p.credit.is_empty() => fill(t.start_space_credit, &[&p.title]),
+            Some(p) => fill(t.start_space_credit_by, &[&p.title, &p.credit]),
+            None => t.start_space_loading.to_string(),
+        })
+    }
+
+    /// Reads the icons kept for the sites of `data`.
+    pub(super) fn seek_start_icons(&mut self, data: &StartData) {
+        let own = data.items.iter().flat_map(|item| match &item.view {
+            View::Tiles { entries, .. } | View::Rows { entries, .. } => entries.as_slice(),
+            View::Shortcut(Some(entry)) => std::slice::from_ref(entry),
+            _ => &[],
+        });
+        for entry in data.favorites.iter().chain(&data.frequent).chain(&data.reading).chain(&data.closed).chain(own) {
+            self.seek_icon(&entry.url);
+            for (url, _) in entry.folder.iter().flatten() {
+                self.seek_icon(url);
+            }
+        }
+    }
+
+    /// Draws the Start Page ahead while another page is in front and nothing moves, a few rows at
+    /// a time: shown, it only has to be copied. Nothing is asked of outside services for it.
+    pub(super) fn prepare_start(&mut self, window: &MakoAppWindow) {
+        // A private window has none.
+        if self.private || self.surface() != Surface::Web || self.closing || window.is_minimized() || self.needs_animation() {
+            return;
+        }
+        if self.settings().new_tabs != NewPage::StartPage && self.start_shot.is_none() {
+            return;
+        }
+        if self.start_due {
+            let data = self.start_data();
+            self.seek_start_icons(&data);
+            let geom = self.start_geom(&data);
+            if self.keep_shot(&data, &geom, false).is_none() {
+                return;
+            }
+            self.start_due = false;
+        }
+        let Some(mut shot) = self.start_shot.take_if(|shot| !shot.is_whole()) else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        let (palette, strings) = (self.palette(), self.strings());
+        let mut painter = Painter {
+            scene: &mut self.scene,
+            picture: self.start_backdrop.as_ref().map(|b| &b.1.picture),
+            look: PageLook {
+                strings,
+                palette: &palette,
+                scale: self.scale,
+                icons: &self.site_icons,
+                pictures: self.live.pictures(),
+                cover: self.live.cover(),
+                credit: None,
+                glassy: self.start_backdrop.as_ref().is_some_and(|b| b.1.glassy),
+                inks: Some(&self.start_inks),
+            },
+            credit: 0.0,
+        };
+        while painter.draw_rows(&mut shot, ROWS_AT_ONCE) && began.elapsed() < AHEAD_FOR {}
+        let more = !shot.is_whole();
+        self.start_shot = Some(shot);
+        if more {
+            window.wake_handle().wake();
         }
     }
 
@@ -228,37 +527,21 @@ impl SonariApp {
         self.frames_since = std::time::Instant::now();
         self.monitor_stats = Some(stats);
         if self.surface() == Surface::Start {
-            self.damage.mark(super::Damage::Monitor);
+            self.mark_widgets();
         }
     }
+}
 
-    /// The Start Page's workspace as it is drawn now.
-    pub(super) fn start_work(&self) -> StartWork<'static> {
-        let t = self.strings();
-        let monitor = self.settings().start_monitor.then(|| {
-            let mark = t.decimal_mark.chars().next().unwrap_or('.');
-            let stats = self.monitor_stats.unwrap_or_default();
-            let known = self.monitor_stats.is_some();
-            let dash = || "\u{2014}".to_string();
-            let memory = if known { shell_core::sonari::downloads::format_size(stats.memory, mark) } else { dash() };
-            let processes = if known { stats.processes.to_string() } else { dash() };
-            let cpu = if known { format!("{:.1}%", stats.cpu).replace('.', &mark.to_string()) } else { dash() };
-            let frames = if known { fill(t.monitor_per_second, &[&self.frame_rate.round()]) } else { dash() };
-            MonitorView {
-                title: t.monitor_title,
-                cells: [(t.monitor_memory, memory), (t.monitor_processes, processes), (t.monitor_cpu, cpu), (t.monitor_frames, frames)],
+impl SourceKey {
+    /// Whether it is where `behind` says its picture comes from.
+    fn is_of(&self, behind: &Background) -> bool {
+        self.background == Some(behind.from)
+            && self.colors == behind.colors
+            && match behind.from {
+                StartBackground::Picture => self.path == behind.path,
+                // Out of focus, it is made from a small one.
+                StartBackground::Wallpaper => (self.stamp == 0) == (behind.blur >= SOFT),
+                _ => true,
             }
-        });
-        let credit = (self.settings().start_background == StartBackground::Space).then(|| match &self.space_picture {
-            Some(p) if p.credit.is_empty() => fill(t.start_space_credit, &[&p.title]),
-            Some(p) => fill(t.start_space_credit_by, &[&p.title, &p.credit]),
-            None => t.start_space_loading.to_string(),
-        });
-        StartWork {
-            customize: t.start_customize,
-            add_shortcut: t.start_add_shortcut,
-            monitor,
-            credit,
-        }
     }
 }

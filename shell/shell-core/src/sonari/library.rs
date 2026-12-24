@@ -3,15 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{BLANK_URL, display_address};
+pub use super::favorites::{Bookmark, FolderLine, MOST_DEPTH, Place, Removed, TOP};
 use super::settings::HistoryKept;
-
-/// A saved page.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Bookmark {
-    pub title: String,
-    pub url: String,
-}
 
 /// A page kept to read later.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,13 +103,14 @@ pub fn is_remembered(url: &str) -> bool {
         && !lower.starts_with("javascript:")
 }
 
-/// The same page, whatever its trailing slash or fragment.
+/// What two addresses of the same page share, whatever their trailing slash or fragment.
+pub(super) fn page_key(url: &str) -> String {
+    let url = url.split('#').next().unwrap_or(url);
+    url.trim_end_matches('/').to_ascii_lowercase()
+}
+
 fn same_page(a: &str, b: &str) -> bool {
-    let key = |url: &str| {
-        let url = url.split('#').next().unwrap_or(url);
-        url.trim_end_matches('/').to_ascii_lowercase()
-    };
-    key(a) == key(b)
+    page_key(a) == page_key(b)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -134,7 +128,9 @@ pub struct Library {
 
 impl Library {
     pub fn from_json(raw: &str) -> Option<Self> {
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+        let mut library: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        library.tidy_favorites();
+        Some(library)
     }
 
     pub fn to_json(&self) -> Option<String> {
@@ -188,39 +184,6 @@ impl Library {
         self.history.truncate(MOST_VISITS);
     }
 
-    pub fn is_favorite(&self, url: &str) -> bool {
-        self.favorites.iter().any(|b| same_page(&b.url, url))
-    }
-
-    /// Adds `url` to Favorites, or takes it out when it is there. Returns whether it is now one.
-    pub fn toggle_favorite(&mut self, url: &str, title: &str) -> bool {
-        if !is_remembered(url) {
-            return false;
-        }
-        if let Some(at) = self.favorites.iter().position(|b| same_page(&b.url, url)) {
-            self.favorites.remove(at);
-            false
-        } else {
-            self.favorites.push(Bookmark {
-                title: title.trim().to_string(),
-                url: url.to_string(),
-            });
-            true
-        }
-    }
-
-    pub fn remove_favorite(&mut self, index: usize) -> Option<Bookmark> {
-        (index < self.favorites.len()).then(|| self.favorites.remove(index))
-    }
-
-    /// Puts favorite `from` at `to`.
-    pub fn move_favorite(&mut self, from: usize, to: usize) {
-        if from < self.favorites.len() && to < self.favorites.len() && from != to {
-            let item = self.favorites.remove(from);
-            self.favorites.insert(to, item);
-        }
-    }
-
     pub fn in_reading_list(&self, url: &str) -> bool {
         self.reading_list.iter().any(|r| same_page(&r.url, url))
     }
@@ -251,10 +214,8 @@ impl Library {
         }
     }
 
-    pub fn remove_from_reading_list(&mut self, index: usize) {
-        if index < self.reading_list.len() {
-            self.reading_list.remove(index);
-        }
+    pub fn remove_from_reading_list(&mut self, url: &str) {
+        self.reading_list.retain(|r| !same_page(&r.url, url));
     }
 
     /// Notes a visit to `url` at `now` (seconds since 1970).
@@ -385,10 +346,11 @@ impl Library {
     /// Visited).
     pub fn frequently_visited(&self, most: usize) -> Vec<&Visit> {
         let mut seen: Vec<String> = Vec::new();
+        let favorites = self.favorite_keys();
         let mut visits: Vec<&Visit> = self
             .history
             .iter()
-            .filter(|v| v.count >= 2 && !self.is_favorite(&v.url))
+            .filter(|v| v.count >= 2 && !favorites.contains(&page_key(&v.url)))
             .collect();
         visits.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
         visits
@@ -455,7 +417,8 @@ mod tests {
         assert!(!lib.toggle_favorite("sonari:start", ""));
         lib.toggle_favorite("https://a.com", "A");
         lib.toggle_favorite("https://b.com", "B");
-        lib.move_favorite(1, 0);
+        let b = lib.favorites[1].id;
+        assert!(lib.move_favorite(b, Place { folder: TOP, at: 0 }));
         assert_eq!(lib.favorites[0].title, "B");
     }
 
@@ -506,7 +469,7 @@ mod tests {
         assert!(!lib.add_to_reading_list("https://a.com/post/", "Post", 6));
         lib.mark_read("https://a.com/post");
         assert!(lib.reading_list[0].read);
-        lib.remove_from_reading_list(0);
+        lib.remove_from_reading_list("https://a.com/post");
         assert!(lib.reading_list.is_empty());
     }
 
