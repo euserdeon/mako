@@ -652,9 +652,10 @@ impl Launch {
     }
 
     /// Waits for the Sonari this one takes over from: the two cannot have the same folders at once.
-    pub(super) fn wait(&self) {
+    /// Whether there was one.
+    pub(super) fn wait(&self) -> bool {
         let Some(process) = self.after else {
-            return;
+            return false;
         };
         // SAFETY: Only waits for a process to end; one that has already is not found.
         unsafe {
@@ -663,6 +664,7 @@ impl Launch {
                 let _ = CloseHandle(process);
             }
         }
+        true
     }
 
     /// The windows to open again, when it was started for that.

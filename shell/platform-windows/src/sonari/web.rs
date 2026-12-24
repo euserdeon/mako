@@ -58,6 +58,7 @@ pub(super) use self::files::Again;
 use super::cloak::CloakWatch;
 use super::cursor::{self, CursorAsk, Said};
 use super::dialog::{Answer, Ask, AskKind};
+use super::engine_wait::Refusals;
 use super::block_lists;
 use super::guard::{self, Blocked, Guard, Heard, Instead, MAY_BE_A_FILE, Ready, Upset, Wanted};
 use super::page_looks::{self, Born, Given, Giver, Shared};
@@ -1506,6 +1507,10 @@ pub(super) struct Web {
     /// Whether the engine is asked to run extensions: not when another window of the same profile
     /// already started without them (the engine wants one set of options for a profile).
     extensions_on: bool,
+    /// The times in a row that the engine refused, when it is asked again, and for which pages.
+    refusals: Refusals,
+    ask_at: Option<Instant>,
+    refused: std::collections::HashSet<u64>,
     /// The page floating over the others (an extension's popup), and where it is.
     overlay: Option<Bounds>,
     /// The popup's address, the address of the page it is about, whether it has been told which
@@ -1709,6 +1714,9 @@ impl Web {
             profile,
             profiles_gone: Vec::new(),
             extensions_on: true,
+            refusals: Refusals::default(),
+            ask_at: None,
+            refused: std::collections::HashSet::new(),
             extension_queue: Vec::new(),
             site_queue: Vec::new(),
             copying: Rc::default(),
@@ -2594,7 +2602,12 @@ impl Web {
 
     fn begin(&mut self, id: u64, start: Start) {
         if self.failed {
-            return;
+            // There was no engine. Whoever asks again wants to know whether there is one now.
+            self.extensions_on = true;
+            self.failed = self.create_environment().is_err();
+            if self.failed {
+                return;
+            }
         }
         let asked = self.environment.is_some();
         self.waiting.insert(id, start);
@@ -2667,10 +2680,70 @@ impl Web {
                 None => unsafe { environment.CreateCoreWebView2Controller(parent, &handler) },
             }
         };
-        if asked.is_err() {
-            self.waiting.remove(&id);
+        if asked.is_err()
+            && let Some(start) = self.waiting.remove(&id)
+            && !self.is_asked_again(id, start)
+        {
             self.push(Note::Failed { id });
         }
+    }
+
+    /// Page `id` was refused: whether it is asked for again. An engine on its way out does that,
+    /// the one of the Sonari before this one or one that just ended.
+    fn is_asked_again(&mut self, id: u64, start: Start) -> bool {
+        // The page that opened a pop-up is not there to be asked again.
+        if matches!(start, Start::Popup(_)) || !self.ask_later() {
+            return false;
+        }
+        self.waiting.insert(id, start);
+        self.refused.insert(id);
+        if self.pages.is_empty() {
+            self.environment = None;
+            // The new one is told anew where files go, and what is kept out.
+            self.profiled = false;
+            self.common.engines.borrow_mut().remove(&self.private);
+        }
+        true
+    }
+
+    /// What the engine refused is asked for again in a while. False once that was done enough.
+    fn ask_later(&mut self) -> bool {
+        if self.ask_at.is_some() {
+            return true;
+        }
+        let Some(after) = self.refusals.another() else {
+            return false;
+        };
+        self.ask_at = Some(Instant::now() + after);
+        self.wake_in(after + Duration::from_millis(5));
+        true
+    }
+
+    /// Asks again for what the engine refused, when it is time.
+    fn ask_again(&mut self) {
+        if self.ask_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.ask_at = None;
+        if self.environment.is_none() {
+            // Every page that waits is asked for once it is there.
+            if self.create_environment().is_err() {
+                self.give_up();
+            }
+            return;
+        }
+        for id in std::mem::take(&mut self.refused) {
+            if self.waiting.contains_key(&id) {
+                self.create_page(id);
+            }
+        }
+    }
+
+    /// There is no engine to show pages with.
+    fn give_up(&mut self) {
+        self.failed = true;
+        self.waiting.clear();
+        self.push(Note::Engine(false));
     }
 
     /// The options of a page of this window's: private, or of a profile besides the engine's own.
@@ -2770,6 +2843,7 @@ impl Web {
         self.start_chosen();
         self.start_offered();
         self.run_guard(None);
+        self.ask_again();
         let mut out = Vec::new();
         self.take_own_news(&mut out);
         if let Ok(mut previews) = self.previews.lock() {
@@ -2801,9 +2875,11 @@ impl Web {
                 continue;
             }
             match note {
+                // Refused: the engine of the Sonari before this one still ends, with other options.
+                Note::EnvironmentMade(None) if self.extensions_on && self.ask_later() => {}
                 Note::EnvironmentMade(None) if self.extensions_on => {
-                    // Refused: a window of an older Sonari holds this profile without extensions.
-                    // Join it, without them, rather than not start.
+                    // It does not end: a window of an older Sonari holds this profile without
+                    // extensions. Join it, without them, rather than not start.
                     self.extensions_on = false;
                     if self.create_environment().is_err() {
                         self.failed = true;
@@ -2818,6 +2894,7 @@ impl Web {
                     }
                     self.environment = environment;
                     self.failed = !ok;
+                    self.refused.clear();
                     self.run_profiles_gone();
                     if ok {
                         let ids: Vec<u64> = self.waiting.keys().copied().collect();
@@ -2837,7 +2914,13 @@ impl Web {
                     let start = self.waiting.remove(&id);
                     match (controller, start) {
                         (Some(controller), Some(start)) => {
-                            if self.adopt(id, controller, composition, start).is_err() {
+                            let again = match &start {
+                                Start::Url(url) => Some(Start::Url(url.clone())),
+                                _ => None,
+                            };
+                            if self.adopt(id, controller, composition, start).is_ok() {
+                                self.refusals.end();
+                            } else if !again.is_some_and(|start| self.is_asked_again(id, start)) {
                                 out.push(Note::Failed { id });
                             }
                         }
@@ -2846,7 +2929,11 @@ impl Web {
                             // SAFETY: Releases a page nobody shows.
                             let _ = unsafe { controller.Close() };
                         }
-                        (None, _) => out.push(Note::Failed { id }),
+                        (None, start) => {
+                            if !start.is_some_and(|start| self.is_asked_again(id, start)) {
+                                out.push(Note::Failed { id });
+                            }
+                        }
                     }
                 }
                 Note::Cursor => {
@@ -4066,6 +4153,8 @@ impl Web {
             Self::release(page);
         }
         self.waiting.clear();
+        self.refused.clear();
+        self.ask_at = None;
         self.held.clear();
         self.lean.borrow_mut().clear();
         self.front = None;

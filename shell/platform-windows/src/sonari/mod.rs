@@ -31,6 +31,7 @@ mod cursor;
 mod desk;
 pub(crate) mod dialog;
 mod dialogs;
+mod engine_wait;
 mod errors;
 mod extensions;
 #[cfg(test)]

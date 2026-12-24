@@ -327,7 +327,9 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     // Before any window: the first that is touched may already try the glass.
     answers_probe();
     let launch = Launch::read(args);
-    launch.wait();
+    if launch.wait() {
+        super::engine_wait::for_end(&web::data_folder());
+    }
     let args = launch.args.as_slice();
     // The folders are what two Sonaris cannot both have.
     let name = format!("{}|{}", super::default_sonari_prefs_path().display(), web::data_folder().display());
