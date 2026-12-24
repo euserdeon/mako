@@ -197,15 +197,6 @@ impl SwitcherSpring {
         (self.value - self.target).abs() < 0.003 && self.velocity.abs() < 0.02
     }
 
-    /// Brings it to within 1 of its target, `within` seconds to `1/e`. Returns the share of its
-    /// pull that is left for a step: from further away it is pulled no harder than from there.
-    fn catch_up(&mut self, dt: f32, within: f32) -> f32 {
-        let to_go = self.target - self.value;
-        let past = (to_go.abs() - 1.0).max(0.0);
-        self.value += past.copysign(to_go) * (1.0 - (-dt / within).exp());
-        (self.target - self.value).abs().max(1.0).recip()
-    }
-
     fn step(&mut self, dt: f32, stiffness: f32, damping: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -254,11 +245,14 @@ const DROP_TAIL_DAMPING: f32 = 39.6;
 /// the last of the way is a step like any other, and lands like one.
 const SWEEP_EASE: f32 = 0.16;
 const SWEEP_HOLD: f32 = 0.05;
-/// The mouse goes over several apps in the time Tab goes to one, so the drop does not sweep after
-/// it: its ends are brought to within an app of the pointer's in this long (seconds, to `1/e`),
-/// and go the rest of the way as a step of Tab does. Its back takes longer, so it still draws out.
-const LEAD_CATCH_UP: f32 = 0.003;
-const TAIL_CATCH_UP: f32 = 0.009;
+/// `Tab` pressed again within this long (seconds) of the last time is one of a run of them.
+const RUN_OF_TABS: f32 = 0.25;
+/// In a run the drop does not travel: it is on the app each `Tab` comes to in the very next frame,
+/// its front and its back this far short of it (in apps), and only lands there. Were it to go all
+/// the way each time, or round the end over every icon, it would be over some other app for most of
+/// a quick run, and the switcher look stuck.
+const RUN_LEAD_SHORT: f32 = 0.0;
+const RUN_TAIL_SHORT: f32 = 0.3;
 /// The most its back trails its front, in apps: one piece of liquid, never a thread over the row.
 const DROP_DRAW: f32 = 1.3;
 
@@ -288,8 +282,8 @@ pub struct WindowSwitcherState {
     /// The selection's drop, its front and its back, in slot-index units (`0.0..entries.len()-1`).
     drop_lead: SwitcherSpring,
     drop_tail: SwitcherSpring,
-    /// The mouse chose the app, not a key: the drop keeps up with it (`LEAD_CATCH_UP`).
-    by_pointer: bool,
+    /// How much longer another `Tab` would be one of a run (`RUN_OF_TABS`).
+    run_left: f32,
     /// Smooth horizontal scroll offset in slot-index units when apps overflow the visible strip.
     scroll_slot: SwitcherSpring,
     /// Number of visible slots in the horizontal strip (set by layout for scroll clamping).
@@ -318,7 +312,7 @@ impl WindowSwitcherState {
             wide_lag: 0.0,
             drop_lead: SwitcherSpring::settled(0.0),
             drop_tail: SwitcherSpring::settled(0.0),
-            by_pointer: false,
+            run_left: 0.0,
             scroll_slot: SwitcherSpring::settled(0.0),
             visible_slots: 9,
             caption: String::new(),
@@ -387,24 +381,15 @@ impl WindowSwitcherState {
     }
 
     fn step_drop(&mut self, dt: f32) {
-        if self.by_pointer {
-            let pull = self.drop_lead.catch_up(dt, LEAD_CATCH_UP);
-            self.drop_lead
-                .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING);
-            let pull = self.drop_tail.catch_up(dt, TAIL_CATCH_UP);
-            self.drop_tail
-                .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING);
-        } else {
-            let to_go = (self.drop_lead.target - self.drop_lead.value).abs();
-            let past = (to_go - 1.0).max(0.0);
-            let pace = (1.0 + SWEEP_EASE * past).recip();
-            let pull = pace * pace;
-            let hold = pace * (1.0 + SWEEP_HOLD * past).min(1.25);
-            self.drop_lead
-                .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING * hold);
-            self.drop_tail
-                .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING * hold);
-        }
+        let to_go = (self.drop_lead.target - self.drop_lead.value).abs();
+        let past = (to_go - 1.0).max(0.0);
+        let pace = (1.0 + SWEEP_EASE * past).recip();
+        let pull = pace * pace;
+        let hold = pace * (1.0 + SWEEP_HOLD * past).min(1.25);
+        self.drop_lead
+            .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING * hold);
+        self.drop_tail
+            .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING * hold);
         // Drawn out as far as it goes, its back comes along with its front.
         let drawn = self.drop_lead.value - self.drop_tail.value;
         if drawn.abs() > DROP_DRAW {
@@ -481,6 +466,8 @@ impl WindowSwitcherState {
         self.update_scroll_target();
         self.scroll_slot.snap(self.scroll_slot.target);
 
+        // The `Tab` that opens it is the first of the run.
+        self.run_left = RUN_OF_TABS;
         let was_hidden = self.phase == SwitcherPhase::Hidden;
         self.phase = SwitcherPhase::Opening;
         if was_hidden {
@@ -503,10 +490,28 @@ impl WindowSwitcherState {
         }
         let len = self.entries.len() as i32;
         let next = (self.selected as i32 + delta).rem_euclid(len) as usize;
+        let round_the_end = (next as i32 - self.selected as i32).abs() > 1;
         self.selected = next;
-        self.by_pointer = false;
         self.drop_to(next);
         self.update_scroll_target();
+        if self.run_left > 0.0 {
+            self.drop_lands(if round_the_end { 0.0 } else { delta.signum() as f32 });
+        }
+        self.run_left = RUN_OF_TABS;
+    }
+
+    /// Has the drop on the app it was just sent to, about to land there from the side it came from
+    /// (`way`: the direction, 0 for none), and the row scrolled so far that the app is in it.
+    fn drop_lands(&mut self, way: f32) {
+        for (end, short) in
+            [(&mut self.drop_lead, RUN_LEAD_SHORT), (&mut self.drop_tail, RUN_TAIL_SHORT)]
+        {
+            end.value = end.target - short * way;
+            end.velocity = 0.0;
+        }
+        let scroll = &mut self.scroll_slot;
+        scroll.value = scroll.target - (scroll.target - scroll.value).clamp(-0.5, 0.5) * way.abs();
+        scroll.velocity = 0.0;
     }
 
     /// Moves selection directly to `idx`, the app the pointer is over: the drop keeps up with it.
@@ -514,10 +519,14 @@ impl WindowSwitcherState {
         if !self.is_interactive() || idx >= self.entries.len() {
             return;
         }
+        let way = (idx as f32 - self.selected as f32).clamp(-1.0, 1.0);
         self.selected = idx;
-        self.by_pointer = true;
         self.drop_to(idx);
         self.update_scroll_target();
+        if way != 0.0 {
+            // The hand is there already: going after it, the drop would be under some other app.
+            self.drop_lands(way);
+        }
     }
 
     /// Removes the currently selected app (after pressing `Q` to quit/close it) while keeping the
@@ -636,7 +645,11 @@ impl WindowSwitcherState {
                     || !self.scroll_slot.is_settled()
             }
             SwitcherPhase::Active => {
-                !self.drop_settled() || !self.scroll_slot.is_settled() || !self.caption_settled()
+                // Until a run of `Tab`s is over too, as nothing else tells the time here.
+                !self.drop_settled()
+                    || !self.scroll_slot.is_settled()
+                    || !self.caption_settled()
+                    || self.run_left > 0.0
             }
         }
     }
@@ -650,6 +663,7 @@ impl WindowSwitcherState {
         if self.phase == SwitcherPhase::Hidden {
             return false;
         }
+        self.run_left = 0.0;
         let prev_phase = self.phase;
         let prev_morph = self.morph.value;
         let prev_drop = self.drop_slots();
@@ -714,6 +728,7 @@ impl WindowSwitcherState {
             }
         }
         self.step_drop(dt);
+        self.run_left = (self.run_left - dt).max(0.0);
         self.scroll_slot.step(dt, SCROLL_STIFFNESS, SCROLL_DAMPING);
 
         match self.phase {
@@ -912,6 +927,70 @@ mod tests {
         assert_eq!(chosen.app_id, expected_second);
         assert_eq!(quick.phase(), SwitcherPhase::Hidden);
         assert!(!quick.is_animating());
+    }
+
+    /// `Alt` held and `Tab` pressed again and again, or held too: the drop is on the chosen app in
+    /// each frame, round the end as well. It went after it instead, over some other app for more
+    /// than half of a quick run and up to five of six apps away.
+    #[test]
+    fn in_a_run_of_tabs_the_drop_is_always_on_the_chosen_app() {
+        for count in [2usize, 4, 6, 9, 14] {
+            for frames_apart in [4, 7, 11, 14, 19, 26] {
+                for delta in [1, -1] {
+                    let windows: Vec<_> = (0..count)
+                        .map(|i| mk_win(i as u64 + 1, &format!("app{i}"), i == 0, false))
+                        .collect();
+                    let mut sw = WindowSwitcherState::new();
+                    assert!(sw.open(MruWindowOrder::new().sync_and_build(&windows, 999), delta < 0));
+                    for tab in 0..3 * count {
+                        for frame in 0..frames_apart {
+                            sw.step(FRAME);
+                            let (lead, tail) = sw.drop_slots();
+                            let (middle, chosen) = ((lead + tail) * 0.5, sw.selected_index() as f32);
+                            assert!(
+                                (middle - chosen).abs() < if tab == 0 { 0.5 } else { 0.16 },
+                                "{count} apps, {frames_apart} frames apart, tab {tab}, frame {frame}: \
+                                 {middle} for {chosen}"
+                            );
+                            let shown = sw.scroll_slot()..=sw.scroll_slot() + 8.0;
+                            assert!(shown.contains(&(chosen - 0.51)) || shown.contains(&(chosen + 0.51)));
+                        }
+                        sw.step_selection(delta);
+                    }
+                    while sw.is_animating() {
+                        sw.step(FRAME);
+                    }
+                    assert_eq!(sw.drop_slots(), (sw.selected_index() as f32, sw.selected_index() as f32));
+                    // By itself again, it travels as ever.
+                    let from = sw.drop_slots().0;
+                    sw.step_selection(delta);
+                    sw.step(FRAME);
+                    assert!((sw.drop_slots().0 - from).abs() < 0.5);
+                }
+            }
+        }
+    }
+
+    /// The mouse going to and fro over the apps, at any speed: the drop is under it in each frame.
+    #[test]
+    fn the_drop_is_always_under_the_mouse() {
+        let windows: Vec<_> =
+            (0..6).map(|i| mk_win(i + 1, &format!("app{i}"), i == 0, false)).collect();
+        for frames_an_app in [1.0_f32, 3.6, 6.0, 10.0, 24.0, 40.0] {
+            let mut sw = WindowSwitcherState::new();
+            assert!(sw.open(MruWindowOrder::new().sync_and_build(&windows, 999), false));
+            for frame in 0..400 {
+                let along = (frame as f32 / frames_an_app) % 10.0;
+                let over = if along < 5.0 { along } else { 10.0 - along }.round() as usize;
+                if over != sw.selected_index() {
+                    sw.select_index(over);
+                }
+                sw.step(FRAME);
+                let (lead, tail) = sw.drop_slots();
+                let off = (lead + tail) * 0.5 - over as f32;
+                assert!(off.abs() < 0.16 || frame < 40, "{frames_an_app}, frame {frame}: {off} off");
+            }
+        }
     }
 
     #[test]

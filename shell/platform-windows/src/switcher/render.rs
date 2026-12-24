@@ -720,7 +720,8 @@ mod tests {
                 ends + (d.lead[0] - d.tail[0]).abs() * between * 2.0
             };
             let rest_area = area(&rest);
-            state.select_index(4);
+            // By a key: under the mouse it does not travel.
+            state.step_selection(3);
             let mut drawn_out = false;
             while state.is_animating() {
                 state.step(1.0 / 120.0);
