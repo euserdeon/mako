@@ -12,6 +12,7 @@ pub mod audio_ring;
 pub mod audio_sink;
 pub mod backend;
 pub mod shader;
+pub mod smtc;
 pub mod subtitles;
 pub mod thumbnail_worker;
 pub mod ui;
@@ -25,6 +26,7 @@ pub use audio_ring::{
 pub use audio_sink::WasapiAudioSink;
 pub use backend::{DecodedVideoFrame, EmbeddedSubtitleMessage, FfmpegMediaBackend, WakeCallback};
 pub use shader::VideoShaderParams;
+pub use smtc::{MediaSmtcPublisher, SmtcCommand, SmtcMetadata, SmtcNavCaps, SmtcPlaybackState};
 pub use subtitles::{
     ActiveSubtitleMode, SubtitleCompositor, SubtitleEngine, SubtitlePaintKey, SubtitleRenderContent,
 };

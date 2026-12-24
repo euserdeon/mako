@@ -57,7 +57,8 @@ use crate::finder_window::{
 };
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::media::{
-    DecodedVideoFrame, FfmpegMediaBackend, SubtitleEngine, ThumbnailWorker, VideoPresenter,
+    DecodedVideoFrame, FfmpegMediaBackend, MediaSmtcPublisher, SmtcCommand, SmtcMetadata,
+    SmtcNavCaps, SmtcPlaybackState, SubtitleEngine, ThumbnailWorker, VideoPresenter,
     WasapiAudioSink,
 };
 use crate::settings::{default_dock_config_path, dock_config_path};
@@ -310,6 +311,7 @@ struct MediaApp {
     subtitles: SubtitleEngine,
     thumb_worker: ThumbnailWorker,
     menu_capture: Option<MenuCapture>,
+    smtc: Option<MediaSmtcPublisher>,
     sleep_guard: DisplaySleepGuard,
     wake_handle: AppWakeHandle,
 
@@ -363,6 +365,7 @@ struct MediaApp {
 
     // Async channels
     ipc_rx: Receiver<MediaMessage>,
+    smtc_rx: Option<Receiver<SmtcCommand>>,
     picker_tx: Sender<PickerResult>,
     picker_rx: Receiver<PickerResult>,
 }
@@ -384,6 +387,10 @@ impl MediaApp {
         let tokens = ThemeTokens::from_appearance(&appearance, os_dark);
         let wake_handle = window.wake_handle();
         let menu_capture = window.ensure_dcomp_ctx().as_deref().map(start_menu_capture);
+        let (smtc, smtc_rx) = match MediaSmtcPublisher::new(window.hwnd(), wake_handle) {
+            Some((publisher, rx)) => (Some(publisher), Some(rx)),
+            None => (None, None),
+        };
 
         let mut presenter = VideoPresenter::new(width.max(1), height.max(1), false).ok();
         let d3d11_device = presenter.as_ref().map(|p| p.device().clone());
@@ -441,6 +448,7 @@ impl MediaApp {
             subtitles: SubtitleEngine::new(),
             thumb_worker,
             menu_capture,
+            smtc,
             sleep_guard: DisplaySleepGuard::new(),
             wake_handle,
             session,
@@ -486,6 +494,7 @@ impl MediaApp {
             present_failures: 0,
             closing: false,
             ipc_rx,
+            smtc_rx,
             picker_tx,
             picker_rx,
         }
@@ -829,6 +838,36 @@ impl MediaApp {
             }
         }
 
+        // 2b. System Media Transport Controls (media keys, Dynamic Island, Control Center).
+        let mut smtc_cmds = Vec::new();
+        if let Some(rx) = &self.smtc_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                smtc_cmds.push(cmd);
+            }
+        }
+        for cmd in smtc_cmds {
+            match cmd {
+                SmtcCommand::Play => self.dispatch_command(TransportCommand::Play),
+                SmtcCommand::Pause => self.dispatch_command(TransportCommand::Pause),
+                SmtcCommand::Stop => self.dispatch_command(TransportCommand::Stop),
+                SmtcCommand::Next => self.play_next_item(),
+                SmtcCommand::Previous => self.play_previous_item(),
+                SmtcCommand::FastForward => {
+                    self.dispatch_command(TransportCommand::Seek(SeekTarget::RelativeUs(
+                        10_000_000,
+                    )));
+                }
+                SmtcCommand::Rewind => {
+                    self.dispatch_command(TransportCommand::Seek(SeekTarget::RelativeUs(
+                        -10_000_000,
+                    )));
+                }
+                SmtcCommand::SeekUs(pos_us) => {
+                    self.dispatch_command(TransportCommand::Seek(SeekTarget::AbsoluteUs(pos_us)));
+                }
+            }
+        }
+
         // 3. Embedded subtitle messages from FFmpeg demuxer.
         let cur_gen = self.session.seek_generation();
         let mut sub_msgs = Vec::new();
@@ -950,6 +989,7 @@ impl MediaApp {
                     self.clock.set_paused(false, now_us);
                 }
                 self.update_window_title(window);
+                self.sync_smtc(true);
                 self.dirty = true;
             }
             BackendEvent::SeekCompleted {
@@ -959,6 +999,7 @@ impl MediaApp {
                 if self.session.on_seek_settled(generation, position_us) {
                     self.clock.reset_for_seek(position_us, now_us);
                     self.present_pending_video_frames(true);
+                    self.sync_smtc(true);
                     self.dirty = true;
                 }
             }
@@ -1098,6 +1139,56 @@ impl MediaApp {
     fn update_window_title(&self, window: &MakoAppWindow) {
         let title = self.display_title();
         window.set_title(&title);
+    }
+
+    fn sync_smtc(&mut self, force_timeline: bool) {
+        if self.smtc.is_none() {
+            return;
+        }
+        let state = match self.session.state() {
+            PlaybackState::Idle => SmtcPlaybackState::Closed,
+            PlaybackState::Playing | PlaybackState::Buffering { .. } => SmtcPlaybackState::Playing,
+            PlaybackState::Paused | PlaybackState::Loading { .. } => SmtcPlaybackState::Paused,
+            PlaybackState::Ended => SmtcPlaybackState::Stopped,
+            PlaybackState::Error(_) => {
+                if self.session.state().has_loaded_media() {
+                    SmtcPlaybackState::Stopped
+                } else {
+                    SmtcPlaybackState::Closed
+                }
+            }
+        };
+        let nav = SmtcNavCaps {
+            can_next: self.playlist.len() > 1,
+            can_prev: self.playlist.len() > 1
+                || self.session.position_us() > PREVIOUS_RESTART_THRESHOLD_US,
+        };
+        let title = self.display_title();
+        let artist = self.metadata.artist.clone().unwrap_or_default();
+        let album = self.metadata.album.clone().unwrap_or_default();
+        let has_video = self.metadata.has_video;
+        let pos_us = self.session.position_us();
+        let dur_us = self.session.duration_us().unwrap_or(0);
+
+        if let Some(smtc) = self.smtc.as_mut() {
+            if state == SmtcPlaybackState::Closed {
+                smtc.clear();
+            } else {
+                smtc.sync_state(state, nav);
+                smtc.sync_metadata(&SmtcMetadata {
+                    title,
+                    artist,
+                    album,
+                    has_video,
+                });
+                smtc.sync_timeline(
+                    pos_us,
+                    dur_us,
+                    state == SmtcPlaybackState::Playing,
+                    force_timeline,
+                );
+            }
+        }
     }
 
     fn display_title(&self) -> String {
@@ -2038,6 +2129,9 @@ impl MediaApp {
         self.backend.close();
         self.audio_sink.shutdown();
         self.thumb_worker.close();
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.clear();
+        }
         if let Some(p) = self.presenter.as_mut() {
             p.detach_from_window();
         }
@@ -2399,6 +2493,7 @@ impl AppWindowHandler for MediaApp {
             | AppWindowEvent::SmokeTimeout => {}
         }
 
+        self.sync_smtc(false);
         self.update_animation_targets(window);
         if self.dirty {
             self.paint(window);
