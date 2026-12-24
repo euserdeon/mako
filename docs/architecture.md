@@ -26,11 +26,13 @@ flowchart TB
         FU["finder-ui\nController, layout, hit-test, scroll"]
         FR["finder-render\nCPU Finder renderer & icon LRU"]
         NC["notes-core\nNoteDoc, editor, math, markdown, drawing"]
+        MC["media-core\nPlayback, clock, subtitles, prefs"]
 
         PL["platform-linux\nWayland stub & portable FS"]
         SB["shell-bin (mako-shell.exe)"]
         FB["finder-bin (mako-finder.exe)"]
         NB["notes-bin (mako-notes.exe)"]
+        MB["media-bin (mako-media.exe)"]
     end
 
     subgraph FFI["Isolated Win32 FFI"]
@@ -107,6 +109,8 @@ flowchart TB
 | `shell/space-bin` | `#![forbid(unsafe_code)]` | `mako-space.exe` single-instance native Mako Space application. |
 | `shell/notes-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Notes (`NoteDoc`, rich blocks, undo/redo, `#tags`, `>>` links, Smart Folders, grouping, Markdown codec, Math Notes, vector drawing). |
 | `shell/notes-bin` | `#![forbid(unsafe_code)]` | `mako-notes.exe` single-instance native Mako Notes application (SQLite WAL + FTS5, SHA-256 attachments, 9-tool Markup, WaveIn/WaveOut audio, CNG BCrypt Locked Notes, `\\.\pipe\mako-notes-<user>`). |
+| `shell/media-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Media (`PlaybackSession`, `MasterClock`, `FrameScheduler`, `Playlist`, `MediaPreferences`, `ScrubPreviewState`, SRT/WebVTT/ASS subtitle parsers, color/HDR descriptors). |
+| `shell/media-bin` | `#![forbid(unsafe_code)]` | `mako-media.exe` single-instance native Mako Media player (`D3D11VA` zero-copy video + HLSL HDR tone mapping, WASAPI + WSOLA/Rubato audio, WinRT SMTC, `\\.\pipe\mako-media-<user>`). |
 | `shell/sonari-bin` | `#![forbid(unsafe_code)]` | `mako-sonari.exe` entry point for Sonari, Mako's WebView2 web browser. |
 | `shell/ctl-bin` | `#![forbid(unsafe_code)]` | `mako-ctl.exe`: turns what is typed into a command of the closed list in `shell_ipc::control`, and prints the answer as JSON. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
@@ -132,13 +136,23 @@ flowchart TB
   - Dedicated background threads handle directory enumeration / file operations (`mako-finder-fs`), Win32 Shell icon extraction (`mako-finder-icons`), image/PDF thumbnail decoding, and Quick Look previews without blocking the UI thread.
   - See [docs/perf.md](perf.md) for phase-level latency instrumentation.
 
+### Mako Media (`mako-media.exe`)
+
+- **Hardware-Accelerated Video Surface (`SwapChainLayer` + `video_present.hlsl`):**
+  - Renders decoded video on a DXGI flip-model swapchain attached below Mako's translucent Liquid Glass UI overlay (`WDA_NONE`, zero DWM injection).
+  - Supports zero-copy `D3D11VA` hardware surfaces (NV12/P010) and software YUV upload, BT.601/BT.709/BT.2020 matrices, and PQ/HLG HDR-to-SDR tone mapping, with automatic per-stream software fallback.
+- **Audio & OS Ecosystem:**
+  - Lock-free SPSC ring buffer feeding an event-driven WASAPI output sink with live default-device hot-swap (`DefaultRenderDeviceWatch`), drift resampling (`rubato`), and pitch-preserving playback speed (`wsola`).
+  - Publishes live Now Playing state, metadata, and timeline over WinRT SMTC (`ISystemMediaTransportControlsInterop`) so Windows Lock Screen, media keys, Mako Dynamic Island, Control Center, and Menu Bar stay in sync bidirectionally.
+  - Registers per-user (`HKCU`) Windows *Open With* and *Default Apps* capabilities from *Settings → Default Apps* without requiring administrator privileges.
+
 ## Dock ↔ Finder IPC (`shell-ipc`)
 
 `mako-shell.exe` and `mako-finder.exe` run as independent processes and communicate over per-user Windows named pipes using newline-delimited JSON:
 
 - **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
 - **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`, heard only from programs in Mako's own folder ([NOTES.md](../NOTES.md) has what guards it)
-- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
+- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,media,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
 - **Control pipe:** `\\.\pipe\mako-control-<sanitized_user>-<session>`, for `mako-ctl` only, and only while *Settings → General → Let tools control Mako* is on. The server is `platform-windows/src/control/`; [NOTES.md](../NOTES.md) has what guards it.
 
 | Direction | Message Type | Purpose |
