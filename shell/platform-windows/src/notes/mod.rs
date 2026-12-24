@@ -4071,9 +4071,10 @@ impl NotesApp {
                                 }
                                 _ => String::new(),
                             };
-                            let mut chars: Vec<char> = cur.chars().collect();
-                            if chars.pop().is_some() {
-                                let next: String = chars.into_iter().collect();
+                            let total = cur.chars().count();
+                            if total > 0 {
+                                let keep = shell_core::prev_cluster_char_offset(&cur, total);
+                                let next: String = cur.chars().take(keep).collect();
                                 self.editor.table_set_cell(bi, r, c, &next);
                                 self.schedule_autosave();
                             }
@@ -4164,43 +4165,11 @@ impl NotesApp {
                     self.damage = Damage::FULL;
                 }
                 vk::LEFT => {
-                    let pos = self.editor.selection.cursor;
-                    let next = if pos.char_offset > 0 {
-                        notes_core::DocPos::new(pos.block_idx, pos.char_offset - 1)
-                    } else if pos.block_idx > 0 {
-                        let prev = pos.block_idx - 1;
-                        notes_core::DocPos::new(prev, self.editor.doc.blocks[prev].text_char_len())
-                    } else {
-                        pos
-                    };
-                    self.editor.selection = if mods.shift {
-                        DocSelection {
-                            anchor: self.editor.selection.anchor,
-                            cursor: next,
-                        }
-                    } else {
-                        DocSelection::collapsed(next)
-                    };
+                    self.editor.move_cursor_left(mods.shift);
                     self.damage = Damage::FULL;
                 }
                 vk::RIGHT => {
-                    let pos = self.editor.selection.cursor;
-                    let len = self.editor.doc.blocks[pos.block_idx].text_char_len();
-                    let next = if pos.char_offset < len {
-                        notes_core::DocPos::new(pos.block_idx, pos.char_offset + 1)
-                    } else if pos.block_idx + 1 < self.editor.doc.blocks.len() {
-                        notes_core::DocPos::new(pos.block_idx + 1, 0)
-                    } else {
-                        pos
-                    };
-                    self.editor.selection = if mods.shift {
-                        DocSelection {
-                            anchor: self.editor.selection.anchor,
-                            cursor: next,
-                        }
-                    } else {
-                        DocSelection::collapsed(next)
-                    };
+                    self.editor.move_cursor_right(mods.shift);
                     self.damage = Damage::FULL;
                 }
                 _ => {}

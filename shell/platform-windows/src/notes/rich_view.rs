@@ -13,7 +13,7 @@ use notes_core::{
     HighlightColor, LinkTarget, MathLineResult, MathMode, NoteDoc, NoteId, ParagraphKind, Span,
     Stroke, StrokeId, TextAlign, TextStyle, detect_urls, extract_tags,
 };
-use shell_core::IconBitmap;
+use shell_core::{IconBitmap, next_cluster_char_offset, text_clusters};
 
 /// A single styled fragment placed on a wrapped visual line.
 #[derive(Debug, Clone)]
@@ -502,10 +502,12 @@ pub(super) fn hit_test_pos(layout: &DocLayout, text: &mut TextEngine, x: f32, y:
             let offsets = text.measure_char_offsets(&run.text, run.face, line.font_px);
             let rel = x - run.x;
             let mut best = 0usize;
-            for i in 0..offsets.len().saturating_sub(1) {
-                let mid = (offsets[i] + offsets[i + 1]) * 0.5;
+            for cluster in text_clusters(&run.text) {
+                let x0 = offsets.get(cluster.char_start).copied().unwrap_or(0.0);
+                let x1 = offsets.get(cluster.char_end).copied().unwrap_or(run.width);
+                let mid = (x0 + x1) * 0.5;
                 if rel >= mid {
-                    best = i + 1;
+                    best = cluster.char_end;
                 } else {
                     break;
                 }
@@ -1505,7 +1507,8 @@ fn wrap_styled_spans(
                     while j < offsets.len() && offsets[j] - base <= wrap_w {
                         j += 1;
                     }
-                    let take_end = (j - 1).max(i + 1);
+                    let min_end = next_cluster_char_offset(&chunk, i).max(i + 1);
+                    let take_end = (j - 1).max(min_end);
                     let piece: String = chars[word_start + i..word_start + take_end].iter().collect();
                     let pw = offsets[take_end] - base;
                     cur_runs.push(VisualRun {
