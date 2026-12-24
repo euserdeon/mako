@@ -1380,6 +1380,7 @@ dependencies = [
  "finder-ui",
  "mako-chrome",
  "mako-ui",
+ "media-core",
  "notes-core",
  "rusqlite",
  "serde_json",

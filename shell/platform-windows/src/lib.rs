@@ -107,6 +107,8 @@ pub mod launcher;
 #[cfg(windows)]
 pub mod live_backdrop;
 #[cfg(windows)]
+pub mod media;
+#[cfg(windows)]
 pub mod menu_bar_controller;
 #[cfg(windows)]
 pub mod menu_bar_icons;

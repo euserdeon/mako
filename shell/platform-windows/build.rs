@@ -48,6 +48,11 @@ const SHADERS: &[(&str, &str, &[Entry])] = &[
         "src/wallpaper_composite.hlsl",
         &[("composite_vs", "vs_4_0"), ("composite_ps", "ps_4_0")],
     ),
+    (
+        "video_present.hlsl",
+        "src/media/video_present.hlsl",
+        &[("video_vs", "vs_4_0"), ("video_ps", "ps_4_0")],
+    ),
 ];
 
 fn main() {
