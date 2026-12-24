@@ -846,3 +846,121 @@ fn upload_texture_2d(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_presenter_presents_yuv_nv12_hw_pool_and_resizes_offscreen() {
+        let Ok(mut presenter) = VideoPresenter::new(640, 360, true) else {
+            // Headless environment without hardware D3D11 adapter.
+            return;
+        };
+        assert_eq!(presenter.output_size(), (640, 360));
+        assert!(presenter.waitable_handle().is_some());
+
+        // 16:9 video in 640x480 container -> letterboxed cleanly to 640x360 at y=60.
+        presenter.resize(640, 480).expect("resize swapchain");
+        assert_eq!(presenter.output_size(), (640, 480));
+        presenter.configure(1920, 1080, ColorDescriptor::hdr10_pq());
+        let vp = presenter.active_viewport();
+        assert!((vp.width - 640.0).abs() < 0.1);
+        assert!((vp.height - 360.0).abs() < 0.1);
+        assert!((vp.y - 60.0).abs() < 0.1);
+
+        // Forced 4:3 in 640x480 fills the container with zero bars.
+        presenter.set_aspect_mode(AspectRatioMode::Ratio4x3);
+        let vp43 = presenter.active_viewport();
+        assert!((vp43.width - 640.0).abs() < 0.1);
+        assert!((vp43.height - 480.0).abs() < 0.1);
+        presenter.set_aspect_mode(AspectRatioMode::Auto);
+
+        // Present synthetic software YUV420P frame (128x72).
+        let y_plane = vec![128u8; 128 * 72];
+        let u_plane = vec![128u8; 64 * 36];
+        let v_plane = vec![128u8; 64 * 36];
+        presenter
+            .present_frame(
+                &VideoFrameSurface::SoftwarePlanes {
+                    plane0: &y_plane,
+                    stride0: 128,
+                    plane1: Some(&u_plane),
+                    stride1: 64,
+                    plane2: Some(&v_plane),
+                    stride2: 64,
+                    width: 128,
+                    height: 72,
+                    format: PixelFormat::Yuv420p,
+                },
+                ColorDescriptor::sdr_bt709(),
+                0,
+            )
+            .expect("present YUV420P frame");
+
+        // Present synthetic software NV12 frame (128x72).
+        let uv_plane = vec![128u8; 128 * 36];
+        presenter
+            .present_frame(
+                &VideoFrameSurface::SoftwarePlanes {
+                    plane0: &y_plane,
+                    stride0: 128,
+                    plane1: Some(&uv_plane),
+                    stride1: 128,
+                    plane2: None,
+                    stride2: 0,
+                    width: 128,
+                    height: 72,
+                    format: PixelFormat::Nv12,
+                },
+                ColorDescriptor::sdr_bt709(),
+                0,
+            )
+            .expect("present NV12 software frame");
+
+        // Present a multi-slice macroblock-padded NV12 hardware texture (simulating a D3D11VA DPB
+        // pool: 128x80 backing surface for 128x72 active video, ArraySize = 2, slice 1).
+        let hw_desc = D3D11_TEXTURE2D_DESC {
+            Width: 128,
+            Height: 80,
+            MipLevels: 1,
+            ArraySize: 2,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut hw_tex = None;
+        // SAFETY: Creates a hardware NV12 texture array on the presenter's own device.
+        let created = unsafe {
+            presenter
+                .device()
+                .CreateTexture2D(&hw_desc, None, Some(&mut hw_tex))
+        };
+        if created.is_ok()
+            && let Some(texture) = hw_tex
+        {
+            presenter
+                .present_frame(
+                    &VideoFrameSurface::HardwareTexture {
+                        texture: &texture,
+                        array_slice: 1,
+                        width: 128,
+                        height: 72,
+                        format: PixelFormat::Nv12,
+                    },
+                    ColorDescriptor::sdr_bt709(),
+                    0,
+                )
+                .expect("present D3D11VA texture-array slice");
+        }
+
+        // Clear to black cleanly on idle.
+        presenter.clear();
+        assert_eq!(presenter.active_viewport().width, 640.0);
+    }
+}

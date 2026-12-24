@@ -195,3 +195,107 @@ pub fn compile_video_pixel_shader() -> Result<ID3DBlob> {
         s!("ps_4_0"),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use media_core::HdrMetadata;
+
+    use super::*;
+    use crate::dock_glass::blob_bytes;
+
+    #[test]
+    fn hlsl_video_shaders_compile_to_non_empty_dxbc() {
+        let vs = compile_video_vertex_shader().expect("video_vs compiles");
+        let ps = compile_video_pixel_shader().expect("video_ps compiles");
+        assert!(blob_bytes(&vs).len() > 32);
+        assert!(blob_bytes(&ps).len() > 32);
+    }
+
+    #[test]
+    fn color_params_select_bt601_bt709_bt2020_and_hdr_tone_mapping() {
+        // SDR BT.709 NV12: passthrough, no tone mapping.
+        let sdr = VideoShaderParams::from_frame(
+            PixelFormat::Nv12,
+            ColorDescriptor::sdr_bt709(),
+            1920,
+            1080,
+            1920,
+            1080,
+        );
+        assert_eq!(sdr.input_mode, INPUT_MODE_SEMI_PLANAR);
+        assert_eq!(sdr.tone_map_mode, TONE_MAP_NONE);
+        assert!((sdr.sample_scale - 1.0).abs() < 1e-6);
+        assert!((sdr.matrix_row0[2] - 1.5748).abs() < 1e-3);
+        assert!((sdr.matrix_row2[1] - 1.8556).abs() < 1e-3);
+
+        // HDR10 PQ P010 with MaxCLL 4000 nits.
+        let mut hdr10 = ColorDescriptor::hdr10_pq();
+        hdr10.hdr_metadata = Some(HdrMetadata {
+            max_cll_nits: Some(4_000),
+            max_fall_nits: Some(400),
+            mastering_max_luminance_nits: Some(4_000),
+        });
+        let pq = VideoShaderParams::from_frame(PixelFormat::P010, hdr10, 3840, 2160, 3840, 2176);
+        assert_eq!(pq.input_mode, INPUT_MODE_SEMI_PLANAR);
+        assert_eq!(pq.tone_map_mode, TONE_MAP_PQ_TO_SDR);
+        assert!((pq.sample_scale - (65_535.0 / 65_472.0)).abs() < 1e-6);
+        assert_eq!(pq.peak_nits, 4_000.0);
+        assert!((pq.matrix_row0[2] - 1.4746).abs() < 1e-3);
+        assert!((pq.matrix_row2[1] - 1.8814).abs() < 1e-3);
+
+        // HDR HLG software 10-bit planar preserves full 10-bit precision via LSB scale factor.
+        let hlg = VideoShaderParams::from_frame(
+            PixelFormat::Yuv420p10,
+            ColorDescriptor::hdr_hlg(),
+            1920,
+            1080,
+            1920,
+            1080,
+        );
+        assert_eq!(hlg.input_mode, INPUT_MODE_PLANAR_3);
+        assert_eq!(hlg.tone_map_mode, TONE_MAP_HLG_TO_SDR);
+        assert!((hlg.sample_scale - (65_535.0 / 1_023.0)).abs() < 1e-4);
+
+        // Unspecified SD resolves to BT.601 with SDR passthrough.
+        let sd = VideoShaderParams::from_frame(
+            PixelFormat::Yuv420p,
+            ColorDescriptor::default(),
+            720,
+            480,
+            720,
+            480,
+        );
+        assert_eq!(sd.tone_map_mode, TONE_MAP_NONE);
+        assert!((sd.matrix_row0[2] - 1.402).abs() < 1e-3);
+        assert!((sd.matrix_row2[1] - 1.772).abs() < 1e-3);
+    }
+
+    #[test]
+    fn limited_and_full_range_map_black_and_white_accurately() {
+        let lim8 = yuv_range_params(8, ColorRange::Limited);
+        assert!(((16.0 / 255.0 - lim8[0]) * lim8[1]).abs() < 1e-6);
+        assert!((((235.0 / 255.0 - lim8[0]) * lim8[1]) - 1.0).abs() < 1e-6);
+
+        let lim10 = yuv_range_params(10, ColorRange::Limited);
+        assert!(((64.0 / 1_023.0 - lim10[0]) * lim10[1]).abs() < 1e-6);
+        assert!((((940.0 / 1_023.0 - lim10[0]) * lim10[1]) - 1.0).abs() < 1e-6);
+
+        let full8 = yuv_range_params(8, ColorRange::Full);
+        assert_eq!(full8[0], 0.0);
+        assert_eq!(full8[1], 1.0);
+    }
+
+    #[test]
+    fn cropped_uv_bounds_strips_d3d11va_macroblock_padding() {
+        let padded = cropped_uv_bounds(1920, 1080, 1920, 1088);
+        assert_eq!(padded[0], 0.0);
+        assert_eq!(padded[1], 0.0);
+        assert_eq!(padded[2], 1.0);
+        assert!((padded[3] - (1080.0 / 1088.0)).abs() < 1e-6);
+
+        assert_eq!(
+            cropped_uv_bounds(1920, 1080, 1920, 1080),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+    }
+}
