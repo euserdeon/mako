@@ -6,6 +6,7 @@
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
 use shell_core::{GlassParameter, IslandModule, ScreenCorner, fuzzy_score};
 
+use super::clips_card::ClipsControl;
 use super::defaults_page::DefaultsControl;
 use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
@@ -695,6 +696,30 @@ const INDEX: &[IndexedItem] = &[
             |t| t.defaults_activity_section,
             |t| t.defaults_activity_system_hint,
         ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Clips(ClipsControl::WinV)),
+        title: |t| t.defaults_clips_key,
+        extras: &[|t| t.defaults, |t| t.defaults_clips_section, |t| t.defaults_clips_key_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Popup(Popup::ClipsKeep)),
+        title: |t| t.defaults_clips_keep,
+        extras: &[|t| t.defaults, |t| t.defaults_clips_section],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Clips(ClipsControl::AcrossRestarts)),
+        title: |t| t.defaults_clips_restart,
+        extras: &[|t| t.defaults, |t| t.defaults_clips_section, |t| t.defaults_clips_restart_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Clips(ClipsControl::Clear)),
+        title: |t| t.defaults_clips_clear,
+        extras: &[|t| t.defaults, |t| t.defaults_clips_section, |t| t.defaults_clips_clear_hint],
     },
     IndexedItem {
         page: Page::Defaults,

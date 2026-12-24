@@ -90,6 +90,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
 | `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
 | `defaults` | `object` | see below | Which Windows apps and shortcuts Mako takes the place of (*Settings → Default Apps*). |
+| `clipboard` | `object` | see below | The clipboard history of `Win+V` (*Settings → Default Apps → Clipboard*). |
 | `launcher_key` | `bool` | `true` | A tap of the Windows key opens Mako's launcher out of the Dock in place of Start (`Ctrl+Esc` still opens Start). |
 | `launcher` | `object` | see below | What the launcher shows (*Settings → Launcher*). |
 | `island` | `object` | see below | The island at the top of the display (*Settings → Dynamic Island*). |
@@ -106,6 +107,14 @@ The `defaults` object:
 | `activity_ctrl_shift_esc` | `bool` | `false` | `Ctrl+Shift+Esc` opens Mako's Activity Monitor. |
 | `emoji_win_dot` | `bool` | `true` | `Win+.` opens Mako's emojis. Windows' own stay at `Win+;`. |
 | `emoji_noto` | `bool` | `true` | The emojis are Google's 3D ones, once they are downloaded. |
+
+The `clipboard` object:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `win_v` | `bool` | `true` | `Win+V` opens Mako's clipboard history. Off, the key is Windows' again and Mako keeps nothing. |
+| `keep` | `string` | `week` | For how long a copy is kept: `half_hour`, `eight_hours`, `day`, `week` or `month`. What is pinned stays. |
+| `across_restarts` | `bool` | `true` | The history outlives a restart, in encrypted files. Off, it is only in memory. |
 
 The `launcher` object:
 
@@ -201,6 +210,10 @@ Stores macOS-style color tags assigned to files and folders (current schema vers
 ### `%APPDATA%\MakoShell\emoji.json`
 
 What the emoji picker remembers: the last emojis used (`recent`, up to 30) and the skin tone last chosen for each (`tones`). Google's 3D ones, when downloaded, are one file in `%LOCALAPPDATA%\MakoShell\emoji\`.
+
+### `%LOCALAPPDATA%\MakoShell\clipboard\`
+
+What was copied, for `Win+V`: one list and the files of each copy, all encrypted by Windows (DPAPI) for this account, 256 MB at most. What a password manager marks as secret is never in it. The folder is emptied when `win_v` or `across_restarts` is turned off.
 
 ### `%APPDATA%\MakoShell\desktop.json`
 

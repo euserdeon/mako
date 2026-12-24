@@ -2,6 +2,7 @@
 //! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
+mod clips_card;
 mod defaults_page;
 mod desktop_page;
 mod island_page;
@@ -64,6 +65,7 @@ use crate::dpi::pointer_monitor_metrics;
 use crate::elevation::open_as_user;
 use crate::system_ui_language;
 
+use self::clips_card::ClipsControl;
 use self::defaults_page::{DefaultsControl, EmojiPack};
 use self::island_page::IslandControl;
 use self::layout::{
@@ -1212,6 +1214,10 @@ impl SettingsApp {
             self.switch.begin(control, on);
         }
         match control {
+            Control::Clips(ClipsControl::Clear) => {
+                self.clear_clips();
+                return;
+            }
             Control::RestoreCustomIcons => {
                 if self.view.custom_icons.is_empty() {
                     return;
@@ -1503,6 +1509,7 @@ impl SettingsApp {
             Control::Defaults(DefaultsControl::RestoreWindows) => {
                 self.change(|appearance| {
                     appearance.defaults = appearance.defaults.windows_defaults();
+                    appearance.clipboard.win_v = false;
                 });
                 if self.os_side_effects {
                     let tx = self.defaults_tx.clone();
@@ -1656,6 +1663,7 @@ impl SettingsApp {
             Control::Defaults(control) => {
                 control.toggle_runtime(&mut appearance.defaults);
             }
+            Control::Clips(control) => control.activate(&mut appearance.clipboard),
             Control::Island(control) => control.activate(&mut appearance.island),
             Control::Mission(control) => control.activate(&mut appearance.mission_control),
             Control::Windows(control) => control.activate(&mut appearance.windows),
@@ -1692,6 +1700,25 @@ impl SettingsApp {
     }
 
     /// Opens another pane from the sidebar, from its top; the one on show joins history.
+    /// Empties the clipboard history, but for what is pinned.
+    fn clear_clips(&mut self) {
+        let rules = self.view.appearance.clipboard;
+        if !rules.win_v {
+            return;
+        }
+        self.view.clips_cleared = true;
+        self.mark_pane();
+        if self.os_side_effects {
+            let _ = thread::Builder::new().name("mako-settings-clips".into()).spawn(move || {
+                // The Dock has it; without one there is only what is in the file.
+                let message = FinderMessage::ClearClipboard;
+                if send_finder_message(&default_dock_pipe_name(), &message).is_err() {
+                    crate::clipboard::clear_on_disk(rules);
+                }
+            });
+        }
+    }
+
     fn navigate(&mut self, page: Page) {
         if self.page == page {
             return;
@@ -1716,6 +1743,7 @@ impl SettingsApp {
         if page == Page::Defaults {
             self.refresh_emoji_pack();
         }
+        self.view.clips_cleared = false;
         self.page = page;
         self.drag = None;
         self.pressed = None;
@@ -3275,6 +3303,30 @@ mod tests {
                 Page::Defaults,
             ),
             (
+                "defaults-clips-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                640.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-clips-off-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                640.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-clips-list-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                640.0,
+                false,
+                Page::Defaults,
+            ),
+            (
                 "defaults-emoji-missing-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
@@ -3359,6 +3411,7 @@ mod tests {
             }
             if page == Page::Defaults {
                 appearance.defaults.finder_win_e = true;
+                appearance.clipboard.win_v = !name.starts_with("defaults-clips-off");
                 appearance.defaults.activity_ctrl_shift_esc = true;
             }
             appearance.island.enabled = !name.starts_with("island-off");
@@ -3428,6 +3481,7 @@ mod tests {
                     Page::DesktopDock => Popup::DockHide,
                     Page::Launcher if name.starts_with("launcher-style") => Popup::LauncherStyle,
                     Page::Launcher => Popup::LauncherTab(1),
+                    Page::Defaults => Popup::ClipsKeep,
                     _ => Popup::Language,
                 };
                 let row = layout.popup(id).unwrap();
@@ -4630,6 +4684,10 @@ mod tests {
             Control::GeneralReplaceTaskbar,
             Control::ToggleLauncherKey,
             Control::ToggleWindowSwitcher,
+            Control::Clips(ClipsControl::WinV),
+            Control::Popup(Popup::ClipsKeep),
+            Control::Clips(ClipsControl::AcrossRestarts),
+            Control::Clips(ClipsControl::Clear),
             Control::Defaults(DefaultsControl::EmojiKey),
             Control::Defaults(DefaultsControl::EmojiPack),
             Control::Defaults(DefaultsControl::EmojiNoto),
@@ -4663,6 +4721,27 @@ mod tests {
         assert!(app.view.general.activity_system_default);
         run_and_check(&mut app, "toggle OS default handlers");
         assert!(!app.needs_frame(false), "OS toggles settled to 0% idle");
+
+        // The clipboard: emptying it says so, and off there is nothing to set.
+        app.activate(Control::Clips(ClipsControl::Clear));
+        assert!(app.view.clips_cleared);
+        run_and_check(&mut app, "empty the clipboard history");
+        app.activate(Control::Clips(ClipsControl::Keep(shell_core::ClipKeep::Day)));
+        assert_eq!(app.view.appearance.clipboard.keep, shell_core::ClipKeep::Day);
+        run_and_check(&mut app, "keep it for a day");
+        app.view.clips_cleared = false;
+        app.activate(Control::Clips(ClipsControl::WinV));
+        run_and_check(&mut app, "toggle Win+V");
+        app.activate(Control::Clips(ClipsControl::Clear));
+        app.activate(Control::Clips(ClipsControl::AcrossRestarts));
+        assert!(!app.view.clips_cleared, "a dimmed button does nothing");
+        assert!(app.view.appearance.clipboard.across_restarts);
+        let keep = app.layout.popup(Popup::ClipsKeep).unwrap();
+        assert!(keep.dimmed(&app.view.appearance));
+        run_and_check(&mut app, "press what is dimmed");
+        assert!(!app.needs_frame(false), "the clipboard's rows settled to 0% idle");
+        app.activate(Control::Clips(ClipsControl::WinV));
+        run_and_check(&mut app, "toggle Win+V back");
 
         // Google's emojis: nothing to choose until they are here, then the switch comes on.
         let (pack, noto) = (
@@ -4704,6 +4783,7 @@ mod tests {
             app.view.appearance.defaults,
             DefaultsPreferences { emoji_noto: false, ..DefaultsPreferences::default() }.windows_defaults()
         );
+        assert!(!app.view.appearance.clipboard.win_v, "Win+V is Windows' again");
         assert!(!app.view.general.finder_system_default);
         assert!(!app.view.general.activity_system_default);
         run_and_check(&mut app, "restore Windows defaults");

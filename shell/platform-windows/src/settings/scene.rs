@@ -86,6 +86,8 @@ pub(super) struct View {
     pub user_profile: UserProfileView,
     /// The names of the apps given an icon of their own in the Dock (`custom_icons`).
     pub custom_icons: Vec<String>,
+    /// The clipboard history was emptied here, since the page was opened.
+    pub clips_cleared: bool,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
     /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
@@ -1510,6 +1512,10 @@ impl Scene {
                 }
             }
             Some(DynamicSubtitle::EmojiPack) => &emoji_says,
+            Some(DynamicSubtitle::ClipsCleared) if view.clips_cleared => {
+                self.strings.defaults_clips_cleared
+            }
+            Some(DynamicSubtitle::ClipsCleared) => row.subtitle,
             Some(DynamicSubtitle::Current) => {
                 if view.wallpaper.current_name.is_empty() {
                     self.strings.wallpaper_not_set
@@ -1563,8 +1569,12 @@ impl Scene {
                 _ => label,
             };
             let focused = view.focused && view.keyboard_focus == Some(control);
-            // Nothing to give back: the button is there, dimmed, and does nothing.
-            let dimmed = control == Control::RestoreCustomIcons && view.custom_icons.is_empty();
+            // Nothing to give back, or to empty: the button is there, dimmed, and does nothing.
+            let dimmed = match control {
+                Control::RestoreCustomIcons => view.custom_icons.is_empty(),
+                Control::Clips(_) => !view.appearance.clipboard.win_v,
+                _ => false,
+            };
             draw_glass_label_button(
                 canvas,
                 &mut self.text,
@@ -2190,6 +2200,7 @@ mod tests {
                         match row.choices[choice.min(row.choices.len() - 1)].0 {
                             Control::Language(v) => appearance.menu_bar.language = v,
                             Control::Desktop(v) => v.activate(&mut appearance.desktop),
+                            Control::Clips(v) => v.activate(&mut appearance.clipboard),
                             Control::Island(v) => v.activate(&mut appearance.island),
                             Control::Mission(v) => v.activate(&mut appearance.mission_control),
                             Control::Windows(v) => v.activate(&mut appearance.windows),

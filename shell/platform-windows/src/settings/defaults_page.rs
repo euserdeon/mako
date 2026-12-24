@@ -5,7 +5,8 @@ use shell_core::DefaultsPreferences;
 use shell_core::i18n::{SettingsStrings, fill};
 
 use super::desktop_page::DesktopControl;
-use super::layout::{CardKind, Control, DynamicSubtitle, GeneralState};
+use super::clips_card;
+use super::layout::{CardKind, Control, DynamicSubtitle, GeneralState, Popup};
 use crate::emoji::{PackState, pack};
 
 /// What there is on this PC of Google's emojis, as the pane shows it.
@@ -138,6 +139,11 @@ pub(super) enum Row {
         label: &'static str,
         subtitle: &'static str,
     },
+    List {
+        id: Popup,
+        label: &'static str,
+        choices: Vec<(Control, &'static str)>,
+    },
     Action {
         control: Control,
         label: &'static str,
@@ -149,7 +155,7 @@ pub(super) enum Row {
     },
 }
 
-pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 5] {
+pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 6] {
     let sw = |control, label, subtitle| Row::Switch {
         control,
         label,
@@ -231,6 +237,7 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 5] {
                 ),
             ],
         },
+        clips_card::part(t),
         Part {
             title: t.defaults_emoji_section,
             card: CardKind::DefaultsEmoji,

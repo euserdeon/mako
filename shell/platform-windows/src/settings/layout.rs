@@ -10,6 +10,7 @@ use shell_core::{
 use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
+use super::clips_card::ClipsControl;
 use super::defaults_page::{self, DefaultsControl, EmojiPack};
 use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
 use super::island_page::{self, IslandControl, IslandPopup, IslandSlider};
@@ -310,6 +311,8 @@ pub(super) enum Popup {
     Desktop(DesktopPopup),
     /// One of Settings → Island.
     Island(IslandPopup),
+    /// Default Apps → Clipboard: for how long a copy is kept.
+    ClipsKeep,
     /// Desktop & Dock → Mission Control's keys, or what a hot corner does.
     Mission(MissionPopup),
     /// Desktop & Dock → Windows: the size of new windows.
@@ -460,6 +463,8 @@ pub(super) enum Control {
     Desktop(DesktopControl),
     /// Settings → Default Apps.
     Defaults(DefaultsControl),
+    /// Default Apps → Clipboard.
+    Clips(ClipsControl),
     /// Settings → Island.
     Island(IslandControl),
     /// Desktop & Dock → Mission Control and Hot Corners.
@@ -565,6 +570,7 @@ impl Control {
             Self::Defaults(control) => {
                 return control.toggle_state(&appearance.defaults, general);
             }
+            Self::Clips(control) => return control.toggle_state(&appearance.clipboard),
             Self::Island(control) => return control.toggle_state(&appearance.island),
             Self::Mission(control) => return control.toggle_state(&appearance.mission_control),
             Self::Windows(control) => return control.toggle_state(&appearance.windows),
@@ -604,6 +610,7 @@ impl Control {
             Self::LauncherTab(at, tab) => appearance.launcher.tabs[usize::from(at)] == tab,
             Self::LauncherCard(at, card) => appearance.launcher.cards[usize::from(at)] == card,
             Self::Desktop(control) => control.is_chosen(&appearance.desktop),
+            Self::Clips(control) => control.is_chosen(&appearance.clipboard),
             Self::Island(control) => control.is_chosen(&appearance.island),
             Self::Mission(control) => control.is_chosen(&appearance.mission_control),
             Self::Windows(control) => control.is_chosen(&appearance.windows),
@@ -657,6 +664,7 @@ pub(super) enum CardKind {
     DefaultsFileManager,
     DefaultsActivity,
     DefaultsShell,
+    DefaultsClips,
     DefaultsEmoji,
     DefaultsRecovery,
     Island,
@@ -762,6 +770,8 @@ impl PopupRow {
                 }
                 Popup::Desktop(list) => !list.matters(&appearance.desktop),
                 Popup::Island(_) => !appearance.island.enabled,
+                // Nothing is kept while it is off.
+                Popup::ClipsKeep => !appearance.clipboard.win_v,
                 // The size of new windows only matters while they are centered.
                 Popup::Windows(_) => !appearance.windows.center_new,
                 _ => false,
@@ -793,6 +803,8 @@ pub(super) enum DynamicSubtitle {
     CustomIcons,
     /// How the download of Google's emojis goes; the row's button follows it too.
     EmojiPack,
+    /// That the clipboard history was just emptied.
+    ClipsCleared,
 }
 
 /// A row with a label, optional subtitle, and one or more push buttons aligned on its right.
@@ -2369,6 +2381,12 @@ impl Layout {
                                 enabled: true,
                             });
                             y += height;
+                        }
+                        defaults_page::Row::List { id, label, choices } => {
+                            let (row, bottom) =
+                                popup_row(id, label, &choices, inner_x, y, inner_w, true, divider);
+                            popups.push(row);
+                            y = bottom;
                         }
                         defaults_page::Row::Action {
                             control,
