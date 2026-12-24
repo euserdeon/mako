@@ -19,14 +19,15 @@ use crate::emoji::{
 };
 use crate::tracker::spawn_open_settings_page;
 
-mod blur;
-mod moves;
-mod place;
-mod scene;
+pub(super) mod blur;
+pub(super) mod moves;
+pub(super) mod scene;
 
 use blur::Blur;
 use moves::{Aims, Moves, Why, step_px};
-use place::{Arrow, Side, place, pointer_box};
+use super::place::{Arrow, place, pointer_box};
+use super::pour::{CLOSING, gone, pads, shrink};
+use super::query_field::{FieldPlaces, place_in_query};
 use scene::{BOTTOM, TOP};
 
 const WIDTH: f32 = 320.0;
@@ -34,10 +35,6 @@ const HEIGHT: f32 = 444.0;
 const RADIUS: f32 = 21.0;
 
 const FIELD: [f32; 4] = [10.0, 11.0, 300.5, 26.5];
-/// Where the query starts, and the middle of the button that clears it.
-const QUERY_X: f32 = 37.5;
-const CLEAR_X: f32 = 298.5;
-const CLEAR: [f32; 4] = [CLEAR_X - 10.0, 14.25, 20.0, 20.0];
 /// The cells can be picked from under the field to over the buttons.
 const CELLS: [f32; 2] = [43.0, 408.0];
 /// The last row goes no further up than this.
@@ -67,14 +64,8 @@ const TONE_X: [f32; 6] = [30.0, 98.5, 147.0, 195.0, 243.0, 291.0];
 /// How long an emoji is held for its tones, and the pointer rests for a name, in milliseconds.
 const HOLD_MS: u32 = 200;
 const REST_MS: u32 = 900;
-/// How long the card takes to go, and how small it is by then.
-const CLOSING: f32 = 0.25;
-const SMALLEST: f32 = 0.05;
 /// One line of the wheel.
 const WHEEL_LINE: f32 = 34.0;
-/// How far the window goes past the card: for its shadow, a name, and the arrow.
-const PAD: f32 = 32.0;
-const ARROW_PAD: f32 = 40.0;
 
 /// What a run of cells is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,18 +498,12 @@ impl<'a> EmojiPanel<'a> {
         self.rect(FIELD)
     }
 
-    fn field_text(&self) -> UiRect {
-        let field = self.field();
-        let end = if self.query.is_empty() {
-            FIELD[0] + FIELD[2] - 10.0
-        } else {
-            CLEAR_X - 10.0
-        };
-        UiRect::new(self.px(QUERY_X), field.y, self.px(end - QUERY_X), field.h)
+    fn field_places(&self) -> FieldPlaces {
+        FieldPlaces::of(self.field(), self.scale, self.query.is_empty())
     }
 
     fn clear(&self) -> Option<UiRect> {
-        (!self.query.is_empty()).then(|| self.rect(CLEAR))
+        (!self.query.is_empty()).then(|| self.field_places().clear)
     }
 
     fn buttons(&self) -> usize {
@@ -918,8 +903,7 @@ impl<'a> EmojiPanel<'a> {
 
     /// How far gone the card is, 0 to 1, once it is going.
     fn gone(&self) -> Option<f32> {
-        let gone = self.going? / CLOSING;
-        Some(mako_ui::motion::bezier(0.25, 0.1, 0.25, 1.0, gone))
+        self.going.map(gone)
     }
 
     fn has_skin(&self, i: usize) -> bool {
@@ -1038,11 +1022,7 @@ impl<'a> EmojiPanel<'a> {
 
     /// Where the place between two characters of the query nearest to `x` is.
     fn place_at(&self, x: f32) -> usize {
-        let at = x - self.field_text().x + self.query_slid();
-        let off = |i: usize| (self.query_xs[i] - at).abs();
-        (0..self.query_xs.len())
-            .min_by(|&a, &b| off(a).total_cmp(&off(b)))
-            .unwrap_or(0)
+        place_in_query(&self.query_xs, &self.query, self.field_places().room, self.scale, x)
     }
 
     /// Where one is, for the next time.
@@ -1124,12 +1104,7 @@ impl GlassPanelController for EmojiPanel<'_> {
     }
 
     fn window_pads(&self) -> Option<[i32; 4]> {
-        let side = self.origin.map(|(_, arrow)| arrow.side);
-        let pad = |of: Side| {
-            self.px(if side == Some(of) { ARROW_PAD } else { PAD })
-                .round() as i32
-        };
-        Some([Side::Left, Side::Top, Side::Right, Side::Bottom].map(pad))
+        Some(pads(self.origin.map(|(_, arrow)| arrow), self.scale))
     }
 
     fn is_popover(&self) -> bool {
@@ -1183,36 +1158,9 @@ impl GlassPanelController for EmojiPanel<'_> {
     }
 
     fn glass_shrink(&self) -> Option<Shrink> {
-        let to = self.tip();
-        let whole = Shrink {
-            to,
-            zoom: 1.0,
-            alpha: 1.0,
-            stretch: [1.0; 2],
-            drop: 0.0,
-        };
-        if let Some(gone) = self.gone() {
-            return Some(Shrink {
-                zoom: self.was * (1.0 - (1.0 - SMALLEST) * gone),
-                alpha: 1.0 - gone,
-                ..whole
-            });
-        }
-        // It pours out of the arrow, and widens as it does.
-        let ([long, wide], alpha) = self.moves.opened()?;
-        let zoom = long.min(wide);
-        let aside = matches!(
-            self.origin,
-            Some((_, Arrow { side: Side::Left | Side::Right, .. }))
-        );
-        let (across, down) = if aside { (long, wide) } else { (wide, long) };
-        Some(Shrink {
-            zoom,
-            alpha,
-            stretch: [across / zoom, down / zoom],
-            drop: (1.0 - wide).clamp(0.0, 1.0).powi(2),
-            ..whole
-        })
+        let arrow = self.origin.map(|(_, arrow)| arrow);
+        let going = self.gone().map(|gone| (gone, self.was));
+        shrink(self.tip(), arrow, self.moves.opened(), going)
     }
 
     fn wake_with(&mut self, wake: PanelWake) {
@@ -1641,4 +1589,4 @@ pub(crate) fn show_emoji_picker(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -2,11 +2,9 @@
 //! ripple from there, and what is chosen or pointed at gives way. All of it comes to rest, and
 //! nothing is drawn after.
 
+use super::super::pour::Opening;
 use super::*;
 
-/// How much later than its height the card's width grows, in seconds, and how small it begins.
-const LATER: f32 = 0.028;
-const FIRST: f32 = 0.08;
 /// How long an emoji that a search still finds takes to its new place.
 const GLIDES: f32 = 0.24;
 /// No cell is further than this from anywhere on the card, in points.
@@ -24,7 +22,7 @@ fn springy(t: f32) -> f32 {
 }
 
 /// A spring of pixels: the rest is less than what one sees.
-pub(super) fn step_px(spring: &mut Spring, dt: f32, stiffness: f32, damping: f32) {
+pub(in crate::glass_panels) fn step_px(spring: &mut Spring, dt: f32, stiffness: f32, damping: f32) {
     spring.step(dt, stiffness, damping);
     if (spring.value - spring.target).abs() < 0.3 && spring.velocity.abs() < 18.0 {
         *spring = Spring::at(spring.target);
@@ -37,19 +35,19 @@ fn rest(spring: &mut Spring) {
 
 /// The shade under what is chosen, which glides from one to the next.
 #[derive(Clone, Copy)]
-pub(super) struct Glide {
+pub(in crate::glass_panels) struct Glide {
     /// Its middle, and how large it is.
     at: [Spring; 4],
     there: Spring,
 }
 
 impl Glide {
-    const NONE: Self = Self {
+    pub(in crate::glass_panels) const NONE: Self = Self {
         at: [Spring::at(0.0); 4],
         there: Spring::at(0.0),
     };
 
-    fn aim(&mut self, to: Option<UiRect>, calm: bool) {
+    pub(in crate::glass_panels) fn aim(&mut self, to: Option<UiRect>, calm: bool) {
         self.there.target = if to.is_some() { 1.0 } else { 0.0 };
         if let Some(r) = to {
             let to = [r.cx(), r.cy(), r.w, r.h];
@@ -67,18 +65,18 @@ impl Glide {
     }
 
     /// Where it is, and how much of it there is.
-    pub(super) fn now(&self) -> Option<(UiRect, f32)> {
+    pub(in crate::glass_panels) fn now(&self) -> Option<(UiRect, f32)> {
         let there = self.there.value.clamp(0.0, 1.0);
         let [cx, cy, w, h] = self.at.map(|spring| spring.value);
         let (w, h) = (w * (0.6 + 0.4 * there), h * (0.6 + 0.4 * there));
         (there > 0.01).then(|| (UiRect::new(cx - w * 0.5, cy - h * 0.5, w, h), there))
     }
 
-    fn is_moving(&self) -> bool {
+    pub(in crate::glass_panels) fn is_moving(&self) -> bool {
         self.there.is_moving() || self.at.iter().any(Spring::is_moving)
     }
 
-    fn step(&mut self, dt: f32) {
+    pub(in crate::glass_panels) fn step(&mut self, dt: f32) {
         self.there.step(dt, 700.0, 1.0);
         for spring in &mut self.at {
             step_px(spring, dt, 620.0, 0.8);
@@ -133,8 +131,7 @@ pub(super) struct Come {
 pub(super) struct Moves {
     /// Everything is where it goes at once.
     pub(super) calm: bool,
-    /// The card's height and its width as it opens, and how long it has been.
-    opening: Option<([Spring; 2], f32)>,
+    opening: Option<Opening>,
     ripple: Option<Ripple>,
     /// Under the chosen cell, before any scrolling, and under the button of the group at the top.
     pub(super) pill: Glide,
@@ -192,11 +189,7 @@ impl Moves {
     /// The card pours out, and the emojis from `tip`.
     pub(super) fn open(&mut self, tip: (f32, f32)) {
         if !self.calm {
-            let grows = Spring {
-                target: 1.0,
-                ..Spring::at(0.0)
-            };
-            self.opening = Some(([grows; 2], 0.0));
+            self.opening = Some(Opening::now());
             self.ripple_from(tip, Why::Opened);
         }
     }
@@ -301,9 +294,7 @@ impl Moves {
 
     /// How large the card's height and width are as it opens, and how much of it there is.
     pub(super) fn opened(&self) -> Option<([f32; 2], f32)> {
-        let (springs, _) = self.opening?;
-        let grown = springs.map(|spring| FIRST + (1.0 - FIRST) * spring.value.max(0.0));
-        Some((grown, (springs[0].value * 2.4).clamp(0.0, 1.0)))
+        self.opening.as_ref().map(Opening::grown)
     }
 
     /// How much of what is at `x`, `y` points of the card has come out.
@@ -377,17 +368,8 @@ impl Moves {
 
     /// Goes on by `dt` seconds. What is drawn anew for it: with `Some`, only the cells it has.
     pub(super) fn step(&mut self, dt: f32) -> Step {
-        if let Some((springs, age)) = &mut self.opening {
-            *age += dt;
-            springs[0].step(dt, 340.0, 0.74);
-            if *age > LATER {
-                springs[1].step(dt, 340.0, 0.74);
-            }
-            // The glass takes what is on it along.
-            if springs.iter().all(|spring| !spring.is_moving()) {
-                self.opening = None;
-            }
-        }
+        // The glass takes what is on it along.
+        self.opening.take_if(|opening| !opening.step(dt));
         let mut step = Step::default();
         if let Some(ripple) = &mut self.ripple {
             ripple.age += dt;

@@ -353,6 +353,9 @@ mod dialogs;
 mod emoji;
 mod network;
 mod now_playing;
+mod place;
+mod pour;
+mod query_field;
 mod spotlight;
 mod tray;
 

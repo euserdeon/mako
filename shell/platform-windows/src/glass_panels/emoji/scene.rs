@@ -1,5 +1,7 @@
 //! What the picker looks like.
 
+use super::super::pour::PAD;
+use super::super::query_field::{FieldLooks, draw_query_field, measure_query};
 use super::moves::Come;
 use super::*;
 use crate::glass_menu::gpu::as_picture;
@@ -42,6 +44,48 @@ fn packed(px: [f32; 4]) -> u32 {
     let a = px[3].round().clamp(0.0, 255.0);
     let part = |i: usize| px[i].round().clamp(0.0, a) as u32;
     (a as u32) << 24 | part(2) << 16 | part(1) << 8 | part(0)
+}
+
+/// Blurs and fades what was drawn between two heights of a card (`zone`, in points; the card is
+/// `wide` pixels), as `veil` says for each: how much of it there is, and by how much it is
+/// blurred, in points. Under the field there is half of that. `pictures` says that it is no text;
+/// what was drawn as a picture stays one all the same.
+pub(in crate::glass_panels) fn melt(
+    c: &mut PanelCanvas<'_>,
+    blur: &mut Blur,
+    ([from, to], wide): ([f32; 2], f32),
+    field: UiRect,
+    veil: impl Fn(f32) -> (f32, f32),
+    pictures: bool,
+) {
+    let s = c.scale;
+    let across = |x: f32| (c.ox + x).round().clamp(0.0, c.w as f32) as usize;
+    let down = |y: f32| (c.oy + y * s).round().clamp(0.0, c.h as f32) as usize;
+    let area = [across(0.0), down(from), across(wide), down(to)];
+    let (oy, ox) = (c.oy, c.ox);
+    let at = |y: usize| veil((y as f32 + 0.5 - oy) / s);
+    let blurred = blur.of(c.buf, c.w, area, |y| at(y).1 * s);
+    for (row, y) in blurred.chunks_exact((area[2] - area[0]).max(1)).zip(area[1]..) {
+        let there = at(y).0;
+        for (px, x) in row.iter().zip(area[0]..) {
+            if px[3] <= 0.0 {
+                c.buf[y * c.w + x] = 0;
+                continue;
+            }
+            let (dx, dy) = (x as f32 + 0.5 - ox - field.cx(), y as f32 + 0.5 - oy - field.cy());
+            let under =
+                0.5 - sd_rounded_box(dx, dy, field.w * 0.5, field.h * 0.5, field.h * 0.5);
+            let there = there * (1.0 - 0.5 * under.clamp(0.0, 1.0));
+            let px = packed(px.map(|part| part * there));
+            let spot = &mut c.buf[y * c.w + x];
+            *spot = if pictures || is_picture(*spot) { as_picture(px) } else { px };
+        }
+    }
+}
+
+/// Whether `as_picture` marked it.
+fn is_picture(pixel: u32) -> bool {
+    pixel >> 24 != 0 && pixel & 0x0001_0101 == 0x0001_0001
 }
 
 /// The tones' capsule as it is drawn, still growing or not.
@@ -212,144 +256,24 @@ impl EmojiPanel<'_> {
 
     /// Blurs and fades the rows at both ends.
     fn draw_veil(&mut self, c: &mut PanelCanvas<'_>) {
-        let s = self.scale;
-        let field = self.field();
         // Letters stay letters.
         let pictures = !self.more || self.searching();
-        for [from, to] in [[0.0, TOP], BOTTOM] {
-            let across = |x: f32| (c.ox + x).round().clamp(0.0, c.w as f32) as usize;
-            let down = |y: f32| (c.oy + y * s).round().clamp(0.0, c.h as f32) as usize;
-            let area = [across(0.0), down(from), across(self.px(WIDTH)), down(to)];
-            let (oy, ox) = (c.oy, c.ox);
-            let at = |y: usize| veil((y as f32 + 0.5 - oy) / s);
-            let blurred = self.blur.of(c.buf, c.w, area, |y| at(y).1 * s);
-            for (row, y) in blurred
-                .chunks_exact((area[2] - area[0]).max(1))
-                .zip(area[1]..)
-            {
-                let there = at(y).0;
-                for (px, x) in row.iter().zip(area[0]..) {
-                    if px[3] <= 0.0 {
-                        c.buf[y * c.w + x] = 0;
-                        continue;
-                    }
-                    let (dx, dy) = (
-                        x as f32 + 0.5 - ox - field.cx(),
-                        y as f32 + 0.5 - oy - field.cy(),
-                    );
-                    let under =
-                        0.5 - sd_rounded_box(dx, dy, field.w * 0.5, field.h * 0.5, field.h * 0.5);
-                    let there = there * (1.0 - 0.5 * under.clamp(0.0, 1.0));
-                    let px = packed(px.map(|part| part * there));
-                    c.buf[y * c.w + x] = if pictures { as_picture(px) } else { px };
-                }
-            }
+        let (field, wide) = (self.field(), self.px(WIDTH));
+        for zone in [[0.0, TOP], BOTTOM] {
+            melt(c, &mut self.blur, (zone, wide), field, veil, pictures);
         }
-    }
-
-    fn measure_query(&mut self, c: &PanelCanvas<'_>) {
-        let text = self.query.text();
-        let ends = text.char_indices().map(|(i, _)| i).chain([text.len()]);
-        self.query_xs = ends
-            .map(|end| c.measure_text_w(&text[..end], FontRole::Regular))
-            .collect();
-    }
-
-    /// How far the query is slid left: one longer than its room shows its caret.
-    pub(super) fn query_slid(&self) -> f32 {
-        let caret = self
-            .query_xs
-            .get(self.query.cursor())
-            .copied()
-            .unwrap_or(0.0);
-        (caret + self.px(3.0) - self.field_text().w).max(0.0)
     }
 
     fn draw_field(&mut self, c: &mut PanelCanvas<'_>) {
-        self.measure_query(c);
-        let s = self.scale;
-        let field = self.field();
-        let grey = if c.dark {
-            (100, 100, 100)
-        } else {
-            (174, 174, 176)
+        self.query_xs = measure_query(c, self.query.text());
+        let looks = FieldLooks {
+            hint: ui_strings(self.lang).emoji_search,
+            ring: self.moves.ring.value,
+            cross: self.moves.cross.value,
+            has_caret: self.button.is_none(),
+            clear_is_pressed: self.pressed == Some(Spot::Clear),
         };
-        c.fill_rounded_rect(field, field.h * 0.5, grey, 0.26);
-        let there = self.moves.ring.value.clamp(0.0, 1.0);
-        if there > 0.01 {
-            // It closes in on the field.
-            let ring = field.inflate((2.0 + 5.0 * (1.0 - self.moves.ring.value)) * s);
-            c.stroke_rounded_rect(ring, ring.h * 0.5, 4.0 * s, c.accent_rgb(), 0.58 * there);
-        }
-        let ink = c.text_rgb();
-        draw_search_icon(
-            c.buf,
-            c.w,
-            c.h,
-            c.ox + 24.5 * s,
-            c.oy + 26.25 * s,
-            s * 0.95,
-            ink,
-            0.72,
-            0.0,
-        );
-        let room = self.field_text();
-        let slid = self.query_slid();
-        let at = |i: usize| self.query_xs.get(i).copied().unwrap_or(0.0) - slid;
-        let middle = 25.0 * s;
-        c.clipped(room.inflate(2.0 * s), |c| {
-            if self.query.is_empty() {
-                let hint = ui_strings(self.lang).emoji_search;
-                c.draw_text(
-                    hint,
-                    room,
-                    FontRole::Regular,
-                    TextAlign::Left,
-                    c.muted_rgb(),
-                    0.9,
-                );
-            }
-            if let Some((from, to)) = self.query.selection() {
-                let r = UiRect::new(
-                    room.x + at(from),
-                    middle - 8.0 * s,
-                    at(to) - at(from),
-                    16.0 * s,
-                );
-                c.fill_rounded_rect(r, 2.0 * s, c.accent_rgb(), 0.40);
-            }
-            let r = UiRect::new(room.x - slid, room.y, room.w + slid, room.h);
-            c.draw_text(
-                self.query.text(),
-                r,
-                FontRole::Regular,
-                TextAlign::Left,
-                ink,
-                0.98,
-            );
-            if self.button.is_none() {
-                let x = (room.x + at(self.query.cursor()) - 0.5 * s).round();
-                let r = UiRect::new(x, middle - 8.0 * s, 2.0 * s, 16.0 * s);
-                c.fill_rounded_rect(r, s, c.accent_rgb(), 1.0);
-            }
-        });
-        let there = self.moves.cross.value;
-        if there > 0.05 {
-            let r = self.rect(CLEAR);
-            let alpha = if self.pressed == Some(Spot::Clear) {
-                0.75
-            } else {
-                0.5
-            };
-            c.fill_circle(r.cx(), r.cy(), 7.0 * s * there, ink, alpha);
-            // The cross is cut out of it, as far as one color can.
-            let cross = if c.dark {
-                (40, 42, 42)
-            } else {
-                (240, 244, 244)
-            };
-            self.draw_symbol(c, (mako_ui::cupertino::XMARK, 9.0), (r.cx(), r.cy()), there, cross);
-        }
+        draw_query_field(c, &self.query, &self.query_xs, &self.field_places(), &looks);
     }
 
     /// One of the Cupertino icons, `size` points large and `zoom` times that.

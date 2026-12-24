@@ -3,7 +3,7 @@
 
 /// Its buffers are kept from one frame to the next.
 #[derive(Default)]
-pub(super) struct Blur {
+pub(in crate::glass_panels) struct Blur {
     pixels: Vec<[f32; 4]>,
     next: Vec<[f32; 4]>,
     sums: Vec<[f32; 4]>,
@@ -18,7 +18,7 @@ impl Blur {
     /// What `area` (left, top, right, bottom) of `buf`, `w` pixels wide, is with the row `y` of the
     /// buffer blurred by `sigma(y)` pixels: premultiplied blue, green, red and alpha, row by row.
     /// Past the area there is nothing.
-    pub(super) fn of(
+    pub(in crate::glass_panels) fn of(
         &mut self,
         buf: &[u32],
         w: usize,

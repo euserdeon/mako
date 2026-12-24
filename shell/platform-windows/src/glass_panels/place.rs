@@ -1,6 +1,6 @@
 //! Where the picker goes: right under the pointer, its arrow on it.
 
-use super::super::GlassArrow;
+use super::GlassArrow;
 use shell_core::ScreenRect;
 
 /// From the pointer to the card, in points: the arrow's height, and a hair.

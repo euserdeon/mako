@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use super::super::place::Side;
+use super::super::pour::{ARROW_PAD, PAD, SMALLEST};
 use super::super::tests::{FRAME, desktop_backdrop, draw_panel_offscreen, render_panel_glass};
 use super::*;
 
@@ -620,13 +622,13 @@ fn whatever_moves_comes_to_rest() {
     assert!((4.0..40.0).contains(&most) && panel.slid() == 0.0, "{most}");
 }
 
-/// The hand of a live test: it plays with the picker by messages posted to it, from a thread of its
+/// The hand of a live test: it plays with the panel by messages posted to it, from a thread of its
 /// own. It takes no focus and leaves the pointer alone.
-struct Hand(isize);
+pub(in crate::glass_panels) struct Hand(isize);
 
 impl Hand {
-    /// The picker of this process, once it is up.
-    fn on_the_picker() -> Self {
+    /// The panel of this process, once it is up.
+    pub(in crate::glass_panels) fn on_the_panel() -> Self {
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
         let since = Instant::now();
         let mut found = None;
@@ -664,7 +666,7 @@ impl Hand {
         .unwrap();
     }
 
-    fn wait(&self, ms: u64) {
+    pub(in crate::glass_panels) fn wait(&self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
@@ -674,7 +676,7 @@ impl Hand {
         ((y << 16) | (x & 0xFFFF)) as isize
     }
 
-    fn point(&self, x: f32, y: f32) {
+    pub(in crate::glass_panels) fn point(&self, x: f32, y: f32) {
         self.post(windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE, 0, Self::at(x, y));
     }
 
@@ -684,16 +686,16 @@ impl Hand {
         self.post(WM_LBUTTONUP, 0, Self::at(x, y));
     }
 
-    fn wheel(&self, notches: i32) {
+    pub(in crate::glass_panels) fn wheel(&self, notches: i32) {
         let turned = ((notches * 120) as usize & 0xFFFF) << 16;
         self.post(windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL, turned, 0);
     }
 
-    fn key(&self, vk: u16) {
+    pub(in crate::glass_panels) fn key(&self, vk: u16) {
         self.post(windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN, vk as usize, 0);
     }
 
-    fn type_in(&self, text: &str) {
+    pub(in crate::glass_panels) fn type_in(&self, text: &str) {
         for ch in text.encode_utf16() {
             self.post(windows::Win32::UI::WindowsAndMessaging::WM_CHAR, ch as usize, 0);
             self.wait(60);
@@ -718,7 +720,7 @@ fn live(face: Face, hand: fn(&Hand)) -> Option<(Option<String>, Duration)> {
     let ctx = DCompContext::new().unwrap();
     let capture = CaptureSource::start(&ctx).unwrap();
     std::thread::sleep(Duration::from_millis(600));
-    let played = std::thread::spawn(move || hand(&Hand::on_the_picker()));
+    let played = std::thread::spawn(move || hand(&Hand::on_the_panel()));
     let picked = RefCell::new(None);
     let insert = |text: String| *picked.borrow_mut() = Some((text, Instant::now()));
     let size = (WIDTH as i32, HEIGHT as i32);
