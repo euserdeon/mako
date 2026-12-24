@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use shell_core::app_menus::bar_menus;
 use shell_core::calendar::{
     CalendarData, Date, DateTime, MenuBarLiveKind, MenuBarLivePill, Runtime, TimeOfDay,
     compute_menu_bar_live_pill, next_timer_tick_ms,
@@ -1403,8 +1404,8 @@ impl MonitorMenuBar {
         self.layout = MenuBarLayout::compute(
             plate.width,
             self.monitor.metrics.dpi_scale,
-            lang,
             &self.active_app.display_name,
+            &bar_menus(&self.active_app, lang),
             show_bat,
             pct_str.as_deref(),
             show_tray,

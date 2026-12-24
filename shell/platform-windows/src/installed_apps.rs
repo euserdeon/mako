@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
     KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
 };
-use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::icons::companion_exe;
 use crate::started_app::read_link;
@@ -335,6 +335,13 @@ impl Drop for Key {
 
 /// The commands that programs here registered to be removed with.
 fn removers() -> Vec<String> {
+    let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
+    texts_under(path, "", &[w!("UninstallString"), w!("QuietUninstallString")])
+}
+
+/// What `values` say in every key under `path`, of all users and of this one. `below` is where in
+/// each of the keys they are.
+pub(crate) fn texts_under(path: PCWSTR, below: &str, values: &[PCWSTR]) -> Vec<String> {
     let places: [(HKEY, REG_SAM_FLAGS); 3] = [
         (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
         (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
@@ -343,7 +350,6 @@ fn removers() -> Vec<String> {
     let mut found = Vec::new();
     for (root, view) in places {
         let mut key = HKEY::default();
-        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
         // SAFETY: A terminated path and a valid out-pointer.
         if unsafe { RegOpenKeyExW(root, path, Some(0), KEY_READ | view, &mut key) } != ERROR_SUCCESS {
             continue;
@@ -359,9 +365,8 @@ fn removers() -> Vec<String> {
             if next != ERROR_SUCCESS {
                 break;
             }
-            for value in [w!("UninstallString"), w!("QuietUninstallString")] {
-                found.extend(read_text(&key, PCWSTR(name.as_ptr()), value));
-            }
+            let place = HSTRING::from(String::from_utf16_lossy(&name[..len as usize]) + below);
+            found.extend(values.iter().filter_map(|&value| read_text(&key, PCWSTR(place.as_ptr()), value)));
         }
     }
     found

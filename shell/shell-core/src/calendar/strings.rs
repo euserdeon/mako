@@ -59,6 +59,7 @@ catalog! {
         // Alarms, and the banners the shell shows when something comes due.
         alarm,
         new_alarm,
+        new_timer,
         no_alarms,
         no_alarms_hint,
         /// The alarm's name, in its editor.

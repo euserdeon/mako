@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::app_menus::AppMenus;
 use crate::appearance::AccentColor;
 use crate::i18n::{Language, LanguagePreference, ui_strings};
 use crate::window::{IconBitmap, WindowId};
@@ -376,10 +377,15 @@ pub enum TopBarMenuKind {
     Go,
     Window,
     Help,
+    /// A menu of the app itself, by its place among them ([`crate::app_menus::bar_menus`]).
+    Own(u8),
+    /// The menus there is no room for.
+    More,
 }
 
 impl TopBarMenuKind {
-    pub const ALL: [Self; 8] = [
+    /// The ones that are Mako's.
+    pub const FIXED: [Self; 8] = [
         Self::Mako,
         Self::App,
         Self::File,
@@ -556,6 +562,7 @@ pub struct ActiveAppInfo {
     pub pid: u32,
     pub is_finder_or_desktop: bool,
     pub windows: Vec<ActiveAppWindow>,
+    pub menus: AppMenus,
 }
 
 impl Default for ActiveAppInfo {
@@ -574,6 +581,7 @@ impl ActiveAppInfo {
             pid: 0,
             is_finder_or_desktop: true,
             windows: Vec::new(),
+            menus: AppMenus::None,
         }
     }
 }

@@ -16,18 +16,19 @@ use shell_core::{
     should_show_in_dock, ui_strings,
 };
 use shell_core::i18n::settings_strings;
-use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode};
+use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage};
+use shell_core::app_menus::{
+    AppCommand, AppMenuRow, AppMenus, BarMenu, KeyCombo, MAX_OWN_MENUS, bar_menus, own_named,
+};
+use shell_core::i18n::{UiStrings, app_menu_strings, finder_strings_in};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_0, VK_A, VK_C, VK_F, VK_F1, VK_F4, VK_F5, VK_F11, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_P, VK_S, VK_V, VK_W, VK_X, VK_Y, VK_Z,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SetForegroundWindow,
 };
 
+use crate::app_menus;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
@@ -51,7 +52,7 @@ use crate::system_status::{
     MediaCommand, WindowSnapMode, bring_app_windows_to_front, copy_text_to_clipboard, focus_window_id, hide_app_windows,
     hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
     query_battery_status_fast, query_dnd_enabled, query_system_info, quit_app_windows,
-    restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
+    restart_system, send_media_command, set_dnd_enabled,
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
 use crate::tracker::{
@@ -88,15 +89,22 @@ pub fn decode_theme_mode(raw: usize) -> Option<DockThemeMode> {
     THEME_MODES.get(raw).copied()
 }
 
+/// Where the app's own menus start, in the numbers a bar's item is sent as.
+const OWN_MENU_BASE: isize = 20;
+const MORE_MENUS: isize = OWN_MENU_BASE + MAX_OWN_MENUS as isize;
+
 pub fn encode_top_bar_item(item: Option<TopBarItemId>) -> isize {
     match item {
         None => 0,
         Some(TopBarItemId::Left(kind)) => {
-            let idx = TopBarMenuKind::ALL
-                .iter()
-                .position(|&k| k == kind)
-                .unwrap_or(0) as isize;
-            1 + idx
+            match kind {
+                TopBarMenuKind::Own(at) => OWN_MENU_BASE + isize::from(at),
+                TopBarMenuKind::More => MORE_MENUS,
+                fixed => {
+                    let at = TopBarMenuKind::FIXED.iter().position(|&kind| kind == fixed);
+                    1 + at.unwrap_or(0) as isize
+                }
+            }
         }
         Some(TopBarItemId::Right(sys)) => {
             let idx = TopBarSystemItem::ALL
@@ -112,8 +120,12 @@ pub fn encode_top_bar_item(item: Option<TopBarItemId>) -> isize {
 pub fn decode_top_bar_item(raw: isize) -> Option<TopBarItemId> {
     if raw <= 0 {
         None
+    } else if raw == MORE_MENUS {
+        Some(TopBarItemId::Left(TopBarMenuKind::More))
+    } else if (OWN_MENU_BASE..MORE_MENUS).contains(&raw) {
+        Some(TopBarItemId::Left(TopBarMenuKind::Own((raw - OWN_MENU_BASE) as u8)))
     } else if raw < 100 {
-        TopBarMenuKind::ALL
+        TopBarMenuKind::FIXED
             .get((raw - 1) as usize)
             .copied()
             .map(TopBarItemId::Left)
@@ -151,18 +163,8 @@ const CMD_APP_QUIT: u32 = 204;
 
 const CMD_FILE_NEW_WINDOW: u32 = 300;
 const CMD_FILE_NEW_FOLDER: u32 = 301;
-const CMD_FILE_OPEN: u32 = 302;
-const CMD_FILE_SAVE: u32 = 303;
-const CMD_FILE_PRINT: u32 = 304;
 const CMD_FILE_CLOSE: u32 = 305;
 
-const CMD_EDIT_UNDO: u32 = 400;
-const CMD_EDIT_REDO: u32 = 401;
-const CMD_EDIT_CUT: u32 = 402;
-const CMD_EDIT_COPY: u32 = 403;
-const CMD_EDIT_PASTE: u32 = 404;
-const CMD_EDIT_SELECT_ALL: u32 = 405;
-const CMD_EDIT_FIND: u32 = 406;
 const CMD_EDIT_EMOJI: u32 = 407;
 
 const CMD_VIEW_ICONS: u32 = 500;
@@ -170,10 +172,6 @@ const CMD_VIEW_LIST: u32 = 501;
 const CMD_VIEW_COLUMNS: u32 = 502;
 const CMD_VIEW_HIDDEN: u32 = 503;
 const CMD_VIEW_REFRESH: u32 = 504;
-const CMD_VIEW_ZOOM_IN: u32 = 505;
-const CMD_VIEW_ZOOM_OUT: u32 = 506;
-const CMD_VIEW_ACTUAL: u32 = 507;
-const CMD_VIEW_FULLSCREEN: u32 = 508;
 
 const CMD_GO_RECENTS: u32 = 600;
 const CMD_GO_HOME: u32 = 601;
@@ -193,7 +191,6 @@ const CMD_WIN_CENTER: u32 = 704;
 const CMD_WIN_BRING_ALL: u32 = 705;
 const CMD_WIN_FOCUS_BASE: u32 = 720;
 
-const CMD_HELP_APP: u32 = 800;
 const CMD_HELP_SEARCH: u32 = 801;
 const CMD_HELP_SHORTCUTS: u32 = 802;
 const CMD_HELP_ABOUT: u32 = 803;
@@ -203,6 +200,9 @@ const CMD_TRAY_PIN_OPEN: u32 = 900;
 const CMD_TRAY_PIN_NATIVE_MENU: u32 = 901;
 const CMD_TRAY_PIN_UNPIN: u32 = 902;
 const CMD_TRAY_PIN_OPEN_PANEL: u32 = 903;
+
+/// Where the rows start that the app itself carries out, in the order of [`LeftMenu::commands`].
+const CMD_APP_ROWS: u32 = 10_000;
 
 /// Effect returned to `DockApp` after a top menu bar interaction completes.
 #[derive(Debug, Clone, PartialEq)]
@@ -714,7 +714,7 @@ pub fn run_top_bar_item_session(
 
         match item_id {
             TopBarItemId::Left(kind) => {
-                let entries = build_left_menu_entries(kind, ctx);
+                let LeftMenu { entries, commands } = LeftMenu::of(kind, ctx);
                 let anchor = (target.screen_rect.x, target.screen_rect.bottom());
                 let outcome = show_glass_menu_with_scrub(
                     anchor,
@@ -736,7 +736,10 @@ pub fn run_top_bar_item_session(
                     }
                     GlassMenuOutcome::Selected(cmd) => {
                         on_active_changed(None);
-                        effect = execute_left_command(cmd, ctx);
+                        effect = match commands.get(cmd.wrapping_sub(CMD_APP_ROWS) as usize) {
+                            Some(command) => run_in_the_app(command, ctx),
+                            None => execute_left_command(cmd, ctx),
+                        };
                         break;
                     }
                     GlassMenuOutcome::Dismissed | GlassMenuOutcome::LostFront => break,
@@ -1272,217 +1275,389 @@ fn item(
     }
 }
 
-fn build_left_menu_entries(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>) -> Vec<GlassMenuEntry> {
-    let s = ui_strings(ctx.lang);
-    let app_name = &ctx.active_app.display_name;
-    let is_finder = ctx.active_app.is_finder_or_desktop;
+/// Same, that can only be chosen when `enabled`.
+fn item_if(enabled: bool, entry: GlassMenuEntry) -> GlassMenuEntry {
+    match entry {
+        GlassMenuEntry::Item { id, label, icon, shortcut_text, checked, destructive, .. } => {
+            GlassMenuEntry::Item { id, label, icon, shortcut_text, checked, destructive, enabled }
+        }
+        other => other,
+    }
+}
 
-    match kind {
-        TopBarMenuKind::Mako => vec![
-            item(CMD_MAKO_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_MAKO_PREFS, s.mako_preferences, GlassMenuIcon::Settings, Some("Ctrl+,"), false, false),
-            GlassMenuEntry::Submenu {
-                label: s.appearance.to_string(),
-                icon: GlassMenuIcon::Appearance,
-                items: vec![
-                    item(
-                        CMD_MAKO_THEME_LIGHT,
-                        s.theme_light,
-                        GlassMenuIcon::Appearance,
-                        None,
-                        ctx.theme.mode == DockThemeMode::Light,
-                        false,
-                    ),
-                    item(
-                        CMD_MAKO_THEME_DARK,
-                        s.theme_dark,
-                        GlassMenuIcon::Appearance,
-                        None,
-                        ctx.theme.mode == DockThemeMode::Dark,
-                        false,
-                    ),
-                    item(
-                        CMD_MAKO_THEME_DYN_LIGHT,
-                        s.theme_dynamic_light,
-                        GlassMenuIcon::Appearance,
-                        None,
-                        ctx.theme.mode == DockThemeMode::DynamicLight,
-                        false,
-                    ),
-                    item(
-                        CMD_MAKO_THEME_DYN_DARK,
-                        s.theme_dynamic_dark,
-                        GlassMenuIcon::Appearance,
-                        None,
-                        ctx.theme.mode == DockThemeMode::DynamicDark,
-                        false,
-                    ),
-                ],
-            },
-            GlassMenuEntry::Separator,
-            item(CMD_MAKO_ACTIVITY_MONITOR, s.activity_monitor, GlassMenuIcon::Computer, None, false, false),
-            item(CMD_MAKO_FORCE_QUIT, s.force_quit, GlassMenuIcon::ForceQuit, Some("Ctrl+Alt+Esc"), false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_MAKO_SLEEP, s.sleep, GlassMenuIcon::Sleep, None, false, false),
-            item(CMD_MAKO_RESTART, s.restart, GlassMenuIcon::Restart, None, false, false),
-            item(CMD_MAKO_SHUTDOWN, s.shutdown, GlassMenuIcon::Shutdown, None, false, true),
-            GlassMenuEntry::Separator,
-            item(CMD_MAKO_LOCK, s.lock_screen, GlassMenuIcon::Lock, Some("Win+L"), false, false),
-            item(CMD_MAKO_QUIT_SHELL, s.quit_mako_restore, GlassMenuIcon::Quit, None, false, true),
-        ],
-        TopBarMenuKind::App => vec![
-            item(
-                CMD_APP_ABOUT,
-                format!("{} {app_name}", s.about_prefix),
-                GlassMenuIcon::Info,
-                None,
-                false,
-                false,
-            ),
-            GlassMenuEntry::Separator,
-            item(
-                CMD_APP_HIDE,
-                format!("{} {app_name}", s.hide_prefix),
-                GlassMenuIcon::Hide,
-                None,
-                false,
-                false,
-            ),
-            item(CMD_APP_HIDE_OTHERS, s.hide_others, GlassMenuIcon::Hide, None, false, false),
-            item(CMD_APP_SHOW_ALL, s.show_all, GlassMenuIcon::ShowAll, None, false, false),
-            GlassMenuEntry::Separator,
-            item(
-                CMD_APP_QUIT,
-                format!("{} {app_name}", s.quit_prefix),
-                GlassMenuIcon::Close,
-                Some("Alt+F4"),
-                false,
-                true,
-            ),
-        ],
-        TopBarMenuKind::File => {
-            if is_finder {
-                vec![
-                    item(CMD_FILE_NEW_WINDOW, s.new_finder_window, GlassMenuIcon::NewTab, Some("Ctrl+N"), false, false),
-                    item(CMD_FILE_NEW_FOLDER, s.new_folder, GlassMenuIcon::NewFolder, Some("Ctrl+Shift+N"), false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_GO_HOME, s.go_home, GlassMenuIcon::Home, None, false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_FILE_CLOSE, s.close_window, GlassMenuIcon::Close, Some("Ctrl+W"), false, false),
-                ]
-            } else {
-                vec![
-                    item(CMD_FILE_NEW_WINDOW, s.new_window, GlassMenuIcon::NewTab, Some("Ctrl+N"), false, false),
-                    item(CMD_FILE_OPEN, s.open, GlassMenuIcon::Open, Some("Ctrl+O"), false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_FILE_SAVE, s.save, GlassMenuIcon::File, Some("Ctrl+S"), false, false),
-                    item(CMD_FILE_PRINT, s.print, GlassMenuIcon::File, Some("Ctrl+P"), false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_FILE_CLOSE, s.close_window, GlassMenuIcon::Close, Some("Ctrl+W"), false, false),
-                ]
-            }
+/// A menu of the left of the bar, as it is now.
+#[derive(Default)]
+struct LeftMenu {
+    entries: Vec<GlassMenuEntry>,
+    /// What the rows do that the app carries out itself, by their number from [`CMD_APP_ROWS`].
+    commands: Vec<AppCommand>,
+}
+
+impl LeftMenu {
+    fn of(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>) -> Self {
+        let mut menu = Self::default();
+        let app = ctx.active_app;
+        // The rows of its own that the app has to be asked for, all at once: it is waited for once.
+        let hidden: Vec<BarMenu> = match kind {
+            TopBarMenuKind::More => bar_menus(app, ctx.lang)
+                .into_iter()
+                .filter(|menu| {
+                    !ctx.scrub_targets.iter().any(|t| t.item_id == TopBarItemId::Left(menu.kind))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let shown: Vec<TopBarMenuKind> = match kind {
+            TopBarMenuKind::More => hidden.iter().map(|menu| menu.kind).collect(),
+            kind => vec![kind],
+        };
+        let places: Vec<Option<usize>> = shown.iter().map(|&kind| own_place(app, kind)).collect();
+        let asked: Vec<usize> = places.iter().copied().flatten().collect();
+        let mut own = app_menus::rows_of(app, &asked, ctx.lang).into_iter();
+        let mut all: Vec<Vec<GlassMenuEntry>> = Vec::with_capacity(shown.len());
+        for (&kind, place) in shown.iter().zip(places) {
+            let rows = place.and_then(|_| own.next()).unwrap_or_default();
+            all.push(menu.entries_of(kind, rows, ctx));
         }
-        TopBarMenuKind::Edit => vec![
-            item(CMD_EDIT_UNDO, s.undo, GlassMenuIcon::Undo, Some("Ctrl+Z"), false, false),
-            item(CMD_EDIT_REDO, s.redo, GlassMenuIcon::Redo, Some("Ctrl+Y"), false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_EDIT_CUT, s.cut, GlassMenuIcon::Cut, Some("Ctrl+X"), false, false),
-            item(CMD_EDIT_COPY, s.copy, GlassMenuIcon::Copy, Some("Ctrl+C"), false, false),
-            item(CMD_EDIT_PASTE, s.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false),
-            item(CMD_EDIT_SELECT_ALL, s.select_all, GlassMenuIcon::SelectAll, Some("Ctrl+A"), false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_EDIT_FIND, s.find, GlassMenuIcon::Search, Some("Ctrl+F"), false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_EDIT_EMOJI, s.emoji_title, GlassMenuIcon::Emoji, emoji_key_on().then_some("Win+."), false, false),
-        ],
-        TopBarMenuKind::View => {
-            if is_finder {
-                vec![
-                    item(CMD_VIEW_ICONS, s.as_icons, GlassMenuIcon::ViewIcons, Some("Ctrl+1"), false, false),
-                    item(CMD_VIEW_LIST, s.as_list, GlassMenuIcon::ViewList, Some("Ctrl+2"), false, false),
-                    item(CMD_VIEW_COLUMNS, s.as_columns, GlassMenuIcon::ViewColumns, Some("Ctrl+3"), false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_VIEW_HIDDEN, s.show_hidden_files, GlassMenuIcon::Reveal, Some("Ctrl+H"), false, false),
-                    item(CMD_VIEW_REFRESH, s.refresh, GlassMenuIcon::Refresh, Some("F5"), false, false),
-                ]
-            } else {
-                vec![
-                    item(CMD_VIEW_ZOOM_IN, s.zoom_in, GlassMenuIcon::NewTab, Some("Ctrl++"), false, false),
-                    item(CMD_VIEW_ZOOM_OUT, s.zoom_out, GlassMenuIcon::Minimize, Some("Ctrl+-"), false, false),
-                    item(CMD_VIEW_ACTUAL, s.actual_size, GlassMenuIcon::Center, Some("Ctrl+0"), false, false),
-                    GlassMenuEntry::Separator,
-                    item(CMD_VIEW_REFRESH, s.refresh, GlassMenuIcon::Refresh, Some("F5"), false, false),
-                    item(CMD_VIEW_FULLSCREEN, s.toggle_fullscreen, GlassMenuIcon::Maximize, Some("F11"), false, false),
-                ]
+        menu.entries = match kind {
+            TopBarMenuKind::More => hidden
+                .into_iter()
+                .zip(all)
+                .map(|(menu, items)| GlassMenuEntry::Submenu {
+                    label: menu.title,
+                    icon: GlassMenuIcon::None,
+                    items,
+                })
+                .collect(),
+            _ => all.pop().unwrap_or_default(),
+        };
+        menu
+    }
+
+    /// The rows of one menu: the app's `own`, and Mako's where it has something to add.
+    fn entries_of(
+        &mut self,
+        kind: TopBarMenuKind,
+        own: Vec<AppMenuRow>,
+        ctx: &TopBarSessionContext<'_>,
+    ) -> Vec<GlassMenuEntry> {
+        let app = ctx.active_app;
+        let rows = match kind {
+            TopBarMenuKind::Edit if !app.is_finder_or_desktop => app_menus::plain_edit(ctx.lang),
+            _ => own,
+        };
+        let edits = match (kind, &app.menus) {
+            (TopBarMenuKind::Edit, _) => true,
+            (TopBarMenuKind::Own(at), AppMenus::Own(_)) => {
+                own_named(app, |ui| ui.menu_edit) == Some(usize::from(at))
             }
+            (TopBarMenuKind::Own(at), AppMenus::Listed(listed)) => listed
+                .menus()
+                .get(usize::from(at))
+                .is_some_and(|menu| (menu.title)(ctx.lang) == ui_strings(ctx.lang).menu_edit),
+            _ => false,
+        };
+        let mut entries = self.rows(rows, ui_strings(ctx.lang));
+        let added = match kind {
+            TopBarMenuKind::Own(_) | TopBarMenuKind::More => Vec::new(),
+            TopBarMenuKind::Edit if !app.is_finder_or_desktop => Vec::new(),
+            kind => self.makos(kind, ctx),
+        };
+        if !entries.is_empty() && !added.is_empty() {
+            entries.push(GlassMenuEntry::Separator);
         }
-        TopBarMenuKind::Go => vec![
-            item(CMD_GO_RECENTS, s.go_recents, GlassMenuIcon::File, None, false, false),
-            item(CMD_GO_HOME, s.go_home, GlassMenuIcon::Home, None, false, false),
-            item(CMD_GO_DESKTOP, s.go_desktop, GlassMenuIcon::Desktop, None, false, false),
-            item(CMD_GO_DOCUMENTS, s.go_documents, GlassMenuIcon::Folder, None, false, false),
-            item(CMD_GO_DOWNLOADS, s.go_downloads, GlassMenuIcon::Downloads, None, false, false),
-            item(CMD_GO_PICTURES, s.go_pictures, GlassMenuIcon::Folder, None, false, false),
-            item(CMD_GO_MUSIC, s.go_music, GlassMenuIcon::Folder, None, false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_GO_THIS_PC, s.go_this_pc, GlassMenuIcon::Computer, None, false, false),
-            item(CMD_GO_TERMINAL, s.go_terminal, GlassMenuIcon::Terminal, None, false, false),
-        ],
-        TopBarMenuKind::Window => {
-            let mut entries = vec![
-                item(CMD_WIN_MINIMIZE, s.minimize, GlassMenuIcon::Minimize, None, false, false),
-                item(CMD_WIN_MAXIMIZE, s.maximize_restore, GlassMenuIcon::Maximize, None, false, false),
-                GlassMenuEntry::Separator,
-                item(CMD_WIN_TILE_LEFT, s.tile_left, GlassMenuIcon::TileLeft, None, false, false),
-                item(CMD_WIN_TILE_RIGHT, s.tile_right, GlassMenuIcon::TileRight, None, false, false),
-                item(CMD_WIN_CENTER, s.center_window, GlassMenuIcon::Center, None, false, false),
-                GlassMenuEntry::Separator,
-                item(CMD_WIN_BRING_ALL, s.bring_all_to_front, GlassMenuIcon::ShowAll, None, false, false),
-            ];
-            if !ctx.active_app.windows.is_empty() {
+        entries.extend(added);
+        if edits {
+            if !entries.is_empty() {
                 entries.push(GlassMenuEntry::Separator);
-                for (idx, w) in ctx.active_app.windows.iter().take(10).enumerate() {
-                    let short_title = if w.title.chars().count() > 34 {
-                        let t: String = w.title.chars().take(33).collect();
-                        format!("{t}…")
-                    } else {
-                        w.title.clone()
-                    };
-                    entries.push(item(
-                        CMD_WIN_FOCUS_BASE + idx as u32,
-                        short_title,
-                        GlassMenuIcon::None,
-                        None,
-                        w.is_focused,
-                        false,
-                    ));
-                }
             }
-            entries
+            let keys = emoji_key_on().then_some("Win+.");
+            let label = ui_strings(ctx.lang).emoji_title;
+            entries.push(item(CMD_EDIT_EMOJI, label, GlassMenuIcon::Emoji, keys, false, false));
         }
-        TopBarMenuKind::Help => {
-            let spotlight_key = ctx
-                .menu_bar_cfg
-                .spotlight_hotkey
-                .label(settings_strings(ctx.lang));
-            vec![
+        if entries.is_empty() {
+            // It is still there, on the app's own window.
+            let nothing = app_menu_strings(ctx.lang).nothing_here;
+            entries.push(item_if(false, item(0, nothing, GlassMenuIcon::None, None, false, false)));
+        }
+        entries
+    }
+
+    /// The app's rows as the glass menu has them, each with a number of its own.
+    fn rows(&mut self, rows: Vec<AppMenuRow>, ui: &UiStrings) -> Vec<GlassMenuEntry> {
+        rows.into_iter()
+            .map(|row| match row {
+                AppMenuRow::Item { label, shortcut, checked, enabled, run } => {
+                    self.commands.push(run);
+                    GlassMenuEntry::Item {
+                        id: CMD_APP_ROWS + self.commands.len() as u32 - 1,
+                        icon: icon_for(&label, ui),
+                        label,
+                        shortcut_text: shortcut,
+                        checked,
+                        destructive: false,
+                        enabled,
+                    }
+                }
+                AppMenuRow::Submenu { label, rows } => {
+                    GlassMenuEntry::Submenu { label, icon: GlassMenuIcon::None, items: self.rows(rows, ui) }
+                }
+                AppMenuRow::Separator => GlassMenuEntry::Separator,
+            })
+            .collect()
+    }
+
+    /// A row of the Finder's that it does on `keys`; with no window of its, nobody is there to.
+    fn finder(&mut self, label: &str, icon: GlassMenuIcon, keys: &str, open: bool) -> GlassMenuEntry {
+        let Some(combo) = KeyCombo::parse(keys) else {
+            return GlassMenuEntry::Separator;
+        };
+        self.commands.push(AppCommand::Keys(combo));
+        let id = CMD_APP_ROWS + self.commands.len() as u32 - 1;
+        item_if(open, item(id, label, icon, Some(keys), false, false))
+    }
+
+    /// What Mako itself does, and the Finder.
+    fn makos(&mut self, kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>) -> Vec<GlassMenuEntry> {
+        let s = ui_strings(ctx.lang);
+        let (t, f) = (app_menu_strings(ctx.lang), finder_strings_in(ctx.lang));
+        let app_name = &ctx.active_app.display_name;
+        let open = ctx.active_app.hwnd.is_some();
+
+        match kind {
+            TopBarMenuKind::Own(_) | TopBarMenuKind::More => Vec::new(),
+            TopBarMenuKind::Mako => vec![
+                item(CMD_MAKO_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
+                GlassMenuEntry::Separator,
+                item(CMD_MAKO_PREFS, s.mako_preferences, GlassMenuIcon::Settings, Some("Ctrl+,"), false, false),
+                GlassMenuEntry::Submenu {
+                    label: s.appearance.to_string(),
+                    icon: GlassMenuIcon::Appearance,
+                    items: vec![
+                        item(
+                            CMD_MAKO_THEME_LIGHT,
+                            s.theme_light,
+                            GlassMenuIcon::Appearance,
+                            None,
+                            ctx.theme.mode == DockThemeMode::Light,
+                            false,
+                        ),
+                        item(
+                            CMD_MAKO_THEME_DARK,
+                            s.theme_dark,
+                            GlassMenuIcon::Appearance,
+                            None,
+                            ctx.theme.mode == DockThemeMode::Dark,
+                            false,
+                        ),
+                        item(
+                            CMD_MAKO_THEME_DYN_LIGHT,
+                            s.theme_dynamic_light,
+                            GlassMenuIcon::Appearance,
+                            None,
+                            ctx.theme.mode == DockThemeMode::DynamicLight,
+                            false,
+                        ),
+                        item(
+                            CMD_MAKO_THEME_DYN_DARK,
+                            s.theme_dynamic_dark,
+                            GlassMenuIcon::Appearance,
+                            None,
+                            ctx.theme.mode == DockThemeMode::DynamicDark,
+                            false,
+                        ),
+                    ],
+                },
+                GlassMenuEntry::Separator,
+                item(CMD_MAKO_ACTIVITY_MONITOR, s.activity_monitor, GlassMenuIcon::Computer, None, false, false),
+                item(CMD_MAKO_FORCE_QUIT, s.force_quit, GlassMenuIcon::ForceQuit, Some("Ctrl+Alt+Esc"), false, false),
+                GlassMenuEntry::Separator,
+                item(CMD_MAKO_SLEEP, s.sleep, GlassMenuIcon::Sleep, None, false, false),
+                item(CMD_MAKO_RESTART, s.restart, GlassMenuIcon::Restart, None, false, false),
+                item(CMD_MAKO_SHUTDOWN, s.shutdown, GlassMenuIcon::Shutdown, None, false, true),
+                GlassMenuEntry::Separator,
+                item(CMD_MAKO_LOCK, s.lock_screen, GlassMenuIcon::Lock, Some("Win+L"), false, false),
+                item(CMD_MAKO_QUIT_SHELL, s.quit_mako_restore, GlassMenuIcon::Quit, None, false, true),
+            ],
+            TopBarMenuKind::App => vec![
                 item(
-                    CMD_HELP_SEARCH,
-                    s.mako_search,
-                    GlassMenuIcon::Search,
-                    Some(spotlight_key),
+                    CMD_APP_ABOUT,
+                    format!("{} {app_name}", s.about_prefix),
+                    GlassMenuIcon::Info,
+                    None,
                     false,
                     false,
                 ),
-                item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
-                item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
                 GlassMenuEntry::Separator,
-                item(CMD_HELP_APP, s.app_help, GlassMenuIcon::Help, Some("F1"), false, false),
-                item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
-            ]
+                item(
+                    CMD_APP_HIDE,
+                    format!("{} {app_name}", s.hide_prefix),
+                    GlassMenuIcon::Hide,
+                    None,
+                    false,
+                    false,
+                ),
+                item(CMD_APP_HIDE_OTHERS, s.hide_others, GlassMenuIcon::Hide, None, false, false),
+                item(CMD_APP_SHOW_ALL, s.show_all, GlassMenuIcon::ShowAll, None, false, false),
+                GlassMenuEntry::Separator,
+                item(
+                    CMD_APP_QUIT,
+                    format!("{} {app_name}", s.quit_prefix),
+                    GlassMenuIcon::Close,
+                    Some("Alt+F4"),
+                    false,
+                    true,
+                ),
+            ],
+            TopBarMenuKind::File => vec![
+                item(CMD_FILE_NEW_WINDOW, s.new_finder_window, GlassMenuIcon::NewTab, None, false, false),
+                self.finder(f.new_tab, GlassMenuIcon::NewTab, "Ctrl+T", open),
+                item_if(open, item(CMD_FILE_NEW_FOLDER, s.new_folder, GlassMenuIcon::NewFolder, Some("Ctrl+Shift+N"), false, false)),
+                GlassMenuEntry::Separator,
+                self.finder(f.duplicate, GlassMenuIcon::Copy, "Ctrl+D", open),
+                self.finder(f.rename, GlassMenuIcon::Rename, "F2", open),
+                self.finder(f.move_to_trash, GlassMenuIcon::Trash, "Del", open),
+                GlassMenuEntry::Separator,
+                item_if(open, item(CMD_FILE_CLOSE, s.close_window, GlassMenuIcon::Close, None, false, false)),
+            ],
+            TopBarMenuKind::Edit => vec![
+                self.finder(s.undo, GlassMenuIcon::Undo, "Ctrl+Z", open),
+                self.finder(s.redo, GlassMenuIcon::Redo, "Ctrl+Y", open),
+                GlassMenuEntry::Separator,
+                self.finder(s.cut, GlassMenuIcon::Cut, "Ctrl+X", open),
+                self.finder(s.copy, GlassMenuIcon::Copy, "Ctrl+C", open),
+                self.finder(s.paste, GlassMenuIcon::Paste, "Ctrl+V", open),
+                self.finder(s.select_all, GlassMenuIcon::SelectAll, "Ctrl+A", open),
+                GlassMenuEntry::Separator,
+                self.finder(s.find, GlassMenuIcon::Search, "Ctrl+F", open),
+            ],
+            TopBarMenuKind::View => vec![
+                item_if(open, item(CMD_VIEW_ICONS, s.as_icons, GlassMenuIcon::ViewIcons, Some("Ctrl+1"), false, false)),
+                item_if(open, item(CMD_VIEW_LIST, s.as_list, GlassMenuIcon::ViewList, Some("Ctrl+2"), false, false)),
+                item_if(open, item(CMD_VIEW_COLUMNS, s.as_columns, GlassMenuIcon::ViewColumns, Some("Ctrl+3"), false, false)),
+                GlassMenuEntry::Separator,
+                item_if(open, item(CMD_VIEW_HIDDEN, s.show_hidden_files, GlassMenuIcon::Reveal, Some("Ctrl+H"), false, false)),
+                self.finder(f.show_path_bar, GlassMenuIcon::None, "Ctrl+Shift+P", open),
+                self.finder(f.show_preview, GlassMenuIcon::None, "Ctrl+Shift+I", open),
+                GlassMenuEntry::Separator,
+                self.finder(s.actual_size, GlassMenuIcon::Center, "Ctrl+0", open),
+                self.finder(s.zoom_in, GlassMenuIcon::None, "Ctrl++", open),
+                self.finder(s.zoom_out, GlassMenuIcon::None, "Ctrl+-", open),
+                GlassMenuEntry::Separator,
+                item_if(open, item(CMD_VIEW_REFRESH, s.refresh, GlassMenuIcon::Refresh, Some("F5"), false, false)),
+            ],
+            TopBarMenuKind::Go => vec![
+                self.finder(t.back, GlassMenuIcon::None, "Alt+Left", open),
+                self.finder(t.forward, GlassMenuIcon::None, "Alt+Right", open),
+                self.finder(t.enclosing_folder, GlassMenuIcon::None, "Alt+Up", open),
+                GlassMenuEntry::Separator,
+                item(CMD_GO_RECENTS, s.go_recents, GlassMenuIcon::File, None, false, false),
+                item(CMD_GO_HOME, s.go_home, GlassMenuIcon::Home, None, false, false),
+                item(CMD_GO_DESKTOP, s.go_desktop, GlassMenuIcon::Desktop, None, false, false),
+                item(CMD_GO_DOCUMENTS, s.go_documents, GlassMenuIcon::Folder, None, false, false),
+                item(CMD_GO_DOWNLOADS, s.go_downloads, GlassMenuIcon::Downloads, None, false, false),
+                item(CMD_GO_PICTURES, s.go_pictures, GlassMenuIcon::Folder, None, false, false),
+                item(CMD_GO_MUSIC, s.go_music, GlassMenuIcon::Folder, None, false, false),
+                GlassMenuEntry::Separator,
+                item(CMD_GO_THIS_PC, s.go_this_pc, GlassMenuIcon::Computer, None, false, false),
+                item(CMD_GO_TERMINAL, s.go_terminal, GlassMenuIcon::Terminal, None, false, false),
+                GlassMenuEntry::Separator,
+                self.finder(f.go_to_folder, GlassMenuIcon::None, "Ctrl+Shift+G", open),
+            ],
+            TopBarMenuKind::Window => {
+                let mut entries = vec![
+                    item_if(open, item(CMD_WIN_MINIMIZE, s.minimize, GlassMenuIcon::Minimize, None, false, false)),
+                    item_if(open, item(CMD_WIN_MAXIMIZE, s.maximize_restore, GlassMenuIcon::Maximize, None, false, false)),
+                    GlassMenuEntry::Separator,
+                    item_if(open, item(CMD_WIN_TILE_LEFT, s.tile_left, GlassMenuIcon::TileLeft, None, false, false)),
+                    item_if(open, item(CMD_WIN_TILE_RIGHT, s.tile_right, GlassMenuIcon::TileRight, None, false, false)),
+                    item_if(open, item(CMD_WIN_CENTER, s.center_window, GlassMenuIcon::Center, None, false, false)),
+                    GlassMenuEntry::Separator,
+                    item_if(open, item(CMD_WIN_BRING_ALL, s.bring_all_to_front, GlassMenuIcon::ShowAll, None, false, false)),
+                ];
+                if !ctx.active_app.windows.is_empty() {
+                    entries.push(GlassMenuEntry::Separator);
+                    for (idx, w) in ctx.active_app.windows.iter().take(10).enumerate() {
+                        let short_title = if w.title.chars().count() > 34 {
+                            let t: String = w.title.chars().take(33).collect();
+                            format!("{t}…")
+                        } else {
+                            w.title.clone()
+                        };
+                        entries.push(item(
+                            CMD_WIN_FOCUS_BASE + idx as u32,
+                            short_title,
+                            GlassMenuIcon::None,
+                            None,
+                            w.is_focused,
+                            false,
+                        ));
+                    }
+                }
+                entries
+            }
+            TopBarMenuKind::Help => {
+                let spotlight_key = ctx
+                    .menu_bar_cfg
+                    .spotlight_hotkey
+                    .label(settings_strings(ctx.lang));
+                vec![
+                    item(
+                        CMD_HELP_SEARCH,
+                        s.mako_search,
+                        GlassMenuIcon::Search,
+                        Some(spotlight_key),
+                        false,
+                        false,
+                    ),
+                    item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
+                    item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
+                    GlassMenuEntry::Separator,
+                    item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
+                ]
+            }
         }
     }
+}
+
+/// The place among `app`'s own menus of the one the bar calls `kind`.
+fn own_place(app: &ActiveAppInfo, kind: TopBarMenuKind) -> Option<usize> {
+    if app.is_finder_or_desktop {
+        return None;
+    }
+    match kind {
+        TopBarMenuKind::Own(at) => Some(usize::from(at)),
+        TopBarMenuKind::Window => own_named(app, |ui| ui.menu_window),
+        TopBarMenuKind::Help => own_named(app, |ui| ui.menu_help),
+        _ => None,
+    }
+}
+
+/// The picture of a row of an app's by what it says, for the few every app has.
+fn icon_for(label: &str, ui: &UiStrings) -> GlassMenuIcon {
+    let label = label.trim_end_matches(['…', '.']);
+    let known = [
+        (ui.undo, GlassMenuIcon::Undo),
+        (ui.redo, GlassMenuIcon::Redo),
+        (ui.cut, GlassMenuIcon::Cut),
+        (ui.copy, GlassMenuIcon::Copy),
+        (ui.paste, GlassMenuIcon::Paste),
+        (ui.select_all, GlassMenuIcon::SelectAll),
+        (ui.find, GlassMenuIcon::Search),
+        (ui.close_window, GlassMenuIcon::Close),
+        (ui.new_window, GlassMenuIcon::NewTab),
+    ];
+    let of = |&(name, icon): &(&str, GlassMenuIcon)| {
+        (name.trim_end_matches('…') == label).then_some(icon)
+    };
+    known.iter().find_map(of).unwrap_or(GlassMenuIcon::None)
+}
+
+fn run_in_the_app(command: &AppCommand, ctx: &TopBarSessionContext<'_>) -> TopBarEffect {
+    if let Some(window) = ctx.active_app.hwnd {
+        app_menus::run(window, command.clone());
+    }
+    TopBarEffect::None
 }
 
 fn user_folder(sub: Option<&str>) -> PathBuf {
@@ -1654,75 +1829,16 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         }
 
         // --- File Menu ---
-        CMD_FILE_NEW_WINDOW => {
-            if is_finder {
-                TopBarEffect::OpenFinderAt(user_folder(None))
-            } else {
-                send_shortcut_to_window(target_hwnd, VK_N.0, true, false, false);
-                TopBarEffect::None
-            }
-        }
-        CMD_FILE_NEW_FOLDER => {
-            if is_finder {
-                tell_finder(DockMessage::NewFolder)
-            } else {
-                send_shortcut_to_window(target_hwnd, VK_N.0, true, true, false);
-                TopBarEffect::None
-            }
-        }
-        CMD_FILE_OPEN => {
-            send_shortcut_to_window(target_hwnd, VK_O.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_FILE_SAVE => {
-            send_shortcut_to_window(target_hwnd, VK_S.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_FILE_PRINT => {
-            send_shortcut_to_window(target_hwnd, VK_P.0, true, false, false);
-            TopBarEffect::None
-        }
+        CMD_FILE_NEW_WINDOW => TopBarEffect::OpenFinderAt(user_folder(None)),
+        CMD_FILE_NEW_FOLDER => tell_finder(DockMessage::NewFolder),
         CMD_FILE_CLOSE => {
-            if is_finder {
-                if let Some(h) = target_hwnd {
-                    quit_app_windows(&[h]);
-                }
-            } else {
-                send_shortcut_to_window(target_hwnd, VK_W.0, true, false, false);
+            if let Some(h) = target_hwnd {
+                quit_app_windows(&[h]);
             }
             TopBarEffect::None
         }
 
         // --- Edit Menu ---
-        CMD_EDIT_UNDO => {
-            send_shortcut_to_window(target_hwnd, VK_Z.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_REDO => {
-            send_shortcut_to_window(target_hwnd, VK_Y.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_CUT => {
-            send_shortcut_to_window(target_hwnd, VK_X.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_COPY => {
-            send_shortcut_to_window(target_hwnd, VK_C.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_PASTE => {
-            send_shortcut_to_window(target_hwnd, VK_V.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_SELECT_ALL => {
-            send_shortcut_to_window(target_hwnd, VK_A.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_EDIT_FIND => {
-            send_shortcut_to_window(target_hwnd, VK_F.0, true, false, false);
-            TopBarEffect::None
-        }
-
         CMD_EDIT_EMOJI => TopBarEffect::Emojis,
 
         // --- View Menu ---
@@ -1730,31 +1846,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         CMD_VIEW_LIST => tell_finder(DockMessage::SetViewMode { mode: "list".to_string() }),
         CMD_VIEW_COLUMNS => tell_finder(DockMessage::SetViewMode { mode: "columns".to_string() }),
         CMD_VIEW_HIDDEN => tell_finder(DockMessage::ToggleHiddenFiles),
-        CMD_VIEW_REFRESH => {
-            if is_finder {
-                tell_finder(DockMessage::Refresh)
-            } else {
-                send_shortcut_to_window(target_hwnd, VK_F5.0, false, false, false);
-                TopBarEffect::None
-            }
-        }
-        CMD_VIEW_ZOOM_IN => {
-            send_shortcut_to_window(target_hwnd, VK_OEM_PLUS.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_VIEW_ZOOM_OUT => {
-            send_shortcut_to_window(target_hwnd, VK_OEM_MINUS.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_VIEW_ACTUAL => {
-            send_shortcut_to_window(target_hwnd, VK_0.0, true, false, false);
-            TopBarEffect::None
-        }
-        CMD_VIEW_FULLSCREEN => {
-            send_shortcut_to_window(target_hwnd, VK_F11.0, false, false, false);
-            TopBarEffect::None
-        }
-
+        CMD_VIEW_REFRESH => tell_finder(DockMessage::Refresh),
         // --- Go Menu ---
         CMD_GO_RECENTS => TopBarEffect::ShowInFinder(Box::new(DockMessage::OpenRecents)),
         CMD_GO_HOME => TopBarEffect::OpenFinderAt(user_folder(None)),
@@ -1805,7 +1897,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             bring_app_windows_to_front(&ids);
             TopBarEffect::None
         }
-        id if (CMD_WIN_FOCUS_BASE..CMD_HELP_APP).contains(&id) => {
+        id if (CMD_WIN_FOCUS_BASE..CMD_HELP_SEARCH).contains(&id) => {
             let idx = (id - CMD_WIN_FOCUS_BASE) as usize;
             if let Some(win) = ctx.active_app.windows.get(idx) {
                 focus_window_id(win.id);
@@ -1823,10 +1915,6 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             Arc::clone(ctx.spotlight_catalog),
             ctx.backdrop,
         ),
-        CMD_HELP_APP => {
-            send_shortcut_to_window(target_hwnd, VK_F1.0, false, false, false);
-            TopBarEffect::None
-        }
         CMD_HELP_WELCOME => {
             let outcome = show_welcome_dialog(
                 mon_rect,
@@ -1891,7 +1979,6 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             TopBarEffect::None
         }
         _ => {
-            let _ = (VK_F4, IpcThemeMode::Dark);
             TopBarEffect::None
         }
     }
@@ -1900,6 +1987,113 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn every_menu() -> impl Iterator<Item = TopBarMenuKind> {
+        let own = (0..MAX_OWN_MENUS as u8).map(TopBarMenuKind::Own);
+        TopBarMenuKind::FIXED.into_iter().chain(own).chain([TopBarMenuKind::More])
+    }
+
+    #[test]
+    fn every_menu_survives_its_message() {
+        let mut seen = std::collections::HashSet::new();
+        for kind in every_menu() {
+            let item = TopBarItemId::Left(kind);
+            let raw = encode_top_bar_item(Some(item));
+            assert!(raw < 100 && seen.insert(raw), "{kind:?}");
+            assert_eq!(decode_top_bar_item(raw), Some(item));
+        }
+    }
+
+    /// The rows of `kind` for `app`, with the bar showing `targets`.
+    fn rows_for(kind: TopBarMenuKind, app: &ActiveAppInfo, targets: &[BarScrubTarget]) -> LeftMenu {
+        let screen_rect = shell_core::ScreenRect::new(0, 0, 1920, 1080);
+        let ctx = TopBarSessionContext {
+            monitor: MonitorEntry {
+                metrics: shell_core::MonitorMetrics { screen_rect, work_area: screen_rect, dpi_scale: 1.0 },
+                is_primary: true,
+                hmon_raw: 0,
+            },
+            theme: &DockTheme::default(),
+            lang: Language::EnUs,
+            use_24h: true,
+            gpu_active: false,
+            active_app: app,
+            all_windows: &[],
+            shell_pid: 0,
+            pinned_apps: &[],
+            menu_bar_cfg: &MenuBarConfig::default(),
+            battery: BatteryStatus::default(),
+            network: &NetworkStatus::default(),
+            control_center: None,
+            now_playing_media: &MediaPlaybackState::default(),
+            spotlight_catalog: &Arc::from(Vec::new()),
+            pinned_tray_keys: &[],
+            pinned_tray_items: &[],
+            secondary_click: false,
+            scrub_targets: targets,
+            backdrop: GlassBackdropContext::default(),
+        };
+        LeftMenu::of(kind, &ctx)
+    }
+
+    /// What the rows say, those that cannot be chosen in brackets.
+    fn said(entries: &[GlassMenuEntry]) -> Vec<String> {
+        let row = |entry: &GlassMenuEntry| match entry {
+            GlassMenuEntry::Item { label, enabled: true, .. } => Some(label.clone()),
+            GlassMenuEntry::Item { label, .. } => Some(format!("({label})")),
+            GlassMenuEntry::Submenu { label, .. } => Some(format!("{label} >")),
+            _ => None,
+        };
+        entries.iter().filter_map(row).collect()
+    }
+
+    fn an_app(menus: AppMenus) -> ActiveAppInfo {
+        ActiveAppInfo { is_finder_or_desktop: false, menus, ..ActiveAppInfo::default() }
+    }
+
+    #[test]
+    fn an_app_that_says_nothing_gets_nothing_made_up() {
+        let menu = rows_for(TopBarMenuKind::Edit, &an_app(AppMenus::None), &[]);
+        let ui = ui_strings(Language::EnUs);
+        let rows = said(&menu.entries);
+        assert_eq!(rows, [ui.undo, ui.cut, ui.copy, ui.paste, ui.select_all, ui.emoji_title]);
+        assert_eq!(menu.commands.len(), rows.len() - 1);
+    }
+
+    #[test]
+    fn without_a_window_of_its_the_finder_does_only_what_needs_none() {
+        let ui = ui_strings(Language::EnUs);
+        let rows = said(&rows_for(TopBarMenuKind::File, &ActiveAppInfo::finder_desktop(), &[]).entries);
+        assert_eq!(rows[0], ui.new_finder_window);
+        assert!(rows[1..].iter().all(|row| row.starts_with('(')), "{rows:?}");
+        let go = said(&rows_for(TopBarMenuKind::Go, &ActiveAppInfo::finder_desktop(), &[]).entries);
+        assert!(go.contains(&ui.go_downloads.to_string()), "{go:?}");
+    }
+
+    #[test]
+    fn the_menus_with_no_room_are_all_in_the_last() {
+        let app = an_app(AppMenus::Listed(shell_core::app_menus::ListedApp::Chromium));
+        let shown = |kind| BarScrubTarget {
+            item_id: TopBarItemId::Left(kind),
+            screen_rect: shell_core::ScreenRect::default(),
+        };
+        let menu = rows_for(TopBarMenuKind::More, &app, &[shown(TopBarMenuKind::Own(0)), shown(TopBarMenuKind::More)]);
+        let titles: Vec<_> = bar_menus(&app, Language::EnUs).into_iter().skip(1).collect();
+        assert_eq!(said(&menu.entries), titles.iter().map(|menu| format!("{} >", menu.title)).collect::<Vec<_>>());
+        // Each row has a number of its own over all of them.
+        fn numbers(entries: &[GlassMenuEntry], all: &mut Vec<u32>) {
+            for entry in entries {
+                match entry {
+                    GlassMenuEntry::Item { id, .. } if *id >= CMD_APP_ROWS => all.push(*id),
+                    GlassMenuEntry::Submenu { items, .. } => numbers(items, all),
+                    _ => {}
+                }
+            }
+        }
+        let mut all = Vec::new();
+        numbers(&menu.entries, &mut all);
+        assert_eq!(all, (0..menu.commands.len() as u32).map(|n| CMD_APP_ROWS + n).collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_theme_mode_survives_its_message() {
@@ -1936,7 +2130,7 @@ mod tests {
 
     #[test]
     fn only_the_menus_open_under_the_pointer() {
-        for kind in TopBarMenuKind::ALL {
+        for kind in every_menu() {
             assert!(scrubs_to(TopBarItemId::Left(kind)), "{kind:?}");
         }
         for (item, scrubs) in [
@@ -1954,7 +2148,7 @@ mod tests {
     #[test]
     fn refresh_scope_only_triggers_for_matching_top_bar_item() {
         let none = TopBarRefreshScope::default();
-        for kind in TopBarMenuKind::ALL {
+        for kind in every_menu() {
             assert_eq!(refresh_scope_for_item(TopBarItemId::Left(kind)), none);
         }
         assert_eq!(
@@ -1993,9 +2187,8 @@ mod tests {
 
     #[test]
     fn help_menu_commands_are_not_shadowed_by_window_focus_range() {
-        let win_range = CMD_WIN_FOCUS_BASE..CMD_HELP_APP;
+        let win_range = CMD_WIN_FOCUS_BASE..CMD_HELP_SEARCH;
         for cmd in [
-            CMD_HELP_APP,
             CMD_HELP_SEARCH,
             CMD_HELP_SHORTCUTS,
             CMD_HELP_ABOUT,

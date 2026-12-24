@@ -9,9 +9,9 @@
 //!   when a window touches below the bar, hysteresis-protected adaptive ink polarity, and smooth
 //!   fullscreen auto-hide slide.
 
+use shell_core::app_menus::BarMenu;
 use shell_core::{
-    Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarLook, MenuBarShape, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
-    ui_strings,
+    MAX_PINNED_TRAY_BAR_ICONS, MenuBarLook, MenuBarShape, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
 };
 use tidal_glass::math::{Spring1D, SpringParams};
 
@@ -24,6 +24,10 @@ pub const MENU_BAR_HEIGHT_DIP: f32 = 28.0;
 const FLOAT_GAP_DIP: f32 = 4.0;
 /// How far its ends are from the sides of the display, in DIPs.
 const FLOAT_SIDE_DIP: f32 = 8.0;
+/// The widest the name of a menu gets, in DIPs.
+const MENU_NAME_MAX_DIP: f32 = 180.0;
+/// What stands for the menus there is no room for.
+const MORE_MENUS: &str = "»";
 
 /// How tall the strip is that the bar has to itself at the top of the display, in DIPs: a floating
 /// one has room above and below it.
@@ -123,8 +127,8 @@ impl MenuBarLayout {
     pub fn compute<F>(
         width_px: f32,
         dpi_scale: f32,
-        lang: Language,
         active_app_name: &str,
+        menus: &[BarMenu],
         show_battery: bool,
         battery_pct_text: Option<&str>,
         show_tray: bool,
@@ -353,26 +357,29 @@ impl MenuBarLayout {
         });
         cursor_l += app_w + item_gap;
 
-        // Horizontal contextual menus: File, Edit, View, Go, Window, Help
-        let strings = ui_strings(lang);
-        let menus = [
-            (TopBarMenuKind::File, strings.menu_file),
-            (TopBarMenuKind::Edit, strings.menu_edit),
-            (TopBarMenuKind::View, strings.menu_view),
-            (TopBarMenuKind::Go, strings.menu_go),
-            (TopBarMenuKind::Window, strings.menu_window),
-            (TopBarMenuKind::Help, strings.menu_help),
-        ];
-
-        for (kind, label) in menus {
-            let w = measure_text(label, false).ceil() + text_pad_x * 2.0;
+        // The app's menus. Those that do not fit go together into a last one.
+        let names: Vec<(TopBarMenuKind, String, f32)> = menus
+            .iter()
+            .map(|menu| {
+                let name = truncate_with_ellipsis(&menu.title, MENU_NAME_MAX_DIP * s, |t| {
+                    measure_text(t, false)
+                });
+                let wide = measure_text(&name, false).ceil() + text_pad_x * 2.0;
+                (menu.kind, name, wide)
+            })
+            .collect();
+        let more = measure_text(MORE_MENUS, false).ceil() + text_pad_x * 2.0;
+        let shown = menus_that_fit(names.iter().map(|name| name.2), left_limit - cursor_l, item_gap, more);
+        let hides_some = shown < names.len();
+        let last = hides_some.then(|| (TopBarMenuKind::More, MORE_MENUS.to_string(), more));
+        for (kind, label, w) in names.into_iter().take(shown).chain(last) {
             if cursor_l + w > left_limit {
                 break;
             }
             slots.push(MenuBarSlot {
                 id: TopBarItemId::Left(kind),
                 rect: RectF::new(cursor_l, pill_y, w, pill_h),
-                label: label.to_string(),
+                label,
                 bold: false,
                 icon_width: 0.0,
             });
@@ -430,6 +437,22 @@ impl MenuBarLayout {
         let next = (idx as i32 + delta).rem_euclid(len) as usize;
         Some(self.slots[next].id)
     }
+}
+
+/// How many of the menus this wide fit in `room`, `gap` apart; where not all do, one `more` wide
+/// goes after them.
+fn menus_that_fit(widths: impl Iterator<Item = f32> + Clone, room: f32, gap: f32, more: f32) -> usize {
+    let all: f32 = widths.clone().map(|wide| wide + gap).sum();
+    if all - gap <= room {
+        return widths.count();
+    }
+    let mut used = more;
+    widths
+        .take_while(|wide| {
+            used += wide + gap;
+            used <= room
+        })
+        .count()
 }
 
 fn truncate_with_ellipsis<F>(text: &str, max_width: f32, mut measure: F) -> String
@@ -676,7 +699,14 @@ impl MenuBarUiState {
 
 #[cfg(test)]
 mod tests {
+    use shell_core::app_menus::{AppMenus, OwnMenu, bar_menus};
+    use shell_core::{ActiveAppInfo, Language};
+
     use super::*;
+
+    fn finder(lang: Language) -> Vec<BarMenu> {
+        bar_menus(&ActiveAppInfo::finder_desktop(), lang)
+    }
 
     fn fake_measure(text: &str, bold: bool) -> f32 {
         let per_char = if bold { 7.6 } else { 7.0 };
@@ -691,7 +721,7 @@ mod tests {
                 let plate = menu_bar_plate(shape, width, scale);
                 let height = (menu_bar_strip_dip(shape) * scale).round();
                 let layout = MenuBarLayout::compute(
-                    plate.width, scale, Language::EnUs, "Finder", false, None, false, 0, None, None,
+                    plate.width, scale, "Finder", &finder(Language::EnUs), false, None, false, 0, None, None,
                     "09:41", fake_measure,
                 );
                 layout.placed(plate, width, height)
@@ -743,8 +773,8 @@ mod tests {
         let layout = MenuBarLayout::compute(
             1920.0,
             1.0,
-            Language::PtBr,
             "Visual Studio Code",
+            &finder(Language::PtBr),
             true,
             None,
             true,
@@ -779,8 +809,8 @@ mod tests {
         let narrow = MenuBarLayout::compute(
             640.0,
             1.0,
-            Language::PtBr,
             "Aplicativo Com Um Nome Absurdamente Extenso Para Testar Truncamento",
+            &finder(Language::PtBr),
             true,
             Some("88%"),
             true,
@@ -873,8 +903,8 @@ mod tests {
         let layout = MenuBarLayout::compute(
             1440.0,
             1.0,
-            Language::EnUs,
             "Finder",
+            &finder(Language::EnUs),
             false,
             None,
             false,
@@ -905,8 +935,8 @@ mod tests {
         let without = MenuBarLayout::compute(
             1920.0,
             1.0,
-            Language::EnUs,
             "Finder",
+            &finder(Language::EnUs),
             true,
             None,
             true,
@@ -919,8 +949,8 @@ mod tests {
         let with = MenuBarLayout::compute(
             1920.0,
             1.0,
-            Language::EnUs,
             "Finder",
+            &finder(Language::EnUs),
             true,
             None,
             true,
@@ -956,8 +986,8 @@ mod tests {
         let layout = MenuBarLayout::compute(
             1920.0,
             1.0,
-            Language::EnUs,
             "Finder",
+            &finder(Language::EnUs),
             true,
             None,
             true,
@@ -979,5 +1009,51 @@ mod tests {
         assert!(np.rect.right() <= live.rect.x);
         assert!(live.rect.right() <= bat.rect.x);
         assert!(!np.label.is_empty());
+    }
+
+    #[test]
+    fn the_menus_that_do_not_fit_go_into_the_last_one() {
+        let own = |count: u32| {
+            let own = (0..count).map(|at| OwnMenu { title: format!("Menu {at}"), at }).collect();
+            let app = ActiveAppInfo {
+                is_finder_or_desktop: false,
+                menus: AppMenus::Own(own),
+                ..ActiveAppInfo::finder_desktop()
+            };
+            bar_menus(&app, Language::EnUs)
+        };
+        let shown = |width: f32, menus: &[BarMenu]| -> Vec<TopBarMenuKind> {
+            let layout = MenuBarLayout::compute(
+                width, 1.0, "App", menus, false, None, false, 0, None, None, "09:41", fake_measure,
+            );
+            let left: Vec<&MenuBarSlot> =
+                layout.slots.iter().filter(|slot| matches!(slot.id, TopBarItemId::Left(_))).collect();
+            let right = layout.slots.iter().find(|slot| matches!(slot.id, TopBarItemId::Right(_)));
+            assert!(left.last().unwrap().rect.right() < right.unwrap().rect.x);
+            left.iter()
+                .filter_map(|slot| match slot.id {
+                    TopBarItemId::Left(kind) => Some(kind),
+                    _ => None,
+                })
+                .skip(2)
+                .collect()
+        };
+        let few = own(3);
+        assert_eq!(shown(1920.0, &few), few.iter().map(|menu| menu.kind).collect::<Vec<_>>());
+        let many = own(30);
+        let kinds = shown(1366.0, &many);
+        assert_eq!(kinds.last(), Some(&TopBarMenuKind::More));
+        assert!(kinds.len() > 5 && kinds.len() < many.len(), "{}", kinds.len());
+        assert_eq!(kinds[0], TopBarMenuKind::Own(0));
+    }
+
+    #[test]
+    fn a_menu_is_left_out_only_where_there_is_no_room_for_it() {
+        let fit = |room| menus_that_fit([50.0, 50.0, 50.0].into_iter(), room, 2.0, 20.0);
+        assert_eq!(fit(154.0), 3);
+        assert_eq!(fit(153.0), 2);
+        assert_eq!(fit(124.0), 2);
+        assert_eq!(fit(123.0), 1);
+        assert_eq!(fit(30.0), 0);
     }
 }

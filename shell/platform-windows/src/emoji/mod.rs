@@ -25,7 +25,7 @@ pub(crate) use pack::PackState;
 pub use pack::finish_emoji_download;
 pub(crate) use pen::Face;
 pub(crate) use pictures::{EmojiPictures, Picture, draw_ahead, group_marks};
-pub(crate) use typing::{keys_let_go, type_into};
+pub(crate) use typing::{in_front_again, keys_let_go, type_into};
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 

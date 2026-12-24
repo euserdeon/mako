@@ -1052,6 +1052,7 @@ catalog! {
         replace_placeholder,
         find_match_count,
         find_no_matches,
+        find_in_all_notes,
         find_replace,
         find_replace_all,
         link_placeholder,
@@ -1957,6 +1958,142 @@ catalog! {
 }
 
 catalog! {
+    /// What the menus of the apps say that keep theirs to themselves (`app_menus::listed`).
+    pub struct AppMenuStrings {
+        // The names of menus
+        menu_history,
+        menu_bookmarks,
+        menu_favorites,
+        menu_tabs,
+        menu_tools,
+        menu_selection,
+        menu_run,
+        menu_voice,
+        menu_playback,
+        menu_insert,
+        menu_format,
+        menu_data,
+        menu_slide_show,
+
+        /// In a menu the app left empty.
+        nothing_here,
+
+        // Files, tabs and windows
+        new_tab,
+        new_private_window,
+        reopen_tab,
+        close_tab,
+        duplicate_tab,
+        next_tab,
+        previous_tab,
+        close_pane,
+        new_file,
+        open_file,
+        open_location,
+        save_as,
+        save_all,
+        save_page_as,
+        close_editor,
+        reopen_editor,
+        upload_file,
+        settings,
+
+        // Editing
+        find_next,
+        find_previous,
+        replace,
+        find_in_files,
+        replace_in_files,
+        format_document,
+        time_and_date,
+        copy_line_up,
+        copy_line_down,
+        move_line_up,
+        move_line_down,
+        next_occurrence,
+        all_occurrences,
+
+        // What is shown
+        reload,
+        reload_anew,
+        bookmarks_bar,
+        favorites_bar,
+        sidebar,
+        page_source,
+        developer_tools,
+        command_palette,
+        view_explorer,
+        view_source_control,
+        view_run,
+        view_problems,
+        word_wrap,
+        extensions,
+        downloads,
+        task_manager,
+
+        // Where to go
+        back,
+        forward,
+        home_page,
+        all_history,
+        clear_browsing,
+        bookmark_page,
+        bookmark_all,
+        all_bookmarks,
+        /// Of the days, weeks or months a calendar shows.
+        previous,
+        next,
+        enclosing_folder,
+        go_to_file,
+        go_to_line,
+        go_to_symbol,
+        go_to_definition,
+        go_to_references,
+        next_problem,
+        previous_problem,
+
+        // Running code
+        start_debugging,
+        run_without_debugging,
+        breakpoint,
+        run_build_task,
+
+        // Talking
+        new_server,
+        pinned_messages,
+        inbox,
+        member_list,
+        find_conversation,
+        previous_channel,
+        next_channel,
+        previous_unread,
+        next_unread,
+        mute,
+        deafen,
+
+        // Listening
+        library_sidebar,
+        now_playing_view,
+        filter,
+        shuffle,
+        repeat,
+        like_song,
+        search,
+        now_playing,
+        queue,
+        liked_songs,
+        playlists,
+        podcasts,
+        artists,
+        albums,
+        audiobooks,
+        made_for_you,
+        new_releases,
+        charts,
+    }
+}
+
+catalog! {
     /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
     pub struct UiStrings (lang) {
         // Top-level horizontal menus
@@ -2041,7 +2178,6 @@ catalog! {
         bring_all_to_front,
 
         // Help menu
-        app_help,
         mako_shortcuts,
         mako_search,
 
@@ -2401,6 +2537,17 @@ pub const fn ui_strings(lang: Language) -> &'static UiStrings {
     }
 }
 
+pub const fn app_menu_strings(lang: Language) -> &'static AppMenuStrings {
+    match lang {
+        Language::PtBr => &pt_br::APP_MENUS,
+        Language::EnUs => &en_us::APP_MENUS,
+        Language::EsEs => &es_es::APP_MENUS,
+        Language::FrFr => &fr_fr::APP_MENUS,
+        Language::DeDe => &de_de::APP_MENUS,
+        Language::ItIt => &it_it::APP_MENUS,
+    }
+}
+
 pub const fn settings_strings(lang: Language) -> &'static SettingsStrings {
     match lang {
         Language::PtBr => &pt_br::SETTINGS,
@@ -2414,7 +2561,11 @@ pub const fn settings_strings(lang: Language) -> &'static SettingsStrings {
 
 /// Finder's texts in the language this process speaks.
 pub fn finder_strings() -> &'static FinderStrings {
-    match active_language() {
+    finder_strings_in(active_language())
+}
+
+pub const fn finder_strings_in(lang: Language) -> &'static FinderStrings {
+    match lang {
         Language::PtBr => &pt_br::FINDER,
         Language::EnUs => &en_us::FINDER,
         Language::EsEs => &es_es::FINDER,

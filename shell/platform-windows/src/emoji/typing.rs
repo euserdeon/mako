@@ -29,11 +29,16 @@ pub(crate) fn keys_let_go() {
     until(LONGEST_PRESS, || !KEYS.iter().any(down));
 }
 
+/// Waits for `app` to be in front again. `false` when it does not come.
+pub(crate) fn in_front_again(app: HWND) -> bool {
+    // SAFETY: Read-only query.
+    until(LONGEST_RETURN, || unsafe { GetForegroundWindow() } == app)
+}
+
 /// Types `text` once `app` is in front. `false`, with nothing typed, when it is not: the text is
 /// never for another window.
 pub(crate) fn type_into(app: HWND, text: &str) -> bool {
-    // SAFETY: Read-only query.
-    if !until(LONGEST_RETURN, || unsafe { GetForegroundWindow() } == app) {
+    if !in_front_again(app) {
         return false;
     }
     // The window is in front before what had the keyboard in it has it again.

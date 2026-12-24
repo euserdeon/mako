@@ -47,4 +47,29 @@
    - *Mako's folder only*: **Settings**, as it says whether tools may control Mako (`ToolControlChanged`), and a false answer would mislead the user; and the **desktop**, which only the Dock and the Finder have a word for, one of them being to go. A Dock in another folder does not bring an open Settings forward, nor does a second Settings from there.
    - *Any program of the user's*: **Finder**, **Calendar**, **Notes**, **Activity Monitor** and **Mako Space**. They have the user's rights and nothing a program could not do or read by itself. Being strict would cost what does work: with a copy of Mako in another folder (installed and in `dist`, say), Windows starts the Finder it has registered, which hands the folder to the one that is open; refused, nothing would open, and an alarm left by the other copy's launcher would be lost without a word.
    - *An elevated Dock and apps that are not*: the app reads the path of the elevated Dock, which its process lets the user do (`elevation::stay_within_reach`), and its token as Windows lets a lesser program impersonate it: to identify it and no more, which is all that is needed. Seen with a real one on 2026-12-23.
+## Where the Menus of the App in Front Come From
+
+Windows has no list of an app's menus for others to read, as macOS has. So
+`platform-windows/src/app_menus/` tries what there is, in this order, and never shows a row that does
+nothing in the app:
+
+1. **A menu of Windows' own** (`classic.rs`): the window's, or the one in its property `Mako.AppMenu`
+   (`publish.rs`), where Mako's apps leave theirs. Any program may read it. `WM_INITMENU` and
+   `WM_INITMENUPOPUP` ask the app to bring it up to date, and `WM_COMMAND` runs a row.
+2. **A list of ours** (`shell-core/src/app_menus/listed.rs`), for an app that tells no one. A row is a
+   command of Chromium's, sent as `WM_COMMAND`; one of Office's, which also gives its name, its tick
+   and whether it can be used; or the app's own shortcut, typed.
+3. **Nothing known:** *Edit*, *Window* and *Help*, which are true of every app.
+
+- The names are read without a word to the app. It is asked only as a menu opens, and waited for
+  250 ms at most (600 ms for Office), away from the bar's thread.
+- A row may not show a shortcut Mako takes for itself (`Ctrl+Alt` and the arrows, say): it would never
+  reach the app.
+- Office hands out its object only once a document's window has it, which in PowerPoint is a moment
+  after it starts. While a dialog of its is open it answers nothing, and the menus have no rows.
+- Do not look through a whole Chromium window with UI Automation: that turns on its accessibility,
+  which costs it dearly for as long as it runs.
+- `real_menus_of_an_app` (ignored) opens a program, prints its menus as the bar would show them and
+  may run one row. It opens windows: run it on a desktop of its own.
+
    - *Versions do not mix*: a program from before this asks for `GENERIC_WRITE`, which these pipes refuse. Replace all of Mako's programs together, and start again those that run.

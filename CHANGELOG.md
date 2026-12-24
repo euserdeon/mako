@@ -206,8 +206,14 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **The Finder takes pictures dragged from a browser,** and keeps them in the folder that is open.
 
 ### Changed
-- **Long menus scroll, and submenus go as deep as they have to:** a menu taller than the room it has shows an arrow at the end that goes on. Rest the pointer on it, turn the wheel, or use the arrow keys. One that opens from another never covers the row it came from.
 
+- **The menu bar has the menus of the app in front, the real ones:** every app used to get the same *File*, *Edit*, *View* and *Go*, most of which did nothing in it. Now they are read from the app as they open, with what is ticked, what is dimmed and the submenus, and a click runs the app's own command. Nothing goes into the app, and its own menus stay where they are.
+  - *Mako's apps* (Finder, Settings, Calendar, Notes, Activity Monitor, Mako Space) say theirs, and so can any other: a menu left in the window's property `Mako.AppMenu` is read as well.
+  - *Apps with a classic menu*, such as Notepad++ and WinRAR: all of it, in the app's language.
+  - *Brave, Chrome, Edge* and the other browsers made of Chromium: the browser's own commands. *Word, Excel* and *PowerPoint*: Office's, by the name, the tick and the state Office gives each.
+  - *VS Code* and the editors made of it, *Discord, Spotify, Firefox, Windows Terminal* and *Notepad* tell no one their menus: each has a list of what it does, run by its own shortcuts.
+  - Any other app has *Edit*, with what every text field does, *Window* and *Help*, and nothing made up.
+- **Long menus scroll, and submenus go as deep as they have to:** a menu taller than the room it has shows an arrow at the end that goes on. Rest the pointer on it, turn the wheel, or use the arrow keys. One that opens from another never covers the row it came from.
 - **The launcher and Spotlight list the apps Windows has, and only apps:** the list is Windows' own, that of its Start menu, in place of the shortcuts found in folders and a few names written into Mako. Uninstallers, manuals, sites, shortcuts to folders, programs that are no longer there and second entries of the same app are left out. Command prompts, drivers' and Windows' own tools are found by typing their names, below the apps, and are not among them otherwise. Nothing is cut off at a number any more.
   - Apps from the Microsoft Store have their icons in full size there, where they were 44 pixels wide and blurred.
 - **The apps' toolbars as macOS 27's, as measured:** Finder, Settings, Calendar and Activity Monitor have the toolbar buttons of macOS 27 in its sizes: 36 pt tall, groups 9 pt apart, the view picker with a capsule round the chosen view only, icons in the Mac's own sizes, the three dots of the More button with no circle round them, and the glass of the groups with the thin light lines of the Mac's in place of a wide bevel.

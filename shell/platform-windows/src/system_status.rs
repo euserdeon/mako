@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use shell_core::app_menus::AppMenus;
 use shell_core::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, IconBitmap,
     Language, MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
@@ -2112,6 +2113,7 @@ fn build_active_info(win: &WindowInfo, eligible: &[&WindowInfo]) -> ActiveAppInf
         pid: win.pid,
         is_finder_or_desktop: is_finder,
         windows: app_windows,
+        menus: if is_finder { AppMenus::None } else { crate::app_menus::menus_of(win) },
     }
 }
 
@@ -2139,6 +2141,7 @@ fn build_finder_active_info(eligible: &[&WindowInfo]) -> ActiveAppInfo {
         pid: 0,
         is_finder_or_desktop: true,
         windows: finder_windows,
+        menus: AppMenus::None,
     }
 }
 
@@ -2784,25 +2787,6 @@ impl WindowTopSettleAnimator {
 
         !self.anims.is_empty()
     }
-}
-
-/// Restores focus to `target` (if any) and dispatches a reliable keyboard shortcut via `SendInput`.
-pub fn send_shortcut_to_window(
-    target: Option<WindowId>,
-    vk: u16,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-) {
-    if let Some(id) = target {
-        focus_window_id(id);
-    }
-    let _ = std::thread::Builder::new()
-        .name("mako-shortcut".to_string())
-        .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(35));
-            send_key_combo(vk, ctrl, shift, alt, false);
-        });
 }
 
 pub fn trigger_windows_notification_center() {

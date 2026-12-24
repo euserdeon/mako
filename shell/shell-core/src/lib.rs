@@ -3,6 +3,7 @@
 //!
 //! Zero OS, zero windowing, and zero GPU dependencies (enforced by CI tree gate).
 
+pub mod app_menus;
 pub mod defaults;
 pub mod desktop;
 pub mod display;

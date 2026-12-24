@@ -11,6 +11,8 @@ pub mod app_icons;
 #[cfg(windows)]
 mod app_kit;
 #[cfg(windows)]
+mod app_menus;
+#[cfg(windows)]
 pub mod custom_icons;
 #[cfg(windows)]
 pub mod app_window;

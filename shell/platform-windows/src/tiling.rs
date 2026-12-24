@@ -56,6 +56,12 @@ pub const fn tile_action_from_hotkey_id(id: i32) -> Option<TileAction> {
     TileAction::from_hotkey_offset(offset)
 }
 
+/// The key that tiles a window so, held down with Ctrl and Alt.
+#[cfg(test)]
+pub(crate) fn key_of(action: TileAction) -> windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY {
+    windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(binding_for_action(action).1 as u16)
+}
+
 fn binding_for_action(action: TileAction) -> (HOT_KEY_MODIFIERS, u32) {
     let base = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let shift = base | MOD_SHIFT;

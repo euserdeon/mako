@@ -18,6 +18,7 @@ use mako_chrome::{
     ChromeHitTarget, ChromeLayout, ResizeEdge, TrafficLightKind, TrafficLightMetrics,
     WindowCapabilities,
 };
+use shell_core::app_menus::{AppCommand, AppMenu, Key};
 use shell_core::{GlassProfile, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -53,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_INITMENU, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
@@ -67,6 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::app_kit::input::whole_character;
+use crate::app_menus::{Published, key_of};
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
@@ -623,6 +625,12 @@ pub trait AppWindowHandler {
     fn take_deferred_modal(&mut self, _window: &mut MakoAppWindow) -> Option<ModalTask> {
         None
     }
+    /// The app's menus as they are now, for the menu bar. It shows them, not the window.
+    fn menus(&mut self) -> Vec<AppMenu> {
+        Vec::new()
+    }
+    /// Does what a row of [`menus`](Self::menus) with a command of the app's own stands for.
+    fn menu_command(&mut self, _window: &mut MakoAppWindow, _command: u32) {}
     /// Sees every window message before the window does, for an app that hands some of them on
     /// as they are (Sonari gives a page its mouse). `Some` is the message's answer and the
     /// window does nothing more with it.
@@ -682,6 +690,8 @@ pub struct MakoAppWindow {
     corners: DWM_WINDOW_CORNER_PREFERENCE,
     /// Set while the window fills its display.
     before_full_screen: Option<BeforeFullScreen>,
+    /// What the menu bar reads the app's menus from.
+    menus: Option<Published>,
     /// Hears of what is dragged over it, when it takes drops.
     drops: Option<crate::window_drop::DropTarget>,
     _ole: Option<OleInitGuard>,
@@ -823,6 +833,7 @@ impl MakoAppWindow {
             last_system_reduce_motion: crate::app_kit::input::system_prefers_reduced_motion(),
             corners,
             before_full_screen: None,
+            menus: None,
             drops: None,
             _ole: ole,
         };
@@ -1241,6 +1252,17 @@ impl MakoAppWindow {
         Ok(())
     }
 
+    /// Leaves the app's menus, as they are now, where the menu bar reads them.
+    fn publish_menus(&mut self, handler: &mut dyn AppWindowHandler) {
+        let menus = handler.menus();
+        if self.menus.is_none() && !menus.is_empty() {
+            self.menus = Published::new(self.hwnd);
+        }
+        if let Some(published) = &mut self.menus {
+            published.show(menus);
+        }
+    }
+
     /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
     pub fn run_event_loop<H: AppWindowHandler>(&mut self, handler: &mut H) {
         let hwnd = self.hwnd;
@@ -1253,6 +1275,11 @@ impl MakoAppWindow {
 
         // SAFETY: Stores stack-pinned `RefCell<DynLoopContext>` in `GWLP_USERDATA` for this loop.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        {
+            let mut guard = ctx.borrow_mut();
+            let DynLoopContext { window, handler } = &mut *guard;
+            window.publish_menus(*handler);
+        }
         // First frame while still hidden, then show it.
         // SAFETY: Read-only visibility query.
         if show_on_loop_start && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -1294,6 +1321,7 @@ impl MakoAppWindow {
 impl Drop for MakoAppWindow {
     fn drop(&mut self) {
         self.set_animating(false);
+        self.menus = None;
         self.drops = None;
         // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
         self.host_backdrop = None;
@@ -1671,6 +1699,9 @@ unsafe extern "system" fn app_wnd_proc(
             let active = (wparam.0 & 0xFFFF) != 0;
             ctx.handler
                 .on_event(ctx.window, AppWindowEvent::FocusChanged(active));
+            if active {
+                ctx.window.publish_menus(ctx.handler);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1815,6 +1846,33 @@ unsafe extern "system" fn app_wnd_proc(
                     mods: current_modifiers(),
                 },
             );
+            LRESULT(0)
+        }
+        // The menu bar is about to show the app's menus.
+        WM_INITMENU if ctx.window.menus.as_ref().is_some_and(|menus| menus.is(wparam.0)) => {
+            ctx.window.publish_menus(ctx.handler);
+            LRESULT(0)
+        }
+        // A row of them was chosen there.
+        WM_COMMAND if lparam.0 == 0 && ctx.window.menus.is_some() => {
+            let chosen = ctx.window.menus.as_ref().and_then(|menus| menus.command(wparam.0));
+            match chosen {
+                Some(AppCommand::Command(command)) => {
+                    ctx.handler.menu_command(ctx.window, command);
+                }
+                // What Windows itself does with these keys.
+                Some(AppCommand::Keys(keys)) if keys.alt && keys.key == Key::F(4) => {
+                    ctx.handler.on_event(ctx.window, AppWindowEvent::CloseRequested);
+                }
+                Some(AppCommand::Keys(keys)) => {
+                    if let Some(key) = key_of(keys.key) {
+                        let mods = WinModifiers { ctrl: keys.ctrl, shift: keys.shift, alt: keys.alt };
+                        let event = AppWindowEvent::KeyDown { vk: key.0, mods };
+                        ctx.handler.on_event(ctx.window, event);
+                    }
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         // Alt+Left / Alt+Right walk history, as in a browser. Every other system key
