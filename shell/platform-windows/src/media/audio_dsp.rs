@@ -338,3 +338,112 @@ impl AudioDspPipeline {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+
+    use super::*;
+
+    fn generate_stereo_sine(sample_rate: u32, freq_hz: f32, frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (TAU * freq_hz * (i as f32) / (sample_rate as f32)).sin() * 0.5;
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+
+    /// Estimates fundamental frequency of channel 0 using positive-going zero crossings in the
+    /// steady middle half of an interleaved stereo signal.
+    fn estimate_frequency_hz(interleaved: &[f32], sample_rate: u32) -> f32 {
+        let frames = interleaved.len() / 2;
+        let start = frames / 4;
+        let end = (frames * 3) / 4;
+        let mut crossings = 0u32;
+        let mut prev = interleaved[start * 2];
+        for frame in (start + 1)..end {
+            let cur = interleaved[frame * 2];
+            if prev <= 0.0 && cur > 0.0 {
+                crossings += 1;
+            }
+            prev = cur;
+        }
+        let duration_secs = (end - start) as f32 / sample_rate as f32;
+        crossings as f32 / duration_secs
+    }
+
+    #[test]
+    fn unity_bypass_is_bit_exact() {
+        let mut dsp = AudioDspPipeline::new(48_000, 48_000, 2).expect("init dsp");
+        let input = generate_stereo_sine(48_000, 440.0, 2_048);
+        let mut out = Vec::new();
+        dsp.process(&input, &mut out).expect("process");
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resampler_converts_44100_to_48000_and_clamps_drift_ratio() {
+        let mut dsp = AudioDspPipeline::new(44_100, 48_000, 2).expect("init dsp");
+        dsp.set_drift_ratio(1.5);
+        assert!((dsp.drift_ratio() - (1.0 + MAX_DRIFT_ADJUSTMENT)).abs() < 1e-6);
+        dsp.set_drift_ratio(f64::NAN);
+        assert!((dsp.drift_ratio() - 1.0).abs() < 1e-6);
+
+        let input = generate_stereo_sine(44_100, 440.0, 44_100);
+        let mut out = Vec::new();
+        dsp.process(&input, &mut out).expect("resample");
+        dsp.drain(&mut out).expect("drain");
+
+        let out_frames = out.len() / 2;
+        assert!(
+            (out_frames as i64 - 48_000).abs() < 1_000,
+            "expected ~48000 frames, got {out_frames}"
+        );
+        let freq = estimate_frequency_hz(&out, 48_000);
+        assert!(
+            (freq - 440.0).abs() < 10.0,
+            "expected ~440 Hz after resampling, got {freq} Hz"
+        );
+    }
+
+    #[test]
+    fn wsola_time_stretch_changes_duration_while_preserving_pitch() {
+        let mut dsp = AudioDspPipeline::new(48_000, 48_000, 2).expect("init dsp");
+        let input = generate_stereo_sine(48_000, 440.0, 48_000);
+
+        // 1.5x faster -> ~32_000 frames (~0.667 s), pitch stays at 440 Hz (not 660 Hz).
+        dsp.set_speed(PlaybackSpeed::new(1.5));
+        let mut fast = Vec::new();
+        dsp.process(&input, &mut fast).expect("process 1.5x");
+        dsp.drain(&mut fast).expect("drain 1.5x");
+        let fast_frames = fast.len() / 2;
+        assert!(
+            (fast_frames as i64 - 32_000).abs() < 3_500,
+            "expected ~32000 frames at 1.5x, got {fast_frames}"
+        );
+        let fast_freq = estimate_frequency_hz(&fast, 48_000);
+        assert!(
+            (fast_freq - 440.0).abs() < 25.0,
+            "1.5x pitch drifted unexpectedly: {fast_freq} Hz"
+        );
+
+        // 0.5x slower -> ~96_000 frames (~2.0 s), pitch stays at 440 Hz (not 220 Hz).
+        dsp.reset();
+        dsp.set_speed(PlaybackSpeed::new(0.5));
+        let mut slow = Vec::new();
+        dsp.process(&input, &mut slow).expect("process 0.5x");
+        dsp.drain(&mut slow).expect("drain 0.5x");
+        let slow_frames = slow.len() / 2;
+        assert!(
+            (slow_frames as i64 - 96_000).abs() < 5_000,
+            "expected ~96000 frames at 0.5x, got {slow_frames}"
+        );
+        let slow_freq = estimate_frequency_hz(&slow, 48_000);
+        assert!(
+            (slow_freq - 440.0).abs() < 25.0,
+            "0.5x pitch drifted unexpectedly: {slow_freq} Hz"
+        );
+    }
+}

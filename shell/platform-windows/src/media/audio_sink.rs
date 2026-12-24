@@ -506,3 +506,49 @@ fn render_thread_main(
 
     drop(endpoint);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasapi_sink_rejects_invalid_format_and_shuts_down_cleanly_while_paused() {
+        let mut sink = WasapiAudioSink::new();
+        assert!(
+            sink.configure(AudioFormat {
+                sample_rate: 0,
+                channels: 2,
+            })
+            .is_err()
+        );
+        assert!(
+            sink.configure(AudioFormat {
+                sample_rate: 48_000,
+                channels: 0,
+            })
+            .is_err()
+        );
+
+        // Configures paused (zero audio played, worker sleeps on INFINITE event).
+        sink.configure(AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        })
+        .expect("configure paused WASAPI sink");
+        assert_eq!(
+            sink.format(),
+            Some(AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            })
+        );
+        sink.set_gain(Volume::new(0.75), false);
+        sink.set_speed(PlaybackSpeed::new(1.25));
+        sink.flush();
+        assert_eq!(sink.buffered_duration_us(), 0);
+        assert!(sink.clock_shared().is_some());
+        assert!(sink.take_producer().is_some());
+        sink.shutdown();
+        assert_eq!(sink.format(), None);
+    }
+}

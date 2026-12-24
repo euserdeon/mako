@@ -303,3 +303,94 @@ pub fn audio_ring_channel(
         shared,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use media_core::SyncSource;
+
+    use super::*;
+
+    #[test]
+    fn spsc_backpressure_gain_mute_and_underrun_zero_fill() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut prod, mut cons, shared) = audio_ring_channel(fmt, 40);
+        let cap = prod.capacity_frames();
+        assert_eq!(cap, 1_920);
+
+        // Push more than capacity -> bounded cleanly without allocating or panicking.
+        let oversized = vec![1.0f32; (cap + 500) * 2];
+        let written = prod.push_interleaved(&oversized, 100_000);
+        assert_eq!(written, cap);
+        assert_eq!(prod.available_frames(), 0);
+        assert_eq!(shared.queued_frames(), cap);
+
+        // Half gain scales samples cleanly.
+        shared.set_gain(Volume::new(0.5), false);
+        let mut out = vec![0.0f32; 500 * 2];
+        assert_eq!(cons.read_into_interleaved(&mut out), 500);
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert_eq!(shared.underrun_count(), 0);
+
+        // Muting outputs zero while draining remaining frames, plus zero-fills underrun tail.
+        shared.set_gain(Volume::FULL, true);
+        let mut drain = vec![9.0f32; 2_000 * 2];
+        let read_real = cons.read_into_interleaved(&mut drain);
+        assert_eq!(read_real, cap - 500);
+        assert!(drain.iter().all(|&s| s == 0.0));
+        assert_eq!(shared.underrun_count(), 1);
+        assert_eq!(shared.queued_frames(), 0);
+    }
+
+    #[test]
+    fn lock_free_flush_drops_stale_samples_and_resets_queued_frames() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut prod, mut cons, shared) = audio_ring_channel(fmt, 100);
+        let stale = vec![0.75f32; 1_000 * 2];
+        assert_eq!(prod.push_interleaved(&stale, 2_000_000), 1_000);
+        assert_eq!(shared.queued_frames(), 1_000);
+
+        prod.request_flush();
+        let mut out = vec![1.0f32; 256 * 2];
+        assert_eq!(cons.read_into_interleaved(&mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(shared.queued_frames(), 0);
+
+        // Post-seek samples flow normally immediately after flush.
+        let fresh = vec![0.25f32; 128 * 2];
+        assert_eq!(prod.push_interleaved(&fresh, 10_000_000), 128);
+        let mut post = vec![0.0f32; 128 * 2];
+        assert_eq!(cons.read_into_interleaved(&mut post), 128);
+        assert!(post.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn master_clock_bridge_subtracts_ring_backlog_and_device_latency() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut prod, cons, shared) = audio_ring_channel(fmt, 250);
+        // Push exactly 100 ms (4800 frames) ending at 5.0 s media time.
+        let samples = vec![0.0f32; 4_800 * 2];
+        assert_eq!(prod.push_interleaved(&samples, 5_000_000), 4_800);
+        cons.set_device_latency_us(25_000);
+
+        let mut clock = MasterClock::new(SyncSource::AudioMaster);
+        clock.set_paused(false, 1_000_000);
+        shared.sync_master_clock(&mut clock, 1_000_000);
+        // Audible PTS = 5_000_000 - 100_000 (ring) - 25_000 (WASAPI) = 4_875_000 us.
+        assert_eq!(clock.snapshot(1_000_000).pts_us, 4_875_000);
+
+        // At 2.0x speed, 100 ms of output samples correspond to 200 ms of media time.
+        shared.set_speed(PlaybackSpeed::new(2.0));
+        assert_eq!(shared.buffered_duration_us(), 200_000);
+        shared.sync_master_clock(&mut clock, 1_000_000);
+        assert_eq!(clock.snapshot(1_000_000).pts_us, 4_775_000);
+    }
+}
