@@ -563,3 +563,71 @@ fn a_capture_as_asked_live() {
         });
     }
 }
+
+/// How long whoever presents stands still while another program has the card busy, by the kind of
+/// surface: `cargo test -p platform-windows --lib a_busy_card_holds_a_present_live -- --ignored --nocapture`
+#[test]
+#[ignore = "live: a window that shows nothing on the second display, for some seconds"]
+fn a_busy_card_holds_a_present_live() {
+    let displays = crate::dpi::all_monitors_metrics();
+    let Some(second) = displays.iter().map(|m| m.metrics.screen_rect).find(|r| r.x < 0) else {
+        return;
+    };
+    let (waits, ..) = presents((second.x + 100, second.y + 100), false, true);
+    let (longest, shown, _) = presents((second.x + 100, second.y + 100), true, true);
+    assert!(waits > Duration::from_millis(50), "the card was not busy: {waits:?}");
+    assert!(longest < Duration::from_millis(5) && shown > 5, "{longest:?}, {shown} shown");
+}
+
+/// With the card free no frame is let go, at the pace of the first display.
+#[test]
+#[ignore = "live: a window that shows nothing on the first display, for some seconds"]
+fn a_free_card_takes_every_present_live() {
+    for _ in 0..3 {
+        let (waited, by_waiting, _) = presents((200, 200), false, false);
+        let (longest, shown, left) = presents((200, 200), true, false);
+        eprintln!("waiting {waited:?} for {by_waiting} shown; asking {longest:?} for {shown}, {left} let go");
+        assert!(left * 100 <= shown, "{left} of {shown} let go");
+    }
+}
+
+/// A second of frames, one a refresh, in a window that shows nothing: the longest present, how many
+/// were shown and how many let go.
+fn presents(at: (i32, i32), asks: bool, busy: bool) -> (Duration, u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    let ctx = DCompContext::new().unwrap();
+    let hwnd = unseen_window(64);
+    // SAFETY: This test's own window; shown without the focus, and nothing of it is seen.
+    let display = unsafe {
+        SetWindowPos(hwnd, None, at.0, at.1, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER).unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST)
+    };
+    let output = output_of(display).unwrap();
+    let surface = ctx.create_surface(hwnd, 64, 64, false).unwrap();
+    let busy = busy.then(|| crate::gpu::busy::Busy::with(Duration::from_millis(100)));
+    std::thread::sleep(Duration::from_millis(250));
+    let (since, mut longest, mut shown, mut left) = (Instant::now(), Duration::ZERO, 0, 0);
+    while since.elapsed() < Duration::from_millis(1100) {
+        // SAFETY: A plain wait for the display's refresh.
+        let _ = unsafe { output.WaitForVBlank() };
+        let gpu = ctx.gpu();
+        let turn = gpu.turn();
+        let mut view = None;
+        // SAFETY: Clears the surface to nothing.
+        unsafe {
+            let back = surface.backbuffer().unwrap();
+            gpu.device().CreateRenderTargetView(&back, None, Some(&mut view)).unwrap();
+            turn.ClearRenderTargetView(view.as_ref().unwrap(), &[0.0; 4]);
+        }
+        let began = Instant::now();
+        let there = if asks { surface.present_gpu_unless_busy() } else { surface.present_gpu().map(|()| true) };
+        longest = longest.max(began.elapsed());
+        *(if there.unwrap() { &mut shown } else { &mut left }) += 1;
+    }
+    drop((busy, surface));
+    // SAFETY: As above.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    eprintln!("asks {asks}: longest present {longest:?}; {shown} shown, {left} let go");
+    (longest, shown, left)
+}

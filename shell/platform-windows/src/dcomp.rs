@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
     IDXGISwapChain2,
@@ -206,6 +207,17 @@ impl DCompWindowSurface {
     pub(crate) fn present_gpu(&self) -> windows::core::Result<()> {
         // SAFETY: The window thread submits the render and the flip on the same device.
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// As `present_gpu`, but never waits for the graphics card: `false`, with nothing shown, while
+    /// that has yet to draw what it was given before.
+    pub(crate) fn present_gpu_unless_busy(&self) -> windows::core::Result<bool> {
+        // SAFETY: As in `present_gpu`.
+        let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
+        if shown == DXGI_ERROR_WAS_STILL_DRAWING {
+            return Ok(false);
+        }
+        shown.ok().map(|()| true)
     }
 
     /// The last present that reached the screen, and the refresh it did at: for the frame log.

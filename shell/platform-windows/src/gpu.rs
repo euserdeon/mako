@@ -35,6 +35,9 @@ use windows::core::{Interface, Result};
 use crate::dock_glass::Program;
 use crate::elevation::Owned;
 
+#[cfg(test)]
+pub(crate) mod busy;
+
 /// Which adapter one is, for as long as Windows runs.
 type AdapterId = (u32, i32);
 

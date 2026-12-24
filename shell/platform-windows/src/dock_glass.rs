@@ -1331,9 +1331,9 @@ impl GpuDockGlass {
         self.capture = capture;
         if let Some(drawn) = drawn {
             self.retry_present = false;
-            if drawn? {
-                self.surface.present_gpu()?;
-            } else {
+            // With the graphics card busy with another program the frame is let go, not waited for:
+            // all of the Dock's thread, and the panel open on it, would stand still meanwhile.
+            if !drawn? || !self.surface.present_gpu_unless_busy()? {
                 // The capture notification was consumed, but its pixels have yet to be shown.
                 self.retry_present = true;
                 self.unshown += u32::from(!only_new_capture);

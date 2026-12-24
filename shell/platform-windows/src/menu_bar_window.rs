@@ -93,10 +93,17 @@ use crate::window::DwmVsyncPacer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// How soon a crop the capture had is asked for again: the soonest a timer comes.
-const CROP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+/// How soon a crop the capture had is asked for again, and a frame let go is shown: the soonest a
+/// timer comes.
+const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// The bar window's timer for a crop still to be copied, or a luminance to be asked for or read.
 const LOOK_AGAIN_TIMER: usize = 1;
+
+/// Has the bar `hwnd` look at what is behind it again, and show what it has yet to.
+fn look_again(hwnd: HWND, soon: Duration) {
+    // SAFETY: A timer on this thread's own window, the same one each time.
+    unsafe { SetTimer(Some(hwnd), LOOK_AGAIN_TIMER, soon.as_millis() as u32, None) };
+}
 
 /// Custom message posted from a top menu bar HWND to the primary Dock HWND on bar interaction.
 pub const WM_APP_MENUBAR_EVENT: u32 = 0x8000 + 40;
@@ -275,6 +282,8 @@ struct GpuMenuBarPresenter {
     crops: [Option<RenderCrop>; CROP_SLOTS],
     /// The capture had the crop of the last frame: it is still to be copied.
     retry_crop: bool,
+    /// The last frame was let go, the graphics card being busy: it is to be shown yet.
+    unshown: bool,
     backdrop: Option<BarCrop>,
     rect: ScreenRect,
     uploaded: Option<MenuBarShaderConstants>,
@@ -385,6 +394,7 @@ impl GpuMenuBarPresenter {
             overlay,
             crops: std::array::from_fn(|_| None),
             retry_crop: false,
+            unshown: false,
             backdrop: None,
             rect,
             uploaded: None,
@@ -639,7 +649,7 @@ impl GpuMenuBarPresenter {
         fg_pixels: Option<&[u32]>,
         mut constants: MenuBarShaderConstants,
         glass: Option<PaneLook<'_>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let target = self.target.clone().ok_or(E_FAIL)?;
         // All of the frame is one turn, its present too.
         let gpu = self.gpu.clone();
@@ -737,7 +747,8 @@ impl GpuMenuBarPresenter {
             }
             turn.OMSetRenderTargets(None, None);
         }
-        self.surface.present_gpu()
+        // Not waited for, as the Dock's is not: they are drawn by the same thread.
+        self.surface.present_gpu_unless_busy()
     }
 }
 
@@ -1800,7 +1811,11 @@ impl MonitorMenuBar {
                 plate: [shape.center.x, shape.center.y, shape.half_size.x, shape.half_size.y],
                 plate_fx: [shape.corner_radius, 0.0, 0.0, 0.0],
             };
-            let _ = gpu.present(need_upload.then_some(&self.fg_buf[..]), constants, glass);
+            let shown = gpu.present(need_upload.then_some(&self.fg_buf[..]), constants, glass);
+            gpu.unshown = matches!(shown, Ok(false));
+            if gpu.unshown {
+                look_again(self.hwnd, RETRY_INTERVAL);
+            }
             return;
         }
 
@@ -1878,29 +1893,21 @@ impl MonitorMenuBar {
         };
         let changed = gpu.pull_live_backdrop();
         gpu.luma_stale |= changed;
+        let unshown = gpu.unshown;
         if !gpu.luma_unfinished() && !gpu.retry_crop {
-            return false;
+            return unshown;
         }
         let prev_dark = self.ui.dark_ink_target;
         if let Some(luma) = gpu.poll_luminance() {
             self.ui.update_backdrop_luminance(luma);
         }
         if gpu.luma_unfinished() || gpu.retry_crop {
-            let soon = if gpu.retry_crop { CROP_RETRY_INTERVAL } else { LUMA_POLL_INTERVAL };
             // The last change there is has no other after it to be copied or measured by.
-            // SAFETY: A timer on this thread's own window, the same one each time.
-            unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    LOOK_AGAIN_TIMER,
-                    soon.as_millis() as u32,
-                    None,
-                )
-            };
+            look_again(self.hwnd, if gpu.retry_crop { RETRY_INTERVAL } else { LUMA_POLL_INTERVAL });
         }
         let polarity_flipped = self.ui.dark_ink_target != prev_dark;
         let frost_visible = changed && self.ui.frost_mix.value > 0.002;
-        frost_visible || polarity_flipped
+        frost_visible || polarity_flipped || unshown
     }
 
     /// The desktop behind the bar is followed live only while its frost shows: clear, all that
