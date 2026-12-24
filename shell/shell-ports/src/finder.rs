@@ -92,7 +92,16 @@ pub struct SystemFonts {
 
 pub type MakesFallback = fn() -> Option<Box<dyn GlyphFallback>>;
 
-/// One character as the system draws it. In pixels, from where the line is written.
+/// Pixel payload of a rasterized fallback glyph or color emoji cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackPixels {
+    /// Single-channel alpha coverage mask (`width * height` bytes, row-major top-down).
+    Alpha(Vec<u8>),
+    /// Premultiplied `0xAARRGGBB` (BGRA little-endian) color bitmap (`width * height` pixels).
+    ColorBgraPremul(Vec<u32>),
+}
+
+/// One character or emoji cluster as the system draws it. In pixels, from where the line is written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FallbackGlyph {
     pub left: i32,
@@ -101,14 +110,42 @@ pub struct FallbackGlyph {
     pub width: usize,
     pub height: usize,
     pub advance: f32,
-    /// How much of each pixel it covers, row by row from the top.
-    pub coverage: Vec<u8>,
+    /// Pixel payload, row by row from the top.
+    pub pixels: FallbackPixels,
 }
 
-/// Draws characters the interface's own fonts do not have, with whatever font the system has.
+/// Draws characters and emoji clusters the interface's own fonts do not have, with whatever font
+/// the system has.
 pub trait GlyphFallback: Send {
     fn has(&self, ch: char) -> bool;
     fn glyph(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph>;
+
+    /// Whether the fallback can draw `cluster` (a single character or multi-codepoint sequence).
+    fn has_cluster(&self, cluster: &str) -> bool {
+        let mut chars = cluster.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => self.has(ch),
+            _ => false,
+        }
+    }
+
+    /// Rasterizes `cluster` (a single character or multi-codepoint emoji sequence).
+    ///
+    /// `ink` is the foreground `(r, g, b)` used when a cluster renders monochrome glyphs (such as
+    /// Windows country-flag letter pairs).
+    fn cluster(
+        &self,
+        cluster: &str,
+        bold: bool,
+        px: f32,
+        _ink: (u8, u8, u8),
+    ) -> Option<FallbackGlyph> {
+        let mut chars = cluster.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => self.glyph(ch, bold, px),
+            _ => None,
+        }
+    }
 }
 
 /// OS abstraction for high-performance directory listing, file operations, clipboard, and previews.

@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use fontdue::{Font, FontSettings, Metrics};
-use shell_ports::{FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts};
+use shell_ports::{
+    FallbackPixels, FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts,
+};
 
 use crate::bitmap_font::{
     draw_text_premul as fallback_draw_text, measure_text_width as fallback_measure,
@@ -332,7 +334,10 @@ impl TextEngine {
                         advance_width: glyph.advance,
                         ..Metrics::default()
                     };
-                    (metrics, glyph.coverage)
+                    match glyph.pixels {
+                        FallbackPixels::Alpha(coverage) => (metrics, coverage),
+                        FallbackPixels::ColorBgraPremul(_) => font.rasterize(ch, actual_px),
+                    }
                 }
                 None => font.rasterize(ch, actual_px),
             };

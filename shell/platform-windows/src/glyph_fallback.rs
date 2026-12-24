@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use shell_ports::{FallbackGlyph, GlyphFallback};
+use shell_ports::{FallbackGlyph, FallbackPixels, GlyphFallback};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DeleteDC, DeleteObject, FIXED, GDI_ERROR, GET_GLYPH_OUTLINE_FORMAT, GGI_MARK_NONEXISTING_GLYPHS,
@@ -186,7 +186,7 @@ impl GlyphFallback for SystemGlyphs {
             width: wide,
             height: tall,
             advance: f32::from(size.gmCellIncX),
-            coverage,
+            pixels: FallbackPixels::Alpha(coverage),
         })
     }
 }
@@ -229,10 +229,13 @@ mod tests {
             return;
         }
         let glyph = glyphs.glyph('ア', true, 32.0).expect("a drawing of it");
-        assert_eq!(glyph.coverage.len(), glyph.width * glyph.height);
+        let FallbackPixels::Alpha(coverage) = &glyph.pixels else {
+            panic!("expected grayscale alpha mask for CJK fallback");
+        };
+        assert_eq!(coverage.len(), glyph.width * glyph.height);
         assert!((24.0..=34.0).contains(&glyph.advance), "as wide as it is tall: {}", glyph.advance);
         assert!(glyph.height > 16 && glyph.bottom.abs() < 8, "on the line: {}", glyph.bottom);
-        assert!(glyph.coverage.contains(&255) && glyph.coverage.contains(&0));
+        assert!(coverage.contains(&255) && coverage.contains(&0));
 
         let mut text = TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts());
         assert_eq!(text.without_missing("アイドル 👋", FontFace::Semibold), "アイドル");

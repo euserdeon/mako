@@ -4,9 +4,9 @@
 pub mod finder;
 
 pub use finder::{
-    ClipboardFiles, DriveVolume, FallbackGlyph, FileIconPort, FilesystemPort, FontFaceSlot,
-    FontSourcePort, FsEntryRaw, GlyphFallback, KnownFolderKind, LoadFontFace, MakesFallback,
-    SystemFonts,
+    ClipboardFiles, DriveVolume, FallbackGlyph, FallbackPixels, FileIconPort, FilesystemPort,
+    FontFaceSlot, FontSourcePort, FsEntryRaw, GlyphFallback, KnownFolderKind, LoadFontFace,
+    MakesFallback, SystemFonts,
 };
 
 use shell_core::{IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo};
