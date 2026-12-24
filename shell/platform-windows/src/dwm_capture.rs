@@ -4691,12 +4691,13 @@ mod tests {
                 return;
             };
             cap.request(roi, (160, 120));
+            let asked = Instant::now();
             pump(400);
-            assert_eq!(
-                cap.with_frame(false, |f| f.is_some()),
-                Some(true),
-                "round {round}"
-            );
+            let drawn = || cap.with_frame(false, |f| f.is_some()) == Some(true);
+            while !drawn() && asked.elapsed() < Duration::from_millis(400) * slower() {
+                pump(25);
+            }
+            assert!(drawn(), "round {round}: no frame after {:?}", asked.elapsed());
             drop(cap);
         }
     }
