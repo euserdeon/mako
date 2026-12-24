@@ -120,6 +120,7 @@ pub mod menu_bar_icons;
 pub mod menu_bar_window;
 #[cfg(windows)]
 mod menu_scroll;
+#[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
 mod mission_control;
