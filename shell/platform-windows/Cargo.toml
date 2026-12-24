@@ -22,6 +22,11 @@ finder-ui.workspace = true
 space-core.workspace = true
 notes-core.workspace = true
 media-core.workspace = true
+# Lock-free SPSC ring buffer, high-quality drift resampling, and pure-Rust WSOLA time-stretch
+# for Mako Media's real-time audio pipeline.
+rtrb = "0.4"
+rubato = "5.1"
+wsola = "0.3"
 windows-core = "0.101"
 windows-numerics = "0.101"
 # Sonari's pages: the WebView2 runtime Windows keeps up to date. Its bindings are made with an
