@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use fontdue::{Font, FontSettings, Metrics};
+use shell_core::{IconBitmap, TextCluster, contains_emoji_cluster, text_clusters};
 use shell_ports::{
     FallbackPixels, FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts,
 };
@@ -40,6 +41,9 @@ const MAX_TEXT_PX: f32 = 240.0;
 const GLYPH_CACHE_INITIAL_CAP: usize = 128;
 const GLYPH_CACHE_MAX_ENTRIES: usize = 2048;
 const GLYPH_CACHE_SHRINK_CAP: usize = 256;
+const CLUSTER_CACHE_MAX_ENTRIES: usize = 512;
+const CLUSTER_CACHE_SHRINK_CAP: usize = 64;
+const DEFAULT_MEASURE_ARGB: u32 = 0xFF_1E1E1E;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FontBytesKey {
@@ -157,6 +161,35 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClusterKey {
+    cluster: Box<str>,
+    size_half_px: u16,
+    /// Foreground RGB (`0x00RRGGBB`) only for regional-indicator country flags (which Windows draws
+    /// as monochrome letters); `None` for all color emojis so they cache once across themes.
+    ink_rgb: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedColorGlyph {
+    metrics: Metrics,
+    bitmap: IconBitmap,
+}
+
+#[inline]
+fn is_country_flag(cluster: &str) -> bool {
+    let mut chars = cluster.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some('\u{1F1E6}'..='\u{1F1FF}'), Some('\u{1F1E6}'..='\u{1F1FF}'), None)
+    )
+}
+
+#[inline]
+fn quantize_half_px(size_px: f32) -> u16 {
+    (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16
+}
+
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
@@ -167,6 +200,7 @@ pub struct TextEngine {
     mono: OnceCell<Option<Arc<Font>>>,
     load_face: Option<LoadFontFace>,
     cache: HashMap<GlyphKey, CachedGlyph>,
+    cluster_cache: HashMap<ClusterKey, Option<CachedColorGlyph>>,
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
     fallback: OnceCell<Option<Box<dyn GlyphFallback>>>,
@@ -199,6 +233,7 @@ impl TextEngine {
             mono: eager_cell(&fonts.mono),
             load_face: fonts.load_face,
             cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
+            cluster_cache: HashMap::new(),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
             gamma_lut,
@@ -288,21 +323,106 @@ impl TextEngine {
             || self.fallback().is_some_and(|fallback| fallback.has(ch))
     }
 
+    /// Whether there is a drawing of `cluster` (a single character or an emoji sequence).
+    pub fn can_draw_cluster(&self, cluster: TextCluster<'_>, face: FontFace) -> bool {
+        if cluster.is_emoji {
+            return self
+                .fallback()
+                .is_some_and(|fallback| fallback.has_cluster(cluster.text));
+        }
+        cluster
+            .text
+            .chars()
+            .next()
+            .is_some_and(|ch| self.can_draw(ch, face))
+    }
+
     fn fallback(&self) -> Option<&dyn GlyphFallback> {
         self.fallback.get_or_init(|| self.makes_fallback.and_then(|make| make())).as_deref()
     }
 
-    /// `text` without what its font has no drawing of (emoji, mostly), which would come out as
-    /// empty boxes. All of it when there would be nothing left.
+    /// `text` without what its font and fallback have no drawing of, which would come out as empty
+    /// boxes. All of it when there would be nothing left.
     pub fn without_missing(&self, text: &str, face: FontFace) -> String {
-        let there: String =
-            text.chars().filter(|ch| ch.is_whitespace() || self.can_draw(*ch, face)).collect();
-        let there = there.split_whitespace().collect::<Vec<_>>().join(" ");
-        if there.is_empty() { text.to_string() } else { there }
+        let mut there = String::with_capacity(text.len());
+        for cluster in text_clusters(text) {
+            if cluster.text.chars().all(char::is_whitespace) || self.can_draw_cluster(cluster, face)
+            {
+                there.push_str(cluster.text);
+            }
+        }
+        let collapsed = there.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            text.to_string()
+        } else {
+            collapsed
+        }
+    }
+
+    fn get_or_rasterize_cluster(
+        &mut self,
+        cluster: &str,
+        face: FontFace,
+        size_px: f32,
+        ink_argb: u32,
+    ) -> Option<&CachedColorGlyph> {
+        let size_half_px = quantize_half_px(size_px);
+        let ink_rgb = is_country_flag(cluster).then_some(ink_argb & 0x00FF_FFFF);
+        let key = ClusterKey {
+            cluster: cluster.into(),
+            size_half_px,
+            ink_rgb,
+        };
+        if !self.cluster_cache.contains_key(&key) {
+            if self.cluster_cache.len() >= CLUSTER_CACHE_MAX_ENTRIES {
+                self.cluster_cache.clear();
+                self.cluster_cache.shrink_to(CLUSTER_CACHE_SHRINK_CAP);
+            }
+            let actual_px = (size_half_px as f32) * 0.5;
+            let is_bold = matches!(
+                face,
+                FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic
+            );
+            let rgb = (
+                ((ink_argb >> 16) & 0xFF) as u8,
+                ((ink_argb >> 8) & 0xFF) as u8,
+                (ink_argb & 0xFF) as u8,
+            );
+            let entry = self
+                .fallback()
+                .and_then(|fb| fb.cluster(cluster, is_bold, actual_px, rgb))
+                .and_then(|glyph| match glyph.pixels {
+                    FallbackPixels::ColorBgraPremul(pixels)
+                        if glyph.width > 0
+                            && glyph.height > 0
+                            && pixels.len() == glyph.width * glyph.height =>
+                    {
+                        let metrics = Metrics {
+                            xmin: glyph.left,
+                            ymin: glyph.bottom,
+                            width: glyph.width,
+                            height: glyph.height,
+                            advance_width: glyph.advance,
+                            ..Metrics::default()
+                        };
+                        Some(CachedColorGlyph {
+                            metrics,
+                            bitmap: IconBitmap::new(
+                                glyph.width as u32,
+                                glyph.height as u32,
+                                pixels,
+                            ),
+                        })
+                    }
+                    _ => None,
+                });
+            self.cluster_cache.insert(key.clone(), entry);
+        }
+        self.cluster_cache.get(&key).and_then(Option::as_ref)
     }
 
     fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_px: f32) -> Option<&CachedGlyph> {
-        let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+        let size_half_px = quantize_half_px(size_px);
         let key = GlyphKey {
             face,
             ch,
@@ -349,36 +469,53 @@ impl TextEngine {
         self.cache.get(&key)
     }
 
+    fn cluster_advance(&mut self, cluster: TextCluster<'_>, face: FontFace, size_px: f32) -> f32 {
+        if cluster.is_emoji
+            && let Some(g) =
+                self.get_or_rasterize_cluster(cluster.text, face, size_px, DEFAULT_MEASURE_ARGB)
+        {
+            return g.metrics.advance_width;
+        }
+        if self.has_truetype() {
+            let Some(first) = cluster.text.chars().next() else {
+                return 0.0;
+            };
+            self.get_or_rasterize(face, first, size_px)
+                .map_or(size_px * 0.5, |g| g.metrics.advance_width)
+        } else {
+            let scale = (size_px / 9.0).round().max(1.0) as usize;
+            (6 * scale * cluster.char_len()) as f32
+        }
+    }
+
     /// Measures horizontal advance width of `text` in pixels.
     pub fn measure_width(&mut self, text: &str, face: FontFace, size_px: f32) -> f32 {
-        if !self.has_truetype() {
+        if !self.has_truetype() && !contains_emoji_cluster(text) {
             let scale = (size_px / 9.0).round().max(1.0) as usize;
             return fallback_measure(text, scale) as f32;
         }
         let mut width = 0.0_f32;
-        for ch in text.chars() {
-            if let Some(g) = self.get_or_rasterize(face, ch, size_px) {
-                width += g.metrics.advance_width;
-            }
+        for cluster in text_clusters(text) {
+            width += self.cluster_advance(cluster, face, size_px);
         }
         width
     }
 
     /// Measures cumulative x-offsets (`0..=chars.len()`) for rich-text caret & hit-testing.
+    ///
+    /// Multi-codepoint emoji clusters assign their full visual advance to the cluster span so
+    /// `offsets[cluster.char_start]` is the left edge and `offsets[cluster.char_end]` is the right
+    /// edge (with trailing codepoints inside the cluster sharing the right-edge offset so line
+    /// wrapping never splits a cluster).
     pub fn measure_char_offsets(&mut self, text: &str, face: FontFace, size_px: f32) -> Vec<f32> {
         let mut xs = Vec::with_capacity(text.chars().count() + 1);
         let mut acc = 0.0_f32;
         xs.push(0.0);
-        for ch in text.chars() {
-            let adv = if self.has_truetype() {
-                self.get_or_rasterize(face, ch, size_px)
-                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
-            } else {
-                let scale = (size_px / 9.0).round().max(1.0) as usize;
-                (6 * scale) as f32
-            };
-            acc += adv;
-            xs.push(acc);
+        for cluster in text_clusters(text) {
+            acc += self.cluster_advance(cluster, face, size_px);
+            for _ in 0..cluster.char_len() {
+                xs.push(acc);
+            }
         }
         xs
     }
@@ -546,19 +683,7 @@ impl TextEngine {
         caret_argb: u32,
     ) {
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let mut char_xs = Vec::with_capacity(text.chars().count() + 1);
-        let mut x_acc = 0.0_f32;
-        char_xs.push(0.0);
-        for ch in text.chars() {
-            let adv = if self.has_truetype() {
-                self.get_or_rasterize(face, ch, size_px)
-                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
-            } else {
-                6.0
-            };
-            x_acc += adv;
-            char_xs.push(x_acc);
-        }
+        let char_xs = self.measure_char_offsets(text, face, size_px);
 
         let cur_idx = cursor_char.min(char_xs.len().saturating_sub(1));
         let caret_rel_x = char_xs[cur_idx];
@@ -618,18 +743,13 @@ impl TextEngine {
         let budget = (max_width - ell_w).max(0.0);
         let mut out = String::new();
         let mut acc = 0.0_f32;
-        for ch in text.chars() {
-            let w = if self.has_truetype() {
-                self.get_or_rasterize(face, ch, size_px)
-                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
-            } else {
-                6.0
-            };
+        for cluster in text_clusters(text) {
+            let w = self.cluster_advance(cluster, face, size_px);
             if acc + w > budget {
                 break;
             }
             acc += w;
-            out.push(ch);
+            out.push_str(cluster.text);
         }
         out.push_str(ellipsis);
         out
@@ -648,22 +768,17 @@ impl TextEngine {
         let mut split_byte = 0usize;
         let mut last_space = None;
         let mut acc = 0.0_f32;
-        for (byte_idx, ch) in text.char_indices() {
-            let w = if self.has_truetype() {
-                self.get_or_rasterize(face, ch, size_px)
-                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
-            } else {
-                6.0
-            };
-            if acc + w > max_w && byte_idx > 0 {
-                split_byte = last_space.unwrap_or(byte_idx);
+        for cluster in text_clusters(text) {
+            let w = self.cluster_advance(cluster, face, size_px);
+            if acc + w > max_w && cluster.byte_start > 0 {
+                split_byte = last_space.unwrap_or(cluster.byte_start);
                 break;
             }
-            if ch == ' ' || ch == '-' || ch == '_' {
-                last_space = Some(byte_idx + ch.len_utf8());
+            if matches!(cluster.text, " " | "-" | "_") {
+                last_space = Some(cluster.byte_end);
             }
             acc += w;
-            split_byte = byte_idx + ch.len_utf8();
+            split_byte = cluster.byte_end;
         }
         let line1 = text[..split_byte].trim_end().to_string();
         let rest = text[split_byte..].trim_start();
@@ -686,7 +801,8 @@ impl TextEngine {
         size_px: f32,
         argb: u32,
     ) {
-        if !self.has_truetype() {
+        let has_tt = self.has_truetype();
+        if !has_tt && !contains_emoji_cluster(text) {
             let scale = (size_px / 9.0).round().max(1.0) as usize;
             let ty = (baseline_y - (7 * scale) as f32).round() as i32;
             fallback_draw_text(
@@ -701,11 +817,47 @@ impl TextEngine {
             return;
         }
 
+        let opacity = ((argb >> 24) & 0xFF) as f32 / 255.0;
         let mut pen_x = x0;
-        for ch in text.chars() {
+        for cluster in text_clusters(text) {
             if pen_x > canvas.clip.x1 as f32 {
                 break;
             }
+            if cluster.is_emoji
+                && let Some(glyph) = self.get_or_rasterize_cluster(cluster.text, face, size_px, argb)
+            {
+                let gx = (pen_x + glyph.metrics.xmin as f32).round();
+                let gy = (baseline_y - glyph.metrics.height as f32 - glyph.metrics.ymin as f32)
+                    .round();
+                let gw = glyph.metrics.width as f32;
+                let gh = glyph.metrics.height as f32;
+                let adv = glyph.metrics.advance_width;
+                if gw > 0.0 && gh > 0.0 && gx + gw > canvas.clip.x0 as f32 {
+                    canvas.blit_bitmap(&glyph.bitmap, RectF::new(gx, gy, gw, gh), opacity);
+                }
+                pen_x += adv;
+                continue;
+            }
+
+            if !has_tt {
+                let scale = (size_px / 9.0).round().max(1.0) as usize;
+                let ty = (baseline_y - (7 * scale) as f32).round() as i32;
+                fallback_draw_text(
+                    canvas.pixels,
+                    (canvas.width, canvas.height),
+                    cluster.text,
+                    (pen_x.round() as i32, ty),
+                    argb,
+                    1.0,
+                    scale,
+                );
+                pen_x += (6 * scale * cluster.char_len()) as f32;
+                continue;
+            }
+
+            let Some(ch) = cluster.text.chars().next() else {
+                continue;
+            };
             let glyph = match self.get_or_rasterize(face, ch, size_px) {
                 Some(g) => g,
                 None => continue,
@@ -818,5 +970,79 @@ mod tests {
         // Second measure caches the OnceCell result (no repeat loader call).
         let _ = engine.measure_width("World", FontFace::Regular, 13.0);
         assert_eq!(REGULAR_CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn color_emoji_clusters_measure_ellipsize_and_blit_in_color() {
+        struct FakeColorEmoji;
+        impl GlyphFallback for FakeColorEmoji {
+            fn has(&self, _ch: char) -> bool {
+                false
+            }
+            fn glyph(&self, _ch: char, _bold: bool, _px: f32) -> Option<shell_ports::FallbackGlyph> {
+                None
+            }
+            fn has_cluster(&self, cluster: &str) -> bool {
+                matches!(cluster, "😀" | "👍🏿" | "🧑‍💻")
+            }
+            fn cluster(
+                &self,
+                cluster: &str,
+                _bold: bool,
+                px: f32,
+                _ink: (u8, u8, u8),
+            ) -> Option<shell_ports::FallbackGlyph> {
+                if !self.has_cluster(cluster) {
+                    return None;
+                }
+                let side = px.round().max(10.0) as usize;
+                // Distinct premultiplied warm yellow pixel `0xFF_FFCC22`.
+                let pixels = vec![0xFF_FFCC22u32; side * side];
+                Some(shell_ports::FallbackGlyph {
+                    left: 0,
+                    bottom: -2,
+                    width: side,
+                    height: side,
+                    advance: side as f32 + 2.0,
+                    pixels: FallbackPixels::ColorBgraPremul(pixels),
+                })
+            }
+        }
+
+        let fonts = SystemFonts {
+            fallback: Some(|| Some(Box::new(FakeColorEmoji))),
+            ..SystemFonts::default()
+        };
+        let mut engine = TextEngine::from_system_fonts(&fonts);
+
+        // Compound ZWJ & toned clusters stay atomic in offsets and ellipsizing.
+        let s = "A👍🏿🧑‍💻";
+        let offsets = engine.measure_char_offsets(s, FontFace::Regular, 16.0);
+        assert_eq!(offsets.len(), s.chars().count() + 1);
+        let emoji_w = offsets[3] - offsets[1];
+        assert!((emoji_w - 18.0).abs() < 0.01, "expected 18px cluster advance, got {emoji_w}");
+        assert_eq!(offsets[2], offsets[3], "trailing char shares right edge of cluster");
+        assert_eq!(offsets[4], offsets[6], "ZWJ cluster spans atomically");
+
+        // 4 clusters = 72px; with 5x7 fallback ellipsis ("..." = 36px at scale 2), budget 58 - 36 = 22px
+        // fits the first whole cluster ("👍🏿", 18px) and stops before the second ("🧑‍💻", 18px).
+        let cut = engine.ellipsize("👍🏿🧑‍💻😀😀", FontFace::Regular, 16.0, 58.0);
+        assert_eq!(cut, "👍🏿...");
+
+        // Blitting preserves the emoji's full color rather than tinting it to the text ink.
+        let mut pixels = vec![0xFF_FFFFFFu32; 80 * 32];
+        let mut canvas = Canvas::new(&mut pixels, 80, 32);
+        engine.draw_text_in_rect(
+            &mut canvas,
+            "😀",
+            RectF::new(4.0, 4.0, 60.0, 24.0),
+            FontFace::Regular,
+            16.0,
+            0xFF_1D1D22,
+        );
+        assert!(
+            pixels.contains(&0xFF_FFCC22),
+            "expected color emoji pixel 0xFF_FFCC22 on canvas"
+        );
     }
 }
