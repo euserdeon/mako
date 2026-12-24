@@ -434,7 +434,11 @@ fn kept_page(kept: Kept, facts: &Facts<'_>) -> Page {
     let (names, entries, orders) = match kept {
         Kept::Passwords => {
             first.rows.push(toggle(Key::SavePasswords, t.autofill_passwords, facts.set.save_passwords));
-            first.note = t.forms_note.to_string();
+            first.rows.push(button(Key::ImportPasswords, t.import_title, t.import_choose));
+            first.note = match facts.about.passwords_status.as_str() {
+                "" => format!("{} {}", t.forms_note, t.import_passwords_how),
+                status => status.to_string(),
+            };
             let entry = |login: &Login| Entry {
                 detail: if login.username.is_empty() { t.password_no_user.to_string() } else { login.username.clone() },
                 goes: true,

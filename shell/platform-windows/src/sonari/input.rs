@@ -12,6 +12,7 @@ use shell_ui::AnchorPlacement;
 
 use super::favorites::{favorite_menu, folder_menu};
 use super::favorites_menu::Hung;
+use super::import::File;
 use super::layout::Hit;
 use super::menus::{self, Action, RowKind};
 use super::pages::{PageHit, Section, SideRow, SidebarList, overview_close, overview_thumb};
@@ -842,6 +843,7 @@ impl SonariApp {
                             self.open_tab(window, super::update::PAGE, true);
                             self.after_switch(window);
                         }
+                        Key::Relaunch => self.ask_restart(window),
                         Key::Proxy => open_external_url("ms-settings:network-proxy"),
                         Key::Certificates => {
                             let _ = std::process::Command::new("rundll32.exe")
@@ -860,7 +862,18 @@ impl SonariApp {
                         Key::ExtOpen(n) => self.open_extension_page(window, n),
                         Key::ExtRemove(n) => self.ask_remove_extension(window, n),
                         Key::Import(n) => self.import_browser(n),
-                        Key::ImportFile => self.pending_import_file = true,
+                        Key::ImportFile => self.ask_import(File::Bookmarks),
+                        Key::ImportPasswords => self.ask_import(File::Passwords),
+                        Key::ImportedTabs => {
+                            let group = self.about.imported_tabs.as_ref().map(|&(group, _)| group);
+                            if group.is_some_and(|id| self.hold_group(id)) {
+                                self.show_set(window, group, true);
+                            } else {
+                                // It was deleted since: its line goes too.
+                                self.about.imported_tabs = None;
+                                self.prefs_changed();
+                            }
+                        }
                         Key::Reset => {
                             // What the user made of the Start Page is no setting: it has its own reset.
                             self.prefs.settings.reset();
@@ -947,7 +960,7 @@ impl SonariApp {
                     menus::tab_menu(t, &tab, &self.around_tab(tab.id))
                 })
             }
-            Some(Hit::NewTab) => Some(menus::new_menu(t, self.tabs.closed().next().is_some())),
+            Some(Hit::NewTab) => Some(menus::new_menu(t, self.reopens())),
             Some(Hit::PageMenu) => return self.open_page_options(),
             _ => match self.page_hit_at(x, y).0 {
                 Some(PageHit::Start(section, n)) => {
@@ -1707,9 +1720,9 @@ impl AppWindowHandler for SonariApp {
             }
             self.paint(window);
         }
-        if let Some(file) = self.import_file_chosen.take() {
-            if let Some(file) = file {
-                self.import_file(&file);
+        if let Some(chosen) = self.import_chosen.take() {
+            if let Some((file, path)) = chosen {
+                self.import_file(file, &path);
             }
             self.paint(window);
         }
@@ -1720,11 +1733,14 @@ impl AppWindowHandler for SonariApp {
             self.paint(window);
         }
         self.ask_export(window);
-        if std::mem::take(&mut self.pending_import_file) {
-            let chosen = self.import_file_chosen.clone();
-            let name = self.strings().import_file;
+        if let Some(file) = self.pending_import.take() {
+            let chosen = self.import_chosen.clone();
+            let name = match file {
+                File::Bookmarks => self.strings().import_file,
+                File::Passwords => self.strings().import_passwords,
+            };
             super::dialogs::ask(window.hwnd(), window.wake_handle(), move |owner| {
-                chosen.set(super::dialogs::open_file(owner, name, "*.html;*.htm"));
+                chosen.set(super::dialogs::open_file(owner, name, file.spec()).map(|path| (file, path)));
             });
         }
         if let Some((pick, chosen)) = self.picked.take() {

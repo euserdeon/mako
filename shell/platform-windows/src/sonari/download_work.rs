@@ -18,7 +18,7 @@ use super::dialog::{Answer, Ask, AskKind};
 use super::downloads_view::{self, DownloadHit, Part, main_part};
 use super::together::Order;
 use super::web::{Again, DownloadEnd};
-use super::{Command, SonariApp, Surface, downloads_page, in_parts, is_safe_file, menus, now_secs, opener};
+use super::{Command, Damage, SonariApp, Surface, downloads_page, in_parts, is_safe_file, menus, now_secs, opener};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
 /// What a window tells the others like it of the files in its list.
@@ -31,6 +31,12 @@ pub(super) enum FileNews {
 
 /// The engine's own ways to say that a page's address became a file: it stopped loading it.
 const TURNED_TO_FILE: [i32; 2] = [9, 14];
+
+/// What is drawn again as a file gets further, with `shown` under the chrome: the ring on the
+/// toolbar, and the page of all the files when that is what is looked at.
+fn got_further(shown: Surface) -> Damage {
+    if shown == Surface::Downloads { Damage::Redraw } else { Damage::Chrome }
+}
 
 impl SonariApp {
     pub(super) fn downloads_geom(&self) -> Option<downloads_view::PopoverGeom> {
@@ -76,7 +82,7 @@ impl SonariApp {
         self.tell_file(window, id);
         self.list_dirty |= self.downloads_open;
         self.download_came();
-        self.mark_chrome();
+        self.damage.mark(got_further(self.surface()));
     }
 
     pub(super) fn download_changed(&mut self, window: &mut MakoAppWindow, key: u64, state: DownloadEnd) {
@@ -580,5 +586,16 @@ impl SonariApp {
             self.leaves_anyway = true;
             self.leave(window);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_of_the_files_follows_one_that_is_coming() {
+        assert_eq!(got_further(Surface::Downloads), Damage::Redraw);
+        assert_eq!(got_further(Surface::Web), Damage::Chrome, "a page of the web is not drawn again for it");
     }
 }

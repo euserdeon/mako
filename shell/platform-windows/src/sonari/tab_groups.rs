@@ -17,6 +17,7 @@ use mako_ui::widgets::text_field::{Clipboard, TextField};
 use shell_core::SonariStrings;
 use shell_core::i18n::{counted, fill};
 use shell_core::sonari::groups::{GroupId, NAME_MOST, TabGroups, Told, is_start};
+use shell_core::sonari::open_tabs::OpenTab;
 use shell_core::sonari::settings::site_key;
 use shell_core::sonari::{START_URL, Tab, display_address, is_own_page};
 use shell_ui::{GlassMenuIcon, WebIcon};
@@ -27,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{WM_SYSCHAR, WM_SYSKEYDOWN};
 use super::dialog::{Answer, Ask, AskKind};
 use super::group_side::{Held, SideLanding};
 use super::layout::Hit;
+use super::left::Reopens;
 use super::menus::{Action, Builder};
 use super::pages::SideRow;
 use super::start_buttons::Beside;
@@ -450,6 +452,12 @@ impl SonariApp {
             return;
         }
         self.asleep.insert(id);
+        // The name it had when it was last seen, until the page says its own.
+        if let Some(tab) = self.tabs.get_mut(id).filter(|tab| tab.title.is_empty())
+            && let Some(title) = self.library.title_of(&url)
+        {
+            tab.title = title.to_string();
+        }
         // Its site's own icon, kept from a visit, until the page gives its own.
         if let Some(site) = site_key(&url)
             && let Some(icon) = self.site_icons.get(&site).cloned().or_else(|| self.favicons.load(&site))
@@ -777,6 +785,13 @@ impl SonariApp {
         self.begin_naming(window, id);
     }
 
+    /// The pages another browser had open become a group called after it, to load as they are looked
+    /// at. Bringing them again adds those that are new to it.
+    pub(super) fn bring_open_tabs(&mut self, browser: &str, tabs: Vec<OpenTab>) -> GroupId {
+        let shared = Rc::clone(&self.shared);
+        shared.groups.change(|list| list.take_in(browser, tabs))
+    }
+
     /// The name of group `id` becomes a field on its line of the sidebar, all of it chosen.
     pub(super) fn begin_naming(&mut self, window: &mut MakoAppWindow, id: GroupId) {
         self.end_naming(true);
@@ -902,9 +917,17 @@ impl SonariApp {
         Some(id)
     }
 
-    /// The tab closed last comes back where it was, its group coming to the front with it.
+    /// The tab closed last comes back where it was, its group coming to the front with it; or the
+    /// window, when that closed after it.
     pub(super) fn reopen_tab(&mut self, window: &mut MakoAppWindow) {
-        while let Some(closed) = self.tabs.take_closed_tab() {
+        while let Some(last) = self.reopens() {
+            if last == Reopens::Window {
+                self.reopen_window(window);
+                return;
+            }
+            let Some(closed) = self.tabs.take_closed_tab() else {
+                return;
+            };
             if closed.group.is_some_and(|id| !self.hold_group(id)) {
                 continue;
             }

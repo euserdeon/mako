@@ -290,6 +290,11 @@ impl Library {
         self.history.clear();
     }
 
+    /// What the page at `url` was called when it was last seen.
+    pub fn title_of(&self, url: &str) -> Option<&str> {
+        self.history.iter().find(|visit| visit.url == url).map(|visit| visit.title.as_str()).filter(|title| !title.is_empty())
+    }
+
     pub fn remove_visit(&mut self, url: &str) {
         self.history.retain(|v| !same_page(&v.url, url));
     }
@@ -387,6 +392,16 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_called_what_it_was_when_last_seen() {
+        let mut library = Library::default();
+        library.record_visit("https://a.com/one", "One", 10);
+        library.record_visit("https://a.com/none", "", 11);
+        assert_eq!(library.title_of("https://a.com/one"), Some("One"));
+        assert_eq!(library.title_of("https://a.com/none"), None, "no name is not a name");
+        assert_eq!(library.title_of("https://a.com/other"), None);
+    }
 
     #[test]
     fn another_windows_lists_win_and_both_histories_are_kept() {

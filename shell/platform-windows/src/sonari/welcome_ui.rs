@@ -9,11 +9,12 @@ use mako_ui::geom::RectF;
 use mako_ui::widgets::switch::{SwitchMotion, SwitchPhysics, TRAVEL};
 use shell_core::Language;
 use shell_core::i18n::{LanguagePreference, sonari_strings_in};
-use shell_core::sonari::settings::{SearchEngine, SonariSettings, TabLayout, ThemeChoice};
+use shell_core::sonari::groups::GroupId;
+use shell_core::sonari::settings::{OpensWith, SearchEngine, SonariSettings, TabLayout, ThemeChoice};
 use shell_core::sonari::{OwnPage, START_URL};
 
 use super::glass_layer::GlassLayer;
-use super::import::{Browser, Outcome};
+use super::import::{Browser, File, Outcome};
 use super::language::language_name;
 use super::prefs::{self, Key};
 use super::welcome::{self, Bringing, Geom, Look, Page, Part, Step};
@@ -58,15 +59,24 @@ struct Guide {
     shown: Option<(Ground, Page, Geom)>,
 }
 
+/// Where something is brought over from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Browser(Browser),
+    File(File),
+}
+
 #[derive(Default)]
 pub(super) struct Welcome {
     guide: Option<Guide>,
     layer: Option<WelcomeLayer>,
     /// Since when the layer is fading away.
     going: Option<Instant>,
-    /// What is being brought over from here (none is the bookmarks file), and what came.
-    bringing: Option<Option<Browser>>,
-    brought: Vec<Browser>,
+    /// What is being brought over from here, and what came.
+    bringing: Option<Source>,
+    brought: Vec<Source>,
+    /// The group with the tabs that were open in another browser: what is shown at the end.
+    pub(super) tabs: Option<GroupId>,
     pixels: Vec<u32>,
 }
 
@@ -120,11 +130,15 @@ impl Welcome {
     /// An import ended, wherever it was asked for.
     pub(super) fn came(&mut self, outcome: &Outcome) {
         self.bringing = None;
-        // One whose history was in use is offered again, as its message says.
-        if let Outcome::Read { from: Some(browser), history_locked: false, .. } = outcome
-            && !self.brought.contains(browser)
-        {
-            self.brought.push(*browser);
+        // One whose history or tabs were in use is offered again, as its message says.
+        let source = match outcome {
+            Outcome::Read { from: Some(browser), history_locked: false, tabs: Some(_), .. } => Source::Browser(*browser),
+            Outcome::Logins(_) => Source::File(File::Passwords),
+            // There may be another file of bookmarks.
+            _ => return,
+        };
+        if !self.brought.contains(&source) {
+            self.brought.push(source);
         }
     }
 }
@@ -137,6 +151,8 @@ fn program(browser: Browser) -> Option<String> {
         Browser::Brave => "BraveHTML",
         Browser::Vivaldi => "VivaldiHTM",
         Browser::Opera => "OperaStable",
+        // Not known for sure what Windows calls it: it has a globe.
+        Browser::OperaGx => return None,
         // Named after the folder it is installed in; this is the usual one.
         Browser::Firefox => "FirefoxHTML-308046B0AF4A39CB",
     };
@@ -185,6 +201,7 @@ impl SonariApp {
         self.file_icons.ask(own_program(), large);
         self.welcome.layer = Some(layer);
         self.welcome.going = None;
+        self.welcome.tabs = None;
         self.welcome.guide = Some(Guide {
             step: Step::default(),
             again,
@@ -222,7 +239,10 @@ impl SonariApp {
             self.prefs.settings.welcomed = true;
             self.settings_changed(window);
         }
-        if done && guide.again {
+        let tabs = self.welcome.tabs.take().filter(|_| done);
+        if tabs.is_some() {
+            self.show_set(window, tabs, true);
+        } else if done && guide.again {
             self.open_own(window, START_URL, |page| matches!(page, OwnPage::NewTab));
         } else {
             self.focus_page(window);
@@ -234,9 +254,9 @@ impl SonariApp {
         let set = self.settings();
         let t = self.strings();
         let busy = self.importer.busy;
-        let bringing = |what: Option<Browser>| match self.welcome.bringing {
+        let bringing = |what: Source| match self.welcome.bringing {
             Some(now) if busy && now == what => Bringing::Busy,
-            _ if what.is_some_and(|browser| self.welcome.brought.contains(&browser)) => Bringing::Brought,
+            _ if self.welcome.brought.contains(&what) => Bringing::Brought,
             // One at a time, and none into a private window.
             _ if busy || self.private => Bringing::Waiting,
             _ => Bringing::Offered,
@@ -254,9 +274,10 @@ impl SonariApp {
             browsers: self
                 .browsers
                 .iter()
-                .map(|found| (found.browser, browser_name(t, found.browser), bringing(Some(found.browser))))
+                .map(|found| (found.browser, browser_name(t, found.browser), bringing(Source::Browser(found.browser))))
                 .collect(),
-            file: bringing(None),
+            file: bringing(Source::File(File::Bookmarks)),
+            passwords: bringing(Source::File(File::Passwords)),
             status: match self.private {
                 true => t.welcome_import_private.to_string(),
                 false => self.about.import_status.clone(),
@@ -268,6 +289,7 @@ impl SonariApp {
             color_in_tab_bar: set.color_in_tab_bar,
             block_trackers: set.block_trackers,
             save_passwords: set.save_passwords,
+            tabs_come_back: set.opens_with == OpensWith::LastSession,
             icons: guide.programs.iter().filter(|(_, exe)| self.file_icons.get(exe).is_some()).count(),
             hover: guide.hover,
             pressed: guide.pressed,
@@ -578,13 +600,14 @@ impl SonariApp {
             }
             Part::Import(n) => {
                 if let Some(found) = self.browsers.get(n).filter(|_| !self.importer.busy) {
-                    self.welcome.bringing = Some(Some(found.browser));
+                    self.welcome.bringing = Some(Source::Browser(found.browser));
                     self.import_browser(n);
                 }
             }
-            Part::ImportFile => {
-                self.welcome.bringing = Some(None);
-                self.pending_import_file = true;
+            Part::ImportFile | Part::ImportPasswords => {
+                let file = if part == Part::ImportFile { File::Bookmarks } else { File::Passwords };
+                self.welcome.bringing = Some(Source::File(file));
+                self.ask_import(file);
             }
             Part::DefaultBrowser => super::input::make_default_browser(),
             Part::Back => self.welcome_go(step.back()),
@@ -664,15 +687,18 @@ mod tests {
 
     #[test]
     fn what_was_brought_over_is_marked_unless_its_history_was_in_use() {
-        let read = |from, history_locked| Outcome::Read { from, imported: Default::default(), history_locked };
-        let mut welcome = Welcome { bringing: Some(Some(Browser::Chrome)), ..Welcome::default() };
+        let read = |from, history_locked| Outcome::Read { from, imported: Default::default(), history_locked, tabs: Some(Vec::new()) };
+        let mut welcome = Welcome { bringing: Some(Source::Browser(Browser::Chrome)), ..Welcome::default() };
         welcome.came(&read(Some(Browser::Chrome), true));
         assert!(welcome.brought.is_empty() && welcome.bringing.is_none());
+        welcome.came(&Outcome::Read { from: Some(Browser::Chrome), imported: Default::default(), history_locked: false, tabs: None });
+        assert!(welcome.brought.is_empty(), "its tabs were in use");
         for _ in 0..2 {
             welcome.came(&read(Some(Browser::Chrome), false));
         }
         welcome.came(&read(None, false));
         welcome.came(&Outcome::Failed(Some(Browser::Edge)));
-        assert_eq!(welcome.brought, [Browser::Chrome]);
+        welcome.came(&Outcome::NoLogins);
+        assert_eq!(welcome.brought, [Source::Browser(Browser::Chrome)]);
     }
 }

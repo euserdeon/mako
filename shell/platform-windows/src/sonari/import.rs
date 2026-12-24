@@ -1,13 +1,16 @@
 //! Finding the other browsers on this PC and reading their bookmarks and history, off the
-//! window's thread.
+//! window's thread; and the files they export, bookmarks and passwords. Saved passwords and cookies
+//! each browser locks to itself: passwords come in the file the user has it export, cookies do not.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rusqlite::{Connection, OpenFlags};
 use shell_core::sonari::import::{
-    Imported, chromium_bookmarks, chromium_last_profile, chromium_time, html_bookmarks,
+    Imported, chromium_bookmarks, chromium_last_profile, chromium_time, csv_logins, html_bookmarks,
 };
+use shell_core::sonari::autofill::Login;
+use shell_core::sonari::open_tabs::{OpenTab, chromium_open_tabs, firefox_open_tabs};
 use shell_core::sonari::library::{Bookmark, MOST_DEPTH, Visit};
 
 use crate::app_window::AppWakeHandle;
@@ -22,7 +25,34 @@ pub(super) enum Browser {
     Brave,
     Vivaldi,
     Opera,
+    OperaGx,
     Firefox,
+}
+
+/// A file another browser exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum File {
+    Bookmarks,
+    Passwords,
+}
+
+impl File {
+    /// The files a dialog offers for it.
+    pub(super) fn spec(self) -> &'static str {
+        match self {
+            Self::Bookmarks => "*.html;*.htm",
+            Self::Passwords => "*.csv",
+        }
+    }
+}
+
+/// The sign-ins a passwords file had. What they are never gets into a log.
+pub(super) struct Logins(pub Vec<Login>);
+
+impl std::fmt::Debug for Logins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple(stringify!(Logins)).field(&self.0.len()).finish()
+    }
 }
 
 /// Another browser found on this PC, and the folder of its profile.
@@ -40,7 +70,13 @@ pub(super) enum Outcome {
         imported: Imported,
         /// Its history could not be read: the browser has it open.
         history_locked: bool,
+        /// The pages it had open; `None` when it has the list of them open.
+        tabs: Option<Vec<OpenTab>>,
     },
+    /// A passwords file's.
+    Logins(Logins),
+    /// The passwords file has none, or is something else.
+    NoLogins,
     Failed(Option<Browser>),
 }
 
@@ -55,12 +91,11 @@ pub(super) fn find_all() -> Vec<Found> {
         (Browser::Brave, local.as_ref().map(|l| l.join(r"BraveSoftware\Brave-Browser\User Data"))),
         (Browser::Vivaldi, local.as_ref().map(|l| l.join(r"Vivaldi\User Data"))),
         (Browser::Opera, roaming.as_ref().map(|r| r.join(r"Opera Software\Opera Stable"))),
+        (Browser::OperaGx, roaming.as_ref().map(|r| r.join(r"Opera Software\Opera GX Stable"))),
     ];
     for (browser, dir) in chromium {
         let Some(dir) = dir else { continue };
-        // Opera keeps its one profile in the folder itself.
-        let profile = if browser == Browser::Opera { dir } else { last_profile(&dir) };
-        if profile.join("Bookmarks").is_file() || profile.join("History").is_file() {
+        if let Some(profile) = chromium_profile(&dir) {
             out.push(Found { browser, profile });
         }
     }
@@ -71,6 +106,13 @@ pub(super) fn find_all() -> Vec<Found> {
         });
     }
     out
+}
+
+/// The profile in `dir` with something to bring over: the one used last, or the folder itself, where
+/// Opera kept its only one.
+fn chromium_profile(dir: &Path) -> Option<PathBuf> {
+    let kept = |profile: &PathBuf| profile.join("Bookmarks").is_file() || profile.join("History").is_file();
+    [last_profile(dir), dir.to_path_buf()].into_iter().find(kept)
 }
 
 /// The folder of the Chromium profile used last (`Local State` says), else of the first one.
@@ -127,9 +169,13 @@ impl Importer {
         self.run(move || read_browser(&found, other));
     }
 
-    /// Reads a bookmarks HTML file.
-    pub(super) fn start_file(&mut self, path: PathBuf) {
+    /// Reads a file another browser exported.
+    pub(super) fn start_file(&mut self, file: File, path: PathBuf) {
         self.run(move || match std::fs::read(&path) {
+            Ok(bytes) if file == File::Passwords => match csv_logins(&String::from_utf8_lossy(&bytes)) {
+                Some(logins) if !logins.is_empty() => Outcome::Logins(Logins(logins)),
+                _ => Outcome::NoLogins,
+            },
             Ok(bytes) => Outcome::Read {
                 from: None,
                 imported: Imported {
@@ -137,6 +183,7 @@ impl Importer {
                     history: Vec::new(),
                 },
                 history_locked: false,
+                tabs: Some(Vec::new()),
             },
             Err(_) => Outcome::Failed(None),
         });
@@ -172,13 +219,50 @@ fn read_browser(found: &Found, other: &str) -> Outcome {
         read_chromium(&found.profile)
     };
     match read {
-        Some((imported, history_locked)) => Outcome::Read {
-            from,
-            imported,
-            history_locked,
-        },
+        Some((imported, history_locked)) => {
+            let mut tabs = match found.browser {
+                Browser::Firefox => Some(firefox_tabs(&found.profile)),
+                _ => chromium_tabs(&found.profile),
+            };
+            name_tabs(tabs.as_deref_mut().unwrap_or_default(), &imported.history);
+            Outcome::Read { from, imported, history_locked, tabs }
+        }
         None => Outcome::Failed(from),
     }
+}
+
+/// A browser may write a tab down before its page says what it is called: its history knows.
+fn name_tabs(tabs: &mut [OpenTab], history: &[Visit]) {
+    for tab in tabs.iter_mut().filter(|tab| tab.title.is_empty()) {
+        if let Some(visit) = history.iter().find(|visit| visit.url == tab.url) {
+            tab.title.clone_from(&visit.title);
+        }
+    }
+}
+
+/// The pages a Chromium browser had open when it was last closed. While it is open it lets nobody
+/// read the list of them (`None`), and the one from before that is no longer true. Closed, the one
+/// from before counts when the last has no page: it was opened and closed again with nothing in it.
+fn chromium_tabs(profile: &Path) -> Option<Vec<OpenTab>> {
+    let lists = std::fs::read_dir(profile.join("Sessions")).into_iter().flatten().filter_map(Result::ok);
+    let sessions = lists.filter(|entry| entry.file_name().to_string_lossy().starts_with("Session_"));
+    // Each is called after when it was begun.
+    let mut sessions: Vec<_> = sessions.map(|entry| entry.path()).collect();
+    sessions.sort_unstable();
+    let Some(last) = sessions.pop() else {
+        return Some(Vec::new());
+    };
+    let last = std::fs::read(last).ok()?;
+    let before = sessions.iter().rev().filter_map(|path| std::fs::read(path).ok());
+    let mut read = std::iter::once(last).chain(before).filter_map(|file| chromium_open_tabs(&file));
+    Some(read.find(|tabs| !tabs.is_empty()).unwrap_or_default())
+}
+
+/// The pages Firefox had open, or has: closed it leaves the first file, and open it keeps writing
+/// the second.
+fn firefox_tabs(profile: &Path) -> Vec<OpenTab> {
+    let files = [profile.join("sessionstore.jsonlz4"), profile.join("sessionstore-backups").join("recovery.jsonlz4")];
+    files.iter().find_map(|file| firefox_open_tabs(&std::fs::read(file).ok()?)).unwrap_or_default()
 }
 
 /// Chrome, Edge, Brave, Vivaldi and Opera: a `Bookmarks` JSON file and a `History` database.
@@ -378,7 +462,67 @@ mod tests {
         assert_eq!(imported.history[0].url, "https://a.com/");
         std::fs::write(data.join("Local State"), r#"{"profile":{"last_used":"Profile 9"}}"#).unwrap();
         assert_eq!(last_profile(&data), data.join("Default"), "a folder that is not there");
+        // Opera: its profile was the folder itself, and is one inside it since.
+        assert_eq!(chromium_profile(&data), None);
+        std::fs::write(data.join("History"), "").unwrap();
+        assert_eq!(chromium_profile(&data), Some(data.clone()));
+        std::fs::create_dir_all(data.join("Default")).unwrap();
+        std::fs::write(data.join("Default").join("Bookmarks"), "{}").unwrap();
+        assert_eq!(chromium_profile(&data), Some(data.join("Default")));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_tabs_are_of_the_last_session_and_named_by_the_history() {
+        let profile = std::env::temp_dir().join(format!("sonari-tabs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        assert_eq!(chromium_tabs(&profile), Some(Vec::new()), "it keeps none");
+        let sessions = profile.join("Sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        // A tab of window 1 on a page with no title: its size, its number, its place, its address.
+        let session = |url: &str| {
+            let mut page = vec![6u8];
+            for n in [0, 5, 0, url.len() as i32] {
+                page.extend(n.to_le_bytes());
+            }
+            page.extend(url.bytes());
+            page.resize(17 + url.len().next_multiple_of(4) + 4, 0);
+            let mut file = b"SNSS\x03\0\0\0".to_vec();
+            file.extend((page.len() as u16).to_le_bytes());
+            file.extend(page);
+            file
+        };
+        std::fs::write(sessions.join("Session_13300000000000001"), session("https://before.com/")).unwrap();
+        std::fs::write(sessions.join("Session_13300000000000002"), session("https://last.com/")).unwrap();
+        std::fs::write(sessions.join("Tabs_13300000000000003"), "closed ones").unwrap();
+        let mut tabs = chromium_tabs(&profile).expect("nobody has it open");
+        assert_eq!(tabs, [OpenTab { url: "https://last.com/".into(), title: String::new() }]);
+        name_tabs(&mut tabs, &[Visit { url: "https://last.com/".into(), title: "Last".into(), ..Visit::default() }]);
+        assert_eq!(tabs[0].title, "Last");
+        // Opened once more and closed with no page.
+        let empty = sessions.join("Session_13300000000000004");
+        std::fs::write(&empty, b"SNSS\x03\0\0\0").unwrap();
+        assert_eq!(chromium_tabs(&profile).unwrap()[0].url, "https://last.com/");
+        // Open, the browser lets nobody else read it.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().write(true).share_mode(0).open(&empty).unwrap();
+        assert_eq!(chromium_tabs(&profile), None);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// How many tabs each browser of this PC has to bring, and nothing of what they are:
+    /// `cargo test -p platform-windows --lib tabs_on_this_pc -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads this PC's browsers"]
+    fn tabs_on_this_pc() {
+        for found in find_all() {
+            let tabs = match found.browser {
+                Browser::Firefox => Some(firefox_tabs(&found.profile)),
+                _ => chromium_tabs(&found.profile),
+            };
+            println!("{:?}: {:?}", found.browser, tabs.map(|tabs| tabs.len()));
+        }
     }
 
     #[test]

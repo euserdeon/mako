@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// Typed entries kept at most; the least used and oldest go first.
 pub const MOST_ENTRIES: usize = 2_000;
 /// Saved sign-ins kept at most.
-pub const MOST_LOGINS: usize = 1_000;
+pub const MOST_LOGINS: usize = 5_000;
 /// A value longer than this is not a form entry worth offering again.
 pub const LONGEST_VALUE: usize = 200;
 /// Lines of typed entries a field offers at most.

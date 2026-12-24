@@ -749,7 +749,7 @@ impl SonariApp {
                 self.import_browser(n);
                 self.fav_page.status = Some(self.about.import_status.clone());
             }
-            FavAction::ImportFile => self.pending_import_file = true,
+            FavAction::ImportFile => self.ask_import(super::import::File::Bookmarks),
             FavAction::Export => self.pending_export = true,
         }
         self.damage.mark(Damage::Full);

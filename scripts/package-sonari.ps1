@@ -164,7 +164,7 @@ try {
         "Sonari $here",
         "",
         "Sonari is free software under the GNU General Public License, version 3 (LICENSE.txt).",
-        "Its source code: https://github.com/euserdeon/mako/tree/$Commit",
+        "Its source code: https://github.com/trymakos/mako/tree/$Commit",
         "",
         "Trackers and ads are recognized with EasyPrivacy and EasyList, by the EasyList authors",
         "(https://easylist.to), with the uBlock filters, by Raymond Hill and the uBlock Origin",

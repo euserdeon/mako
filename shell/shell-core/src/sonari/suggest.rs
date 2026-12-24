@@ -56,10 +56,12 @@ pub fn completion(typed: &str, url: &str) -> Option<String> {
 
 /// The list for `typed`. `looks_like_address` is whether it would open as a site.
 pub fn suggest(typed: &str, library: &Library, looks_like_address: bool) -> Vec<Suggestion> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    suggest_at(typed, library, looks_like_address, now)
+    suggest_at(typed, library, looks_like_address, now_secs())
+}
+
+/// Seconds since 1970.
+pub(super) fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The lines for `typed` at `now`, ranked as Chrome's omnibox ranks them ([`super::omnibox`]):

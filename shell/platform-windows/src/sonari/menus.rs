@@ -4,6 +4,7 @@
 
 use super::downloads_view::Part;
 use super::favorites::FavAction;
+use super::left::Reopens;
 use super::picture::Want;
 use super::tab_groups::{GroupAction, Places};
 use super::Command;
@@ -612,13 +613,14 @@ pub(super) fn share_menu(t: &SonariStrings, favorite: bool, in_reading_list: boo
 }
 
 /// New Tab's menu (a right click on +).
-pub(super) fn new_menu(t: &SonariStrings, can_reopen: bool) -> Builder {
+pub(super) fn new_menu(t: &SonariStrings, reopens: Option<Reopens>) -> Builder {
+    let reopen = if reopens == Some(Reopens::Window) { t.menu_reopen_window } else { t.menu_reopen_tab };
     let mut b = Builder::default();
     b.item(t.menu_new_tab, WebIcon::NewTab, Some("Ctrl+T"), Action::NewTab)
         .item(t.menu_new_window, WebIcon::Add, Some("Ctrl+N"), Action::NewWindow)
         .item(t.menu_new_private_window, WebIcon::PrivateWindow, Some("Ctrl+Shift+N"), Action::NewPrivateWindow)
         .separator()
-        .item_with(t.menu_reopen_tab, WebIcon::Undo, Some("Ctrl+Shift+T"), Action::ReopenTab, false, can_reopen);
+        .item_with(reopen, WebIcon::Undo, Some("Ctrl+Shift+T"), Action::ReopenTab, false, reopens.is_some());
     b
 }
 
@@ -1094,7 +1096,7 @@ mod tests {
             page_menu(t, &now(Page::Open)),
             page_menu(t, &now(Page::Own)),
             tab_menu(t, tabs.get(id).unwrap(), &around),
-            new_menu(t, true),
+            new_menu(t, Some(Reopens::Window)),
             share_menu(t, false, false),
             page_context_menu(t, &link, &engine_menu(&[("saveLinkAs", 1)]), "Google", false, (true, false)),
             page_context_menu(t, &picture, &engine_menu(&[("saveImageAs", 1), ("copyImage", 2)]), "Google", false, (true, false)),

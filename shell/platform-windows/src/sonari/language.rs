@@ -54,6 +54,7 @@ impl SonariApp {
         self.about.browsers = self.browsers.iter().map(|f| browser_name(t, f.browser).to_string()).collect();
         // What was said in the other language is not said again in this one.
         self.about.import_status = if self.importer.busy { t.import_busy.to_string() } else { String::new() };
+        self.about.passwords_status.clear();
         self.about.extension_status.clear();
         self.fav_page.status = None;
         self.relayout();

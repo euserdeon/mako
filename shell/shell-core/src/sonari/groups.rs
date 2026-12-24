@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::drops::StackMark;
+use super::open_tabs::OpenTab;
 use super::{BLANK_URL, OwnPage, Tab, Tabs, own_page};
 
 pub type GroupId = u64;
@@ -150,6 +151,19 @@ impl TabGroups {
     pub fn create(&mut self, name: String) -> GroupId {
         let id = self.number();
         self.groups.insert(0, TabGroup { id, name, ..TabGroup::default() });
+        id
+    }
+
+    /// Takes in the pages another browser had open as tabs of the group called `name`, made when
+    /// there is none. A page it has already is not taken twice.
+    pub fn take_in(&mut self, name: &str, pages: Vec<OpenTab>) -> GroupId {
+        let id = self.groups.iter().find(|g| g.name == name).map(|g| g.id).unwrap_or_else(|| self.create(name.to_string()));
+        for page in pages {
+            let key = self.number();
+            if let Some(group) = self.get_mut(id).filter(|g| !g.tabs.iter().any(|t| t.url == page.url)) {
+                group.tabs.push(GroupTab { key, url: page.url, title: page.title, ..GroupTab::default() });
+            }
+        }
         id
     }
 
@@ -600,6 +614,25 @@ mod tests {
         assert_eq!(old.session_group, None);
         let prefs = SonariPreferences { session_group: Some(3), ..old };
         assert_eq!(SonariPreferences::from_json(&prefs.to_json_pretty().unwrap()), Some(prefs));
+    }
+
+    #[test]
+    fn another_browsers_tabs_join_the_group_called_after_it() {
+        let page = |url: &str| OpenTab { url: url.into(), title: "T".into() };
+        let mut groups = TabGroups::default();
+        let other = groups.create("Trip".into());
+        let id = groups.take_in("Brave", vec![page("https://a.com/"), page("https://b.com/"), page("https://a.com/")]);
+        assert_eq!(groups.index_of(id), Some(0));
+        // Shown in a window, and brought again: only what is new to it, and the window hears of it.
+        let mut tabs = window(1, &["https://own.com/"]);
+        tabs.load(groups.get(id).expect("the group"));
+        assert_eq!(groups.take_in("Brave", vec![page("https://b.com/"), page("https://c.com/")]), id);
+        tabs.hear(groups.get(id).expect("the group"));
+        let (held, _) = tabs.set(Some(id)).expect("held");
+        assert_eq!(urls(held), ["https://a.com/", "https://b.com/", "https://c.com/"]);
+        assert!(groups.get(other).expect("the other").tabs.is_empty());
+        let kept = TabGroups::from_json(&groups.to_json_pretty().expect("json")).expect("read again");
+        assert_eq!(kept, groups);
     }
 
     #[test]

@@ -19,6 +19,14 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - Everything in it moves: the glass pours out of its arrow as a drop and the emojis come out after it, the one under the pointer rises, what is chosen glides to its place, a group is scrolled to, what a search still finds slides to its new place, the skins grow out of their emoji, and the emoji picked leaps out as the card goes. None of it with Mako's animations off, or Windows'.
   - Each emoji is drawn once, ahead of time and with what the PC has to spare, and kept in a file. So the picker opens at once the first time too, they are there however fast it is scrolled, and only those about to be seen are in memory.
   - It shows Windows' emojis. *Settings → Default Apps → Emoji* downloads Google's 3D ones (Noto, 36 MB) from Google, after which they take their place, and chooses between them, deletes them, or gives `Win+.` back to Windows, whose own panel stays at `Win+;`.
+- **Sonari brings the open tabs and the passwords of another browser:** besides favorites and history, in *Settings → General* and on the welcome screen.
+  - The tabs that were open come as a Tab Group called after the browser, and load as they are looked at. Chrome, Edge, Brave, Vivaldi and Opera let nobody read them while they are open: Sonari asks for them to be quit first.
+  - Passwords come in the CSV file that every browser and password manager exports. One Sonari has already stays as it is, and it reminds you to delete the file. Browsers keep cookies locked to themselves, so websites ask to sign in again, once.
+  - Opera GX is found too, and Opera where it keeps its profile now.
+- **Sonari keeps what was closed:** `Ctrl+Shift+T` brings back the last tab or window, also after Sonari was closed or the PC turned off, with all of its tabs. The menu of the new tab button names what it brings.
+  - *Settings → Tabs → Reopen tabs when Sonari opens*, also on the welcome screen, has every window of the last time there from the start. A link opened from another app joins them.
+  - Clearing the history forgets them too, and private windows are never kept.
+- **A button to restart Sonari:** right under graphics acceleration, auto-play and the language of the pages once one of them changed, since they wait for the next start. The windows and their tabs come back.
 - **Sonari's settings have lists that can be used, however long they get:** the websites, the saved passwords and the rest were rows one under another, with nothing but *Remove*. They are all the same list now: search, order, filter, choose several and remove them, or all of them, with *Undo*.
   - *Settings → Websites → All websites:* each site with its icon and what it has of its own (*Zoom: 125%, Camera: Allow*), the ones open now on top. *Add Website…* sets one up before it is visited.
   - *A page for each site,* with everything it can have set: zoom, Reader, auto-play, pop-ups, every permission, trackers, the apps it opens, what it keeps on this PC (and clearing it), and making it like the others again. *All Site Settings* on the lock's panel opens it too.
@@ -323,6 +331,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
 
 ### Fixed
+- **Sonari's Downloads page follows a file as it comes.** It stood still until something else drew the window again, and then jumped to the end.
 - **Sonari goes on when the graphics card's driver is updated or starts again:** it takes the new device and draws its window again, with the pages as they were. It used to open a plainer window and load every tab again, and there a page could stay over the new tabs, which seemed not to open. Mako's own app windows recover the same way.
 - **Typing in Sonari's address field with the mouse lying still over the list no longer chooses the line under it:** Return opens what was typed. The mouse chooses only once it is really moved, and typing takes the choice back. The same goes for AutoFill's list, the Favorites, Downloads and site popovers, and all of Mako's menus.
 

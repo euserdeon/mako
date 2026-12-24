@@ -10,11 +10,13 @@ pub mod fedcm;
 pub mod groups;
 pub mod history;
 pub mod import;
+pub mod left;
 pub mod library;
 pub mod links;
 pub mod lists;
 pub mod looks;
 pub mod omnibox;
+pub mod open_tabs;
 pub mod parts;
 pub mod privacy;
 pub mod reader;
@@ -382,12 +384,14 @@ impl Tab {
 const CLOSED_KEPT: usize = 20;
 
 /// A tab closed: its address, and where it was.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Closed {
     pub url: String,
     /// The Tab Group it was in, `None` for the window's own tabs.
     pub group: Option<groups::GroupId>,
     pub at: usize,
+    /// When it closed, in seconds since 1970.
+    pub when: i64,
 }
 
 /// A window's tabs, in order, and which one is in front. With a Tab Group in front ([`groups`]) the
@@ -494,7 +498,7 @@ impl Tabs {
 
     fn remember_closed(&mut self, tab: Tab, group: Option<groups::GroupId>, at: usize) {
         if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case(BLANK_URL) && !is_own_page(&tab.url) {
-            self.closed.push(Closed { url: tab.url, group, at });
+            self.closed.push(Closed { url: tab.url, group, at, when: suggest::now_secs() });
             if self.closed.len() > CLOSED_KEPT {
                 self.closed.remove(0);
             }
@@ -542,6 +546,23 @@ impl Tabs {
     /// The address of the last tab closed, taken off the list.
     pub fn take_closed(&mut self) -> Option<String> {
         self.closed.pop().map(|c| c.url)
+    }
+
+    /// The tabs closed lately, the last one last.
+    pub fn closed_tabs(&self) -> &[Closed] {
+        &self.closed
+    }
+
+    /// The tabs closed in the window this one is, before it was opened again: older than its own.
+    pub fn closed_before(&mut self, mut before: Vec<Closed>) {
+        before.append(&mut self.closed);
+        before.drain(..before.len().saturating_sub(CLOSED_KEPT));
+        self.closed = before;
+    }
+
+    /// The history from `since` on was cleared, or all of it: the tabs closed since then go too.
+    pub fn forget_closed_since(&mut self, since: Option<i64>) {
+        self.closed.retain(|tab| since.is_some_and(|since| tab.when < since));
     }
 
     /// The last tab closed, taken off the list, with where it was.

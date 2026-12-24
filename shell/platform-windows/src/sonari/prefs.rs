@@ -18,6 +18,7 @@ use mako_ui::widgets::text_field::{
     SearchFieldLook, TextField, TextInputLook, draw_search_field, draw_text_input,
 };
 use shell_core::i18n::fill;
+use shell_core::sonari::groups::GroupId;
 use shell_core::sonari::settings::{
     AutoPlay, DownloadsKept, HistoryKept, MemorySaver, NewPage, OpensWith, PAGE_LANGUAGES,
     PagesInTabs, Permission, PopUps, SearchEngine, SonariSettings, StartBackground, TabLayout, ThemeChoice,
@@ -180,6 +181,8 @@ impl Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Key {
     OpensWith,
+    /// The same choice, where the tabs are: on, it opens with those of last time.
+    TabsComeBack,
     NewWindows,
     NewTabs,
     Homepage,
@@ -253,6 +256,9 @@ pub(super) enum Key {
     Import(usize),
     /// Bring over the links of a bookmarks HTML file.
     ImportFile,
+    ImportPasswords,
+    /// Shows the tabs that came from another browser.
+    ImportedTabs,
     /// The installed extension `n`th: on or off, its page, remove it.
     ExtEnabled(usize),
     ExtOpen(usize),
@@ -271,6 +277,8 @@ pub(super) enum Key {
     AppLanguage,
     PageLanguage,
     HardwareAcceleration,
+    /// Starts Sonari again, for what was chosen to take effect.
+    Relaunch,
     Proxy,
     Develop,
     UserAgent,
@@ -466,6 +474,10 @@ pub(super) struct About {
     pub browsers: Vec<String>,
     /// How the last import went (or that one is going).
     pub import_status: String,
+    /// The group with the tabs that came last, and the browser they came from.
+    pub imported_tabs: Option<(GroupId, String)>,
+    /// The same as `import_status`, of a passwords file alone.
+    pub passwords_status: String,
     /// The extensions the engine has, and those the other browsers have (name and browser).
     pub extensions: Vec<ExtensionRow>,
     pub elsewhere: Vec<OfferRow>,
@@ -476,6 +488,37 @@ pub(super) struct About {
     /// How Sonari is with newer versions of itself, and the time of the last look that worked.
     pub update: Stage,
     pub update_checked: String,
+    /// What was chosen that waits for Sonari to start again.
+    pub waiting: Waiting,
+}
+
+/// The settings the engine takes only as it starts, and whether each was changed since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Waiting {
+    pub graphics: bool,
+    pub auto_play: bool,
+    pub page_language: bool,
+}
+
+impl Waiting {
+    pub(super) fn between(started: &SonariSettings, now: &SonariSettings) -> Self {
+        Self {
+            graphics: started.hardware_acceleration != now.hardware_acceleration,
+            auto_play: started.auto_play != now.auto_play,
+            page_language: started.page_language != now.page_language,
+        }
+    }
+}
+
+/// `group` has a setting that takes effect when Sonari starts again: it says so, and once that was
+/// changed (`waiting`) has a button for it right under the row of `key`.
+fn restarts(mut group: Group, key: Key, waiting: bool, t: &SonariStrings) -> Group {
+    group.note = if waiting { t.update_restart_tabs } else { t.restart_note }.to_string();
+    if waiting {
+        let at = group.rows.iter().position(|row| row.key == key).map_or(group.rows.len(), |n| n + 1);
+        group.rows.insert(at, button(Key::Relaunch, t.restart_to_apply, t.update_restart));
+    }
+    group
 }
 
 /// The row of Sonari itself in the updates: what is known, and the button for what comes next.
@@ -626,10 +669,14 @@ pub(super) fn groups(
                 if rows.is_empty() {
                     rows.push(info(t.import_none, ""));
                 }
+                if let Some((_, browser)) = &about.imported_tabs {
+                    rows.push(button(Key::ImportedTabs, &fill(t.import_tabs_row, &[browser]), t.open_button));
+                }
                 rows.push(button(Key::ImportFile, t.import_file, t.import_choose));
+                rows.push(button(Key::ImportPasswords, t.import_passwords, t.import_choose));
                 let mut import = group(t.import_title, rows);
                 import.note = if about.import_status.is_empty() {
-                    t.import_note.to_string()
+                    format!("{} {}", t.import_note, t.import_passwords_how)
                 } else {
                     about.import_status.clone()
                 };
@@ -668,6 +715,7 @@ pub(super) fn groups(
             "",
             vec![
                 choice(Key::TabLayout, t.tab_layout, &[t.layout_separate, t.layout_compact, t.layout_drops], index_of(&LAYOUTS, set.tab_layout)),
+                toggle(Key::TabsComeBack, t.tabs_come_back, set.opens_with == OpensWith::LastSession),
                 toggle(Key::AlwaysTitles, t.always_show_titles, set.always_show_titles),
                 choice(Key::PagesInTabs, t.pages_in_tabs, &[t.never, t.automatically, t.always], index_of(&IN_TABS, set.pages_in_tabs)),
                 toggle(Key::CtrlClick, t.ctrl_click_tab, set.ctrl_click_opens_tab),
@@ -805,7 +853,7 @@ pub(super) fn groups(
                     ),
                 ],
             );
-            content.note = t.restart_note.to_string();
+            content = restarts(content, Key::AutoPlay, about.waiting.auto_play, t);
             // Each opens the sites with a choice of their own of it.
             let lead = |row: Row| match topic_of(row.key) {
                 Some(topic) => of_topic(row, topic, set, t),
@@ -872,14 +920,13 @@ pub(super) fn groups(
                 .iter()
                 .position(|(tag, _)| *tag == set.page_language)
                 .map_or(0, |n| n + 1);
-            let mut g = group(
+            let g = group(
                 "",
                 vec![
                     choice(Key::PageLanguage, t.page_language, &names, current),
                 ],
             );
-            g.note = t.restart_note.to_string();
-            vec![own, g]
+            vec![own, restarts(g, Key::PageLanguage, about.waiting.page_language, t)]
         }
         Pane::Accessibility => {
             let mut g = group("", vec![toggle(Key::ReduceMotion, t.reduce_motion_row, set.reduce_motion)]);
@@ -887,15 +934,14 @@ pub(super) fn groups(
             vec![g]
         }
         Pane::System => {
-            let mut g = group(
+            let g = group(
                 "",
                 vec![
                     toggle(Key::HardwareAcceleration, t.hardware_acceleration, set.hardware_acceleration),
                     button(Key::Proxy, t.proxy_settings, t.open_button),
                 ],
             );
-            g.note = t.restart_note.to_string();
-            vec![g]
+            vec![restarts(g, Key::HardwareAcceleration, about.waiting.graphics, t)]
         }
         Pane::Advanced => {
             let agents: Vec<&str> = UserAgent::ALL
@@ -951,6 +997,7 @@ pub(super) fn search(
     }
     let mut out = Vec::new();
     for pane in Pane::ALL {
+        let mut before = false;
         let rows: Vec<Row> = groups(pane, set, t, about)
             .into_iter()
             .flat_map(|g| g.rows)
@@ -958,7 +1005,9 @@ pub(super) fn search(
                 // The updates' row says how they stand, not what it is.
                 let named = if matches!(row.control, Control::Update { .. }) { pane.label(t) } else { "" };
                 let hay = format!("{named} {} {}", row.label, control_text(row)).to_lowercase();
-                !row.label.is_empty() && words.iter().all(|w| hay.contains(w.as_str()))
+                // The button that starts Sonari again comes with the row it is for.
+                before = if row.key == Key::Relaunch { before } else { !row.label.is_empty() && words.iter().all(|w| hay.contains(w.as_str())) };
+                before
             })
             .collect();
         if !rows.is_empty() {
@@ -1003,6 +1052,7 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::DownloadsInParts => set.downloads_in_parts = on,
         Key::OpenSafe => set.open_safe_downloads = on,
         Key::HardwareAcceleration => set.hardware_acceleration = on,
+        Key::TabsComeBack => set.opens_with = if on { OpensWith::LastSession } else { OpensWith::NewWindow },
         Key::Develop => set.show_develop = on,
         Key::AutoUpdate => set.auto_update = on,
         _ => {}
@@ -1294,10 +1344,10 @@ impl PrefsGeom {
         if let Some(&n) = self.leads.iter().find(|&&n| self.rows[n].1.contains(x, y)) {
             return Some(PrefHit::Page(n));
         }
-        // Sonari is brought up to date by its button alone, not by its whole row, and a line of the
-        // list has more to click than its control.
+        // Sonari is brought up to date and started again by their buttons alone, not by the whole
+        // row, and a line of the list has more to click than its control.
         controls
-            .filter(|(_, (key, _, _))| !matches!(key, Key::UpdateNow | Key::Line(_) | Key::ListOrder | Key::ListShow))
+            .filter(|(_, (key, _, _))| !matches!(key, Key::UpdateNow | Key::Relaunch | Key::Line(_) | Key::ListOrder | Key::ListShow))
             .find(|(_, (_, row, _))| row.contains(x, y))
             .map(|(_, (key, _, _))| PrefHit::Control(*key))
     }
@@ -2033,6 +2083,44 @@ mod tests {
         assert_eq!(set.tab_layout, TabLayout::Drops);
         assert_eq!(set.user_agent, UserAgent::SafariIphone);
         assert_eq!(Pane::from_slug("clearBrowserData"), Some(Pane::Privacy));
+    }
+
+    #[test]
+    fn what_waits_for_a_new_start_has_a_button_for_it() {
+        let t = sonari_strings_in(Language::PtBr);
+        let started = SonariSettings::default();
+        assert_eq!(Waiting::between(&started, &started), Waiting::default());
+        type Change = fn(&mut SonariSettings);
+        let changes: [(Pane, Key, Change); 3] = [
+            (Pane::System, Key::HardwareAcceleration, |set| set.hardware_acceleration = false),
+            (Pane::Languages, Key::PageLanguage, |set| set.page_language = "fr".into()),
+            (Pane::Websites, Key::AutoPlay, |set| set.auto_play = AutoPlay::NeverAutoPlay),
+        ];
+        for (pane, key, change) in changes {
+            let mut set = started.clone();
+            change(&mut set);
+            let about = About { waiting: Waiting::between(&started, &set), ..About::default() };
+            let shown = |about: &About, pane| groups(pane, &set, t, about).into_iter().flat_map(|g| g.rows).map(|row| row.key).collect::<Vec<_>>();
+            let keys = shown(&about, pane);
+            let at = keys.iter().position(|&k| k == key).unwrap();
+            assert_eq!(keys[at + 1], Key::Relaunch, "right under what was changed");
+            assert!(!shown(&About::default(), pane).contains(&Key::Relaunch), "put back, it is gone");
+            let elsewhere = Pane::ALL.into_iter().filter(|&other| other != pane);
+            assert!(elsewhere.into_iter().all(|other| !shown(&about, other).contains(&Key::Relaunch)));
+        }
+        // Found by the words of the setting, and there only.
+        let about = About { waiting: Waiting { graphics: true, ..Waiting::default() }, ..About::default() };
+        let found = |words| search(words, &started, t, &about).into_iter().flat_map(|g| g.rows).any(|row| row.key == Key::Relaunch);
+        assert!(found("aceleração") && !found("proxy"));
+    }
+
+    #[test]
+    fn the_tabs_come_back_from_either_of_two_places() {
+        let mut set = SonariSettings::default();
+        set_toggle(&mut set, Key::TabsComeBack, true);
+        assert_eq!(set.opens_with, OpensWith::LastSession);
+        set_toggle(&mut set, Key::TabsComeBack, false);
+        assert_eq!(set.opens_with, OpensWith::NewWindow);
     }
 
     #[test]

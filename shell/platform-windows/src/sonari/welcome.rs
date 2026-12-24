@@ -101,6 +101,7 @@ pub(super) enum Part {
     Layout(usize),
     Import(usize),
     ImportFile,
+    ImportPasswords,
     Engine(usize),
     Switch(Key),
     DefaultBrowser,
@@ -151,6 +152,7 @@ pub(super) struct Page {
     pub layout: usize,
     pub browsers: Vec<(Browser, &'static str, Bringing)>,
     pub file: Bringing,
+    pub passwords: Bringing,
     /// How the last import went.
     pub status: String,
     /// The engine searched with, of Sonari's own; one of theirs is none of them.
@@ -158,6 +160,7 @@ pub(super) struct Page {
     pub color_in_tab_bar: bool,
     pub block_trackers: bool,
     pub save_passwords: bool,
+    pub tabs_come_back: bool,
     /// How many of the browsers' icons are here.
     pub icons: usize,
     pub hover: Option<Part>,
@@ -173,6 +176,7 @@ impl Page {
             Key::ColorInTabBar => Some(self.color_in_tab_bar),
             Key::BlockTrackers => Some(self.block_trackers),
             Key::SavePasswords => Some(self.save_passwords),
+            Key::TabsComeBack => Some(self.tabs_come_back),
             _ => None,
         }
     }
@@ -202,11 +206,12 @@ impl Page {
                 let offered = self.browsers.iter().enumerate().filter(|(_, b)| b.2 == Bringing::Offered);
                 let mut parts: Vec<Part> = offered.map(|(n, _)| Part::Import(n)).collect();
                 parts.extend((self.file == Bringing::Offered).then_some(Part::ImportFile));
+                parts.extend((self.passwords == Bringing::Offered).then_some(Part::ImportPasswords));
                 parts
             }
             Step::Basics => {
                 let mut parts: Vec<Part> = (0..SearchEngine::ALL.len()).map(Part::Engine).collect();
-                parts.extend([Part::Switch(Key::BlockTrackers), Part::Switch(Key::SavePasswords), Part::DefaultBrowser]);
+                parts.extend([Part::Switch(Key::BlockTrackers), Part::Switch(Key::SavePasswords), Part::Switch(Key::TabsComeBack), Part::DefaultBrowser]);
                 parts
             }
             Step::Done => Vec::new(),
@@ -564,10 +569,12 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
             if rows.is_empty() {
                 rows.push(RowPlan { part: None, label: t.import_none, lead: 0.0, height: 46.0, control: (0.0, 0.0) });
             }
-            let control = size(page.file, t.import_choose);
-            rows.push(RowPlan { part: Some(Part::ImportFile), label: t.import_file, lead: 36.0, height: 46.0, control });
+            for (part, label, state) in [(Part::ImportFile, t.import_file, page.file), (Part::ImportPasswords, t.import_passwords, page.passwords)] {
+                let control = size(state, t.import_choose);
+                rows.push(RowPlan { part: Some(part), label, lead: 36.0, height: 46.0, control });
+            }
             y = pen.card(geom, y, place, &rows) + pen.px(10.0);
-            let note = if page.status.is_empty() { t.import_note } else { &page.status };
+            let note = if page.status.is_empty() { t.import_passwords_how } else { &page.status };
             let inset = pen.px(14.0);
             geom.note = pen.words(note, FontFace::Regular, SMALL, (place.0 + inset, y, place.1 - inset * 2.0), 3);
             // Room for what it says once something came over, so that nothing moves then.
@@ -594,6 +601,7 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
             let rows = [
                 row(Part::Switch(Key::BlockTrackers), t.prevent_tracking, track),
                 row(Part::Switch(Key::SavePasswords), t.welcome_passwords, track),
+                row(Part::Switch(Key::TabsComeBack), t.tabs_come_back, track),
                 row(Part::DefaultBrowser, t.default_browser, set),
             ];
             pen.card(geom, y, (x, w), &rows)
@@ -780,9 +788,10 @@ pub(super) fn draw_page(
                 };
                 draw_switch(canvas, control, state, look.glass, palette, s);
             }
-            Some(part @ (Part::Import(_) | Part::ImportFile)) => {
+            Some(part @ (Part::Import(_) | Part::ImportFile | Part::ImportPasswords)) => {
                 let (state, icon, action) = match part {
                     Part::Import(n) => (page.browsers[n].2, look.icons.get(n).copied().flatten(), t.import_action),
+                    Part::ImportPasswords => (page.passwords, None, t.import_choose),
                     _ => (page.file, None, t.import_choose),
                 };
                 match icon {
@@ -791,7 +800,11 @@ pub(super) fn draw_page(
                         canvas.blit_bitmap(icon, RectF::new((mark.0 - side * 0.5).round(), (mark.1 - side * 0.5).round(), side, side), 1.0);
                     }
                     None => {
-                        let symbol = if part == Part::ImportFile { cup::DOC } else { cup::GLOBE };
+                        let symbol = match part {
+                            Part::ImportFile => cup::DOC,
+                            Part::ImportPasswords => cup::LOCK_FILL,
+                            _ => cup::GLOBE,
+                        };
                         canvas.blit_centered_mask(glyphs.mask(symbol, (20.0 * s).round() as u32), mark.0, mark.1, palette.secondary);
                     }
                 }
@@ -987,11 +1000,13 @@ mod tests {
             layout: 0,
             browsers: all.into_iter().zip(own).map(|((browser, name), state)| (browser, name, state)).collect(),
             file: Bringing::Offered,
+            passwords: Bringing::Offered,
             status: String::new(),
             engine: Some(0),
             color_in_tab_bar: true,
             block_trackers: true,
             save_passwords: false,
+            tabs_come_back: true,
             icons: 0,
             hover: None,
             pressed: None,
@@ -1044,7 +1059,7 @@ mod tests {
         assert_eq!(own.stops()[0], Part::Engine(0));
         assert_eq!(own.arrow(Some(Part::Engine(0)), false), Some(Part::Engine(0)), "the first arrow takes it");
         // Only what can be brought over now.
-        assert_eq!(page(Step::Import, t).stops()[..2], [Part::Import(0), Part::ImportFile]);
+        assert_eq!(page(Step::Import, t).stops()[..3], [Part::Import(0), Part::ImportFile, Part::ImportPasswords]);
         assert_eq!(page(Step::Done, t).stops(), [Part::Back, Part::Next]);
     }
 
@@ -1083,7 +1098,7 @@ mod tests {
             for (step, s) in Step::ALL.into_iter().flat_map(|step| [(step, 1.0), (step, 1.5), (step, 2.0)]) {
                 let mut page = page(step, t);
                 let told = shell_core::i18n::fill(t.import_locked, &[&t.browser_edge]);
-                for status in [String::new(), format!("{} {told}", shell_core::i18n::fill(t.import_done, &[&t.browser_edge, &"1234", &"5000"]))] {
+                for status in [String::new(), t.import_passwords_none.to_string(), format!("{} {told}", shell_core::i18n::fill(t.import_done, &[&t.browser_edge, &"1234", &"5000"]))] {
                     page.status = status;
                     let panel = panel(1240.0 * s, 840.0 * s, s);
                     assert_eq!((panel.width, panel.height), (WIDTH * s, HEIGHT * s));

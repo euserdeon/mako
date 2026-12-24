@@ -62,6 +62,7 @@ mod drops_view;
 mod image;
 mod key_icon;
 mod language;
+mod left;
 mod import;
 mod in_parts;
 mod input;
@@ -279,6 +280,7 @@ fn browser_name(t: &SonariStrings, browser: import::Browser) -> &'static str {
         import::Browser::Brave => t.browser_brave,
         import::Browser::Vivaldi => t.browser_vivaldi,
         import::Browser::Opera => t.browser_opera,
+        import::Browser::OperaGx => t.browser_opera_gx,
         import::Browser::Firefox => t.browser_firefox,
     }
 }
@@ -855,6 +857,8 @@ struct SonariApp {
     scene: Scene,
     layout: Layout,
     tabs: Tabs,
+    /// Which of the windows this Sonari opened it is.
+    number: u64,
     web: Web,
     engine_failed: bool,
     private: bool,
@@ -1043,8 +1047,9 @@ struct SonariApp {
     /// The other browsers found on this PC, in the order Settings lists them.
     browsers: Vec<import::Found>,
     importer: import::Importer,
-    pending_import_file: bool,
-    import_file_chosen: dialogs::Reply<Option<String>>,
+    /// The file to ask for, and the one chosen.
+    pending_import: Option<import::File>,
+    import_chosen: dialogs::Reply<Option<(import::File, String)>>,
     /// The desktop wallpaper, and the Start Page's background made from it.
     wallpaper: crate::app_kit::wallpaper::WallpaperProbe,
     start_backdrop: Option<(start_backdrop::BackdropKey, start_backdrop::Backdrop)>,
@@ -1840,15 +1845,32 @@ impl SonariApp {
         }
     }
 
-    fn import_file(&mut self, path: &str) {
+    /// Asks for a file another browser exported, unless nothing can be brought over now.
+    fn ask_import(&mut self, file: import::File) {
+        if self.private {
+            self.say_import(file, self.strings().welcome_import_private.to_string());
+        } else if !self.importer.busy {
+            self.pending_import = Some(file);
+        }
+    }
+
+    fn import_file(&mut self, file: import::File, path: &str) {
         if self.private || self.importer.busy {
             return;
         }
-        self.about.import_status = self.strings().import_busy.to_string();
-        if self.surface() == Surface::Favorites {
+        self.say_import(file, self.strings().import_busy.to_string());
+        if file == import::File::Bookmarks && self.surface() == Surface::Favorites {
             self.fav_page.status = Some(self.about.import_status.clone());
         }
-        self.importer.start_file(PathBuf::from(path));
+        self.importer.start_file(file, PathBuf::from(path));
+    }
+
+    /// Says how bringing `file` over goes, wherever it can be asked for.
+    fn say_import(&mut self, file: import::File, status: String) {
+        if file == import::File::Passwords {
+            self.about.passwords_status.clone_from(&status);
+        }
+        self.about.import_status = status;
         self.damage.mark(Damage::Full);
     }
 
@@ -1856,11 +1878,26 @@ impl SonariApp {
     fn imported(&mut self, outcome: import::Outcome) {
         self.welcome.came(&outcome);
         let t = self.strings();
+        let passwords = |said: &mut Self, status: String| said.say_import(import::File::Passwords, status);
         self.about.import_status = match outcome {
+            import::Outcome::Logins(import::Logins(logins)) => {
+                self.forms.refresh();
+                let new = self.forms.store.import_logins(logins);
+                if new > 0 {
+                    self.forms.save();
+                }
+                self.forms.dirty = true;
+                return passwords(self, match new {
+                    0 => t.import_passwords_none.to_string(),
+                    _ => fill(t.import_passwords_done, &[&counted(new, t.list_passwords_one, t.list_passwords)]),
+                });
+            }
+            import::Outcome::NoLogins => return passwords(self, t.import_passwords_failed.to_string()),
             import::Outcome::Read {
                 from,
                 imported,
                 history_locked,
+                tabs,
             } => {
                 self.sync_library();
                 let taken = self.library.import(imported);
@@ -1875,6 +1912,25 @@ impl SonariApp {
                 if let Some(browser) = from.filter(|_| history_locked) {
                     status.push(' ');
                     status.push_str(&fill(t.import_locked, &[&browser_name(t, browser)]));
+                }
+                if let Some(browser) = from {
+                    let name = browser_name(t, browser);
+                    let said = match tabs {
+                        Some(tabs) if !tabs.is_empty() => {
+                            let count = tabs.len();
+                            let group = self.bring_open_tabs(name, tabs);
+                            self.welcome.tabs = Some(group);
+                            self.about.imported_tabs = Some((group, name.to_string()));
+                            Some(fill(t.import_tabs, &[&count, &name]))
+                        }
+                        // Closed for its history, it lets go of its tabs too.
+                        None if !history_locked => Some(fill(t.import_tabs_locked, &[&name])),
+                        _ => None,
+                    };
+                    if let Some(said) = said {
+                        status.push(' ');
+                        status.push_str(&said);
+                    }
                 }
                 status
             }
@@ -2632,6 +2688,7 @@ impl SonariApp {
         self.animate_next = true;
         let engine = self.engine_settings();
         self.web.set_settings(&engine);
+        self.about.waiting = self.web.waiting(&engine);
         self.guard_pages();
         self.refresh_offers();
         self.sync_backdrop();
@@ -3304,6 +3361,7 @@ impl SonariApp {
                 self.history_selected.clear();
                 self.write_library();
                 self.forget_copies(None);
+                self.forget_left(None);
                 self.clear_privacy(None);
                 self.web.clear_browsing_data();
                 self.favicons.clear();
@@ -3315,6 +3373,7 @@ impl SonariApp {
                 self.history_selected.clear();
                 self.write_library();
                 self.forget_copies(Some(since));
+                self.forget_left(Some(since));
                 self.clear_privacy(Some(since));
                 self.web.clear_browsing_data_since(since);
                 self.forget_form_entries(Some(since));
@@ -4906,7 +4965,7 @@ fn open_window(
         .iter()
         .map(|monitor| monitor.metrics.work_area)
         .collect();
-    let place = place.or_else(|| Some(opening_rect(Some(again.as_ref()?.rect?), &work_areas, pointer_monitor_metrics())));
+    let place = place.or_else(|| Some(opening_rect(Some(again.as_ref()?.window.rect?), &work_areas, pointer_monitor_metrics())));
     let rect = place.unwrap_or_else(|| {
         let rect = opening_rect(prefs.window_rect, &work_areas, pointer_monitor_metrics());
         match together::monitor_at((rect.x + rect.width / 2, rect.y + rect.height / 2)) {
@@ -4933,15 +4992,14 @@ fn open_window(
     );
     // A tab that leaves its window for a new one goes alone.
     let pinned = if private || !tabs.is_empty() { Vec::new() } else { prefs.pinned.clone() };
-    let mut session = std::mem::take(&mut prefs.session);
-    let mut session_stacks = std::mem::take(&mut prefs.session_stacks);
-    let restore = again.is_some() || !private && !shared.has_normal() && opens_with == Some(OpensWith::LastSession);
+    // The last session is told by the windows that were left ([`left`]), not by the settings.
+    prefs.session.clear();
+    prefs.session_stacks.clear();
     // The tab that was in front, of a window that opens again.
-    let front = again.as_ref().map(|again| again.front);
-    if let Some(again) = again {
-        (session, session_stacks) = (again.tabs, again.stacks);
-        prefs.session_group = again.group;
-    }
+    let front = again.as_ref().map(|again| again.window.front);
+    let again = again.unwrap_or_default();
+    prefs.session_group = again.window.group;
+    let number = shared.next_tabs();
     let (update_seen, update) = shared.updates.look();
     let wallpaper = crate::app_kit::wallpaper::WallpaperProbe::default();
     let mut app = SonariApp {
@@ -5011,7 +5069,8 @@ fn open_window(
             privacy_button: false,
             drops: &[],
         }, start_buttons::Beside::Arrow),
-        tabs: Tabs::numbered_from(shared.next_tabs()),
+        tabs: Tabs::numbered_from(number),
+        number,
         engine_failed: web.failed(),
         web,
         private,
@@ -5143,8 +5202,8 @@ fn open_window(
         sheet_geom: None,
         browsers: Vec::new(),
         importer: import::Importer::new(window.wake_handle()),
-        pending_import_file: false,
-        import_file_chosen: dialogs::Reply::default(),
+        pending_import: None,
+        import_chosen: dialogs::Reply::default(),
         start_backdrop: None,
         backdrops: start_backdrop::Maker::new(wallpaper.clone(), window.wake_handle()),
         start_wanted: None,
@@ -5201,25 +5260,22 @@ fn open_window(
         clock: Instant::now(),
     };
 
+    app.about.waiting = app.web.waiting(&app.engine_settings());
     app.guard_pages();
     for url in &pinned {
         let id = app.open_tab(&mut window, url, false);
         app.tabs.set_pinned(id, true);
     }
-    // The addresses asked for load; the last session's tabs wait until they are looked at.
-    use shell_core::sonari::drops::StackMark;
-    let mut wanted: Vec<(String, bool, StackMark)> = urls
+    app.tabs.closed_before(again.closed);
+    // The addresses asked for load; the tabs of a window that opens again wait until they are looked at.
+    let mut wanted: Vec<left::Wanted> = urls
         .iter()
         .filter_map(|url| app.settings().resolve_input(url))
-        .map(|url| (url, false, StackMark::Auto))
+        .map(|url| (url, false, shell_core::sonari::drops::StackMark::Auto))
         .collect();
-    if restore {
-        // Each with the stack it was in (a file from before Drops has none: by site).
-        let marks = session_stacks.into_iter().chain(std::iter::repeat(StackMark::Auto));
-        wanted.extend(session.into_iter().zip(marks).map(|(url, mark)| (url, true, mark)));
-    }
+    wanted.extend(left::as_wanted(again.window.tabs, again.window.stacks));
     // With a group coming back in front of them, none of its own tabs loads.
-    let grouped = restore && app.prefs.session_group.is_some_and(|id| app.hold_group(id));
+    let grouped = app.prefs.session_group.is_some_and(|id| app.hold_group(id));
     if !tabs.is_empty() {
         app.take_in_tabs(&mut window, tabs, usize::MAX, true);
     } else if wanted.is_empty() && front.is_some() && !app.tabs.is_empty() {
@@ -5229,24 +5285,7 @@ fn open_window(
         let url = app.settings().new_page_url(app.settings().new_windows, None);
         app.open_tab(&mut window, &url, true);
     } else {
-        // In the order given: each after the last, then the first in front. Only the one in front
-        // loads now; the others when they are first looked at.
-        let first = app.tabs.len();
-        let front = front.map_or(first, |front| front.min(first + wanted.len() - 1));
-        for (n, (url, from_session, mark)) in wanted.iter().enumerate() {
-            let id = if first + n == front && !grouped || !from_session {
-                app.open_tab(&mut window, url, true)
-            } else {
-                // In the back, but the next goes after it all the same.
-                let id = app.open_tab_asleep(url);
-                if let Some(at) = app.tabs.index_of(id) {
-                    app.tabs.select(at);
-                }
-                id
-            };
-            app.tabs.set_stack(id, *mark);
-        }
-        app.tabs.select(front);
+        app.open_wanted(&mut window, &wanted, front, grouped);
     }
     if grouped {
         app.restore_group();
@@ -5290,6 +5329,7 @@ impl SonariApp {
         self.end_naming(true);
         self.tell_last(window.hwnd());
         self.persist(window);
+        self.leave_behind(window);
         if !self.shared.has_others(window.hwnd(), self.private) {
             self.web.files_rest();
         }

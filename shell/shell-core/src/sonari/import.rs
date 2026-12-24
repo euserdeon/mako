@@ -1,8 +1,12 @@
 //! Bookmarks and history brought over from another browser: Chromium's `Bookmarks` file, the
-//! bookmarks HTML file every browser exports, and what is read from their history databases.
+//! bookmarks HTML file every browser exports, what is read from their history databases, and the
+//! passwords file (CSV) they and the password managers export when asked to.
+
+use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::autofill::{AutoFillStore, Login, MOST_LOGINS, origin_of};
 use super::library::{Bookmark, Library, MOST_DEPTH, Visit, is_remembered};
 
 /// What was read from another browser.
@@ -198,6 +202,72 @@ pub fn chromium_time(micros: i64) -> i64 {
     micros / 1_000_000 - 11_644_473_600
 }
 
+/// The lines of a CSV file, each cut at `mark`: a value in quotes may hold the mark, a line's end
+/// and quotes of its own, doubled.
+fn csv_lines(text: &str, mark: char) -> Vec<Vec<String>> {
+    let (mut lines, mut line, mut value) = (Vec::new(), Vec::new(), String::new());
+    let (mut quoted, mut chars) = (false, text.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                value.push('"');
+            }
+            '"' if quoted => quoted = false,
+            '"' if value.is_empty() => quoted = true,
+            _ if quoted => value.push(c),
+            _ if c == mark => line.push(std::mem::take(&mut value)),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => {
+                line.push(std::mem::take(&mut value));
+                lines.push(std::mem::take(&mut line));
+            }
+            _ => value.push(c),
+        }
+    }
+    if !value.is_empty() || !line.is_empty() {
+        line.push(value);
+        lines.push(line);
+    }
+    lines
+}
+
+/// The sign-ins of a passwords file, as Chromium's browsers, Firefox, Safari and the password
+/// managers write it: what each column is, its first line says. What is no website's (an app's, a
+/// note) stays out. None when the file has no such columns.
+pub fn csv_logins(text: &str) -> Option<Vec<Login>> {
+    let text = text.trim_start_matches('\u{feff}');
+    // A spreadsheet may have written it again with its own mark.
+    let head = text.lines().next()?;
+    let mark = [',', ';', '\t'].into_iter().max_by_key(|&mark| (head.matches(mark).count(), mark == ','))?;
+    let mut lines = csv_lines(text, mark).into_iter();
+    let names: Vec<String> = lines.next()?.iter().map(|name| name.trim().to_lowercase()).collect();
+    let column = |known: &[&str]| known.iter().find_map(|name| names.iter().position(|n| n == name));
+    let site = column(&["url", "login_uri", "website", "web site"])?;
+    let user = column(&["username", "login_username", "user name", "login name", "login"]);
+    let password = column(&["password", "login_password"])?;
+    let login = |line: Vec<String>| {
+        let url = line.get(site)?.trim();
+        let origin = if url.contains("://") { origin_of(url) } else { origin_of(&format!("https://{url}")) }?;
+        let password = line.get(password).filter(|password| !password.is_empty())?.clone();
+        let username = user.and_then(|at| line.get(at)).map(|name| name.trim().to_string()).unwrap_or_default();
+        Some(Login { origin, username, password, uses: 0, last: 0 })
+    };
+    Some(lines.filter_map(login).collect())
+}
+
+impl AutoFillStore {
+    /// Takes in the sign-ins of a passwords file, and says how many are new. One Sonari has stays as
+    /// it is, being the one used here; none of its own makes room for these.
+    pub fn import_logins(&mut self, logins: Vec<Login>) -> usize {
+        let mut known: HashSet<(String, String)> = self.logins.iter().map(|l| (l.origin.clone(), l.username.clone())).collect();
+        let room = MOST_LOGINS.saturating_sub(self.logins.len());
+        let before = self.logins.len();
+        self.logins.extend(logins.into_iter().filter(|l| known.insert((l.origin.clone(), l.username.clone()))).take(room));
+        self.logins.len() - before
+    }
+}
+
 impl Library {
     /// Takes in what came from another browser: favorites Sonari does not have yet, at the end or
     /// in the folders of the same name, and visits merged into its history.
@@ -271,6 +341,45 @@ mod tests {
         let deep = format!("{}<A HREF=\"https://deep.com\">Deep</A>", "<H3>In</H3><DL>".repeat(50_000));
         let got = html_bookmarks(&deep);
         assert_eq!(got[0].pages().len(), 1);
+    }
+
+    #[test]
+    fn a_passwords_file_is_read_whoever_wrote_it() {
+        let read = |text: &str| -> Vec<(String, String, String)> {
+            csv_logins(text).expect("a passwords file").into_iter().map(|l| (l.origin, l.username, l.password)).collect()
+        };
+        let one = |origin: &str, user: &str, password: &str| (origin.to_string(), user.to_string(), password.to_string());
+        // Chrome, Edge, Brave, Opera, Vivaldi; an Android app's is no website's.
+        let chromium = "name,url,username,password,note\r\nsite.com,https://www.site.com/login?a=1,ana,\"a,b\"\"c\",\r\n\
+            app,android://hash@com.app/,ana,x,\r\nempty,https://b.com/,ana,,\r\nc,https://c.com:8443/,,só,\"two\nlines\"\r\n";
+        assert_eq!(read(chromium), [one("https://www.site.com", "ana", "a,b\"c"), one("https://c.com:8443", "", "só")]);
+        let firefox = "\u{feff}\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\"\n\
+            \"https://f.com\",\"bia\",\" spaces \",,\"https://f.com\",\"{1}\"";
+        assert_eq!(read(firefox), [one("https://f.com", "bia", " spaces ")], "a password is never trimmed");
+        assert_eq!(read("Title,URL,Username,Password,Notes,OTPAuth\nS,https://s.com/,caio,p,,\n"), [one("https://s.com", "caio", "p")]);
+        let bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+            ,,login,S,,,0,bare.com,ana,p,\n,,note,N,text,,0,,,,\n";
+        assert_eq!(read(bitwarden), [one("https://bare.com", "ana", "p")]);
+        assert_eq!(read("url;username;password\nhttps://p.com;ana;a,b\n"), [one("https://p.com", "ana", "a,b")]);
+        assert_eq!(csv_logins("name,url\nA,https://a.com"), None, "no passwords in it");
+        assert_eq!(csv_logins(""), None);
+        assert!(csv_logins("<!DOCTYPE NETSCAPE-Bookmark-file-1>").is_none());
+    }
+
+    #[test]
+    fn imported_passwords_never_take_the_place_of_ones_own() {
+        let login = |site: &str, password: &str| Login { origin: format!("https://{site}"), username: "ana".into(), password: password.into(), uses: 0, last: 0 };
+        let mut store = AutoFillStore::default();
+        store.save_login("https://mine.com", "ana", "newest", 9);
+        assert_eq!(store.import_logins(vec![login("mine.com", "old"), login("a.com", "1"), login("a.com", "2")]), 1);
+        assert_eq!(store.logins[0].password, "newest");
+        assert_eq!((store.logins.len(), store.logins[1].password.as_str()), (2, "1"));
+        let many = (0..MOST_LOGINS + 10).map(|n| login(&format!("s{n}.com"), "p")).collect();
+        assert_eq!(store.import_logins(many), MOST_LOGINS - 2);
+        // Kept as they are read again.
+        let kept = AutoFillStore::from_json(&store.to_json());
+        assert_eq!(kept.logins.len(), MOST_LOGINS);
+        assert!(kept.logins.iter().any(|l| l.password == "newest"));
     }
 
     #[test]

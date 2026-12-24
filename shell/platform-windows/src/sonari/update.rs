@@ -291,20 +291,19 @@ impl Updater {
         }
     }
 
-    /// Puts the version that is ready in this one's place and starts it, to open `windows` once this
-    /// one has ended. False, with everything as it was, when that could not be.
+    /// Starts Sonari again, to open `windows` once this one has ended: as the version that is ready,
+    /// put in this one's place, or as it is when none is. False, with everything as it was, when that
+    /// could not be.
     pub(super) fn start_again(&self, windows: &Reopen) -> bool {
         let Some(about) = &self.about else {
             return false;
         };
-        let Some(manifest) = self.told.state().ready.take() else {
-            return false;
-        };
+        let ready = self.told.state().ready.take();
         let file = reopen_file();
         if let Some(json) = windows.to_json() {
             super::write_atomically(&file, &json);
         }
-        let swapped = match swap(&about.program, &manifest) {
+        let swapped = match ready.map(|manifest| swap(&about.program, &manifest)).transpose() {
             Ok(swapped) => swapped,
             Err(trouble) => {
                 let _ = std::fs::remove_file(&file);
@@ -322,10 +321,12 @@ impl Updater {
                 true
             }
             Err(_) => {
-                swapped.undo(&about.program);
-                let _ = std::fs::remove_file(about.program.waiting());
                 let _ = std::fs::remove_file(&file);
-                self.told.tell(Stage::Failed(Trouble::Untrusted));
+                if let Some(swapped) = swapped {
+                    swapped.undo(&about.program);
+                    let _ = std::fs::remove_file(about.program.waiting());
+                    self.told.tell(Stage::Failed(Trouble::Untrusted));
+                }
                 false
             }
         }

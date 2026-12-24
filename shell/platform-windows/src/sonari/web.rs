@@ -62,6 +62,7 @@ use super::block_lists;
 use super::guard::{self, Blocked, Guard, Heard, Instead, MAY_BE_A_FILE, Ready, Upset, Wanted};
 use super::page_looks::{self, Born, Giver, Shared};
 use super::image;
+use super::prefs::Waiting;
 use super::picture::{self, Picture, Want};
 use super::site_data::{self, SiteAsk};
 use crate::app_window::{AppWakeHandle, WinModifiers};
@@ -1573,6 +1574,11 @@ impl Web {
     fn push(&self, note: Note) {
         self.notes.borrow_mut().push_back(note);
         self.wake.wake();
+    }
+
+    /// What `set` has that the engine, which takes its options as it starts, runs without.
+    pub(super) fn waiting(&self, set: &SonariSettings) -> Waiting {
+        self.common.started.borrow().as_ref().map_or(Waiting::default(), |started| Waiting::between(started, set))
     }
 
     fn create_environment(&self) -> windows_core_wv::Result<()> {

@@ -10,8 +10,10 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use shell_core::ScreenRect;
-use shell_core::sonari::settings::SonariSettings;
-use shell_core::sonari::update::{Reopen, ReopenWindow};
+use shell_core::sonari::SonariPreferences;
+use shell_core::sonari::left::LeftWindow;
+use shell_core::sonari::settings::{OpensWith, SonariSettings};
+use shell_core::sonari::update::Reopen;
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SendMessageW, WM_APP, WindowFromPoint};
@@ -21,7 +23,7 @@ use super::download_work::FileNews;
 use super::group_side::SideLanding;
 use super::moving::{Kept, Moving};
 use super::update::{self, Launch, Updater};
-use super::{PRIVATE_ARG, SonariApp, open_window, rebuild_window, tab_groups, web};
+use super::{PRIVATE_ARG, SonariApp, left, open_window, rebuild_window, tab_groups, web};
 use crate::app_window::hosted::{Hosted, run_hosted};
 use crate::dcomp::DCompContext;
 use crate::dpi::all_monitors_metrics;
@@ -50,8 +52,8 @@ pub(super) struct Opening {
     pub(super) place: Option<ScreenRect>,
     /// Asked for by starting Sonari, not from one of its windows.
     pub(super) launched: bool,
-    /// A window of the Sonari before this one, open when it started again for a new version.
-    pub(super) again: Option<ReopenWindow>,
+    /// A window that was open before, to open as it was.
+    pub(super) again: Option<LeftWindow>,
 }
 
 impl Opening {
@@ -88,7 +90,9 @@ pub(super) enum Order {
     Files { from: HWND, private: bool, news: Vec<FileNews> },
     /// Files still coming to a window that closed.
     Keep { kept: Vec<Kept>, private: bool },
-    /// Sonari starts again, as the new version that is ready, with these windows.
+    /// The history from `since` on was cleared, or all of it: what closed since then goes too.
+    Forget { since: Option<i64> },
+    /// Sonari starts again with these windows, as the new version when one is ready.
     Restart,
 }
 
@@ -108,6 +112,8 @@ pub(super) struct Shared {
     opened: Cell<u64>,
     /// The Tab Groups, which are every window's.
     pub(super) groups: tab_groups::Store,
+    /// The windows that can be opened again.
+    pub(super) left: left::Store,
     /// What the menus of every window see what is behind through, once one is started.
     menu_glass: RefCell<Option<MenuCapture>>,
     /// Newer versions of Sonari.
@@ -240,16 +246,16 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     let shared = Rc::new(Shared::of(version));
     shared.updates.tidy();
     shared.groups.load(super::default_library_path().with_file_name(tab_groups::FILE));
+    shared.left.load(super::default_library_path().with_file_name(left::FILE), &kept_preferences());
     let mut windows = Vec::new();
-    for again in launch.windows().windows {
+    for again in shared.left.started_again(launch.windows().windows) {
         let opening = Opening { again: Some(again), ..Opening::default() };
         windows.extend(open(&shared, opening, &windows));
         shared.count(&windows);
     }
     launch.done();
     if windows.is_empty() || !args.is_empty() {
-        windows.push(open(&shared, Opening::launch(args), &windows)?);
-        shared.count(&windows);
+        start(&shared, Opening::launch(args), &mut windows)?;
     }
     try_glass_ahead();
     loop {
@@ -268,9 +274,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         }
         desk = Desk::open(&name);
         for args in late {
-            let window = open(&shared, Opening::launch(&args), &windows)?;
-            windows.push(window);
-            shared.count(&windows);
+            start(&shared, Opening::launch(&args), &mut windows)?;
         }
     }
 }
@@ -306,7 +310,7 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
     for other in others {
         other.with(|_, app| app.save_library());
     }
-    let maximized = opening.again.as_ref().is_some_and(|again| again.maximized);
+    let maximized = opening.again.as_ref().is_some_and(|again| again.window.maximized);
     let taken: Vec<ScreenRect> = others.iter().filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
     let (window, mut app) = open_window(shared, opening, &taken)?;
     // What is still coming is not read from the disk: each of the others knows of all of it.
@@ -318,6 +322,40 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
         window.with(|window, _| window.toggle_maximize());
     }
     Ok(window)
+}
+
+/// The settings on disk, which any window may have changed since they were last read.
+fn kept_preferences() -> SonariPreferences {
+    let raw = std::fs::read_to_string(super::default_sonari_prefs_path());
+    raw.ok().and_then(|raw| SonariPreferences::from_json(&raw)).unwrap_or_default()
+}
+
+/// Opens what is asked for, after the windows of the last session when Sonari opens with them.
+fn start(shared: &Rc<Shared>, opening: Opening, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    let first = opening.launched && !opening.private && last_used(windows).is_none();
+    if first && kept_preferences().settings.opens_with == OpensWith::LastSession {
+        for again in shared.left.take_session() {
+            let opening = Opening { again: Some(again), ..Opening::default() };
+            windows.push(open(shared, opening, windows)?);
+            shared.count(windows);
+        }
+        if opening.urls.is_empty() && last_used(windows).is_some() {
+            return Ok(());
+        }
+    }
+    if opening.is_links()
+        && let Some(window) = last_used(windows)
+    {
+        window.with(|window, app| {
+            app.show_links(window, &opening.urls);
+            app.paint(window);
+            window.focus_and_restore();
+        });
+        return Ok(());
+    }
+    windows.push(open(shared, opening, windows)?);
+    shared.count(windows);
+    Ok(())
 }
 
 /// With no window busy: does what they asked for, and lets go of those that are leaving.
@@ -335,6 +373,11 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
         shared.groups.wake();
     }
     tab_groups::sync(shared, windows);
+    if shared.left.is_due() {
+        let open = windows.iter().filter(|w| !w.is_leaving());
+        let open = open.filter_map(|w| w.with(|window, app| (!app.private).then(|| app.as_left(window))).flatten());
+        shared.left.are_now(open.collect());
+    }
     while let Some(n) = windows.iter().position(Hosted::is_leaving) {
         let window = windows.remove(n);
         finish(shared, window, windows);
@@ -380,20 +423,8 @@ fn last_used(windows: &[Window]) -> Option<&Window> {
 
 fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
     match order {
-        Order::Open(opening) if opening.is_links() && last_used(windows).is_some() => {
-            if let Some(window) = last_used(windows) {
-                window.with(|window, app| {
-                    app.show_links(window, &opening.urls);
-                    app.paint(window);
-                    window.focus_and_restore();
-                });
-            }
-        }
-        Order::Open(opening) => {
-            if let Ok(window) = open(shared, opening, windows) {
-                windows.push(window);
-            }
-        }
+        // One that cannot be made leaves the others as they are.
+        Order::Open(opening) => drop(start(shared, opening, windows)),
         Order::Join { tabs, window, private, at } => match staying(windows, window) {
             Some(window) => join(window, tabs, at),
             // It closed meanwhile: they get one of their own.
@@ -456,6 +487,12 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
                 // None left to go on with them: they end.
                 None => drop(kept),
             }
+        }
+        Order::Forget { since } => {
+            for window in windows.iter().filter(|w| w.with(|_, app| app.private) == Some(false)) {
+                window.with(|_, app| app.tabs.forget_closed_since(since));
+            }
+            shared.left.forget(since);
         }
         Order::Restart => {
             // The one last used opens last, in front of the others.
