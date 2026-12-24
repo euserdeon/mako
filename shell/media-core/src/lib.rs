@@ -11,6 +11,7 @@ pub mod playback;
 pub mod playlist;
 pub mod ports;
 pub mod prefs;
+pub mod scrubbing;
 pub mod subtitles;
 pub mod tracks;
 
@@ -39,6 +40,12 @@ pub use ports::{
 pub use prefs::{
     MAX_RESUME_ENTRIES, MAX_SUBTITLE_DELAY_MS, MIN_RESUME_DURATION_US, MIN_SUBTITLE_DELAY_MS,
     MediaPreferences, RESUME_END_MARGIN_US, RESUME_START_MARGIN_US, ResumeEntry,
+};
+pub use scrubbing::{
+    DEFAULT_THUMBNAIL_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_ENTRIES, SCRUB_DRAG_COMMIT_INTERVAL_US,
+    SCRUB_HOVER_DEBOUNCE_US, ScrubAction, ScrubBucket, ScrubPreviewState, ScrubThumbnailRequest,
+    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, ThumbnailCache, ThumbnailImage,
+    fit_thumbnail_dimensions,
 };
 pub use subtitles::{
     BitmapSubtitleFrame, BitmapSubtitleRect, MAX_TIMELINE_CUES, SidecarSubtitle, SubtitleAlignment,
