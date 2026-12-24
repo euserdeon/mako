@@ -833,3 +833,95 @@ impl Drop for AudioResampler {
         unsafe { (self.api.swr_free)(&mut raw) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescale_to_us_handles_common_timebases_and_nopts_without_overflow() {
+        let tb_90k = AVRational {
+            num: 1,
+            den: 90_000,
+        };
+        let tb_48k = AVRational {
+            num: 1,
+            den: 48_000,
+        };
+        let tb_ms = AVRational { num: 1, den: 1_000 };
+
+        assert_eq!(rescale_to_us(AV_NOPTS_VALUE, tb_90k), None);
+        assert_eq!(rescale_to_us(100, AVRational { num: 0, den: 1 }), None);
+        assert_eq!(rescale_to_us(100, AVRational { num: 1, den: 0 }), None);
+
+        assert_eq!(rescale_to_us(90_000, tb_90k), Some(1_000_000));
+        assert_eq!(rescale_to_us(24_000, tb_48k), Some(500_000));
+        assert_eq!(rescale_to_us(1_500, tb_ms), Some(1_500_000));
+        // 10 hours in 90 kHz ticks exceeds i64 when multiplied directly by 1_000_000.
+        assert_eq!(rescale_to_us(3_240_000_000, tb_90k), Some(36_000_000_000));
+    }
+
+    #[test]
+    fn map_color_descriptor_translates_sdr_hdr10_pq_hlg_and_full_range() {
+        let hdr10 = map_color_descriptor(
+            AVCOL_PRI_BT2020,
+            AVCOL_TRC_SMPTE2084,
+            AVCOL_SPC_BT2020_NCL,
+            AVCOL_RANGE_MPEG,
+            10,
+        );
+        assert_eq!(hdr10.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(hdr10.transfer, ColorTransfer::Smpte2084Pq);
+        assert_eq!(hdr10.space, ColorSpace::Bt2020Ncl);
+        assert_eq!(hdr10.range, ColorRange::Limited);
+        assert_eq!(hdr10.bit_depth, 10);
+
+        let hlg = map_color_descriptor(
+            AVCOL_PRI_BT2020,
+            AVCOL_TRC_ARIB_STD_B67,
+            AVCOL_SPC_BT2020_NCL,
+            AVCOL_RANGE_MPEG,
+            10,
+        );
+        assert_eq!(hlg.transfer, ColorTransfer::AribStdB67Hlg);
+
+        let full_sd = map_color_descriptor(
+            AVCOL_PRI_SMPTE170M,
+            AVCOL_TRC_IEC61966_2_1,
+            AVCOL_SPC_SMPTE170M,
+            AVCOL_RANGE_JPEG,
+            8,
+        );
+        assert_eq!(full_sd.primaries, ColorPrimaries::Bt601Ntsc);
+        assert_eq!(full_sd.transfer, ColorTransfer::Srgb);
+        assert_eq!(full_sd.space, ColorSpace::Bt601);
+        assert_eq!(full_sd.range, ColorRange::Full);
+    }
+
+    #[test]
+    fn map_pixel_format_matches_resolved_ids_and_rejects_unknowns() {
+        let resolved = ResolvedPixelFormats {
+            d3d11: 171,
+            nv12: 23,
+            p010le: 161,
+            yuv420p: 0,
+            yuv420p10le: 62,
+            yuv422p: 4,
+            yuv444p: 5,
+            bgra: 28,
+        };
+        assert_eq!(map_pixel_format(23, &resolved), Some(PixelFormat::Nv12));
+        assert_eq!(map_pixel_format(161, &resolved), Some(PixelFormat::P010));
+        assert_eq!(map_pixel_format(0, &resolved), Some(PixelFormat::Yuv420p));
+        assert_eq!(
+            map_pixel_format(62, &resolved),
+            Some(PixelFormat::Yuv420p10)
+        );
+        assert_eq!(map_pixel_format(4, &resolved), Some(PixelFormat::Yuv422p));
+        assert_eq!(map_pixel_format(5, &resolved), Some(PixelFormat::Yuv444p));
+        assert_eq!(map_pixel_format(28, &resolved), Some(PixelFormat::Bgra8));
+        assert_eq!(map_pixel_format(171, &resolved), None);
+        assert_eq!(map_pixel_format(-1, &resolved), None);
+        assert_eq!(map_pixel_format(999, &resolved), None);
+    }
+}

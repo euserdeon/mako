@@ -1449,3 +1449,111 @@ fn audio_worker_main(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::media::audio_ring::audio_ring_channel;
+
+    #[test]
+    fn backend_starts_idle_and_handles_commands_safely_before_open() {
+        let mut backend = FfmpegMediaBackend::new(None);
+        assert!(!backend.is_open());
+        assert_eq!(backend.active_generation(), SeekGeneration::INITIAL);
+        assert_eq!(backend.buffered_video_frames(), 0);
+        assert!(backend.peek_video_frame_meta().is_none());
+        assert!(backend.pop_video_frame().is_none());
+
+        backend.play();
+        backend.pause();
+        backend.step_frame(true);
+        backend.step_frame(false);
+        backend.set_speed(PlaybackSpeed::new(1.5));
+        backend.set_drift_ratio(1.001);
+        backend.set_drift_ratio(f64::NAN);
+        backend.select_audio_track(Some(TrackId(1)));
+        backend.select_subtitle_track(Some(TrackId(2)));
+        assert_eq!(backend.selected_subtitle_track(), Some(TrackId(2)));
+
+        let gen2 = SeekGeneration::new(2);
+        backend.seek(10_000_000, gen2);
+        assert_eq!(backend.active_generation(), gen2);
+
+        let (prod, _cons, _) = audio_ring_channel(DEFAULT_AUDIO_FORMAT, 40);
+        backend.set_audio_producer(prod, DEFAULT_AUDIO_FORMAT);
+        backend.clear_audio_producer();
+
+        let mut events = Vec::new();
+        backend.poll_events(&mut events);
+        assert!(events.is_empty());
+        backend.close();
+        assert!(!backend.is_open());
+    }
+
+    #[test]
+    fn opening_missing_local_file_emits_not_found_and_triggers_event_waker() {
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_cb = Arc::clone(&woken);
+        let mut backend = FfmpegMediaBackend::new(None).with_event_waker(Arc::new(move || {
+            woken_cb.store(true, Ordering::Release);
+        }));
+
+        let missing = std::env::temp_dir().join("mako_media_definitely_missing_fixture_12345.mkv");
+        let gen1 = SeekGeneration::new(1);
+        backend.open(&missing, gen1, &DecodeLimits::default());
+        assert!(backend.is_open());
+        assert_eq!(backend.active_generation(), gen1);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            backend.poll_events(&mut events);
+            if !events.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(woken.load(Ordering::Acquire), "event waker should fire");
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            BackendEvent::Error {
+                generation,
+                error: MediaError::NotFound { path },
+            } => {
+                assert_eq!(*generation, gen1);
+                assert!(path.contains("mako_media_definitely_missing_fixture_12345.mkv"));
+            }
+            other => panic!("expected MediaError::NotFound event, got {other:?}"),
+        }
+
+        backend.close();
+        assert!(!backend.is_open());
+    }
+
+    #[test]
+    fn session_control_emits_end_of_stream_once_after_both_streams_drain() {
+        let gen1 = SeekGeneration::new(1);
+        let gen2 = SeekGeneration::new(2);
+        let control = SessionControl::new(gen1, PlaybackSpeed::NORMAL, 1.0, None, None, None);
+
+        // Only video finished -> EOS must wait for audio too.
+        control.mark_stream_eos(gen1, true);
+        let mut events = Vec::new();
+        control.drain_events(&mut events);
+        assert!(events.is_empty());
+
+        // Stale generation is ignored cleanly.
+        control.mark_stream_eos(gen2, false);
+        control.drain_events(&mut events);
+        assert!(events.is_empty());
+
+        // Audio finishes for gen1 -> emits EndOfStream exactly once.
+        control.mark_stream_eos(gen1, false);
+        control.mark_stream_eos(gen1, false);
+        control.drain_events(&mut events);
+        assert_eq!(events, vec![BackendEvent::EndOfStream { generation: gen1 }]);
+    }
+}

@@ -798,3 +798,40 @@ unsafe fn load_symbol<T: Copy>(module: HMODULE, name_nul: &'static str) -> Resul
     // SAFETY: Caller guarantees `T` matches the exported C function signature.
     Ok(unsafe { std::mem::transmute_copy(&proc) })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn abi_constants_and_struct_offsets_match_ffmpeg_8_x64() {
+        assert_eq!(AVERROR_EAGAIN, -11);
+        assert_eq!(AVERROR_EOF, -0x2046_4F45);
+        assert_eq!(size_of::<AVChannelLayout>(), 24);
+        assert_eq!(offset_of!(AVChannelLayout, nb_channels), 4);
+        assert_eq!(offset_of!(AVChannelLayout, u_mask), 8);
+        assert_eq!(offset_of!(AVHWDeviceContext, hwctx), 16);
+        assert_eq!(offset_of!(AVD3D11VADeviceContext, device), 0);
+        assert_eq!(offset_of!(AVD3D11VADeviceContext, bind_flags), 56);
+    }
+
+    #[test]
+    fn abi_major_version_check_accepts_exact_and_rejects_mismatch() {
+        assert!(verify_major("avutil", (60 << 16) | (8 << 8) | 100, EXPECTED_AVUTIL_MAJOR).is_ok());
+        assert!(
+            verify_major(
+                "swresample",
+                (6 << 16) | (1 << 8),
+                EXPECTED_SWRESAMPLE_MAJOR
+            )
+            .is_ok()
+        );
+        assert!(verify_major("avcodec", 62 << 16, EXPECTED_AVCODEC_MAJOR).is_ok());
+        assert!(verify_major("avformat", 62 << 16, EXPECTED_AVFORMAT_MAJOR).is_ok());
+
+        let err = verify_major("avcodec", 61 << 16, EXPECTED_AVCODEC_MAJOR).unwrap_err();
+        assert!(err.contains("expected 62, found 61"));
+    }
+}

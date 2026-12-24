@@ -222,3 +222,66 @@ pub(crate) fn push_with_backpressure(
     }
     offset_frames
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::media::audio_ring::audio_ring_channel;
+
+    #[test]
+    fn push_with_backpressure_streams_across_full_ring_and_aborts_cleanly() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        // Small 20 ms ring (960 frames) forces backpressure when pushing 2_400 frames.
+        let (mut prod, mut cons, _shared) = audio_ring_channel(fmt, 20);
+        let total_frames = 2_400usize;
+        let payload = vec![0.5f32; total_frames * 2];
+
+        let consumer = thread::spawn(move || {
+            let mut received = 0usize;
+            let mut scratch = vec![0.0f32; 256 * 2];
+            while received < total_frames {
+                let got = cons.read_into_interleaved(&mut scratch);
+                if got > 0 {
+                    received += got;
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            received
+        });
+
+        let written = push_with_backpressure(&mut prod, &payload, 2, 50_000, &|| false);
+        assert_eq!(written, total_frames);
+        assert_eq!(consumer.join().unwrap(), total_frames);
+
+        // Edge cases: zero channels or undersized slice return 0 immediately.
+        assert_eq!(
+            push_with_backpressure(&mut prod, &payload, 0, 0, &|| false),
+            0
+        );
+        assert_eq!(
+            push_with_backpressure(&mut prod, &[0.1], 2, 0, &|| false),
+            0
+        );
+
+        // Full ring with abort flag terminates promptly without hanging.
+        let (mut full_prod, _held_cons, _) = audio_ring_channel(fmt, 20);
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_trigger = Arc::clone(&abort);
+        let canceler = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            abort_trigger.store(true, Ordering::Release);
+        });
+        let partial = push_with_backpressure(&mut full_prod, &payload, 2, 50_000, &|| {
+            abort.load(Ordering::Acquire)
+        });
+        canceler.join().unwrap();
+        assert!(partial < total_frames);
+        assert_eq!(partial, full_prod.capacity_frames());
+    }
+}

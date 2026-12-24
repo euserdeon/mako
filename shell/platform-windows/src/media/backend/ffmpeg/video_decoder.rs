@@ -489,3 +489,107 @@ fn merge_color(
     }
     out.resolved_for_dimensions(width, height)
 }
+
+#[cfg(test)]
+mod tests {
+    use media_core::{ColorPrimaries, ColorRange, ColorSpace, ColorTransfer};
+
+    use super::*;
+
+    #[test]
+    fn fallback_policy_transitions_once_per_stream_and_respects_user_setting() {
+        let mut hw = FallbackPolicy::initial(true, true);
+        assert_eq!(hw.mode(), DecoderMode::HardwareD3d11Va);
+        assert!(hw.is_hardware());
+        assert!(hw.trigger_fallback(FallbackReason::UnsupportedProfile));
+        assert_eq!(
+            hw.mode(),
+            DecoderMode::SoftwareFallback {
+                reason: FallbackReason::UnsupportedProfile,
+            }
+        );
+        assert!(!hw.is_hardware());
+        // Second fallback attempt is rejected to prevent reopen loops on corrupt bitstreams.
+        assert!(!hw.trigger_fallback(FallbackReason::DecodeError));
+        assert_eq!(
+            hw.mode(),
+            DecoderMode::SoftwareFallback {
+                reason: FallbackReason::UnsupportedProfile,
+            }
+        );
+
+        let mut no_dev = FallbackPolicy::initial(true, false);
+        assert_eq!(
+            no_dev.mode(),
+            DecoderMode::SoftwareFallback {
+                reason: FallbackReason::DeviceInitFailed,
+            }
+        );
+        assert!(!no_dev.trigger_fallback(FallbackReason::DecodeError));
+
+        let mut sw_only = FallbackPolicy::initial(false, true);
+        assert_eq!(sw_only.mode(), DecoderMode::SoftwareConfigured);
+        assert!(!sw_only.trigger_fallback(FallbackReason::DecodeError));
+    }
+
+    #[test]
+    fn video_stream_limits_accept_4k_hdr_and_reject_oversized_or_hostile_dpb() {
+        let limits = DecodeLimits::default();
+        assert!(validate_video_stream_limits(1920, 1080, 8, &limits).is_ok());
+        assert!(validate_video_stream_limits(3840, 2160, 10, &limits).is_ok());
+
+        // Zero dimensions or beyond max_width/max_height rejected.
+        assert!(matches!(
+            validate_video_stream_limits(0, 1080, 8, &limits),
+            Err(MediaError::StreamLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            validate_video_stream_limits(16_384, 8_192, 8, &limits),
+            Err(MediaError::StreamLimitExceeded { .. })
+        ));
+
+        // Tight DPB ceiling rejects even 1080p stream.
+        let tight = DecodeLimits {
+            max_dpb_bytes: 16 * 1024 * 1024,
+            ..DecodeLimits::default()
+        };
+        assert!(matches!(
+            validate_video_stream_limits(1920, 1080, 8, &tight),
+            Err(MediaError::StreamLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn merge_color_inherits_stream_hdr_and_resolves_unspecified_by_resolution() {
+        let frame_unspecified = ColorDescriptor {
+            primaries: ColorPrimaries::Unspecified,
+            transfer: ColorTransfer::Unspecified,
+            space: ColorSpace::Unspecified,
+            range: ColorRange::Limited,
+            bit_depth: 10,
+            hdr_metadata: None,
+        };
+        let merged_hdr = merge_color(frame_unspecified, ColorDescriptor::hdr10_pq(), 3840, 2160);
+        assert_eq!(merged_hdr.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(merged_hdr.transfer, ColorTransfer::Smpte2084Pq);
+        assert_eq!(merged_hdr.space, ColorSpace::Bt2020Ncl);
+
+        // Unspecified frame + unspecified stream resolves to BT.601 for SD and BT.709 for HD.
+        let unspec = ColorDescriptor {
+            primaries: ColorPrimaries::Unspecified,
+            transfer: ColorTransfer::Unspecified,
+            space: ColorSpace::Unspecified,
+            range: ColorRange::Limited,
+            bit_depth: 8,
+            hdr_metadata: None,
+        };
+        assert_eq!(
+            merge_color(unspec, unspec, 640, 480).space,
+            ColorSpace::Bt601
+        );
+        assert_eq!(
+            merge_color(unspec, unspec, 1920, 1080).space,
+            ColorSpace::Bt709
+        );
+    }
+}

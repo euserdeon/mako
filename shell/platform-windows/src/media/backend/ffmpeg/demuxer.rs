@@ -534,3 +534,98 @@ pub(crate) fn estimate_dpb_bytes(
     let refs = reference_frames.clamp(1, 32) as usize;
     frame_bytes.saturating_mul(refs)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn bounded_packet_queue_enforces_backpressure_and_generation_flush() {
+        let gen1 = SeekGeneration::new(1);
+        let gen2 = SeekGeneration::new(2);
+        let queue = Arc::new(BoundedPacketQueue::<u32>::new(2, gen1));
+
+        assert_eq!(queue.push(10, gen1), QueuePushStatus::Pushed);
+        assert_eq!(queue.push(20, gen1), QueuePushStatus::Pushed);
+        assert_eq!(queue.len(), 2);
+
+        // Stale generation push is rejected immediately without blocking.
+        assert_eq!(
+            queue.push(99, SeekGeneration::INITIAL),
+            QueuePushStatus::StaleGeneration
+        );
+
+        // Peek inspects front without popping.
+        assert_eq!(queue.peek_with(|&v, g| (v, g)), Some((10, gen1)));
+        assert_eq!(queue.len(), 2);
+
+        // Third push blocks on full capacity until `flush(gen2)` invalidates gen1.
+        let producer_q = Arc::clone(&queue);
+        let producer = thread::spawn(move || producer_q.push(30, gen1));
+        thread::sleep(Duration::from_millis(20));
+        queue.flush(gen2);
+        assert_eq!(producer.join().unwrap(), QueuePushStatus::StaleGeneration);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.try_pop(), None);
+
+        // Fresh gen2 items flow normally and drain before EOS.
+        assert_eq!(queue.push(40, gen2), QueuePushStatus::Pushed);
+        queue.mark_eos(gen2);
+        assert_eq!(queue.try_pop(), Some((40, gen2)));
+        assert_eq!(
+            queue.pop(),
+            QueuePopResult::EndOfStream { generation: gen2 }
+        );
+
+        // Close wakes blocked consumers cleanly.
+        queue.flush(SeekGeneration::new(3));
+        let consumer_q = Arc::clone(&queue);
+        let consumer = thread::spawn(move || consumer_q.pop());
+        thread::sleep(Duration::from_millis(20));
+        queue.close();
+        assert_eq!(consumer.join().unwrap(), QueuePopResult::Closed);
+        assert_eq!(
+            queue.push(50, SeekGeneration::new(3)),
+            QueuePushStatus::Closed
+        );
+    }
+
+    #[test]
+    fn subtitle_format_mapping_and_dpb_estimation_cover_expected_bounds() {
+        assert_eq!(subtitle_format_from_codec("subrip"), SubtitleFormat::Srt);
+        assert_eq!(subtitle_format_from_codec("WebVTT"), SubtitleFormat::WebVtt);
+        assert_eq!(subtitle_format_from_codec("ASS"), SubtitleFormat::Ass);
+        assert_eq!(
+            subtitle_format_from_codec("hdmv_pgs_subtitle"),
+            SubtitleFormat::Pgs
+        );
+        assert_eq!(
+            subtitle_format_from_codec("dvd_subtitle"),
+            SubtitleFormat::VobSub
+        );
+        assert_eq!(
+            subtitle_format_from_codec("dvb_subtitle"),
+            SubtitleFormat::Dvb
+        );
+        assert_eq!(
+            subtitle_format_from_codec("mov_text"),
+            SubtitleFormat::Unknown
+        );
+
+        // 1920x1080 8-bit 4:2:0 * 16 refs = 49,766,400 bytes (~47.5 MiB).
+        assert_eq!(estimate_dpb_bytes(1920, 1080, 8, 16), 49_766_400);
+        // 3840x2160 10-bit 4:2:0 * 16 refs = 398,131,200 bytes (~379.7 MiB < 512 MiB).
+        assert_eq!(estimate_dpb_bytes(3840, 2160, 10, 16), 398_131_200);
+        // Reference frame clamping (0 -> 1, 999 -> 32).
+        assert_eq!(
+            estimate_dpb_bytes(640, 360, 8, 0),
+            estimate_dpb_bytes(640, 360, 8, 1)
+        );
+        assert_eq!(
+            estimate_dpb_bytes(640, 360, 8, 999),
+            estimate_dpb_bytes(640, 360, 8, 32)
+        );
+    }
+}
