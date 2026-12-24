@@ -948,6 +948,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "media-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
 name = "media-core"
 version = "0.1.0"
 dependencies = [
