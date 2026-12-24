@@ -209,12 +209,7 @@ pub struct MediaIpcServer {
 
 impl MediaIpcServer {
     pub fn start(tx: Sender<MediaMessage>, wake: AppWakeHandle) -> Option<Self> {
-        let hear = move |line: &[u8]| {
-            if let Ok(msg) = MediaMessage::decode(line) {
-                let _ = tx.send(msg);
-                wake.wake();
-            }
-        };
+        let hear = hand_over(tx, move || wake.wake());
         let listener = PipeListener::start(&default_media_pipe_name(), hear, capture_log)?;
         Some(Self { _listener: listener })
     }

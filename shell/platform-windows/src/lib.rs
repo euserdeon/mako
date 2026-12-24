@@ -283,6 +283,8 @@ pub use icons::{
 #[cfg(windows)]
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
+pub use media::{default_media_prefs_path, run_media_app};
+#[cfg(windows)]
 pub use menu_bar_controller::{
     BarItemJob, TopBarEffect, TopBarModalJob, TopBarRefreshScope, TopBarSessionContext,
     TraySyncSlot, WM_APP_MENUBAR_TRAY_SYNC, refresh_scope_for_item, run_spotlight_dialog,
