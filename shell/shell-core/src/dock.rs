@@ -148,6 +148,9 @@ pub struct DockConfig {
     /// Settings → Default Apps: runtime shortcut and folder overrides.
     #[serde(default)]
     pub defaults: DefaultsPreferences,
+    /// Settings → Default Apps → Clipboard.
+    #[serde(default)]
+    pub clipboard: crate::clips::ClipboardPreferences,
     /// Settings → Desktop & Dock → Mission Control and Hot Corners.
     #[serde(default)]
     pub mission_control: crate::mission_control::MissionControlPreferences,
@@ -325,6 +328,7 @@ impl DockConfig {
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
+            clipboard: Default::default(),
             mission_control: Default::default(),
             windows: Default::default(),
             dynamic_wallpaper: false,
@@ -458,6 +462,7 @@ impl DockConfig {
             desktop: self.desktop.sanitize(),
             window_buttons: self.window_buttons,
             defaults: self.defaults,
+            clipboard: self.clipboard,
             mission_control: self.mission_control,
             windows: self.windows.sanitize(),
         }
@@ -495,6 +500,7 @@ impl DockConfig {
         self.island = appearance.island.sanitize();
         self.window_buttons = appearance.window_buttons;
         self.defaults = appearance.defaults;
+        self.clipboard = appearance.clipboard;
         self.mission_control = appearance.mission_control;
         self.windows = appearance.windows.sanitize();
         self.desktop = appearance.desktop.sanitize();
@@ -1637,6 +1643,7 @@ impl DockModel {
             island: Default::default(),
             window_buttons: WindowButtonsPreferences::default(),
             defaults: DefaultsPreferences::default(),
+            clipboard: Default::default(),
             mission_control: Default::default(),
             windows: Default::default(),
             dynamic_wallpaper: false,
@@ -2693,6 +2700,24 @@ mod tests {
         let parsed = DockConfig::from_json_str(&raw).expect("parse");
         assert_eq!(parsed.defaults, app.defaults);
         assert_eq!(parsed.appearance().defaults, app.defaults);
+    }
+
+    #[test]
+    fn the_clipboards_choices_persist_and_survive_an_older_dock_json() {
+        use crate::clips::{ClipKeep, ClipboardPreferences};
+        let older: DockConfig = serde_json::from_str(r#"{"version":8}"#).expect("older");
+        assert_eq!(older.appearance().clipboard, ClipboardPreferences::default());
+        assert!(older.clipboard.win_v && older.clipboard.across_restarts);
+        assert_eq!(older.clipboard.keep, ClipKeep::Week);
+
+        let mut cfg = DockConfig::default();
+        let mut app = cfg.appearance();
+        app.clipboard =
+            ClipboardPreferences { win_v: false, keep: ClipKeep::HalfHour, across_restarts: false };
+        cfg.set_appearance(app, DockThemeMode::Dark);
+        let raw = cfg.to_json_pretty().expect("serialize");
+        let parsed = DockConfig::from_json_str(&raw).expect("parse");
+        assert_eq!(parsed.appearance().clipboard, app.clipboard);
     }
 
     #[test]

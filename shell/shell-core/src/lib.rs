@@ -36,6 +36,7 @@ pub mod activity;
 pub mod appearance;
 pub mod calendar;
 pub mod clipboard;
+pub mod clips;
 pub mod converter;
 pub mod custom_icons;
 pub mod icns;
@@ -51,6 +52,11 @@ pub use calendar::{
 };
 pub use clipboard::{
     ClipboardEntry, ClipboardHistory, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
+};
+pub use clips::{
+    Added, CLIP_HEAD_BYTES, Clip, ClipApp, ClipContents, ClipKeep, ClipKind, ClipSection, ClipShelf,
+    ClipboardPreferences, MAX_CLIPS, MAX_PINNED_CLIPS, arrange_clips, clip_kind_name, clip_title,
+    clip_when, file_name_of, head_of_files, head_of_text, kind_of_text,
 };
 pub use converter::{ConversionResult, evaluate_conversion};
 pub use custom_icons::{CustomIcon, CustomIconStore};

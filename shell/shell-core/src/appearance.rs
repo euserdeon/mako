@@ -807,6 +807,9 @@ pub struct Appearance {
     /// Settings → Default Apps: runtime shortcut and folder overrides.
     #[serde(default)]
     pub defaults: crate::defaults::DefaultsPreferences,
+    /// Settings → Default Apps → Clipboard.
+    #[serde(default)]
+    pub clipboard: crate::clips::ClipboardPreferences,
     /// Settings → Desktop & Dock → Mission Control and Hot Corners.
     #[serde(default)]
     pub mission_control: crate::mission_control::MissionControlPreferences,
