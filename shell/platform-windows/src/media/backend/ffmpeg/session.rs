@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 
 use media_core::{
     AudioFormat, BackendEvent, DecodeLimits, DecoderMode, MediaBackend, MediaError,
-    MediaOpenResult, PlaybackSpeed, SeekGeneration, TrackId, VideoFrameMeta,
+    MediaOpenResult, PlaybackSpeed, SeekGeneration, SubtitleFormat, TrackId, VideoFrameMeta,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
@@ -31,9 +31,9 @@ use super::demuxer::{
     AUDIO_PACKET_QUEUE_CAPACITY, BoundedPacketQueue, Demuxer, QueuePopResult, QueuePushStatus,
     VIDEO_PACKET_QUEUE_CAPACITY,
 };
-use super::ffi::{AVCodecParameters, AVRational, FfmpegApi};
+use super::ffi::{AV_NOPTS_VALUE, AVCodecParameters, AVRational, FfmpegApi};
 use super::video_decoder::{DecodedVideoFrame, VideoDecoder, VideoStreamConfig};
-use super::wrappers::AvPacket;
+use super::wrappers::{AvPacket, rescale_to_us};
 use crate::media::audio_ring::{AudioClockShared, AudioRingProducer};
 
 /// Bounded decoded video frame queue capacity.
@@ -96,9 +96,35 @@ enum AudioQueueItem {
     SwitchStream(Option<AudioStreamSpec>),
 }
 
+/// Maximum queued embedded subtitle messages before dropping oldest (never blocks A/V demux).
+const MAX_SUBTITLE_MESSAGES: usize = 256;
+/// Fallback subtitle packet duration (3 seconds) when a container omits packet duration.
+const DEFAULT_SUBTITLE_DURATION_US: i64 = 3_000_000;
+
 /// Optional host callback invoked when a new [`BackendEvent`] or decoded video frame is available
 /// (for waking a Win32 UI message loop without polling).
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Demuxed embedded subtitle lifecycle and packet payload forwarded to [`crate::media::SubtitleEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddedSubtitleMessage {
+    StreamConfigured {
+        track_id: TrackId,
+        format: SubtitleFormat,
+        extradata: Vec<u8>,
+    },
+    Packet {
+        track_id: TrackId,
+        format: SubtitleFormat,
+        start_us: i64,
+        duration_us: i64,
+        payload: Vec<u8>,
+        generation: SeekGeneration,
+    },
+    Flush {
+        generation: SeekGeneration,
+    },
+}
 
 struct PendingState {
     pending_seek: Option<(i64, SeekGeneration)>,
@@ -107,6 +133,7 @@ struct PendingState {
     step_backward_remaining: u32,
     audio_track_change: Option<Option<TrackId>>,
     subtitle_track: Option<TrackId>,
+    subtitle_track_dirty: bool,
     pending_audio_output: Option<Option<(AudioRingProducer, AudioFormat)>>,
     eos_gen: SeekGeneration,
     video_eos_done: bool,
@@ -126,6 +153,7 @@ struct SessionControl {
     pending: Mutex<PendingState>,
     wake_cv: Condvar,
     events: Mutex<VecDeque<BackendEvent>>,
+    subtitle_messages: Mutex<VecDeque<EmbeddedSubtitleMessage>>,
     audio_clock: Mutex<Option<Arc<AudioClockShared>>>,
     event_waker: Option<WakeCallback>,
 }
@@ -158,6 +186,7 @@ impl SessionControl {
                 step_backward_remaining: 0,
                 audio_track_change: None,
                 subtitle_track,
+                subtitle_track_dirty: subtitle_track.is_some(),
                 pending_audio_output: audio_output.map(Some),
                 eos_gen: initial_gen,
                 video_eos_done: false,
@@ -166,6 +195,7 @@ impl SessionControl {
             }),
             wake_cv: Condvar::new(),
             events: Mutex::new(VecDeque::new()),
+            subtitle_messages: Mutex::new(VecDeque::new()),
             audio_clock: Mutex::new(clock),
             event_waker,
         }
@@ -203,6 +233,25 @@ impl SessionControl {
 
     fn drain_events(&self, out: &mut Vec<BackendEvent>) {
         let mut queue = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(queue.drain(..));
+    }
+
+    fn push_subtitle_message(&self, msg: EmbeddedSubtitleMessage) {
+        let mut queue = self
+            .subtitle_messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_SUBTITLE_MESSAGES {
+            queue.pop_front();
+        }
+        queue.push_back(msg);
+    }
+
+    fn drain_subtitle_messages(&self, out: &mut Vec<EmbeddedSubtitleMessage>) {
+        let mut queue = self
+            .subtitle_messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         out.extend(queue.drain(..));
     }
 
@@ -414,6 +463,14 @@ impl FfmpegMediaBackend {
     pub const fn selected_subtitle_track(&self) -> Option<TrackId> {
         self.selected_subtitle
     }
+
+    /// Drains demuxed embedded subtitle configuration, flush, and packet payloads for
+    /// [`crate::media::SubtitleEngine::apply_embedded_message`].
+    pub fn drain_subtitle_messages(&mut self, out: &mut Vec<EmbeddedSubtitleMessage>) {
+        if let Some(active) = &self.active {
+            active.control.drain_subtitle_messages(out);
+        }
+    }
 }
 
 impl MediaBackend for FfmpegMediaBackend {
@@ -581,12 +638,16 @@ impl MediaBackend for FfmpegMediaBackend {
     fn select_subtitle_track(&mut self, track: Option<TrackId>) {
         self.selected_subtitle = track;
         if let Some(active) = &self.active {
-            let mut pending = active
-                .control
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            pending.subtitle_track = track;
+            {
+                let mut pending = active
+                    .control
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                pending.subtitle_track = track;
+                pending.subtitle_track_dirty = true;
+            }
+            active.control.wake_all();
         }
     }
 
@@ -806,6 +867,7 @@ fn demux_loop(
     let mut active_gen = initial_generation;
     let mut demux_eof = false;
     let has_video = active_video_stream.is_some();
+    let mut active_subtitle_stream: Option<(usize, TrackId, SubtitleFormat, AVRational)> = None;
 
     let mut packet = match AvPacket::new(Arc::clone(api)) {
         Ok(pkt) => pkt,
@@ -836,6 +898,9 @@ fn demux_loop(
                     audio_pkt_queue.flush(seek_gen);
                     decoded_video_queue.flush(seek_gen);
                     control.flush_audio_ring();
+                    control.push_subtitle_message(EmbeddedSubtitleMessage::Flush {
+                        generation: seek_gen,
+                    });
                     {
                         let mut pending = control
                             .pending
@@ -975,6 +1040,44 @@ fn demux_loop(
             continue;
         }
 
+        // 3b. Handle dynamic embedded subtitle track selection.
+        let sub_change = {
+            let mut pending = control
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.subtitle_track_dirty {
+                pending.subtitle_track_dirty = false;
+                Some(pending.subtitle_track)
+            } else {
+                None
+            }
+        };
+        if let Some(next_sub) = sub_change {
+            active_subtitle_stream = next_sub.and_then(|id| {
+                demuxer
+                    .tracks()
+                    .subtitles
+                    .iter()
+                    .find(|t| t.id == id && t.external_path.is_none())
+                    .map(|t| {
+                        let s_idx = t.id.0 as usize;
+                        let tb = demuxer
+                            .stream_time_base(s_idx)
+                            .unwrap_or(AVRational { num: 1, den: 1_000 });
+                        (s_idx, t.id, t.format, tb)
+                    })
+            });
+            if let Some((s_idx, track_id, format, _)) = active_subtitle_stream {
+                let extradata = demuxer.extradata_bytes(s_idx);
+                control.push_subtitle_message(EmbeddedSubtitleMessage::StreamConfigured {
+                    track_id,
+                    format,
+                    extradata,
+                });
+            }
+        }
+
         // 4. Sleep at 0% CPU when paused (with no pending frame) or after reaching EOF.
         {
             let pending = control
@@ -993,6 +1096,7 @@ fn demux_loop(
                 && pending.pending_seek.is_none()
                 && pending.step_backward_remaining == 0
                 && pending.audio_track_change.is_none()
+                && !pending.subtitle_track_dirty
                 && !control.is_shutdown()
             {
                 let _guard = control
@@ -1044,6 +1148,31 @@ fn demux_loop(
                             QueuePushStatus::Pushed => {}
                             QueuePushStatus::StaleGeneration | QueuePushStatus::Closed => continue,
                         }
+                    }
+                } else if let Some((s_idx, track_id, format, tb)) = active_subtitle_stream
+                    && s_idx == idx_usize
+                {
+                    let payload = packet.payload_bytes();
+                    if !payload.is_empty() {
+                        let raw_pts = if packet.pts() != AV_NOPTS_VALUE {
+                            packet.pts()
+                        } else {
+                            packet.dts()
+                        };
+                        let start_us = rescale_to_us(raw_pts, tb).unwrap_or(0).max(0);
+                        let duration_us = (packet.duration() > 0)
+                            .then(|| rescale_to_us(packet.duration(), tb))
+                            .flatten()
+                            .filter(|&d| d > 0)
+                            .unwrap_or(DEFAULT_SUBTITLE_DURATION_US);
+                        control.push_subtitle_message(EmbeddedSubtitleMessage::Packet {
+                            track_id,
+                            format,
+                            start_us,
+                            duration_us,
+                            payload: payload.to_vec(),
+                            generation: active_gen,
+                        });
                     }
                 }
             }

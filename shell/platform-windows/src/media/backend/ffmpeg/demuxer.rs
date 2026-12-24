@@ -271,6 +271,22 @@ impl Demuxer {
         }
     }
 
+    /// Copies the codec private `extradata` bytes for `stream_index` (e.g. MKV ASS subtitle header).
+    pub(crate) fn extradata_bytes(&self, stream_index: usize) -> Vec<u8> {
+        let Some(par) = self.codecpar_ptr(stream_index) else {
+            return Vec::new();
+        };
+        // SAFETY: `par` points to a valid live `AVCodecParameters` owned by `self.format_ctx`.
+        unsafe {
+            let p = &*par;
+            if p.extradata.is_null() || p.extradata_size <= 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(p.extradata, p.extradata_size as usize).to_vec()
+            }
+        }
+    }
+
     /// Seeks to the nearest keyframe at or before `target_us` microseconds.
     pub(crate) fn seek_us(&mut self, target_us: i64) -> Result<(), MediaError> {
         self.format_ctx.seek_us(target_us)

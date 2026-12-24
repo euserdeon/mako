@@ -269,6 +269,23 @@ impl AvPacket {
         // SAFETY: Valid owned `AVPacket`.
         unsafe { ((*self.ptr.as_ptr()).flags & AV_PKT_FLAG_KEY) != 0 }
     }
+
+    pub(crate) fn duration(&self) -> i64 {
+        // SAFETY: Valid owned `AVPacket`.
+        unsafe { (*self.ptr.as_ptr()).duration }
+    }
+
+    pub(crate) fn payload_bytes(&self) -> &[u8] {
+        // SAFETY: Valid owned `AVPacket`; `data` has at least `size` readable bytes when non-null.
+        unsafe {
+            let p = &*self.ptr.as_ptr();
+            if p.data.is_null() || p.size <= 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(p.data, p.size as usize)
+            }
+        }
+    }
 }
 
 impl Drop for AvPacket {

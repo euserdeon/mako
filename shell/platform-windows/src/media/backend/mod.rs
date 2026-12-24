@@ -9,4 +9,4 @@
 
 pub mod ffmpeg;
 
-pub use ffmpeg::{DecodedVideoFrame, FfmpegMediaBackend, WakeCallback};
+pub use ffmpeg::{DecodedVideoFrame, EmbeddedSubtitleMessage, FfmpegMediaBackend, WakeCallback};

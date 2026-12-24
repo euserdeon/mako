@@ -209,6 +209,38 @@ impl SubtitleEngine {
         self.bitmap_frames.clear();
     }
 
+    /// Applies an [`crate::media::EmbeddedSubtitleMessage`] drained from [`crate::media::FfmpegMediaBackend`].
+    pub fn apply_embedded_message(
+        &mut self,
+        msg: crate::media::EmbeddedSubtitleMessage,
+        current_generation: media_core::SeekGeneration,
+    ) {
+        match msg {
+            crate::media::EmbeddedSubtitleMessage::StreamConfigured {
+                format, extradata, ..
+            } => {
+                self.prepare_embedded_stream(format, &extradata);
+            }
+            crate::media::EmbeddedSubtitleMessage::Packet {
+                format,
+                start_us,
+                duration_us,
+                payload,
+                generation,
+                ..
+            } => {
+                if generation.is_current(current_generation) {
+                    self.push_embedded_packet(format, &payload, start_us, duration_us);
+                }
+            }
+            crate::media::EmbeddedSubtitleMessage::Flush { generation } => {
+                if generation.is_current(current_generation) {
+                    self.flush_embedded();
+                }
+            }
+        }
+    }
+
     /// Resolves the active subtitle overlay (text cues or premultiplied BGRA8 bitmap) for
     /// `pts_us`, applying `delay_ms` (`±30 s` clamped) and targeting `(viewport_w, viewport_h)`.
     pub fn resolve_at(
@@ -375,5 +407,57 @@ mod tests {
             engine.resolve_at(9_000_000, 2_000, 1920, 1080),
             SubtitleRenderContent::Bitmap(_)
         ));
+    }
+
+    #[test]
+    fn embedded_subtitle_messages_configure_deliver_and_filter_stale_generations() {
+        let mut engine = SubtitleEngine::new();
+        let gen1 = media_core::SeekGeneration::new(1);
+        let gen2 = media_core::SeekGeneration::new(2);
+
+        engine.apply_embedded_message(
+            crate::media::EmbeddedSubtitleMessage::StreamConfigured {
+                track_id: media_core::TrackId(3),
+                format: SubtitleFormat::Srt,
+                extradata: Vec::new(),
+            },
+            gen1,
+        );
+        // Stale generation packet ignored cleanly.
+        engine.apply_embedded_message(
+            crate::media::EmbeddedSubtitleMessage::Packet {
+                track_id: media_core::TrackId(3),
+                format: SubtitleFormat::Srt,
+                start_us: 1_000_000,
+                duration_us: 2_000_000,
+                payload: b"Stale cue".to_vec(),
+                generation: gen1,
+            },
+            gen2,
+        );
+        assert!(matches!(
+            engine.resolve_at(1_500_000, 0, 1280, 720),
+            SubtitleRenderContent::Empty
+        ));
+
+        // Current generation packet delivers and renders cleanly.
+        engine.apply_embedded_message(
+            crate::media::EmbeddedSubtitleMessage::Packet {
+                track_id: media_core::TrackId(3),
+                format: SubtitleFormat::Srt,
+                start_us: 1_000_000,
+                duration_us: 2_000_000,
+                payload: b"Live embedded cue".to_vec(),
+                generation: gen2,
+            },
+            gen2,
+        );
+        match engine.resolve_at(1_500_000, 0, 1280, 720) {
+            SubtitleRenderContent::Text(cues) => {
+                assert_eq!(cues.len(), 1);
+                assert_eq!(cues[0].plain_text(), "Live embedded cue");
+            }
+            _ => panic!("expected live embedded text cue"),
+        }
     }
 }

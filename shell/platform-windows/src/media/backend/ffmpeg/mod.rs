@@ -23,5 +23,5 @@ pub mod session;
 pub(crate) mod video_decoder;
 pub(crate) mod wrappers;
 
-pub use session::{FfmpegMediaBackend, WakeCallback};
+pub use session::{EmbeddedSubtitleMessage, FfmpegMediaBackend, WakeCallback};
 pub use video_decoder::DecodedVideoFrame;
