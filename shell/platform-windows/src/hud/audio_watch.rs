@@ -9,17 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use shell_core::step_volume_percent;
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{PCWSTR, Result as WinResult, implement};
+use windows::core::{Result as WinResult, implement};
+
+use crate::audio_device_watch::DefaultRenderDeviceWatch;
 
 use super::{WM_HUD_AUDIO_CHANGED, WM_HUD_AUDIO_REBIND};
 
@@ -69,50 +70,11 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     }
 }
 
-#[implement(IMMNotificationClient)]
-struct DeviceChangeClient {
-    target_hwnd: isize,
-}
-
-impl IMMNotificationClient_Impl for DeviceChangeClient_Impl {
-    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> WinResult<()> {
-        Ok(())
-    }
-
-    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-        Ok(())
-    }
-
-    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-        Ok(())
-    }
-
-    fn OnDefaultDeviceChanged(
-        &self,
-        flow: EDataFlow,
-        role: ERole,
-        _pwstrdefaultdeviceid: &PCWSTR,
-    ) -> WinResult<()> {
-        if flow == eRender && role == eConsole && self.target_hwnd != 0 {
-            let hwnd = HWND(self.target_hwnd as *mut c_void);
-            // SAFETY: Thread-safe async notification asking the HUD thread to rebind its endpoint.
-            let _ = unsafe {
-                PostMessageW(Some(hwnd), WM_HUD_AUDIO_REBIND, WPARAM(0), LPARAM(0))
-            };
-        }
-        Ok(())
-    }
-
-    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> WinResult<()> {
-        Ok(())
-    }
-}
-
 /// Live Core Audio endpoint subscription held on the HUD service thread.
 pub(crate) struct AudioWatcher {
     target_hwnd: isize,
     enumerator: IMMDeviceEnumerator,
-    device_client: IMMNotificationClient,
+    _device_watch: Option<DefaultRenderDeviceWatch>,
     endpoint: Option<IAudioEndpointVolume>,
     volume_cb: Option<IAudioEndpointVolumeCallback>,
     last_state: Arc<AtomicU16>,
@@ -126,17 +88,21 @@ impl AudioWatcher {
         // SAFETY: COM is initialized on the HUD thread before calling `install`.
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
-        let device_client: IMMNotificationClient = DeviceChangeClient {
-            target_hwnd: hwnd_raw,
-        }
-        .into();
-        // SAFETY: Unregistered cleanly in `Drop`.
-        let _ = unsafe { enumerator.RegisterEndpointNotificationCallback(&device_client) };
+        let device_watch = DefaultRenderDeviceWatch::register(&enumerator, move || {
+            if hwnd_raw != 0 {
+                let hwnd = HWND(hwnd_raw as *mut c_void);
+                // SAFETY: Thread-safe async notification asking the HUD thread to rebind its endpoint.
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), WM_HUD_AUDIO_REBIND, WPARAM(0), LPARAM(0))
+                };
+            }
+        })
+        .ok();
 
         let mut watcher = Self {
             target_hwnd: hwnd_raw,
             enumerator,
-            device_client,
+            _device_watch: device_watch,
             endpoint: None,
             volume_cb: None,
             last_state: Arc::new(AtomicU16::new(UNSET_PACKED)),
@@ -242,11 +208,6 @@ impl AudioWatcher {
 impl Drop for AudioWatcher {
     fn drop(&mut self) {
         self.unbind_endpoint();
-        // SAFETY: Balances `RegisterEndpointNotificationCallback`.
-        let _ = unsafe {
-            self.enumerator
-                .UnregisterEndpointNotificationCallback(&self.device_client)
-        };
     }
 }
 

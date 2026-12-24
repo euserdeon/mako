@@ -17,6 +17,8 @@ pub mod app_window;
 #[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
+mod audio_device_watch;
+#[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
 mod sonari;
