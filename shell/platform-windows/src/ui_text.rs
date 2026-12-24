@@ -128,6 +128,11 @@ pub(crate) fn measure(text: &str, style: TextStyle) -> f32 {
     with_engine(|engine| engine.measure_width(text, style.face, style.size_px))
 }
 
+/// Whether `text` is wider than `most` pixels, at little cost: none of its letters is drawn.
+pub(crate) fn is_wider(text: &str, style: TextStyle, most: f32) -> bool {
+    with_engine(|engine| engine.is_wider(text, style.face, style.size_px, most))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +142,20 @@ mod tests {
         assert_eq!(argb((0x12, 0x34, 0x56), 1.0), 0xFF12_3456);
         assert_eq!(argb((0xFF, 0xFF, 0xFF), 0.0) >> 24, 0);
         assert_eq!(argb((0, 0, 0), 2.0) >> 24, 0xFF);
+    }
+
+    #[test]
+    fn what_is_wider_is_known_without_drawing_it() {
+        let style = TextStyle::new(false, 13.0, 1.25);
+        for text in ["Relatório do cliente", "iiii", "a b\tc"] {
+            let wide = measure(text, style);
+            assert!(is_wider(text, style, wide - 0.1), "{text:?}");
+            assert!(!is_wider(text, style, wide + 0.1), "{text:?}");
+        }
+        assert!(!is_wider("", style, 0.0));
+        // Drawn by another font, each is a square.
+        let (ten, px) = ("漢字漢字漢字漢字漢字", 16.5);
+        assert!(is_wider(ten, style, 9.5 * px) && !is_wider(ten, style, 10.5 * px));
     }
 
     #[test]

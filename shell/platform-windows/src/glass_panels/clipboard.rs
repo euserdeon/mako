@@ -100,6 +100,8 @@ struct ClipboardPanel<'a> {
     /// Where the card goes and its arrow is, when it is known where one types.
     origin: Option<((i32, i32), Arrow)>,
     clips: Clips,
+    /// Which change of the copies the list is of (`Clips::changes`).
+    seen: u64,
     list: List,
     clock: Clock,
     query: TextField,
@@ -151,6 +153,7 @@ impl<'a> ClipboardPanel<'a> {
     ) -> Self {
         let wake: Arc<AtomicIsize> = Arc::default();
         let mut list = List::new(lang, scale);
+        let seen = clips.changes();
         list.set_clips(clips.list());
         list.arrange("", clock);
         let height = (list.end / scale + LIST_REST).clamp(HEIGHTS[0], HEIGHTS[1].min(most)).round();
@@ -161,6 +164,7 @@ impl<'a> ClipboardPanel<'a> {
             origin: None,
             pictures: Pictures::of(clips.clone(), sizes(scale), Arc::clone(&wake)),
             clips,
+            seen,
             list,
             clock,
             query: TextField::new("", 60),
@@ -226,6 +230,10 @@ impl<'a> ClipboardPanel<'a> {
 
     /// Takes the list as it is kept now; whether it is another one.
     fn list_again(&mut self) -> bool {
+        let seen = self.clips.changes();
+        if std::mem::replace(&mut self.seen, seen) == seen {
+            return false;
+        }
         let clips = self.clips.list();
         if clips == self.list.clips {
             return false;

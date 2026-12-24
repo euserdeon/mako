@@ -485,3 +485,16 @@ fn clipboard_panel_live() {
     };
     assert!(clips.contents(id).unwrap().text.unwrap().starts_with("A reuni"));
 }
+
+#[test]
+fn a_picture_that_comes_leaves_the_list_as_it_is() {
+    let (clips, _) = copied(&["one", "two", "three"]);
+    let mut panel = panel_of(&clips, NOBODY);
+    // Were they listed anew, it would be as it was.
+    panel.list.clips[0].text = "another".into();
+    assert!(panel.on_wake(), "the picture is not shown");
+    assert_eq!(panel.list.clips[0].text, "another");
+    clips.copy(text("four"), app("Notes"), *NOON);
+    assert!(panel.on_wake());
+    assert_eq!(panel.list.clips.len(), 4);
+}

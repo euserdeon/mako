@@ -359,6 +359,21 @@ impl TextEngine {
         width
     }
 
+    /// Whether `text` is wider than `most` pixels, without drawing any of it: for what may never be
+    /// seen. What another font has to draw (Japanese, a symbol) counts as wide as it is high.
+    pub fn is_wider(&mut self, text: &str, face: FontFace, size_px: f32, most: f32) -> bool {
+        let Some(font) = self.font_for(face) else {
+            return self.measure_width(text, face, size_px) > most;
+        };
+        let px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() * 0.5;
+        let mut width = 0.0_f32;
+        text.chars().any(|ch| {
+            let is_missing = font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace();
+            width += if is_missing { px } else { font.metrics(ch, px).advance_width };
+            width > most
+        })
+    }
+
     /// Measures cumulative x-offsets (`0..=chars.len()`) for rich-text caret & hit-testing.
     pub fn measure_char_offsets(&mut self, text: &str, face: FontFace, size_px: f32) -> Vec<f32> {
         let mut xs = Vec::with_capacity(text.chars().count() + 1);

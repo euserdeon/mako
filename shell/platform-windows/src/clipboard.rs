@@ -122,6 +122,11 @@ impl Clips {
         self.0.clips.clips()
     }
 
+    /// Another number once the list is another one. Read before the list, never after it.
+    pub fn changes(&self) -> u64 {
+        self.0.clips.changes()
+    }
+
     /// All of a copy. It may read a file: not for a thread that draws.
     pub fn contents(&self, id: u64) -> Option<ClipContents> {
         self.0.clips.contents(id)

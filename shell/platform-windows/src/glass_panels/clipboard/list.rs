@@ -15,8 +15,6 @@ const TWO: f32 = 62.0;
 const IMAGE: f32 = 66.0;
 /// Where the text of a copy is.
 pub(super) const TEXT_X: [f32; 2] = [52.0, WIDTH - 18.0];
-/// No line is that long.
-const SURELY_TWO: usize = 110;
 
 /// What a row is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,8 +85,8 @@ impl List {
         let wide = (TEXT_X[1] - TEXT_X[0]) * self.scale;
         let titled = self.titles.entry(clip.id).or_insert_with(|| {
             let text = clip_title(clip, self.lang);
-            let is_long = text.chars().count() > SURELY_TWO
-                || ui_text::measure(&text, self.fonts.style(FontRole::Regular)) > wide;
+            // Of all the copies as the card opens, most of them never seen.
+            let is_long = ui_text::is_wider(&text, self.fonts.style(FontRole::Regular), wide);
             Titled { text, is_long, lines: Vec::new() }
         });
         if titled.is_long { TWO * self.scale } else { ONE * self.scale }
@@ -152,7 +150,14 @@ impl List {
         };
         if titled.lines.is_empty() {
             titled.lines = if titled.is_long {
-                wrap(&titled.text, wide, 2, &mut |text| ui_text::measure(text, style))
+                // What does not fit is not measured whole: its letters would all be drawn for it.
+                wrap(&titled.text, wide, 2, &mut |text| {
+                    if ui_text::is_wider(text, style, wide) {
+                        f32::INFINITY
+                    } else {
+                        ui_text::measure(text, style)
+                    }
+                })
             } else {
                 vec![titled.text.clone()]
             };

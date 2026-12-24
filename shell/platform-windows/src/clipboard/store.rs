@@ -5,6 +5,7 @@
 //! only the listener's thread calls. Until then, or if the disk refuses, a copy is in memory.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,8 @@ struct Inner {
     /// Told that the list is another one.
     /// Each with the number it was given.
     told: Mutex<Vec<(u64, Told)>>,
+    /// How many times the list became another one.
+    changes: AtomicU64,
     /// Asks the listener's thread for a [`ClipStore::settle`].
     poke: Mutex<Option<Told>>,
 }
@@ -122,6 +125,7 @@ impl ClipStore {
             }),
             vault,
             told: Mutex::default(),
+            changes: AtomicU64::new(0),
             poke: Mutex::default(),
         }))
     }
@@ -148,7 +152,13 @@ impl ClipStore {
         all.retain(|(of, _)| *of != number);
     }
 
+    /// Another number once the list is another one. Read before the list, never after it.
+    pub(crate) fn changes(&self) -> u64 {
+        self.0.changes.load(Ordering::Acquire)
+    }
+
     fn tell(&self) {
+        self.0.changes.fetch_add(1, Ordering::Release);
         for (_, told) in &*self.0.told.lock().unwrap_or_else(PoisonError::into_inner) {
             told();
         }
@@ -173,8 +183,11 @@ impl ClipStore {
         let left = state.expire(unix_now());
         let clips = state.shelf.clips().to_vec();
         drop(state);
-        if left && let Some(poke) = &*self.0.poke.lock().unwrap_or_else(PoisonError::into_inner) {
-            poke();
+        if left {
+            self.0.changes.fetch_add(1, Ordering::Release);
+            if let Some(poke) = &*self.0.poke.lock().unwrap_or_else(PoisonError::into_inner) {
+                poke();
+            }
         }
         clips
     }
@@ -643,8 +656,12 @@ mod tests {
         store.settle();
         store.set_rules(RULES);
         assert_eq!(told.load(Ordering::Relaxed), 2);
+        let changes = store.changes();
+        assert_eq!(store.clips().len(), 1);
+        assert_eq!(store.changes(), changes);
         store.remove(one);
         assert_eq!(told.load(Ordering::Relaxed), 3);
+        assert_ne!(store.changes(), changes);
         store.tell_no_more(number);
         copy(&store, "two");
         assert_eq!(told.load(Ordering::Relaxed), 3);
