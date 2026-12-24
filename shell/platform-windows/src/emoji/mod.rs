@@ -11,6 +11,7 @@ use crate::tracker::app_to_return_to;
 
 mod album;
 mod habits;
+pub(crate) mod inline;
 mod marks;
 mod names;
 pub(crate) mod pack;
