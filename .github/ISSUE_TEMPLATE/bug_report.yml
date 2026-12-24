@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! Please check [docs/troubleshooting.md](https://github.com/euserdeon/mako/blob/main/docs/troubleshooting.md) first, and include your Windows build and display setup so we can reproduce the issue quickly.
+        Thanks for reporting a bug! Please check [docs/troubleshooting.md](https://github.com/trymakos/mako/blob/main/docs/troubleshooting.md) first, and include your Windows build and display setup so we can reproduce the issue quickly.
 
   - type: dropdown
     id: component

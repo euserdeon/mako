@@ -9,7 +9,7 @@ Status: approved in conversation on 2026-12-15.
 
 A landing page for Mako, hosted on Vercel, where a visitor feels the real Liquid Glass in the
 browser and goes on to the project. The primary button is **View on GitHub**
-(`https://github.com/euserdeon/mako`). There is no published release yet, so the page must not
+(`https://github.com/trymakos/mako`). There is no published release yet, so the page must not
 promise a download.
 
 ## Goals

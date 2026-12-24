@@ -7,7 +7,7 @@
 
 #define MyAppName "Mako"
 #define MyAppPublisher "Mako Contributors"
-#define MyAppURL "https://github.com/euserdeon/mako"
+#define MyAppURL "https://github.com/trymakos/mako"
 #define MyAppExeName "mako-shell.exe"
 #define StageDir "..\dist\mako-" + MyAppVersion + "-windows-x64"
 

@@ -121,3 +121,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# For tests alone: a device that can be lost with no driver touched.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Direct3D11on12",
+    "Win32_Graphics_Direct3D12",
+] }

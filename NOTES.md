@@ -15,6 +15,15 @@
 3. **Strict Non-Injection Policy**:
    - Mako contains zero DWM/process injection, zero third-party window subclassing, and zero decorator DLLs. All window chrome and animations apply exclusively to Mako's own windows or run out-of-process with `WDA_NONE` for the Dock, menus, and overlays.
 
+## When the Graphics Driver Goes Away
+
+1. **What happens**: an update or a reset of the driver takes every D3D11 device of every program (`DXGI_ERROR_DEVICE_REMOVED`), and with it each swap chain, texture and capture made with one. Seen on 2026-12-23 with an update of AMD's: the main Dock failed to present over 3000 times in four minutes, unseen, while it still took clicks.
+2. **What Mako does**: `Gpu::when_lost` (`platform-windows/src/gpu.rs`) has Windows signal an event (`RegisterDeviceRemovedEvent`), on which a thread sleeps, so it costs nothing at rest. Then it looks for a real card every half a second until the same one was there for three, as an installer takes it away more than once, and the main Dock starts anew the way `mako-ctl restart` does.
+   - *Why not made again in place*: the Docks, the bars, the island, `Alt+Tab`, the HUD, the alerts and the window animations each keep something of the old device, on threads of their own. One left out would be the same bug again, in a corner nobody looks at.
+   - *Administrator rights* are asked for again, for the reason below. A Mako that did not have them does not ask, as nobody is there for it.
+   - *Not for ever*: `--card-lost` counts the Makos in a row that lost the card within ten minutes. After three the next one leaves, and Windows' taskbar comes back.
+3. **On their own**: the desktop makes its device again (`desktop/app.rs`), and a window of one of Mako's apps closes when it cannot present.
+
 ## Why Mako May Run as Administrator, and `mako-ctl`
 
 1. **Why it does**: only by the user's own choice, *Settings → General → Run Mako as administrator* (`run_as_admin`, off by default). Windows' UIPI keeps a normal program from acting on the windows of an administrator's. Without the rights Mako cannot place, snap or maximize those windows, give them marbles or bars, or send them keys; its keyboard hooks (`Alt+Tab`, the Windows key) hear nothing while one of them is in front; and Activity Monitor has no network by program. It still minimizes, restores and closes them. With the rights it loses files dropped on the Dock, UAC asks at each start, and no normal program can control it.

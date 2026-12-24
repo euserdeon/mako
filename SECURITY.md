@@ -16,7 +16,7 @@ Because Mako interacts with Windows desktop APIs (Win32 hooks, taskbar managemen
 
 Instead, report vulnerabilities privately using **GitHub Security Advisories**:
 
-- https://github.com/euserdeon/mako/security/advisories/new
+- https://github.com/trymakos/mako/security/advisories/new
 
 Please include as much of the following as possible:
 

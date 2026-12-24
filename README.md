@@ -7,8 +7,8 @@
 
 # mako
 
-[![CI](https://github.com/euserdeon/mako/actions/workflows/ci.yml/badge.svg)](https://github.com/euserdeon/mako/actions/workflows/ci.yml)
-[![Security Audit](https://github.com/euserdeon/mako/actions/workflows/security.yml/badge.svg)](https://github.com/euserdeon/mako/actions/workflows/security.yml)
+[![CI](https://github.com/trymakos/mako/actions/workflows/ci.yml/badge.svg)](https://github.com/trymakos/mako/actions/workflows/ci.yml)
+[![Security Audit](https://github.com/trymakos/mako/actions/workflows/security.yml/badge.svg)](https://github.com/trymakos/mako/actions/workflows/security.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Lightweight, native desktop shell for Windows 11 written in Rust. Built to run smoothly with **0% GPU/CPU at idle** and zero Electron, WebView2, or heavy runtime overhead.

@@ -1193,6 +1193,15 @@ impl LayeredDockWindow {
         }
     }
 
+    /// Calls `then`, on a thread of its own, once the graphics driver was updated or reset and can
+    /// be drawn with again. Nothing made before that draws any more. It is told how long that took
+    /// to happen.
+    pub fn when_graphics_are_lost(&self, then: impl FnOnce(Duration) + Send + 'static) {
+        if let Some(ctx) = &self.dcomp_ctx {
+            ctx.gpu().when_lost(then);
+        }
+    }
+
     pub fn dcomp_ctx(&self) -> Option<&Rc<DCompContext>> {
         self.dcomp_ctx.as_ref()
     }

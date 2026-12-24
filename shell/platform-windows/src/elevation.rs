@@ -129,7 +129,10 @@ pub fn start_as_user(args: &[String]) -> bool {
         return false;
     };
     if is_elevated() {
-        return open_as_user(&exe.to_string_lossy(), &shell_parameters("", args)).is_ok();
+        let same: Vec<OsString> = args.iter().map(OsString::from).collect();
+        // Explorer may be busy, or starting too: then with its rights, but without its help.
+        return open_as_user(&exe.to_string_lossy(), &shell_parameters("", args)).is_ok()
+            || spawn_as_user(&exe, &same).is_some();
     }
     std::process::Command::new(exe).args(args).spawn().is_ok()
 }
