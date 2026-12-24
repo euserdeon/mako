@@ -221,7 +221,7 @@ impl Drop for OwnedHandle {
 /// already running copy, packaged apps started by the activation broker, and Finder over its
 /// pipe. Windows revokes the grant at the user's next input, and nothing ever takes the
 /// foreground back afterwards.
-fn grant_foreground_for_click() {
+pub(crate) fn grant_foreground_for_click() {
     // SAFETY: No pointers; fails harmlessly when this process no longer holds the right.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }

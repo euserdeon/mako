@@ -85,6 +85,11 @@ impl ClipboardHistory {
         self.entries.clear();
     }
 
+    /// Lets go of the text that starts as `head` does ([`crate::head_of_text`]).
+    pub fn forget(&mut self, head: &str) {
+        self.entries.retain(|entry| crate::head_of_text(&entry.text) != head);
+    }
+
     /// Converts all captured entries (in MRU order) into Spotlight catalog items.
     pub fn build_spotlight_items(&self, lang: Language) -> Vec<SpotlightItem> {
         let ui = ui_strings(lang);
@@ -142,6 +147,17 @@ pub fn collapse_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_can_be_let_go_of_alone() {
+        let mut history = ClipboardHistory::new();
+        history.push("one");
+        history.push("two");
+        history.forget("one");
+        history.forget("three");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.entries()[0].text, "two");
+    }
 
     #[test]
     fn clipboard_history_deduplicates_promotes_mru_and_caps_at_max() {

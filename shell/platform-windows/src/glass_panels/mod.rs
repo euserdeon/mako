@@ -348,6 +348,7 @@ trait GlassPanelController {
 
 mod agenda;
 mod battery;
+mod clipboard;
 mod clock;
 mod dialogs;
 mod emoji;
@@ -364,6 +365,7 @@ mod tests;
 
 pub use agenda::show_live_agenda_timer_panel;
 pub use battery::show_battery_panel;
+pub(crate) use clipboard::{ClipAsk, show_clipboard_panel};
 pub use clock::show_clock_calendar_panel;
 pub use dialogs::{
     WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_confirm_dialog, show_force_quit_dialog,

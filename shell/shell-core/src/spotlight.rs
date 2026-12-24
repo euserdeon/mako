@@ -70,6 +70,8 @@ pub enum SpotlightAction {
     MissionControl,
     /// Open the emojis over the app in front.
     Emojis,
+    /// Open what was copied over the app in front.
+    Clipboard,
     /// Put the computer to sleep.
     Sleep,
 }
@@ -723,6 +725,11 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             ui.search_action_mission_control,
             SpotlightAction::MissionControl,
             "mission control expose exposé windows janelas todas all spaces desktop mesa",
+        ),
+        (
+            ui.search_clipboard_category,
+            SpotlightAction::Clipboard,
+            "clipboard history copies paste historico area de transferencia copiados colar portapapeles presse-papiers zwischenablage appunti",
         ),
         (
             ui.emoji_title,

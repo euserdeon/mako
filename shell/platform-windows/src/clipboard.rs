@@ -1,33 +1,59 @@
-//! Zero-polling Win32 Clipboard History listener (`AddClipboardFormatListener` + `WM_CLIPBOARDUPDATE`).
+//! What was copied: a hidden window (`HWND_MESSAGE`) on a thread of its own, which sleeps until
+//! Windows says there is a new copy (`WM_CLIPBOARDUPDATE`). Nothing runs in between.
 //!
-//! Runs a hidden message-only window (`HWND_MESSAGE`) on a dedicated background thread sleeping in
-//! `GetMessageW` — consuming **0.00% CPU and 0% GPU at idle** and waking strictly when the OS
-//! notifies a clipboard update. Captured text snippets stay strictly in memory (bounded to
-//! [`shell_core::MAX_CLIPBOARD_HISTORY`] entries and [`shell_core::MAX_CLIPBOARD_ENTRY_BYTES`] per
-//! entry) and are cleared immediately if the user disables clipboard history or invokes
-//! *Clear Clipboard History*.
+//! Two lists come of it, each with its own switch:
+//!
+//! - the last texts ([`shell_core::ClipboardHistory`]), in memory only, for Spotlight, the
+//!   launcher and the island;
+//! - [`ClipStore`], the copies of every kind that Win+V shows, encrypted on the disk when they
+//!   are to be there after a restart.
+//!
+//! What whoever copied marks as private goes to neither, and nothing of a copy is ever logged.
+
+mod board;
+mod formats;
+#[cfg(test)]
+mod live;
+mod paste;
+mod picture;
+mod source;
+mod store;
+mod vault;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use shell_core::{ClipboardEntry, ClipboardHistory, Language, MAX_CLIPBOARD_ENTRY_BYTES, SpotlightItem};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use shell_core::{
+    Clip, ClipContents, ClipKind, ClipboardEntry, ClipboardHistory, ClipboardPreferences,
+    IconBitmap, Language, SpotlightItem,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
+
+use board::OpenBoard;
+pub use paste::{ClipAim, clip_aim, clipboard_panel_open};
+pub(crate) use paste::{panel_on_screen, put_back, reveal};
+pub(crate) use store::unix_now;
+use store::{ClipStore, Told};
+use vault::Vault;
+
+/// The store has files to write or delete.
+const WM_APP_SETTLE: u32 = WM_APP + 1;
+/// The next copy is past its time.
+const TIMER_EXPIRE: usize = 1;
 
 const CLASS_NAME: &[u16] = &[
     b'M' as u16,
@@ -53,7 +79,9 @@ struct ListenerShared {
     enabled: AtomicBool,
     history: Mutex<ClipboardHistory>,
     /// Told of every new text.
-    told: Mutex<Option<Box<dyn Fn() + Send>>>,
+    told: Mutex<Option<Told>>,
+    /// The copies of Win+V.
+    clips: ClipStore,
 }
 
 /// What was copied, for a reader on another thread.
@@ -79,7 +107,158 @@ impl ClipboardFeed {
     }
 }
 
-/// Event-driven Win32 clipboard history service for Spotlight.
+/// The copies of Win+V, for whoever shows them, from any thread.
+#[derive(Clone)]
+pub struct Clips(Arc<ListenerShared>);
+
+impl Clips {
+    /// Whether Mako keeps them.
+    pub fn is_on(&self) -> bool {
+        self.0.clips.is_on()
+    }
+
+    /// The newest first.
+    pub fn list(&self) -> Vec<Clip> {
+        self.0.clips.clips()
+    }
+
+    /// All of a copy. It may read a file: not for a thread that draws.
+    pub fn contents(&self, id: u64) -> Option<ClipContents> {
+        self.0.clips.contents(id)
+    }
+
+    /// The small picture of a copied image, on a thread with COM. As [`Self::contents`].
+    pub fn thumb(&self, id: u64) -> Option<IconBitmap> {
+        self.0.clips.thumb(id)
+    }
+
+    pub fn can_pin(&self) -> bool {
+        self.0.clips.can_pin()
+    }
+
+    /// Pins or lets loose, and says whether it did.
+    pub fn pin(&self, id: u64, pinned: bool) -> bool {
+        self.0.clips.pin(id, pinned)
+    }
+
+    /// Deletes a copy, from the texts of Spotlight too.
+    pub fn remove(&self, id: u64) {
+        let Some(clip) = self.0.clips.remove(id) else {
+            return;
+        };
+        if matches!(clip.kind, ClipKind::Text | ClipKind::Link)
+            && let Ok(mut history) = self.0.history.lock()
+        {
+            history.forget(&clip.text);
+        }
+    }
+
+    /// Deletes everything that is not pinned, and the texts of Spotlight.
+    pub fn clear(&self) {
+        self.0.clear();
+    }
+
+    /// `told` runs whenever the list changes, on the thread that changed it, until
+    /// [`Self::tell_no_more`] is given the number this returns. It must not come back here.
+    pub fn on_change(&self, told: Box<dyn Fn() + Send>) -> u64 {
+        self.0.clips.on_change(told)
+    }
+
+    pub fn tell_no_more(&self, number: u64) {
+        self.0.clips.tell_no_more(number);
+    }
+}
+
+/// Empties what is kept on the disk, but for what is pinned, when no Dock runs to do it.
+pub(crate) fn clear_on_disk(rules: ClipboardPreferences) {
+    let clips = ClipStore::new(rules, Vault::of_the_user());
+    clips.begin();
+    clips.clear();
+    clips.settle();
+}
+
+/// Copies made up for the tests of whoever shows them: no file, and never the real clipboard.
+#[cfg(test)]
+impl Clips {
+    pub(crate) fn made_up() -> Self {
+        let keep = shell_core::ClipKeep::Month;
+        let rules = ClipboardPreferences { keep, ..ClipboardPreferences::default() };
+        let clips = ClipStore::new(rules, None);
+        clips.begin();
+        Self(Arc::new(ListenerShared::new(false, clips)))
+    }
+
+    /// Copies `contents` at `at`, and says which one it is.
+    pub(crate) fn copy(
+        &self,
+        contents: ClipContents,
+        app: Option<shell_core::ClipApp>,
+        at: i64,
+    ) -> u64 {
+        let kind = match &contents {
+            ClipContents { files, .. } if !files.is_empty() => ClipKind::Files,
+            ClipContents { png: Some(_), .. } => ClipKind::Image,
+            ClipContents { text, .. } => shell_core::kind_of_text(text.as_deref().unwrap_or_default()),
+        };
+        let taken = formats::Taken { kind, contents, dib: None };
+        assert!(self.0.clips.keep(taken, app, at));
+        self.list().iter().max_by_key(|clip| clip.id).expect("it was kept").id
+    }
+}
+
+impl ListenerShared {
+    fn new(enabled: bool, clips: ClipStore) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            history: Mutex::new(ClipboardHistory::new()),
+            told: Mutex::default(),
+            clips,
+        }
+    }
+
+    fn forget_texts(&self) {
+        if let Ok(mut history) = self.history.lock() {
+            history.clear();
+        }
+    }
+
+    fn clear(&self) {
+        self.forget_texts();
+        self.clips.clear();
+    }
+
+    /// Keeps what is on the clipboard now, where it is to be kept.
+    fn hear(&self, window: HWND) {
+        let texts = self.enabled.load(Ordering::Relaxed);
+        let clips = self.clips.is_on();
+        if !texts && !clips {
+            return;
+        }
+        let Some(board) = OpenBoard::open(Some(window)) else {
+            return;
+        };
+        if formats::is_private(&board) {
+            return;
+        }
+        let text = if texts { formats::text_of(&board) } else { None };
+        let taken = if clips { formats::take(&board) } else { None };
+        let app = if taken.is_some() { source::source() } else { None };
+        drop(board);
+
+        if let Some(text) = text
+            && self.history.lock().is_ok_and(|mut history| history.push(&text))
+            && let Ok(told) = self.told.lock()
+            && let Some(told) = &*told
+        {
+            told();
+        }
+        if let Some(taken) = taken {
+            self.clips.keep(taken, app, unix_now());
+        }
+    }
+}
+
+/// Hears of every copy for as long as Mako runs.
 pub struct ClipboardHistoryService {
     shared: Arc<ListenerShared>,
     hwnd_raw: Arc<AtomicIsize>,
@@ -90,12 +269,9 @@ impl ClipboardHistoryService {
     /// Starts the background `HWND_MESSAGE` clipboard listener thread.
     ///
     /// Returns `None` if thread creation or Win32 listener registration fails.
-    pub fn start(enabled: bool) -> Option<Self> {
-        let shared = Arc::new(ListenerShared {
-            enabled: AtomicBool::new(enabled),
-            history: Mutex::new(ClipboardHistory::new()),
-            told: Mutex::default(),
-        });
+    pub fn start(enabled: bool, rules: ClipboardPreferences) -> Option<Self> {
+        let clips = ClipStore::new(rules, Vault::of_the_user());
+        let shared = Arc::new(ListenerShared::new(enabled, clips));
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 
@@ -122,22 +298,30 @@ impl ClipboardHistoryService {
     /// Enables or disables capturing new clipboard updates.
     ///
     /// Disabling clears the in-memory history immediately so nothing stays retained while off.
+    /// The copies of Win+V have their own switch: [`Self::set_rules`].
     pub fn set_enabled(&self, enabled: bool) {
         self.shared.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
-            self.clear();
+            self.shared.forget_texts();
         }
+    }
+
+    /// Settings → Default Apps → Clipboard. Turned off, the copies are deleted.
+    pub fn set_rules(&self, rules: ClipboardPreferences) {
+        self.shared.clips.set_rules(rules);
+    }
+
+    pub fn clips(&self) -> Clips {
+        Clips(Arc::clone(&self.shared))
     }
 
     pub fn feed(&self) -> ClipboardFeed {
         ClipboardFeed(Arc::clone(&self.shared))
     }
 
-    /// Clears all captured clipboard snippets from memory.
+    /// Deletes every copy that is not pinned.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.shared.history.lock() {
-            guard.clear();
-        }
+        self.shared.clear();
     }
 
     /// Returns a snapshot of captured clipboard items formatted for Spotlight search.
@@ -167,23 +351,6 @@ impl Drop for ClipboardHistoryService {
     }
 }
 
-/// Whether whoever copied asks for it not to be kept or shown: password managers mark what they
-/// copy with a format of its own.
-fn is_private() -> bool {
-    [
-        w!("ExcludeClipboardContentFromMonitorProcessing"),
-        w!("Clipboard Viewer Ignore"),
-    ]
-    .into_iter()
-    .any(|name| {
-        // SAFETY: Looks a format's number up, and whether the clipboard has it.
-        unsafe {
-            let format = RegisterClipboardFormatW(name);
-            format != 0 && IsClipboardFormatAvailable(format).is_ok()
-        }
-    })
-}
-
 fn run_listener_thread(
     shared: Arc<ListenerShared>,
     hwnd_raw: Arc<AtomicIsize>,
@@ -191,6 +358,8 @@ fn run_listener_thread(
 ) {
     // SAFETY: Owns the hidden message-only window and message pump on this dedicated thread.
     unsafe {
+        // For the pictures' codecs.
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(listener_wnd_proc),
@@ -218,6 +387,7 @@ fn run_listener_thread(
             return;
         };
 
+        let clips = shared.clips.clone();
         let raw_shared = Arc::into_raw(shared);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_shared as isize);
 
@@ -232,16 +402,48 @@ fn run_listener_thread(
         hwnd_raw.store(hwnd.0 as isize, Ordering::Release);
         let _ = ready_tx.send(true);
 
+        let window = hwnd.0 as isize;
+        clips.poke_with(Some(Box::new(move || {
+            let window = HWND(window as *mut c_void);
+            let _ = PostMessageW(Some(window), WM_APP_SETTLE, WPARAM(0), LPARAM(0));
+        })));
+        clips.begin();
+        settle(hwnd, &clips);
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        clips.poke_with(None);
+        clips.settle();
         let _ = RemoveClipboardFormatListener(hwnd);
         hwnd_raw.store(0, Ordering::Release);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = Arc::from_raw(raw_shared);
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Makes the files what the list says, and wakes again when the next copy is past its time.
+fn settle(window: HWND, clips: &ClipStore) {
+    // A copy pasted a month from now is no reason to count so far: Windows' timers end before.
+    const LONGEST: i64 = 12 * 60 * 60;
+    let next = clips.settle();
+    // SAFETY: A timer of this thread's own window.
+    unsafe {
+        match next {
+            Some(seconds) => {
+                let wait = seconds.clamp(1, LONGEST) as u32 * 1000;
+                SetTimer(Some(window), TIMER_EXPIRE, wait, None);
+            }
+            None => {
+                let _ = KillTimer(Some(window), TIMER_EXPIRE);
+            }
+        }
     }
 }
 
@@ -252,19 +454,16 @@ unsafe extern "system" fn listener_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_CLIPBOARDUPDATE => {
+        WM_CLIPBOARDUPDATE | WM_APP_SETTLE | WM_TIMER => {
             // SAFETY: `GWLP_USERDATA` points to `ListenerShared` for the lifetime of `hwnd`.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ListenerShared;
             if !ptr.is_null() {
                 let shared = unsafe { &*ptr };
-                if shared.enabled.load(Ordering::Relaxed)
-                    && !is_private()
-                    && let Some(text) = read_clipboard_unicode_text(hwnd)
-                    && shared.history.lock().is_ok_and(|mut history| history.push(&text))
-                    && let Ok(told) = shared.told.lock()
-                    && let Some(told) = &*told
-                {
-                    told();
+                if msg == WM_CLIPBOARDUPDATE {
+                    // What it keeps asks for a `WM_APP_SETTLE`.
+                    shared.hear(hwnd);
+                } else {
+                    settle(hwnd, &shared.clips);
                 }
             }
             LRESULT(0)
@@ -283,95 +482,41 @@ unsafe extern "system" fn listener_wnd_proc(
     }
 }
 
-/// Whether whoever copied says so in the way Windows' own history goes by: a number, and it is 0.
-///
-/// # Safety
-/// The clipboard is open on this thread.
-unsafe fn keeps_out_of_history() -> bool {
-    // SAFETY: The caller has the clipboard open, so its data stays as long as it is read.
-    unsafe {
-        let format = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if format == 0 || IsClipboardFormatAvailable(format).is_err() {
-            return false;
-        }
-        let Ok(handle) = GetClipboardData(format) else {
-            return false;
-        };
-        let memory = HGLOBAL(handle.0);
-        let number = GlobalLock(memory) as *const u32;
-        if number.is_null() {
-            return false;
-        }
-        let out = GlobalSize(memory) >= 4 && number.read_unaligned() == 0;
-        let _ = GlobalUnlock(memory);
-        out
-    }
-}
-
-/// Reads plain UTF-16 text (`CF_UNICODETEXT`) from the Windows clipboard without blocking.
-fn read_clipboard_unicode_text(hwnd: HWND) -> Option<String> {
-    const CF_TEXT_U16: u32 = CF_UNICODETEXT.0 as u32;
-    // SAFETY: Standard Win32 clipboard lock/read/unlock sequence bounded by `GlobalSize`.
-    unsafe {
-        if IsClipboardFormatAvailable(CF_TEXT_U16).is_err() {
-            return None;
-        }
-        let mut opened = false;
-        for _ in 0..3 {
-            if OpenClipboard(Some(hwnd)).is_ok() {
-                opened = true;
-                break;
-            }
-            thread::yield_now();
-        }
-        if !opened {
-            return None;
-        }
-
-        let result = (|| -> Option<String> {
-            if keeps_out_of_history() {
-                return None;
-            }
-            let handle = GetClipboardData(CF_TEXT_U16).ok()?;
-            let hglobal = HGLOBAL(handle.0);
-            let bytes = GlobalSize(hglobal);
-            // Reject huge blobs before copying so multi-megabyte pastes never allocate.
-            let max_utf16_bytes = (MAX_CLIPBOARD_ENTRY_BYTES + 2) * 2;
-            if bytes < 2 || bytes > max_utf16_bytes {
-                return None;
-            }
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-            let max_u16s = bytes / 2;
-            let slice = std::slice::from_raw_parts(ptr, max_u16s);
-            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let decoded = String::from_utf16_lossy(&slice[..len]);
-            let _ = GlobalUnlock(hglobal);
-            Some(decoded)
-        })();
-
-        let _ = CloseClipboard();
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn shared() -> ListenerShared {
+        ListenerShared::new(true, ClipStore::new(ClipboardPreferences::default(), None))
+    }
+
     #[test]
     fn disabled_service_returns_empty_and_clears_state_cleanly() {
-        let shared = ListenerShared {
-            enabled: AtomicBool::new(true),
-            history: Mutex::new(ClipboardHistory::new()),
-            told: Mutex::default(),
-        };
+        let shared = shared();
         shared.history.lock().unwrap().push("hello mako");
         assert_eq!(shared.history.lock().unwrap().len(), 1);
         shared.enabled.store(false, Ordering::Relaxed);
-        shared.history.lock().unwrap().clear();
+        shared.forget_texts();
         assert!(shared.history.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_deleted_in_the_list_leaves_spotlight_too() {
+        let shared = shared();
+        for text in ["one", "two"] {
+            shared.history.lock().unwrap().push(text);
+            let taken = formats::take(&formats::tests::Fake::text(text)).unwrap();
+            shared.clips.keep(taken, None, unix_now());
+        }
+        let clips = Clips(Arc::new(shared));
+        let one = clips.list()[1].id;
+        clips.remove(one);
+        let texts = || -> Vec<String> {
+            let history = clips.0.history.lock().unwrap();
+            history.entries().iter().map(|entry| entry.text.clone()).collect()
+        };
+        assert_eq!(texts(), ["two"]);
+        clips.clear();
+        assert!(texts().is_empty() && clips.list().is_empty());
     }
 }

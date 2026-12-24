@@ -4,6 +4,7 @@
 //! - `Ctrl+Shift+Esc` → Mako Activity Monitor (in place of Windows Task Manager)
 //! - `Win+Tab` → Mission Control (in place of Windows Task View), only when asked for in Settings
 //! - `Win+.` → Mako's emojis (Windows' own stay at `Win+;`)
+//! - `Win+V` → Mako's clipboard history (in place of Windows' own)
 //!
 //! Safety invariants:
 //! - One lightweight `WH_KEYBOARD_LL` thread handles all enabled shortcuts; when every toggle is
@@ -48,6 +49,8 @@ pub const WM_APP_ACTIVITY_KEY: u32 = 0x8000 + 60;
 pub const WM_APP_MISSION_KEY: u32 = 0x8000 + 61;
 /// Posted to the Dock's window for `Win+.`.
 pub const WM_APP_EMOJI_KEY: u32 = 0x8000 + 62;
+/// Posted to the Dock's window for `Win+V`.
+pub const WM_APP_CLIPBOARD_KEY: u32 = 0x8000 + 63;
 
 /// A key no keyboard has and Windows assigns to nothing (as AutoHotkey suggests for masking Win).
 const MASK_VK: u16 = 0xE8;
@@ -64,6 +67,10 @@ const FLAG_FINDER_WIN_E: u8 = 1 << 1;
 const FLAG_ACTIVITY_CTRL_SHIFT_ESC: u8 = 1 << 2;
 const FLAG_MISSION_WIN_TAB: u8 = 1 << 3;
 const FLAG_EMOJI_WIN_DOT: u8 = 1 << 4;
+const FLAG_CLIPBOARD_WIN_V: u8 = 1 << 5;
+
+/// The V key.
+const KEY_V: u16 = 0x56;
 
 /// Which system shortcuts Mako should currently intercept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,6 +85,8 @@ pub struct ShortcutConfig {
     pub mission_win_tab: bool,
     /// `Win+.` opens Mako's emojis instead of Windows' panel.
     pub emoji_win_dot: bool,
+    /// `Win+V` opens Mako's clipboard history instead of Windows' own.
+    pub clipboard_win_v: bool,
 }
 
 impl ShortcutConfig {
@@ -88,6 +97,7 @@ impl ShortcutConfig {
             || self.activity_ctrl_shift_esc
             || self.mission_win_tab
             || self.emoji_win_dot
+            || self.clipboard_win_v
     }
 
     const fn to_bits(self) -> u8 {
@@ -111,6 +121,10 @@ impl ShortcutConfig {
             FLAG_EMOJI_WIN_DOT
         } else {
             0
+        }) | (if self.clipboard_win_v {
+            FLAG_CLIPBOARD_WIN_V
+        } else {
+            0
         })
     }
 
@@ -121,6 +135,7 @@ impl ShortcutConfig {
             activity_ctrl_shift_esc: (bits & FLAG_ACTIVITY_CTRL_SHIFT_ESC) != 0,
             mission_win_tab: (bits & FLAG_MISSION_WIN_TAB) != 0,
             emoji_win_dot: (bits & FLAG_EMOJI_WIN_DOT) != 0,
+            clipboard_win_v: (bits & FLAG_CLIPBOARD_WIN_V) != 0,
         }
     }
 }
@@ -156,6 +171,9 @@ pub(crate) enum ShortcutDecision {
     TriggerMission,
     /// Suppress `.` down during `Win+.` and open the emojis (the `Win` release is masked).
     TriggerEmoji,
+    /// Suppress `V` down during `Win+V` and open the clipboard history (the `Win` release is
+    /// masked).
+    TriggerClipboard,
     /// Suppress `Win` release after an intercepted `Win+E` chord and inject a masked release so
     /// Start stays shut.
     MaskWinReleaseOnly,
@@ -173,6 +191,7 @@ pub(crate) struct ShortcutTracker {
     swallowed_esc: bool,
     swallowed_tab: bool,
     swallowed_dot: bool,
+    swallowed_v: bool,
 }
 
 impl ShortcutTracker {
@@ -181,7 +200,11 @@ impl ShortcutTracker {
     }
 
     pub(crate) const fn has_swallowed(self) -> bool {
-        self.swallowed_e || self.swallowed_esc || self.swallowed_tab || self.swallowed_dot
+        self.swallowed_e
+            || self.swallowed_esc
+            || self.swallowed_tab
+            || self.swallowed_dot
+            || self.swallowed_v
     }
 
     /// Updates state for `key` under `config` and returns what the hook should do.
@@ -209,6 +232,10 @@ impl ShortcutTracker {
 
         if key.vk == VK_OEM_PERIOD.0 {
             return self.handle_dot_key(key, config);
+        }
+
+        if key.vk == KEY_V {
+            return self.handle_v_key(key, config);
         }
 
         // Any other key pressed while Win is held turns it into a normal Windows shortcut.
@@ -324,6 +351,31 @@ impl ShortcutTracker {
         }
     }
 
+    fn handle_v_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
+        if key.down {
+            if self.win_held.is_some() {
+                self.win_lone = false;
+                if config.clipboard_win_v && !key.ctrl && !key.alt && !key.shift {
+                    self.win_swallowed_chord = true;
+                    if self.swallowed_v {
+                        return ShortcutDecision::Swallow;
+                    }
+                    self.swallowed_v = true;
+                    return ShortcutDecision::TriggerClipboard;
+                }
+                self.win_swallowed_chord = false;
+            }
+            // Self-heal if an earlier `V` key-up was lost across a secure desktop.
+            self.swallowed_v = false;
+            ShortcutDecision::Pass
+        } else if self.swallowed_v {
+            self.swallowed_v = false;
+            ShortcutDecision::Swallow
+        } else {
+            ShortcutDecision::Pass
+        }
+    }
+
     fn handle_escape_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
         if key.down {
             if self.win_held.is_some() {
@@ -361,6 +413,11 @@ pub(crate) fn emoji_key_on() -> bool {
     ShortcutConfig::from_bits(CONFIG_BITS.load(Ordering::Acquire)).emoji_win_dot
 }
 
+/// Whether `Win+V` opens Mako's clipboard history now.
+pub(crate) fn clipboard_key_on() -> bool {
+    ShortcutConfig::from_bits(CONFIG_BITS.load(Ordering::Acquire)).clipboard_win_v
+}
+
 thread_local! {
     static TRACKER: Cell<ShortcutTracker> = const {
         Cell::new(ShortcutTracker {
@@ -371,6 +428,7 @@ thread_local! {
             swallowed_esc: false,
             swallowed_tab: false,
             swallowed_dot: false,
+            swallowed_v: false,
         })
     };
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -451,11 +509,11 @@ unsafe extern "system" fn keyboard_hook_proc(
         let relevant = is_win
             || tracker.is_win_held()
             || vk == VK_ESCAPE.0
-            || ((vk == VK_E.0 || vk == VK_TAB.0 || vk == VK_OEM_PERIOD.0) && tracker.has_swallowed());
+            || ([VK_E.0, VK_TAB.0, VK_OEM_PERIOD.0, KEY_V].contains(&vk) && tracker.has_swallowed());
 
         if relevant {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let ours = [VK_E, VK_ESCAPE, VK_TAB, VK_OEM_PERIOD].iter().any(|key| key.0 == vk);
+            let ours = [VK_E.0, VK_ESCAPE.0, VK_TAB.0, VK_OEM_PERIOD.0, KEY_V].contains(&vk);
             let need_mods = down && (is_win || ours);
             let stroke = KeyStroke {
                 vk,
@@ -499,6 +557,10 @@ unsafe extern "system" fn keyboard_hook_proc(
                 }
                 ShortcutDecision::TriggerEmoji => {
                     post_to_dock(target, WM_APP_EMOJI_KEY);
+                    return LRESULT(1);
+                }
+                ShortcutDecision::TriggerClipboard => {
+                    post_to_dock(target, WM_APP_CLIPBOARD_KEY);
                     return LRESULT(1);
                 }
             }
@@ -642,6 +704,7 @@ mod tests {
         activity_ctrl_shift_esc: true,
         mission_win_tab: true,
         emoji_win_dot: true,
+        clipboard_win_v: true,
     };
     const KEY_TAB: u16 = VK_TAB.0;
     const KEY_DOT: u16 = VK_OEM_PERIOD.0;
@@ -680,23 +743,12 @@ mod tests {
 
     #[test]
     fn config_bits_round_trip_every_combination() {
-        for launcher in [false, true] {
-            for finder in [false, true] {
-                for activity in [false, true] {
-                    for (mission, emoji) in [(false, false), (false, true), (true, false), (true, true)] {
-                        let cfg = ShortcutConfig {
-                            launcher_win_tap: launcher,
-                            finder_win_e: finder,
-                            activity_ctrl_shift_esc: activity,
-                            mission_win_tab: mission,
-                            emoji_win_dot: emoji,
-                        };
-                        assert_eq!(ShortcutConfig::from_bits(cfg.to_bits()), cfg);
-                        assert_eq!(cfg.any_enabled(), launcher || finder || activity || mission || emoji);
-                    }
-                }
-            }
+        for bits in 0..1u8 << 6 {
+            let cfg = ShortcutConfig::from_bits(bits);
+            assert_eq!(cfg.to_bits(), bits);
+            assert_eq!(cfg.any_enabled(), bits != 0);
         }
+        assert_eq!(ALL.to_bits(), (1 << 6) - 1);
     }
 
     #[test]
@@ -743,6 +795,24 @@ mod tests {
         // With Shift (Win+Shift+Tab) it stays Windows'.
         let shifted = KeyStroke { shift: true, ..press(KEY_TAB) };
         assert_eq!(follow(&[press(WIN), shifted], ALL), [Pass, Pass]);
+    }
+
+    #[test]
+    fn win_v_opens_the_clipboard_and_leaves_the_letter_alone_otherwise() {
+        use ShortcutDecision::*;
+        let keys = [press(WIN), press(KEY_V), repeat(KEY_V), release(KEY_V), release(WIN)];
+        assert_eq!(
+            follow(&keys, ALL),
+            [Pass, TriggerClipboard, Swallow, Swallow, MaskWinReleaseOnly]
+        );
+        // Windows' own when it is off, with nothing of it held back.
+        let off = ShortcutConfig { clipboard_win_v: false, ..ALL };
+        assert_eq!(follow(&[press(WIN), press(KEY_V), release(KEY_V), release(WIN)], off), [Pass; 4]);
+        // Typing, pasting, and Windows' sound output (`Ctrl+Win+V`).
+        assert_eq!(follow(&[press(KEY_V), release(KEY_V)], ALL), [Pass; 2]);
+        let ctrl = KeyStroke { ctrl: true, ..press(KEY_V) };
+        assert_eq!(follow(&[ctrl, release(KEY_V)], ALL), [Pass; 2]);
+        assert_eq!(follow(&[press(WIN), ctrl, release(KEY_V), release(WIN)], ALL), [Pass; 4]);
     }
 
     #[test]
@@ -863,6 +933,7 @@ mod tests {
             activity_ctrl_shift_esc: false,
             mission_win_tab: false,
             emoji_win_dot: false,
+            clipboard_win_v: false,
         };
         assert_eq!(
             follow(&[esc_cs, release(KEY_ESC)], without_activity),

@@ -33,19 +33,20 @@ use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
 use crate::ecosystem::{CalendarCommand, spawn_calendar_command};
-use crate::emoji::{EmojiAim, keys_let_go, type_into};
+use crate::clipboard::{ClipAim, Clips, put_back, reveal};
+use crate::emoji::{EmojiAim, keys_let_go, paste_into, type_into};
 use crate::glass_menu::{
     GlassBackdropContext, GlassMenuOutcome, show_glass_menu, show_glass_menu_with_scrub,
 };
 use crate::glass_panels::{
-    ForceQuitAppEntry, LauncherOpening, PanelOutcome, PowerAction, WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_battery_panel,
-    show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel, show_emoji_picker,
+    ClipAsk, ForceQuitAppEntry, LauncherOpening, PanelOutcome, PowerAction, WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_battery_panel,
+    show_clipboard_panel, show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel, show_emoji_picker,
     show_force_quit_dialog, show_info_card_dialog, show_launcher_panel, show_live_agenda_timer_panel,
     show_network_panel, show_now_playing_panel, show_spotlight_search, show_tray_panel,
     show_welcome_dialog,
 };
 use crate::menu_bar_window::BarScrubTarget;
-use crate::system_shortcuts::emoji_key_on;
+use crate::system_shortcuts::{clipboard_key_on, emoji_key_on};
 use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
 use crate::system_status::{
     CatalogUpdates,
@@ -56,7 +57,8 @@ use crate::system_status::{
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
 use crate::tracker::{
-    Front, app_to_return_to, spawn_open_activity, spawn_open_calendar, spawn_tell_finder,
+    Front, app_to_return_to, grant_foreground_for_click, spawn_open_activity, spawn_open_calendar,
+    spawn_open_settings_page, spawn_tell_finder,
 };
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
@@ -166,6 +168,7 @@ const CMD_FILE_NEW_FOLDER: u32 = 301;
 const CMD_FILE_CLOSE: u32 = 305;
 
 const CMD_EDIT_EMOJI: u32 = 407;
+const CMD_EDIT_CLIPBOARD: u32 = 408;
 
 const CMD_VIEW_ICONS: u32 = 500;
 const CMD_VIEW_LIST: u32 = 501;
@@ -233,6 +236,8 @@ pub enum TopBarEffect {
     MissionControl,
     /// Open the emojis, over the app that was in front.
     Emojis,
+    /// Open the clipboard history, over the app that was in front.
+    Clipboard,
 }
 
 /// Which asynchronous background refreshes should be kicked off when a top-bar item is clicked.
@@ -345,6 +350,18 @@ pub enum TopBarModalJob {
         use_24h: bool,
         quick_actions: bool,
         spotlight_catalog: Arc<[SpotlightItem]>,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
+    /// What was copied, by the text cursor of the app in front.
+    Clipboard {
+        aim: ClipAim,
+        monitor: MonitorEntry,
+        theme: Box<DockTheme>,
+        lang: Language,
+        use_24h: bool,
+        clips: Clips,
+        animated: bool,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -490,6 +507,19 @@ impl TopBarModalJob {
                         notify(WM_APP_MENUBAR_TRAY_SYNC, 0, 0);
                     },
                 )
+            }
+            Self::Clipboard { aim, monitor, theme, lang, use_24h, clips, animated, dcomp_ctx, capture_source } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: !animated,
+                };
+                run_clipboard_panel(aim, monitor, &theme, (lang, use_24h), &clips, backdrop);
+                TopBarEffect::None
             }
             Self::Emojis { aim, monitor, theme, lang, wants_pack, animated, dcomp_ctx, capture_source } => {
                 let backdrop = GlassBackdropContext {
@@ -998,7 +1028,11 @@ pub fn run_top_bar_item_session(
     // else hands it back to the app, as macOS menus never took it away.
     if matches!(
         effect,
-        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_) | TopBarEffect::Emojis
+        TopBarEffect::None
+            | TopBarEffect::SetTheme(_)
+            | TopBarEffect::SetInterfaceTheme(_)
+            | TopBarEffect::Emojis
+            | TopBarEffect::Clipboard
     ) {
         let app = ctx
             .active_app
@@ -1126,6 +1160,7 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
         }
         SpotlightAction::MissionControl => TopBarEffect::MissionControl,
         SpotlightAction::Emojis => TopBarEffect::Emojis,
+        SpotlightAction::Clipboard => TopBarEffect::Clipboard,
         SpotlightAction::Sleep => {
             sleep_system();
             TopBarEffect::None
@@ -1198,6 +1233,53 @@ fn run_emoji_picker(
     }
 }
 
+/// Opens what was copied where one is typing, and pastes what is chosen in the app in front.
+fn run_clipboard_panel(
+    aim: ClipAim,
+    monitor: MonitorEntry,
+    theme: &DockTheme,
+    says: (Language, bool),
+    clips: &Clips,
+    backdrop: GlassBackdropContext<'_>,
+) {
+    let screen = (monitor.metrics.screen_rect, monitor.metrics.dpi_scale);
+    // On a thread of its own, as an emoji is typed: a copy may be a large file, too.
+    let apart = |what: Box<dyn FnOnce() + Send>| {
+        let started = std::thread::Builder::new().name("mako-clip-paste".into()).spawn(what);
+        if started.is_err() {
+            hand_foreground_back(aim.app());
+        }
+    };
+    let ask = |asked: ClipAsk| match asked {
+        ClipAsk::Paste { id, plain } => {
+            let clips = clips.clone();
+            apart(Box::new(move || {
+                // With nowhere to paste it, it stays there to be.
+                let is_there = put_back(&clips, id, plain);
+                keys_let_go();
+                hand_foreground_back(aim.app());
+                if let Some(app) = aim.app().filter(|_| is_there) {
+                    paste_into(app);
+                }
+            }));
+        }
+        ClipAsk::Copy(id) => {
+            hand_foreground_back(aim.app());
+            let clips = clips.clone();
+            apart(Box::new(move || _ = put_back(&clips, id, false)));
+        }
+        ClipAsk::OpenLink(address) => open_shell_target(&address),
+        ClipAsk::Reveal(files) => {
+            grant_foreground_for_click();
+            apart(Box::new(move || reveal(&files)));
+        }
+        ClipAsk::Settings => spawn_open_settings_page(SettingsPage::Defaults),
+    };
+    if !show_clipboard_panel(aim, screen, theme, says, clips, &ask, backdrop) {
+        hand_foreground_back(aim.app());
+    }
+}
+
 /// Opens the launcher and does what is picked in it. Closed without a choice, the app it opened
 /// over (a game, say) has the keyboard again.
 fn run_launcher(
@@ -1239,7 +1321,11 @@ fn over_the_app_in_front(panel: impl FnOnce() -> TopBarEffect) -> TopBarEffect {
     });
     if matches!(
         effect,
-        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_) | TopBarEffect::Emojis
+        TopBarEffect::None
+            | TopBarEffect::SetTheme(_)
+            | TopBarEffect::SetInterfaceTheme(_)
+            | TopBarEffect::Emojis
+            | TopBarEffect::Clipboard
     ) && !parked
     {
         hand_foreground_back(previous.and_then(app_to_return_to));
@@ -1371,9 +1457,12 @@ impl LeftMenu {
             if !entries.is_empty() {
                 entries.push(GlassMenuEntry::Separator);
             }
+            let s = ui_strings(ctx.lang);
+            let keys = clipboard_key_on().then_some("Win+V");
+            let label = s.search_clipboard_category;
+            entries.push(item(CMD_EDIT_CLIPBOARD, label, GlassMenuIcon::ViewList, keys, false, false));
             let keys = emoji_key_on().then_some("Win+.");
-            let label = ui_strings(ctx.lang).emoji_title;
-            entries.push(item(CMD_EDIT_EMOJI, label, GlassMenuIcon::Emoji, keys, false, false));
+            entries.push(item(CMD_EDIT_EMOJI, s.emoji_title, GlassMenuIcon::Emoji, keys, false, false));
         }
         if entries.is_empty() {
             // It is still there, on the app's own window.
@@ -1840,6 +1929,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
 
         // --- Edit Menu ---
         CMD_EDIT_EMOJI => TopBarEffect::Emojis,
+        CMD_EDIT_CLIPBOARD => TopBarEffect::Clipboard,
 
         // --- View Menu ---
         CMD_VIEW_ICONS => tell_finder(DockMessage::SetViewMode { mode: "icons".to_string() }),
@@ -1939,7 +2029,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
                 .spotlight_hotkey
                 .label(settings_strings(ctx.lang))
                 .to_string();
-            let lines = vec![
+            let mut lines = vec![
                 (s.mako_search.to_string(), spotlight_key),
                 (s.shortcut_window_switcher.to_string(), "Alt + Tab".to_string()),
                 (
@@ -1967,6 +2057,9 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
                     "Ctrl + Alt + Shift + F11".to_string(),
                 ),
             ];
+            if clipboard_key_on() {
+                lines.insert(1, (s.search_clipboard_category.to_string(), "Win + V".to_string()));
+            }
             show_info_card_dialog(
                 mon_rect,
                 ctx.theme,
@@ -2056,8 +2149,9 @@ mod tests {
         let menu = rows_for(TopBarMenuKind::Edit, &an_app(AppMenus::None), &[]);
         let ui = ui_strings(Language::EnUs);
         let rows = said(&menu.entries);
-        assert_eq!(rows, [ui.undo, ui.cut, ui.copy, ui.paste, ui.select_all, ui.emoji_title]);
-        assert_eq!(menu.commands.len(), rows.len() - 1);
+        let makos = [ui.search_clipboard_category, ui.emoji_title];
+        assert_eq!(rows, [&[ui.undo, ui.cut, ui.copy, ui.paste, ui.select_all][..], &makos].concat());
+        assert_eq!(menu.commands.len(), rows.len() - makos.len());
     }
 
     #[test]
@@ -2105,19 +2199,32 @@ mod tests {
 
     /// What opens where one is looking leaves a hidden Dock hidden.
     #[test]
-    fn the_dock_stays_away_from_the_emojis() {
+    fn the_dock_stays_away_from_the_emojis_and_the_clipboard() {
         let screen_rect = shell_core::ScreenRect::new(0, 0, 1920, 1080);
+        let monitor = MonitorEntry {
+            metrics: shell_core::MonitorMetrics {
+                screen_rect,
+                work_area: screen_rect,
+                dpi_scale: 1.0,
+            },
+            is_primary: true,
+            hmon_raw: 0,
+        };
+        let clipboard = TopBarModalJob::Clipboard {
+            aim: ClipAim::default(),
+            monitor,
+            theme: Box::default(),
+            lang: Language::default(),
+            use_24h: true,
+            clips: Clips::made_up(),
+            animated: true,
+            dcomp_ctx: None,
+            capture_source: None,
+        };
+        assert!(!clipboard.comes_out_of_the_dock());
         let emojis = TopBarModalJob::Emojis {
             aim: EmojiAim::default(),
-            monitor: MonitorEntry {
-                metrics: shell_core::MonitorMetrics {
-                    screen_rect,
-                    work_area: screen_rect,
-                    dpi_scale: 1.0,
-                },
-                is_primary: true,
-                hmon_raw: 0,
-            },
+            monitor,
             theme: Box::default(),
             lang: Language::default(),
             wants_pack: false,

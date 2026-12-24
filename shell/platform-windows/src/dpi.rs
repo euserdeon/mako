@@ -261,7 +261,7 @@ pub fn displays_changed(before: &[MonitorEntry], now: &[MonitorEntry]) -> bool {
 }
 
 /// The one of `monitors` at this place on screen, if any.
-fn monitor_at(monitors: &[MonitorEntry], x: i32, y: i32) -> Option<MonitorEntry> {
+pub fn monitor_at(monitors: &[MonitorEntry], x: i32, y: i32) -> Option<MonitorEntry> {
     monitors
         .iter()
         .find(|monitor| monitor.metrics.screen_rect.contains(x, y))

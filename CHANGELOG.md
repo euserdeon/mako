@@ -11,6 +11,10 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **A clipboard history on `Win+V`:** in place of Windows' own, which macOS only has inside Spotlight. It opens by the text cursor, and pastes what is chosen in the app in front. *Edit → Clipboard* and Spotlight open it too.
+  - Text, formatted text, links, pictures and files, each with a preview, the app it came from and when. Type to search, `Enter` to paste, `Shift+Enter` to paste without the format; pin, delete one, or clear them all.
+  - What a password manager marks as secret is never kept. The history stays on this PC, encrypted for the user's Windows account.
+  - *Settings → Default Apps → Clipboard* has for how long a copy is kept (30 minutes to 30 days), whether it outlives a restart, and the switch that gives `Win+V` back to Windows.
 - **An emoji picker:** `Win+.`, *Edit → Emoji & Symbols* or Spotlight. It opens under the pointer, and types what is picked in the app in front.
   - It looks and works as macOS' own, whose sizes, colours and times were measured: a card of glass with its arrow on the pointer, six emojis to a row, the groups along the bottom, and macOS' order.
   - Every emoji of Unicode 18 that the PC can show, by group, by name in Mako's six languages, or among the last thirty used. Hold one down, or right-click it, for its skin tones; the one chosen is kept for that emoji.

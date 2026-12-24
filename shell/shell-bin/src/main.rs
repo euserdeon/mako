@@ -47,7 +47,7 @@ mod windows_app {
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CARRIES_FOR_ISLAND, CaptureSource, CatalogUpdates, ClipboardHistoryService, IslandService, carry_for_island,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CARRIES_FOR_ISLAND, CaptureSource, CatalogUpdates, ClipboardHistoryService, Clips, IslandService, carry_for_island,
         ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
@@ -62,8 +62,8 @@ mod windows_app {
         WindowAnimator, WindowShadowGuard, TitleStripAction, TitleStripLook, TitleStripService, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
-        displays_changed, emoji_aim, emoji_picker_open, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
-        is_autostart_enabled, open_folder_in_explorer, open_shell_target, pointer_monitor,
+        displays_changed, clip_aim, clipboard_panel_open, emoji_aim, emoji_picker_open, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
+        is_autostart_enabled, monitor_at, open_folder_in_explorer, open_shell_target, pointer_monitor,
         prepare_emoji_picker, spawn_tell_settings, trace_dock_frame, tracing,
         primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
@@ -183,6 +183,7 @@ mod windows_app {
             activity_ctrl_shift_esc: appearance.defaults.activity_ctrl_shift_esc,
             mission_win_tab: appearance.mission_control.win_tab,
             emoji_win_dot: appearance.defaults.emoji_win_dot,
+            clipboard_win_v: appearance.clipboard.win_v,
         }
     }
 
@@ -436,6 +437,7 @@ mod windows_app {
         },
         Spotlight,
         Emojis,
+        Clipboard,
         /// Out of the Dock on this display, or on the one the pointer is on.
         Launcher(Option<ScreenRect>),
         Welcome,
@@ -825,6 +827,8 @@ mod windows_app {
         notes: Receiver<DockNote>,
         requests: Sender<DockRequest>,
         main_wake: DockWakeHandle,
+        /// The clipboard history, which there is one of.
+        clips: Option<Clips>,
     }
 
     impl MainLink {
@@ -1381,6 +1385,7 @@ mod windows_app {
                         notes: notes_rx,
                         requests: main.request_tx.clone(),
                         main_wake: main.wake,
+                        clips: main.clipboard.as_ref().map(ClipboardHistoryService::clips),
                     },
                     appearance: self.appearance,
                     os_dark: self.os_dark,
@@ -2693,6 +2698,14 @@ mod windows_app {
                     self.pending_modal = Some(DeferredTopBarModal::Emojis);
                     window.queue_top_bar_modal();
                 }
+                // Turned off there is nothing in it: where it is turned on, then.
+                TopBarEffect::Clipboard if !self.appearance.clipboard.win_v => {
+                    spawn_open_settings_page(shell_core::SettingsPage::Defaults);
+                }
+                TopBarEffect::Clipboard => {
+                    self.pending_modal = Some(DeferredTopBarModal::Clipboard);
+                    window.queue_top_bar_modal();
+                }
                 TopBarEffect::ToolsAllowed(yes) => self.tools_allowed(yes),
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
@@ -3611,6 +3624,11 @@ mod windows_app {
                 let next_shortcuts = shortcut_config(&appearance);
                 if previous_shortcuts != next_shortcuts && main.smoke_test_ms.is_none() {
                     SystemShortcuts::sync(&mut main.system_shortcuts, window.hwnd(), next_shortcuts);
+                }
+                if previous_appearance.clipboard != appearance.clipboard
+                    && let Some(clipboard) = &main.clipboard
+                {
+                    clipboard.set_rules(appearance.clipboard);
                 }
                 let emojis = |of: &Appearance| (of.defaults.emoji_win_dot, of.defaults.emoji_noto);
                 if appearance.defaults.emoji_win_dot
@@ -5606,6 +5624,20 @@ mod windows_app {
                         window.queue_top_bar_modal();
                     }
                 }
+                DockWindowEvent::ClipboardKey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
+                    // Pressed again, it closes it.
+                    let again = clipboard_panel_open();
+                    if window.context_menu_open() {
+                        window.dismiss_popup(again);
+                    }
+                    if !again {
+                        self.pending_modal = Some(DeferredTopBarModal::Clipboard);
+                        window.queue_top_bar_modal();
+                    }
+                }
                 DockWindowEvent::SpotlightHotkey => {
                     if launcher_open() {
                         close_launcher(false);
@@ -5715,6 +5747,11 @@ mod windows_app {
                             FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
                             FinderMessage::SetIslandLyrics { on } => set_lyrics = Some(on),
                             FinderMessage::CustomIconsChanged => custom_icons::reload(),
+                            FinderMessage::ClearClipboard => {
+                                if let Some(clipboard) = &main.clipboard {
+                                    clipboard.clear();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -6106,6 +6143,30 @@ mod windows_app {
                         use_24h,
                         quick_actions: self.menu_bar_cfg.spotlight_quick_actions,
                         spotlight_catalog,
+                        dcomp_ctx,
+                        capture_source: self.capture_for(&monitor, window),
+                    })
+                }
+                DeferredTopBarModal::Clipboard => {
+                    let clips = match &self.role {
+                        DockRole::Main(main) => main.clipboard.as_ref()?.clips(),
+                        DockRole::Other(link) => link.clips.clone()?,
+                    };
+                    let aim = clip_aim();
+                    let monitor = aim
+                        .place()
+                        .and_then(|(x, y)| monitor_at(&self.monitors, x, y))
+                        .or_else(|| self.monitors.first().copied())
+                        .unwrap_or(MonitorEntry { metrics: self.monitor, is_primary: true, hmon_raw: 0 });
+                    Some(TopBarModalJob::Clipboard {
+                        aim,
+                        monitor,
+                        theme: Box::new(self.theme.clone()),
+                        lang,
+                        use_24h,
+                        clips,
+                        animated: self.appearance.animations.enabled
+                            && !self.appearance.reduce_motion,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),
                     })
@@ -6634,7 +6695,10 @@ mod windows_app {
                 .flatten(),
             tile_history: TileHistory::default(),
             trash_monitor,
-            clipboard: ClipboardHistoryService::start(menu_bar_cfg.spotlight_clipboard_history),
+            clipboard: ClipboardHistoryService::start(
+                menu_bar_cfg.spotlight_clipboard_history,
+                appearance.clipboard,
+            ),
             media_watch: (menu_bar_cfg.enabled && menu_bar_cfg.show_now_playing).then(|| {
                 let watch = MediaWatcher::start(MediaPlaybackState::default());
                 let wake = window.ipc_wake_handle();

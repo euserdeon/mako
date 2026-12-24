@@ -74,6 +74,7 @@
    - Open Help -> *Mako Shortcuts* and verify the live Spotlight hotkey and complete shortcut table fit cleanly.
 2. **Spotlight Pro & Menu Bar Now Playing**:
    - Press `Alt+Space` and test unit/currency conversion (`30 c to f`, `100 usd em brl`), open window search, and `clip` clipboard history after copying text with `Ctrl+C`.
+   - Copy a text, a picture and a file, press `Win+V` in Notepad, a browser and a terminal: the panel opens by the text cursor, and `Enter` pastes in that app. A password copied from a password manager is not listed.
    - Play media in Spotify or a browser and verify the Menu Bar *Now Playing* pill appears, left-click opens the interactive popover, and right-click toggles Play/Pause.
 3. **Settings Controls**:
    - Press `Ctrl+F` in `mako-settings.exe` to jump to controls, test *General* (Autostart, Replace Taskbar live IPC, Export/Import profile JSON), *Spotlight* hotkey re-registration, and *Wallpaper* live preview + fit + dynamic Light/Dark swap.

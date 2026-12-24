@@ -122,6 +122,8 @@ pub enum FinderMessage {
     /// Apps' own icons changed elsewhere (Settings gave them theirs back): the Dock reads the
     /// list again.
     CustomIconsChanged,
+    /// Empty the clipboard history, but for what is pinned.
+    ClearClipboard,
 }
 
 /// The longest message Mako's programs take, its line break included.
@@ -760,6 +762,8 @@ mod tests {
             decode_line::<FinderMessage>(&line).unwrap(),
             FinderMessage::CustomIconsChanged
         );
+        let line = encode_line(&FinderMessage::ClearClipboard).unwrap();
+        assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), FinderMessage::ClearClipboard);
         let line = encode_line(&SettingsMessage::CustomIconsChanged).unwrap();
         assert_eq!(
             decode_line::<SettingsMessage>(&line).unwrap(),

@@ -213,7 +213,9 @@ pub use app_window::{
 #[cfg(windows)]
 pub use appbar::{AppBarEdge, AppBarNotice, Win32AppBarHost};
 #[cfg(windows)]
-pub use clipboard::ClipboardHistoryService;
+pub use clipboard::{
+    ClipAim, ClipboardHistoryService, Clips, clip_aim, clipboard_panel_open,
+};
 #[cfg(windows)]
 pub use calendar::{default_calendar_data_path, run_calendar_app};
 #[cfg(windows)]
@@ -237,7 +239,7 @@ pub use dock_launch_log::{DockLaunchTrace, trace_dock_frame, tracing};
 #[cfg(windows)]
 pub use dpi::{
     DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
-    displays, displays_changed, enable_per_monitor_v2, pointer_monitor, primary_monitor_metrics,
+    displays, displays_changed, enable_per_monitor_v2, monitor_at, pointer_monitor, primary_monitor_metrics,
     system_prefers_24h_clock, system_ui_language, trim_process_working_set,
 };
 #[cfg(windows)]
@@ -330,7 +332,7 @@ pub use mission_control::{MissionAction, MissionControlService, MissionRequest};
 #[cfg(windows)]
 pub use system_shortcuts::{
     ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
-    WM_APP_EMOJI_KEY, WM_APP_MISSION_KEY,
+    WM_APP_CLIPBOARD_KEY, WM_APP_EMOJI_KEY, WM_APP_MISSION_KEY,
 };
 #[cfg(windows)]
 pub use notes::{default_notes_data_path, run_notes_app};

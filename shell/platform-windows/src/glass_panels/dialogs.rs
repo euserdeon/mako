@@ -1148,7 +1148,7 @@ pub fn show_allow_tools_dialog(
 
 /// Splits `text` into lines no wider than `width`, keeping its own line breaks, cutting after
 /// `most` lines.
-fn wrap(text: &str, width: f32, most: usize, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: f32, most: usize, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     'all: for paragraph in text.lines() {
         let mut line = String::new();
