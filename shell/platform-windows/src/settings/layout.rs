@@ -488,10 +488,14 @@ pub(super) struct GeneralState {
     pub finder_system_default: bool,
     /// Whether Mako Activity Monitor is registered as IFEO `Debugger` for `taskmgr.exe`.
     pub activity_system_default: bool,
+    /// Whether Mako Media is registered in `HKCU` for Open With and Windows Default Apps.
+    pub media_system_default: bool,
     /// Whether `mako-finder.exe` exists next to this executable.
     pub finder_available: bool,
     /// Whether `mako-activity.exe` exists next to this executable.
     pub activity_available: bool,
+    /// Whether `mako-media.exe` exists next to this executable.
+    pub media_available: bool,
     /// Google's emojis on this PC.
     pub emoji_pack: EmojiPack,
 }
@@ -656,6 +660,7 @@ pub(super) enum CardKind {
     DesktopDisks,
     DefaultsFileManager,
     DefaultsActivity,
+    DefaultsMedia,
     DefaultsShell,
     DefaultsEmoji,
     DefaultsRecovery,

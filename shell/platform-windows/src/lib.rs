@@ -220,8 +220,9 @@ pub use dcomp::DCompContext;
 #[cfg(windows)]
 pub use default_apps::{
     activity_exe_path, finder_exe_path, handle_default_apps_cli, is_activity_default_task_manager,
-    is_finder_default_folder_handler, open_folder_in_explorer, restore_all_windows_default_apps,
-    set_activity_default_task_manager, set_finder_default_folder_handler,
+    is_finder_default_folder_handler, is_media_registered_default_app, media_exe_path,
+    open_folder_in_explorer, restore_all_windows_default_apps, set_activity_default_task_manager,
+    set_finder_default_folder_handler, set_media_registered_default_app,
 };
 #[cfg(windows)]
 pub use desktop::{DesktopService, restore_explorer_icons, run_desktop_app};
