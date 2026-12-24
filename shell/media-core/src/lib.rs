@@ -4,10 +4,16 @@
 //! Zero OS, zero windowing, zero GPU, and zero native decoder dependencies.
 
 pub mod error;
+pub mod metadata;
 pub mod playback;
+pub mod playlist;
 
 pub use error::MediaError;
+pub use metadata::{CHAPTER_REWIND_THRESHOLD_US, Chapter, MediaId, MediaMetadata};
 pub use playback::{
     PlaybackEffect, PlaybackSession, PlaybackSpeed, PlaybackState, SeekGeneration, SeekTarget,
     TransportCommand, Volume,
+};
+pub use playlist::{
+    PREVIOUS_RESTART_THRESHOLD_US, Playlist, PlaylistItem, PreviousAction, RepeatMode,
 };
