@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use finder_core::{
     BatchRenameMode, BatchRenameState, FileEntry, FinderConfig, FinderLocation, FinderModel,
-    FinderThemeMode, GoToFolderState, LocalDateTime, QuickLookContent, QuickLookState, SortColumn,
-    SortOrder, TagColor, TagStore, ViewMode,
+    FinderThemeMode, GoToFolderState, LocalDateTime, PickerError, PickerFilter, PickerMode,
+    PickerRequest, PickerState, QuickLookContent, QuickLookState, SortColumn, SortOrder, TagColor,
+    TagStore, ViewMode,
 };
 use finder_render::{FinderRenderContext, FinderRenderer};
 use finder_ui::{DirtyRegion, FinderController, Modifiers, UiInput};
@@ -231,6 +232,89 @@ fn finder_sidebar_snapshot() {
             let png = crate::test_png::encode_png((column_w * columns.len()) as u32, h as u32, &rgb);
             std::fs::write(dir.join(name), png).unwrap();
         }
+    }
+}
+
+/// Modal Finder Picker snapshots across Light/Dark themes and 1x/2x DPI scales.
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn finder_picker_snapshot() {
+    let Some(dir) = std::env::var_os("MAKO_FINDER_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut fonts = Win32FontSource.load_ui_fonts();
+    fonts.mono = Win32FontSource.load_mono_font();
+    let mut renderer = FinderRenderer::new(&fonts);
+    let now_local = LocalDateTime {
+        year: 2026,
+        month: 12,
+        day: 4,
+        hour: 18,
+        minute: 0,
+        second: 0,
+    };
+    let icons = HashMap::new();
+
+    for (theme_name, theme) in [("light", FinderThemeMode::Light), ("dark", FinderThemeMode::Dark)] {
+        // 1x OpenFile picker (EN-US)
+        with_language(Language::EnUs, || {
+            let (w, h) = (1140usize, 700usize);
+            let mut m = model(ViewMode::List, files(), theme);
+            m.picker = Some(PickerState::from_request(PickerRequest {
+                mode: PickerMode::OpenFile,
+                title: Some("Import Note".to_string()),
+                filters: vec![
+                    PickerFilter::new("Markdown & Text", "*.md;*.txt"),
+                    PickerFilter::new("All Files", "*.*"),
+                ],
+                ..Default::default()
+            }));
+            m.refresh_active_visible();
+            m.active_tab_mut().selection.select_only(1);
+            let ctrl = FinderController::new(m, w as f32, h as f32, 1.0);
+            write_snap(
+                &mut renderer,
+                &ctrl,
+                &icons,
+                now_local,
+                w,
+                h,
+                &dir.join(format!("finder-picker-open-{theme_name}-1x.png")),
+            );
+        });
+
+        // 2x SaveFile picker (PT-BR; dark theme also previews validation error pill)
+        with_language(Language::PtBr, || {
+            let (w, h) = (2280usize, 1400usize);
+            let mut m = model(ViewMode::List, files(), theme);
+            let mut picker = PickerState::from_request(PickerRequest {
+                mode: PickerMode::SaveFile,
+                title: Some("Exportar Nota".to_string()),
+                filters: vec![
+                    PickerFilter::new("Markdown", "*.md"),
+                    PickerFilter::new("Texto", "*.txt"),
+                ],
+                default_ext: Some("md".to_string()),
+                default_name: Some("projeto-mako.md".to_string()),
+                initial_dir: None,
+            });
+            if theme == FinderThemeMode::Dark {
+                picker.validation_error = Some(PickerError::InvalidFileName);
+            }
+            m.picker = Some(picker);
+            m.refresh_active_visible();
+            let ctrl = FinderController::new(m, w as f32, h as f32, 2.0);
+            write_snap(
+                &mut renderer,
+                &ctrl,
+                &icons,
+                now_local,
+                w,
+                h,
+                &dir.join(format!("finder-picker-save-{theme_name}-2x.png")),
+            );
+        });
     }
 }
 
