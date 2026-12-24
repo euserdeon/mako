@@ -6,7 +6,11 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use finder_core::{PickerFilter, PickerMode, PickerRequest, PickerResult};
+use shell_core::DockConfig;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -229,8 +233,105 @@ pub(crate) fn show_native(req: &FileDialogRequest) -> Option<PathBuf> {
     }
 }
 
-/// Executes a file or folder dialog request.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+static PICKER_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn to_picker_request(req: &FileDialogRequest) -> PickerRequest {
+    let mode = match req.mode {
+        FileDialogMode::OpenFile => PickerMode::OpenFile,
+        FileDialogMode::SaveFile => PickerMode::SaveFile,
+        FileDialogMode::PickFolder => PickerMode::PickFolder,
+    };
+    let filters = req
+        .filters
+        .iter()
+        .map(|f| PickerFilter::new(&f.label, &f.spec))
+        .collect();
+    PickerRequest {
+        mode,
+        title: req.title.clone(),
+        filters,
+        default_ext: req.default_ext.clone(),
+        default_name: req.default_name.clone(),
+        initial_dir: req.initial_dir.clone(),
+    }
+}
+
+fn prefers_mako_finder_for_dialogs() -> bool {
+    let path = crate::chosen_dock_config().unwrap_or_else(|| {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("MakoShell")
+            .join("dock.json")
+    });
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    DockConfig::from_json_str(&raw)
+        .map_or(true, |cfg| cfg.appearance().defaults.finder_for_mako_folders)
+}
+
+fn resolve_finder_picker_exe() -> Option<PathBuf> {
+    prefers_mako_finder_for_dialogs()
+        .then(crate::default_apps::finder_exe_path)
+        .flatten()
+}
+
+/// Runs `mako-finder.exe` in modal picker mode and parses its JSON result.
+///
+/// Returns `Ok(Some(path))` on confirm, `Ok(None)` when the user cancelled, or `Err(())` when
+/// spawning or protocol exchange failed (triggering transparent fallback to `show_native`).
+fn show_finder_picker(finder_exe: &Path, req: &FileDialogRequest) -> Result<Option<PathBuf>, ()> {
+    let nonce = PICKER_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let req_guard = TempFileGuard(tmp.join(format!("mako-picker-req-{pid}-{nonce}.json")));
+    let res_guard = TempFileGuard(tmp.join(format!("mako-picker-res-{pid}-{nonce}.json")));
+
+    let payload = serde_json::to_string(&to_picker_request(req)).map_err(|_| ())?;
+    std::fs::write(&req_guard.0, payload).map_err(|_| ())?;
+
+    let status = Command::new(finder_exe)
+        .arg("--picker-request")
+        .arg(&req_guard.0)
+        .arg("--picker-result")
+        .arg(&res_guard.0)
+        .status()
+        .map_err(|_| ())?;
+    if !status.success() {
+        return Err(());
+    }
+
+    let raw = std::fs::read_to_string(&res_guard.0).map_err(|_| ())?;
+    let parsed: PickerResult = serde_json::from_str(&raw).map_err(|_| ())?;
+    Ok(validate_picker_result(req.mode, parsed.chosen))
+}
+
+fn validate_picker_result(mode: FileDialogMode, chosen: Option<PathBuf>) -> Option<PathBuf> {
+    let path = chosen?;
+    match mode {
+        FileDialogMode::OpenFile => path.is_file().then_some(path),
+        FileDialogMode::PickFolder => path.is_dir().then_some(path),
+        FileDialogMode::SaveFile => Some(path),
+    }
+}
+
+/// Executes a file or folder dialog request, preferring Mako Finder's modal Picker when enabled
+/// and available, with transparent fallback to Windows' native `IFileDialog`.
 pub(crate) fn show(req: &FileDialogRequest) -> Option<PathBuf> {
+    if let Some(finder_exe) = resolve_finder_picker_exe()
+        && let Ok(outcome) = show_finder_picker(&finder_exe, req)
+    {
+        return outcome;
+    }
     show_native(req)
 }
 
@@ -294,5 +395,43 @@ mod tests {
         let (dir, name) = split_suggested_save_path(Path::new(r"C:\Users\Test\Downloads\file.zip"));
         assert_eq!(dir, Some(PathBuf::from(r"C:\Users\Test\Downloads")));
         assert_eq!(name.as_deref(), Some("file.zip"));
+    }
+
+    #[test]
+    fn converts_request_to_finder_picker_protocol_and_falls_back_on_missing_exe() {
+        let mut req = FileDialogRequest::save_file(
+            &[("Markdown", "*.md"), ("HTML", "*.html")],
+            Some("md"),
+            Some("nota.md"),
+        );
+        req.title = Some("Export".into());
+        req.initial_dir = Some(PathBuf::from(r"C:\Temp"));
+
+        let converted = to_picker_request(&req);
+        assert_eq!(converted.mode, PickerMode::SaveFile);
+        assert_eq!(converted.title.as_deref(), Some("Export"));
+        assert_eq!(converted.default_ext.as_deref(), Some("md"));
+        assert_eq!(converted.default_name.as_deref(), Some("nota.md"));
+        assert_eq!(converted.initial_dir, Some(PathBuf::from(r"C:\Temp")));
+        assert_eq!(converted.filters.len(), 2);
+
+        // A missing Finder executable must return Err so callers transparently fall back to native.
+        let missing = Path::new(r"C:\__mako_nonexistent__\mako-finder.exe");
+        assert!(show_finder_picker(missing, &req).is_err());
+
+        // Validation enforces mode semantics without touching the UI.
+        let existing_dir = std::env::temp_dir();
+        assert_eq!(
+            validate_picker_result(FileDialogMode::PickFolder, Some(existing_dir.clone())),
+            Some(existing_dir.clone())
+        );
+        assert_eq!(
+            validate_picker_result(FileDialogMode::OpenFile, Some(existing_dir.clone())),
+            None
+        );
+        assert_eq!(
+            validate_picker_result(FileDialogMode::SaveFile, Some(existing_dir.join("out.md"))),
+            Some(existing_dir.join("out.md"))
+        );
     }
 }
