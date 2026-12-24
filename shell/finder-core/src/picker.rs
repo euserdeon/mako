@@ -441,7 +441,8 @@ mod tests {
 
     #[test]
     fn save_file_validates_name_appends_extension_and_switches_filter() {
-        let loc = FinderLocation::Directory(PathBuf::from(r"C:\Work"));
+        let work = PathBuf::from(r"C:\Work");
+        let loc = FinderLocation::Directory(work.clone());
         let mut save = PickerState::from_request(PickerRequest {
             mode: PickerMode::SaveFile,
             filters: vec![
@@ -456,7 +457,7 @@ mod tests {
         assert_eq!(save.name_field.selected_text(), "report");
         assert_eq!(
             save.resolve_confirm(&loc, None),
-            Ok(PathBuf::from(r"C:\Work\report.md"))
+            Ok(work.join("report.md"))
         );
 
         // Switching filter from Markdown -> PDF swaps known extension cleanly.
@@ -464,14 +465,14 @@ mod tests {
         assert_eq!(save.name_field.text(), "report.pdf");
         assert_eq!(
             save.resolve_confirm(&loc, None),
-            Ok(PathBuf::from(r"C:\Work\report.pdf"))
+            Ok(work.join("report.pdf"))
         );
 
         // Name without extension appends active filter extension.
         save.name_field.set_text("draft");
         assert_eq!(
             save.resolve_confirm(&loc, None),
-            Ok(PathBuf::from(r"C:\Work\draft.pdf"))
+            Ok(work.join("draft.pdf"))
         );
 
         // Rejects empty and illegal Windows filename characters.

@@ -5354,9 +5354,9 @@ mod tests {
         });
         assert_eq!(
             ok,
-            vec![FinderEffect::PickerConfirm(PathBuf::from(
-                r"C:\Users\Deon\readme.md"
-            ))]
+            vec![FinderEffect::PickerConfirm(
+                PathBuf::from(r"C:\Users\Deon").join("readme.md")
+            )]
         );
     }
 }
