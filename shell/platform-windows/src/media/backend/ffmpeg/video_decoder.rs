@@ -112,6 +112,11 @@ enum DecodedPayload {
     Software {
         frame: AvFrame,
     },
+    OwnedNv12 {
+        data: Vec<u8>,
+        stride: u32,
+        uv_offset: usize,
+    },
 }
 
 /// Owned decoded video frame ready for [`media_core::FrameScheduler`] and [`crate::media::VideoPresenter`].
@@ -126,9 +131,46 @@ pub struct DecodedVideoFrame {
 unsafe impl Send for DecodedVideoFrame {}
 
 impl DecodedVideoFrame {
+    /// Creates an owned CPU `NV12` frame produced by a non-FFmpeg backend (such as Windows
+    /// Media Foundation).
+    pub fn from_nv12(meta: VideoFrameMeta, data: Vec<u8>, stride: u32, uv_offset: usize) -> Self {
+        Self {
+            meta,
+            payload: DecodedPayload::OwnedNv12 {
+                data,
+                stride,
+                uv_offset,
+            },
+        }
+    }
+
     /// Borrows this decoded frame as a [`VideoFrameSurface`] without copying plane bytes.
     pub fn as_surface(&self) -> Option<VideoFrameSurface<'_>> {
         match &self.payload {
+            DecodedPayload::OwnedNv12 {
+                data,
+                stride,
+                uv_offset,
+            } => {
+                let w = self.meta.width;
+                let h = self.meta.height;
+                let y_len = (*stride as usize).checked_mul(h as usize)?;
+                let uv_len = (*stride as usize).checked_mul(h.div_ceil(2) as usize)?;
+                if y_len > *uv_offset || uv_offset.checked_add(uv_len)? > data.len() {
+                    return None;
+                }
+                Some(VideoFrameSurface::SoftwarePlanes {
+                    plane0: &data[..y_len],
+                    stride0: *stride,
+                    plane1: Some(&data[*uv_offset..*uv_offset + uv_len]),
+                    stride1: *stride,
+                    plane2: None,
+                    stride2: 0,
+                    width: w,
+                    height: h,
+                    format: PixelFormat::Nv12,
+                })
+            }
             DecodedPayload::HardwareD3d11 {
                 texture,
                 array_slice,
