@@ -24,7 +24,10 @@ pub use audio_ring::{
     audio_ring_channel,
 };
 pub use audio_sink::WasapiAudioSink;
-pub use backend::{DecodedVideoFrame, EmbeddedSubtitleMessage, FfmpegMediaBackend, WakeCallback};
+pub use backend::{
+    AdaptiveMediaBackend, DecodedVideoFrame, EmbeddedSubtitleMessage, FfmpegMediaBackend,
+    MediaFoundationBackend, WakeCallback,
+};
 pub use shader::VideoShaderParams;
 pub use smtc::{MediaSmtcPublisher, SmtcCommand, SmtcMetadata, SmtcNavCaps, SmtcPlaybackState};
 pub use subtitles::{

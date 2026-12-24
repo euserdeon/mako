@@ -318,6 +318,7 @@ fn worker_main(
     shared: Arc<WorkerShared>,
 ) {
     let mut lazy_decoder: Option<LazyThumbDecoder> = None;
+    let mut use_mf_fallback = false;
     let mut open_failed = false;
 
     loop {
@@ -345,26 +346,43 @@ fn worker_main(
         if open_failed {
             continue;
         }
-        if lazy_decoder.is_none() {
+        if lazy_decoder.is_none() && !use_mf_fallback {
             lazy_decoder = LazyThumbDecoder::open(&path, &limits);
             if lazy_decoder.is_none() {
-                open_failed = true;
-                continue;
+                if FfmpegApi::load().is_err() && path.is_file() {
+                    use_mf_fallback = true;
+                } else {
+                    open_failed = true;
+                    continue;
+                }
             }
         }
 
-        let Some(dec) = lazy_decoder.as_mut() else {
-            continue;
+        let thumb = if use_mf_fallback {
+            crate::media::backend::mf::decode_mf_thumbnail_bgra(
+                &path,
+                req.target_pts_us,
+                max_w,
+                max_h,
+            )
+            .map(|(width, height, pixels_bgra)| ThumbnailImage {
+                width,
+                height,
+                pts_us: req.target_pts_us,
+                pixels_bgra,
+            })
+        } else if let Some(dec) = lazy_decoder.as_mut() {
+            dec.decode_keyframe_at(req.target_pts_us, req.generation, max_w, max_h, || {
+                shared.shutdown.load(Ordering::Acquire)
+                    || shared
+                        .pending_request
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some()
+            })
+        } else {
+            None
         };
-
-        let thumb = dec.decode_keyframe_at(req.target_pts_us, req.generation, max_w, max_h, || {
-            shared.shutdown.load(Ordering::Acquire)
-                || shared
-                    .pending_request
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some()
-        });
 
         if let Some(image) = thumb {
             {

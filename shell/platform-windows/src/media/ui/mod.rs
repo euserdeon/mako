@@ -57,7 +57,7 @@ use crate::finder_window::{
 };
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::media::{
-    DecodedVideoFrame, FfmpegMediaBackend, MediaSmtcPublisher, SmtcCommand, SmtcMetadata,
+    AdaptiveMediaBackend, DecodedVideoFrame, MediaSmtcPublisher, SmtcCommand, SmtcMetadata,
     SmtcNavCaps, SmtcPlaybackState, SubtitleEngine, ThumbnailWorker, VideoPresenter,
     WasapiAudioSink,
 };
@@ -306,7 +306,7 @@ struct MediaApp {
     // Platform & visual hosts
     scene: MediaScene,
     presenter: Option<VideoPresenter>,
-    backend: FfmpegMediaBackend,
+    backend: AdaptiveMediaBackend,
     audio_sink: WasapiAudioSink,
     subtitles: SubtitleEngine,
     thumb_worker: ThumbnailWorker,
@@ -402,7 +402,8 @@ impl MediaApp {
 
         let wake_for_backend = wake_handle;
         let wake_cb: crate::media::WakeCallback = Arc::new(move || wake_for_backend.wake());
-        let backend = FfmpegMediaBackend::new(d3d11_device).with_event_waker(Arc::clone(&wake_cb));
+        let backend =
+            AdaptiveMediaBackend::new(d3d11_device).with_event_waker(Arc::clone(&wake_cb));
         let thumb_worker = ThumbnailWorker::new(Some(wake_cb));
 
         let mut session = PlaybackSession::new();
@@ -923,6 +924,7 @@ impl MediaApp {
 
                 // Configure VideoPresenter & SwapChainLayer.
                 if self.metadata.has_video {
+                    self.recompute_layout(window);
                     if let Some(p) = self.presenter.as_mut() {
                         if let Some(vt) = self.tracks.video.first() {
                             p.set_sample_aspect_ratio(vt.sar_num, vt.sar_den);
@@ -931,6 +933,7 @@ impl MediaApp {
                         p.set_aspect_mode(self.prefs.aspect_ratio);
                         let _ = p.set_layer_visible(true);
                     }
+                    self.sync_presenter_bounds();
                 } else if let Some(p) = self.presenter.as_mut() {
                     p.clear();
                     let _ = p.set_layer_visible(false);
