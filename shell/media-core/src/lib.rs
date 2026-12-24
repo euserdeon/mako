@@ -9,6 +9,7 @@ pub mod error;
 pub mod metadata;
 pub mod playback;
 pub mod playlist;
+pub mod ports;
 pub mod prefs;
 pub mod tracks;
 
@@ -28,6 +29,11 @@ pub use playback::{
 };
 pub use playlist::{
     PREVIOUS_RESTART_THRESHOLD_US, Playlist, PlaylistItem, PreviousAction, RepeatMode,
+};
+pub use ports::{
+    AudioFormat, AudioSink, BackendEvent, DEFAULT_MAX_DPB_BYTES, DEFAULT_MAX_VIDEO_HEIGHT,
+    DEFAULT_MAX_VIDEO_WIDTH, DecodeLimits, DecoderMode, FallbackReason, MediaBackend,
+    MediaOpenResult, VideoFrameMeta, VideoSink,
 };
 pub use prefs::{
     MAX_RESUME_ENTRIES, MAX_SUBTITLE_DELAY_MS, MIN_RESUME_DURATION_US, MIN_SUBTITLE_DELAY_MS,
