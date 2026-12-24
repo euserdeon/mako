@@ -9,6 +9,7 @@ pub mod error;
 pub mod metadata;
 pub mod playback;
 pub mod playlist;
+pub mod prefs;
 pub mod tracks;
 
 pub use clock::{
@@ -27,6 +28,10 @@ pub use playback::{
 };
 pub use playlist::{
     PREVIOUS_RESTART_THRESHOLD_US, Playlist, PlaylistItem, PreviousAction, RepeatMode,
+};
+pub use prefs::{
+    MAX_RESUME_ENTRIES, MAX_SUBTITLE_DELAY_MS, MIN_RESUME_DURATION_US, MIN_SUBTITLE_DELAY_MS,
+    MediaPreferences, RESUME_END_MARGIN_US, RESUME_START_MARGIN_US, ResumeEntry,
 };
 pub use tracks::{
     AudioTrackInfo, SubtitleFormat, SubtitleTrackInfo, TrackId, TrackInventory, TrackKind,
