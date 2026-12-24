@@ -11,14 +11,10 @@ use std::time::UNIX_EPOCH;
 use shell_core::{IconBitmap, PinnedStack, StackDisplayAs, StackEntry, StackSortBy, sort_stack_entries};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
-};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FO_COPY, FO_MOVE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-    FOLDERID_Downloads, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    FileOpenDialog, IFileOpenDialog, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHGetKnownFolderPath, SIGDN_FILESYSPATH,
+    FOLDERID_Downloads, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
@@ -235,22 +231,7 @@ pub fn spawn_pick_stack_folder(notify_hwnd: HWND, slot: Arc<Mutex<Option<PathBuf
 }
 
 fn pick_folder_blocking() -> Option<PathBuf> {
-    // SAFETY: STA COM is initialized on this worker thread; interfaces are released on drop.
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dialog.GetOptions().unwrap_or_default();
-        dialog
-            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-            .ok()?;
-        dialog.Show(None).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.0.cast::<c_void>()));
-        let path = PathBuf::from(path_str?);
-        path.is_dir().then_some(path)
-    }
+    crate::app_kit::file_dialog::pick_folder_path(None)
 }
 
 struct StackPreviewJob {

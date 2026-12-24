@@ -34,14 +34,9 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, IWICBitmapCodecInfo, IWICBitmapSource, IWICImagingFactory,
     WICComponentEnumerateDefault, WICDecodeMetadataCacheOnLoad, WICDecoder,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog,
-    SIGDN_FILESYSPATH,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{GUID, HSTRING, Interface, PCWSTR};
+use windows::core::{GUID, Interface};
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
@@ -616,33 +611,13 @@ fn decoder_extensions() -> Vec<String> {
     ends
 }
 
-/// Windows' file picker for one picture; `None` when it is closed without one.
+/// Picks one picture file; `None` when the dialog is dismissed.
 fn pick_picture(title: &str, kinds: &str) -> Option<PathBuf> {
-    let patterns = HSTRING::from(picture_patterns());
-    let kinds = HSTRING::from(kinds);
-    let title = HSTRING::from(title);
-    // SAFETY: COM STA is started on this thread; the strings outlive the dialog.
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let options = dialog.GetOptions().unwrap_or_default();
-        dialog
-            .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST)
-            .ok()?;
-        let _ = dialog.SetClientGuid(&PICKER_GUID);
-        let _ = dialog.SetTitle(&title);
-        let filter = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(kinds.as_ptr()),
-            pszSpec: PCWSTR(patterns.as_ptr()),
-        }];
-        let _ = dialog.SetFileTypes(&filter);
-        dialog.Show(None).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let text = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = text.to_string().ok();
-        CoTaskMemFree(Some(text.0.cast::<c_void>()));
-        path.map(PathBuf::from)
-    }
+    let patterns = picture_patterns();
+    let mut req = crate::app_kit::file_dialog::FileDialogRequest::open_file(&[(kinds, &patterns)]);
+    req.title = Some(title.to_string());
+    req.client_guid = Some(PICKER_GUID);
+    crate::app_kit::file_dialog::show(&req)
 }
 
 #[cfg(test)]
