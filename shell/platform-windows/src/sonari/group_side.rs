@@ -469,22 +469,16 @@ impl SonariApp {
     }
 
     /// The menu of the line under the pointer, when it is one of the groups'.
-    pub(super) fn group_line_menu(&mut self, hit: PageHit, x: f32, y: f32) -> bool {
+    pub(super) fn group_line_menu(&mut self, window: &mut MakoAppWindow, hit: PageHit, x: f32, y: f32) -> bool {
         let (PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) | PageHit::SideSound(n)) = hit else {
             return false;
         };
-        let builder = match self.side_row(n) {
-            Some(SideRow::Set(set)) => self.set_menu(set),
-            Some(SideRow::Tab { id, .. }) => {
-                let Some(tab) = self.tabs.get(id).cloned() else {
-                    return false;
-                };
-                super::menus::tab_menu(self.strings(), &tab, &self.around_tab(id))
-            }
+        match self.side_row(n) {
+            Some(SideRow::Set(set)) => self.pending_menu = Some(self.set_menu(set).pending((x, y), AnchorPlacement::Cursor)),
+            Some(SideRow::Tab { id, .. }) if self.tabs.get(id).is_some() => self.tab_menu_asked(window, id, (x, y)),
             _ => return false,
-        };
+        }
         self.groups.menu_line = self.side_row(n);
-        self.pending_menu = Some(builder.pending((x, y), AnchorPlacement::Cursor));
         self.damage.mark(Damage::Full);
         true
     }

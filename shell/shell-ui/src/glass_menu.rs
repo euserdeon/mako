@@ -322,6 +322,14 @@ pub enum WebIcon {
     Letters,
     Keys,
     Cookie,
+    Play,
+    Speed,
+    SkipBack,
+    SkipForward,
+    Repeat,
+    FullScreen,
+    Captions,
+    Film,
 }
 
 impl From<WebIcon> for GlassMenuIcon {
@@ -331,7 +339,7 @@ impl From<WebIcon> for GlassMenuIcon {
 }
 
 impl WebIcon {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 82] = [
         Self::Add,
         Self::PrivateWindow,
         Self::NewTab,
@@ -406,6 +414,14 @@ impl WebIcon {
         Self::Letters,
         Self::Keys,
         Self::Cookie,
+        Self::Play,
+        Self::Speed,
+        Self::SkipBack,
+        Self::SkipForward,
+        Self::Repeat,
+        Self::FullScreen,
+        Self::Captions,
+        Self::Film,
     ];
 }
 

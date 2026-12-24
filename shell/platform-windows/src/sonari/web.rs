@@ -65,6 +65,8 @@ use super::offline;
 use super::page_rules::{self, Rules};
 use super::page_style;
 use super::image;
+use super::media;
+use super::media_menu::Subject;
 use super::prefs::Waiting;
 use super::picture::{self, Picture, Want};
 use super::site_data::{self, SiteAsk};
@@ -167,6 +169,15 @@ pub(super) enum Note {
     ContextMenu { request: u64, tab: u64, items: Vec<PageMenuItem>, target: MenuTarget },
     /// A picture asked of a page (`source` there), or none when it could not be read.
     Picture { id: u64, source: String, want: Want, picture: Option<Picture> },
+    /// What film or sound page `id` has where question `ask` was about; the last word on it when
+    /// `last` (see `media.rs`).
+    Media { id: u64, ask: u64, found: Option<media::Found>, last: bool },
+    /// What was chosen for a film or sound was done or refused, and the picture it was asked for.
+    MediaDone { id: u64, act: media::Act, done: bool, picture: String },
+    /// The person sent a film back from its window to its tab.
+    MediaBack { id: u64 },
+    /// A film's picture is about to come from page `id` as the file at `url`.
+    MediaKept { id: u64, url: String },
     /// The page wants to open an app with a link (`roblox-player:…`): `origin` the site asking.
     /// The engine's own dialog is not shown; Sonari asks, and opens it.
     OpenApp { id: u64, uri: String, origin: String },
@@ -389,6 +400,10 @@ pub(super) struct MenuTarget {
     pub selection: Option<String>,
     pub editable: bool,
     pub page: String,
+    /// Where in the page, in physical pixels from its corner.
+    pub at: (i32, i32),
+    /// The film or sound that is there, as its page said when asked.
+    pub film: Option<Subject>,
 }
 
 /// Reads where a right click landed.
@@ -398,9 +413,11 @@ unsafe fn menu_target(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> Menu
         return MenuTarget::default();
     };
     let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+    let mut at = WvPoint::default();
     // SAFETY: Reads of the same target.
     unsafe {
         let _ = target.Kind(&mut kind);
+        let _ = args.Location(&mut at);
         // The engine gives a picture's address while its `HasSourceUri` says there is none: what
         // is there is what it hands over.
         let some = |text: String| (!text.is_empty()).then_some(text);
@@ -417,6 +434,8 @@ unsafe fn menu_target(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> Menu
             selection: some(read(|out| target.SelectionText(out))),
             editable: read_bool(|out| target.IsEditable(out)),
             page: read(|out| target.PageUri(out)),
+            at: (at.x, at.y),
+            film: None,
         }
     }
 }
@@ -530,7 +549,7 @@ const QUICK_SCRIPT: &str = include_str!("quick.js");
 /// Finds a page's article and shows it by itself (see `reader_ui.rs`).
 const READER_SCRIPT: &str = include_str!("reader.js");
 /// The name of the world it runs in, where the page's own scripts do not reach it.
-const READER_WORLD: &str = "reader";
+pub(super) const READER_WORLD: &str = "reader";
 /// The store's pages, the only ones heard.
 const STORE_ORIGIN: &str = "https://chromewebstore.google.com/";
 
@@ -793,6 +812,10 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Crashed { id, .. }
         | Note::OpenApp { id, .. }
         | Note::Picture { id, .. }
+        | Note::Media { id, .. }
+        | Note::MediaDone { id, .. }
+        | Note::MediaBack { id }
+        | Note::MediaKept { id, .. }
         | Note::Began { id }
         | Note::Blocked { id, .. }
         | Note::Built { id }
@@ -1211,6 +1234,8 @@ struct Page {
     sheet: Option<Rc<Given>>,
     /// Hears what it has, when it is asked whether it is at work.
     ear: work::Ear,
+    /// Its frames of other sites, for what is asked of a film in one.
+    frames: media::Frames,
 }
 
 /// The cursor a page asks for: a system one, a picture of its own (kept as a copy, as the engine
@@ -2437,7 +2462,7 @@ impl Web {
     }
 
     /// Tells what page `id` answers later to the window it is in by then.
-    fn teller_of(&self, id: u64) -> impl Fn(Note) + Clone + 'static + use<> {
+    pub(super) fn teller_of(&self, id: u64) -> impl Fn(Note) + Clone + 'static + use<> {
         let line = self.pages.get(&id).map_or_else(|| Line::new(self.owner()), |page| page.line.clone());
         line.teller()
     }
@@ -2924,6 +2949,8 @@ impl Web {
         let reading = Rc::new(Cell::new(Reading::No));
         self.wire(id, &line, &controller, composition.as_ref(), &view, reading.clone())?;
         let bare = self.keep_behind(&line, &controller, &view, matches!(start, Start::Popup(_)));
+        // Before the engine is asked to tell of the frames.
+        let frames = if id == SERVICE_PAGE || id == OVERLAY { media::Frames::default() } else { media::Frames::hear(&view) };
         let (log, heard, giver) = self.hear_trackers(id, &view, &line);
         let tell = line.teller();
         let cursor_ask = CursorAsk::new(&view, move || tell(Note::CursorSaid { id, said: Said::Shown }));
@@ -2972,6 +2999,7 @@ impl Web {
                 bare,
                 sheet,
                 ear: work::Ear::default(),
+                frames,
             },
         );
         // Only let go of, it would stay in the window for good, over whatever comes.
@@ -3917,8 +3945,22 @@ impl Web {
         }
     }
 
-    fn view(&self, id: u64) -> Option<&ICoreWebView2> {
+    pub(super) fn view(&self, id: u64) -> Option<&ICoreWebView2> {
         self.pages.get(&id).map(|page| &page.view)
+    }
+
+    /// The frames of page `id` that the engine runs apart.
+    pub(super) fn frames(&self, id: u64) -> Option<&media::Frames> {
+        self.pages.get(&id).map(|page| &page.frames)
+    }
+
+    /// Wakes the window once, `after` from now.
+    pub(super) fn wake_in(&self, after: Duration) {
+        let wake = self.wake;
+        let _ = std::thread::Builder::new().name("sonari-wait".into()).spawn(move || {
+            std::thread::sleep(after);
+            wake.wake();
+        });
     }
 
     pub(super) fn navigate(&mut self, id: u64, url: &str) {

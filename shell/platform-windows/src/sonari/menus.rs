@@ -5,6 +5,7 @@
 use super::downloads_view::Part;
 use super::favorites::FavAction;
 use super::left::Reopens;
+use super::{media, media_menu};
 use super::picture::Want;
 use super::tab_groups::{GroupAction, Places};
 use super::Command;
@@ -110,6 +111,8 @@ pub(super) enum Action {
     PageReload,
     /// Start again, as the new version that is ready.
     RestartToUpdate,
+    /// Something done to a film or sound of a tab's page.
+    Media(u64, media::Spot, media::Act),
 }
 
 /// A menu waiting to be shown once the window is free (outside the message being handled).
@@ -267,8 +270,9 @@ pub(super) struct PageNow {
 }
 
 /// The menu of the button at the start of the Smart Search field: all that is done to the page,
-/// and to the window. One of Sonari's own pages has only what is the window's.
-pub(super) fn page_menu(t: &SonariStrings, now: &PageNow) -> Builder {
+/// and to the window. One of Sonari's own pages has only what is the window's. `film` is the film or
+/// sound the page is most about.
+pub(super) fn page_menu(t: &SonariStrings, now: &PageNow, film: Option<&media_menu::Subject>) -> Builder {
     let mut b = Builder::default();
     if now.update {
         b.item(t.update_menu, WebIcon::Reload, None, Action::RestartToUpdate).separator();
@@ -302,6 +306,10 @@ pub(super) fn page_menu(t: &SonariStrings, now: &PageNow) -> Builder {
         Page::Plain | Page::Can => {
             if now.page == Page::Can {
                 reader(&mut b, t.reader_show);
+            }
+            if let Some(film) = film {
+                media_menu::beside(&mut b, t, film);
+                b.separator();
             }
             zooms(&mut b, t, now);
             let (star, words) = if now.favorite { (WebIcon::StarFull, t.menu_remove_favorite) } else { (WebIcon::Star, t.menu_add_favorite) };
@@ -378,6 +386,8 @@ pub(super) struct Around {
     pub(super) can_merge: bool,
     /// The Tab Groups it can go to.
     pub(super) places: Places,
+    /// The film or sound its page is most about.
+    pub(super) film: Option<media_menu::Subject>,
 }
 
 /// A tab's menu (a right click on it).
@@ -399,6 +409,9 @@ pub(super) fn tab_menu(t: &SonariStrings, tab: &Tab, around: &Around) -> Builder
     if tab.playing_audio || tab.muted {
         let label = if tab.muted { t.menu_unmute } else { t.menu_mute };
         b.item(label, if tab.muted { WebIcon::Sound } else { WebIcon::Mute }, None, Action::Mute(id, !tab.muted));
+    }
+    if let Some(film) = &around.film {
+        media_menu::beside(&mut b, t, film);
     }
     b.item_with(t.menu_copy_link, WebIcon::Link, None, Action::CopyLink(id), false, !is_own_page(&tab.url))
         .separator()
@@ -449,6 +462,8 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             "saveAs" | "saveLinkAs" | "saveImageAs" | "saveMediaAs" => WebIcon::Save.into(),
             "copyImage" => WebIcon::Picture.into(),
             "pictureInPicture" => WebIcon::PictureInPicture.into(),
+            "loop" => WebIcon::Repeat.into(),
+            "showAllControls" => WebIcon::Sliders.into(),
             "print" => WebIcon::Print.into(),
             "inspectElement" => WebIcon::Find.into(),
             _ => GlassMenuIcon::None,
@@ -492,6 +507,15 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             .item(t.menu_copy_link, WebIcon::Link, None, Action::CopyText(link.clone()))
             .separator();
     }
+    let covered = target.film.as_ref().is_some_and(|film| film.found.media.covered);
+    if let Some(film) = &target.film {
+        if covered {
+            media_menu::beside(&mut b, t, film);
+        } else {
+            media_menu::lines(&mut b, t, film, |b| engine_item(b, t.ctx_save_media, "saveMediaAs"));
+        }
+        b.separator();
+    }
     let source = target.source.as_ref();
     // An address that says something outside this page (not a `data:` or a `blob:` one).
     let hosted = source.filter(|s| s.starts_with("http"));
@@ -516,7 +540,8 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             }
             b.separator();
         }
-        TargetKind::Media => {
+        // One the page could not be asked about: what the engine can do itself.
+        TargetKind::Media if target.film.is_none() => {
             engine_item(&mut b, t.ctx_loop, "loop");
             engine_item(&mut b, t.ctx_show_controls, "showAllControls");
             engine_item(&mut b, t.ctx_pip, "pictureInPicture");
@@ -539,7 +564,7 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             .separator();
     }
     // The page itself, when the click was on nothing else of it.
-    let plain = target.link.is_none() && target.selection.is_none() && !target.editable && target.kind == TargetKind::Page;
+    let plain = target.link.is_none() && target.selection.is_none() && !target.editable && target.kind == TargetKind::Page && (covered || target.film.is_none());
     if plain {
         b.item_with(t.ctx_back, WebIcon::Back, Some("Alt+←"), Action::PageBack, false, history.0)
             .item_with(t.ctx_forward, WebIcon::Forward, Some("Alt+→"), Action::PageForward, false, history.1)
@@ -835,7 +860,7 @@ mod tests {
     #[test]
     fn the_pages_menu_is_one_menu_with_the_windows_own_in_a_submenu() {
         let t = sonari_strings_in(Language::EnUs);
-        let b = page_menu(t, &page_now(Page::Plain));
+        let b = page_menu(t, &page_now(Page::Plain), None);
         tidy(&b);
         assert_eq!(
             labels(&b),
@@ -878,7 +903,7 @@ mod tests {
     #[test]
     fn the_pages_menu_offers_what_there_is_to_do_now() {
         let t = sonari_strings_in(Language::PtBr);
-        let has = |now: &PageNow, action: Action| page_menu(t, now).actions.iter().any(|(_, a)| *a == action);
+        let has = |now: &PageNow, action: Action| page_menu(t, now, None).actions.iter().any(|(_, a)| *a == action);
         let of_a_page = [Action::Run(Command::Find), Action::Run(Command::Print), Action::ToggleFavorite, Action::TrackersHere, Action::SiteSettings];
         for action in of_a_page {
             assert!(has(&page_now(Page::Plain), action.clone()) && has(&page_now(Page::Can), action.clone()) && !has(&page_now(Page::Own), action.clone()), "{action:?}");
@@ -893,16 +918,16 @@ mod tests {
         }
         for page in [Page::Own, Page::Plain, Page::Can, Page::Open] {
             let now = page_now(page);
-            tidy(&page_menu(t, &now));
+            tidy(&page_menu(t, &now, None));
             // A new version is offered first, and only once it is ready.
             assert!(!has(&now, Action::RestartToUpdate));
-            let ready = page_menu(t, &PageNow { update: true, ..now });
+            let ready = page_menu(t, &PageNow { update: true, ..now }, None);
             assert_eq!(ready.actions[0].1, Action::RestartToUpdate);
         }
         let less = PageNow { block: None, develop: false, kept: true, favorite: true, ..page_now(Page::Plain) };
         assert!(!has(&less, Action::TrackersHere) && !has(&less, Action::Run(Command::WebInspector)));
         // It is in the Reading List already, and can leave the favorites.
-        let rows = page_menu(t, &less);
+        let rows = page_menu(t, &less, None);
         let rows = within(&rows, None);
         assert!(rows.iter().any(|row| *row.1 == Action::AddToReadingList && !row.3));
         assert!(rows.iter().any(|row| *row.1 == Action::ToggleFavorite && row.0 == t.menu_remove_favorite));
@@ -913,14 +938,14 @@ mod tests {
         for lang in Language::ALL {
             let t = sonari_strings_in(lang);
             let now = PageNow { paper: ReaderTheme::Gray, letters: ReaderFont::Georgia, ..page_now(Page::Open) };
-            let b = page_menu(t, &now);
+            let b = page_menu(t, &now, None);
             let ticked = |label: &str| within(&b, Some(label)).iter().filter(|row| row.2).map(|row| row.1.clone()).collect::<Vec<_>>();
             assert_eq!(ticked(t.reader_theme), [Action::ReadOn(ReaderTheme::Gray)]);
             assert_eq!(ticked(t.reader_font), [Action::ReadIn(ReaderFont::Georgia)]);
             assert_eq!(ticked(&fill(t.reader_zoom, &[&115])), [Action::ZoomTo(115)]);
             assert_eq!(within(&b, Some(t.reader_theme)).len(), 4);
             // A submenu does not say that it asks something more.
-            let page = page_menu(t, &page_now(Page::Plain));
+            let page = page_menu(t, &page_now(Page::Plain), None);
             let submenus = page.entries.iter().filter(|e| matches!(e, GlassMenuEntry::Submenu { .. }));
             assert!(submenus.filter_map(GlassMenuEntry::label).all(|label| !label.ends_with(['…', ' ', '\u{a0}'])), "{lang:?}");
         }
@@ -1107,9 +1132,9 @@ mod tests {
         let edits = engine_menu(&[("emoji", 1), ("undo", 2), ("redo", 3), ("cut", 4), ("copy", 5), ("paste", 6), ("selectAll", 7)]);
         let now = |page: Page| PageNow { page, zoom: 100, block: Some((t.privacy_block_here, true)), update: true, develop: true, ..Default::default() };
         let menus = [
-            page_menu(t, &now(Page::Can)),
-            page_menu(t, &now(Page::Open)),
-            page_menu(t, &now(Page::Own)),
+            page_menu(t, &now(Page::Can), None),
+            page_menu(t, &now(Page::Open), None),
+            page_menu(t, &now(Page::Own), None),
             tab_menu(t, tabs.get(id).unwrap(), &around),
             new_menu(t, Some(Reopens::Window)),
             share_menu(t, false, false),

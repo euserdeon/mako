@@ -159,7 +159,7 @@ impl Reader {
 
 impl SonariApp {
     /// The tab whose page is in front, and not one of Sonari's own.
-    fn page_in_front(&self) -> Option<u64> {
+    pub(super) fn page_in_front(&self) -> Option<u64> {
         self.tabs.active_id().filter(|_| self.surface() == Surface::Web)
     }
 
@@ -390,24 +390,29 @@ impl SonariApp {
 
     /// The button at the start of the field was pressed: the Reader straight away while the field
     /// says that there is one, else the page's menu.
-    pub(super) fn press_page_button(&mut self) {
+    pub(super) fn press_page_button(&mut self, window: &mut MakoAppWindow) {
         if !matches!(self.reader_mark(), Mark::Told(_)) || !self.toggle_reader() {
-            self.open_page_options();
+            self.open_page_options(window);
         }
     }
 
     // ----- The page's menu -----
 
     /// All that can be done to the page, hung from the button at the start of the field.
-    pub(super) fn open_page_options(&mut self) {
-        if self.tabs.active_id().is_none() {
+    pub(super) fn open_page_options(&mut self, window: &mut MakoAppWindow) {
+        let Some(tab) = self.tabs.active_id() else {
             return;
-        }
+        };
         self.close_popovers();
         self.blur_address();
+        self.options_asked(window, tab);
+    }
+
+    /// The same, once the page said what `film` it has.
+    pub(super) fn show_page_options(&mut self, film: Option<&super::media_menu::Subject>) {
         let now = self.page_now();
         let button = if now.page == Page::Open { segment(self.layout.address) } else { self.layout.page_menu };
-        self.menu_below(button, menus::page_menu(self.strings(), &now));
+        self.menu_below(button, menus::page_menu(self.strings(), &now, film));
     }
 
     fn page_now(&self) -> PageNow {

@@ -476,7 +476,7 @@ impl SonariApp {
                 self.mark_chrome();
             }
             Hit::PageMenu => {
-                self.press_page_button();
+                self.press_page_button(window);
                 self.mark_chrome();
             }
             hit => {
@@ -812,7 +812,7 @@ impl SonariApp {
         }
     }
 
-    fn context_menu(&mut self, x: f32, y: f32) {
+    fn context_menu(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) {
         let t = self.strings();
         if self.close_picks() {
             return;
@@ -844,22 +844,23 @@ impl SonariApp {
         self.end_naming(true);
         if hit.is_none()
             && let Some(line) = self.page_hit_at(x, y).0
-            && self.group_line_menu(line, x, y)
+            && self.group_line_menu(window, line, x, y)
         {
             return;
         }
         let builder = match hit {
             Some(Hit::Tab(n) | Hit::TabClose(n) | Hit::TabAudio(n)) => {
-                let Some(tab) = self.tabs.all().get(n).cloned() else {
-                    return;
-                };
-                Some(menus::tab_menu(t, &tab, &self.around_tab(tab.id)))
+                if let Some(id) = self.tabs.all().get(n).map(|tab| tab.id) {
+                    self.tab_menu_asked(window, id, (x, y));
+                }
+                return;
             }
             // The speaker's too: it is the tab in front that it silences.
             Some(Hit::Address | Hit::Sound) if hit == Some(Hit::Sound) || self.compact() => {
-                self.tabs.active().cloned().map(|tab| {
-                    menus::tab_menu(t, &tab, &self.around_tab(tab.id))
-                })
+                if let Some(id) = self.tabs.active_id() {
+                    self.tab_menu_asked(window, id, (x, y));
+                }
+                return;
             }
             Some(Hit::NewTab) => {
                 let mut menu = menus::new_menu(t, self.reopens());
@@ -871,7 +872,7 @@ impl SonariApp {
                 self.open_groups_menu(hit);
                 None
             }
-            Some(Hit::PageMenu) => return self.open_page_options(),
+            Some(Hit::PageMenu) => return self.open_page_options(window),
             _ => match self.page_hit_at(x, y).0 {
                 Some(PageHit::Start(section, n)) => {
                     let data = self.start_data();
@@ -902,9 +903,12 @@ impl SonariApp {
                     }),
                     _ => None,
                 },
-                Some(PageHit::OverviewTab(n)) => self.tabs.all().get(n).cloned().map(|tab| {
-                    menus::tab_menu(t, &tab, &self.around_tab(tab.id))
-                }),
+                Some(PageHit::OverviewTab(n)) => {
+                    if let Some(id) = self.tabs.all().get(n).map(|tab| tab.id) {
+                        self.tab_menu_asked(window, id, (x, y));
+                    }
+                    return;
+                }
                 _ if self.surface() == Surface::Favorites && self.layout.page.contains(x, y) => self.favorites_page_menu(x, y),
                 _ if self.surface() == Surface::Start && self.layout.page.contains(x, y) => match self.widget_at(x, y) {
                     Some(id) => self.widget_menu(id),
@@ -1379,6 +1383,10 @@ impl AppWindowHandler for SonariApp {
                 return None;
             }
         }
+        // A button pressed since: the menu it would open over is not wanted any more.
+        if matches!(msg, 0x0201 | 0x0204 | 0x0207) {
+            self.drop_waiting_menu();
+        }
         // The popovers lie over the page: their mouse is Sonari's, and a click on the page
         // closes them.
         if self.popover_panel.is_some()
@@ -1612,7 +1620,7 @@ impl AppWindowHandler for SonariApp {
             // Under the report nothing answers but the report, and under the welcome screen but it.
             AppWindowEvent::MouseDown { button: side @ 3..=4, .. } if self.welcome.open() => self.welcome_side(side == 4),
             AppWindowEvent::MouseDown { button: 1..=4, .. } if self.privacy.report_open() || self.welcome.open() => {}
-            AppWindowEvent::MouseDown { x, y, button: 1, .. } => self.context_menu(x, y),
+            AppWindowEvent::MouseDown { x, y, button: 1, .. } => self.context_menu(window, x, y),
             AppWindowEvent::MouseDown { button: 2, x, y, mods } => self.middle_press(window, x, y, mods),
             AppWindowEvent::MouseDown { button: 3, .. } => self.run(window, super::Command::Back),
             AppWindowEvent::MouseDown { button: 4, .. } => self.run(window, super::Command::Forward),

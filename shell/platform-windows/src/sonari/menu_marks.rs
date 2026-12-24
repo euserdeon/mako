@@ -27,6 +27,8 @@ const LIGHTER: f32 = 0.13;
 const CORNER: f32 = 1.05;
 /// A window's outline.
 const WINDOW: Frame = Frame { x: 6.60, y: 8.10, w: 10.70, h: 8.30, r: CORNER };
+/// A film's screen, wider and rounder than a window.
+const SCREEN: Frame = Frame { x: 6.0, y: 8.1, w: 12.0, h: 8.3, r: 1.9 };
 /// How many samples a side a pixel an edge runs through is measured at.
 const GRAIN: usize = 4;
 
@@ -264,6 +266,18 @@ impl Drawing {
             }
         }
         mask
+    }
+
+    /// Ten seconds back: most of a turn that ends in an arrow, with its number in it. On when
+    /// `mirrored`.
+    fn skip(&mut self, mirrored: bool) -> &mut Self {
+        const HALF: f32 = 0.55;
+        let at = |x: f32, y: f32| (if mirrored { 24.0 - x } else { x }, y);
+        let (from, to) = if mirrored { (0.17, 1.0) } else { (0.0, 0.83) };
+        self.lay(Shape::Arc((12.0, 12.7), 5.2, from, to), HALF)
+            .path(&[at(13.5, 5.7), at(11.6, 7.5), at(13.5, 9.3)], HALF)
+            .path(&[(9.9, 11.5), (10.7, 10.9), (10.7, 14.9)], 0.42)
+            .frame(Frame { x: 12.1, y: 10.95, w: 2.3, h: 3.9, r: 1.15 }, 0.42)
     }
 
     fn padlock(&mut self, shackle: f32, to: f32) -> &mut Self {
@@ -611,6 +625,38 @@ fn drawing(icon: WebIcon) -> Drawing {
             }
             &mut d
         }
+        WebIcon::Play => d.path(&[(9.2, 7.9), (16.4, 12.2), (9.2, 16.5), (9.2, 7.9)], HALF),
+        WebIcon::Speed => d
+            .lay(Shape::Arc((12.0, 13.1), 5.2, 0.63, 1.37), HALF)
+            .path(&[(12.0, 13.1), (14.3, 10.3)], 0.55)
+            .dot((12.0, 13.1), 1.05),
+        WebIcon::SkipBack => d.skip(false),
+        WebIcon::SkipForward => d.skip(true),
+        WebIcon::Repeat => {
+            for turned in [false, true] {
+                let at = |x: f32, y: f32| if turned { (24.0 - x, 24.4 - y) } else { (x, y) };
+                let from = if turned { 0.25 } else { 0.75 };
+                d.path(&[at(6.7, 12.0), at(6.7, 11.0)], HALF)
+                    .lay(Shape::Arc(at(8.4, 11.0), 1.7, from, from + 0.25), HALF)
+                    .path(&[at(8.4, 9.3), at(16.9, 9.3)], HALF)
+                    .path(&[at(14.9, 7.3), at(16.9, 9.3), at(14.9, 11.3)], HALF);
+            }
+            &mut d
+        }
+        WebIcon::FullScreen => {
+            for turned in [false, true] {
+                let at = |x: f32, y: f32| if turned { (24.0 - x, 24.4 - y) } else { (x, y) };
+                d.path(&[at(12.9, 11.3), at(16.6, 7.6)], HALF).path(&[at(13.2, 7.6), at(16.6, 7.6), at(16.6, 11.0)], HALF);
+            }
+            &mut d
+        }
+        WebIcon::Captions => d
+            .frame(SCREEN, HALF)
+            .path(&[(8.4, 12.2), (10.9, 12.2)], 0.50)
+            .path(&[(12.7, 12.2), (15.6, 12.2)], 0.50)
+            .path(&[(8.4, 14.3), (12.9, 14.3)], 0.50)
+            .path(&[(14.7, 14.3), (15.6, 14.3)], 0.50),
+        WebIcon::Film => d.frame(SCREEN, HALF).path(&[(10.8, 10.4), (13.9, 12.25), (10.8, 14.1), (10.8, 10.4)], 0.50),
     };
     d
 }

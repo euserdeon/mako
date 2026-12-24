@@ -52,6 +52,8 @@ mod history_page;
 mod mako_look;
 mod marks;
 mod may_download;
+mod media;
+mod media_menu;
 mod menu_look;
 mod monitor;
 mod offline;
@@ -1091,6 +1093,8 @@ struct SonariApp {
     articles_due: bool,
     /// The page's context menu on screen, waiting for its choice.
     page_menu: Option<u64>,
+    /// What the pages were asked about their films, for a menu that waits.
+    asked_media: media_menu::Asked,
     /// The page whose `<select>` list is open in Sonari's menu.
     select_menu: Option<u64>,
     /// Where the mouse last was over the page, for its context menu.
@@ -1722,6 +1726,7 @@ impl SonariApp {
             can_leave: grouped || self.is_behind(id) || self.tabs.len() > 1,
             can_merge: self.shared.several(&self.kin()),
             places: self.places_for(id),
+            film: None,
         }
     }
 
@@ -2424,7 +2429,7 @@ impl SonariApp {
         }
         self.old_looked = Some(Instant::now());
         let mut old = self.tabs.unseen_since(now_secs() - after);
-        old.retain(|&id| !self.web.waits_for_answer(id) && !self.sheets.iter().any(|sheet| sheet.ask.tab == id));
+        old.retain(|&id| !self.web.waits_for_answer(id) && !self.web.film_out(id) && !self.sheets.iter().any(|sheet| sheet.ask.tab == id));
         // One with a page may be at work there: it is asked first, and closes the next time round.
         let now = Instant::now();
         old.retain(|&id| self.asleep.contains(&id) || self.may_go(id, now, Some(OLD_RESTS)));
@@ -2771,7 +2776,7 @@ impl SonariApp {
         out
     }
 
-    fn open_page_menu(&mut self, window: &mut MakoAppWindow, request: u64, tab: u64, items: &[web::PageMenuItem], target: &web::MenuTarget) {
+    fn open_page_menu(&mut self, window: &mut MakoAppWindow, request: u64, tab: u64, items: &[web::PageMenuItem], target: &web::MenuTarget, at: (f32, f32)) {
         if self.tabs.active_id() != Some(tab) {
             return self.web.answer(request, dialog::Answer::Cancel);
         }
@@ -2788,7 +2793,7 @@ impl SonariApp {
         window.release_pointer();
         self.savable = may_download::savable(items, target);
         self.page_menu = Some(request);
-        self.pending_menu = Some(builder.pending(self.page_pointer, AnchorPlacement::Cursor));
+        self.pending_menu = Some(builder.pending(at, AnchorPlacement::Cursor));
     }
 
     /// The popovers move unless motion is reduced.
@@ -3638,6 +3643,7 @@ impl SonariApp {
                     tab.muted = on;
                 }
             }
+            Action::Media(id, spot, act) => self.web.media_act(id, &spot, act),
             Action::CopyLink(id) => self.copy_link(id),
             Action::CloseTab(id) => self.close_tab(window, id),
             Action::CloseOthers(id) => {
@@ -3756,6 +3762,7 @@ impl SonariApp {
         self.lock_answered(window);
         self.preload_top();
         self.keep_articles();
+        self.waited_enough(window);
         if let Some(appearance) = self.look.changed() {
             self.mako_changed(window, appearance);
         }
@@ -4076,7 +4083,10 @@ impl SonariApp {
                     self.privacy_page_began(id);
                     self.reader_page_began(id);
                 }
-                Note::Built { id } => self.look_for_article(id, 0),
+                Note::Built { id } => {
+                    self.look_for_article(id, 0);
+                    self.web.hear_media(id);
+                }
                 Note::Reader { id, can, open } => self.reader_said(id, can, open),
                 Note::Blocked { id, what: Blocked::Tracker(host) } => self.tracker_stopped(id, &host),
                 Note::Blocked { id, what: Blocked::Ad } => self.ad_stopped(id),
@@ -4087,7 +4097,12 @@ impl SonariApp {
                 Note::ExtensionAdded { id, folder } => self.extension_added(&id, &folder),
                 Note::ExtensionFailed => self.extension_refused(),
                 Note::Copied => self.article_kept(),
-                Note::ContextMenu { request, tab, items, target } => self.open_page_menu(window, request, tab, &items, &target),
+                Note::ContextMenu { request, tab, items, target } => self.page_menu_asked(window, request, tab, items, target),
+                Note::Media { ask, found, last, .. } => self.media_said(window, ask, found, last),
+                Note::MediaDone { id, act, done, picture } => self.media_done(id, act, done, &picture),
+                Note::MediaBack { id } => self.media_back(id),
+                // Chosen in the menu: it is not asked about when it comes.
+                Note::MediaKept { id, url } => self.saving = Some((id, url)),
                 Note::Picture { source, want, picture, .. } => self.picture_read(window, &source, want, picture),
                 Note::OpenApp { id, uri, origin } => self.open_app_asked(window, id, uri, origin),
                 Note::Beside { url, front } => self.open_beside(window, &url, front),
@@ -4599,9 +4614,8 @@ impl SonariApp {
         // again when it is looked at, as Chrome's Memory Saver does.
         for id in resting {
             if self.may_go(id, now, most) {
-                self.web.close(id);
                 self.rest.forget(id);
-                self.asleep.insert(id);
+                self.lay_to_sleep(id);
             }
         }
     }
@@ -5582,6 +5596,7 @@ fn open_window(
         copies_shown: HashMap::new(),
         articles_due: true,
         page_menu: None,
+        asked_media: media_menu::Asked::default(),
         select_menu: None,
         page_pointer: (0.0, 0.0),
         sheets: VecDeque::new(),

@@ -146,7 +146,7 @@ fn chromium_page(line: &mut Reader<'_>) -> Option<OpenTab> {
     let count = line.int()?;
     let url = String::from_utf8_lossy(line.padded(count, 1)?).into_owned();
     let title = line.int().and_then(|count| line.padded(count, 2)).unwrap_or_default();
-    let title: Vec<u16> = title.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let title: Vec<u16> = title.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     Some(OpenTab { url, title: String::from_utf16_lossy(&title) })
 }
 

@@ -85,6 +85,19 @@ pub(super) fn bytes_of(stream: &IStream) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Puts the picture of a PNG on the clipboard, without holding the window while it is made ready.
+pub(super) fn copy_away(png: Vec<u8>) {
+    let _ = std::thread::Builder::new().name("sonari-copy".into()).spawn(move || {
+        // SAFETY: Paired with the `CoUninitialize` below, on this thread.
+        let ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        crate::app_kit::clipboard::set_picture(&png);
+        if ready {
+            // SAFETY: As above.
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
 /// [`decode_bytes`] on a thread of its own, which has no COM yet.
 pub(crate) fn decode_away(bytes: &[u8], most: u32) -> Option<IconBitmap> {
     // SAFETY: Paired with the `CoUninitialize` below, after all made in between is gone.

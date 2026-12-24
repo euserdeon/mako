@@ -36,6 +36,11 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - *Open pages in tabs instead of windows:* what a page opens goes in a tab, or in a window of its own as big as the page asked. `Shift`-click on a link opens a window, and `Ctrl+Shift`-click turns round whether the new tab comes to the front.
   - *Show Home button* puts it in the toolbar, after Back and Forward. The middle button opens the homepage in a new tab.
   - *Show Start Page*, in Search: a click on the address lists Favorites and what is visited the most, before anything is typed.
+- **Sonari's menus work the films and sounds of a page:** a right click on one plays and stops it, mutes it, moves it ten seconds, changes its speed and its subtitles, repeats it, fills the screen, copies or saves the picture it shows, and opens it in a tab of its own.
+  - *Picture in Picture:* the film goes to a small window over everything and stays there when its tab goes to the back or Sonari is minimized. The arrow in that window brings the tab back, and Memory Saver leaves it awake.
+  - A film with the site's own controls over it (YouTube), or in a frame of another site, is found too. The page's menu then starts with *Picture in Picture* and *Video*.
+  - The menu of a tab, of the speaker beside it and of the address field have both as well, for the film the page is most about.
+  - What a site does not allow, or a protected film cannot give, is greyed.
 - **An emoji picker:** `Win+.`, *Edit → Emoji & Symbols* or Spotlight. It opens under the pointer, and types what is picked in the app in front.
   - It looks and works as macOS' own, whose sizes, colours and times were measured: a card of glass with its arrow on the pointer, six emojis to a row, the groups along the bottom, and macOS' order.
   - Every emoji of Unicode 18 that the PC can show, by group, by name in Mako's six languages, or among the last thirty used. Hold one down, or right-click it, for its skin tones; the one chosen is kept for that emoji.
