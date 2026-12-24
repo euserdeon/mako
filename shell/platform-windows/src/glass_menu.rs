@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -53,6 +53,7 @@ use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::logs::{self, Log};
+use crate::menu_scroll::{End, MenuScroll};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::ui_text::{self, Align, TextStyle};
@@ -527,8 +528,17 @@ struct GlassMenuRuntime {
     pill_radius: f32,
     scale: f32,
     rows: Vec<MenuRowLayout>,
+    /// Where the first row begins, with nothing scrolled.
+    rows_top: f32,
+    scroll: MenuScroll,
+    /// Where the pointer is on this menu, on the screen, if that is what chooses its rows.
+    pointer: Option<(i32, i32)>,
+    /// The arrow the pointer rests on.
+    held_arrow: Option<End>,
     check_mask: RenderedLabel,
     submenu_mask: RenderedLabel,
+    /// The arrows at the ends of a menu that scrolls: up and down.
+    arrow_masks: [RenderedLabel; 2],
     hovered_row: Option<usize>,
     pressed_row: Option<usize>,
     /// True once the popup itself has received a `WM_LBUTTONDOWN` inside its capsule, so a
@@ -577,9 +587,12 @@ struct GlassMenuRuntime {
     base_glass: Vec<u32>,
     presenter: MenuPresenter,
     selected_id: Option<u32>,
-    /// Cascading hover-to-open submenu state (parent retains capture & focus).
+    /// Ready when its swap chain takes another frame.
+    waitable: Option<HANDLE>,
+    /// It has been waited for, and the frame is still to be drawn.
+    frame_slot: bool,
+    /// Cascading hover-to-open submenu state (the first menu retains capture & focus).
     active_submenu: Option<Box<GlassMenuRuntime>>,
-    submenu_waitable: Option<HANDLE>,
     submenu_owner_row: Option<usize>,
     submenu_kb_focus: bool,
     pending_submenu_open: Option<(usize, Instant)>,
@@ -599,6 +612,21 @@ const GLASS_READY_WITHIN: Duration = Duration::from_millis(250);
 pub(crate) const FIRST_BACKDROP: Duration = Duration::from_millis(250);
 const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
+
+/// What a menu opens its submenus with, however deep they are.
+struct Cascade<'a> {
+    monitor_rect: ScreenRect,
+    dpi_scale: f32,
+    dcomp_ctx: Option<&'a DCompContext>,
+    frame_period_us: u32,
+}
+
+/// What a button let go over the menus did.
+enum Release {
+    Chose(u32),
+    Inside,
+    Outside,
+}
 
 impl GlassMenuRuntime {
     fn update_theme(&mut self, theme: &DockTheme) {
@@ -670,6 +698,7 @@ impl GlassMenuRuntime {
     }
 
     fn begin_close_child(&mut self) {
+        self.close_submenu();
         if self.closing {
             return;
         }
@@ -739,62 +768,485 @@ impl GlassMenuRuntime {
     }
 
     fn destroy_child_submenu_now(&mut self) {
-        if let Some(child) = self.active_submenu.take() {
+        if let Some(mut child) = self.active_submenu.take() {
             let child_hwnd = child.hwnd;
             // SAFETY: Hide & drop child DComp/shader resources BEFORE destroying its HWND so
             // shared CaptureSource slot 1 is cleanly released.
             unsafe {
                 let _ = ShowWindow(child_hwnd, SW_HIDE);
             }
+            child.destroy_child_submenu_now();
             drop(child);
             unsafe {
                 let _ = DestroyWindow(child_hwnd);
             }
         }
-        self.submenu_waitable = None;
         self.submenu_owner_row = None;
         self.submenu_kb_focus = false;
         self.pending_submenu_close_at = None;
     }
 
     fn next_submenu_timer_deadline(&self) -> Option<Instant> {
-        match (self.pending_submenu_open, self.pending_submenu_close_at) {
-            (Some((_, a)), Some(b)) => Some(a.min(b)),
-            (Some((_, a)), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let own = self.pending_submenu_open.map(|(_, at)| at);
+        let deeper = self.active_submenu.as_ref().and_then(|child| child.next_submenu_timer_deadline());
+        [own, self.pending_submenu_close_at, deeper].into_iter().flatten().min()
+    }
+
+    fn open_child(&self) -> Option<&Self> {
+        self.active_submenu.as_deref().filter(|child| !child.closing)
+    }
+
+    fn open_child_mut(&mut self) -> Option<&mut Self> {
+        self.active_submenu.as_deref_mut().filter(|child| !child.closing)
+    }
+
+    fn close_submenu(&mut self) {
+        self.pending_submenu_open = None;
+        self.pending_submenu_close_at = None;
+        self.submenu_kb_focus = false;
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.begin_close_child();
         }
+    }
+
+    /// Opens and closes the submenus whose time has come, at every depth.
+    fn sync_submenus(&mut self, with: &Cascade<'_>) {
+        let now = Instant::now();
+        if self.active_submenu.as_ref().is_some_and(|child| child.done.load(Ordering::Acquire)) {
+            self.destroy_child_submenu_now();
+        }
+        if !self.closing {
+            if self.pending_submenu_close_at.is_some_and(|at| now >= at) {
+                self.pending_submenu_close_at = None;
+                if let Some(child) = self.active_submenu.as_mut() {
+                    child.begin_close_child();
+                }
+            }
+            if let Some((row, at)) = self.pending_submenu_open
+                && now >= at
+            {
+                self.pending_submenu_open = None;
+                self.open_submenu(row, with);
+            }
+        }
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.sync_submenus(with);
+        }
+    }
+
+    fn open_submenu(&mut self, row: usize, with: &Cascade<'_>) {
+        if self.submenu_owner_row == Some(row) && self.open_child().is_some() {
+            return;
+        }
+        let Some(GlassMenuEntry::Submenu { items, .. }) = self.rows.get(row).map(|row| &row.entry) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let items = items.clone();
+        let placement = MenuPlacementMode::Submenu {
+            parent_capsule: self.capsule_screen_rect(),
+            row_screen_y: self.window_rect.y + (self.rows[row].y as f32 - self.scroll.offset()).round() as i32,
+        };
+        // The submenu that goes takes the keyboard with it, and this one was opened by a key.
+        let by_keys = self.submenu_kb_focus;
+        self.destroy_child_submenu_now();
+        self.submenu_kb_focus = by_keys;
+
+        let shared_capture = self.shader_capture_source();
+        let Some((mut child, _)) = build_menu_runtime(
+            placement,
+            with.monitor_rect,
+            &self.theme,
+            with.dpi_scale,
+            &items,
+            with.dcomp_ctx,
+            shared_capture.as_ref(),
+            false,
+            self.dock_material,
+            true,
+            with.frame_period_us,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            return;
+        };
+        if by_keys {
+            child.move_selection(1);
+        }
+        // SAFETY: Shows cascading submenu without stealing focus or capture from the first menu!
+        unsafe {
+            let _ = ShowWindow(child.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                child.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        child.last_tick = Instant::now();
+        self.active_submenu = Some(child);
+        self.submenu_owner_row = Some(row);
+    }
+
+    /// The first of its submenus that moves.
+    fn moving_submenu(&mut self) -> Option<&mut Self> {
+        let child = self.active_submenu.as_deref_mut()?;
+        if child.animating { Some(child) } else { child.moving_submenu() }
+    }
+
+    fn submenus_move(&self) -> bool {
+        self.active_submenu.as_ref().is_some_and(|child| child.animating || child.submenus_move())
+    }
+
+    /// Whether its swap chain takes a frame now, without waiting for it.
+    fn takes_frame(&mut self) -> bool {
+        // SAFETY: `waitable` belongs to this menu's own swap chain, which is alive.
+        let ready = |wh| unsafe { WaitForSingleObject(wh, 0) } == WAIT_OBJECT_0;
+        let takes = self.frame_slot || self.waitable.is_none_or(ready);
+        self.frame_slot = false;
+        takes
+    }
+
+    /// Draws a frame of each submenu that moves and can take one. Whether any goes on.
+    fn present_submenus(&mut self) -> bool {
+        let Some(child) = self.active_submenu.as_mut() else {
+            return false;
+        };
+        let goes_on = child.animating && (!child.takes_frame() || child.step_and_present(None, false));
+        child.present_submenus() || goes_on
+    }
+
+    /// What is behind the menus that are at rest changed.
+    fn refresh_backdrops(&mut self) {
+        if !self.animating {
+            self.refresh_backdrop();
+        }
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.refresh_backdrops();
+        }
+    }
+
+    fn submenu_of(&mut self, hwnd: HWND) -> Option<&mut Self> {
+        let child = self.active_submenu.as_deref_mut()?;
+        if child.hwnd == hwnd { Some(child) } else { child.submenu_of(hwnd) }
+    }
+
+    /// `at` of the screen, in its own window.
+    fn local(&self, at: (i32, i32)) -> (i32, i32) {
+        (at.0 - self.window_rect.x, at.1 - self.window_rect.y)
+    }
+
+    fn is_over_rows(&self, lx: i32) -> bool {
+        let pad_x = self.inset.round() as i32;
+        let left = self.capsule_x.round() as i32 + pad_x;
+        let right = (self.capsule_x + self.capsule_w).round() as i32 - pad_x;
+        lx >= left && lx < right
+    }
+
+    /// The row at a point of its window, whatever it is, among those that show.
+    fn row_at(&self, lx: i32, ly: i32) -> Option<usize> {
+        let ly = ly as f32;
+        if !self.is_over_rows(lx) || self.scroll.arrow_under(ly - self.rows_top).is_some() {
+            return None;
+        }
+        let y = ly + self.scroll.offset();
+        self.rows.iter().position(|row| {
+            let (top, height) = (row.y as f32, row.height as f32);
+            y >= top && y < top + height && self.scroll.can_be_chosen(top - self.rows_top, height)
+        })
     }
 
     fn hit_row(&self, lx: i32, ly: i32) -> Option<usize> {
-        let pad_x = self.inset.round() as i32;
-        let left = self.capsule_x.round() as i32 + pad_x;
-        let right = (self.capsule_x + self.capsule_w).round() as i32 - pad_x;
-        if lx < left || lx >= right {
-            return None;
-        }
-        for (idx, row) in self.rows.iter().enumerate() {
-            if row.entry.is_interactive() && ly >= row.y && ly < row.y + row.height {
-                return Some(idx);
-            }
-        }
-        None
+        self.row_at(lx, ly).filter(|&row| self.rows[row].entry.is_interactive())
     }
 
     fn is_over_separator(&self, lx: i32, ly: i32) -> bool {
-        let pad_x = self.inset.round() as i32;
-        let left = self.capsule_x.round() as i32 + pad_x;
-        let right = (self.capsule_x + self.capsule_w).round() as i32 - pad_x;
-        if lx < left || lx >= right {
+        self.row_at(lx, ly).is_some_and(|row| {
+            matches!(self.rows[row].entry, GlassMenuEntry::Separator | GlassMenuEntry::Section { .. })
+        })
+    }
+
+    /// The arrow the pointer is on.
+    fn arrow_under_pointer(&self) -> Option<End> {
+        let (lx, ly) = self.local(self.pointer?);
+        self.is_over_rows(lx).then(|| self.scroll.arrow_under(ly as f32 - self.rows_top)).flatten()
+    }
+
+    /// Each row from its top to its bottom, as the scroll counts them.
+    fn row_spans(&self) -> Vec<(f32, f32)> {
+        let from = self.rows_top;
+        self.rows.iter().map(|row| (row.y as f32 - from, (row.y + row.height) as f32 - from)).collect()
+    }
+
+    /// Scrolls on by `dt`. Whether it is still on its way.
+    fn step_scroll(&mut self, dt: f32) -> bool {
+        if !self.scroll.scrolls() {
             return false;
         }
-        self.rows.iter().any(|row| {
-            matches!(
-                row.entry,
-                GlassMenuEntry::Separator | GlassMenuEntry::Section { .. }
-            ) && ly >= row.y
-                && ly < row.y + row.height
-        })
+        let held = self.arrow_under_pointer();
+        if let Some(left) = self.held_arrow
+            && held != Some(left)
+        {
+            let rows = self.row_spans();
+            self.scroll.let_go(left, rows.into_iter());
+        }
+        self.held_arrow = held;
+        let was = self.scroll.offset();
+        let mut moving = self.scroll.step(dt, held);
+        if self.scroll.offset() != was {
+            self.overlay_dirty = true;
+            // Another row comes under a pointer that stays where it is.
+            if let Some((lx, ly)) = self.pointer.map(|at| self.local(at))
+                && self.open_child().is_none()
+                && !self.is_over_separator(lx, ly)
+            {
+                let row = self.hit_row(lx, ly);
+                moving |= row != self.hovered_row;
+                self.set_hovered_row(row);
+            }
+        }
+        moving
+    }
+
+    /// Whether `at` is on it, on one of its submenus, or on the way from one to the other.
+    fn holds(&self, at: (i32, i32)) -> bool {
+        let (lx, ly) = self.local(at);
+        self.is_inside_capsule(lx, ly)
+            || self.is_in_submenu_bridge(at.0, at.1)
+            || self.open_child().is_some_and(|child| child.holds(at))
+    }
+
+    /// The pointer went to another menu.
+    fn pointer_left(&mut self) {
+        self.pointer = None;
+        self.set_hovered_row(None);
+        self.pending_submenu_open = None;
+        if self.open_child().is_some() && self.pending_submenu_close_at.is_none() {
+            self.pending_submenu_close_at = Some(Instant::now() + SUBMENU_GRACE_CLOSE_DELAY);
+        }
+    }
+
+    /// The pointer is at `at` of the screen.
+    fn point_at(&mut self, at: (i32, i32)) {
+        // 1. Route hover into an open cascading submenu first while keeping parent owner lit.
+        let owner = self.submenu_owner_row;
+        if let Some(child) = self.open_child_mut() {
+            if child.holds(at) {
+                child.point_at(at);
+                self.pointer = None;
+                self.pending_submenu_close_at = None;
+                self.pending_submenu_open = None;
+                self.submenu_kb_focus = false;
+                if owner.is_some() {
+                    self.set_hovered_row(owner);
+                }
+                return;
+            }
+            child.pointer_left();
+        }
+
+        // 2. Keep submenu open while cursor crosses the narrow gap between parent and child.
+        if self.is_in_submenu_bridge(at.0, at.1) {
+            self.pending_submenu_close_at = None;
+            return;
+        }
+
+        self.pointer = Some(at);
+        if self.arrow_under_pointer().is_some() {
+            self.animating = true;
+        }
+        let (lx, ly) = self.local(at);
+        let hit = self.hit_row(lx, ly);
+        if hit.is_none() && self.is_over_separator(lx, ly) {
+            return;
+        }
+        self.set_hovered_row(hit);
+        let has_open_child = self.open_child().is_some();
+        if let Some(row) = hit
+            && self.leads_on(row)
+        {
+            if has_open_child && self.submenu_owner_row == Some(row) {
+                self.pending_submenu_close_at = None;
+                self.pending_submenu_open = None;
+            } else if self.pending_submenu_open.is_none_or(|(pending, _)| pending != row) {
+                self.pending_submenu_open = Some((row, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
+                self.submenu_kb_focus = false;
+            }
+        } else {
+            self.pending_submenu_open = None;
+            if has_open_child && self.pending_submenu_close_at.is_none() {
+                self.pending_submenu_close_at = Some(Instant::now() + SUBMENU_GRACE_CLOSE_DELAY);
+            }
+        }
+    }
+
+    /// Whether `row` has a submenu to open.
+    fn leads_on(&self, row: usize) -> bool {
+        let entry = &self.rows[row].entry;
+        matches!(entry, GlassMenuEntry::Submenu { .. }) && entry.is_interactive()
+    }
+
+    /// The button went down at `at`. Whether that is on the menus.
+    fn press_at(&mut self, at: (i32, i32)) -> bool {
+        if self.open_child_mut().is_some_and(|child| child.press_at(at)) {
+            self.saw_lbutton_down = true;
+            return true;
+        }
+        let (lx, ly) = self.local(at);
+        if !self.is_inside_capsule(lx, ly) {
+            return false;
+        }
+        self.saw_lbutton_down = true;
+        self.pressed_row = self.hit_row(lx, ly);
+        if let Some(row) = self.pressed_row
+            && self.leads_on(row)
+        {
+            self.pending_submenu_close_at = None;
+            self.pending_submenu_open = Some((row, Instant::now()));
+        }
+        true
+    }
+
+    fn release_at(&mut self, at: (i32, i32)) -> Release {
+        if let Some(child) = self.open_child_mut() {
+            let done = child.release_at(at);
+            if !matches!(done, Release::Outside) {
+                self.pressed_row = None;
+                return done;
+            }
+        }
+        let (lx, ly) = self.local(at);
+        let pressed = self.pressed_row.take();
+        let Some(row) = self.hit_row(lx, ly) else {
+            let inside = self.is_inside_capsule(lx, ly);
+            return if inside { Release::Inside } else { Release::Outside };
+        };
+        if should_activate_on_lbutton_up(self.saw_lbutton_down, pressed, self.hovered_row, row) {
+            if let GlassMenuEntry::Item { id, .. } = self.rows[row].entry {
+                return Release::Chose(id);
+            }
+            self.pending_submenu_close_at = None;
+            self.pending_submenu_open = Some((row, Instant::now()));
+        }
+        Release::Inside
+    }
+
+    /// `notches` of the wheel over whichever menu is at `at`.
+    fn wheel_at(&mut self, at: (i32, i32), notches: f32) {
+        if let Some(child) = self.open_child_mut()
+            && child.holds(at)
+        {
+            return child.wheel_at(at, notches);
+        }
+        let (lx, ly) = self.local(at);
+        let rows = self.row_spans();
+        if self.is_inside_capsule(lx, ly) && self.scroll.wheel(notches, rows.into_iter()) {
+            // A submenu hangs from its row, which goes.
+            self.close_submenu();
+            self.pointer = Some(at);
+            self.animating = true;
+        }
+    }
+
+    /// The menu the keys go to: the last open one they or the pointer are in.
+    fn key_target(&mut self) -> &mut Self {
+        let deeper = self
+            .open_child()
+            .is_some_and(|child| self.submenu_kb_focus || child.hovered_row.is_some());
+        if !deeper {
+            return self;
+        }
+        self.active_submenu.as_deref_mut().expect("it is open").key_target()
+    }
+
+    /// Closes the last submenu that is open, or, `by_keys`, the last that the keys are in.
+    fn close_last_submenu(&mut self, by_keys: bool) -> bool {
+        if by_keys && !self.submenu_kb_focus {
+            return false;
+        }
+        let Some(child) = self.open_child_mut() else {
+            return false;
+        };
+        if !child.close_last_submenu(by_keys) {
+            self.close_submenu();
+        }
+        true
+    }
+
+    /// Opens the submenu of the row that is chosen, for the keys to go on in. Whether it has one.
+    fn go_into_submenu(&mut self) -> bool {
+        let Some(row) = self.hovered_row.filter(|&row| self.leads_on(row)) else {
+            return false;
+        };
+        self.submenu_kb_focus = true;
+        self.pending_submenu_close_at = None;
+        if self.submenu_owner_row == Some(row)
+            && let Some(child) = self.open_child_mut()
+        {
+            if child.hovered_row.is_none() {
+                child.move_selection(1);
+            }
+        } else {
+            self.pending_submenu_open = Some((row, Instant::now()));
+        }
+        true
+    }
+
+    /// A key went down with the menus open.
+    fn on_key(&mut self, vk: u16) {
+        if vk == VK_ESCAPE.0 {
+            if !self.close_last_submenu(true) {
+                self.begin_close();
+            }
+        } else if vk == VK_LEFT.0 {
+            if !self.close_last_submenu(false) {
+                self.navigate(-1);
+            }
+        } else if vk == VK_RIGHT.0 {
+            if !self.key_target().go_into_submenu() {
+                self.navigate(1);
+            }
+        } else if vk == VK_DOWN.0 {
+            self.key_target().move_selection(1);
+        } else if vk == VK_UP.0 {
+            self.key_target().move_selection(-1);
+        } else if vk == VK_HOME.0 || vk == VK_END.0 {
+            self.key_target().select_edge(vk == VK_HOME.0);
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            let target = self.key_target();
+            if target.go_into_submenu() {
+                return;
+            }
+            let chosen = target.hovered_row.map(|row| &target.rows[row].entry);
+            if let Some(&GlassMenuEntry::Item { id, enabled: true, .. }) = chosen {
+                self.selected_id = Some(id);
+                self.begin_close();
+            }
+        }
+    }
+
+    /// To the menu beside it on the bar.
+    fn navigate(&mut self, by: i32) {
+        if !self.scrub_targets.is_empty() {
+            self.nav_horizontal = Some(by);
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
+    /// Goes to the item of the bar at `at`, if there is one and it is another. Whether there is.
+    fn scrubs_to(&mut self, at: (i32, i32)) -> bool {
+        let Some(target) = self.scrub_targets.iter().find(|target| target.screen_rect.contains(at.0, at.1)) else {
+            return false;
+        };
+        if self.scrub_current != Some(target.item_id) {
+            self.scrub_switch = Some(target.item_id);
+            self.done.store(true, Ordering::Release);
+        }
+        true
     }
 
     fn is_inside_capsule(&self, lx: i32, ly: i32) -> bool {
@@ -830,25 +1282,42 @@ impl GlassMenuRuntime {
             self.hovered_row,
             delta,
         );
-        if let Some(idx) = next {
-            self.set_hovered_row(Some(idx));
-        }
+        self.select_by_key(next);
     }
 
     fn select_edge(&mut self, first: bool) {
-        if let Some(idx) = edge_interactive_row(self.rows.iter().map(|r| &r.entry), first) {
-            self.set_hovered_row(Some(idx));
-        }
+        self.select_by_key(edge_interactive_row(self.rows.iter().map(|r| &r.entry), first));
     }
 
-    fn type_ahead(&mut self, ch: char) -> bool {
-        if let Some(idx) =
-            type_ahead_row(self.rows.iter().map(|r| &r.entry), self.hovered_row, ch)
-        {
-            self.set_hovered_row(Some(idx));
-            true
-        } else {
-            false
+    fn type_ahead(&mut self, ch: char) {
+        let next = type_ahead_row(self.rows.iter().map(|r| &r.entry), self.hovered_row, ch);
+        self.select_by_key(next);
+    }
+
+    /// Chooses `row`, brings it into view and closes the submenu of another.
+    fn select_by_key(&mut self, row: Option<usize>) {
+        let Some(row) = row else {
+            return;
+        };
+        self.pointer = None;
+        self.set_hovered_row(Some(row));
+        if self.scroll.scrolls() {
+            let spans = self.row_spans();
+            let (mut top, mut bottom) = spans[row];
+            // What is before the first and after the last that can be chosen shows with them.
+            let chosen = |rows: &[MenuRowLayout]| rows.iter().any(|row| row.entry.is_interactive());
+            if !chosen(&self.rows[..row]) && bottom < self.capsule_h * 0.5 {
+                top = 0.0;
+            }
+            let end = spans[spans.len() - 1].1;
+            if !chosen(&self.rows[row + 1..]) && end - top < self.capsule_h * 0.5 {
+                bottom = end;
+            }
+            self.scroll.reveal(top, bottom - top);
+            self.animating = true;
+        }
+        if self.open_child().is_some() && self.submenu_owner_row != Some(row) {
+            self.close_submenu();
         }
     }
 
@@ -915,6 +1384,7 @@ impl GlassMenuRuntime {
                 self.overlay_dirty = true;
             }
             moving |= hover_moving;
+            moving |= self.step_scroll(dt);
         }
 
         let t_render = Instant::now();
@@ -1087,6 +1557,13 @@ impl GlassMenuRuntime {
             return false;
         }
 
+        let offset = self.scroll.offset();
+        // The selection goes with its row where that scrolls out of sight.
+        let selection_shows = {
+            let height = MENU_ITEM_HEIGHT_DIPS * self.scale;
+            self.scroll.clarity(self.hover_y.value - self.rows_top - height * 0.5, height)
+        };
+
         // GPU fast path for closing OR steady-geometry fade-in when foreground is already uploaded:
         // `menu_glass.hlsl` fades `top *= coverage * open_alpha` in lockstep — zero CPU pixel work
         // and zero 258 KB `UpdateSubresource` uploads!
@@ -1096,11 +1573,12 @@ impl GlassMenuRuntime {
         if gpu_fade_only {
             let hover_shape = [
                 cur_cx,
-                self.hover_y.value,
+                self.hover_y.value - offset,
                 (cur_w - self.inset * 2.0).max(8.0) * 0.5,
                 self.pill_radius,
             ];
-            let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * fade_alpha;
+            let hover_amount =
+                self.hover_alpha.value.clamp(0.0, 1.0) * fade_alpha * selection_shows;
             if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
                 let material = MenuMaterial::new(
                     main_drop,
@@ -1192,8 +1670,9 @@ impl GlassMenuRuntime {
                 mapped + (1.0 - alpha) * (7.0 + 6.0 * fraction) * self.scale,
             )
         };
-        let (hover_reveal, hover_y) = row_position(self.hover_y.value);
-        let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
+        let (hover_reveal, hover_y) = row_position(self.hover_y.value - offset);
+        let hover_amount =
+            self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal * selection_shows;
         let hover_half_h = self.pill_radius;
         let hover_radius = hover_half_h.min(pill_w * 0.5);
         let hover_shape = [cur_cx, hover_y, pill_w * 0.5, hover_half_h];
@@ -1203,7 +1682,7 @@ impl GlassMenuRuntime {
             || self
                 .rows
                 .iter()
-                .any(|row| row_position(row.y as f32 + row.height as f32 * 0.5).0 > 0.02);
+                .any(|row| row_position(row.y as f32 + row.height as f32 * 0.5 - offset).0 > 0.02);
 
         let mut upload_overlay = true;
         if has_shader {
@@ -1263,7 +1742,9 @@ impl GlassMenuRuntime {
         if any_row_visible {
             for row in &self.rows {
                 let half_h = row.height as f32 * 0.5;
-                let (row_alpha, middle) = row_position(row.y as f32 + half_h);
+                let (row_alpha, middle) = row_position(row.y as f32 + half_h - offset);
+                let row_alpha = row_alpha
+                    * self.scroll.clarity(row.y as f32 - self.rows_top, row.height as f32);
                 let live_y_f = middle - half_h;
                 if row_alpha <= 0.02 {
                     continue;
@@ -1417,14 +1898,20 @@ impl GlassMenuRuntime {
                             );
                         }
                     }
-                    GlassMenuEntry::Submenu { .. } => {
-                        let white_t = row_hover_blend(
+                    GlassMenuEntry::Submenu { items, .. } => {
+                        // One with nothing in it is as grey as a command that cannot be used.
+                        let row_alpha = if items.is_empty() { row_alpha * 0.40 } else { row_alpha };
+                        let white_t = if items.is_empty() {
+                            0.0
+                        } else {
+                            row_hover_blend(
                             live_y_f,
                             row.height as f32,
                             hover_y,
                             hover_half_h,
                             hover_amount,
-                        );
+                        )
+                        };
                         let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
                         let live_chevron_cx = cur_cx + (chevron_x_final - cx) * x_spread;
 
@@ -1484,6 +1971,24 @@ impl GlassMenuRuntime {
                             clip_to_glass,
                         );
                     }
+                }
+            }
+            for (end, mask) in [End::Top, End::Bottom].into_iter().zip(&self.arrow_masks) {
+                let (strength, middle) = self.scroll.mark(end);
+                let (alpha, y) = row_position(self.rows_top + middle);
+                if self.scroll.scrolls() && strength * alpha > 0.02 {
+                    let half = [mask.width as f32 * 0.5, mask.height as f32 * 0.5];
+                    blit_text_mask(
+                        dst,
+                        w,
+                        h,
+                        mask,
+                        (cur_cx - half[0]).round().max(0.0) as usize,
+                        (y - half[1]).round().max(0.0) as usize,
+                        self.palette.text,
+                        0.75 * strength * alpha,
+                        clip_to_glass,
+                    );
                 }
             }
         }
@@ -1662,6 +2167,27 @@ enum MenuPlacementMode {
     },
 }
 
+/// How tall a menu can be where it opens: beside the point it hangs from, that is, without going
+/// over it.
+fn menu_room(mode: &MenuPlacementMode, monitor_rect: ScreenRect, margin: i32, gap: i32) -> i32 {
+    let all = monitor_rect.height - margin * 2;
+    match *mode {
+        MenuPlacementMode::Anchor {
+            anchor: (_, y),
+            placement:
+                AnchorPlacement::Above
+                | AnchorPlacement::Below
+                | AnchorPlacement::BelowLeft
+                | AnchorPlacement::BelowRight,
+        } => {
+            let below = monitor_rect.bottom() - margin - y - gap;
+            let above = y - gap - margin - monitor_rect.y;
+            below.max(above).min(all)
+        }
+        _ => all,
+    }
+}
+
 /// Computes top-left screen coordinates `(x, y)` for a cascading submenu beside `parent_capsule`,
 /// vertically aligned so row 0 lines up with `row_screen_y`, flipping to the left side of the
 /// parent menu when near the monitor's right edge without overlapping the parent.
@@ -1838,10 +2364,6 @@ fn build_menu_runtime(
     };
     let capsule_w = (columns.left_col_w + max_label_w + shortcut_gap + columns.right_col_w)
         .max(min_capsule_w);
-    let capsule_h = (cur_y - shadow_pad) + inset;
-    let win_w = capsule_w + shadow_pad * 2;
-    let win_h = capsule_h + shadow_pad * 2;
-
     let margin = (8.0 * scale).round() as i32;
     // The droplet rises out of an anchor below the menu (the Dock). A menu hanging below its
     // anchor (the top bar) fades in instead.
@@ -1855,17 +2377,20 @@ fn build_menu_runtime(
                 ..
             }
         );
+    let gap = match &placement_mode {
+        MenuPlacementMode::Anchor { placement: AnchorPlacement::Above, .. } if liquid_droplet => 14.0,
+        MenuPlacementMode::Anchor { placement: AnchorPlacement::Cursor, .. } => 2.0,
+        _ => 4.0,
+    };
+    let gap = (gap * scale).round() as i32;
+    let content_h = cur_y - shadow_pad - inset;
+    let view_h = content_h.min(menu_room(&placement_mode, monitor_rect, margin, gap) - inset * 2);
+    let scroll = MenuScroll::new(view_h as f32, content_h as f32, item_h as f32);
+    let capsule_h = view_h + inset * 2;
+    let win_w = capsule_w + shadow_pad * 2;
+    let win_h = capsule_h + shadow_pad * 2;
     let (cap_x, cap_y, anchor_x, dock_gap) = match placement_mode {
         MenuPlacementMode::Anchor { anchor, placement } => {
-            let gap = match placement {
-                AnchorPlacement::Above if liquid_droplet => (14.0 * scale).round() as i32,
-                AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
-                AnchorPlacement::BelowLeft | AnchorPlacement::BelowRight => {
-                    (4.0 * scale).round() as i32
-                }
-                AnchorPlacement::Left | AnchorPlacement::Right => (4.0 * scale).round() as i32,
-                AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
-            };
             let (cx, cy, _) = compute_menu_origin(
                 anchor,
                 (capsule_w, capsule_h),
@@ -1880,7 +2405,6 @@ fn build_menu_runtime(
             parent_capsule,
             row_screen_y,
         } => {
-            let gap = (4.0 * scale).round() as i32;
             let (cx, cy) = compute_submenu_origin(
                 parent_capsule,
                 row_screen_y,
@@ -2080,7 +2604,12 @@ fn build_menu_runtime(
         pill_radius,
         scale,
         rows: layouts,
+        rows_top: (shadow_pad + inset) as f32,
+        scroll,
+        pointer: None,
+        held_arrow: None,
         check_mask,
+        arrow_masks: turned_up_and_down(&submenu_mask),
         submenu_mask,
         hovered_row: None,
         pressed_row: None,
@@ -2129,8 +2658,9 @@ fn build_menu_runtime(
         base_glass: Vec::new(),
         presenter,
         selected_id: None,
+        waitable: dcomp_waitable,
+        frame_slot: false,
         active_submenu: None,
-        submenu_waitable: None,
         submenu_owner_row: None,
         submenu_kb_focus: false,
         pending_submenu_open: None,
@@ -2346,90 +2876,9 @@ fn show_glass_menu_impl(
         now + frame_period
     };
 
-    let sync_submenu_lifecycle = |rt: &mut GlassMenuRuntime| {
-        let now = Instant::now();
-        if let Some(ref child) = rt.active_submenu
-            && child.done.load(Ordering::Acquire)
-        {
-            rt.destroy_child_submenu_now();
-        }
-        if !rt.closing
-            && let Some(close_at) = rt.pending_submenu_close_at
-            && now >= close_at
-        {
-            rt.pending_submenu_close_at = None;
-            if let Some(child) = rt.active_submenu.as_mut() {
-                child.begin_close_child();
-            }
-        }
-        if !rt.closing
-            && let Some((row_idx, open_at)) = rt.pending_submenu_open
-            && now >= open_at
-        {
-            rt.pending_submenu_open = None;
-            if rt.submenu_owner_row == Some(row_idx)
-                && rt.active_submenu.as_ref().is_some_and(|c| !c.closing)
-            {
-                return;
-            }
-            let sub_items = match rt.rows.get(row_idx).map(|r| &r.entry) {
-                Some(GlassMenuEntry::Submenu { items, .. }) if !items.is_empty() => items.clone(),
-                _ => return,
-            };
-            let row_screen_y = rt.window_rect.y + rt.rows[row_idx].y;
-            let parent_capsule = rt.capsule_screen_rect();
-            // The submenu that goes takes the keyboard with it, and this one was opened by a key.
-            let by_keys = rt.submenu_kb_focus;
-            rt.destroy_child_submenu_now();
-            rt.submenu_kb_focus = by_keys;
-
-            let shared_capture = rt.shader_capture_source();
-            let child_done = Arc::new(AtomicBool::new(false));
-            if let Some((mut child, child_wh)) = build_menu_runtime(
-                MenuPlacementMode::Submenu {
-                    parent_capsule,
-                    row_screen_y,
-                },
-                monitor_rect,
-                &rt.theme,
-                dpi_scale,
-                &sub_items,
-                dcomp_ctx,
-                shared_capture.as_ref(),
-                false,
-                rt.dock_material,
-                true,
-                frame_period_us,
-                child_done,
-            ) {
-                let child_hwnd = child.hwnd;
-                if rt.submenu_kb_focus {
-                    child.move_selection(1);
-                }
-                // SAFETY: Shows cascading submenu without stealing focus or capture from parent!
-                unsafe {
-                    let _ = ShowWindow(child_hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
-                        child_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-                child.last_tick = Instant::now();
-                rt.active_submenu = Some(child);
-                rt.submenu_waitable = child_wh;
-                rt.submenu_owner_row = Some(row_idx);
-            }
-        }
-    };
+    let cascade = Cascade { monitor_rect, dpi_scale, dcomp_ctx, frame_period_us };
 
     let mut frame_slot = false;
-    let mut child_frame_slot = false;
-    let mut last_child_hwnd = HWND::default();
     while !done_flag.load(Ordering::Acquire) {
         // SAFETY: Single UI thread; no re-entrant `DispatchMessageW` active on this line.
         let (parent_anim, child_anim, submenu_deadline) = unsafe {
@@ -2437,18 +2886,10 @@ fn show_glass_menu_impl(
             if let Some(theme) = update.and_then(RefCell::take) {
                 rt.update_theme(&theme);
             }
-            sync_submenu_lifecycle(rt);
-            let cur_child_hwnd = rt
-                .active_submenu
-                .as_ref()
-                .map_or(HWND::default(), |c| c.hwnd);
-            if cur_child_hwnd != last_child_hwnd {
-                last_child_hwnd = cur_child_hwnd;
-                child_frame_slot = false;
-            }
+            rt.sync_submenus(&cascade);
             (
                 rt.animating,
-                rt.active_submenu.as_ref().is_some_and(|c| c.animating),
+                rt.submenus_move(),
                 rt.next_submenu_timer_deadline(),
             )
         };
@@ -2459,9 +2900,8 @@ fn show_glass_menu_impl(
             let pumped = pump_for_frame(|msg| {
                 let handled_child = unsafe {
                     let rt = &mut *rt_ptr;
-                    if let Some(child) = rt.active_submenu.as_mut()
-                        && msg.hwnd == child.hwnd
-                        && msg.message == WM_APP_LIVE_FRAME
+                    if msg.message == WM_APP_LIVE_FRAME
+                        && let Some(child) = rt.submenu_of(msg.hwnd)
                     {
                         child.backdrop_pending = true;
                         true
@@ -2484,16 +2924,13 @@ fn show_glass_menu_impl(
                 break;
             }
             unsafe {
-                sync_submenu_lifecycle(&mut *rt_ptr);
+                (*rt_ptr).sync_submenus(&cascade);
             }
 
             let (parent_anim, child_anim, child_wh) = unsafe {
-                let rt = &*rt_ptr;
-                (
-                    rt.animating,
-                    rt.active_submenu.as_ref().is_some_and(|c| c.animating),
-                    rt.submenu_waitable,
-                )
+                let rt = &mut *rt_ptr;
+                let submenu = rt.moving_submenu().map(|submenu| submenu.waitable);
+                (rt.animating, submenu.is_some(), submenu.flatten())
             };
             if !parent_anim && !child_anim {
                 continue;
@@ -2540,32 +2977,24 @@ fn show_glass_menu_impl(
                 unsafe {
                     let rt = &mut *rt_ptr;
                     let _ = rt.step_and_present(None, true);
-                    if let Some(child) = rt.active_submenu.as_mut()
-                        && child.animating
-                    {
-                        if !child_frame_slot {
-                            child_frame_slot = rt
-                                .submenu_waitable
-                                .is_none_or(|cwh| WaitForSingleObject(cwh, 0) == WAIT_OBJECT_0);
-                        }
-                        if child_frame_slot {
-                            child_frame_slot = false;
-                            let _ = child.step_and_present(None, false);
-                        }
-                    }
+                    rt.present_submenus();
                 }
             } else if child_anim
                 && !parent_anim
                 && let Some(cwh) = child_wh.map(frame_handle)
             {
-                if !child_frame_slot && let Some(clock) = &clock {
+                // SAFETY: Single UI thread; no message is dispatched while `submenu` is held.
+                let Some(submenu) = (unsafe { (*rt_ptr).moving_submenu() }) else {
+                    continue;
+                };
+                if !submenu.frame_slot && let Some(clock) = &clock {
                     clock.arm();
                 }
                 // SAFETY: The submenu's swap chain owns `cwh` while it is open.
-                if !child_frame_slot && unsafe { WaitForSingleObject(cwh, 0) } == WAIT_OBJECT_0 {
-                    child_frame_slot = true;
+                if !submenu.frame_slot && unsafe { WaitForSingleObject(cwh, 0) } == WAIT_OBJECT_0 {
+                    submenu.frame_slot = true;
                 }
-                if !child_frame_slot {
+                if !submenu.frame_slot {
                     let handles = [cwh];
                     let wait = unsafe {
                         MsgWaitForMultipleObjectsEx(
@@ -2579,7 +3008,7 @@ fn show_glass_menu_impl(
                         break;
                     }
                     if wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT {
-                        child_frame_slot = true;
+                        submenu.frame_slot = true;
                     }
                     continue;
                 }
@@ -2589,13 +3018,10 @@ fn show_glass_menu_impl(
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                child_frame_slot = false;
+                submenu.frame_slot = false;
                 last_present_at = now;
-                unsafe {
-                    if let Some(child) = (*rt_ptr).active_submenu.as_mut() {
-                        let _ = child.step_and_present(None, true);
-                    }
-                }
+                let _ = submenu.step_and_present(None, true);
+                submenu.present_submenus();
             } else {
                 let now = Instant::now();
                 if now < next_frame_at {
@@ -2627,21 +3053,7 @@ fn show_glass_menu_impl(
                     if rt.animating {
                         more |= rt.step_and_present(None, false);
                     }
-                    if let Some(child) = rt.active_submenu.as_mut()
-                        && child.animating
-                    {
-                        if !child_frame_slot {
-                            child_frame_slot = rt
-                                .submenu_waitable
-                                .is_none_or(|cwh| WaitForSingleObject(cwh, 0) == WAIT_OBJECT_0);
-                        }
-                        if child_frame_slot {
-                            child_frame_slot = false;
-                            more |= child.step_and_present(None, false);
-                        } else {
-                            more = true;
-                        }
-                    }
+                    more |= rt.present_submenus();
                     more
                 };
                 if any_more {
@@ -2656,7 +3068,7 @@ fn show_glass_menu_impl(
             let now = Instant::now();
             if now >= deadline {
                 unsafe {
-                    sync_submenu_lifecycle(&mut *rt_ptr);
+                    (*rt_ptr).sync_submenus(&cascade);
                 }
                 next_frame_at = Instant::now();
                 continue;
@@ -2679,7 +3091,7 @@ fn show_glass_menu_impl(
                 }
                 if wait == WAIT_OBJECT_0 {
                     unsafe {
-                        sync_submenu_lifecycle(&mut *rt_ptr);
+                        (*rt_ptr).sync_submenus(&cascade);
                     }
                     next_frame_at = Instant::now();
                     continue;
@@ -2697,9 +3109,8 @@ fn show_glass_menu_impl(
             }
             unsafe {
                 let runtime = &mut *rt_ptr;
-                sync_submenu_lifecycle(runtime);
-                if runtime.animating || runtime.active_submenu.as_ref().is_some_and(|c| c.animating)
-                {
+                runtime.sync_submenus(&cascade);
+                if runtime.animating || runtime.submenus_move() {
                     next_frame_at = Instant::now();
                 }
             }
@@ -2709,9 +3120,8 @@ fn show_glass_menu_impl(
             let pumped = wait_and_pump(|msg| {
                 let handled_child = unsafe {
                     let rt = &mut *rt_ptr;
-                    if let Some(child) = rt.active_submenu.as_mut()
-                        && msg.hwnd == child.hwnd
-                        && msg.message == WM_APP_LIVE_FRAME
+                    if msg.message == WM_APP_LIVE_FRAME
+                        && let Some(child) = rt.submenu_of(msg.hwnd)
                     {
                         child.backdrop_pending = true;
                         true
@@ -2732,17 +3142,11 @@ fn show_glass_menu_impl(
             }
             // Start motion immediately, sync submenus, or repaint live crops with cached foreground.
             let runtime = unsafe { &mut *rt_ptr };
-            sync_submenu_lifecycle(runtime);
-            if !runtime.animating && !done_flag.load(Ordering::Acquire) {
-                runtime.refresh_backdrop();
+            runtime.sync_submenus(&cascade);
+            if !done_flag.load(Ordering::Acquire) {
+                runtime.refresh_backdrops();
             }
-            if let Some(child) = runtime.active_submenu.as_mut()
-                && !child.animating
-                && !done_flag.load(Ordering::Acquire)
-            {
-                child.refresh_backdrop();
-            }
-            if runtime.animating || runtime.active_submenu.as_ref().is_some_and(|c| c.animating) {
+            if runtime.animating || runtime.submenus_move() {
                 next_frame_at = Instant::now();
             }
         }
@@ -2791,6 +3195,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
     }
     // SAFETY: `raw` points to exclusively-owned `GlassMenuRuntime` on this UI thread.
     let rt = unsafe { &mut *(raw as *mut GlassMenuRuntime) };
+    // Where the pointer is, in the messages of the mouse.
+    let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+    let on_screen = (rt.window_rect.x + x, rt.window_rect.y + y);
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
@@ -2823,249 +3230,40 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             if rt.closing {
                 return LRESULT(0);
             }
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let sx = rt.window_rect.x + lx;
-            let sy = rt.window_rect.y + ly;
-
-            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
-            //    immediately without requiring an extra click.
-            if !rt.scrub_targets.is_empty() {
-                for target in &rt.scrub_targets {
-                    if target.screen_rect.contains(sx, sy) {
-                        if rt.scrub_current != Some(target.item_id) {
-                            rt.scrub_switch = Some(target.item_id);
-                            rt.done.store(true, Ordering::Release);
-                        }
-                        return LRESULT(0);
-                    }
-                }
-            }
-
-            // 1. Route hover into an open cascading submenu first while keeping parent owner lit.
-            if let Some(child) = rt.active_submenu.as_mut()
-                && !child.closing
-            {
-                let clx = sx - child.window_rect.x;
-                let cly = sy - child.window_rect.y;
-                if child.is_inside_capsule(clx, cly) {
-                    let chit = child.hit_row(clx, cly);
-                    if chit.is_some() || !child.is_over_separator(clx, cly) {
-                        child.set_hovered_row(chit);
-                    }
-                    rt.pending_submenu_close_at = None;
-                    rt.pending_submenu_open = None;
-                    rt.submenu_kb_focus = false;
-                    if let Some(owner) = rt.submenu_owner_row {
-                        rt.set_hovered_row(Some(owner));
-                    }
-                    return LRESULT(0);
-                }
-                child.set_hovered_row(None);
-            }
-
-            // 2. Keep submenu open while cursor crosses the narrow gap between parent and child.
-            if rt.is_in_submenu_bridge(sx, sy) {
-                rt.pending_submenu_close_at = None;
-                return LRESULT(0);
-            }
-
-            let hit = rt.hit_row(lx, ly);
-            if hit.is_some() || !rt.is_over_separator(lx, ly) {
-                rt.set_hovered_row(hit);
-                let has_open_child = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
-                let is_submenu_row = hit.is_some_and(|idx| {
-                    matches!(
-                        &rt.rows[idx].entry,
-                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
-                    )
-                });
-                if let Some(idx) = hit
-                    && is_submenu_row
-                {
-                    if has_open_child && rt.submenu_owner_row == Some(idx) {
-                        rt.pending_submenu_close_at = None;
-                        rt.pending_submenu_open = None;
-                    } else if !matches!(rt.pending_submenu_open, Some((pending_idx, _)) if pending_idx == idx)
-                    {
-                        rt.pending_submenu_open =
-                            Some((idx, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
-                        rt.submenu_kb_focus = false;
-                    }
-                } else {
-                    rt.pending_submenu_open = None;
-                    if has_open_child && rt.pending_submenu_close_at.is_none() {
-                        rt.pending_submenu_close_at =
-                            Some(Instant::now() + SUBMENU_GRACE_CLOSE_DELAY);
-                    }
-                }
+            // Gliding onto another menu bar item switches without requiring an extra click.
+            if !rt.scrubs_to(on_screen) {
+                rt.point_at(on_screen);
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             if rt.closing {
                 rt.done.store(true, Ordering::Release);
-                return LRESULT(0);
-            }
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let sx = rt.window_rect.x + lx;
-            let sy = rt.window_rect.y + ly;
-
-            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
-            //    immediately without requiring an extra click.
-            if !rt.scrub_targets.is_empty() {
-                for target in &rt.scrub_targets {
-                    if target.screen_rect.contains(sx, sy) {
-                        if rt.scrub_current != Some(target.item_id) {
-                            rt.scrub_switch = Some(target.item_id);
-                            rt.done.store(true, Ordering::Release);
-                        }
-                        return LRESULT(0);
-                    }
-                }
-            }
-
-            if let Some(child) = rt.active_submenu.as_mut()
-                && !child.closing
-            {
-                let clx = sx - child.window_rect.x;
-                let cly = sy - child.window_rect.y;
-                if child.is_inside_capsule(clx, cly) {
-                    rt.saw_lbutton_down = true;
-                    child.saw_lbutton_down = true;
-                    child.pressed_row = child.hit_row(clx, cly);
-                    return LRESULT(0);
-                }
-            }
-
-            if !rt.is_inside_capsule(lx, ly) {
+            } else if !rt.scrubs_to(on_screen) && !rt.press_at(on_screen) {
                 rt.begin_close();
-            } else {
-                rt.saw_lbutton_down = true;
-                rt.pressed_row = rt.hit_row(lx, ly);
-                if let Some(idx) = rt.pressed_row
-                    && matches!(
-                        &rt.rows[idx].entry,
-                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
-                    )
-                {
-                    rt.pending_submenu_close_at = None;
-                    rt.pending_submenu_open = Some((idx, Instant::now()));
-                }
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            if rt.closing {
+            if rt.closing || rt.scrubs_to(on_screen) {
                 return LRESULT(0);
             }
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let sx = rt.window_rect.x + lx;
-            let sy = rt.window_rect.y + ly;
-
-            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
-            //    immediately without requiring an extra click.
-            if !rt.scrub_targets.is_empty() {
-                for target in &rt.scrub_targets {
-                    if target.screen_rect.contains(sx, sy) {
-                        if rt.scrub_current != Some(target.item_id) {
-                            rt.scrub_switch = Some(target.item_id);
-                            rt.done.store(true, Ordering::Release);
-                        }
-                        return LRESULT(0);
-                    }
+            match rt.release_at(on_screen) {
+                Release::Chose(id) => {
+                    rt.selected_id = Some(id);
+                    rt.begin_close();
                 }
-            }
-
-            if let Some(child) = rt.active_submenu.as_mut()
-                && !child.closing
-            {
-                let clx = sx - child.window_rect.x;
-                let cly = sy - child.window_rect.y;
-                if child.is_inside_capsule(clx, cly) {
-                    if let Some(chit) = child.hit_row(clx, cly)
-                        && should_activate_on_lbutton_up(
-                            child.saw_lbutton_down,
-                            child.pressed_row,
-                            child.hovered_row,
-                            chit,
-                        )
-                        && let GlassMenuEntry::Item {
-                            id, enabled: true, ..
-                        } = &child.rows[chit].entry
-                    {
-                        rt.selected_id = Some(*id);
-                        child.pressed_row = None;
-                        rt.pressed_row = None;
-                        rt.begin_close();
-                        return LRESULT(0);
-                    }
-                    child.pressed_row = None;
-                    rt.pressed_row = None;
-                    return LRESULT(0);
+                Release::Outside if should_dismiss_on_lbutton_up(rt.saw_lbutton_down, false) => {
+                    rt.begin_close();
                 }
-                child.pressed_row = None;
+                Release::Inside | Release::Outside => {}
             }
-
-            if let Some(hit) = rt.hit_row(lx, ly) {
-                if should_activate_on_lbutton_up(
-                    rt.saw_lbutton_down,
-                    rt.pressed_row,
-                    rt.hovered_row,
-                    hit,
-                ) {
-                    match &rt.rows[hit].entry {
-                        GlassMenuEntry::Item {
-                            id, enabled: true, ..
-                        } => {
-                            rt.selected_id = Some(*id);
-                            rt.begin_close();
-                        }
-                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
-                            rt.pending_submenu_close_at = None;
-                            rt.pending_submenu_open = Some((hit, Instant::now()));
-                        }
-                        _ => {}
-                    }
-                }
-            } else if should_dismiss_on_lbutton_up(
-                rt.saw_lbutton_down,
-                rt.is_inside_capsule(lx, ly),
-            ) {
-                rt.begin_close();
-            }
-            rt.pressed_row = None;
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
             if rt.closing {
                 rt.done.store(true, Ordering::Release);
-                return LRESULT(0);
-            }
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let sx = rt.window_rect.x + lx;
-            let sy = rt.window_rect.y + ly;
-
-            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
-            //    immediately without requiring an extra click.
-            if !rt.scrub_targets.is_empty() {
-                for target in &rt.scrub_targets {
-                    if target.screen_rect.contains(sx, sy) {
-                        if rt.scrub_current != Some(target.item_id) {
-                            rt.scrub_switch = Some(target.item_id);
-                            rt.done.store(true, Ordering::Release);
-                        }
-                        return LRESULT(0);
-                    }
-                }
-            }
-            let inside_child = rt.active_submenu.as_ref().is_some_and(|c| {
-                !c.closing && c.is_inside_capsule(sx - c.window_rect.x, sy - c.window_rect.y)
-            });
-            if !rt.is_inside_capsule(lx, ly) && !inside_child {
+            } else if !rt.scrubs_to(on_screen) && !rt.holds(on_screen) {
                 rt.begin_close();
             }
             return LRESULT(0);
@@ -3075,163 +3273,26 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             // `DefWindowProcW` never synthesizes a spurious `WM_CONTEXTMENU`.
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
-            if rt.closing {
-                return LRESULT(0);
+        WM_MOUSEWHEEL => {
+            if !rt.closing {
+                // This message says where on the screen the pointer is.
+                rt.wheel_at((x, y), (wparam.0 >> 16) as i16 as f32 / 120.0);
             }
-            let vk = wparam.0 as u16;
-            let child_open = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
-            if vk == VK_ESCAPE.0 {
-                if child_open && rt.submenu_kb_focus {
-                    if let Some(child) = rt.active_submenu.as_mut() {
-                        child.begin_close_child();
-                    }
-                    rt.submenu_kb_focus = false;
-                } else {
-                    rt.begin_close();
-                }
-            } else if vk == VK_LEFT.0 {
-                if child_open {
-                    if let Some(child) = rt.active_submenu.as_mut() {
-                        child.begin_close_child();
-                    }
-                    rt.submenu_kb_focus = false;
-                    rt.pending_submenu_open = None;
-                } else if !rt.scrub_targets.is_empty() {
-                    rt.nav_horizontal = Some(-1);
-                    rt.done.store(true, Ordering::Release);
-                }
-            } else if vk == VK_RIGHT.0 {
-                if let Some(idx) = rt.hovered_row
-                    && matches!(
-                        &rt.rows[idx].entry,
-                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
-                    )
-                {
-                    rt.submenu_kb_focus = true;
-                    rt.pending_submenu_close_at = None;
-                    if child_open && rt.submenu_owner_row == Some(idx) {
-                        if let Some(child) = rt.active_submenu.as_mut()
-                            && child.hovered_row.is_none()
-                        {
-                            child.move_selection(1);
-                        }
-                    } else {
-                        rt.pending_submenu_open = Some((idx, Instant::now()));
-                    }
-                } else if !rt.scrub_targets.is_empty() {
-                    rt.nav_horizontal = Some(1);
-                    rt.done.store(true, Ordering::Release);
-                }
-            } else if vk == VK_DOWN.0 {
-                if rt.submenu_kb_focus
-                    && let Some(child) = rt.active_submenu.as_mut()
-                    && !child.closing
-                {
-                    child.move_selection(1);
-                } else {
-                    rt.move_selection(1);
-                    if child_open && rt.hovered_row != rt.submenu_owner_row {
-                        if let Some(child) = rt.active_submenu.as_mut() {
-                            child.begin_close_child();
-                        }
-                        rt.submenu_kb_focus = false;
-                    }
-                }
-            } else if vk == VK_UP.0 {
-                if rt.submenu_kb_focus
-                    && let Some(child) = rt.active_submenu.as_mut()
-                    && !child.closing
-                {
-                    child.move_selection(-1);
-                } else {
-                    rt.move_selection(-1);
-                    if child_open && rt.hovered_row != rt.submenu_owner_row {
-                        if let Some(child) = rt.active_submenu.as_mut() {
-                            child.begin_close_child();
-                        }
-                        rt.submenu_kb_focus = false;
-                    }
-                }
-            } else if vk == VK_HOME.0 || vk == VK_END.0 {
-                let first = vk == VK_HOME.0;
-                if rt.submenu_kb_focus
-                    && let Some(child) = rt.active_submenu.as_mut()
-                    && !child.closing
-                {
-                    child.select_edge(first);
-                } else {
-                    rt.select_edge(first);
-                    if child_open && rt.hovered_row != rt.submenu_owner_row {
-                        if let Some(child) = rt.active_submenu.as_mut() {
-                            child.begin_close_child();
-                        }
-                        rt.submenu_kb_focus = false;
-                    }
-                }
-            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-                if rt.submenu_kb_focus
-                    && let Some(child) = rt.active_submenu.as_ref()
-                    && !child.closing
-                    && let Some(cidx) = child.hovered_row
-                {
-                    if let GlassMenuEntry::Item {
-                        id, enabled: true, ..
-                    } = &child.rows[cidx].entry
-                    {
-                        rt.selected_id = Some(*id);
-                        rt.begin_close();
-                    }
-                } else if let Some(idx) = rt.hovered_row {
-                    match &rt.rows[idx].entry {
-                        GlassMenuEntry::Item {
-                            id, enabled: true, ..
-                        } => {
-                            rt.selected_id = Some(*id);
-                            rt.begin_close();
-                        }
-                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
-                            rt.submenu_kb_focus = true;
-                            rt.pending_submenu_close_at = None;
-                            if child_open && rt.submenu_owner_row == Some(idx) {
-                                if let Some(child) = rt.active_submenu.as_mut()
-                                    && child.hovered_row.is_none()
-                                {
-                                    child.move_selection(1);
-                                }
-                            } else {
-                                rt.pending_submenu_open = Some((idx, Instant::now()));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if !rt.closing {
+                rt.on_key(wparam.0 as u16);
             }
             return LRESULT(0);
         }
         WM_CHAR => {
-            if rt.closing {
-                return LRESULT(0);
-            }
-            if let Some(ch) = char::from_u32(wparam.0 as u32)
+            if !rt.closing
+                && let Some(ch) = char::from_u32(wparam.0 as u32)
                 && !ch.is_control()
                 && !ch.is_whitespace()
             {
-                let child_open = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
-                if rt.submenu_kb_focus
-                    && let Some(child) = rt.active_submenu.as_mut()
-                    && !child.closing
-                {
-                    child.type_ahead(ch);
-                } else if rt.type_ahead(ch)
-                    && child_open
-                    && rt.hovered_row != rt.submenu_owner_row
-                {
-                    if let Some(child) = rt.active_submenu.as_mut() {
-                        child.begin_close_child();
-                    }
-                    rt.submenu_kb_focus = false;
-                }
+                rt.key_target().type_ahead(ch);
             }
             return LRESULT(0);
         }
@@ -3894,6 +3955,17 @@ fn rasterize_checkmark_mask(size: f32) -> RenderedLabel {
     }
 }
 
+/// The submenu's chevron `mark` turned to point up and down.
+fn turned_up_and_down(mark: &RenderedLabel) -> [RenderedLabel; 2] {
+    let (side, last) = (mark.width, mark.width - 1);
+    let turned = |from: &dyn Fn(usize, usize) -> usize| RenderedLabel {
+        width: side,
+        height: side,
+        alpha: (0..side * side).map(|at| mark.alpha[from(at % side, at / side)]).collect(),
+    };
+    [turned(&|x, y| x * side + last - y), turned(&|x, y| x * side + y)]
+}
+
 fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
     let stroke = (size * 0.18).clamp(0.75, 1.45);
     let side = ((size + stroke + 2.0) * 2.0).ceil().max(12.0) as usize;
@@ -4091,6 +4163,184 @@ mod tests {
         }
         let path = std::path::Path::new(&dir).join("menu-icons.png");
         std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
+    }
+
+    fn row(id: u32, label: String) -> GlassMenuEntry {
+        GlassMenuEntry::Item {
+            id,
+            label,
+            icon: GlassMenuIcon::None,
+            shortcut_text: id.is_multiple_of(3).then(|| format!("Ctrl+{id}")),
+            checked: id == 4,
+            destructive: false,
+            enabled: id != 2,
+        }
+    }
+
+    fn submenu(label: &str, items: Vec<GlassMenuEntry>) -> GlassMenuEntry {
+        GlassMenuEntry::Submenu { label: label.into(), icon: GlassMenuIcon::None, items }
+    }
+
+    /// A menu taller than its display and submenus three deep, by the pointer, the wheel and the
+    /// keys, on windows of its own. Its submenus are shown: run it on a desktop no one sees.
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows tall_menu_snapshot -- --ignored`
+    #[test]
+    #[ignore = "opens windows and writes PNG snapshots"]
+    fn tall_menu_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let screen = ScreenRect::new(0, 0, 900, 600);
+        let mut entries: Vec<_> = (0..40).map(|id| row(id, format!("Row number {id}"))).collect();
+        entries.insert(1, GlassMenuEntry::Separator);
+        entries.push(submenu("Nothing in it", Vec::new()));
+        let deepest = submenu("Deeper", vec![row(200, "The last".into()), row(201, "Another".into())]);
+        entries.push(submenu("More", vec![row(100, "First".into()), deepest, row(101, "Third".into())]));
+        let last = entries.len() - 1;
+
+        for mode in [shell_core::DockThemeMode::Light, shell_core::DockThemeMode::Dark] {
+            let theme = DockTheme::from_mode(mode);
+            let open = || {
+                let place = MenuPlacementMode::Anchor { anchor: (20, 28), placement: AnchorPlacement::BelowLeft };
+                let done = Arc::new(AtomicBool::new(false));
+                build_menu_runtime(place, screen, &theme, 1.0, &entries, None, None, false, false, false, 8_333, done)
+                    .expect("a menu")
+                    .0
+            };
+            let with = Cascade { monitor_rect: screen, dpi_scale: 1.0, dcomp_ctx: None, frame_period_us: 8_333 };
+            let settle = |menu: &mut GlassMenuRuntime| {
+                for _ in 0..600 {
+                    menu.sync_submenus(&with);
+                    let mut moving = menu.animating && menu.step_and_present(Some(Duration::from_micros(8_333)), false);
+                    moving |= menu.present_submenus() || menu.next_submenu_timer_deadline().is_some();
+                    if !moving {
+                        return menu.sync_submenus(&with);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                panic!("it never comes to rest");
+            };
+            let save = |menu: &mut GlassMenuRuntime, name: &str| {
+                let MenuPresenter::Layered(dib) = &mut menu.presenter else { panic!("no picture") };
+                let behind = if mode.is_dark() { 40 } else { 225 };
+                let over = |px: &u32| {
+                    let left = 255 - (px >> 24);
+                    [16, 8, 0].map(|at| ((px >> at & 255) + behind * left / 255).min(255) as u8)
+                };
+                let rgb: Vec<u8> = dib.pixels_mut().iter().flat_map(over).collect();
+                let (w, h) = (menu.window_rect.width as u32, menu.window_rect.height as u32);
+                let path = dir.join(format!("menu-{name}-{}.png", if mode.is_dark() { "dark" } else { "light" }));
+                std::fs::write(path, crate::test_png::encode_png(w, h, &rgb)).unwrap();
+            };
+            let middle = |menu: &GlassMenuRuntime, row: usize| {
+                let row = &menu.rows[row];
+                let y = row.y as f32 + row.height as f32 * 0.5 - menu.scroll.offset();
+                (menu.capsule_screen_rect().x + 60, menu.window_rect.y + y.round() as i32)
+            };
+
+            let mut menu = open();
+            settle(&mut menu);
+            let whole = menu.capsule_screen_rect();
+            assert_eq!((whole.y, whole.bottom()), (32, 592), "between the bar and the foot of the display");
+            assert!(menu.scroll.scrolls());
+            let at = middle(&menu, 4);
+            menu.point_at(at);
+            settle(&mut menu);
+            assert_eq!(menu.hovered_row, Some(4));
+            save(&mut menu, "top");
+
+            // The pointer stays, and the rows that go by under it are chosen.
+            menu.wheel_at(at, -2.0);
+            settle(&mut menu);
+            assert!(menu.hovered_row.is_some_and(|row| row > 4), "{:?}", menu.hovered_row);
+            save(&mut menu, "middle");
+
+            // Up from the first row is the last, and into view it comes. Then two submenus deep.
+            menu.on_key(VK_HOME.0);
+            settle(&mut menu);
+            assert_eq!((menu.hovered_row, menu.scroll.offset()), (Some(0), 0.0));
+            menu.on_key(VK_UP.0);
+            settle(&mut menu);
+            assert_eq!(menu.hovered_row, Some(last));
+            assert_eq!(menu.scroll.mark(End::Bottom).0, 0.0);
+            save(&mut menu, "bottom");
+            for key in [VK_RIGHT, VK_DOWN, VK_RIGHT, VK_DOWN] {
+                menu.on_key(key.0);
+                settle(&mut menu);
+            }
+            save(menu.open_child_mut().unwrap(), "submenu");
+            let deepest = menu.open_child().unwrap().open_child().expect("the third menu");
+            assert_eq!(deepest.hovered_row, Some(1));
+            // Left closes one at a time; Enter runs the row of the last that is open.
+            menu.on_key(VK_LEFT.0);
+            settle(&mut menu);
+            assert!(menu.open_child().unwrap().open_child().is_none());
+            menu.on_key(VK_LEFT.0);
+            settle(&mut menu);
+            assert!(menu.active_submenu.is_none() && !menu.closing);
+
+            // The same way with the pointer.
+            menu.point_at(middle(&menu, last));
+            settle(&mut menu);
+            let at = middle(menu.open_child().expect("it opened"), 1);
+            menu.point_at(at);
+            settle(&mut menu);
+            assert_eq!(menu.hovered_row, Some(last), "the row it hangs from stays lit");
+            let at = middle(menu.open_child().unwrap().open_child().expect("so did the third"), 1);
+            menu.point_at(at);
+            settle(&mut menu);
+            assert!(menu.press_at(at));
+            assert!(matches!(menu.release_at(at), Release::Chose(201)));
+            // Off them all, they close and the first stays.
+            menu.point_at((880, 20));
+            settle(&mut menu);
+            assert!(menu.active_submenu.is_none());
+            assert!(matches!(menu.release_at((880, 20)), Release::Outside));
+
+            // Resting on the arrow goes on to the end, and there it comes to rest.
+            menu.on_key(VK_HOME.0);
+            settle(&mut menu);
+            menu.point_at((whole.x + 60, whole.bottom() - 14));
+            settle(&mut menu);
+            assert_eq!(menu.scroll.mark(End::Bottom).0, 0.0);
+            menu.begin_close();
+            for _ in 0..200 {
+                menu.step_and_present(Some(Duration::from_micros(8_333)), false);
+            }
+            assert!(menu.done.load(Ordering::Acquire));
+            let window = menu.hwnd;
+            drop(menu);
+            // SAFETY: The menu's own window.
+            unsafe { DestroyWindow(window) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_menu_never_goes_over_what_it_hangs_from() {
+        let screen = ScreenRect::new(-1366, 0, 1366, 768);
+        let room = |anchor, placement| menu_room(&MenuPlacementMode::Anchor { anchor, placement }, screen, 8, 4);
+        assert_eq!(room((-1300, 28), AnchorPlacement::BelowLeft), 768 - 8 - 32);
+        assert_eq!(room((-700, 700), AnchorPlacement::Above), 700 - 4 - 8);
+        // With more of it above than below, that is where it goes.
+        assert_eq!(room((-700, 500), AnchorPlacement::Below), 500 - 4 - 8);
+        assert_eq!(room((-700, 500), AnchorPlacement::Cursor), 768 - 16);
+    }
+
+    #[test]
+    fn the_arrows_are_the_submenus_mark_turned() {
+        let mark = rasterize_submenu_chevron_mask(4.5);
+        let [up, down] = turned_up_and_down(&mark);
+        let side = mark.width;
+        // The row where the two strokes meet has its ink in the middle.
+        let point = |mask: &RenderedLabel| {
+            let ink = |y: usize| u32::from(mask.alpha[y * side + side / 2]);
+            (0..side).max_by_key(|&y| ink(y)).unwrap()
+        };
+        let (above, below) = (point(&up), point(&down));
+        assert!(above < below, "{above} {below}");
+        assert_eq!(above + below, side - 1);
+        let ink = |mask: &RenderedLabel| mask.alpha.iter().map(|&alpha| u32::from(alpha)).sum::<u32>();
+        assert_eq!((ink(&up), ink(&down)), (ink(&mark), ink(&mark)));
     }
 
     /// Every menu icon has ink, is whole at every scale, and only those that mean the same look alike.

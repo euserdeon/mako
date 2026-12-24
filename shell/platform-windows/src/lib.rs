@@ -117,6 +117,7 @@ pub mod menu_bar_icons;
 #[cfg(windows)]
 pub mod menu_bar_window;
 #[cfg(windows)]
+mod menu_scroll;
 pub mod menu_styler;
 #[cfg(windows)]
 mod mission_control;

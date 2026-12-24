@@ -206,6 +206,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **The Finder takes pictures dragged from a browser,** and keeps them in the folder that is open.
 
 ### Changed
+- **Long menus scroll, and submenus go as deep as they have to:** a menu taller than the room it has shows an arrow at the end that goes on. Rest the pointer on it, turn the wheel, or use the arrow keys. One that opens from another never covers the row it came from.
 
 - **The launcher and Spotlight list the apps Windows has, and only apps:** the list is Windows' own, that of its Start menu, in place of the shortcuts found in folders and a few names written into Mako. Uninstallers, manuals, sites, shortcuts to folders, programs that are no longer there and second entries of the same app are left out. Command prompts, drivers' and Windows' own tools are found by typing their names, below the apps, and are not among them otherwise. Nothing is cut off at a number any more.
   - Apps from the Microsoft Store have their icons in full size there, where they were 44 pixels wide and blurred.
