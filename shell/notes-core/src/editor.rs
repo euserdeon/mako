@@ -1342,4 +1342,32 @@ mod tests {
         assert!(ed.undo());
         assert!(matches!(ed.doc.blocks[1].kind, BlockKind::Table(_)));
     }
+
+    #[test]
+    fn emoji_clusters_move_and_delete_atomically() {
+        let mut ed = EditorState::new(NoteDoc::new_empty(ParagraphKind::Body));
+        ed.insert_text("A👍🏿🧑‍💻❤️🇧🇷B");
+
+        // Cursor at end (after 'B'). Step left across 'B', '🇧🇷', '❤️', '🧑‍💻', '👍🏿', 'A'.
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 10);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 8);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 6);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 3);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 1);
+
+        // Delete forward removes the whole toned emoji '👍🏿'.
+        assert!(ed.delete_forward());
+        assert_eq!(ed.doc.blocks[0].plain_text(), "A🧑‍💻❤️🇧🇷B");
+
+        // Move right across '🧑‍💻' (to char 4) and backspace removes all of '🧑‍💻'.
+        ed.move_cursor_right(false);
+        assert_eq!(ed.selection.cursor.char_offset, 4);
+        assert!(ed.backspace());
+        assert_eq!(ed.doc.blocks[0].plain_text(), "A❤️🇧🇷B");
+    }
 }

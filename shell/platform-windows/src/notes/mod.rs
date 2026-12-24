@@ -6161,4 +6161,98 @@ mod tests {
         assert_eq!(app.frame_buf.capacity(), 0);
         assert_eq!(host.take_paints(), 0);
     }
+
+    #[test]
+    fn emojis_type_render_in_color_persist_and_settle_to_idle() {
+        let has_chromatic_in_editor = |app: &mut NotesApp| -> bool {
+            let (w, h) = (app.width as usize, app.height as usize);
+            let mut pixels = vec![0xFF_000000u32; w * h];
+            app.render_into(&mut pixels, ScreenRect::new(0, 0, w as i32, h as i32));
+            let vp = app.layout.editor_viewport;
+            let x0 = (vp.x.max(0.0) as usize).min(w);
+            let y0 = (vp.y.max(0.0) as usize).min(h);
+            let x1 = (vp.right().ceil().max(0.0) as usize).min(w);
+            let y1 = (vp.bottom().ceil().max(0.0) as usize).min(h);
+            let mut colored = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = pixels[y * w + x];
+                    let r = ((px >> 16) & 0xFF) as i32;
+                    let g = ((px >> 8) & 0xFF) as i32;
+                    let b = (px & 0xFF) as i32;
+                    // Distinct chromatic pixel (ignores neutral monochrome text/backgrounds).
+                    if (r - g).abs().max((g - b).abs()).max((r - b).abs()) > 28 {
+                        colored += 1;
+                    }
+                }
+            }
+            colored > 24
+        };
+
+        for (dark, width, height, scale) in [
+            (false, 640u32, 360u32, 1.0f32),
+            (true, 640u32, 360u32, 1.0f32),
+            (false, 960u32, 540u32, 2.0f32),
+        ] {
+            let fonts = Win32FontSource.load_ui_fonts();
+            let db = NotesDb::open_in_memory().expect("in-memory sqlite");
+            let appearance = Appearance {
+                interface: if dark {
+                    shell_core::InterfaceTheme::Dark
+                } else {
+                    shell_core::InterfaceTheme::Light
+                },
+                ..Appearance::default()
+            };
+            let mut app = NotesApp::new_for_test(
+                &fonts,
+                appearance,
+                dark,
+                Language::PtBr,
+                db,
+                width,
+                height,
+                scale,
+            );
+            let mut host = FakeWindowHost::default();
+            app.create_note(false);
+            app.editor_focused = true;
+            app.show_caret = false; // Exclude amber caret from chromatic pixel check.
+
+            // Simulate Win32 WM_CHAR UTF-16 delivery (including surrogate pairs) via whole_character.
+            let sample = "Notas 😀👍🏿❤️🧑‍💻🇧🇷";
+            let mut half = 0u16;
+            for unit in sample.encode_utf16() {
+                if let Some(ch) = crate::app_kit::input::whole_character(&mut half, u32::from(unit))
+                {
+                    app.handle_event(&mut host, AppWindowEvent::Char(ch));
+                }
+            }
+            assert_eq!(app.editor.doc.blocks[0].plain_text(), sample);
+            assert!(
+                has_chromatic_in_editor(&mut app),
+                "expected color emoji pixels in editor (dark={dark}, scale={scale})"
+            );
+
+            // Persist and verify UTF-8 emoji round-trip in SQLite.
+            app.flush_dirty_note();
+            let persisted = app.db.load_all().expect("load persisted notes");
+            let saved = persisted
+                .notes
+                .iter()
+                .find(|n| Some(n.id) == app.selected_note)
+                .expect("saved emoji note");
+            assert_eq!(saved.doc.blocks[0].plain_text(), sample);
+
+            // Backspace deletes the whole country flag and then the whole ZWJ emoji atomically.
+            app.handle_key(vk::BACKSPACE, WinModifiers::default());
+            assert_eq!(app.editor.doc.blocks[0].plain_text(), "Notas 😀👍🏿❤️🧑‍💻");
+            app.handle_key(vk::BACKSPACE, WinModifiers::default());
+            assert_eq!(app.editor.doc.blocks[0].plain_text(), "Notas 😀👍🏿❤️");
+
+            // Settles cleanly to 0% GPU at idle.
+            app.step_motion(Instant::now());
+            assert!(!app.needs_frame(false), "notes must stay idle at 0% GPU after emoji edits");
+        }
+    }
 }

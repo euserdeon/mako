@@ -753,4 +753,37 @@ mod tests {
             1.0,
         );
     }
+
+    #[test]
+    fn emoji_clusters_step_and_delete_atomically() {
+        let mut field = TextField::new("A👍🏿🧑‍💻B", 0);
+        let mut clip = FakeClipboard::default();
+        let none = NONE;
+
+        // Caret starts at end (char 7). Left skips 'B' (6), then '🧑‍💻' (3), then '👍🏿' (1), then 'A' (0).
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 6);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 3);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 1);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 0);
+
+        // Right skips 'A' (1), then '👍🏿' (3).
+        assert_eq!(field.key(Key::Right, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 1);
+        assert_eq!(field.key(Key::Right, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 3);
+
+        // Delete forward removes the entire ZWJ emoji '🧑‍💻', leaving "A👍🏿B".
+        assert_eq!(field.key(Key::Delete, none, &mut clip), FieldEvent::Edited);
+        assert_eq!(field.text(), "A👍🏿B");
+        assert_eq!(field.cursor, 3);
+
+        // Backspace removes the entire toned emoji '👍🏿', leaving "AB".
+        assert_eq!(field.key(Key::Backspace, none, &mut clip), FieldEvent::Edited);
+        assert_eq!(field.text(), "AB");
+        assert_eq!(field.cursor, 1);
+    }
 }
