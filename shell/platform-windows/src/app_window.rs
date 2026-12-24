@@ -985,6 +985,19 @@ impl MakoAppWindow {
         self.host_backdrop.as_ref()?.add_top_layer().ok()
     }
 
+    /// Binds a DXGI composition `swap_chain` into a compositor visual **below** the window's drawn
+    /// UI overlay (clipped to the window's squircle), for zero-copy GPU video behind Mako controls.
+    /// Returns `None` if the window has no compositor backdrop.
+    pub(crate) fn add_swapchain_layer(
+        &self,
+        swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    ) -> Option<crate::comp_backdrop::SwapChainLayer> {
+        self.host_backdrop
+            .as_ref()?
+            .add_swapchain_below_overlay(swap_chain)
+            .ok()
+    }
+
     /// Gives this window the keyboard back from a child that holds it (a web page).
     pub(crate) fn take_keyboard_focus(&self) {
         // SAFETY: Focuses this thread's own window.
