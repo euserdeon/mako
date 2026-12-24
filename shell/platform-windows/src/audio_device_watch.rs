@@ -77,7 +77,6 @@ impl DefaultRenderDeviceWatch {
 
     /// Creates a new `MMDeviceEnumerator` (requires COM initialized on the calling thread) and
     /// registers `on_changed` for default console render-device switches.
-    #[allow(dead_code)]
     pub(crate) fn new(on_changed: impl Fn() + Send + Sync + 'static) -> WinResult<Self> {
         // SAFETY: Caller has initialized COM on this thread.
         let enumerator: IMMDeviceEnumerator =
