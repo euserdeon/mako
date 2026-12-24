@@ -9,6 +9,7 @@ mod mission_control_page;
 mod windows_page;
 mod glyphs;
 mod layout;
+mod menus;
 mod profile_io;
 mod scene;
 mod search;
@@ -27,6 +28,7 @@ use mako_ui::motion::SmoothScroller;
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
+use shell_core::app_menus::AppMenu;
 use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{
     AppExe, Appearance, AppsLeftOut, DockConfig, DockEdge, GlassProfile,
@@ -40,6 +42,7 @@ use shell_ui::RectF;
 
 use mako_ui::widgets::popup::Release;
 use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
+use crate::app_menus::Actions;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
@@ -408,6 +411,8 @@ struct SettingsApp {
     host_dark: bool,
     maximized: bool,
     closing: bool,
+    /// What the rows of its menus on the menu bar do.
+    menu_actions: Actions<Page>,
     /// Spring physics of the liquid slider knob.
     knob: KnobPhysics,
     /// Spring physics of the Liquid Glass switch knob.
@@ -494,6 +499,7 @@ impl SettingsApp {
             host_dark: appearance.interface.dark(os_dark),
             maximized: false,
             closing: false,
+            menu_actions: Actions::default(),
             knob: KnobPhysics::default(),
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
@@ -2144,6 +2150,18 @@ impl SettingsApp {
 }
 
 impl AppWindowHandler for SettingsApp {
+    fn menus(&mut self) -> Vec<AppMenu> {
+        self.app_menus()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        if let Some(page) = self.menu_actions.get(command) {
+            self.unfocus_search();
+            self.navigate(page);
+        }
+        window.set_animating(self.needs_frame(window.is_minimized()));
+    }
+
     fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
         let light = self.layout.window_button(x, y).map(|button| match button {
             WindowButton::Close => TrafficLightKind::Close,
@@ -4816,5 +4834,21 @@ mod tests {
         app.select_next_control(false);
         app.select_next_control(true);
         assert!(app.view.keyboard_focus.is_none());
+    }
+    #[test]
+    fn the_menu_bar_lists_the_panes_and_opens_them() {
+        use crate::app_menus::testing::{assert_sound, can, command, is_on};
+
+        let mut app = offscreen_app(Page::General);
+        let (s, t) = (app.layout.strings, shell_core::i18n::app_menu_strings(shell_core::Language::EnUs));
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(is_on(&menus, s.general) && !can(&menus, t.back));
+
+        let dock = command(&menus, s.desktop_dock);
+        app.navigate(app.menu_actions.get(dock).unwrap());
+        let menus = app.app_menus();
+        assert!(is_on(&menus, s.desktop_dock) && can(&menus, t.back));
+        assert!(!can(&menus, t.forward));
     }
 }

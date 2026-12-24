@@ -4,6 +4,7 @@
 mod http;
 mod layout;
 mod map;
+mod menus;
 mod scene;
 mod worker;
 
@@ -19,6 +20,7 @@ use mako_chrome::{ChromeAction, ChromeAnimation};
 use mako_ui::canvas::ClipRect;
 use mako_ui::geom::RectF;
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
+use shell_core::app_menus::AppMenu;
 use shell_core::i18n::{Language, space_strings, ui_strings};
 use shell_core::{Appearance, DockConfig, IconBitmap, MonitorMetrics, ScreenRect};
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
@@ -31,6 +33,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
+use crate::app_menus::Actions;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::pointer_monitor_metrics;
@@ -288,6 +291,8 @@ struct SpaceApp {
     scale: f32,
     focused: bool,
     closing: bool,
+    /// What the rows of its menus on the menu bar do.
+    menu_actions: Actions<Control>,
     lights: Lights,
     chrome_anim: ChromeAnimation,
     lights_tick: Option<Instant>,
@@ -356,6 +361,7 @@ impl SpaceApp {
             scale: scale.max(1.0),
             focused: true,
             closing: false,
+            menu_actions: Actions::default(),
             lights,
             chrome_anim,
             lights_tick: None,
@@ -1012,6 +1018,20 @@ impl SpaceApp {
 }
 
 impl AppWindowHandler for SpaceApp {
+    fn menus(&mut self) -> Vec<AppMenu> {
+        self.app_menus()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        if let Some(control) = self.menu_actions.get(command) {
+            self.activate_control(control);
+        }
+        if self.damage.is_dirty() {
+            self.paint(window);
+        }
+        window.set_animating(self.is_animating());
+    }
+
     /// The marbles, the bar that drags the window, and the edges that size it, as every Mako app
     /// has them on `MakoAppWindow`.
     fn chrome_hit_test(&self, x: f32, y: f32) -> mako_chrome::ChromeHitTarget {
@@ -1716,5 +1736,41 @@ mod tests {
             out.extend_from_slice(&px.to_le_bytes());
         }
         let _ = std::fs::write(path, out);
+    }
+
+    #[test]
+    fn the_menu_bar_says_what_can_be_done_and_does_it() {
+        use crate::app_menus::testing::{assert_sound, can, command, is_on};
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = SpaceApp::new(
+            &SystemFonts::default(),
+            Appearance::default(),
+            true,
+            Language::EnUs,
+            SpacePrefs::default(),
+            std::env::temp_dir().join("mako-space-menus-test.json"),
+            1060,
+            720,
+            1.0,
+            rx,
+        );
+        app.launches = sample_launches();
+        app.refilter(true);
+        let lang = app.appearance.menu_bar.language.resolve(app.system_lang);
+        let (s, t) = (space_strings(lang), shell_core::i18n::app_menu_strings(lang));
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(is_on(&menus, s.filter_all) && !can(&menus, t.back));
+
+        let confirmed = command(&menus, s.filter_confirmed);
+        app.activate_control(app.menu_actions.get(confirmed).unwrap());
+        assert!(is_on(&app.app_menus(), s.filter_confirmed));
+
+        // With a launch open there is a way back, and no list to filter.
+        app.activate_control(Control::LaunchRow("launch-1".into()));
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(can(&menus, t.back) && !can(&menus, s.filter_confirmed));
     }
 }

@@ -17,6 +17,7 @@ mod export;
 mod format_popover;
 mod glyphs;
 mod layout;
+mod menus;
 mod org_views;
 mod overlays;
 mod rich_view;
@@ -44,6 +45,7 @@ use notes_core::{
     StrokePoint, SystemView, ViewMode, doc_to_markdown, evaluate_note_math, find_in_doc,
     find_note_link_trigger, group_notes, matches_smart_folder, replace_tag_in_note, search_notes,
 };
+use shell_core::app_menus::AppMenu;
 use shell_core::i18n::{Language, NotesStrings, fill, notes_strings_in, ui_strings};
 use shell_core::{
     Appearance, DockConfig, DockTheme, IconBitmap, MonitorMetrics, ScreenRect,
@@ -53,6 +55,7 @@ use shell_ipc::NotesMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF};
 
+use crate::app_menus::Actions;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
@@ -338,7 +341,7 @@ pub fn run_notes_app() -> Result<(), PortError> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum MenuAction {
     SortBy(SortBy),
     ToggleSortDirection,
@@ -431,6 +434,8 @@ pub(super) struct NotesApp {
     pub(super) editor_focused: bool,
     pub(super) show_caret: bool,
     closing: bool,
+    /// What the rows of its menus on the menu bar do.
+    menu_actions: Actions<menus::BarAction>,
     lights: Lights,
     chrome_anim: ChromeAnimation,
     lights_tick: Option<Instant>,
@@ -647,6 +652,7 @@ impl NotesApp {
             editor_focused: false,
             show_caret: false,
             closing: false,
+            menu_actions: Actions::default(),
             lights: Lights::default(),
             chrome_anim: ChromeAnimation::default(),
             lights_tick: None,
@@ -4343,6 +4349,11 @@ impl NotesApp {
     /// event handlers can never freeze the displayed frame.
     fn handle_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
         self.dispatch_event(window, event);
+        self.settle(window);
+    }
+
+    /// Has the window show and do what an event, or a row of the menu bar, left to be done.
+    fn settle<W: NotesWindowHost>(&mut self, window: &mut W) {
         if let Some(topmost) = self.pending_keep_on_top.take() {
             window.set_topmost(topmost);
         }
@@ -5275,6 +5286,17 @@ impl NotesApp {
 }
 
 impl AppWindowHandler for NotesApp {
+    fn menus(&mut self) -> Vec<AppMenu> {
+        self.app_menus()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        if let Some(action) = self.menu_actions.get(command) {
+            self.run_bar_action(action);
+        }
+        self.settle(window);
+    }
+
     fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
         let light = self.layout.traffic_lights.hit_button(local_x, local_y);
         standard_chrome_hit_test(
@@ -6191,5 +6213,38 @@ mod tests {
         app.handle_event(&mut host, AppWindowEvent::Minimized);
         assert_eq!(app.frame_buf.capacity(), 0);
         assert_eq!(host.take_paints(), 0);
+    }
+    #[test]
+    fn the_menu_bar_says_what_can_be_done_and_does_it() {
+        use crate::app_menus::testing::{assert_sound, can, command, is_on};
+
+        let mut app = test_app(true);
+        let s = app.strings();
+        app.selected_note = None;
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(!can(&menus, s.format_heading) && !can(&menus, s.action_delete));
+
+        app.create_note(false);
+        app.editor.insert_text("One line");
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(can(&menus, s.action_pin) && can(&menus, shell_core::ui_strings(app.lang()).undo));
+        // Bold is for text that is selected.
+        assert!(!can(&menus, s.format_bold));
+        app.editor.select_all();
+        assert!(can(&app.app_menus(), s.format_bold));
+
+        let heading = command(&menus, s.format_heading);
+        app.run_bar_action(app.menu_actions.get(heading).unwrap());
+        assert!(is_on(&app.app_menus(), s.format_heading));
+        let pin = command(&menus, s.action_pin);
+        app.run_bar_action(app.menu_actions.get(pin).unwrap());
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(can(&menus, s.action_unpin));
+
+        app.link_modal_open = true;
+        assert!(!can(&app.app_menus(), s.new_note));
     }
 }

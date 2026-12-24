@@ -6,6 +6,7 @@ mod alarms;
 mod editor;
 pub(crate) mod glyphs;
 mod layout;
+mod menus;
 mod scene;
 mod stopwatch;
 mod timeline;
@@ -27,6 +28,7 @@ use mako_ui::geom::{inflate, inset_rect};
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::text_field::FieldEvent;
+use shell_core::app_menus::AppMenu;
 use shell_core::calendar::cities::City;
 use shell_core::calendar::{
     CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
@@ -54,6 +56,7 @@ use mako_ui::widgets::popup::{PopupList, Release as PopupRelease};
 use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::alerts::ALARM_SOUNDS;
+use crate::app_menus::Actions;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
@@ -1334,6 +1337,8 @@ struct CalendarApp {
     host_dark: bool,
     maximized: bool,
     closing: bool,
+    /// What the rows of its menus on the menu bar do.
+    menu_actions: Actions<menus::MenuAction>,
     switch: SwitchPhysics,
     sidebar: SidebarPhysics,
     /// The springs of the buttons: their light under the pointer, their swell when pressed.
@@ -1485,6 +1490,7 @@ impl CalendarApp {
             wheel: 0.0,
             lights_tick: None,
             closing: false,
+            menu_actions: Actions::default(),
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
             buttons: ButtonPhysics::default(),
@@ -5407,6 +5413,18 @@ impl CalendarApp {
 }
 
 impl AppWindowHandler for CalendarApp {
+    fn menus(&mut self) -> Vec<AppMenu> {
+        self.app_menus()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        if let Some(action) = self.menu_actions.get(command) {
+            self.run_menu_action(action);
+        }
+        self.update_watch(window.is_minimized());
+        window.set_animating(self.needs_frame(window.is_minimized()));
+    }
+
     fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
         let light = if self.on_card(x, y) {
             None
@@ -8731,5 +8749,37 @@ mod tests {
         assert!(app.card_pop.is_none());
         settle(&mut app);
         assert!(!app.needs_frame(false));
+    }
+    #[test]
+    fn the_menu_bar_says_what_can_be_done_and_does_it() {
+        use crate::app_menus::testing::{assert_sound, can, command, is_on};
+
+        let mut app = app_with(&[]);
+        let s = app.strings;
+        for (section, label) in Section::ALL.into_iter().zip(s.sections) {
+            let menus = app.app_menus();
+            assert_sound(&menus);
+            let show = command(&menus, label);
+            app.run_menu_action(app.menu_actions.get(show).unwrap());
+            assert!(app.section == section);
+            let menus = app.app_menus();
+            assert_sound(&menus);
+            assert!(is_on(&menus, label));
+            assert_eq!(can(&menus, s.today), section == Section::Calendar);
+        }
+        app.show_section(Section::Calendar);
+        app.key(KEY_1 + 1, CTRL);
+        assert!(is_on(&app.app_menus(), s.views[1]));
+
+        let menus = app.app_menus();
+        let hidden = command(&menus, "Trabalho");
+        app.run_menu_action(app.menu_actions.get(hidden).unwrap());
+        assert!(!is_on(&app.app_menus(), "Trabalho"));
+
+        // An open editor has the keyboard: only its text can be edited.
+        app.key(KEY_N, CTRL);
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(!can(&menus, s.new_event) && can(&menus, shell_core::ui_strings(app.lang).paste));
     }
 }

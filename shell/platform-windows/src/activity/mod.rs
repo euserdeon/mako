@@ -10,6 +10,7 @@
 mod energy;
 mod gpu;
 mod layout;
+mod menus;
 mod network;
 mod sampler;
 mod scene;
@@ -28,6 +29,7 @@ use mako_ui::geom::inflate;
 use mako_ui::motion::SmoothScroller;
 use mako_ui::widgets::chrome::Lights;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
+use shell_core::app_menus::AppMenu;
 use shell_core::activity::{
     ActivityPreferences, ActivitySnapshot, ActivityTab, ColumnId, DisplayRow, HistorySample,
     ProcessEntry, ProcessFilter, ProcessKey, RefreshInterval, SystemSummary, TelemetryHistory,
@@ -44,6 +46,7 @@ use shell_ports::{FontSourcePort, PortError, SystemFonts};
 
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
+use crate::app_menus::Actions;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
@@ -299,6 +302,8 @@ struct ActivityApp {
     minimized: bool,
     maximized: bool,
     closing: bool,
+    /// What the rows of its menus on the menu bar do.
+    menu_actions: Actions<MenuAction>,
     present_failures: u8,
 
     width: u32,
@@ -391,6 +396,7 @@ impl ActivityApp {
             minimized: false,
             maximized: false,
             closing: false,
+            menu_actions: Actions::default(),
             present_failures: 0,
             width,
             height,
@@ -1956,6 +1962,17 @@ impl ActivityApp {
 }
 
 impl AppWindowHandler for ActivityApp {
+    fn menus(&mut self) -> Vec<AppMenu> {
+        self.app_menus()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        if let Some(action) = self.menu_actions.get(command) {
+            self.execute_menu_action(action);
+        }
+        window.set_animating(self.needs_frame());
+    }
+
     fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
         standard_chrome_hit_test(
             self.width as f32,
@@ -3099,5 +3116,30 @@ mod tests {
             t4.elapsed().as_secs_f64() * 1000.0,
             (t4.elapsed().as_secs_f64() * 1000.0) / ticks.max(1) as f64
         );
+    }
+    #[test]
+    fn the_menu_bar_says_what_can_be_done_and_does_it() {
+        use crate::app_menus::testing::{assert_sound, can, command, is_on};
+
+        let mut app = test_app(1100, 700, 1.0, false);
+        let s = app.strings();
+        app.selected_pid = None;
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(!can(&menus, s.menu_inspect) && !can(&menus, s.menu_quit_process));
+        assert!(is_on(&menus, s.tab_cpu) && is_on(&menus, s.filter_all));
+
+        let tree = command(&menus, s.filter_hierarchical);
+        app.execute_menu_action(app.menu_actions.get(tree).unwrap());
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(is_on(&menus, s.filter_hierarchical) && !is_on(&menus, s.filter_all));
+        assert!(can(&menus, s.menu_collapse_all));
+
+        // With the search in use, the copy is the text's.
+        app.search_focused = true;
+        let menus = app.app_menus();
+        assert_sound(&menus);
+        assert!(can(&menus, shell_core::ui_strings(app.lang).paste));
     }
 }

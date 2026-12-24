@@ -967,6 +967,12 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
     ],
 ];
 
+/// The panes there are, as the sidebar lists them, and what they are called.
+pub(super) fn panes() -> impl Iterator<Item = (Page, fn(&SettingsStrings) -> &'static str)> {
+    let entries = SIDEBAR_GROUPS.iter().flat_map(|group| group.iter());
+    entries.filter_map(|entry| Some((entry.page?, entry.label)))
+}
+
 pub(super) fn page_icon_spec(page: Page) -> (SidebarGlyph, u32) {
     let lookup = match page {
         Page::WindowButtons => Page::DesktopDock,
