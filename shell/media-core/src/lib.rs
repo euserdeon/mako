@@ -11,6 +11,7 @@ pub mod playback;
 pub mod playlist;
 pub mod ports;
 pub mod prefs;
+pub mod subtitles;
 pub mod tracks;
 
 pub use clock::{
@@ -38,6 +39,12 @@ pub use ports::{
 pub use prefs::{
     MAX_RESUME_ENTRIES, MAX_SUBTITLE_DELAY_MS, MIN_RESUME_DURATION_US, MIN_SUBTITLE_DELAY_MS,
     MediaPreferences, RESUME_END_MARGIN_US, RESUME_START_MARGIN_US, ResumeEntry,
+};
+pub use subtitles::{
+    BitmapSubtitleFrame, BitmapSubtitleRect, MAX_TIMELINE_CUES, SidecarSubtitle, SubtitleAlignment,
+    SubtitleCue, SubtitleLine, SubtitleSpan, SubtitleStyle, SubtitleTimeline,
+    discover_sidecar_candidates, discover_sidecar_subtitles, parse_ass_dialogue_text,
+    parse_ass_fallback, parse_srt, parse_subtitles, parse_webvtt,
 };
 pub use tracks::{
     AudioTrackInfo, SubtitleFormat, SubtitleTrackInfo, TrackId, TrackInventory, TrackKind,
