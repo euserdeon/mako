@@ -931,7 +931,7 @@ fn capsule(rect: RectF, clear: bool, inset: f32, s: f32) -> RectF {
 
 impl SonariApp {
     pub(super) fn separate(&self) -> bool {
-        self.layout.mode == TabLayout::Separate
+        matches!(self.layout.mode, TabLayout::Separate | TabLayout::Vertical)
     }
 
     /// Lays the bar's tabs out in `layout`, where they are now.
@@ -1245,8 +1245,11 @@ mod tests {
             full_screen: false,
             downloads: false,
             extensions: false,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             slide: None,
             drops: &[],
         })

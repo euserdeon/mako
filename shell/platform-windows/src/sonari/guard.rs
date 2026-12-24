@@ -377,7 +377,7 @@ fn make(places: &Places, wanted: Wanted, private: bool) -> Ready {
     if skipped().is_none() && lists.with(&wanted, |lists| write_lists(places, &mark, lists)).is_err() {
         return Ready { written: false, ..off };
     }
-    let kept = private || installed(&folder).is_some_and(|(_, theirs)| theirs == whole);
+    let kept = private || is_made_of(&folder, &whole);
     let written = kept || skipped().is_some_and(|skipped| write_extension(&folder, &mark, &skipped, &wanted.sites).is_ok());
     Ready { written, table: open(), ..off }
 }
@@ -436,20 +436,39 @@ fn manifest(mark: &str, skipped: &str, sites: &[String]) -> Value {
     all
 }
 
-/// The engine's name for the extension in `folder`, and the mark of what it was made of.
-pub(super) fn installed(folder: &Path) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(folder.join(MARK)).ok()?;
+/// The file that says what the engine's profile `name` has: the first there was goes on with the one
+/// it had.
+fn mark_of(name: &str) -> String {
+    match name.strip_prefix("mako-") {
+        Some(id) if shell_core::sonari::profiles::is_id(id) => format!("installed-{id}.txt"),
+        _ => MARK.to_string(),
+    }
+}
+
+/// Whether every profile that has the extension in `folder` has it made of `mark`, and one does: then
+/// so is the folder.
+fn is_made_of(folder: &Path, mark: &str) -> bool {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let marks = files.filter(|file| file.file_name().to_str().is_some_and(|name| name.starts_with("installed") && name.ends_with(".txt")));
+    let mut marks = marks.filter_map(|file| std::fs::read_to_string(file.path()).ok()).peekable();
+    marks.peek().is_some() && marks.all(|text| text.trim().split_once(' ').is_some_and(|(_, theirs)| theirs == mark))
+}
+
+/// The name that the engine's `profile` has for the extension in `folder`, and the mark of what it
+/// was made of there.
+pub(super) fn installed(folder: &Path, profile: &str) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(folder.join(mark_of(profile))).ok()?;
     let (id, mark) = text.trim().split_once(' ')?;
     Some((id.to_string(), mark.to_string()))
 }
 
-/// The engine has the extension of `ready` now, and calls it `id`.
-pub(super) fn set_installed(ready: &Ready, id: &str) {
-    set_installed_here(&Places::here(), ready, id);
+/// The engine's `profile` has the extension of `ready` now, and calls it `id`.
+pub(super) fn set_installed(ready: &Ready, profile: &str, id: &str) {
+    set_installed_here(&Places::here(), ready, profile, id);
 }
 
-fn set_installed_here(places: &Places, ready: &Ready, id: &str) {
-    super::write_atomically(&places.extension.join(MARK), &format!("{id} {}", ready.mark));
+fn set_installed_here(places: &Places, ready: &Ready, profile: &str, id: &str) {
+    super::write_atomically(&places.extension.join(mark_of(profile)), &format!("{id} {}", ready.mark));
     // What was made of other lists is not needed any more.
     let (places, mark) = (places.clone(), ready.lists.clone());
     std::thread::spawn(move || {
@@ -718,8 +737,16 @@ mod tests {
             assert!(places.extension.join(STAND_IN_FOLDER).join(file).exists(), "{file}");
         }
         // The same again is there already; another site changes the extension and not the lists.
-        set_installed_here(&places, &ready, "abcd");
-        assert_eq!(installed(&places.extension), Some(("abcd".to_string(), ready.mark.clone())));
+        set_installed_here(&places, &ready, "Default", "abcd");
+        assert_eq!(installed(&places.extension, "Default"), Some(("abcd".to_string(), ready.mark.clone())));
+        // Another profile has to be given it too, and has its own name for it.
+        assert_eq!(installed(&places.extension, "mako-p1"), None);
+        assert!(is_made_of(&places.extension, &ready.mark));
+        std::fs::write(places.extension.join(mark_of("mako-p1")), "efgh older").unwrap();
+        assert!(!is_made_of(&places.extension, &ready.mark), "one has it made of something else: it is written again");
+        set_installed_here(&places, &ready, "mako-p1", "efgh");
+        assert_eq!(installed(&places.extension, "mako-p1").unwrap().0, "efgh");
+        assert_eq!(installed(&places.extension, "Default").unwrap().0, "abcd");
         let rules = std::fs::metadata(places.extension.join(format!("rules-{}.json", ready.lists))).unwrap().modified().unwrap();
         let other = make(&places, all(&[]), false);
         assert!(other.lists == ready.lists && other.mark != ready.mark && !read("sites.json").contains("news.example"));

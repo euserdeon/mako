@@ -55,6 +55,9 @@ pub enum AnchorPlacement {
     /// Cursor-anchored context menu: opens down-right from the pointer and flips up/left
     /// automatically when near monitor edges.
     Cursor,
+    /// Over what it is of: the menu's own top left corner is the anchor, and near the monitor's
+    /// edges it moves only as far as it has to.
+    Over,
 }
 
 impl AnchorPlacement {
@@ -67,6 +70,7 @@ impl AnchorPlacement {
             Self::Left => Self::Right,
             Self::Right => Self::Left,
             Self::Cursor => Self::Above,
+            Self::Over => Self::Over,
         }
     }
 }
@@ -146,6 +150,7 @@ pub fn compute_menu_origin(
                 (left_x, ay, AnchorPlacement::Left)
             }
         }
+        AnchorPlacement::Over => (ax, ay, AnchorPlacement::Over),
         AnchorPlacement::Cursor => {
             let right_x = ax + gap;
             let left_x = ax - w - gap;
@@ -513,6 +518,12 @@ mod tests {
             compute_menu_origin((1850, 980), menu, monitor, AnchorPlacement::Cursor, margin, 2);
         assert_eq!(resolved, AnchorPlacement::Above);
         assert_eq!((x, y), (1850 - 220 - 2, 980 - 260 - 2));
+
+        // 7. Over a button the menu's corner is where it is told, and never off the monitor
+        let over = |at| compute_menu_origin(at, menu, monitor, AnchorPlacement::Over, margin, gap);
+        assert_eq!(over((400, 300)), (400, 300, AnchorPlacement::Over));
+        let (x, y, _) = over((1850, 980));
+        assert_eq!((x, y), (1920 - margin - 220, 1080 - margin - 260));
     }
 
     #[test]

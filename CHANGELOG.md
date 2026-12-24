@@ -11,6 +11,29 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Sonari's settings have a window of their own:** `Ctrl+,`, any menu or `mako://settings` opens it, and the same one comes forward the second time. It is laid out as Safari's Settings, measured on a Mac: the sections as a row of icons with their names, each as tall as what it has, names on the left of an axis and what they set on its right. Every setting there was is in it, and changes at once in every window.
+  - The search is still there (`Ctrl+F`), and finds what is inside the lists too. `Ctrl+Tab` goes through the sections, `Esc` and `Ctrl+W` close it.
+  - Each kind of permission lists its sites in one box, those open now first: a click chooses one, `Ctrl` and `Shift` more, *Remove* and `Del` take them out, and a double click opens what the site has of its own.
+  - A question mark in the corner of a section says what it is.
+- **Profiles in Sonari:** *Settings → Profiles*. Each has its own cookies, history, Favorites, Tab Groups, pinned tabs and extensions, a name, a sign (36 of them, in a balloon) and a colour (16), and shows as a mark in the toolbar that opens a window of another. Favorites can be shared with the first one, or one folder of them. A sheet asks for the name, the sign, the colour and the Favorites before a profile is made, and a window of it opens. What was there before is the first profile, untouched.
+  - What new windows and new tabs open with is chosen for each profile, or left as in *General*. Its extensions are the other half of its page.
+  - *Open links in a profile*, in *Websites*: a site can have its links from other apps always open in the profile chosen for it, instead of the one last used.
+- **What Safari's settings had and Sonari's did not:**
+  - *Close tabs automatically* after a day, a week or a month without being looked at. Never pinned ones, those of a Tab Group, or one that plays.
+  - *Quick Website Search:* a site searched once is searched from the address field, `wikipedia sun`.
+  - *Another search engine for private windows*, and *Preload Top Hit*.
+  - *Smallest font size* and a *style sheet* of your own for every page.
+  - *Save articles automatically to read without a connection:* the Reading List opens its own copy when the site cannot be reached. Off until it is asked for; turning it off deletes the copies.
+  - *Block all cookies*, *screen sharing* allowed or denied for each site, and *light pages darkened* when Sonari is dark, for all or for each site.
+  - *Private windows lock* when Windows does, or once they are left for ten minutes, and open again with Windows Hello or the Windows password.
+  - *Vertical*, a fourth layout for the tabs: they stand in the sidebar, one under the other, each with its speaker, and the row leaves the window. With the sidebar closed the row is back.
+  - *Favorites on the Start Page:* all of them or one of their folders, chosen for each profile.
+- **Windows' own buttons in Sonari, for who misses them:** *Settings → Appearance → Window buttons* changes the Marbles on the left for minimize, maximize and close on the right, as Windows 11 has them, on every window at once. The Marbles stay the default.
+  - The buttons and where downloads go (their folder, or asking for each) are also chosen on the welcome screen, on the Start Page's right-click menu and under *Customize → Page*.
+- **Three of Sonari's settings do what they say:** they were kept and changed nothing.
+  - *Open pages in tabs instead of windows:* what a page opens goes in a tab, or in a window of its own as big as the page asked. `Shift`-click on a link opens a window, and `Ctrl+Shift`-click turns round whether the new tab comes to the front.
+  - *Show Home button* puts it in the toolbar, after Back and Forward. The middle button opens the homepage in a new tab.
+  - *Show Start Page*, in Search: a click on the address lists Favorites and what is visited the most, before anything is typed.
 - **An emoji picker:** `Win+.`, *Edit → Emoji & Symbols* or Spotlight. It opens under the pointer, and types what is picked in the app in front.
   - It looks and works as macOS' own, whose sizes, colours and times were measured: a card of glass with its arrow on the pointer, six emojis to a row, the groups along the bottom, and macOS' order.
   - Every emoji of Unicode 18 that the PC can show, by group, by name in Mako's six languages, or among the last thirty used. Hold one down, or right-click it, for its skin tones; the one chosen is kept for that emoji.
@@ -332,6 +355,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 - **Closing a tab while its page opens another no longer ends Sonari:** WebView2 is handed the new page and the one that asked for it, and it fell over when the second had just closed. Sonari now checks that both are there; if not, the new tab goes to its address by itself.
+- **A call no longer drops when its tab is left in Sonari:** nor does a shared screen or a recording. Memory Saver put a tab to sleep if it was silent at that moment, so a pause in the talk was enough, and it counted from when the tab was opened: one in front for 20 minutes could go as soon as another was looked at.
+  - Before a tab sleeps, or closes for being old, Sonari asks the engine whether the page or a frame in it has a connection, a microphone, a camera or a screen on. Those stay for as long as it lasts, and nothing is put in the page to know it.
+  - The time counts from when the tab was last looked at or heard.
 - **Sonari's Downloads page follows a file as it comes.** It stood still until something else drew the window again, and then jumped to the end.
 - **Sonari goes on when the graphics card's driver is updated or starts again:** it takes the new device and draws its window again, with the pages as they were. It used to open a plainer window and load every tab again, and there a page could stay over the new tabs, which seemed not to open. Mako's own app windows recover the same way.
 - **Typing in Sonari's address field with the mouse lying still over the list no longer chooses the line under it:** Return opens what was typed. The mouse chooses only once it is really moved, and typing takes the choice back. The same goes for AutoFill's list, the Favorites, Downloads and site popovers, and all of Mako's menus.

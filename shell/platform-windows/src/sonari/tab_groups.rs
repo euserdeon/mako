@@ -32,7 +32,6 @@ use super::left::Reopens;
 use super::menus::{Action, Builder};
 use super::pages::SideRow;
 use super::start_buttons::Beside;
-use super::together::Shared;
 use super::{Damage, SonariApp, command_for, read_or_keep, write_atomically};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_window::{AppWakeHandle, MakoAppWindow, WinModifiers, vk};
@@ -71,7 +70,7 @@ pub(super) fn alt_key(msg: u32, wparam: usize, lparam: isize, mods: WinModifiers
     Some((msg == WM_SYSKEYDOWN).then_some(key))
 }
 
-/// Every window's groups, and the file they are in.
+/// The groups every window of a profile has, and the file they are in.
 #[derive(Default)]
 pub(super) struct Store {
     /// None in a test: nothing is written.
@@ -134,7 +133,7 @@ impl Store {
     }
 
     /// Writes what is due, and has a window woken for what is not yet.
-    fn save_in_time(&self, windows: &[Hosted<SonariApp>]) {
+    fn save_in_time(&self, windows: &[&Hosted<SonariApp>]) {
         let Some(wait) = self.save_in(self.written.get().map(|at| at.elapsed())) else {
             return;
         };
@@ -170,8 +169,7 @@ impl Store {
 
 /// With no window busy: the list hears what each window did to its groups, and the windows hear
 /// what the others did.
-pub(super) fn sync(shared: &Shared, windows: &[Hosted<SonariApp>]) {
-    let store = &shared.groups;
+pub(super) fn sync(store: &Store, windows: &[&Hosted<SonariApp>]) {
     if !store.due.replace(false) {
         store.save_in_time(windows);
         return;
@@ -195,7 +193,7 @@ pub(super) fn sync(shared: &Shared, windows: &[Hosted<SonariApp>]) {
     store.save_in_time(windows);
 }
 
-fn wake_in(wait: Duration, wake: AppWakeHandle) {
+pub(super) fn wake_in(wait: Duration, wake: AppWakeHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(wait);
         wake.wake();
@@ -315,8 +313,7 @@ impl SonariApp {
     }
 
     fn tell_groups(&mut self, window: HWND) {
-        let shared = Rc::clone(&self.shared);
-        let store = &shared.groups;
+        let store = &Rc::clone(&self.group_list);
         let me = window.0 as isize;
         let news = self.tabs.tell(&mut store.list.borrow_mut(), |group| store.speaker(group).is_none_or(|w| w == me));
         let Some(most) = news.iter().map(|(_, told)| *told).max() else {
@@ -332,17 +329,16 @@ impl SonariApp {
 
     /// What it did last goes to the list, before it closes.
     pub(super) fn tell_last(&mut self, window: HWND) {
-        let shared = Rc::clone(&self.shared);
-        if self.groups.heard == shared.groups.version.get() {
+        let list = Rc::clone(&self.group_list);
+        if self.groups.heard == list.version.get() {
             self.tell_groups(window);
         }
-        shared.groups.save();
+        list.save();
     }
 
     /// Follows the list: what other windows did to its groups, and which there are.
     fn hear_groups(&mut self, window: &mut MakoAppWindow) {
-        let shared = Rc::clone(&self.shared);
-        let store = &shared.groups;
+        let store = &Rc::clone(&self.group_list);
         if self.groups.heard == store.version.get() || self.closing {
             return;
         }
@@ -423,6 +419,7 @@ impl SonariApp {
     /// All that is known of tab `id` but the tab itself goes, its page with it.
     pub(super) fn forget_tab(&mut self, id: u64) {
         self.web.close(id);
+        self.rest.forget(id);
         self.asleep.remove(&id);
         self.forms_tab_closed(id);
         if self.find.as_ref().is_some_and(|b| b.tab == id) {
@@ -436,6 +433,7 @@ impl SonariApp {
         }
         self.forget_sheets(id);
         self.errors.remove(&id);
+        self.copies_shown.remove(&id);
         self.privacy.forget_tab(id);
         self.reader.forget_tab(id);
         self.icons.remove(&id);
@@ -472,14 +470,14 @@ impl SonariApp {
         if self.tabs.holds(Some(id)) {
             return true;
         }
-        let shared = Rc::clone(&self.shared);
-        let Some(group) = shared.groups.list.borrow().get(id).cloned() else {
+        let list = Rc::clone(&self.group_list);
+        let Some(group) = list.list.borrow().get(id).cloned() else {
             return false;
         };
         for tab in self.tabs.load(&group) {
             self.sleeps(tab);
         }
-        shared.groups.wake();
+        list.wake();
         true
     }
 
@@ -504,7 +502,7 @@ impl SonariApp {
     }
 
     pub(super) fn group_name(&self, id: GroupId) -> String {
-        self.shared.groups.list.borrow().get(id).map(|g| g.name.clone()).unwrap_or_default()
+        self.group_list.list.borrow().get(id).map(|g| g.name.clone()).unwrap_or_default()
     }
 
     /// Every group: its number and name, in the sidebar's order. A private window has none.
@@ -512,7 +510,7 @@ impl SonariApp {
         if self.private {
             return Vec::new();
         }
-        self.shared.groups.list.borrow().all().iter().map(|g| (g.id, g.name.clone())).collect()
+        self.group_list.list.borrow().all().iter().map(|g| (g.id, g.name.clone())).collect()
     }
 
     /// What the window's own tabs are called: how many there are, as Safari says it.
@@ -563,7 +561,11 @@ impl SonariApp {
         let Some(well) = self.layout.start.well(hit, self.scale) else {
             return;
         };
-        let builder = if hit == Hit::AddGroup { self.add_group_menu() } else { self.groups_menu() };
+        let builder = match hit {
+            Hit::AddGroup => self.add_group_menu(),
+            Hit::Profile => self.profiles_menu(),
+            _ => self.groups_menu(),
+        };
         self.groups.menu = Some(hit);
         self.menu_below(well, builder);
         self.mark_chrome();
@@ -639,7 +641,7 @@ impl SonariApp {
         if let Some((tabs, _)) = self.tabs.set(set) {
             return pages(tabs).map(|t| (t.title.clone(), t.url.clone())).collect();
         }
-        let list = self.shared.groups.list.borrow();
+        let list = self.group_list.list.borrow();
         let group = set.and_then(|id| list.get(id));
         group.map(|g| g.pages().map(|t| (t.title.clone(), t.url.clone())).collect()).unwrap_or_default()
     }
@@ -716,7 +718,7 @@ impl SonariApp {
             self.groups.turned = Some(Instant::now());
             wake_in(WRITE_EVERY, window.wake_handle());
         }
-        self.shared.groups.wake();
+        self.group_list.wake();
     }
 
     /// Woken: the set in front is written, once it was there for a while.
@@ -766,8 +768,8 @@ impl SonariApp {
         }
         self.end_naming(true);
         let word = self.strings().group_untitled;
-        let shared = Rc::clone(&self.shared);
-        let id = shared.groups.change(|list| {
+        let list = Rc::clone(&self.group_list);
+        let id = list.change(|list| {
             let name = list.untitled(word);
             list.create(name)
         });
@@ -788,8 +790,8 @@ impl SonariApp {
     /// The pages another browser had open become a group called after it, to load as they are looked
     /// at. Bringing them again adds those that are new to it.
     pub(super) fn bring_open_tabs(&mut self, browser: &str, tabs: Vec<OpenTab>) -> GroupId {
-        let shared = Rc::clone(&self.shared);
-        shared.groups.change(|list| list.take_in(browser, tabs))
+        let list = Rc::clone(&self.group_list);
+        list.change(|list| list.take_in(browser, tabs))
     }
 
     /// The name of group `id` becomes a field on its line of the sidebar, all of it chosen.
@@ -819,8 +821,8 @@ impl SonariApp {
         };
         self.damage.mark(Damage::Full);
         if keep && field.text() != self.group_name(id) {
-            let shared = Rc::clone(&self.shared);
-            shared.groups.change(|list| list.rename(id, field.text()));
+            let list = Rc::clone(&self.group_list);
+            list.change(|list| list.rename(id, field.text()));
         }
     }
 
@@ -851,11 +853,11 @@ impl SonariApp {
     }
 
     fn delete_group(&mut self, window: &mut MakoAppWindow, id: GroupId) {
-        let shared = Rc::clone(&self.shared);
+        let list = Rc::clone(&self.group_list);
         // What this window did last to the others is not lost by following the list now.
         self.hear_groups(window);
         self.tell_groups(window.hwnd());
-        shared.groups.change(|list| list.remove(id));
+        list.change(|list| list.remove(id));
         self.hear_groups(window);
         self.persist(window);
     }
@@ -899,7 +901,7 @@ impl SonariApp {
             self.show_active(window);
         }
         self.persist(window);
-        self.shared.groups.wake();
+        self.group_list.wake();
         true
     }
 
@@ -913,7 +915,7 @@ impl SonariApp {
             self.tabs.within(set, |tabs| tabs.index_of(id).map(|now| tabs.move_tab(now, at.min(now))));
         }
         self.sleeps(id);
-        self.shared.groups.wake();
+        self.group_list.wake();
         Some(id)
     }
 
@@ -949,8 +951,8 @@ impl SonariApp {
 
     /// Group `id` goes before the `before`th of them, or after the last.
     pub(super) fn move_group(&mut self, id: GroupId, before: usize) {
-        let shared = Rc::clone(&self.shared);
-        shared.groups.change(|list| list.move_before(id, before));
+        let list = Rc::clone(&self.group_list);
+        list.change(|list| list.move_before(id, before));
     }
 
     /// The set after the one in front, or before it.
@@ -958,7 +960,7 @@ impl SonariApp {
         if self.private {
             return;
         }
-        let next = self.shared.groups.list.borrow().step(self.tabs.group(), step);
+        let next = self.group_list.list.borrow().step(self.tabs.group(), step);
         if next != self.tabs.group() {
             self.show_set(window, next, true);
         }
@@ -1005,7 +1007,7 @@ impl SonariApp {
             self.forget_tab(id);
             self.tabs.close(id);
         }
-        self.shared.groups.wake();
+        self.group_list.wake();
     }
 
     /// The other tabs of tab `id`'s set that a menu can close: all of them, and those after it.

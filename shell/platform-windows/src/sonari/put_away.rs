@@ -8,7 +8,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use super::SonariApp;
 
@@ -54,7 +53,6 @@ impl SonariApp {
         self.close_suggestions();
         self.forms.close_list();
         self.leave_chooser();
-        self.controls.close_list(Instant::now());
         self.close_card();
         self.list_dirty = true;
         self.mark_chrome();

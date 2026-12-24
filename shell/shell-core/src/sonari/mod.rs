@@ -19,6 +19,7 @@ pub mod omnibox;
 pub mod open_tabs;
 pub mod parts;
 pub mod privacy;
+pub mod profiles;
 pub mod reader;
 pub mod settings;
 pub mod site_list;
@@ -346,6 +347,8 @@ pub struct Tab {
     pub stack: drops::StackMark,
     /// Its number in its Tab Group, 0 in none.
     pub key: u64,
+    /// When it was last looked at, in seconds since 1970; 0 when nobody wrote it down.
+    pub seen: i64,
 }
 
 impl Tab {
@@ -362,6 +365,7 @@ impl Tab {
             muted: false,
             stack: drops::StackMark::Auto,
             key: 0,
+            seen: 0,
         }
     }
 
@@ -479,6 +483,15 @@ impl Tabs {
             self.active += 1;
         }
         id
+    }
+
+    /// The window's own tabs that nobody has looked at since `before`, to be closed. Never the one
+    /// in front, a pinned one, or one of a Tab Group, which was made to keep it.
+    pub fn unseen_since(&self, before: i64) -> Vec<u64> {
+        let front = self.active_id();
+        let own = if self.group.is_none() { self.tabs.as_slice() } else { &[] };
+        let old = own.iter().filter(|t| !t.pinned && Some(t.id) != front && !t.playing_audio && !t.loading && t.seen > 0 && t.seen <= before);
+        old.map(|t| t.id).collect()
     }
 
     /// Closes tab `id`. The one after it comes to the front, or the one before when it was the
@@ -674,6 +687,11 @@ pub struct SonariPreferences {
     pub session_stacks: Vec<drops::StackMark>,
     /// The Tab Group in front of the window that closed last, `None` for its own tabs.
     pub session_group: Option<groups::GroupId>,
+    /// The pinned tabs of the profiles besides the first, by its id.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub other_pins: std::collections::BTreeMap<String, Vec<String>>,
+    /// Where the top left corner of the Settings window last was, in physical pixels.
+    pub settings_spot: Option<(i32, i32)>,
 }
 
 impl SonariPreferences {
@@ -695,6 +713,22 @@ impl SonariPreferences {
     pub fn to_json_pretty(&self) -> Option<String> {
         serde_json::to_string_pretty(self).ok()
     }
+
+    /// The pinned tabs of `profile`.
+    pub fn pins(&self, profile: &str) -> &[String] {
+        let pins = if profile == profiles::FIRST { Some(&self.pinned) } else { self.other_pins.get(profile) };
+        pins.map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_pins(&mut self, profile: &str, pins: Vec<String>) {
+        if profile == profiles::FIRST {
+            self.pinned = pins;
+        } else if pins.is_empty() {
+            self.other_pins.remove(profile);
+        } else {
+            self.other_pins.insert(profile.to_string(), pins);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -702,6 +736,22 @@ mod tests {
     use super::*;
 
     const GOOGLE: &str = "https://www.google.com/search?q=";
+
+    #[test]
+    fn only_tabs_nobody_looked_at_are_old() {
+        let mut tabs = Tabs::new();
+        let ids: Vec<u64> = (0..6).map(|n| tabs.open(&format!("https://{n}.com/"), false)).collect();
+        for &id in &ids {
+            tabs.get_mut(id).unwrap().seen = 100;
+        }
+        tabs.set_pinned(ids[1], true);
+        tabs.get_mut(ids[2]).unwrap().playing_audio = true;
+        tabs.get_mut(ids[3]).unwrap().seen = 300;
+        tabs.get_mut(ids[4]).unwrap().seen = 0;
+        tabs.select(tabs.index_of(ids[0]).unwrap());
+        assert_eq!(tabs.unseen_since(200), [ids[5]], "in front, pinned, heard, seen since and unknown ones stay");
+        assert!(tabs.unseen_since(99).is_empty());
+    }
 
     #[test]
     fn a_new_tab_comes_after_all_the_pinned_ones() {
@@ -762,6 +812,9 @@ mod tests {
         chosen.settings.tab_layout = TabLayout::Drops;
         let again = SonariPreferences::from_json(&chosen.to_json_pretty().unwrap()).unwrap();
         assert_eq!(again.settings.tab_layout, TabLayout::Drops, "Drops chosen in Settings stays");
+        chosen.settings.tab_layout = TabLayout::Vertical;
+        let again = SonariPreferences::from_json(&chosen.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(again.settings.tab_layout, TabLayout::Vertical);
     }
 
     #[test]

@@ -118,6 +118,7 @@ impl SonariApp {
             "enable" => {
                 let on = m["enabled"].as_bool().unwrap_or(true);
                 self.web.extensions(ExtensionOp::Enable(ext.clone(), on));
+                self.extensions_changed = true;
                 if let Some(e) = self.installed(&ext) {
                     let mut now = info(e);
                     now["enabled"] = json!(on);

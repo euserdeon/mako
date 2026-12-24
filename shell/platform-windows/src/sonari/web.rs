@@ -60,11 +60,15 @@ use super::cursor::{self, CursorAsk, Said};
 use super::dialog::{Answer, Ask, AskKind};
 use super::block_lists;
 use super::guard::{self, Blocked, Guard, Heard, Instead, MAY_BE_A_FILE, Ready, Upset, Wanted};
-use super::page_looks::{self, Born, Giver, Shared};
+use super::page_looks::{self, Born, Given, Giver, Shared};
+use super::offline;
+use super::page_rules::{self, Rules};
+use super::page_style;
 use super::image;
 use super::prefs::Waiting;
 use super::picture::{self, Picture, Want};
 use super::site_data::{self, SiteAsk};
+use super::work;
 use crate::app_window::{AppWakeHandle, WinModifiers};
 use crate::window_drop::{Phase, Step};
 
@@ -111,6 +115,8 @@ pub(super) enum Note {
     CursorSaid { id: u64, said: Said },
     Favicon { id: u64, icon: Option<IconBitmap> },
     Audio { id: u64, playing: bool },
+    /// Page `id`, asked ([`Web::ask_work`]), is in a call, records or shares the screen, or not.
+    Works { id: u64, works: bool },
     /// The page's zoom changed (Ctrl and the wheel, Ctrl and +).
     Zoom { id: u64, zoom: f64 },
     /// A picture of the page, for the tab overview.
@@ -135,6 +141,8 @@ pub(super) enum Note {
     /// What `site` keeps on this PC was counted, or cleared (see `site_data.rs`).
     SiteKeeps { site: String, cookies: usize, bytes: u64 },
     SiteEmptied { site: String },
+    /// Every site that keeps cookies here, and how many.
+    EverySite(Vec<(String, usize)>),
     /// The search found `count` matches of its term, `active` the one in front.
     FindCount { id: u64, count: i32, active: i32 },
     /// The extensions the engine has, after asking or changing them.
@@ -143,6 +151,8 @@ pub(super) enum Note {
     ExtensionAdded { id: String, folder: PathBuf },
     /// The engine would not add an extension.
     ExtensionFailed,
+    /// The copy of an article that was asked for is made, or could not be.
+    Copied,
     /// Where the link under the mouse goes (empty when there is none), for the status bar.
     Status { id: u64, text: String },
     /// The page asks something (a permission, alert, sign-in) and waits for the answer.
@@ -213,6 +223,9 @@ pub(super) enum DownloadEnd {
     Kept(bool),
 }
 
+/// Closes a page nobody sees.
+type Closing = Box<dyn FnOnce()>;
+
 /// A page's request for a new one, held open until its tab's page exists.
 pub(super) struct Popup {
     /// The tab whose page asks.
@@ -222,6 +235,8 @@ pub(super) struct Popup {
     pub(super) user: bool,
     /// Asked for by the middle button on a link: a tab behind this one.
     pub(super) middle: bool,
+    /// How big the page wants it, in its own pixels, when it said.
+    pub(super) size: Option<(u32, u32)>,
     /// The page that asks. Its tab may close before the new one is made.
     asker: Option<ICoreWebView2>,
     args: ICoreWebView2NewWindowRequestedEventArgs,
@@ -257,6 +272,8 @@ pub(super) struct Post {
 
 /// A question the engine is holding a page on, until it is answered.
 enum Pending {
+    /// A page asks to show the screen, or a window: the engine then has the person choose which.
+    Screen(ICoreWebView2ScreenCaptureStartingEventArgs, ICoreWebView2Deferral),
     Permission(ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral),
     Script(ICoreWebView2ScriptDialogOpeningEventArgs, ICoreWebView2Deferral),
     SignIn(ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
@@ -287,6 +304,12 @@ impl Pending {
         // SAFETY: The event's own arguments and deferral, on this thread.
         unsafe {
             match self {
+                Self::Screen(args, deferral) => {
+                    if answer != Answer::Allow {
+                        let _ = args.SetCancel(true);
+                    }
+                    let _ = deferral.Complete();
+                }
                 Self::Permission(args, deferral) => {
                     let state = if answer == Answer::Allow {
                         COREWEBVIEW2_PERMISSION_STATE_ALLOW
@@ -502,6 +525,8 @@ const STORE_SCRIPT: &str = include_str!("store.js");
 const AUTOFILL_SCRIPT: &str = include_str!("autofill.js");
 /// A page's `<select>` lists, shown in Sonari's own menu.
 const SELECT_SCRIPT: &str = include_str!("select.js");
+/// Tells how a site is searched, for the address field to search it.
+const QUICK_SCRIPT: &str = include_str!("quick.js");
 /// Finds a page's article and shows it by itself (see `reader_ui.rs`).
 const READER_SCRIPT: &str = include_str!("reader.js");
 /// The name of the world it runs in, where the page's own scripts do not reach it.
@@ -533,6 +558,23 @@ pub(super) fn ask_devtools(view: &ICoreWebView2, method: &str, params: &str, don
     }));
     // SAFETY: A DevTools method on this thread's page.
     let _ = unsafe { view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) };
+}
+
+/// As [`ask_devtools`], of the frame of `view` that `session` is about; without a name, of the page.
+pub(super) fn ask_frame_devtools(view: &ICoreWebView2, session: &str, method: &str, params: &str, done: impl FnOnce(String) + 'static) {
+    if session.is_empty() {
+        return ask_devtools(view, method, params, done);
+    }
+    let Ok(view) = view.cast::<ICoreWebView2_11>() else {
+        return done(String::new());
+    };
+    let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+        done(if result.is_ok() { json } else { String::new() });
+        Ok(())
+    }));
+    let (session, method, params) = (HSTRING::from(session), HSTRING::from(method), HSTRING::from(params));
+    // SAFETY: A DevTools method on this thread's page.
+    let _ = unsafe { view.CallDevToolsProtocolMethodForSession(&session, &method, &params, &handler) };
 }
 
 /// What is asked of the Reader in a page.
@@ -622,7 +664,7 @@ fn for_a_frame(request: &ICoreWebView2WebResourceRequest) -> bool {
 
 /// Hears DevTools event `event` of `view`, for as long as the receiver is kept: `hear` gets what it
 /// says and the session it is from, which has no name when that is the page's own.
-fn on_devtools(view: &ICoreWebView2, event: &str, hear: impl Fn(String, String) + 'static) -> Option<ICoreWebView2DevToolsProtocolEventReceiver> {
+pub(super) fn on_devtools(view: &ICoreWebView2, event: &str, hear: impl Fn(String, String) + 'static) -> Option<ICoreWebView2DevToolsProtocolEventReceiver> {
     let handler = webview2_com::DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
         if let Some(args) = args {
             // SAFETY: Reads what the engine handed this callback.
@@ -737,6 +779,7 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::FullScreen { id, .. }
         | Note::Favicon { id, .. }
         | Note::Audio { id, .. }
+        | Note::Works { id, .. }
         | Note::Zoom { id, .. }
         | Note::Preview { id, .. }
         | Note::Store { id, .. }
@@ -788,6 +831,20 @@ fn profile_of(view: &ICoreWebView2) -> Option<ICoreWebView2Profile7> {
             .and_then(|p| p.cast::<ICoreWebView2Profile7>())
             .ok()
     }
+}
+
+/// What `profile` is called.
+fn name_of(profile: &ICoreWebView2Profile7) -> String {
+    // SAFETY: Asks this thread's profile for its name.
+    read(|out| unsafe { profile.ProfileName(out) })
+}
+
+/// New options for a page, on a runtime that has them.
+fn new_options(environment: &ICoreWebView2Environment) -> Option<(ICoreWebView2Environment10, ICoreWebView2ControllerOptions)> {
+    let env: ICoreWebView2Environment10 = environment.cast().ok()?;
+    // SAFETY: A new object of this thread's engine.
+    let options = unsafe { env.CreateCoreWebView2ControllerOptions() }.ok()?;
+    Some((env, options))
 }
 
 fn extension_info(item: &ICoreWebView2BrowserExtension) -> ExtensionInfo {
@@ -881,8 +938,9 @@ fn run_guard(profile: ICoreWebView2Profile7, ready: Ready, tell: impl Fn(bool) +
         return tell(false);
     }
     let again = profile.clone();
+    let name = name_of(&profile);
     with_extensions(&profile, move |all| {
-        let kept = guard::installed(&ready.folder);
+        let kept = guard::installed(&ready.folder, &name);
         let ours = kept.and_then(|(id, mark)| Some((all.into_iter().find(|e| extension_info(e).id == id)?, mark)));
         match ours {
             None if !ready.on() => tell(false),
@@ -894,7 +952,7 @@ fn run_guard(profile: ICoreWebView2Profile7, ready: Ready, tell: impl Fn(bool) +
                 let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, added| {
                     match result.ok().and(added) {
                         Some(item) => {
-                            guard::set_installed(&ready, &extension_info(&item).id);
+                            guard::set_installed(&ready, &name, &extension_info(&item).id);
                             switch(&item, true, tell.clone());
                         }
                         None => tell(false),
@@ -905,6 +963,48 @@ fn run_guard(profile: ICoreWebView2Profile7, ready: Ready, tell: impl Fn(bool) +
                 if unsafe { again.AddBrowserExtension(&path, &handler) }.is_err() {
                     failed(false);
                 }
+            }
+        }
+    });
+}
+
+/// Has the pages of `profile` go by `rules`, and calls `done` once that is so. `key` is what the
+/// profile is called where that is kept.
+fn run_rules(profile: ICoreWebView2Profile7, key: String, rules: Rules, done: Box<dyn FnOnce()>) {
+    let again = profile.clone();
+    with_extensions(&profile, move |all| {
+        let folder = page_rules::folder();
+        let ours = page_rules::installed(&folder, &key).and_then(|(id, mark)| Some((all.into_iter().find(|e| extension_info(e).id == id)?, mark)));
+        match ours {
+            Some((_, mark)) if rules.any() && mark == rules.mark() => done(),
+            Some((item, _)) if !rules.any() => {
+                page_rules::set_installed(&folder, &key, None);
+                let mut done = Some(done);
+                let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                    if let Some(done) = done.take() {
+                        done();
+                    }
+                    Ok(())
+                }));
+                // SAFETY: Removes this thread's extension.
+                let _ = unsafe { item.Remove(&handler) };
+            }
+            _ if !rules.any() || page_rules::write(&folder, rules).is_err() => done(),
+            // Not there yet, or it says something else: the engine reads the folder again.
+            _ => {
+                let mut done = Some(done);
+                let path = HSTRING::from(folder.as_os_str());
+                let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, added| {
+                    if let Some(item) = result.ok().and(added) {
+                        page_rules::set_installed(&folder, &key, Some((&extension_info(&item).id, &rules.mark())));
+                    }
+                    if let Some(done) = done.take() {
+                        done();
+                    }
+                    Ok(())
+                }));
+                // SAFETY: Hands this thread's profile a folder.
+                let _ = unsafe { again.AddBrowserExtension(&path, &handler) };
             }
         }
     });
@@ -964,6 +1064,18 @@ pub(super) struct Common {
     /// The settings the first of them started with. The engine takes its options once: another
     /// one asked for with others, while it runs, is refused.
     started: Rc<RefCell<Option<SonariSettings>>>,
+    /// Those the private windows' own started with, and whether it is an engine of their own.
+    started_private: Rc<RefCell<Option<SonariSettings>>>,
+    private_apart: Rc<Cell<bool>>,
+    /// What each profile's pages were told to go by.
+    rules: Rc<RefCell<HashMap<String, Rules>>>,
+}
+
+/// A page loaded before it was asked for: nobody sees or hears it, and what it says waits.
+struct Early {
+    id: u64,
+    url: String,
+    said: Vec<Note>,
 }
 
 #[path = "web_files.rs"]
@@ -1095,6 +1207,10 @@ struct Page {
     reading: Rc<Cell<Reading>>,
     /// It has no page yet, or an empty one: the interface's colour shows there.
     bare: Rc<Cell<bool>>,
+    /// The user's own style sheet, which it is given.
+    sheet: Option<Rc<Given>>,
+    /// Hears what it has, when it is asked whether it is at work.
+    ear: work::Ear,
 }
 
 /// The cursor a page asks for: a system one, a picture of its own (kept as a copy, as the engine
@@ -1379,6 +1495,16 @@ pub(super) struct Web {
     extension_queue: Vec<ExtensionOp>,
     /// What is asked about sites until a page comes to ask through.
     site_queue: Vec<SiteAsk>,
+    /// What closes the page that loads an article nobody sees.
+    copying: Rc<RefCell<Option<Closing>>>,
+    /// The script that dresses its pages in the user's own style sheet.
+    sheet: Option<String>,
+    /// A page loaded before it was asked for.
+    early: Option<Early>,
+    /// What the engine calls the profile of its pages; none is its own.
+    profile: Option<String>,
+    /// The profiles deleted, until the engine runs and hears of it.
+    profiles_gone: Vec<String>,
     common: Common,
     /// Where the files asked about go, answered on a thread of its own.
     chosen: Arc<Mutex<Vec<Chosen>>>,
@@ -1453,6 +1579,10 @@ fn engine_flags(set: &SonariSettings, private: bool) -> String {
     if block_cookies {
         flags.push("--test-third-party-cookie-phaseout".to_string());
     }
+    // Elsewhere an extension says it (`page_rules.rs`), which a private page does not go by.
+    if private && set.least_font > 0 {
+        flags.push(format!("--blink-settings=minimumFontSize={}", set.least_font));
+    }
     // Memory Saver: no renderer kept warm for the next site, and at its most, no page kept alive
     // behind the one in front for Back.
     let mut off = Vec::new();
@@ -1466,6 +1596,16 @@ fn engine_flags(set: &SonariSettings, private: bool) -> String {
         flags.push(format!("--disable-features={}", off.join(",")));
     }
     flags.join(" ")
+}
+
+/// Whether the light pages at `url` are darkened: when that was asked for, and Sonari is dark.
+fn darkens(set: &SonariSettings, url: &str) -> bool {
+    let dark = match set.theme {
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+        ThemeChoice::Device => crate::app_window::windows_apps_use_dark_theme(),
+    };
+    dark && url.starts_with("http") && set.darken_for(url)
 }
 
 /// What `set` has pages say the browser is, when that is `chrome`, by its client hints too.
@@ -1486,7 +1626,7 @@ pub(super) fn read(get: impl FnOnce(&mut PWSTR) -> windows_core_wv::Result<()>) 
     }
 }
 
-fn read_bool(get: impl FnOnce(&mut BOOL) -> windows_core_wv::Result<()>) -> bool {
+pub(super) fn read_bool(get: impl FnOnce(&mut BOOL) -> windows_core_wv::Result<()>) -> bool {
     let mut value = BOOL::default();
     get(&mut value).is_ok() && value.as_bool()
 }
@@ -1509,6 +1649,7 @@ impl Web {
         language: &str,
         claims: fn(u16, WinModifiers) -> bool,
         private: bool,
+        profile: Option<String>,
         settings: &SonariSettings,
     ) -> Self {
         // One engine for all the windows of a kind.
@@ -1538,9 +1679,14 @@ impl Web {
             chosen: Arc::default(),
             gone: Rc::default(),
             language: language.to_string(),
+            early: None,
+            sheet: page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css))),
+            profile,
+            profiles_gone: Vec::new(),
             extensions_on: true,
             extension_queue: Vec::new(),
             site_queue: Vec::new(),
+            copying: Rc::default(),
             overlay: None,
             overlay_url: String::new(),
             overlay_for: None,
@@ -1593,10 +1739,25 @@ impl Web {
     fn create_environment(&self) -> windows_core_wv::Result<()> {
         let language = self.language.as_str();
         let options = CoreWebView2EnvironmentOptions::default();
-        let set = self.common.started.borrow_mut().get_or_insert_with(|| self.policy.borrow().clone()).clone();
-        let flags = engine_flags(&set, self.private);
-        // One folder has one engine, with one set of options. A private window keeps nothing in it.
-        let folder = if flags == engine_flags(&set, false) { data_folder() } else { data_folder().with_file_name("SonariPrivate") };
+        let now = self.policy.borrow().clone();
+        let mut started = self.common.started.borrow_mut();
+        let mut set = started.as_ref().unwrap_or(&now).clone();
+        let mut folder = data_folder();
+        // One folder has one engine, with one set of options. A private window keeps nothing in it,
+        // and with options of its own it has a folder apart, whose engine starts with those of now.
+        if self.private {
+            let own = self.common.started_private.borrow_mut().get_or_insert(now).clone();
+            if engine_flags(&own, true) != engine_flags(&set, false) {
+                folder.set_file_name("SonariPrivate");
+                self.common.private_apart.set(true);
+                set = own;
+            }
+        }
+        if !self.common.private_apart.get() || !self.private {
+            started.get_or_insert_with(|| set.clone());
+        }
+        drop(started);
+        let flags = if self.private && !self.common.private_apart.get() { engine_flags(&set, false) } else { engine_flags(&set, self.private) };
         // SAFETY: Plain settings on an options object nobody else holds yet.
         unsafe {
             options.set_language(language.to_string());
@@ -1638,8 +1799,117 @@ impl Web {
         self.failed
     }
 
+    /// Has every page of this window's profile go by the settings' smallest letters and cookies.
+    /// `view` is one of them; without any it waits for the first.
+    fn keep_rules(&mut self, view: Option<&ICoreWebView2>) {
+        let rules = Rules::of(&self.policy.borrow());
+        let profile = match &self.profile {
+            _ if self.private && self.common.private_apart.get() => "private".to_string(),
+            Some(name) if !self.private => name.clone(),
+            _ => "first".to_string(),
+        };
+        // What a private page goes by is its profile's, in the engine they share.
+        if self.common.rules.borrow().get(&profile) == Some(&rules) || self.environment.is_none() {
+            return;
+        }
+        let folder = page_rules::folder();
+        if rules.any() || page_rules::installed(&folder, &profile).is_some() {
+            if self.private {
+                self.with_unseen_page(None, {
+                    let profile = profile.clone();
+                    move |view, close| match profile_of(view) {
+                        Some(engine) => run_rules(engine, profile, rules, close),
+                        None => close(),
+                    }
+                });
+            } else if let Some(engine) = view.or_else(|| self.pages.values().next().map(|p| &p.view)).and_then(profile_of) {
+                run_rules(engine, profile.clone(), rules, Box::new(|| {}));
+            } else {
+                return;
+            }
+        }
+        self.common.rules.borrow_mut().insert(profile, rules);
+    }
+
+    /// Loads `url` for tab `id`, which has no page, before it is asked for.
+    pub(super) fn open_early(&mut self, id: u64, url: &str) {
+        if self.failed || self.environment.is_none() || self.pages.contains_key(&id) || self.waiting.contains_key(&id) {
+            return;
+        }
+        self.drop_early(None);
+        self.early = Some(Early { id, url: url.to_string(), said: Vec::new() });
+        self.begin(id, Start::Url(url.to_string()));
+    }
+
+    /// The page loaded before it was asked for goes, unless it is at `but`.
+    pub(super) fn drop_early(&mut self, but: Option<&str>) {
+        if let Some(early) = self.early.take_if(|early| Some(early.url.as_str()) != but) {
+            self.close(early.id);
+        }
+    }
+
+    fn is_early(&self, id: u64) -> bool {
+        self.early.as_ref().is_some_and(|early| early.id == id)
+    }
+
+    /// Tab `id` goes to `url`: the page already loaded for it is it now, or goes.
+    fn early_becomes(&mut self, id: u64, url: &str) -> bool {
+        let Some(early) = self.early.take_if(|early| early.id == id) else {
+            return false;
+        };
+        if early.url != url || !(self.pages.contains_key(&id) || self.waiting.contains_key(&id)) {
+            self.close(id);
+            return false;
+        }
+        if self.policy.borrow().sound
+            && let Some(view8) = self.view(id).and_then(|view| view.cast::<ICoreWebView2_8>().ok())
+        {
+            // SAFETY: This thread's page is heard from now on.
+            let _ = unsafe { view8.SetIsMuted(false) };
+        }
+        let mut notes = self.notes.borrow_mut();
+        for note in early.said.into_iter().rev() {
+            notes.push_front(note);
+        }
+        drop(notes);
+        self.wake.wake();
+        true
+    }
+
+    /// Keeps what the page loaded early says for when it is asked for. One that asks for something,
+    /// or that is no page, goes.
+    fn hush_early(&mut self, out: &mut Vec<Note>) {
+        let Some(id) = self.early.as_ref().map(|early| early.id) else {
+            return;
+        };
+        let (theirs, others): (Vec<Note>, Vec<Note>) = std::mem::take(out).into_iter().partition(|note| match note {
+            Note::DownloadStarted { page, .. } => *page == id,
+            note => note_page(note) == Some(id),
+        });
+        *out = others;
+        let asks = |note: &Note| {
+            matches!(
+                note,
+                Note::Ask(_) | Note::Coming { .. } | Note::DownloadStarted { .. } | Note::OpenApp { .. } | Note::CloseAsked { .. } | Note::Crashed { .. } | Note::Failed { .. }
+            )
+        };
+        if theirs.iter().any(asks) {
+            self.drop_early(None);
+        } else if let Some(early) = self.early.as_mut() {
+            early.said.extend(theirs);
+        }
+    }
+
+    /// What wakes the window.
+    pub(super) fn wakes(&self) -> AppWakeHandle {
+        self.wake
+    }
+
     /// Opens a page `id` on `url`, as soon as the engine is there.
     pub(super) fn open(&mut self, id: u64, url: &str) {
+        if self.early_becomes(id, url) {
+            return;
+        }
         self.begin(id, Start::Url(url.to_string()));
     }
 
@@ -1982,11 +2252,13 @@ impl Web {
                 })),
                 &mut token,
             );
-            let gives = giver.clone();
+            let (gives, way) = (giver.clone(), line.clone());
             let _ = view.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |view, args| {
                     if let (Some(view), Some(args)) = (view, args) {
-                        gives.sets_off(&view, &read(|out| args.Uri(out)));
+                        let url = read(|out| args.Uri(out));
+                        gives.darken(&view, way.policy(|set| darkens(set, &url)));
+                        gives.sets_off(&view, &url);
                     }
                     Ok(())
                 })),
@@ -2331,7 +2603,7 @@ impl Web {
                     Ok(())
                 }),
             );
-            match self.private_options(&environment) {
+            match self.page_options(&environment) {
                 // SAFETY: Asks for a private page drawn into a visual of this window.
                 Some((env, options)) => unsafe {
                     env.CreateCoreWebView2CompositionControllerWithOptions(
@@ -2361,7 +2633,7 @@ impl Web {
                     Ok(())
                 },
             ));
-            match self.private_options(&environment) {
+            match self.page_options(&environment) {
                 // SAFETY: Asks for a private page in a child window of this window.
                 Some((env, options)) => unsafe {
                     env.CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
@@ -2376,21 +2648,93 @@ impl Web {
         }
     }
 
-    /// The options of a private page, when this window is one and the runtime can.
-    fn private_options(
+    /// The options of a page of this window's: private, or of a profile besides the engine's own.
+    fn page_options(
         &self,
         environment: &ICoreWebView2Environment,
     ) -> Option<(ICoreWebView2Environment10, ICoreWebView2ControllerOptions)> {
-        if !self.private {
+        if !self.private && self.profile.is_none() {
             return None;
         }
-        let env: ICoreWebView2Environment10 = environment.cast().ok()?;
+        let (env, options) = new_options(environment)?;
         // SAFETY: Plain settings on a new options object.
         unsafe {
-            let options = env.CreateCoreWebView2ControllerOptions().ok()?;
-            options.SetIsInPrivateModeEnabled(true).ok()?;
-            Some((env, options))
+            match &self.profile {
+                _ if self.private => options.SetIsInPrivateModeEnabled(true).ok()?,
+                Some(profile) => options.SetProfileName(&HSTRING::from(profile.as_str())).ok()?,
+                None => {}
+            }
         }
+        Some((env, options))
+    }
+
+    /// The pages made from now on are of `profile`: those there are, which nobody sees, go.
+    pub(super) fn wear_profile(&mut self, profile: Option<String>) {
+        if self.profile == profile {
+            return;
+        }
+        self.profile = profile;
+        self.profiled = false;
+        self.early = None;
+        for (_, page) in self.pages.drain() {
+            Self::release(page);
+        }
+        // One on its way is closed as it comes.
+        self.waiting.clear();
+        self.site_queue.clear();
+        self.extension_queue.clear();
+    }
+
+    /// The engine forgets `profile` and all that was kept in it, once it runs.
+    pub(super) fn delete_profile(&mut self, profile: String) {
+        self.profiles_gone.push(profile);
+        self.run_profiles_gone();
+    }
+
+    fn run_profiles_gone(&mut self) {
+        let Some(environment) = self.environment.clone() else {
+            return;
+        };
+        drop(environment);
+        for name in std::mem::take(&mut self.profiles_gone) {
+            // Only a page of it reaches it: it closes with all the others of the profile.
+            self.with_unseen_page(Some(&name), |view, close| {
+                // SAFETY: This thread's page, which nobody sees, and its profile.
+                let deleted = unsafe {
+                    let profile = view.cast::<ICoreWebView2_13>().and_then(|view| view.Profile());
+                    profile.and_then(|profile| profile.cast::<ICoreWebView2Profile8>()).and_then(|profile| profile.Delete())
+                };
+                if deleted.is_err() {
+                    close();
+                }
+            });
+        }
+    }
+
+    /// Gives `then` a page of `profile`, or of the engine's first, that nobody sees, and what
+    /// closes it.
+    fn with_unseen_page(&self, profile: Option<&str>, then: impl FnOnce(&ICoreWebView2, Box<dyn FnOnce()>) + 'static) {
+        let Some((env, options)) = self.environment.as_ref().and_then(new_options) else {
+            return;
+        };
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller: Option<ICoreWebView2Controller>| {
+            let Some(controller) = result.ok().and(controller) else {
+                return Ok(());
+            };
+            // SAFETY: This thread's page, just made.
+            match unsafe { controller.CoreWebView2() } {
+                Ok(view) => then(&view, Box::new(move || {
+                    let _ = close_unseen(Some(controller));
+                })),
+                Err(_) => close_unseen(Some(controller))?,
+            }
+            Ok(())
+        }));
+        // SAFETY: Asks for a page of that profile, never shown, in this window.
+        let _ = unsafe {
+            let named = profile.map_or(Ok(()), |name| options.SetProfileName(&HSTRING::from(name)));
+            named.and_then(|()| env.CreateCoreWebView2ControllerWithOptions(wv_hwnd(self.hwnd), &options, &handler))
+        };
     }
 
     /// What the pages said since the last time, with the engine's own work done first.
@@ -2449,6 +2793,7 @@ impl Web {
                     }
                     self.environment = environment;
                     self.failed = !ok;
+                    self.run_profiles_gone();
                     if ok {
                         let ids: Vec<u64> = self.waiting.keys().copied().collect();
                         for id in ids {
@@ -2550,6 +2895,7 @@ impl Web {
                 }
             }
         }
+        self.hush_early(&mut out);
         out
     }
 
@@ -2583,10 +2929,12 @@ impl Web {
         let cursor_ask = CursorAsk::new(&view, move || tell(Note::CursorSaid { id, said: Said::Shown }));
         self.run_extension_queue(&view);
         self.run_guard(Some(&view));
+        self.keep_rules(Some(&view));
         self.apply_to(&view);
+        let sheet = self.sheet.as_deref().filter(|_| giver.is_some()).map(|js| page_looks::give(&view, String::new(), js));
         self.block_images(&view);
-        // Sound off for every site: new pages start muted.
-        if !self.policy.borrow().sound
+        // Sound off for every site: new pages start muted. So does one nobody asked for yet.
+        if (!self.policy.borrow().sound || self.is_early(id))
             && let Ok(view8) = view.cast::<ICoreWebView2_8>()
         {
             // SAFETY: Mutes this thread's new page.
@@ -2622,6 +2970,8 @@ impl Web {
                 giver,
                 reading,
                 bare,
+                sheet,
+                ear: work::Ear::default(),
             },
         );
         // Only let go of, it would stay in the window for good, over whatever comes.
@@ -2791,12 +3141,17 @@ impl Web {
                         }
                         return Ok(());
                     }
+                    let size = args.WindowFeatures().ok().filter(|asked| read_bool(|out| asked.HasSize(out))).and_then(|asked| {
+                        let (mut wide, mut tall) = (0, 0);
+                        (asked.Width(&mut wide).is_ok() && asked.Height(&mut tall).is_ok()).then_some((wide, tall))
+                    });
                     if let Ok(deferral) = args.GetDeferral() {
                         let _ = args.SetHandled(true);
                         tell(Note::Popup(Popup {
                             tab: id,
                             url,
                             user,
+                            size,
                             middle: way.owner().middle.get().is_some_and(|at| at.elapsed() < MIDDLE_LASTS),
                             asker: sender,
                             args,
@@ -2884,6 +3239,36 @@ impl Web {
                 })),
                 &mut token,
             )?;
+            if let Ok(view27) = view.cast::<ICoreWebView2_27>() {
+                let (way, asks, tell) = (line.clone(), self.common.asks.clone(), note.clone());
+                view27.add_ScreenCaptureStarting(
+                    &webview2_com::ScreenCaptureStartingEventHandler::create(Box::new(move |view, args| {
+                        let (Some(view), Some(args)) = (view, args) else {
+                            return Ok(());
+                        };
+                        let url = read(|out| view.Source(out));
+                        tell(Note::PermissionSeen { id, kind: PermissionKind::Screen });
+                        match way.policy(|set| set.permission_for(&url, PermissionKind::Screen)) {
+                            Permission::Allow => {}
+                            Permission::Deny => args.SetCancel(true)?,
+                            Permission::Ask => {
+                                let deferral = args.GetDeferral()?;
+                                let request = asks.borrow_mut().keep(id, Pending::Screen(args, deferral));
+                                tell(Note::Ask(Ask {
+                                    request,
+                                    tab: id,
+                                    origin: origin_of(&url),
+                                    url,
+                                    kind: AskKind::Permission(PermissionKind::Screen),
+                                    message: String::new(),
+                                }));
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             let asks = self.common.asks.clone();
             let tell = note.clone();
             view.add_ScriptDialogOpening(
@@ -2973,6 +3358,12 @@ impl Web {
                 &HSTRING::from(SELECT_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
             );
+            if !self.private && id != OVERLAY {
+                let _ = view.AddScriptToExecuteOnDocumentCreated(
+                    &HSTRING::from(QUICK_SCRIPT),
+                    &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
+            }
             let tell = note.clone();
             view.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
@@ -3531,6 +3922,9 @@ impl Web {
     }
 
     pub(super) fn navigate(&mut self, id: u64, url: &str) {
+        if self.early_becomes(id, url) {
+            return;
+        }
         if let Some(start) = self.held.get_mut(&id) {
             *start = Start::Url(url.to_string());
         } else if let Some(view) = self.view(id) {
@@ -3552,6 +3946,54 @@ impl Web {
         }
     }
 
+    /// Back from a copy of a page that did not come: past that page, which would not come again.
+    pub(super) fn back_over(&self, id: u64) {
+        let Some(view) = self.view(id) else {
+            return;
+        };
+        let page = view.clone();
+        ask_devtools(view, "Page.getNavigationHistory", "{}", move |answer| match offline::before_copy(&answer) {
+            Some(entry) => devtools(&page, "Page.navigateToHistoryEntry", &format!(r#"{{"entryId":{entry}}}"#), || {}),
+            // SAFETY: History on this thread's page.
+            None => drop(unsafe { page.GoBack() }),
+        });
+    }
+
+    /// Whether any page is there, and the engine with it.
+    pub(super) fn has_pages(&self) -> bool {
+        self.environment.is_some() && !self.pages.is_empty()
+    }
+
+    /// Writes the page at `url` whole in `path`: as tab `open` has it, or loaded for this by a page
+    /// that nobody sees. `Note::Copied` says when it is over.
+    pub(super) fn keep_copy(&self, open: Option<u64>, url: &str, path: PathBuf) {
+        let tell = self.teller();
+        if let Some(view) = open.and_then(|id| self.view(id)) {
+            return offline::write_page(view, path, move |_| tell(Note::Copied));
+        }
+        let (url, copying) = (url.to_string(), self.copying.clone());
+        self.with_unseen_page(self.profile.as_deref(), move |view, close| {
+            // Closed in the window's own time: never from inside a call of the page that closes.
+            *copying.borrow_mut() = Some(close);
+            let done = tell.clone();
+            let loads = offline::load(view, &url, move |view, came| match came {
+                true => offline::write_page(view, path, move |_| done(Note::Copied)),
+                false => done(Note::Copied),
+            });
+            if loads.is_err() {
+                tell(Note::Copied);
+            }
+        });
+    }
+
+    /// The page an article was loaded in goes: it is written, or takes too long.
+    pub(super) fn close_copied(&self) {
+        let close = self.copying.borrow_mut().take();
+        if let Some(close) = close {
+            close();
+        }
+    }
+
     pub(super) fn forward(&self, id: u64) {
         if let Some(view) = self.view(id) {
             // SAFETY: History on this thread's page.
@@ -3561,7 +4003,7 @@ impl Web {
 
     /// Whether tab `id` has a page in the engine, or one on its way.
     pub(super) fn has_page(&self, id: u64) -> bool {
-        self.pages.contains_key(&id) || self.waiting.contains_key(&id)
+        (self.pages.contains_key(&id) || self.waiting.contains_key(&id)) && !self.is_early(id)
     }
 
     /// Whether tab `id`'s page is made and alive in the engine (not one still on its way).
@@ -3630,6 +4072,25 @@ impl Web {
         *self.policy.borrow_mut() = settings.clone();
         let said = self.says.replace(said_by(settings, &self.chrome));
         let changed = said != *self.says.borrow();
+        let sheet = page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css)));
+        let dressed = std::mem::replace(&mut self.sheet, sheet.clone()) != sheet;
+        for page in self.pages.values_mut() {
+            if dressed && page.giver.is_some() {
+                if let Some(old) = page.sheet.take() {
+                    page_looks::take_back(&page.view, &old);
+                }
+                page.sheet = sheet.as_deref().map(|js| page_looks::give(&page.view, String::new(), js));
+                // The page that is there changes its clothes now.
+                let js = sheet.clone().unwrap_or_else(|| page_style::script(None));
+                // SAFETY: Runs a script in this thread's page.
+                let _ = unsafe { page.view.ExecuteScript(&HSTRING::from(js), None) };
+            }
+            if let Some(giver) = &page.giver {
+                // SAFETY: Reads this thread's page.
+                let url = read(|out| unsafe { page.view.Source(out) });
+                giver.darken(&page.view, darkens(settings, &url));
+            }
+        }
         for page in self.pages.values() {
             self.apply_to(&page.view);
             if let Some(giver) = page.giver.as_ref().filter(|_| changed) {
@@ -3640,6 +4101,7 @@ impl Web {
         if let Some(page) = self.pages.values().next() {
             self.apply_profile(&page.view);
         }
+        self.keep_rules(None);
     }
 
     fn apply_to(&self, view: &ICoreWebView2) {
@@ -3886,43 +4348,14 @@ impl Web {
         };
     }
 
-    /// Forgets every site's data: cookies, cache, storage, logins (Clear History).
-    pub(super) fn clear_browsing_data(&self) {
-        let Some(page) = self.pages.values().next() else {
-            return;
-        };
-        // SAFETY: Clears this thread's pages' profile data; the answer is not needed.
-        unsafe {
-            if let Ok(profile) = page
-                .view
-                .cast::<ICoreWebView2_13>()
-                .and_then(|v| v.Profile())
-                .and_then(|p| p.cast::<ICoreWebView2Profile2>())
-            {
-                let _ = profile.ClearBrowsingDataAll(None);
-            }
-        }
-    }
-
-    /// Clears what the engine kept from `since` (seconds since 1970) until now: Safari's Clear
-    /// History for a part of it takes the sites' data of that time with it.
-    pub(super) fn clear_browsing_data_since(&self, since: i64) {
-        let Some(page) = self.pages.values().next() else {
-            return;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        // SAFETY: Clears this thread's pages' profile data in that time; the answer is not needed.
-        unsafe {
-            if let Ok(profile) = page
-                .view
-                .cast::<ICoreWebView2_13>()
-                .and_then(|v| v.Profile())
-                .and_then(|p| p.cast::<ICoreWebView2Profile2>())
-            {
-                let _ = profile.ClearBrowsingDataInTimeRange(COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE, since as f64, now, None);
-            }
+    /// Forgets every site's data: cookies, cache, storage, logins (Clear History). From `since`
+    /// (seconds since 1970) until now when it is told: Safari's Clear History for a part of it takes
+    /// the sites' data of that time with it. A window with no page yet does it through a hidden one.
+    pub(super) fn clear_browsing_data(&mut self, since: Option<i64>) {
+        match self.pages.values().next() {
+            // A private window's pages have a profile of their own, which this is of.
+            Some(page) => site_data::run(&page.view, SiteAsk::Clear(since), self.teller()),
+            None => drop(self.ask_site(SiteAsk::Clear(since))),
         }
     }
 
@@ -4052,6 +4485,18 @@ impl Web {
         self.common.asks.borrow().pending.get(&request).map(|(id, _)| *id)
     }
 
+    /// Asks page `id` whether something goes on in it that ends with it; [`Note::Works`] says. False
+    /// when it has no page to ask.
+    pub(super) fn ask_work(&self, id: u64) -> bool {
+        let Some(page) = self.pages.get(&id) else {
+            return false;
+        };
+        let tell = page.line.teller();
+        let frames = page.giver.as_ref().map(Giver::sessions).unwrap_or_default();
+        page.ear.ask(&page.view, frames, move |works| tell(Note::Works { id, works }));
+        true
+    }
+
     /// Whether page `id` is waiting for an answer.
     pub(super) fn waits_for_answer(&self, id: u64) -> bool {
         self.common.asks.borrow().pending.values().any(|(page, _)| *page == id)
@@ -4071,6 +4516,7 @@ impl Web {
 
     /// Closes page `id` for good.
     pub(super) fn close(&mut self, id: u64) {
+        self.early.take_if(|early| early.id == id);
         self.drop_asks(id);
         self.common.again.borrow_mut().remove(&id);
         self.common.senders.borrow_mut().remove(&id);
@@ -4559,6 +5005,23 @@ mod tests {
         assert!(!same(&apart));
         assert!(engine_flags(&apart, true).contains("third-party-cookie"));
         assert!(!engine_flags(&apart, false).contains("third-party-cookie"));
+        // No extension of Sonari's reaches a private page: its engine is told of the letters.
+        let large = SonariSettings { least_font: 14, ..with(ThirdPartyCookies::Allow) };
+        assert!(engine_flags(&large, true).contains("minimumFontSize=14") && !engine_flags(&large, false).contains("minimumFontSize"));
+    }
+
+    #[test]
+    fn light_pages_are_darkened_only_where_that_is_wanted() {
+        let mut set = SonariSettings { theme: ThemeChoice::Dark, darken: true, ..SonariSettings::default() };
+        assert!(darkens(&set, "https://a.com/"));
+        assert!(!darkens(&set, "about:blank") && !darkens(&set, "file:///C:/a.html"));
+        set.sites.entry("a.com".into()).or_default().darken = Some(false);
+        assert!(!darkens(&set, "https://a.com/x") && darkens(&set, "https://b.com/"));
+        set.theme = ThemeChoice::Light;
+        assert!(!darkens(&set, "https://b.com/"));
+        set.theme = ThemeChoice::Dark;
+        set.darken = false;
+        assert!(!darkens(&set, "https://b.com/"));
     }
 
     #[test]

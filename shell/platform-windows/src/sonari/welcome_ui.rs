@@ -10,7 +10,7 @@ use mako_ui::widgets::switch::{SwitchMotion, SwitchPhysics, TRAVEL};
 use shell_core::Language;
 use shell_core::i18n::{LanguagePreference, sonari_strings_in};
 use shell_core::sonari::groups::GroupId;
-use shell_core::sonari::settings::{OpensWith, SearchEngine, SonariSettings, TabLayout, ThemeChoice};
+use shell_core::sonari::settings::{OpensWith, SearchEngine, SonariSettings, ThemeChoice, WindowButtons};
 use shell_core::sonari::{OwnPage, START_URL};
 
 use super::glass_layer::GlassLayer;
@@ -185,7 +185,6 @@ impl SonariApp {
         layer.set_animated(!self.reduced_motion());
         self.close_popovers();
         self.close_card();
-        self.controls.reset();
         self.blur_address();
         self.find_browsers();
         if !self.importer.busy {
@@ -263,14 +262,15 @@ impl SonariApp {
         };
         let place = |theme: bool| match theme {
             true => [ThemeChoice::Device, ThemeChoice::Light, ThemeChoice::Dark].iter().position(|&c| c == set.theme),
-            false => [TabLayout::Separate, TabLayout::Compact, TabLayout::Drops].iter().position(|&l| l == set.tab_layout),
+            false => welcome::LAYOUTS.iter().position(|&l| l == set.tab_layout),
         };
         Page {
             step: guide.step,
             languages: guide.languages.iter().map(|&choice| language_name(choice, t)).collect(),
             language: guide.languages.iter().position(|&choice| choice == set.language).unwrap_or(0),
             theme: place(true).unwrap_or(0),
-            layout: place(false).unwrap_or(0),
+            // Vertical is none of those shown there.
+            layout: place(false).unwrap_or(3),
             browsers: self
                 .browsers
                 .iter()
@@ -290,6 +290,9 @@ impl SonariApp {
             block_trackers: set.block_trackers,
             save_passwords: set.save_passwords,
             tabs_come_back: set.opens_with == OpensWith::LastSession,
+            windows_buttons: set.window_buttons == WindowButtons::Windows,
+            download_folder: prefs::download_folder(set, t).to_string(),
+            downloads_ask: set.downloads_ask,
             icons: guide.programs.iter().filter(|(_, exe)| self.file_icons.get(exe).is_some()).count(),
             hover: guide.hover,
             pressed: guide.pressed,
@@ -585,7 +588,7 @@ impl SonariApp {
                 self.damage.mark(Damage::Full);
             }
             Part::Layout(n) => {
-                prefs::set_choice(&mut self.prefs.settings, Key::TabLayout, n);
+                self.prefs.settings.tab_layout = welcome::LAYOUTS[n];
                 self.settings_changed(window);
             }
             Part::Engine(n) => {
@@ -609,6 +612,7 @@ impl SonariApp {
                 self.welcome.bringing = Some(Source::File(file));
                 self.ask_import(file);
             }
+            Part::DownloadFolder => self.pending_folder = true,
             Part::DefaultBrowser => super::input::make_default_browser(),
             Part::Back => self.welcome_go(step.back()),
             Part::Later => self.end_welcome(window, false),

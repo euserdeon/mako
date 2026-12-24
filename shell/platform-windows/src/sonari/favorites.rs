@@ -327,7 +327,19 @@ pub(super) fn entry_of(item: &Bookmark) -> Entry {
 }
 
 impl SonariApp {
-    /// The first `most` favorites of the first level, as the bar and the Start Page show them.
+    /// The folder of Favorites the Start Page shows: all of them, unless the profile chose another
+    /// that is still there.
+    pub(super) fn start_folder(&self) -> u64 {
+        let chosen = self.settings().profiles.get(&self.profile).map_or(TOP, |profile| profile.start_folder);
+        if self.library.favorites_in(chosen).is_some() { chosen } else { TOP }
+    }
+
+    /// What it has, as the Start Page shows it.
+    pub(super) fn start_favorites(&self) -> Vec<Entry> {
+        self.library.favorites_in(self.start_folder()).unwrap_or_default().iter().map(entry_of).collect()
+    }
+
+    /// The first `most` favorites of the first level, as the bar shows them.
     pub(super) fn favorites(&self, most: usize) -> Vec<Entry> {
         self.library.favorites.iter().take(most).map(entry_of).collect()
     }
@@ -398,6 +410,7 @@ impl SonariApp {
             self.change_kept(change);
         } else {
             self.touch_library();
+            self.articles_due = true;
         }
         self.damage.mark(Damage::Full);
     }

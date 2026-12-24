@@ -67,6 +67,9 @@ pub(in crate::sonari) enum Field {
     Foot,
     Grid,
     Margin,
+    /// Sonari's own, here too: whose the window's buttons are, and where downloads go.
+    WindowButtons,
+    Downloads,
 }
 
 /// Something done to the page or to what is chosen on it, from a key, the bar, the panel or a menu.

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use mako_chrome::TrafficLightRasterCache;
+use mako_chrome::{TrafficLightRasterCache, TrafficLightsLayout};
 use mako_ui::canvas::{Canvas, ClipRect};
 use mako_ui::color::with_alpha;
 use mako_ui::cupertino as cup;
@@ -159,6 +159,10 @@ pub(super) struct Scene {
     pub(super) fitted: super::glass::Fitted,
     /// The symbols of the panels that open over the page.
     pub(super) symbols: super::menu_marks::PanelMarks,
+    /// The sections of the settings.
+    pub(super) pane_marks: super::pane_marks::PaneMarks,
+    /// The symbols of the profiles.
+    pub(super) profile_marks: super::profile_marks::ProfileMarks,
     pub(super) icons: ToolbarIconAtlas,
     /// The lock before the address, where the site panel opens, as last drawn; and whether the
     /// pointer is on it.
@@ -179,7 +183,7 @@ pub(super) struct Scene {
     pub(super) island: Option<IslandGlass>,
     /// The sidebar button's, Back and Forward's and the Tab Group's capsules, kept to be moved while
     /// the sidebar slides.
-    moving: [Option<MovingCapsule>; 3],
+    moving: [Option<MovingCapsule>; 4],
 }
 
 /// A toolbar capsule's glass over the toolbar's colours, its margin round it, and what it was
@@ -216,7 +220,7 @@ struct BaseKey {
     width: f32,
     height: f32,
     toolbar_x: f32,
-    capsules: [RectF; 6],
+    capsules: [RectF; 7],
     colours: (u32, u32),
     glass: GlassProfile,
     dark: bool,
@@ -227,6 +231,8 @@ struct BaseKey {
     /// Whether Back and Forward's capsule is in it (it is not while the sidebar slides, which
     /// moves it every frame).
     nav: bool,
+    /// The sidebar slides: the Home button's capsule moves too.
+    sliding: bool,
 }
 
 struct Base {
@@ -251,6 +257,9 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
     shells.extend(layout.privacy);
     if key.nav {
         shells.push(layout.nav_group);
+    }
+    if !key.sliding {
+        shells.extend(layout.home);
     }
     if key.sidebar_button {
         shells.push(layout.sidebar_button);
@@ -308,6 +317,8 @@ impl Scene {
             marks: ToolbarMarks::default(),
             fitted: super::glass::Fitted::default(),
             symbols: Default::default(),
+            pane_marks: Default::default(),
+            profile_marks: Default::default(),
             icons: ToolbarIconAtlas::default(),
             site_chip: None,
             site_chip_hover: false,
@@ -318,7 +329,7 @@ impl Scene {
             permit_hover: None,
             base: None,
             island: None,
-            moving: [None, None, None],
+            moving: [None, None, None, None],
         }
     }
 
@@ -368,6 +379,15 @@ impl Scene {
     }
 
     /// The chrome above the page (toolbar, Favorites bar, tab bar).
+    /// The window's own buttons, where there is no toolbar round them.
+    pub(super) fn draw_lights(&mut self, canvas: &mut Canvas<'_>, at: &TrafficLightsLayout, lights: &Lights, palette: &Palette) {
+        if super::win_buttons::are_windows(at) {
+            super::win_buttons::draw(canvas, at, &lights.state, palette);
+        } else {
+            draw_traffic_lights(canvas, at, lights, palette, &mut self.lights_cache);
+        }
+    }
+
     pub(super) fn draw_chrome(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -393,14 +413,15 @@ impl Scene {
         // Compact's field is a tab, drawn with the others; its arrows may not be there.
         let field = if layout.compact_row.is_some() { RectF::default() } else { layout.address };
         let arrows = layout.nav_group.width > 0.0;
+        let home = layout.home.unwrap_or_default();
         let key = BaseKey {
             width: layout.width,
             height: layout.toolbar.height,
             toolbar_x: if view.sliding { 0.0 } else { layout.toolbar.x },
             capsules: if view.sliding {
-                [RectF::default(), RectF::default(), RectF::default(), shield, field, layout.actions_group]
+                [RectF::default(), RectF::default(), RectF::default(), RectF::default(), shield, field, layout.actions_group]
             } else {
-                [layout.sidebar_button, layout.start.group.unwrap_or_default(), layout.nav_group, shield, field, layout.actions_group]
+                [layout.sidebar_button, layout.start.group.unwrap_or_default(), layout.nav_group, home, shield, field, layout.actions_group]
             },
             colours: (top, bottom),
             glass: view.glass,
@@ -408,10 +429,14 @@ impl Scene {
             private: view.private,
             sidebar_button: sidebar_still,
             nav: !view.sliding && arrows,
+            sliding: view.sliding,
         };
         self.draw_base(canvas, layout, key, palette, layout.toolbar.x);
         if view.sliding && arrows {
             self.moving_capsule(canvas, 1, layout.nav_group, layout.toolbar.height, (top, bottom), view.glass, palette, s, 1.0);
+        }
+        if let Some(home) = layout.home.filter(|_| view.sliding) {
+            self.moving_capsule(canvas, 3, home, layout.toolbar.height, (top, bottom), view.glass, palette, s, 1.0);
         }
         if band.height > layout.toolbar.height {
             let below = RectF::new(band.x, layout.toolbar.height, band.width, band.height - layout.toolbar.height);
@@ -424,13 +449,7 @@ impl Scene {
         );
 
         if canvas.is_visible(inflate(layout.toolbar, 8.0 * s)) {
-            draw_traffic_lights(
-                canvas,
-                &layout.lights,
-                &view.lights,
-                palette,
-                &mut self.lights_cache,
-            );
+            self.draw_lights(canvas, &layout.lights, &view.lights, palette);
             let tab = view.tabs.active();
             // The sidebar button and the Tab Groups' arrow: at rest their glass is in the cached
             // part, and as the sidebar opens it goes.
@@ -470,6 +489,9 @@ impl Scene {
                     (layout.back, Icon::Back, Hit::Back, ink(Weight::Soft, back), back),
                     (layout.forward, Icon::Forward, Hit::Forward, ink(Weight::Soft, forward), forward),
                 ]);
+            }
+            if let Some(rect) = layout.home {
+                self.glass_group(canvas, view, palette, s, &[(rect, Icon::Home, Hit::Home, ink(Weight::Soft, true), true)]);
             }
             let real = tab.is_some_and(|t| !is_own_page(&t.url));
             let mut items = Vec::with_capacity(4);
@@ -921,7 +943,7 @@ impl Scene {
     /// A permission's mark, `size` across: camera, microphone and location drawn here, the rest
     /// from the symbol font; a slash across it when it was refused.
     #[allow(clippy::too_many_arguments)]
-    fn permit_icon(&mut self, canvas: &mut Canvas<'_>, kind: PermissionKind, denied: bool, cx: f32, cy: f32, size: f32, ink: u32) {
+    pub(super) fn permit_icon(&mut self, canvas: &mut Canvas<'_>, kind: PermissionKind, denied: bool, cx: f32, cy: f32, size: f32, ink: u32) {
         let z = size;
         let glyph = match kind {
             PermissionKind::Camera => {
@@ -954,6 +976,7 @@ impl Scene {
             PermissionKind::FileEditing => Some(cup::PENCIL),
             PermissionKind::Midi => Some(cup::MUSIC_NOTE),
             PermissionKind::WindowManagement => Some(cup::MACWINDOW),
+            PermissionKind::Screen => Some(cup::TV),
             PermissionKind::LocalFonts => Some(cup::DOC),
             PermissionKind::Sensors => Some(cup::VIEWFINDER),
         };
@@ -1206,8 +1229,11 @@ mod bench {
                 downloads: false,
                 slide: None,
                 extensions: false,
+                home: false,
                 favorites_button: false,
                 privacy_button: false,
+                profile: false,
+                buttons: Default::default(),
                 drops: &drops,
             });
             let second = layout.drops.iter().find(|d| !d.pill && !d.pinned).unwrap();
@@ -1399,8 +1425,11 @@ mod bench {
                 downloads: false,
                 slide: None,
                 extensions: false,
+                home: false,
                 favorites_button: false,
                 privacy_button: false,
+                profile: false,
+                buttons: Default::default(),
                 drops: &[],
             });
             let band = (lay(&tabs).chrome.bottom() + 6.0 * scale) as u32;
@@ -1566,8 +1595,11 @@ mod bench {
             downloads: true,
             slide: None,
             extensions: true,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             drops: &[],
         });
         for (dark, from, others) in [
@@ -1579,13 +1611,14 @@ mod bench {
                 width: layout.width,
                 height: layout.toolbar.height,
                 toolbar_x: 0.0,
-                capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), layout.address, layout.actions_group],
+                capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), RectF::default(), layout.address, layout.actions_group],
                 colours: (colour, colour),
                 glass: GlassProfile::default(),
                 dark,
                 private: false,
                 sidebar_button: true,
                 nav: true,
+                sliding: false,
             };
             let far = far_from(from);
             let tones = [(from, base_pixels(&layout, &key(from), &palette)), (far, base_pixels(&layout, &key(far), &palette))];
@@ -1640,8 +1673,11 @@ mod bench {
                     downloads: false,
                     slide: Some(super::super::transitions::Slide { sidebar: open, strip: 1.0, favorites: 0.0 }),
                     extensions: false,
+                    home: false,
                     favorites_button: false,
                     privacy_button: false,
+                    profile: false,
+                    buttons: Default::default(),
                     drops: &[],
                 });
                 let view = View {
@@ -1731,8 +1767,11 @@ mod bench {
                 downloads: false,
                 slide: None,
                 extensions: false,
+                home: false,
                 favorites_button: false,
                 privacy_button: false,
+                profile: false,
+                buttons: Default::default(),
                 drops: &[],
             });
             let asleep = std::collections::HashSet::new();

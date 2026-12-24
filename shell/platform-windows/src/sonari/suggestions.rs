@@ -13,7 +13,7 @@ use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use shell_core::i18n::fill;
 use shell_core::sonari::display_address;
-use shell_core::sonari::library::Library;
+use shell_core::sonari::library::{Bookmark, Library};
 use shell_core::sonari::settings::SearchEngine;
 use shell_core::sonari::suggest::{
     SuggestionKind, parse_engine_suggestions, split_https, suggest,
@@ -107,11 +107,17 @@ pub(super) enum Group {
     Typed,
     Engine,
     Library,
+    /// With nothing typed: what the Start Page has.
+    Favorites,
+    Frequent,
 }
 
 /// The most searches of the engine's, and the most pages of Bookmarks and History.
 const MOST_SEARCHES: usize = 5;
 const MOST_PAGES: usize = 4;
+/// The same with nothing typed.
+const MOST_FAVORITES: usize = 7;
+const MOST_FREQUENT: usize = 4;
 
 /// The lines for `typed`: Sonari's own (Top Hit, Favorites, History) when `ours`, and the
 /// engine's searches.
@@ -164,6 +170,17 @@ pub(super) fn lines(
             push(&mut out, Group::Library, s.kind, &s.title, &s.target);
         }
     }
+    out
+}
+
+/// The lines with nothing typed: the pages of `favorites`, and those visited the most when they are
+/// `known` here (a private window tells of no visits).
+pub(super) fn at_rest(favorites: &[Bookmark], library: &Library, known: bool) -> Vec<Line> {
+    let line = |group, kind, title: String, url: &str| Line { group, kind, title, target: url.to_string() };
+    let saved = favorites.iter().filter(|b| !b.is_folder()).take(MOST_FAVORITES);
+    let mut out: Vec<Line> = saved.map(|b| line(Group::Favorites, SuggestionKind::Favorite, b.label(), &b.url)).collect();
+    let visits = if known { library.frequently_visited(MOST_FREQUENT) } else { Vec::new() };
+    out.extend(visits.iter().map(|v| line(Group::Frequent, SuggestionKind::History, v.title.clone(), &v.url)));
     out
 }
 
@@ -261,6 +278,8 @@ impl Scene {
                 Group::Typed => continue,
                 Group::Engine => fill(strings.suggest_from, &[&engine]),
                 Group::Library => strings.suggest_library.to_string(),
+                Group::Favorites => strings.start_favorites.to_string(),
+                Group::Frequent => strings.start_frequent.to_string(),
             };
             self.text.draw_text_in_rect(
                 &mut canvas,
@@ -329,6 +348,20 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         lib.record_visit("https://gitlab.com/explore", "Explore GitLab", now);
         lib
+    }
+
+    #[test]
+    fn with_nothing_typed_the_start_pages_favorites_show() {
+        let mut lib = library();
+        for n in 0..9 {
+            lib.toggle_favorite(&format!("https://site{n}.example"), &format!("Site {n}"));
+        }
+        let l = at_rest(&lib.favorites, &lib, true);
+        assert_eq!(l.iter().filter(|x| x.group == Group::Favorites).count(), MOST_FAVORITES);
+        assert_eq!(l[0].target, "https://github.com");
+        assert_eq!(first(&l, false), None, "Enter keeps the page's own address");
+        assert!(at_rest(&lib.favorites, &lib, false).iter().all(|x| x.group == Group::Favorites));
+        assert!(at_rest(&[], &Library::default(), true).is_empty());
     }
 
     #[test]
@@ -425,18 +458,20 @@ mod tests {
         let engine = vec!["fala pessoal significado".to_string(), "fala pessoal podcast".to_string(), "fala pessoal meme".to_string()];
         let mut lib = library();
         lib.toggle_favorite("https://www.falapessoal.com.br", "Fala Pessoal");
-        let l = lines("fala", &lib, false, true, &engine);
-        for (dark, scale) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0)] {
+        let typed = lines("fala", &lib, false, true, &engine);
+        let rest = at_rest(&lib.favorites, &lib, true);
+        let looks = [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0)];
+        for (l, (dark, scale), kind) in looks.iter().flat_map(|&look| [(&typed, look, ""), (&rest, look, "rest-")]) {
             let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
             let field = RectF::new(20.0 * scale, 10.0 * scale, 560.0 * scale, 32.0 * scale);
-            let g = geometry(field, 640.0 * scale, scale, &l);
+            let g = geometry(field, 640.0 * scale, scale, l);
             let (w, h) = (g.canvas.width as usize, g.canvas.height as usize);
             let mut px = vec![0u32; w * h];
             let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
-            scene.draw_suggestions(&mut px, &g, &l, first(&l, true), "Google", sonari_strings_in(Language::PtBr), &Default::default(), &palette, scale);
+            scene.draw_suggestions(&mut px, &g, l, first(l, kind.is_empty()), "Google", sonari_strings_in(Language::PtBr), &Default::default(), &palette, scale);
             let glass = super::super::glass::panel_glass(g.panel, g.canvas, super::super::menu_look::radii(scale).0);
             let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, scale);
-            let name = format!("sonari-suggestions-{}-{}x.png", if dark { "dark" } else { "light" }, scale);
+            let name = format!("sonari-suggestions-{kind}{}-{}x.png", if dark { "dark" } else { "light" }, scale);
             std::fs::write(dir.join(name), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
         }
     }

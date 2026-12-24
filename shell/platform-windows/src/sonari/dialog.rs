@@ -16,7 +16,8 @@ use shell_core::i18n::fill;
 use shell_core::sonari::settings::PermissionKind;
 
 use super::favorites::FavoriteAsk;
-use super::prefs_work::RemoveAsk;
+use super::prefs_work::{Gone, RemoveAsk};
+use super::profile_sheet::NewProfile;
 use super::tab_groups::GroupAsk;
 use shell_core::sonari::settings::CustomEngine;
 use super::scene::field_style;
@@ -84,6 +85,11 @@ pub(super) enum AskKind {
     /// Sonari's own: whether to keep the password just sent, in the middle of the page as a Mac's
     /// alert.
     Password(Login),
+    /// Sonari's own: what a profile to be made is like.
+    Profile(NewProfile),
+    /// Sonari's own, and only to be read: what a section of the settings is, `origin` its name and
+    /// `message` what there is to know.
+    Help,
 }
 
 /// A password just sent to a site, and whether it is another one than was saved for it.
@@ -144,6 +150,22 @@ pub(super) enum Part {
     Field(usize),
     /// The sheet's box to tick ("always allow").
     Check,
+    /// Of the profile to be made: a symbol, what brings all of them out, the well of its colour, a
+    /// colour of those that come out of it, whether it shares the first's Favorites, and which folder
+    /// of them.
+    Mark(usize),
+    MoreMarks,
+    Colour,
+    Tint(usize),
+    Share(bool),
+    Folder,
+}
+
+impl Part {
+    /// Whether it is one of those a profile is chosen by: the arrows go from one to another.
+    pub(super) fn is_of_profile(self) -> bool {
+        matches!(self, Self::Mark(_) | Self::MoreMarks | Self::Colour | Self::Tint(_) | Self::Share(_) | Self::Folder)
+    }
 }
 
 /// The side of an app's icon over its question, in DIPs.
@@ -168,6 +190,7 @@ impl Sheet {
             AskKind::SignIn => vec![TextField::new("", 200), TextField::new("", 200)],
             AskKind::Engine(Some(was)) => vec![TextField::new(&was.address, FIELD_MOST), TextField::new(&was.name, 200)],
             AskKind::Shortcut | AskKind::Engine(None) => vec![TextField::new("", FIELD_MOST), TextField::new("", 200)],
+            AskKind::Profile(_) => vec![TextField::new("", shell_core::sonari::profiles::LONGEST)],
             AskKind::Favorite(what) => what.fields().iter().map(|text| TextField::new(text, FIELD_MOST)).collect(),
             _ => Vec::new(),
         };
@@ -192,6 +215,11 @@ impl Sheet {
         !(self.grants() || self.is_alert()) || now.duration_since(self.shown) >= ARM
     }
 
+    /// Saying yes does away with a profile and all that is in it.
+    fn is_for_good(&self) -> bool {
+        matches!(&self.ask.kind, AskKind::Remove(asked) if matches!(asked.what, Gone::Profile | Gone::LastProfile))
+    }
+
     /// Saying yes gives something away: a permission, an extension's reach, a program run.
     fn grants(&self) -> bool {
         matches!(self.ask.kind, AskKind::Permission(_) | AskKind::Install | AskKind::OpenApp { .. } | AskKind::Files)
@@ -214,7 +242,7 @@ impl Sheet {
     }
 
     pub(super) fn has_secondary(&self) -> bool {
-        self.ask.kind != AskKind::Alert
+        !matches!(self.ask.kind, AskKind::Alert | AskKind::Help)
     }
 
     /// The first field that still has to be filled in before Sonari's own question can be said
@@ -223,7 +251,7 @@ impl Sheet {
         let needed = match &self.ask.kind {
             AskKind::Shortcut | AskKind::Engine(_) => 0,
             AskKind::Favorite(FavoriteAsk::Add { .. } | FavoriteAsk::Edit { .. }) => 1,
-            AskKind::Favorite(FavoriteAsk::Rename { .. }) => 0,
+            AskKind::Favorite(FavoriteAsk::Rename { .. }) | AskKind::Profile(_) => 0,
             _ => return None,
         };
         self.text(needed).trim().is_empty().then_some(needed)
@@ -245,6 +273,10 @@ impl Sheet {
                     name: self.text(1),
                 },
                 AskKind::Favorite(_) if self.fields.is_empty() => Answer::Allow,
+                AskKind::Profile(_) => Answer::Named {
+                    name: self.text(0),
+                    address: String::new(),
+                },
                 AskKind::Favorite(_) => Answer::Named {
                     name: self.text(0),
                     address: self.text(1),
@@ -261,17 +293,18 @@ impl Sheet {
                 AskKind::Password(_) => Some(Answer::Block),
                 _ => None,
             },
-            Part::Field(_) | Part::Check => None,
+            Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder => None,
         }
     }
 
     /// Enter: the focused button, else the sheet's main one. A permission is never granted by a
     /// stray Enter: only by the button that was chosen. Files are let come by it, as on a Mac, once
-    /// the question has been there for a moment ([`Sheet::armed`]).
+    /// the question has been there for a moment ([`Sheet::armed`]). Nor does it delete a profile, with
+    /// all that is in it.
     pub(super) fn enter(&self) -> Option<Answer> {
         match self.focus {
             Some(part @ (Part::Primary | Part::Secondary | Part::Third)) => self.answer(part),
-            _ if self.grants() && !self.is_aside() => None,
+            _ if self.grants() && !self.is_aside() || self.is_for_good() => None,
             _ => self.answer(Part::Primary),
         }
     }
@@ -293,6 +326,9 @@ impl Sheet {
     /// Tab (or Shift+Tab, `back`) moves through the fields, then the buttons.
     pub(super) fn cycle(&mut self, back: bool) {
         let mut order: Vec<Part> = (0..self.fields.len()).map(Part::Field).collect();
+        if let AskKind::Profile(new) = &self.ask.kind {
+            order.extend(new.stops());
+        }
         let stacked = self.is_alert();
         if stacked {
             order.extend([Part::Primary, Part::Third]);
@@ -339,7 +375,7 @@ pub(super) struct Words {
     pub check: Option<&'static str>,
 }
 
-fn permission_words(t: &SonariStrings, kind: PermissionKind) -> &'static str {
+pub(super) fn permission_words(t: &SonariStrings, kind: PermissionKind) -> &'static str {
     match kind {
         PermissionKind::Camera => t.perm_camera,
         PermissionKind::Microphone => t.perm_microphone,
@@ -352,6 +388,7 @@ fn permission_words(t: &SonariStrings, kind: PermissionKind) -> &'static str {
         PermissionKind::LocalFonts => t.perm_fonts,
         PermissionKind::Midi => t.perm_midi,
         PermissionKind::WindowManagement => t.perm_windows,
+        PermissionKind::Screen => t.perm_screen,
     }
 }
 
@@ -407,6 +444,8 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
             if was.is_some() { t.engine_save } else { t.ext_add },
             t.ask_cancel,
         ),
+        AskKind::Profile(_) => (String::new(), String::new(), Vec::new(), t.profile_create, t.ask_cancel),
+        AskKind::Help => (ask.origin.clone(), ask.message.clone(), Vec::new(), t.ask_ok, t.ask_cancel),
         AskKind::Favorite(what) => {
             let (title, message, primary) = what.words(t);
             let labels = [t.shortcut_name, t.shortcut_address].into_iter().take(what.fields().len()).collect();
@@ -496,6 +535,8 @@ pub(super) struct Geom {
     /// The app's icon over the title, and the box to tick with its words.
     pub icon: Option<RectF>,
     pub check: Option<RectF>,
+    /// What a sheet has besides, of which there is no more than one kind.
+    pub parts: Vec<(Part, RectF)>,
 }
 
 impl Geom {
@@ -512,7 +553,8 @@ impl Geom {
         if self.check.is_some_and(|r| r.contains(x, y)) {
             return Some(Part::Check);
         }
-        self.fields.iter().position(|r| r.contains(x, y)).map(Part::Field)
+        let other = self.parts.iter().find(|(_, r)| r.contains(x, y)).map(|(part, _)| *part);
+        other.or_else(|| self.fields.iter().position(|r| r.contains(x, y)).map(Part::Field))
     }
 }
 
@@ -688,7 +730,9 @@ pub(super) fn geometry(
     let inner = width - pad * 2.0;
     let gap = (GAP * s).round();
     let title = wrap(&words.title, inner, 3, &mut |t| text.measure_width(t, FontFace::Semibold, title_px));
-    let message = wrap(&words.message, inner, MOST_LINES, &mut |t| text.measure_width(t, FontFace::Regular, body_px));
+    // What was written here is never cut.
+    let most = if sheet.ask.kind == AskKind::Help { 40 } else { MOST_LINES };
+    let message = wrap(&words.message, inner, most, &mut |t| text.measure_width(t, FontFace::Regular, body_px));
     let title_h = (title_px * 1.45).round();
     let body_h = (body_px * 1.5).round();
     let field_h = (FIELD_H * s).round();
@@ -773,13 +817,27 @@ pub(super) fn geometry(
 
 /// The radius of a sheet's corners.
 pub(super) fn panel_radius(sheet: &Sheet, s: f32) -> f32 {
-    (if sheet.is_alert() { 26.0 * s } else { 20.0 * s }).round()
+    let dips = if sheet.is_alert() {
+        26.0
+    } else if matches!(sheet.ask.kind, AskKind::Profile(_)) {
+        22.0
+    } else {
+        20.0
+    };
+    (dips * s).round()
 }
 
 /// What dims the page behind `sheet`.
 pub(super) fn veil(sheet: &Sheet) -> u32 {
     let permission = matches!(sheet.ask.kind, AskKind::Permission(_) | AskKind::OpenApp { .. });
     if permission || sheet.is_alert() { 0x24_000000 } else { 0x59_000000 }
+}
+
+/// The tick of a ticked box, in two strokes, over the box at `rect`.
+pub(super) fn draw_tick(canvas: &mut Canvas<'_>, rect: RectF, argb: u32, s: f32) {
+    let at = |x: f32, y: f32| (rect.x + rect.width * x, rect.y + rect.width * y);
+    super::marks::stroke(canvas, at(0.26, 0.52), at(0.43, 0.69), 1.8 * s, argb);
+    super::marks::stroke(canvas, at(0.43, 0.69), at(0.75, 0.33), 1.8 * s, argb);
 }
 
 /// Draws what lies on `sheet` into its layer's canvas, which covers the page. The veil and the glass
@@ -862,9 +920,7 @@ pub(super) fn draw(
         let lit = sheet.hover == Some(Part::Check);
         if sheet.checked {
             canvas.fill_rounded_rect(tick, radius, palette.blue);
-            let (x, y, w) = (tick.x, tick.y, tick.width);
-            super::marks::stroke(canvas, (x + w * 0.26, y + w * 0.52), (x + w * 0.43, y + w * 0.69), 1.8 * s, 0xFF_FFFFFF);
-            super::marks::stroke(canvas, (x + w * 0.43, y + w * 0.69), (x + w * 0.75, y + w * 0.33), 1.8 * s, 0xFF_FFFFFF);
+            draw_tick(canvas, tick, 0xFF_FFFFFF, s);
         } else {
             canvas.fill_rounded_rect(tick, radius, if dark { 0xFF_1C1C1E } else { 0xFF_FFFFFF });
             let edge = with_alpha(palette.primary, if lit { 0.38 } else { 0.24 });
@@ -882,7 +938,15 @@ pub(super) fn draw(
         focused: sheet.focus == Some(part),
         disabled: part == Part::Primary && sheet.missing().is_some(),
     };
-    draw_button(canvas, text, geom.primary, words.primary, ButtonVariant::Primary, look(Part::Primary), glass, palette, s);
+    if sheet.is_for_good() {
+        // Red, as on a Mac, and not the look of the one Enter presses: it does not.
+        let (red, ink, much) = if dark { (0xFF_8E1420, 0xFF_FF6961, [0.62, 0.76, 0.9]) } else { (0xFF_FF3B30, 0xFF_D70015, [0.22, 0.3, 0.4]) };
+        let [control, control_hover, control_pressed] = much.map(|much| with_alpha(red, much));
+        let palette = ThemeTokens { control, control_hover, control_pressed, primary: ink, ..*palette };
+        draw_button(canvas, text, geom.primary, words.primary, ButtonVariant::Secondary, look(Part::Primary), glass, &palette, s);
+    } else {
+        draw_button(canvas, text, geom.primary, words.primary, ButtonVariant::Primary, look(Part::Primary), glass, palette, s);
+    }
     if let Some(rect) = geom.secondary {
         draw_button(canvas, text, rect, words.secondary, ButtonVariant::Secondary, look(Part::Secondary), glass, palette, s);
     }
@@ -1026,6 +1090,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_enter_never_deletes_a_profile() {
+        let asked = |what| sheet(AskKind::Remove(RemoveAsk { what, ids: vec!["p1".into()], name: "Work".into() }));
+        let mut alert = asked(Gone::Profile);
+        assert_eq!(alert.enter(), None);
+        alert.cycle(false);
+        assert_ne!(alert.enter(), Some(Answer::Allow), "the other one is first");
+        alert.cycle(false);
+        assert_eq!(alert.enter(), Some(Answer::Allow), "its button was chosen");
+        assert_ne!(alert.escape(), Answer::Allow);
+        assert_eq!(asked(Gone::Data).enter(), Some(Answer::Allow));
+    }
+
+    #[test]
     fn a_stray_enter_never_grants_a_permission() {
         let mut s = sheet(AskKind::Permission(PermissionKind::Camera));
         assert_eq!(s.enter(), None);
@@ -1105,6 +1182,7 @@ mod tests {
             ("password", AskKind::Password(login()), ""),
             ("files", AskKind::Files, ""),
             ("restart", AskKind::Restart { files: true, private: true }, ""),
+            ("forgood", AskKind::Remove(RemoveAsk { what: Gone::Profile, ids: vec!["p1".into()], name: "Escola".into() }), t.profile_delete_message),
             ("openapp", AskKind::OpenApp { app: "Roblox Game Client".into(), site: "https://www.roblox.com/".into() }, ""),
         ];
         for (name, kind, message) in asks {

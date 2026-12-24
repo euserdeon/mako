@@ -139,13 +139,19 @@ impl LeftWindows {
         windows.into_iter().map(&mut with_closed).collect()
     }
 
-    /// The history from `since` on was cleared, or all of it: what closed since then goes too.
-    pub fn forget(&mut self, since: Option<i64>) {
+    /// The history of `profile` from `since` on was cleared, or all of it: what closed since then goes
+    /// too.
+    pub fn forget(&mut self, profile: &str, since: Option<i64>) {
         let before = |at: i64| since.is_some_and(|since| at < since);
-        self.closed.retain(|window| before(window.at));
-        for window in self.closed.iter_mut().chain(&mut self.open) {
+        self.closed.retain(|window| window.window.profile != profile || before(window.at));
+        for window in self.closed.iter_mut().chain(&mut self.open).filter(|window| window.window.profile == profile) {
             window.closed.retain(|tab| before(tab.when));
         }
+    }
+
+    /// Those of profiles that `there` says are gone go too.
+    pub fn keep_profiles(&mut self, there: impl Fn(&str) -> bool) {
+        self.closed.retain(|window| there(&window.window.profile));
     }
 }
 
@@ -268,10 +274,10 @@ mod tests {
         }
         left.close(1, 90);
         left.close(2, 160);
-        left.forget(Some(100));
+        left.forget("", Some(100));
         assert_eq!(left.closed.len(), 1);
         assert!(left.closed.iter().chain(&left.open).all(|window| window.closed == [closed("https://old.com/", 50)]));
-        left.forget(None);
+        left.forget("", None);
         assert!(left.closed.is_empty() && left.open[0].closed.is_empty());
         assert_eq!(left.open[0].window.tabs, ["https://a.com/"], "it is open");
     }

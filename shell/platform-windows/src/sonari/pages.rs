@@ -80,6 +80,8 @@ pub(super) enum PageHit {
     SideMore(usize),
     SideOpen(usize),
     SideClose(usize),
+    /// The speaker of a tab there.
+    SideSound(usize),
     /// Something of the Downloads page.
     Download(super::downloads_page::PageItem),
     History(super::history_page::HistoryItem),
@@ -96,6 +98,8 @@ pub(super) enum PageHit {
     StartPage(usize),
     /// The error page's Try Again.
     Retry,
+    /// What shows a locked private window's tabs again.
+    Unlock,
 }
 
 /// Which of the Start Page's parts are drawn: all of them, or only those that move with the page's
@@ -160,7 +164,7 @@ pub(super) enum SideRow {
     /// The line of a set of tabs: a Tab Group's, or that of the window's own.
     Set(Option<GroupId>),
     /// A tab, by its number, in any of them.
-    Tab { id: u64, pinned: bool },
+    Tab { id: u64, pinned: bool, sound: Option<bool> },
     Saved(SidebarList),
     Item(SidebarList, usize),
     /// A favorite, by its number: a page, or a folder that opens in place.
@@ -563,7 +567,7 @@ mod tests {
         let lines = vec![
             line(SideRow::Set(None)),
             line(SideRow::Header),
-            line(SideRow::Tab { id: 1, pinned: false }),
+            line(SideRow::Tab { id: 1, pinned: false, sound: None }),
             line(SideRow::Saved(SidebarList::Bookmarks)),
             line(SideRow::Favorite(7)),
         ];

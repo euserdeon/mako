@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use shell_core::i18n::fill;
 use shell_core::sonari::display_address;
+use shell_core::sonari::library::{Bookmark, Place};
 use shell_core::sonari::settings::{NewPage, StartBackground};
 use shell_core::sonari::start::{Kind, PageBackground};
 use mako_ui::geom::RectF;
@@ -122,7 +123,8 @@ impl SonariApp {
             "" => display_address(&url),
             name => name.to_string(),
         };
-        if !self.library.is_favorite(&url) && self.library.toggle_favorite(&url, &title) {
+        let place = Place { folder: self.start_folder(), at: usize::MAX };
+        if !self.library.is_favorite(&url) && self.library.add_favorite(Bookmark::page(&title, &url), place).is_some() {
             self.touch_library();
         }
         self.relayout();
@@ -475,7 +477,7 @@ impl SonariApp {
         if self.private || self.surface() != Surface::Web || self.closing || window.is_minimized() || self.needs_animation() {
             return;
         }
-        if self.settings().new_tabs != NewPage::StartPage && self.start_shot.is_none() {
+        if self.opens_with(true) != NewPage::StartPage && self.start_shot.is_none() {
             return;
         }
         if self.start_due {

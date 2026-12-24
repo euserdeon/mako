@@ -3,10 +3,13 @@
 //! the extensions.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use webview2_com::GetCookiesCompletedHandler;
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_2, ICoreWebView2Cookie, ICoreWebView2CookieManager};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_13, ICoreWebView2Cookie, ICoreWebView2CookieManager, ICoreWebView2Profile2,
+};
 use windows_core_wv::{HSTRING, Interface};
 
 use super::web::{Note, ask_devtools, devtools, read};
@@ -16,6 +19,10 @@ use super::web::{Note, ask_devtools, devtools, read};
 pub(super) enum SiteAsk {
     Count(String),
     Empty(String),
+    /// Every site with cookies here, and how many.
+    Every,
+    /// Everything of every site goes, or only what is newer than this (seconds since 1970).
+    Clear(Option<i64>),
 }
 
 /// What was counted until now, and how many answers are still to come.
@@ -51,9 +58,15 @@ fn is_of(domain: &str, site: &str) -> bool {
     domain.eq_ignore_ascii_case(host_of(site))
 }
 
-/// The cookies of `site`, once the engine has said them all.
-fn cookies_of(manager: &ICoreWebView2CookieManager, site: &str, done: impl FnOnce(Vec<ICoreWebView2Cookie>) + 'static) {
-    let (site, mut done) = (site.to_string(), Some(done));
+/// The site a cookie of `domain` is counted for: its name without `www.`, as the settings have it.
+fn site_of(domain: &str) -> String {
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    domain.strip_prefix("www.").map(str::to_string).unwrap_or(domain)
+}
+
+/// The cookies whose domain is `wanted`, once the engine has said them all.
+fn cookies_of(manager: &ICoreWebView2CookieManager, wanted: impl Fn(&str) -> bool + 'static, done: impl FnOnce(Vec<(String, ICoreWebView2Cookie)>) + 'static) {
+    let mut done = Some(done);
     let handler = GetCookiesCompletedHandler::create(Box::new(move |result, list| {
         let mut found = Vec::new();
         if let Some(list) = list.filter(|_| result.is_ok()) {
@@ -62,10 +75,11 @@ fn cookies_of(manager: &ICoreWebView2CookieManager, site: &str, done: impl FnOnc
             unsafe {
                 let _ = list.Count(&mut count);
                 for n in 0..count {
-                    if let Ok(cookie) = list.GetValueAtIndex(n)
-                        && is_of(&read(|out| cookie.Domain(out)), &site)
-                    {
-                        found.push(cookie);
+                    if let Ok(cookie) = list.GetValueAtIndex(n) {
+                        let domain = read(|out| cookie.Domain(out));
+                        if wanted(&domain) {
+                            found.push((domain, cookie));
+                        }
                     }
                 }
             }
@@ -79,13 +93,42 @@ fn cookies_of(manager: &ICoreWebView2CookieManager, site: &str, done: impl FnOnc
     let _ = unsafe { manager.GetCookies(&HSTRING::new(), &handler) };
 }
 
-/// Does `ask` through `view`; `tell` gets a [`Note::SiteKeeps`] or a [`Note::SiteEmptied`].
+/// Clears what the engine kept of every site, or only from `since` on.
+fn clear(view: &ICoreWebView2, since: Option<i64>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    // SAFETY: Clears this thread's page's profile data; the answer is not needed.
+    unsafe {
+        let profile = view.cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>());
+        if let Ok(profile) = profile {
+            let _ = match since {
+                Some(since) => profile.ClearBrowsingDataInTimeRange(COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE, since as f64, now, None),
+                None => profile.ClearBrowsingDataAll(None),
+            };
+        }
+    }
+}
+
+/// Does `ask` through `view`; `tell` gets a [`Note::SiteKeeps`], a [`Note::SiteEmptied`] or a
+/// [`Note::EverySite`].
 pub(super) fn run(view: &ICoreWebView2, ask: SiteAsk, tell: impl Fn(Note) + Clone + 'static) {
     // SAFETY: Asks this thread's page for its cookies.
     let manager = unsafe { view.cast::<ICoreWebView2_2>().and_then(|v| v.CookieManager()).ok() };
-    let (site, count) = match &ask {
-        SiteAsk::Count(site) => (site.clone(), true),
-        SiteAsk::Empty(site) => (site.clone(), false),
+    let (site, count) = match ask {
+        SiteAsk::Count(site) => (site, true),
+        SiteAsk::Empty(site) => (site, false),
+        SiteAsk::Clear(since) => return clear(view, since),
+        SiteAsk::Every => {
+            let Some(manager) = manager else {
+                return tell(Note::EverySite(Vec::new()));
+            };
+            return cookies_of(&manager, |_| true, move |cookies| {
+                let mut sites = BTreeMap::<String, usize>::new();
+                for (domain, _) in &cookies {
+                    *sites.entry(site_of(domain)).or_default() += 1;
+                }
+                tell(Note::EverySite(sites.into_iter().filter(|(site, _)| !site.is_empty()).collect()));
+            });
+        }
     };
     let origins = origins(&site);
     let tally = Rc::new(RefCell::new(Tally { left: origins.len() + usize::from(manager.is_some()), ..Tally::default() }));
@@ -104,9 +147,10 @@ pub(super) fn run(view: &ICoreWebView2, ask: SiteAsk, tell: impl Fn(Note) + Clon
     };
     if let Some(manager) = manager {
         let (said, deleter) = (one_more.clone(), manager.clone());
-        cookies_of(&manager, &site, move |cookies| {
+        let of = site.clone();
+        cookies_of(&manager, move |domain| is_of(domain, &of), move |cookies| {
             if !count {
-                for cookie in &cookies {
+                for (_, cookie) in &cookies {
                     // SAFETY: A cookie the engine gave, of this profile.
                     let _ = unsafe { deleter.DeleteCookie(cookie) };
                 }
@@ -152,6 +196,9 @@ mod tests {
             assert!(!is_of(other, "loja.example"), "{other}");
         }
         assert!(is_of("localhost", "localhost:3000"), "cookies know no ports");
+        for (domain, site) in [(".www.LOJA.example", "loja.example"), ("conta.loja.example", "conta.loja.example"), (".", "")] {
+            assert_eq!(site_of(domain), site);
+        }
     }
 
     #[test]

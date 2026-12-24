@@ -238,8 +238,8 @@ impl SonariApp {
     }
 
     fn tell_files(&self, window: &MakoAppWindow, news: Vec<FileNews>) {
-        if self.shared.has_others(window.hwnd(), self.private) {
-            self.shared.order(Order::Files { from: window.hwnd(), private: self.private, news });
+        if self.shared.has_others(window.hwnd(), &self.kin()) {
+            self.shared.order(Order::Files { from: window.hwnd(), kin: self.kin(), news });
         }
     }
 
@@ -558,9 +558,12 @@ impl SonariApp {
     /// Closing Sonari's last window would stop the files still coming: it asks first. True while it
     /// waits for the answer.
     pub(super) fn stays_for_files(&mut self, window: &mut MakoAppWindow) -> bool {
+        if self.is_settings() {
+            return false;
+        }
         let coming = || self.library.downloads.items.iter().filter(|d| d.live && d.is_active());
         let (files, kept) = (coming().count(), coming().all(|d| d.kept));
-        if files == 0 || self.leaves_anyway || self.closing || self.shared.has_others(window.hwnd(), self.private) {
+        if files == 0 || self.leaves_anyway || self.closing || self.shared.has_others(window.hwnd(), &self.kin()) {
             return false;
         }
         let Some(tab) = self.tabs.active_id() else {

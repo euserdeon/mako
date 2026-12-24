@@ -33,6 +33,7 @@ use super::{Laid, StartData, own_height, start_geometry};
 use crate::app_window::{MakoAppWindow, WinCursor};
 use crate::sonari::extensions_ui::Pick;
 use crate::sonari::menus::{Action, Builder};
+use crate::sonari::prefs::{self, Key};
 use crate::sonari::start_backdrop::Piece;
 use crate::sonari::{Damage, SonariApp, Surface};
 
@@ -220,7 +221,7 @@ impl Editing {
 }
 
 /// The folders of `these` and of the folders in them, each with how deep it is.
-fn folders<'a>(these: &'a [Bookmark], deep: usize, found: &mut Vec<(&'a Bookmark, usize)>) {
+pub(in crate::sonari) fn folders<'a>(these: &'a [Bookmark], deep: usize, found: &mut Vec<(&'a Bookmark, usize)>) {
     for one in these {
         if let Some(items) = &one.items {
             found.push((one, deep));
@@ -358,7 +359,7 @@ impl SonariApp {
     }
 
     /// Something of what is arranged, or of the panel, is to be drawn again.
-    pub(super) fn mark_editing(&mut self) {
+    pub(in crate::sonari) fn mark_editing(&mut self) {
         if let Some(editing) = &mut self.editing {
             editing.rows_due = true;
         }
@@ -466,6 +467,7 @@ impl SonariApp {
                 search: editing.search.text(),
                 group: editing.group,
                 card_size: editing.card_size,
+                own: prefs::own_names(&self.prefs.settings, t),
             };
             let (scene, wide, size) = (&mut self.scene, (WIDTH - 34.0) * s, (Typography::FOOTNOTE * s).round());
             let rows = told.rows(editing.tab, &mut |text| scene.wrapped(text, wide, size, FontFace::Regular));
@@ -783,6 +785,8 @@ impl SonariApp {
                 }
                 self.mark_editing();
             }
+            Field::WindowButtons => self.pick_pref(window, Key::WindowButtons, n),
+            Field::Downloads => self.pick_pref(window, Key::DownloadPlace, n),
             Field::Background if n == 3 => self.pending_pick = Some(Pick::PagePicture),
             Field::Background => {
                 let dark = self.dark();
@@ -874,10 +878,8 @@ impl SonariApp {
                     });
                 }
             }
-            Pick::PagePicture => {
-                if self.begin_arranging(window, !self.arranging()) {
-                    self.set_page_background(window, Some(PageBackground::Picture { path }));
-                }
+            Pick::PagePicture if self.begin_arranging(window, !self.arranging()) => {
+                self.set_page_background(window, Some(PageBackground::Picture { path }));
             }
             Pick::SavePage => {
                 let page = self.board().and_then(|b| export_page(b, false));
@@ -922,6 +924,13 @@ impl SonariApp {
                 let at = rows::background_at(editing.edit.page());
                 for (n, label) in backgrounds(t).into_iter().enumerate() {
                     choice(label, Command::Pick(field, n), n == at);
+                }
+            }
+            Field::WindowButtons | Field::Downloads => {
+                let set = &self.prefs.settings;
+                let (names, at) = if field == Field::Downloads { prefs::download_places(set, t) } else { prefs::window_buttons(set, t) };
+                for (n, name) in names.iter().enumerate() {
+                    choice(name, Command::Pick(field, n), n == at);
                 }
             }
             Field::Every => {
@@ -1049,6 +1058,18 @@ impl SonariApp {
             }
         });
         b.item(t.arrange_tidy, WebIcon::Grid, None, does(Command::Tidy));
+        b.separator();
+        let set = &self.prefs.settings;
+        for (field, label, sign, (names, at)) in [
+            (Field::WindowButtons, t.caption_buttons, WebIcon::Overview, prefs::window_buttons(set, t)),
+            (Field::Downloads, t.page_downloads, WebIcon::Down, prefs::download_places(set, t)),
+        ] {
+            b.submenu(label, sign, |b| {
+                for (n, name) in names.iter().enumerate() {
+                    b.item_with(name, icon, None, does(Command::Pick(field, n)), n == at, true);
+                }
+            });
+        }
         b.separator();
         for (n, page) in pages.pages.iter().enumerate().filter(|_| pages.pages.len() > 1) {
             b.item_with(&page_name(t, page, n), icon, None, does(Command::GoTo(n)), n == pages.current, true);

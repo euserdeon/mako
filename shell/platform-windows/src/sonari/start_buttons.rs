@@ -9,6 +9,7 @@ use mako_ui::color::with_alpha;
 use mako_ui::geom::{RectF, inset_rect};
 use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
+use shell_core::sonari::profiles::{Symbol, Tint};
 
 use super::glass::Weight;
 use super::layout::{Hit, Layout};
@@ -34,6 +35,8 @@ const OPEN_ICON: f32 = 21.5;
 const OPEN_ADD: f32 = 54.0;
 const OPEN_W: f32 = 33.0;
 const OPEN_PILL: (f32, f32) = (34.0, 23.0);
+/// How wide the round of the profile is.
+const PROFILE_W: f32 = 24.0;
 
 /// What stands beside the sidebar's icon while the sidebar is closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -59,6 +62,8 @@ pub(super) struct StartButtons {
     pub arrow: Option<RectF>,
     /// "Add Tab Group", on the open sidebar.
     pub add: Option<RectF>,
+    /// The mark of the window's profile, right after them; on the open sidebar, after it.
+    pub profile: Option<RectF>,
     /// How far open the sidebar is, 0 to 1: the glass and the arrow go as it opens.
     pub open: f32,
 }
@@ -104,10 +109,13 @@ impl StartButtons {
 
     /// Where the last of them ends.
     pub(super) fn right(&self) -> f32 {
-        self.group.map_or(self.button.right(), |g| g.right())
+        self.profile.or(self.group).unwrap_or(self.button).right()
     }
 
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.profile.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Profile);
+        }
         if self.add.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::AddGroup);
         }
@@ -141,6 +149,7 @@ impl StartButtons {
             Hit::Sidebar => Some(self.icon),
             Hit::TabGroups => self.arrow,
             Hit::AddGroup => self.add.map(pill),
+            Hit::Profile => self.profile,
             _ => None,
         }
     }
@@ -162,6 +171,8 @@ pub(super) struct StartView<'a> {
     pub open: Option<Hit>,
     /// The one with the keyboard.
     pub focus: Option<Hit>,
+    /// What the window's profile is told by.
+    pub profile: Option<(Symbol, Tint)>,
 }
 
 impl Scene {
@@ -172,7 +183,7 @@ impl Scene {
         let start = view.start;
         let front = view.lights.state.focused;
         let ink = |weight: Weight, enabled: bool| super::glass::ink(palette.dark, weight, enabled, front);
-        for hit in [Hit::Sidebar, Hit::TabGroups, Hit::AddGroup] {
+        for hit in [Hit::Sidebar, Hit::TabGroups, Hit::AddGroup, Hit::Profile] {
             let Some(well) = at.well(hit, s) else {
                 continue;
             };
@@ -191,6 +202,11 @@ impl Scene {
         self.marks.draw(canvas, Icon::Sidebar, at.icon.center_x() - ICON_W * 0.5 * s, at.icon.y, ink(Weight::Soft, !start.disabled), s);
         if let Some(add) = at.add {
             super::group_marks::add_group(canvas, add.center_x(), add.center_y(), ink(Weight::Soft, true), s);
+        }
+        if let Some((cell, (symbol, tint))) = at.profile.zip(start.profile) {
+            let side = (PROFILE_W * s).round();
+            let mark = RectF::new((cell.center_x() - side * 0.5).round(), (cell.center_y() - side * 0.5).round(), side, side);
+            self.draw_profile_mark(canvas, symbol, tint, mark, palette);
         }
         let shown = left_of(at.open);
         if shown <= 0.0 {
@@ -279,6 +295,18 @@ mod tests {
             assert_eq!(b.hit(add.center_x(), add.center_y()), Some(Hit::AddGroup));
             assert_eq!(b.hit(b.icon.center_x(), add.center_y()), Some(Hit::Sidebar));
         }
+    }
+
+    #[test]
+    fn the_profile_is_the_last_of_them_and_all_of_it_answers() {
+        let mut b = at(Beside::Named(54.0), 0.0, 1.0);
+        let before = b.right();
+        let mark = RectF::new(before + 8.0, 8.0, 36.0, 36.0);
+        b.profile = Some(mark);
+        assert_eq!(b.right(), mark.right());
+        assert_eq!(b.hit(mark.x + 1.0, 20.0), Some(Hit::Profile));
+        assert_eq!(b.well(Hit::Profile, 1.0), Some(mark));
+        assert_eq!(b.hit(before + 4.0, 20.0), None);
     }
 
     #[test]

@@ -97,8 +97,8 @@ pub(super) struct Carry {
     /// That drag is over.
     back: Rc<Cell<bool>>,
     landing: Option<Landing>,
-    /// The tab under what is dragged, and since when.
-    dwell: Option<(usize, Instant)>,
+    /// The tab under what is dragged, by its number, and since when.
+    dwell: Option<(u64, Instant)>,
     /// A part of the Downloads popover with the button down on it.
     pub(super) download: Option<DownloadHit>,
 }
@@ -192,6 +192,10 @@ impl SonariApp {
     /// it is let go.
     pub(super) fn dragged_over(&mut self, window: &mut MakoAppWindow) -> Option<isize> {
         let mut step = take_step()?;
+        // Nothing is dropped in a locked window.
+        if self.is_locked() {
+            return None;
+        }
         let (x, y) = (step.at.0 as f32, step.at.1 as f32);
         let here = !matches!(step.phase, Phase::Leave);
         if here && self.page_takes_drags(x, y) {
@@ -259,7 +263,7 @@ impl SonariApp {
     /// The tab under the pointer when it is one that can come here with its page: of this window,
     /// or of another like it.
     fn tab_carried(&self) -> Option<Carried> {
-        carried().filter(|tab| tab.private == self.private)
+        carried().filter(|tab| self.shared.is_like(tab.window, &self.kin()))
     }
 
     /// A tab let go here goes to the `n`th place, from wherever it was.
@@ -305,11 +309,15 @@ impl SonariApp {
 
     /// Held over a tab, that tab comes forward.
     fn dwell_on_tab(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) {
-        let over = self.layout.tabs.iter().position(|r| r.contains(x, y)).filter(|_| !self.is_covered(x, y));
+        let on_row = self.layout.tabs.iter().position(|r| r.contains(x, y)).filter(|_| !self.is_covered(x, y));
+        // On the sidebar a tab is dragged among the others, which stay where they are.
+        let on_side = || self.side_tab_at(x, y).filter(|_| carried().is_none());
+        let over = on_row.and_then(|n| self.tabs.all().get(n)).map(|t| t.id).or_else(on_side);
         let since = self.carry.dwell.filter(|d| Some(d.0) == over).map(|d| d.1);
-        self.carry.dwell = over.map(|n| (n, since.unwrap_or_else(Instant::now)));
-        if let Some(n) = over.filter(|_| since.is_some_and(|at| at.elapsed() >= DWELL))
-            && self.tabs.active_id() != self.tabs.all().get(n).map(|t| t.id)
+        self.carry.dwell = over.map(|id| (id, since.unwrap_or_else(Instant::now)));
+        if let Some(id) = over.filter(|_| since.is_some_and(|at| at.elapsed() >= DWELL))
+            && self.tabs.active_id() != Some(id)
+            && let Some(n) = self.tabs.index_of(id)
         {
             self.select_tab(window, n);
         }
@@ -473,6 +481,23 @@ impl SonariApp {
         }
     }
 
+    /// Whether tab `id` leaves as a link, which others can take too: Sonari's own pages do not.
+    pub(super) fn goes_as_link(&self, id: u64) -> bool {
+        self.tabs.get(id).is_some_and(|t| link_to(&t.url, &t.title).is_some())
+    }
+
+    /// The tab of the set in front whose line on the sidebar is at `(x, y)`.
+    fn side_tab_at(&self, x: f32, y: f32) -> Option<u64> {
+        let (geom, lines) = self.surfaces.sidebar.as_ref()?;
+        match geom.hit(x, y, lines)? {
+            PageHit::Side(n) | PageHit::SideClose(n) | PageHit::SideSound(n) => match lines.get(n)?.row {
+                SideRow::Tab { id, .. } => self.tabs.index_of(id).map(|_| id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The tab that `hit` stands for.
     fn tab_of(&self, hit: PageHit) -> Option<u64> {
         let n = match hit {
@@ -580,7 +605,7 @@ impl SonariApp {
         let picture = self.carry_picture(&lifted);
         let back = Rc::clone(&self.carry.back);
         self.carry.away = Some(lifted.clone());
-        let tab = lifted.tab.map(|tab| Carried { window, tab, private: self.private });
+        let tab = lifted.tab.map(|tab| Carried { window, tab });
         Some(Box::new(move || {
             carry(tab);
             drag_out(&lifted, picture.as_ref());

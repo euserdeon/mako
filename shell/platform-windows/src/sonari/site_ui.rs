@@ -135,7 +135,7 @@ impl SonariApp {
             Part::AllSettings => {
                 let site = self.site_panel.as_ref().and_then(|p| site_key(&p.url));
                 self.close_site_panel();
-                self.open_settings_at(window, site.map_or(Place::Pane(Pane::Websites), Place::Site));
+                self.open_settings_at(window, Some(site.map_or(Place::of(Pane::Websites), Place::Site)));
             }
         }
         self.list_dirty = true;

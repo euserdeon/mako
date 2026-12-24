@@ -61,6 +61,12 @@ impl Privacy {
         Self { report, seen: super::file_stamp(&path), path, ..Self::default() }
     }
 
+    /// The report kept at `path` is the one from now on.
+    pub(super) fn turn_to(&mut self, path: PathBuf, days: Option<i64>) {
+        let Self { report, path, seen, .. } = Self::load(path, days);
+        (self.report, self.path, self.seen, self.dirty) = (report, path, seen, false);
+    }
+
     pub(super) fn panel_open(&self) -> bool {
         self.panel.is_some()
     }

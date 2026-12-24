@@ -12,7 +12,7 @@ use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::switch::{SwitchLook, SwitchMotion, TRACK_HEIGHT, TRACK_WIDTH, draw_switch};
-use shell_core::sonari::settings::SearchEngine;
+use shell_core::sonari::settings::{SearchEngine, TabLayout};
 use shell_core::{GlassProfile, IconBitmap, SonariStrings};
 
 use super::dialog::wrap;
@@ -21,7 +21,7 @@ use super::prefs::Key;
 
 /// The panel, its foot and what it keeps from the window's edge, in DIPs.
 const WIDTH: f32 = 680.0;
-const HEIGHT: f32 = 592.0;
+const HEIGHT: f32 = 632.0;
 const MARGIN: f32 = 12.0;
 const FOOT: f32 = 68.0;
 pub(super) const RADIUS: f32 = 26.0;
@@ -35,6 +35,9 @@ const BUTTON_H: f32 = 32.0;
 const CARD_RADIUS: f32 = 12.0;
 /// How far the keyboard's focus ring keeps from the panel's edge.
 const EDGE: f32 = 6.0;
+
+/// The layouts shown, in their order.
+pub(super) const LAYOUTS: [TabLayout; 3] = [TabLayout::Separate, TabLayout::Compact, TabLayout::Drops];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Step {
@@ -104,6 +107,7 @@ pub(super) enum Part {
     ImportPasswords,
     Engine(usize),
     Switch(Key),
+    DownloadFolder,
     DefaultBrowser,
     Back,
     Later,
@@ -161,6 +165,11 @@ pub(super) struct Page {
     pub block_trackers: bool,
     pub save_passwords: bool,
     pub tabs_come_back: bool,
+    /// The window has Windows' buttons.
+    pub windows_buttons: bool,
+    /// Where downloads go, as it is called, and whether each is asked about.
+    pub download_folder: String,
+    pub downloads_ask: bool,
     /// How many of the browsers' icons are here.
     pub icons: usize,
     pub hover: Option<Part>,
@@ -177,7 +186,18 @@ impl Page {
             Key::BlockTrackers => Some(self.block_trackers),
             Key::SavePasswords => Some(self.save_passwords),
             Key::TabsComeBack => Some(self.tabs_come_back),
+            Key::WindowButtons => Some(self.windows_buttons),
+            Key::DownloadPlace => Some(self.downloads_ask),
             _ => None,
+        }
+    }
+
+    /// The folder downloads go to, as its button says it: a long name does not push the words away.
+    fn folder(&self) -> String {
+        const MOST: usize = 24;
+        match self.download_folder.char_indices().nth(MOST) {
+            Some((end, _)) => format!("{}…", self.download_folder[..end].trim_end()),
+            None => self.download_folder.clone(),
         }
     }
 
@@ -199,7 +219,7 @@ impl Page {
             Step::Look => {
                 let mut parts: Vec<Part> = (0..3).map(Part::Theme).collect();
                 parts.extend((0..3).map(Part::Layout));
-                parts.push(Part::Switch(Key::ColorInTabBar));
+                parts.extend([Part::Switch(Key::WindowButtons), Part::Switch(Key::ColorInTabBar)]);
                 parts
             }
             Step::Import => {
@@ -211,7 +231,8 @@ impl Page {
             }
             Step::Basics => {
                 let mut parts: Vec<Part> = (0..SearchEngine::ALL.len()).map(Part::Engine).collect();
-                parts.extend([Part::Switch(Key::BlockTrackers), Part::Switch(Key::SavePasswords), Part::Switch(Key::TabsComeBack), Part::DefaultBrowser]);
+                parts.extend([Part::Switch(Key::BlockTrackers), Part::Switch(Key::SavePasswords), Part::Switch(Key::TabsComeBack)]);
+                parts.extend([Part::DownloadFolder, Part::Switch(Key::DownloadPlace), Part::DefaultBrowser]);
                 parts
             }
             Step::Done => Vec::new(),
@@ -543,14 +564,8 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
                 y = bottom + pen.px(10.0);
             }
             let track = (pen.px(TRACK_WIDTH), pen.px(TRACK_HEIGHT));
-            let color = RowPlan {
-                part: Some(Part::Switch(Key::ColorInTabBar)),
-                label: t.color_in_tab_bar,
-                lead: 0.0,
-                height: 40.0,
-                control: track,
-            };
-            pen.card(geom, y, (x, w), &[color])
+            let row = |key, label| RowPlan { part: Some(Part::Switch(key)), label, lead: 0.0, height: 40.0, control: track };
+            pen.card(geom, y, (x, w), &[row(Key::WindowButtons, t.caption_windows), row(Key::ColorInTabBar, t.color_in_tab_bar)])
         }
         Step::Import => {
             let place = column(pen.px(480.0));
@@ -597,11 +612,14 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
             y += tile_h + pen.px(18.0);
             let track = (pen.px(TRACK_WIDTH), pen.px(TRACK_HEIGHT));
             let set = pen.button(t.make_default, 28.0);
-            let row = |part, label, control| RowPlan { part: Some(part), label, lead: 0.0, height: 46.0, control };
+            let folder = pen.button(&page.folder(), 28.0);
+            let row = |part, label, control| RowPlan { part: Some(part), label, lead: 0.0, height: 42.0, control };
             let rows = [
                 row(Part::Switch(Key::BlockTrackers), t.prevent_tracking, track),
                 row(Part::Switch(Key::SavePasswords), t.welcome_passwords, track),
                 row(Part::Switch(Key::TabsComeBack), t.tabs_come_back, track),
+                row(Part::DownloadFolder, t.page_downloads, folder),
+                row(Part::Switch(Key::DownloadPlace), t.download_each, track),
                 row(Part::DefaultBrowser, t.default_browser, set),
             ];
             pen.card(geom, y, (x, w), &rows)
@@ -725,8 +743,8 @@ pub(super) fn draw_page(
             canvas.clear_rounded_rect(inflate(tile, gap), radius + gap);
         }
         match *part {
-            Part::Theme(n) => draw_theme(canvas, tile, radius, n, page.layout, look),
-            Part::Layout(n) => draw_window(canvas, tile, radius, palette.dark, n, look),
+            Part::Theme(n) => draw_theme(canvas, tile, radius, n, (page.layout, page.windows_buttons), look),
+            Part::Layout(n) => draw_window(canvas, tile, radius, palette.dark, (n, page.windows_buttons), look),
             _ => {
                 let over = page.hover == Some(*part) && !chosen;
                 canvas.fill_rounded_rect(tile, radius, if over { palette.control_hover } else { palette.control });
@@ -823,6 +841,9 @@ pub(super) fn draw_page(
                     }
                 }
             }
+            Some(part @ Part::DownloadFolder) => {
+                draw_button(canvas, text, control, &page.folder(), ButtonVariant::Secondary, pressable(page, part), look.glass, palette, s);
+            }
             Some(part @ Part::DefaultBrowser) => {
                 draw_button(canvas, text, control, t.make_default, ButtonVariant::Secondary, pressable(page, part), look.glass, palette, s);
             }
@@ -900,7 +921,7 @@ fn draw_symbol(canvas: &mut Canvas<'_>, glyphs: &mut SymbolAtlas, step: Step, re
 }
 
 /// A small Sonari window in the theme `n`: the automatic one is half of each.
-fn draw_theme(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, n: usize, layout: usize, look: &Look<'_>) {
+fn draw_theme(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, n: usize, layout: (usize, bool), look: &Look<'_>) {
     draw_window(canvas, rect, radius, n == 2, layout, look);
     if n == 0 {
         let half = RectF::new(rect.center_x().round(), rect.y, rect.width, rect.height);
@@ -909,14 +930,14 @@ fn draw_theme(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, n: usize, layou
     }
 }
 
-/// A small Sonari window with its tabs as the layout `n` has them.
-fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, n: usize, look: &Look<'_>) {
+/// A small Sonari window with its tabs as the layout `n` has them, and Windows' buttons or ours.
+fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, (n, windows): (usize, bool), look: &Look<'_>) {
     let s = look.s * rect.height / (76.0 * look.s).max(1.0);
     let ink = if dark { 0xFF_FFFFFF } else { 0xFF_000000 };
     let soft = |amount: f32| with_alpha(ink, amount);
     canvas.fill_rounded_rect(rect, radius, if dark { 0xFF_1D1D20 } else { 0xFF_FFFFFF });
     // The toolbar, and the row of tabs under it where the layout has one.
-    let bar_h = ((if n == 1 { 17.0 } else { 29.0 }) * s).round();
+    let bar_h = ((if matches!(n, 1 | 3) { 17.0 } else { 29.0 }) * s).round();
     {
         let mut top = canvas.with_clip(ClipRect::from_rect_f(RectF::new(rect.x, rect.y, rect.width, bar_h)));
         top.fill_rounded_rect(rect, radius, if dark { 0xFF_303034 } else { 0xFF_ECECEF });
@@ -924,13 +945,27 @@ fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, n:
     let line = RectF::new(rect.x, rect.y + bar_h, rect.width, (0.75 * s).round().max(1.0));
     canvas.fill_rect(line, soft(0.10));
     let cy = rect.y + 8.5 * s;
-    for (n, dot) in [0xFF_FF5F57, 0xFF_FEBC2E, 0xFF_28C840].into_iter().enumerate() {
-        canvas.fill_circle(rect.x + (9.0 + 6.5 * n as f32) * s, cy, 2.1 * s, dot);
+    // What stands after the Marbles goes to the start where the buttons are at the end.
+    let shift = if windows { 23.0 * s } else { 0.0 };
+    if windows {
+        let (r, line) = (1.9 * s, (0.8 * s).max(0.8));
+        let at = |n: f32| rect.right() - (9.0 + 7.5 * n) * s;
+        let area = |x: f32| RectF::new(x - r - line, cy - r - line, (r + line) * 2.0, (r + line) * 2.0);
+        canvas.fill_sdf(area(at(2.0)), soft(0.7), |x, y| ((x - at(2.0)).abs() - r).max((y - cy).abs() - line * 0.5));
+        canvas.fill_sdf(area(at(1.0)), soft(0.7), |x, y| ((x - at(1.0)).abs().max((y - cy).abs()) - r).abs() - line * 0.5);
+        canvas.fill_sdf(area(at(0.0)), soft(0.7), |x, y| {
+            let (dx, dy) = ((x - at(0.0)).abs(), (y - cy).abs());
+            ((dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2 - line * 0.5).max(dx.max(dy) - r)
+        });
+    } else {
+        for (n, dot) in [0xFF_FF5F57, 0xFF_FEBC2E, 0xFF_28C840].into_iter().enumerate() {
+            canvas.fill_circle(rect.x + (9.0 + 6.5 * n as f32) * s, cy, 2.1 * s, dot);
+        }
     }
     let pill = |canvas: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, argb: u32| {
         canvas.fill_rounded_rect(RectF::new(x, y - h * 0.5, w, h), h * 0.5, argb);
     };
-    let (left, room) = (rect.x + 32.0 * s, rect.width - 41.0 * s);
+    let (left, room) = (rect.x + 32.0 * s - shift, rect.width - 41.0 * s);
     match n {
         // One row: the tab in front is the address.
         1 => {
@@ -938,12 +973,20 @@ fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, n:
             let small = (room - gap * 2.0) * 0.24;
             pill(canvas, left, cy, room - (small + gap) * 2.0, 9.0 * s, soft(0.16));
             for n in 0..2 {
-                pill(canvas, rect.right() - 9.0 * s - small - (small + gap) * n as f32, cy, small, 9.0 * s, soft(0.07));
+                pill(canvas, rect.right() - 9.0 * s - shift - small - (small + gap) * n as f32, cy, small, 9.0 * s, soft(0.07));
+            }
+        }
+        // The tabs down the side.
+        3 => {
+            let field = rect.width * 0.46;
+            pill(canvas, rect.center_x() - field * 0.5 + if windows { -6.0 * s } else { 6.0 * s }, cy, field, 9.0 * s, soft(0.12));
+            for n in 0..3 {
+                pill(canvas, rect.x + 7.0 * s, rect.y + (25.0 + 11.0 * n as f32) * s, rect.width * 0.24, 8.0 * s, soft(if n == 0 { 0.17 } else { 0.06 }));
             }
         }
         _ => {
             let field = rect.width * 0.46;
-            pill(canvas, rect.center_x() - field * 0.5 + 6.0 * s, cy, field, 9.0 * s, soft(0.12));
+            pill(canvas, rect.center_x() - field * 0.5 + if windows { -6.0 * s } else { 6.0 * s }, cy, field, 9.0 * s, soft(0.12));
             let y = rect.y + 21.5 * s;
             if n == 0 {
                 let (x, gap) = (rect.x + 7.0 * s, 3.0 * s);
@@ -964,11 +1007,11 @@ fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, n:
     }
     // A page of nothing in particular.
     let page = rect.y + bar_h;
-    let left = rect.x + 12.0 * s;
+    let left = rect.x + if n == 3 { rect.width * 0.24 + 16.0 * s } else { 12.0 * s };
     for (n, (w, amount)) in [(0.42, 0.20), (0.78, 0.09), (0.66, 0.09)].into_iter().enumerate() {
         let y = page + (11.0 + 8.5 * n as f32) * s;
         if y + 3.0 * s < rect.bottom() {
-            pill(canvas, left, y, (rect.width - 24.0 * s) * w, 3.5 * s, soft(amount));
+            pill(canvas, left, y, (rect.right() - 12.0 * s - left) * w, 3.5 * s, soft(amount));
         }
     }
     let edge = soft(if dark { 0.22 } else { 0.14 });
@@ -1007,6 +1050,9 @@ mod tests {
             block_trackers: true,
             save_passwords: false,
             tabs_come_back: true,
+            windows_buttons: false,
+            download_folder: t.downloads_folder.to_string(),
+            downloads_ask: false,
             icons: 0,
             hover: None,
             pressed: None,
@@ -1053,7 +1099,7 @@ mod tests {
         }
         assert_eq!(page(Step::Language, t).stops(), [Part::Language(2), Part::Later, Part::Next]);
         let look = page(Step::Look, t).stops();
-        assert_eq!(look, [Part::Theme(0), Part::Layout(0), Part::Switch(Key::ColorInTabBar), Part::Back, Part::Later, Part::Next]);
+        assert_eq!(look, [Part::Theme(0), Part::Layout(0), Part::Switch(Key::WindowButtons), Part::Switch(Key::ColorInTabBar), Part::Back, Part::Later, Part::Next]);
         // With an engine of theirs none is chosen: the first of the set is where Tab stops.
         let own = Page { engine: None, ..page(Step::Basics, t) };
         assert_eq!(own.stops()[0], Part::Engine(0));
@@ -1061,6 +1107,22 @@ mod tests {
         // Only what can be brought over now.
         assert_eq!(page(Step::Import, t).stops()[..3], [Part::Import(0), Part::ImportFile, Part::ImportPasswords]);
         assert_eq!(page(Step::Done, t).stops(), [Part::Back, Part::Next]);
+    }
+
+    /// Each picture is of the layout it sets, wherever the settings list it.
+    #[test]
+    fn a_layout_chosen_here_is_the_one_shown() {
+        let names = SonariSettings::default();
+        assert_eq!(LAYOUTS[0], names.tab_layout, "the first is what there is before a choice");
+        assert_eq!(LAYOUTS, [TabLayout::Separate, TabLayout::Compact, TabLayout::Drops], "as the words under them");
+    }
+
+    #[test]
+    fn a_long_folder_name_is_cut_in_its_button() {
+        let t = sonari_strings_in(Language::PtBr);
+        let of = |name: &str| Page { download_folder: name.into(), ..page(Step::Basics, t) }.folder();
+        assert_eq!(of("Baixados"), "Baixados");
+        assert_eq!(of("coração ".repeat(9).trim_end()).chars().count(), 24, "the space at the cut goes");
     }
 
     #[test]

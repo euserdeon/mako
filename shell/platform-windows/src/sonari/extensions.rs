@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use sha2::{Digest, Sha256};
+use shell_core::sonari::profiles::FIRST;
 use shell_core::sonari::extensions::{
     Manifest, base64, built_in_ids, crx3_keys, default_locale, id_from_hash, manifest_with_key,
     parse_manifest, version_key, zip_offset,
@@ -257,10 +258,54 @@ pub(super) fn discard(staged: &Staged) {
     let _ = std::fs::remove_dir_all(&staged.dir);
 }
 
-/// Notes, beside the kept folder, the id the engine gave it.
-pub(super) fn remember_id(folder: &Path, id: &str) {
+/// Notes, beside the kept folder, the id the engine gave it, and that `profile` has it.
+pub(super) fn remember_id(folder: &Path, id: &str, profile: &str) {
     if folder.parent() == Some(root().as_path()) {
+        let mut all = users(folder);
+        if !all.iter().any(|known| known == profile) {
+            all.push(profile.to_string());
+        }
         let _ = std::fs::write(folder.with_extension("id"), id);
+        set_users(folder, &all);
+    }
+}
+
+/// The profiles that have what is in `folder`. Before there were profiles it was not written down:
+/// it is the first's.
+fn users(folder: &Path) -> Vec<String> {
+    match std::fs::read_to_string(folder.with_extension("users")) {
+        Ok(text) => text.lines().map(|line| line.trim_start_matches('-').to_string()).collect(),
+        Err(_) if folder.with_extension("id").exists() => vec![FIRST.to_string()],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Writes them down, one to a line; the first, which has no name, as a line of its own.
+fn set_users(folder: &Path, users: &[String]) {
+    let lines: Vec<String> = users.iter().map(|user| format!("-{user}")).collect();
+    let _ = std::fs::write(folder.with_extension("users"), lines.join("\n"));
+}
+
+/// `profile` has what is in `folder` no more: it goes when no other has it.
+fn let_go(folder: &Path, profile: &str) {
+    let mut left = users(folder);
+    left.retain(|user| user != profile);
+    if left.is_empty() {
+        let _ = std::fs::remove_file(folder.with_extension("id"));
+        let _ = std::fs::remove_file(folder.with_extension("users"));
+        let _ = std::fs::remove_dir_all(folder);
+    } else {
+        set_users(folder, &left);
+    }
+}
+
+/// `profile` was deleted: what only it had goes.
+pub(super) fn forget_profile(profile: &str) {
+    for file in std::fs::read_dir(root()).into_iter().flatten().flatten() {
+        let folder = file.path();
+        if folder.is_dir() && users(&folder).iter().any(|user| user == profile) {
+            let_go(&folder, profile);
+        }
     }
 }
 
@@ -276,11 +321,10 @@ pub(super) fn folder_of(id: &str) -> Option<PathBuf> {
         .filter(|folder| folder.is_dir())
 }
 
-/// Deletes what Sonari kept of the extension `id`.
-pub(super) fn forget(id: &str) {
+/// Deletes what Sonari kept of the extension `id`, unless a profile besides `profile` has it.
+pub(super) fn forget(id: &str, profile: &str) {
     if let Some(folder) = folder_of(id) {
-        let _ = std::fs::remove_file(folder.with_extension("id"));
-        let _ = std::fs::remove_dir_all(folder);
+        let_go(&folder, profile);
     }
 }
 
@@ -403,6 +447,26 @@ mod tests {
             out.write_all(body.as_bytes()).unwrap();
         }
         out.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn an_extension_two_profiles_have_goes_with_the_last() {
+        let root = std::env::temp_dir().join(format!("mako-ext-users-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("bloqueador-abcdefgh");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(users(&folder).is_empty());
+        // As one that was there before there were profiles.
+        std::fs::write(folder.with_extension("id"), "abc").unwrap();
+        assert_eq!(users(&folder), [FIRST]);
+        set_users(&folder, &[FIRST.to_string(), "p2".to_string()]);
+        assert_eq!(users(&folder), [FIRST, "p2"]);
+        let_go(&folder, FIRST);
+        assert!(folder.is_dir(), "the other has it");
+        assert_eq!(users(&folder), ["p2"]);
+        let_go(&folder, "p2");
+        assert!(!folder.exists() && !folder.with_extension("id").exists() && !folder.with_extension("users").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

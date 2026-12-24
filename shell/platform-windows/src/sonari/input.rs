@@ -16,10 +16,10 @@ use super::import::File;
 use super::layout::Hit;
 use super::menus::{self, Action, RowKind};
 use super::pages::{PageHit, Section, SideRow, SidebarList, overview_close, overview_thumb};
-use super::prefs::{Control, Key, PrefHit};
+use super::prefs::{Key, PrefHit};
 use super::scene::field_style;
 use super::suggestions;
-use super::dialog::Answer;
+use super::dialog::{Answer, AskKind, Part};
 use super::{ADDRESS_MOST, Damage, SonariApp, Surface, TabDrag, command_for};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
@@ -44,6 +44,7 @@ fn is_button(hit: Hit) -> bool {
             | Hit::Sound
             | Hit::Back
             | Hit::Forward
+            | Hit::Home
             | Hit::Share
             | Hit::Downloads
             | Hit::Extensions
@@ -53,6 +54,7 @@ fn is_button(hit: Hit) -> bool {
             | Hit::Overview
             | Hit::TabGroups
             | Hit::AddGroup
+            | Hit::Profile
     )
 }
 
@@ -67,7 +69,7 @@ fn press_closes_popover(msg: u32, on_its_button: bool) -> bool {
     }
 }
 
-fn open_external_url(url: &str) {
+pub(super) fn open_external_url(url: &str) {
     super::opener::open(url);
 }
 
@@ -106,7 +108,7 @@ impl SonariApp {
                 let hit = self.surfaces.start.as_ref().and_then(|(_, geom)| geom.hit(x, y));
                 (hit, None)
             }
-            Surface::Private => (None, None),
+            Surface::Private => (self.over_unlock(x, y).then_some(PageHit::Unlock), None),
             Surface::Overview => {
                 let Some(geom) = self.surfaces.overview.clone() else {
                     return (None, None);
@@ -123,7 +125,7 @@ impl SonariApp {
                 let new = overview_thumb(geom.new_tab, s).contains(x, y);
                 (new.then_some(PageHit::OverviewNew), None)
             }
-            Surface::Settings => (None, self.surfaces.prefs.as_ref().and_then(|(page, g)| g.hit_on(page, self.prefs_nav.state.choosing, x, y))),
+            Surface::Settings => (None, self.surfaces.prefs.as_ref().and_then(|(page, g)| g.hit_on(page, self.prefs_nav.state.choosing, x, y)).filter(|hit| self.prefs_answer(hit))),
             Surface::Downloads => {
                 let hit = self.surfaces.downloads.as_ref().and_then(|g| g.hit(x, y));
                 (hit.map(PageHit::Download), None)
@@ -157,7 +159,7 @@ impl SonariApp {
     }
 
     fn hover(&mut self, x: f32, y: f32) {
-        if self.welcome_hover(x, y) || self.privacy_hover(x, y) {
+        if self.picks_hover(x, y) || self.welcome_hover(x, y) || self.privacy_hover(x, y) {
             self.over_list = true;
             self.leave_controls();
             return;
@@ -186,10 +188,6 @@ impl SonariApp {
         if over_permit != self.scene.permit_hover {
             self.scene.permit_hover = over_permit;
             self.mark_chrome();
-        }
-        self.control_move(x, y);
-        if self.controls.listing() {
-            return;
         }
         self.over_list = self.is_covered(x, y);
         self.favorites_menu_hover(x, y);
@@ -296,7 +294,7 @@ impl SonariApp {
     }
 
     fn press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, mods: WinModifiers, double: bool) {
-        if self.welcome_press(window, x, y) || self.privacy_press(window, x, y) || self.forms_press(x, y) {
+        if self.picks_press(x, y) || self.welcome_press(window, x, y) || self.privacy_press(window, x, y) || self.forms_press(x, y) {
             return;
         }
         if self.front_sheet().is_some() && self.layout.page.contains(x, y) {
@@ -338,7 +336,8 @@ impl SonariApp {
         if self.find_press(window, x, y) {
             return;
         }
-        if self.control_press(x, y) {
+        if self.choice_press(x, y) {
+            self.commit_field(window);
             self.blur_address();
             window.take_keyboard_focus();
             return;
@@ -367,7 +366,7 @@ impl SonariApp {
                 self.blur_address();
             }
         }
-        if self.layout.has_chrome() && self.layout.lights.hit_button(x, y).is_some() {
+        if (self.layout.has_chrome() || self.is_bare()) && self.layout.lights.hit_button(x, y).is_some() {
             if self.chrome_state.on_pointer_down(&self.layout.lights, x, y) {
                 self.chrome_anim.sync_targets(&self.chrome_state);
             }
@@ -395,15 +394,16 @@ impl SonariApp {
             }
         }
         // Sonari's own pages take the keyboard back from the address field.
-        if self.pref_field.is_some() && self.pref_hover != Some(PrefHit::Control(Key::Homepage)) {
-            self.commit_homepage(window);
-        }
         let (page, pref) = self.page_hit_at(x, y);
+        if self.pref_field.as_ref().is_some_and(|&(key, _)| pref != Some(PrefHit::Control(key))) {
+            self.commit_field(window);
+        }
         self.press_pref(pref);
         self.downloads_search_focused = page == Some(PageHit::Download(super::downloads_page::PageItem::Search));
         self.history_search_focused = page == Some(PageHit::History(super::history_page::HistoryItem::Search));
         self.fav_page.search_focused = page == Some(PageHit::Favorites(super::favorites_page::FavItem::Search));
         self.page_mods = mods;
+        self.prefs_nav.double = double;
         if page.is_some() || pref.is_some() {
             self.blur_address();
             window.take_keyboard_focus();
@@ -417,8 +417,8 @@ impl SonariApp {
             } else if let Some(hit) = page {
                 self.lift_from_page(window, hit, x, y);
             }
-            if let Some(PrefHit::Control(Key::Homepage)) = pref {
-                self.edit_homepage();
+            if let Some(PrefHit::Control(key @ (Key::Homepage | Key::ProfileName))) = pref {
+                self.edit_field(key);
             }
             self.damage.mark(Damage::Full);
             return;
@@ -509,7 +509,7 @@ impl SonariApp {
     /// The favorite a part of Sonari's own pages (or of the sidebar) stands for.
     fn favorite_under(&self, hit: PageHit) -> Option<u64> {
         match hit {
-            PageHit::Start(Section::Favorites, n) => self.library.favorites.get(n).map(|b| b.id),
+            PageHit::Start(Section::Favorites, n) => self.library.favorites_in(self.start_folder())?.get(n).map(|b| b.id),
             PageHit::Side(n) => match self.surfaces.sidebar.as_ref()?.1.get(n)?.row {
                 SideRow::Favorite(id) => Some(id),
                 _ => None,
@@ -539,7 +539,7 @@ impl SonariApp {
 
     /// The menu of a button that has one: the Share button's, and those of the Tab Groups.
     pub(super) fn open_button_menu(&mut self, hit: Hit) {
-        if matches!(hit, Hit::TabGroups | Hit::AddGroup) {
+        if matches!(hit, Hit::TabGroups | Hit::AddGroup | Hit::Profile) {
             return self.open_groups_menu(hit);
         }
         let url = self.tabs.active().map(|t| t.url.clone()).unwrap_or_default();
@@ -575,7 +575,7 @@ impl SonariApp {
     }
 
     fn release(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) {
-        if self.welcome_release(window, x, y) || self.privacy_release(window, x, y) {
+        if self.picks_release(window, x, y) || self.welcome_release(window, x, y) || self.privacy_release(window, x, y) {
             return;
         }
         if self.arrange_release(window, x, y) || self.write_release() || self.adder_release(x, y) {
@@ -585,7 +585,7 @@ impl SonariApp {
         if self.forms_release(window, x, y) {
             return;
         }
-        if self.sheet_release(window, x, y) || self.control_release(window, x, y) {
+        if self.sheet_release(window, x, y) {
             return;
         }
         let pref_pressed = self.prefs_nav.pressed.take();
@@ -600,11 +600,10 @@ impl SonariApp {
             }
             window.release_pointer();
             match update.action {
-                Some(ChromeAction::Close) => {
-                    if !self.stays_for_files(window) {
-                        self.leave(window);
-                    }
-                }
+                Some(ChromeAction::Close) if self.stays_for_files(window) => {}
+                Some(ChromeAction::Close) => self.leave(window),
+                // The settings only close, as Safari's.
+                Some(_) if self.is_settings() => {}
                 Some(ChromeAction::Minimize) => window.minimize(),
                 Some(ChromeAction::ToggleMaximize) => window.toggle_maximize(),
                 None => {}
@@ -621,7 +620,7 @@ impl SonariApp {
             }
             return;
         }
-        if self.let_go_group() {
+        if self.let_go_group(window, x, y) {
             return;
         }
         if self.let_go_favorite() {
@@ -679,6 +678,7 @@ impl SonariApp {
             Hit::Sidebar => self.turn_sidebar(window, None),
             Hit::Back => self.run(window, super::Command::Back),
             Hit::Forward => self.run(window, super::Command::Forward),
+            Hit::Home => self.run(window, super::Command::Home),
             Hit::Reload => {
                 if let Some(id) = active {
                     if self.tabs.get(id).is_some_and(|tab| tab.loading) {
@@ -723,7 +723,7 @@ impl SonariApp {
             Hit::FavoritesMore => self.toggle_favorites_menu(window, Hung::More),
             Hit::Favorites => self.toggle_favorites_menu(window, Hung::Button),
             Hit::Privacy => self.toggle_privacy(window),
-            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup => {}
+            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup | Hit::Profile => {}
         }
     }
 
@@ -778,11 +778,12 @@ impl SonariApp {
                     self.damage.mark(Damage::Full);
                 }
             }
+            PageHit::Unlock => self.ask_to_unlock(window),
             PageHit::Download(item) => self.download_page_action(window, item),
             PageHit::History(item) => self.history_page_action(window, item),
             PageHit::Favorites(item) => self.favorites_page_action(window, item),
-            PageHit::Side(_) | PageHit::SideMore(_) | PageHit::SideOpen(_) | PageHit::SideClose(_) if self.activate_group_line(window, hit) => {}
-            PageHit::SideMore(_) | PageHit::SideOpen(_) | PageHit::SideClose(_) => {}
+            PageHit::Side(_) | PageHit::SideMore(_) | PageHit::SideOpen(_) | PageHit::SideClose(_) | PageHit::SideSound(_) if self.activate_group_line(window, hit) => {}
+            PageHit::SideMore(_) | PageHit::SideOpen(_) | PageHit::SideClose(_) | PageHit::SideSound(_) => {}
             PageHit::Side(n) => {
                 let Some(line) = self.sidebar_lines().get(n).cloned() else {
                     return;
@@ -812,110 +813,11 @@ impl SonariApp {
         }
     }
 
-    pub(super) fn activate_pref(&mut self, window: &mut MakoAppWindow, hit: PrefHit) {
-        match hit {
-            PrefHit::Pane(pane) => {
-                self.prefs_search = TextField::new("", 200);
-                self.set_pane(pane);
-            }
-            PrefHit::Search => {}
-            PrefHit::Up => self.prefs_up(),
-            PrefHit::Page(n) => self.open_row(n),
-            PrefHit::List(hit) => self.act_on_list(window, hit, self.page_mods),
-            PrefHit::Control(key) => {
-                let Some(row) = self.prefs_page().row(key, self.strings()) else {
-                    return;
-                };
-                match row.control {
-                    Control::Toggle(on) => {
-                        self.turn_switch(key, !on);
-                        self.settings_changed(window);
-                    }
-                    // Lists and sliders answer on the press.
-                    Control::Choice(..) | Control::Slider { .. } => {}
-                    Control::Text | Control::Info(_) => {}
-                    Control::Update { .. } => self.update_step(window),
-                    Control::Button(_) if self.press_line_button(window, key) => {}
-                    Control::Button(_) => match key {
-                        Key::DefaultBrowser => make_default_browser(),
-                        Key::Welcome => self.open_welcome(window, true),
-                        Key::UpdateNotes => {
-                            self.open_tab(window, super::update::PAGE, true);
-                            self.after_switch(window);
-                        }
-                        Key::Relaunch => self.ask_restart(window),
-                        Key::Proxy => open_external_url("ms-settings:network-proxy"),
-                        Key::Certificates => {
-                            let _ = std::process::Command::new("rundll32.exe")
-                                .args(["cryptui.dll,CryptUIStartCertMgr"])
-                                .spawn();
-                        }
-                        Key::ClearData => self.act(window, Action::ClearHistory),
-                        Key::PrivacyReport => self.open_report(window),
-                        Key::ChangeFolder => self.pending_folder = true,
-                        Key::ExtStore => {
-                            self.open_tab(window, "https://chromewebstore.google.com/", true);
-                        }
-                        Key::ExtPackage => self.pending_pick = Some(super::extensions_ui::Pick::Package),
-                        Key::StartPicture => self.pending_pick = Some(super::extensions_ui::Pick::StartPicture),
-                        Key::ExtFolder => self.pending_pick = Some(super::extensions_ui::Pick::Folder),
-                        Key::ExtOpen(n) => self.open_extension_page(window, n),
-                        Key::ExtRemove(n) => self.ask_remove_extension(window, n),
-                        Key::Import(n) => self.import_browser(n),
-                        Key::ImportFile => self.ask_import(File::Bookmarks),
-                        Key::ImportPasswords => self.ask_import(File::Passwords),
-                        Key::ImportedTabs => {
-                            let group = self.about.imported_tabs.as_ref().map(|&(group, _)| group);
-                            if group.is_some_and(|id| self.hold_group(id)) {
-                                self.show_set(window, group, true);
-                            } else {
-                                // It was deleted since: its line goes too.
-                                self.about.imported_tabs = None;
-                                self.prefs_changed();
-                            }
-                        }
-                        Key::Reset => {
-                            // What the user made of the Start Page is no setting: it has its own reset.
-                            self.prefs.settings.reset();
-                            self.settings_changed(window);
-                        }
-                        Key::SetHomepage => {
-                            let current = self
-                                .tabs
-                                .all()
-                                .iter()
-                                .rev()
-                                .find(|t| !is_own_page(&t.url) && t.url.starts_with("http"))
-                                .map(|t| t.url.clone());
-                            if let Some(url) = current {
-                                self.prefs.settings.homepage = url;
-                                self.settings_changed(window);
-                            }
-                        }
-                        _ => {}
-                    },
-                }
-            }
-        }
-    }
-
-    /// The homepage's address is typed in where it is.
-    pub(super) fn edit_homepage(&mut self) {
-        let mut field = TextField::new(&self.prefs.settings.homepage, 2048);
-        field.select_all();
-        self.pref_field = Some(field);
-        self.damage.mark(Damage::Full);
-    }
-
-    pub(super) fn commit_homepage(&mut self, window: &mut MakoAppWindow) {
-        if let Some(field) = self.pref_field.take() {
-            self.prefs.settings.homepage = field.text().trim().to_string();
-            self.settings_changed(window);
-        }
-    }
-
     fn context_menu(&mut self, x: f32, y: f32) {
         let t = self.strings();
+        if self.close_picks() {
+            return;
+        }
         // Of what is behind a popover, nothing.
         let hit = if self.is_covered(x, y) { None } else { self.chrome_at(x, y) };
         if self.front_sheet().is_some() && self.layout.page.contains(x, y) {
@@ -960,7 +862,16 @@ impl SonariApp {
                     menus::tab_menu(t, &tab, &self.around_tab(tab.id))
                 })
             }
-            Some(Hit::NewTab) => Some(menus::new_menu(t, self.reopens())),
+            Some(Hit::NewTab) => {
+                let mut menu = menus::new_menu(t, self.reopens());
+                menu.separator();
+                self.profile_rows(&mut menu);
+                Some(menu)
+            }
+            Some(hit @ Hit::Profile) => {
+                self.open_groups_menu(hit);
+                None
+            }
             Some(Hit::PageMenu) => return self.open_page_options(),
             _ => match self.page_hit_at(x, y).0 {
                 Some(PageHit::Start(section, n)) => {
@@ -1040,7 +951,7 @@ impl SonariApp {
 
     fn scroll(&mut self, x: f32, y: f32, delta: f32) {
         let by = -delta * WHEEL_STEP * self.scale;
-        if self.welcome_wheel(by) || self.privacy_wheel(x, y, by) || self.site_wheel(x, y, by) || self.control_wheel(by) || self.favorites_menu_scroll(x, y, by) {
+        if self.picks.is_open() || self.welcome_wheel(by) || self.privacy_wheel(x, y, by) || self.site_wheel(x, y, by) || self.favorites_menu_scroll(x, y, by) {
             return;
         }
         let clamp = |now: f32, height: f32, room: f32| (now + by).clamp(0.0, (height - room).max(0.0));
@@ -1065,8 +976,17 @@ impl SonariApp {
                 self.overview_scroll = clamp(self.overview_scroll, height, room);
             }
             Surface::Settings => {
-                let height = self.surfaces.prefs.as_ref().map_or(0.0, |(_, g)| g.height);
-                self.prefs_scroll = clamp(self.prefs_scroll, height, room);
+                let Some((_, geom)) = self.surfaces.prefs.as_ref().filter(|_| !self.prefs_was().1) else {
+                    return;
+                };
+                // What is under the pointer: the pages beside the one shown, or it.
+                let beside = geom.side.as_ref().is_some_and(|side| side.rect.contains(x, y));
+                let (now, most) = if beside { (&mut self.prefs_side_scroll, geom.side_most()) } else { (&mut self.prefs_scroll, geom.most()) };
+                let to = (*now + by).clamp(0.0, most);
+                if to == *now {
+                    return;
+                }
+                *now = to;
             }
             Surface::Downloads => {
                 let height = self.surfaces.downloads.as_ref().map_or(0.0, |g| g.height);
@@ -1093,6 +1013,28 @@ impl SonariApp {
             vk::SPACE if self.sheets[n].focus == Some(super::dialog::Part::Check) => {
                 self.sheets[n].checked = !self.sheets[n].checked;
                 self.list_dirty = true;
+            }
+            vk::SPACE if self.sheets[n].focus.is_some_and(Part::is_of_profile) => {
+                if let Some(part) = self.sheets[n].focus {
+                    self.use_sheet_part(n, part, true);
+                }
+            }
+            vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN if self.sheets[n].focus.is_some_and(Part::is_of_profile) => {
+                let way = match key {
+                    vk::LEFT => (-1, 0),
+                    vk::RIGHT => (1, 0),
+                    vk::UP => (0, -1),
+                    _ => (0, 1),
+                };
+                let to = match (&self.sheets[n].ask.kind, self.sheets[n].focus) {
+                    (AskKind::Profile(new), Some(part)) => new.beside(part, way),
+                    _ => None,
+                };
+                if let Some(part) = to {
+                    self.use_sheet_part(n, part, true);
+                } else if key == vk::DOWN && self.sheets[n].focus == Some(Part::Folder) {
+                    self.use_sheet_part(n, Part::Folder, true);
+                }
             }
             // The space bar presses the button chosen, as Enter does.
             vk::ENTER | vk::SPACE if key == vk::ENTER || self.sheets[n].on_button() => {
@@ -1131,16 +1073,13 @@ impl SonariApp {
         if key == vk::ESCAPE && (self.drop_nothing() || self.drop_group() || self.hold_nothing(window)) {
             return;
         }
-        if self.welcome_key(window, key, mods) || self.privacy_key(window, key, mods) || self.site_key(window, key, mods) {
+        if self.picks_key(window, key, mods) || self.welcome_key(window, key, mods) || self.privacy_key(window, key, mods) || self.site_key(window, key, mods) {
             return;
         }
         if !self.field_focused
             && let Some(n) = self.front_sheet()
             && self.sheet_key(window, n, key, mods)
         {
-            return;
-        }
-        if self.control_key(window, key) {
             return;
         }
         if self.groups_key(window, key, mods) {
@@ -1191,9 +1130,9 @@ impl SonariApp {
                 }
             }
         }
-        if let Some(field) = self.pref_field.as_mut() {
+        if let Some((_, field)) = self.pref_field.as_mut() {
             match key {
-                vk::ENTER | vk::TAB => return self.commit_homepage(window),
+                vk::ENTER | vk::TAB => return self.commit_field(window),
                 vk::ESCAPE => {
                     self.pref_field = None;
                     self.damage.mark(Damage::Full);
@@ -1223,8 +1162,13 @@ impl SonariApp {
                 }
                 vk::DOWN | vk::UP if !self.lines.is_empty() => {
                     let count = self.lines.len();
-                    let lit = self.selected.or_else(|| suggestions::first(&self.lines, self.completion.is_some())).unwrap_or(0);
-                    self.selected = Some(if key == vk::DOWN { (lit + 1) % count } else { (lit + count - 1) % count });
+                    let lit = self.selected.or_else(|| suggestions::first(&self.lines, self.completion.is_some()));
+                    self.selected = Some(match (lit, key == vk::DOWN) {
+                        (Some(lit), true) => (lit + 1) % count,
+                        (Some(lit), false) => (lit + count - 1) % count,
+                        (None, true) => 0,
+                        (None, false) => count - 1,
+                    });
                     self.pointed = false;
                     self.list_dirty = true;
                     return;
@@ -1234,6 +1178,7 @@ impl SonariApp {
                         self.mark_chrome();
                         // Enter would open another line now.
                         self.list_dirty = true;
+                        self.follow_top();
                     } else if !self.lines.is_empty() {
                         self.close_suggestions();
                     } else {
@@ -1323,14 +1268,14 @@ impl AppWindowHandler for SonariApp {
             self.width as f32,
             self.height as f32,
             self.scale,
-            true,
+            !self.is_settings(),
             self.maximized,
             x,
             y,
-            (self.layout.has_chrome() && !covered)
+            ((self.layout.has_chrome() || self.is_bare()) && !covered)
                 .then(|| self.layout.lights.hit_button(x, y))
                 .flatten(),
-            self.drag.is_none() && !covered && self.layout.is_drag_area(x, y),
+            self.on_prefs_bar(x, y) || self.is_locked() && y < self.layout.lights.close.bottom() * 2.0 || self.drag.is_none() && !covered && !self.is_settings() && self.layout.is_drag_area(x, y),
         )
     }
 
@@ -1354,7 +1299,7 @@ impl AppWindowHandler for SonariApp {
         }
         let over_field = self.hovered == Some(Hit::Address) && self.field_focused;
         use super::prefs_list::ListHit;
-        let over_pref = matches!(self.pref_hover, Some(PrefHit::Control(Key::Homepage) | PrefHit::Search | PrefHit::List(ListHit::Search | ListHit::AddField)));
+        let over_pref = matches!(self.pref_hover, Some(PrefHit::Control(Key::Homepage | Key::ProfileName) | PrefHit::Search | PrefHit::List(ListHit::Search | ListHit::AddField)));
         if over_field || over_pref {
             WinCursor::Text
         } else {
@@ -1365,6 +1310,12 @@ impl AppWindowHandler for SonariApp {
     fn raw_message(&mut self, window: &mut MakoAppWindow, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
         if msg == crate::window_drop::DRAGGED_OVER {
             return self.dragged_over(window);
+        }
+        if let Some(answer) = self.caption_message(window, msg, wparam, lparam) {
+            return Some(answer);
+        }
+        if self.lock_message(window, msg, wparam) {
+            return Some(0);
         }
         if msg == super::together::TAB_HELD {
             return Some(self.tab_held_over(window));
@@ -1490,7 +1441,7 @@ impl AppWindowHandler for SonariApp {
         shell_core::set_active_language(self.lang);
         // Anything but these may change the tabs the groups are told of.
         if !matches!(event, AppWindowEvent::MouseMove { .. } | AppWindowEvent::AnimationTick | AppWindowEvent::PaintRequested | AppWindowEvent::Wheel { .. }) {
-            self.shared.groups.wake();
+            self.group_list.wake();
         }
         // The Dock's glass takes a moment to start: it is there by the time the first panel comes.
         if matches!(event, AppWindowEvent::MouseMove { .. } | AppWindowEvent::KeyDown { .. }) && self.shared.menu_glass(None).is_none() {
@@ -1524,6 +1475,7 @@ impl AppWindowHandler for SonariApp {
                 maximized,
             } => {
                 self.maximized = maximized;
+                self.chrome_state.on_maximized_changed(maximized);
                 self.minimized = window.is_minimized();
                 if width > 0 && height > 0 {
                     self.width = width;
@@ -1538,7 +1490,10 @@ impl AppWindowHandler for SonariApp {
             }
             AppWindowEvent::FocusChanged(active) => {
                 self.active = active;
+                self.lock_left(window, active);
                 if !active {
+                    self.close_picks();
+                    self.commit_field(window);
                     self.arrange_lost();
                     self.end_writing(window);
                     self.end_naming(true);
@@ -1559,7 +1514,7 @@ impl AppWindowHandler for SonariApp {
                     self.sync_pages();
                 }
                 if active && !self.private {
-                    self.shared.groups.used(window.hwnd());
+                    self.group_list.used(window.hwnd());
                 }
                 let elsewhere = self.groups.focused || self.groups.ring.is_some() || self.privacy.report_open();
                 if active && !elsewhere && !self.field_focused && self.pref_field.is_none() && !self.downloads_open {
@@ -1590,7 +1545,7 @@ impl AppWindowHandler for SonariApp {
                     self.arrange_hover(x, y);
                 } else if self.write_choosing() {
                     self.write_at(x, y, true);
-                } else if self.drag_group(x, y) {
+                } else if self.drag_group(window, x, y) {
                     // Where it would go shows.
                 } else if self.carry_moved(window, x, y) {
                     // It goes on as a drag of Windows' own.
@@ -1605,6 +1560,7 @@ impl AppWindowHandler for SonariApp {
                 }
             }
             AppWindowEvent::MouseLeave => {
+                self.picks_hover(-1.0, -1.0);
                 self.privacy_hover(-1.0, -1.0);
                 self.leave_field();
                 self.welcome_hover(-1.0, -1.0);
@@ -1644,6 +1600,14 @@ impl AppWindowHandler for SonariApp {
                 self.close_card();
                 self.lights_leave();
             }
+            // A locked window has its Marbles, and what unlocks it.
+            AppWindowEvent::MouseDown { button: 1..=4, .. } | AppWindowEvent::Wheel { .. } | AppWindowEvent::Char(_) if self.is_locked() => {}
+            AppWindowEvent::KeyDown { vk: key, mods } if self.is_locked() => self.locked_key(window, key, mods),
+            AppWindowEvent::MouseDown { x, y, button: 0, .. } | AppWindowEvent::DoubleClick { x, y, .. }
+                if self.is_locked() && self.layout.lights.hit_button(x, y).is_none() =>
+            {
+                self.locked_press(window, x, y);
+            }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => self.press(window, x, y, mods, false),
             // Under the report nothing answers but the report, and under the welcome screen but it.
             AppWindowEvent::MouseDown { button: side @ 3..=4, .. } if self.welcome.open() => self.welcome_side(side == 4),
@@ -1660,6 +1624,7 @@ impl AppWindowHandler for SonariApp {
             AppWindowEvent::Wheel { x, y, delta_x, delta_y, mods } if self.scroll_bar(x, y, if mods.shift { -delta_y } else { delta_x }) => {}
             AppWindowEvent::Wheel { x, y, delta_y, .. } => self.scroll(x, y, delta_y),
             AppWindowEvent::KeyDown { vk: key, mods } => self.key(window, key, mods),
+            AppWindowEvent::Char(_) if self.picks.is_open() => {}
             AppWindowEvent::Char(_) if self.privacy.report_open() || self.privacy.panel_open() => {}
             AppWindowEvent::Char(_) if self.welcome.open() && self.front_sheet().is_none() => {}
             AppWindowEvent::Char(ch) => {
@@ -1682,7 +1647,7 @@ impl AppWindowHandler for SonariApp {
                     if field.char(ch) == FieldEvent::Edited {
                         self.searched();
                     }
-                } else if let Some(field) = self.pref_field.as_mut() {
+                } else if let Some((_, field)) = self.pref_field.as_mut() {
                     if field.char(ch) == FieldEvent::Edited {
                         self.damage.mark(Damage::Full);
                     }
@@ -1716,6 +1681,7 @@ impl AppWindowHandler for SonariApp {
         if let Some(folder) = self.folder_chosen.take() {
             if let Some(folder) = folder {
                 self.prefs.settings.download_folder = folder;
+                self.prefs.settings.downloads_ask = false;
                 self.settings_changed(window);
             }
             self.paint(window);
@@ -1749,6 +1715,10 @@ impl AppWindowHandler for SonariApp {
                     super::extensions_ui::Pick::Package => self.add_extension(super::extensions::Job::Package(path.into())),
                     super::extensions_ui::Pick::Folder => self.add_extension(super::extensions::Job::Folder(path.into())),
                     super::extensions_ui::Pick::StartPicture => self.start_picture_chosen(window, &path),
+                    super::extensions_ui::Pick::StyleSheet => {
+                        self.prefs.settings.style_sheet = path;
+                        self.settings_changed(window);
+                    }
                     _ => self.start_picked(window, pick, path),
                 }
             }
@@ -1758,7 +1728,7 @@ impl AppWindowHandler for SonariApp {
             let picked = self.picked.clone();
             let name = self.strings().ext_package;
             let t = self.strings();
-            let (picture, page) = (t.start_bg_picture, t.page_import);
+            let (picture, page, sheet) = (t.start_bg_picture, t.page_import, t.style_sheet);
             let folder = self.settings().download_folder.clone();
             let folder = if folder.is_empty() { std::env::var("USERPROFILE").unwrap_or_default() } else { folder };
             let suggested = std::path::Path::new(&folder).join(t.page_export_name).to_string_lossy().into_owned();
@@ -1769,6 +1739,7 @@ impl AppWindowHandler for SonariApp {
                     super::extensions_ui::Pick::Pictures => super::dialogs::pick_folder(owner),
                     super::extensions_ui::Pick::SavePage => super::dialogs::save_file(owner, &suggested),
                     super::extensions_ui::Pick::OpenPage => super::dialogs::open_file(owner, page, "*.json"),
+                    super::extensions_ui::Pick::StyleSheet => super::dialogs::open_file(owner, sheet, "*.css"),
                     super::extensions_ui::Pick::StartPicture | super::extensions_ui::Pick::PagePicture | super::extensions_ui::Pick::Photo => {
                         super::dialogs::open_file(owner, picture, "*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff")
                     }
@@ -1786,7 +1757,7 @@ impl AppWindowHandler for SonariApp {
             let left = self.front.menu_closed(self.active);
             self.groups.menu = None;
             self.groups.menu_line = None;
-            self.shared.groups.wake();
+            self.group_list.wake();
             if let Some(tab) = self.select_menu.take() {
                 let picked = match &outcome {
                     Some(Action::PickOption(index)) => *index,

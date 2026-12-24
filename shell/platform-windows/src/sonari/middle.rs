@@ -22,7 +22,7 @@ impl SonariApp {
     pub(super) fn middle_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, mods: WinModifiers) {
         let front = self.settings().new_tab_comes_forward != mods.shift;
         // What lies over the page keeps the press from what is under it.
-        if self.forms.panel_at(x, y) || self.controls.listing() || self.front_sheet().is_some() && self.layout.page.contains(x, y) {
+        if self.forms.panel_at(x, y) || self.front_sheet().is_some() && self.layout.page.contains(x, y) {
             return;
         }
         if self.middle_on_card(window, x, y) || self.favorites_menu_middle(window, x, y, front) {
@@ -106,7 +106,11 @@ impl SonariApp {
                 }
             }
             Hit::NewTab => self.new_tab(window),
-            Hit::Sidebar | Hit::TabGroups | Hit::AddGroup | Hit::PageMenu | Hit::Privacy | Hit::Address | Hit::Sound | Hit::Share | Hit::Extensions | Hit::Overview | Hit::MoreTabs => {}
+            Hit::Home => {
+                let url = self.settings().new_page_url(shell_core::sonari::settings::NewPage::Homepage, None);
+                self.open_beside(window, &url, front);
+            }
+            Hit::Sidebar | Hit::TabGroups | Hit::AddGroup | Hit::Profile | Hit::PageMenu | Hit::Privacy | Hit::Address | Hit::Sound | Hit::Share | Hit::Extensions | Hit::Overview | Hit::MoreTabs => {}
         }
     }
 
@@ -128,8 +132,8 @@ impl SonariApp {
             // Closing from the overview keeps the overview.
             PageHit::OverviewTab(n) | PageHit::OverviewClose(n) => self.activate_page(window, PageHit::OverviewClose(n)),
             PageHit::OverviewNew => self.new_tab(window),
-            PageHit::StartSettings => self.open_beside(window, shell_core::sonari::SETTINGS_URL, front),
-            PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) => match self.sidebar_lines().get(n).map(|l| l.row) {
+            PageHit::StartSettings => self.open_settings(window, super::prefs::Pane::Appearance),
+            PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) | PageHit::SideSound(n) => match self.sidebar_lines().get(n).map(|l| l.row) {
                 Some(row @ (SideRow::Tab { .. } | SideRow::Set(_))) => self.middle_on_group_line(window, row, front),
                 Some(SideRow::Item(list, n)) => {
                     if let Some(url) = self.side_url(list, n) {
@@ -152,7 +156,7 @@ impl SonariApp {
                     self.open_beside(window, &entry.url, front);
                 }
             }
-            PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Retry => {}
+            PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Retry | PageHit::Unlock => {}
         }
     }
 }

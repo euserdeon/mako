@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use shell_core::sonari::drops::StackMark;
 use shell_core::sonari::groups::is_start;
 use shell_core::sonari::left::{LeftWindow, LeftWindows};
+use shell_core::sonari::profiles::Profiles;
 use shell_core::sonari::update::ReopenWindow;
 use shell_core::sonari::{BLANK_URL, SonariPreferences};
 
@@ -89,8 +90,13 @@ impl Store {
         self.change(|left| left.started_again(windows))
     }
 
-    pub(super) fn forget(&self, since: Option<i64>) {
-        self.change(|windows| windows.forget(since));
+    pub(super) fn forget(&self, profile: &str, since: Option<i64>) {
+        self.change(|windows| windows.forget(profile, since));
+    }
+
+    /// Those of profiles that are no more are not opened again.
+    pub(super) fn keep_profiles(&self, profiles: &Profiles) {
+        self.change(|windows| windows.keep_profiles(|id| profiles.get(id).is_some()));
     }
 }
 
@@ -146,19 +152,19 @@ impl SonariApp {
             // It closed with its last tab: that is what comes back.
             self.tabs.closed_before(left.closed);
             self.reopen_tab(window);
-        } else if self.is_untouched() {
+        } else if self.is_untouched() && left.window.profile == self.profile {
             self.bring_back(window, left);
         } else {
-            self.shared.order(Order::Open(Opening { again: Some(left), ..Opening::default() }));
+            self.shared.order(Order::Open(Opening { again: Some(Box::new(left)), ..Opening::default() }));
         }
     }
 
     /// Clearing the history takes the tabs and windows closed since too, of every window.
-    pub(super) fn forget_left(&mut self, since: Option<i64>) {
+    pub(super) fn forget_left(&mut self, window: &MakoAppWindow, since: Option<i64>) {
         self.tabs.forget_closed_since(since);
         // A private window leaves what is on disk as it is.
         if !self.private {
-            self.shared.order(Order::Forget { since });
+            self.shared.order(Order::Forget { from: window.hwnd(), profile: self.profile.clone(), since });
         }
     }
 
@@ -178,7 +184,7 @@ impl SonariApp {
         let grouped = again.group.is_some_and(|id| self.hold_group(id));
         // The Start Page is there until they are, after the pinned ones.
         let front = again.front + usize::from(start.is_some() && again.front >= self.tabs.pinned_count());
-        let wanted = as_wanted(again.tabs, again.stacks);
+        let wanted = as_wanted(again.tabs, again.stacks, &again.seen);
         if !wanted.is_empty() {
             self.open_wanted(window, &wanted, Some(front), grouped);
         }
@@ -206,7 +212,7 @@ impl SonariApp {
     pub(super) fn open_wanted(&mut self, window: &mut MakoAppWindow, wanted: &[Wanted], front: Option<usize>, grouped: bool) {
         let first = self.tabs.len();
         let front = front.map_or(first, |front| front.min(first + wanted.len() - 1));
-        for (n, (url, before, mark)) in wanted.iter().enumerate() {
+        for (n, Wanted { url, before, stack, seen }) in wanted.iter().enumerate() {
             let id = if first + n == front && !grouped || !before {
                 self.open_tab(window, url, true)
             } else {
@@ -217,20 +223,34 @@ impl SonariApp {
                 }
                 id
             };
-            self.tabs.set_stack(id, *mark);
+            self.tabs.set_stack(id, *stack);
+            // One from before this was written down is as if looked at now.
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.seen = if *seen > 0 { *seen } else { super::now_secs() };
+            }
         }
         self.tabs.select(front);
     }
 }
 
-/// A tab to open: its address, whether it was open before, and what it stacks with.
-pub(super) type Wanted = (String, bool, StackMark);
+/// A tab to open.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Wanted {
+    pub(super) url: String,
+    /// It was open before.
+    pub(super) before: bool,
+    /// What it stacks with.
+    pub(super) stack: StackMark,
+    /// When it was last looked at; 0 when nobody knows.
+    pub(super) seen: i64,
+}
 
 /// The tabs of a window that comes back, each with the stack it was in (one from before Drops has
 /// none: by site).
-pub(super) fn as_wanted(tabs: Vec<String>, stacks: Vec<StackMark>) -> Vec<Wanted> {
+pub(super) fn as_wanted(tabs: Vec<String>, stacks: Vec<StackMark>, seen: &[i64]) -> Vec<Wanted> {
     let marks = stacks.into_iter().chain(std::iter::repeat(StackMark::Auto));
-    tabs.into_iter().zip(marks).map(|(url, mark)| (url, true, mark)).collect()
+    let seen = seen.iter().copied().chain(std::iter::repeat(0));
+    tabs.into_iter().zip(marks).zip(seen).map(|((url, stack), seen)| Wanted { url, before: true, stack, seen }).collect()
 }
 
 #[cfg(test)]

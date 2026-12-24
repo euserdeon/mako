@@ -8,6 +8,7 @@ use mako_ui::color::with_alpha;
 use mako_ui::geom::RectF;
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens;
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use shell_core::SonariStrings;
 use tidal_glass::math::{Spring1D, SpringParams};
 
@@ -21,6 +22,9 @@ const DETAIL_WIDTH: f32 = 430.0;
 /// Between the face and its words, and between those and the note.
 const GAP: f32 = 22.0;
 const NOTE_GAP: f32 = 8.0;
+/// The button of a locked window, and what is over it.
+const UNLOCK_H: f32 = 30.0;
+const UNLOCK_GAP: f32 = 20.0;
 /// Around it all.
 const MARGIN: f32 = 20.0;
 /// The most and the least points a unit of the face is; the note goes before it is any smaller.
@@ -47,19 +51,29 @@ pub(super) struct Geom {
     says: RectF,
     says_px: f32,
     note: Vec<(String, RectF)>,
+    /// The button that shows the tabs again, when the window is locked.
+    pub unlock: Option<RectF>,
 }
 
-pub(super) fn geometry(text: &mut TextEngine, t: &SonariStrings, page: RectF, s: f32) -> Geom {
+/// What the page says: hello, or that the window is locked.
+fn words(t: &SonariStrings, locked: bool) -> (&'static str, &'static str) {
+    if locked { (t.lock_title, t.lock_detail) } else { (t.private_hello, t.private_detail) }
+}
+
+pub(super) fn geometry(text: &mut TextEngine, t: &SonariStrings, page: RectF, s: f32, locked: bool) -> Geom {
+    let (hello, detail) = words(t, locked);
+    let button_h = if locked { (UNLOCK_H * s).round() } else { 0.0 };
+    let button_room = if locked { button_h + (UNLOCK_GAP * s).round() } else { 0.0 };
     let room = (page.width - MARGIN * 2.0 * s).max(1.0);
     let px = (SAYS_PX * s).round();
-    let wide = text.measure_width(t.private_hello, FontFace::Semibold, px).max(1.0);
+    let wide = text.measure_width(hello, FontFace::Semibold, px).max(1.0);
     let says_px = px * (room / wide).min(1.0);
     let says_h = (says_px * 1.3).round();
     let note_px = (DETAIL_PX * s).round();
     let line = (note_px * 1.5).round();
-    let mut note = wrap(t.private_detail, (DETAIL_WIDTH * s).min(room), 6, &mut |w| text.measure_width(w, FontFace::Regular, note_px));
+    let mut note = wrap(detail, (DETAIL_WIDTH * s).min(room), 6, &mut |w| text.measure_width(w, FontFace::Regular, note_px));
     let fits = |note: usize| {
-        let below = GAP * s + says_h + if note > 0 { NOTE_GAP * s + line * note as f32 } else { 0.0 };
+        let below = GAP * s + says_h + button_room + if note > 0 { NOTE_GAP * s + line * note as f32 } else { 0.0 };
         let left = page.height - MARGIN * 2.0 * s - below;
         (left.min(room) / (DISC * 2.0) / s, below)
     };
@@ -77,12 +91,17 @@ pub(super) fn geometry(text: &mut TextEngine, t: &SonariStrings, page: RectF, s:
     let mut y = (top + DISC * 2.0 * unit + GAP * s).round();
     let says = RectF::new(page.x, y, page.width, says_h);
     y += says_h + (NOTE_GAP * s).round();
+    let under = y + line * note.len() as f32 + (UNLOCK_GAP * s).round();
+    let unlock = locked.then(|| {
+        let wide = (text.measure_width(t.lock_open, FontFace::Semibold, note_px) + 40.0 * s).max(120.0 * s).min(room).round();
+        RectF::new((middle - wide / 2.0).round(), under, wide, button_h)
+    });
     let note = note
         .into_iter()
         .enumerate()
         .map(|(n, words)| (words, RectF::new(page.x, y + line * n as f32, page.width, line)))
         .collect();
-    Geom { face, unit, says, says_px, note }
+    Geom { face, unit, says, says_px, note, unlock }
 }
 
 impl Geom {
@@ -103,6 +122,8 @@ pub(super) struct Host {
     greeted: Option<u64>,
     gaze: [Spring1D; 2],
     hat: Spring1D,
+    /// The window is locked, and its eyes closed.
+    asleep: bool,
 }
 
 impl Default for Host {
@@ -112,6 +133,7 @@ impl Default for Host {
             greeted: None,
             gaze: [ASIDE.0, ASIDE.1].map(Spring1D::new),
             hat: Spring1D::new(0.0),
+            asleep: false,
         }
     }
 }
@@ -153,6 +175,19 @@ impl Host {
         self.moving()
     }
 
+    /// It sleeps while the window is locked, and greets who opens it. Whether that is another look.
+    fn sleeps(&mut self, asleep: bool, still: bool) -> bool {
+        if self.asleep == asleep {
+            return false;
+        }
+        self.asleep = asleep;
+        self.settle();
+        if !asleep && !still {
+            self.hat.value = HAT_UP;
+        }
+        true
+    }
+
     /// Its eyes go to `gaze`, or aside; `still` they stay aside. Whether they move.
     fn look(&mut self, gaze: Option<(f32, f32)>, still: bool) -> bool {
         let (x, y) = gaze.filter(|_| !still).unwrap_or(ASIDE);
@@ -165,11 +200,11 @@ impl Host {
     }
 
     fn pose(&self) -> Pose {
-        Pose { gaze: (self.gaze[0].value, self.gaze[1].value), hat: self.hat.value }
+        Pose { gaze: (self.gaze[0].value, self.gaze[1].value), hat: self.hat.value, asleep: self.asleep }
     }
 
     /// Draws the page over its background. Whether the face had to be painted first.
-    pub(super) fn draw(&mut self, canvas: &mut Canvas<'_>, text: &mut TextEngine, t: &SonariStrings, geom: &Geom, palette: &ThemeTokens, s: f32) -> bool {
+    pub(super) fn draw(&mut self, canvas: &mut Canvas<'_>, text: &mut TextEngine, t: &SonariStrings, (geom, s): (&Geom, f32), palette: &ThemeTokens, (glass, over_button): (shell_core::GlassProfile, bool)) -> bool {
         let anew = canvas.is_visible(geom.face) && self.face.as_ref().is_none_or(|f| f.unit != geom.unit);
         if anew {
             self.face = Some(Face::new(geom.unit));
@@ -178,12 +213,16 @@ impl Host {
             face.draw(canvas, (geom.face.x, geom.face.y), &self.pose());
         }
         if canvas.is_visible(geom.says) {
-            text.draw_text_centered(canvas, t.private_hello, geom.says, FontFace::Semibold, geom.says_px, palette.primary);
+            text.draw_text_centered(canvas, words(t, geom.unlock.is_some()).0, geom.says, FontFace::Semibold, geom.says_px, palette.primary);
         }
         for (words, rect) in &geom.note {
             if canvas.is_visible(*rect) {
                 text.draw_text_centered(canvas, words, *rect, FontFace::Regular, (DETAIL_PX * s).round(), with_alpha(palette.primary, 0.55));
             }
+        }
+        if let Some(rect) = geom.unlock.filter(|rect| canvas.is_visible(*rect)) {
+            let look = ButtonLook { hovered: over_button, pressed: false, focused: false, disabled: false };
+            draw_button(canvas, text, rect, t.lock_open, ButtonVariant::Primary, look, glass, palette, s);
         }
         anew
     }
@@ -197,14 +236,15 @@ impl SonariApp {
         }
         let front = self.tabs.active_id().filter(|_| self.surface() == Surface::Private);
         let still = self.reduced_motion();
-        if self.private_page.meet(front, still) {
+        let locked = self.is_locked();
+        if self.private_page.meet(front, still) | self.private_page.sleeps(locked, still) {
             self.damage.mark(super::Damage::Widgets);
         }
     }
 
     /// The pointer is at `at`, or left the window: the face's eyes follow.
     pub(super) fn private_look(&mut self, at: Option<(f32, f32)>) {
-        if self.surface() != Surface::Private {
+        if self.surface() != Surface::Private || self.is_locked() {
             return;
         }
         let gaze = at.and_then(|at| self.surfaces.private.as_ref().map(|geom| geom.towards(at)));
@@ -242,7 +282,13 @@ mod tests {
             for s in [1.0, 1.25, 1.5, 2.0] {
                 for (w, h) in [(560.0, 290.0), (300.0, 290.0), (900.0, 600.0), (1920.0, 960.0), (420.0, 1000.0)] {
                     let page = RectF::new(37.0, 88.0, w * s, h * s);
-                    let geom = geometry(&mut text, t, page, s);
+                    let locked = lang == Language::DeDe || w < 400.0;
+                    let geom = geometry(&mut text, t, page, s, locked);
+                    if let Some(button) = geom.unlock {
+                        assert!(button.x >= page.x && button.right() <= page.right() && button.bottom() <= page.bottom(), "{lang:?} {w}x{h} at {s}: {button:?}");
+                        assert!(geom.note.iter().all(|(_, line)| line.bottom() <= button.y) && geom.says.bottom() <= button.y);
+                    }
+                    assert_eq!(geom.unlock.is_some(), locked);
                     let u = geom.unit;
                     let top = geom.face.y + (BOX - DISC) * u;
                     let chin = top + DISC * 2.0 * u;
@@ -269,7 +315,7 @@ mod tests {
         let mut text = engine();
         let t = sonari_strings_in(Language::EnUs);
         let sizes: std::collections::HashSet<u32> =
-            (0..100).map(|h| geometry(&mut text, t, RectF::new(0.0, 0.0, 800.0, 400.0 + h as f32), 1.0).unit.to_bits()).collect();
+            (0..100).map(|h| geometry(&mut text, t, RectF::new(0.0, 0.0, 800.0, 400.0 + h as f32), 1.0, false).unit.to_bits()).collect();
         assert!(sizes.len() <= 8, "{}", sizes.len());
     }
 
@@ -280,7 +326,7 @@ mod tests {
         assert!(host.meet(Some(1), false));
         let frames = run(&mut host);
         assert!((30..240).contains(&frames), "{frames} frames");
-        assert_eq!(host.pose(), Pose { gaze: ASIDE, hat: 0.0 });
+        assert_eq!(host.pose(), Pose { gaze: ASIDE, ..Pose::default() });
         assert!(!host.meet(Some(1), false), "the same tab is not greeted again");
         assert!(!host.meet(None, false) && !host.meet(Some(1), false), "nor when it comes back");
         assert!(host.meet(Some(2), false));
@@ -290,7 +336,7 @@ mod tests {
     #[test]
     fn its_eyes_follow_the_pointer_and_go_aside_when_it_leaves() {
         let mut text = engine();
-        let geom = geometry(&mut text, sonari_strings_in(Language::EnUs), RectF::new(0.0, 80.0, 1200.0, 800.0), 1.0);
+        let geom = geometry(&mut text, sonari_strings_in(Language::EnUs), RectF::new(0.0, 80.0, 1200.0, 800.0), 1.0, false);
         let eyes = (geom.face.x + (BOX + EYES.0) * geom.unit, geom.face.y + (BOX + EYES.1) * geom.unit);
         let still = geom.towards(eyes);
         assert!(still.0.abs() < 1e-3 && still.1.abs() < 1e-3);
@@ -307,11 +353,22 @@ mod tests {
     }
 
     #[test]
+    fn it_sleeps_while_the_window_is_locked_and_greets_who_opens_it() {
+        let mut host = Host::default();
+        host.meet(Some(1), false);
+        assert!(host.sleeps(true, false) && host.pose().asleep && !host.moving(), "nothing moves in its sleep");
+        assert!(!host.sleeps(true, false));
+        assert!(host.sleeps(false, false) && !host.pose().asleep && host.moving());
+        run(&mut host);
+        assert!(host.sleeps(true, true) && host.sleeps(false, true) && !host.moving());
+    }
+
+    #[test]
     fn with_reduced_motion_it_only_stands_there() {
         let mut host = Host::default();
         assert!(!host.meet(Some(1), true));
         assert!(!host.look(Some((-1.0, 0.0)), true));
-        assert_eq!(host.pose(), Pose { gaze: ASIDE, hat: 0.0 });
+        assert_eq!(host.pose(), Pose { gaze: ASIDE, ..Pose::default() });
     }
 
     /// Pictures of it, for the eye:
@@ -324,19 +381,20 @@ mod tests {
         // A private window is dark whatever the theme is.
         let palette = super::super::tokens(&shell_core::Appearance::default(), true);
         let mut text = engine();
-        let looks = [("aside", ASIDE, 0.0), ("left", (-1.0, 0.3), 0.0), ("hello", (0.0, 0.3), HAT_UP)];
+        let looks = [("aside", ASIDE, 0.0), ("left", (-1.0, 0.3), 0.0), ("hello", (0.0, 0.3), HAT_UP), ("locked", ASIDE, 0.0)];
         for (lang, s, w, h) in [(Language::PtBr, 1.0, 1100, 760), (Language::DeDe, 1.5, 1100, 760), (Language::EnUs, 2.0, 1100, 760), (Language::PtBr, 1.0, 560, 290)] {
             let (pw, ph) = ((w as f32 * s) as usize, (h as f32 * s) as usize);
             let page = RectF::new(0.0, 0.0, pw as f32, ph as f32);
             let t = sonari_strings_in(lang);
-            let geom = geometry(&mut text, t, page, s);
             let mut host = Host::default();
             for (name, gaze, hat) in looks {
+                let geom = geometry(&mut text, t, page, s, name == "locked");
                 [host.gaze[0], host.gaze[1]] = [gaze.0, gaze.1].map(Spring1D::new);
                 host.hat = Spring1D::new(hat);
+                host.asleep = name == "locked";
                 let mut px = vec![palette.background | 0xFF00_0000; pw * ph];
                 let began = std::time::Instant::now();
-                let anew = host.draw(&mut Canvas::new(&mut px, pw, ph), &mut text, t, &geom, &palette, s);
+                let anew = host.draw(&mut Canvas::new(&mut px, pw, ph), &mut text, t, (&geom, s), &palette, (shell_core::GlassProfile::default(), false));
                 println!("{w}x{h} at {s} {name}: unit {} {:?} anew {anew}", geom.unit, began.elapsed());
                 let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
                 let file = format!("private-{name}-{w}-{}.png", (s * 100.0) as i32);

@@ -16,6 +16,7 @@ use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
 use shell_core::IconBitmap;
 use shell_core::sonari::groups::GroupId;
+use shell_core::sonari::settings::TabLayout;
 use shell_core::sonari::{OwnPage, START_URL, own_page};
 use shell_ui::AnchorPlacement;
 
@@ -39,16 +40,25 @@ const TAB: (f32, f32) = (40.0, 56.0);
 const MORE: f32 = 40.0;
 const CHEVRON: f32 = 20.0;
 const CLOSE: f32 = 19.0;
+const SOUND: f32 = 42.0;
 const REACH: f32 = 10.0;
 /// The field a group is named in: from the line's start, before its end, and its height.
 const FIELD: (f32, f32, f32) = (34.0, 8.0, 22.0);
 /// How far the pointer goes with the button down before a group comes along.
 const SLACK: f32 = 5.0;
 
-/// A group with the button down on it.
+/// What of the sidebar is dragged by the window itself. A tab whose page others can open goes as a
+/// drag of Windows' own instead (`carry.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Grip {
+    Group(GroupId),
+    Tab(u64),
+}
+
+/// A group, or a tab, with the button down on it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Held {
-    id: GroupId,
+    what: Grip,
     from: (f32, f32),
     moved: bool,
     /// Before which of them it would go, and the line that says so.
@@ -72,6 +82,7 @@ pub(super) fn part_at(row: SideRow, n: usize, rect: RectF, x: f32) -> PageHit {
         SideRow::Set(Some(_)) if on(MORE) => PageHit::SideMore(n),
         SideRow::Set(_) if on(CHEVRON) => PageHit::SideOpen(n),
         SideRow::Tab { pinned: false, .. } if on(CLOSE) => PageHit::SideClose(n),
+        SideRow::Tab { sound: Some(_), .. } if on(SOUND) => PageHit::SideSound(n),
         _ => PageHit::Side(n),
     }
 }
@@ -154,7 +165,7 @@ impl Scene {
         let lit = set.is_some_and(|set| look.onto == Some(SideLanding::Onto(set)));
         // White on the accent's colour, which is the accent on grey without the keyboard.
         let full = lit || naming.is_some() || line.selected && look.focused;
-        let over = matches!(hovered, Some(PageHit::Side(k) | PageHit::SideMore(k) | PageHit::SideOpen(k) | PageHit::SideClose(k)) if k == n) && look.held.is_none();
+        let over = matches!(hovered, Some(PageHit::Side(k) | PageHit::SideMore(k) | PageHit::SideOpen(k) | PageHit::SideClose(k) | PageHit::SideSound(k)) if k == n) && look.held.is_none();
         if full {
             canvas.fill_rounded_rect(rect, round, palette.blue);
         } else if line.selected {
@@ -165,7 +176,11 @@ impl Scene {
         if look.menu == Some(line.row) {
             canvas.focus_ring(mako_ui::geom::inset_rect(rect, 3.0 * s), round - 3.0 * s, palette.blue, s);
         }
-        let held = look.held.is_some_and(|h| set == Some(Some(h.id)));
+        let held = look.held.is_some_and(|h| match (h.what, line.row) {
+            (Grip::Group(id), SideRow::Set(set)) => set == Some(id),
+            (Grip::Tab(held), SideRow::Tab { id, .. }) => held == id,
+            _ => false,
+        });
         let faint = if held { 0.4 } else { 1.0 };
         let ink = with_alpha(if full { 0xFF_FFFFFF } else if line.selected { palette.blue } else { palette.primary }, faint);
         let quiet = if full { with_alpha(0xFF_FFFFFF, 0.9) } else { palette.secondary };
@@ -193,6 +208,7 @@ impl Scene {
         let room = match line.row {
             SideRow::Set(Some(_)) if buttons => MORE + 10.0,
             SideRow::Set(None) if buttons => CHEVRON + 10.0,
+            SideRow::Tab { sound: Some(_), .. } => SOUND + 11.0,
             SideRow::Tab { .. } if buttons || pinned => CLOSE + 10.0,
             _ => 8.0,
         };
@@ -213,6 +229,9 @@ impl Scene {
             canvas.blit_centered_mask(mask, mid(CLOSE), cy, quiet);
         } else if set.is_none() && buttons {
             group_marks::close(canvas, mid(CLOSE), cy, mark(PageHit::SideClose(n)), s);
+        }
+        if let SideRow::Tab { sound: Some(muted), .. } = line.row {
+            super::tab_bar::tab_speaker(canvas, mid(SOUND), cy, muted, mark(PageHit::SideSound(n)), s);
         }
         true
     }
@@ -252,12 +271,14 @@ impl SonariApp {
         let t = self.strings();
         let front = self.tabs.group() == set;
         let expanded = self.groups.open.contains(&set);
-        let rests = front && (!expanded || self.rests_on_set());
+        // In Vertical the tab in front always shows which it is.
+        let rests = front && (!expanded || !self.tabs_aside() && self.rests_on_set());
         let glyph = Some(set_sign(set));
         lines.push(SideLine { glyph, selected: rests, expanded, ..plain_line(SideRow::Set(set), Entry::new(name, "")) });
         let Some((tabs, active)) = self.tabs.set(set).filter(|_| expanded) else {
             return;
         };
+        let (aside, active_id) = (self.tabs_aside(), self.tabs.active_id());
         for (n, tab) in tabs.iter().enumerate() {
             let glyph = match own_page(&tab.url) {
                 Some(OwnPage::NewTab) => Some(Sign::Star),
@@ -268,7 +289,10 @@ impl SonariApp {
                 None => None,
             };
             let entry = Entry::new(&tab.label(t.page_start), &tab.url);
-            let row = SideRow::Tab { id: tab.id, pinned: tab.pinned };
+            // The row of tabs has the speakers when it is there; the one in front has its own in the
+            // address field.
+            let heard = aside && super::tab_bar::has_speaker(tab, active_id, TabLayout::Vertical);
+            let row = SideRow::Tab { id: tab.id, pinned: tab.pinned, sound: heard.then_some(tab.muted) };
             lines.push(SideLine { glyph, selected: front && !rests && n == active, ..plain_line(row, entry) });
         }
     }
@@ -304,26 +328,26 @@ impl SonariApp {
 
     /// Shows the tabs of `set` in the sidebar, or hides them.
     pub(super) fn toggle_lines(&mut self, set: Option<GroupId>) {
-        if self.groups.open.remove(&set) {
-            self.damage.mark(Damage::Full);
-            return;
-        }
-        if set.is_none_or(|id| self.hold_group(id)) {
+        if !self.groups.open.remove(&set) && set.is_none_or(|id| self.hold_group(id)) {
             self.groups.open.insert(set);
         }
         self.damage.mark(Damage::Full);
+        // In Vertical the tabs in front go back to their row, or leave it.
+        if self.settings().tab_layout == TabLayout::Vertical && set == self.tabs.group() {
+            self.animate_next = true;
+            self.relayout();
+        }
     }
 
     /// The sidebar opens, on `list` when there is one, or closes. It opens with only the tabs of
     /// the set in front under their line.
     pub(super) fn turn_sidebar(&mut self, window: &mut MakoAppWindow, list: Option<SidebarList>) {
-        let was = self.prefs.settings.sidebar;
-        self.toggle_sidebar(list);
-        let open = self.prefs.settings.sidebar;
-        if open && !was {
+        if !self.prefs.settings.sidebar {
             self.groups.open.clear();
             self.groups.open.insert(self.tabs.group());
         }
+        self.toggle_sidebar(list);
+        let open = self.prefs.settings.sidebar;
         if !open {
             self.end_naming(true);
             if std::mem::take(&mut self.groups.focused) {
@@ -389,10 +413,13 @@ impl SonariApp {
                 true
             }
             PageHit::Side(n) => {
-                let Some(SideRow::Set(Some(id))) = self.side_row(n) else {
-                    return false;
+                let what = match self.side_row(n) {
+                    Some(SideRow::Set(Some(id))) => Grip::Group(id),
+                    Some(SideRow::Tab { id, .. }) if !self.goes_as_link(id) => Grip::Tab(id),
+                    _ => return false,
                 };
-                self.groups.held = Some(Held { id, from: (x, y), moved: false, over: None });
+                super::escape_pressed();
+                self.groups.held = Some(Held { what, from: (x, y), moved: false, over: None });
                 window.capture_pointer();
                 true
             }
@@ -415,7 +442,7 @@ impl SonariApp {
 
     /// The menu of the line under the pointer, when it is one of the groups'.
     pub(super) fn group_line_menu(&mut self, hit: PageHit, x: f32, y: f32) -> bool {
-        let (PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n)) = hit else {
+        let (PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) | PageHit::SideSound(n)) = hit else {
             return false;
         };
         let builder = match self.side_row(n) {
@@ -436,7 +463,7 @@ impl SonariApp {
 
     /// A click on a line of the groups', or on a button of it. False when it is another's.
     pub(super) fn activate_group_line(&mut self, window: &mut MakoAppWindow, hit: PageHit) -> bool {
-        let (PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n)) = hit else {
+        let (PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) | PageHit::SideSound(n)) = hit else {
             return false;
         };
         match (self.side_row(n), hit) {
@@ -447,6 +474,7 @@ impl SonariApp {
                 self.show_set(window, set, false);
             }
             (Some(SideRow::Tab { id, .. }), PageHit::SideClose(_)) => self.close_tab(window, id),
+            (Some(SideRow::Tab { id, sound: Some(muted), .. }), PageHit::SideSound(_)) => self.act(window, super::Action::Mute(id, !muted)),
             (Some(SideRow::Tab { id, .. }), _) => {
                 self.side_takes_keyboard(window);
                 self.bring_tab(window, id, false);
@@ -456,8 +484,8 @@ impl SonariApp {
         true
     }
 
-    /// The pointer moved with the button down on a group. True while it is dragged.
-    pub(super) fn drag_group(&mut self, x: f32, y: f32) -> bool {
+    /// The pointer moved with the button down on a group, or on a tab. True while it is dragged.
+    pub(super) fn drag_group(&mut self, window: &MakoAppWindow, x: f32, y: f32) -> bool {
         let Some(mut held) = self.groups.held else {
             return false;
         };
@@ -470,9 +498,30 @@ impl SonariApp {
             self.page_pressed = None;
             self.page_hover = None;
         }
-        held.over = self.place_among_groups(x, y);
+        // The page may have the keyboard.
+        if super::escape_pressed() {
+            self.drop_group();
+            return true;
+        }
+        match held.what {
+            Grip::Group(id) => {
+                held.over = self.place_among_groups(x, y);
+                let name = self.group_name(id);
+                self.show_side_ghost(&name, None, x, y);
+            }
+            Grip::Tab(id) => {
+                self.look_below(window, x, y);
+                self.groups.onto = self.side_landing(Some(id), x, y);
+                let Some(tab) = self.tabs.get(id) else {
+                    self.drop_group();
+                    return true;
+                };
+                let name = tab.label(self.strings().page_start).to_string();
+                let inside = self.over.is_none() && self.is_inside(x, y);
+                self.show_side_ghost(&name, Some((window, id, inside)), x, y);
+            }
+        }
         self.groups.held = Some(held);
-        self.show_group_ghost(held.id, x, y);
         self.damage.mark(Damage::Redraw);
         true
     }
@@ -500,19 +549,33 @@ impl SonariApp {
         place_between(&blocks, y).map(|(n, y)| (n, landing_line(row, y)))
     }
 
-    /// The group dragged, floating beside the pointer.
-    fn show_group_ghost(&mut self, id: GroupId, x: f32, y: f32) {
+    fn is_inside(&self, x: f32, y: f32) -> bool {
+        RectF::new(0.0, 0.0, self.width as f32, self.height as f32).contains(x, y)
+    }
+
+    /// The group dragged, or the tab, floating beside the pointer: in glass over this window, and
+    /// in a window of its own past its edge, where a tab can go.
+    fn show_side_ghost(&mut self, name: &str, tab: Option<(&MakoAppWindow, u64, bool)>, x: f32, y: f32) {
         let s = self.scale;
-        let name = self.group_name(id);
         let size = (Typography::FOOTNOTE * s).round();
-        let wide = self.scene.text.measure_width(&name, FontFace::Semibold, size) + 56.0 * s;
+        let wide = self.scene.text.measure_width(name, FontFace::Semibold, size) + 56.0 * s;
         let (w, h) = (wide.clamp(80.0 * s, 240.0 * s).round(), (32.0 * s).round());
         let pad = (glass::SHADOW_PAD * s * 0.5).round();
         let (cw, ch) = ((w + pad * 2.0) as usize, (h + pad * 2.0) as usize);
         self.ghost_pixels.resize(cw * ch, 0);
-        let palette = self.tokens_on(self.ghost_layer.as_ref());
-        self.scene.draw_ghost(&mut self.ghost_pixels, cw, ch, RectF::new(pad, pad, w, h), &name, Badge::Group, false, &palette, s);
+        let outside = tab.filter(|(_, _, inside)| !inside).map(|(window, ..)| window);
+        let palette = self.tokens_on(self.ghost_layer.as_ref().filter(|_| outside.is_none()));
+        let badge = match tab {
+            Some((_, id, _)) => Badge::Tab(self.icons.get(&id)),
+            None => Badge::Group,
+        };
+        self.scene.draw_ghost(&mut self.ghost_pixels, cw, ch, RectF::new(pad, pad, w, h), name, badge, outside.is_some(), &palette, s);
         let at = (x + 10.0 * s - pad, y + 6.0 * s - pad);
+        if let Some(window) = outside {
+            self.show_aloft(window, at, (cw as u32, ch as u32));
+            return;
+        }
+        self.aloft = None;
         let panel = RectF::new(at.0 + pad, at.1 + pad, w, h);
         let look = glass::panel_glass(panel, RectF::new(at.0, at.1, cw as f32, ch as f32), h * 0.5);
         if let Some(layer) = self.ghost_layer.as_mut() {
@@ -521,16 +584,30 @@ impl SonariApp {
         }
     }
 
-    /// The button came up. True when a group was being dragged, which goes where the line is.
-    pub(super) fn let_go_group(&mut self) -> bool {
+    /// The button came up. True when a group was being dragged, or a tab, which goes where the line
+    /// is; a tab let go out of the window opens in one of its own, or in the one under it.
+    pub(super) fn let_go_group(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
         let Some(held) = self.groups.held.take().filter(|h| h.moved) else {
             return false;
         };
+        let (onto, over) = (self.groups.onto, self.over);
         self.hide_ghost();
-        if let Some((before, _)) = held.over {
-            self.move_group(held.id, before);
-        }
         self.damage.mark(Damage::Full);
+        match held.what {
+            Grip::Group(id) => {
+                if let Some((before, _)) = held.over {
+                    self.move_group(id, before);
+                }
+            }
+            Grip::Tab(id) => {
+                if let Some(onto) = onto {
+                    self.land_on_side(window, &[id], onto);
+                } else if over.is_some() || !self.is_inside(x, y) && self.tabs.group_of(id) == Some(self.tabs.group()) {
+                    let at = window.client_to_screen(x, y);
+                    self.let_go_off(window, &[id], at, over);
+                }
+            }
+        }
         true
     }
 
@@ -634,7 +711,7 @@ impl SonariApp {
     /// The controls at the toolbar's start that can have the keyboard, in their order.
     fn start_controls(&self) -> Vec<Hit> {
         let start = &self.layout.start;
-        let mut all = vec![(Hit::Sidebar, (!self.overview).then_some(start.icon)), (Hit::TabGroups, start.arrow.filter(|_| start.open <= 0.0)), (Hit::AddGroup, start.add)];
+        let mut all = vec![(Hit::Sidebar, (!self.overview).then_some(start.icon)), (Hit::TabGroups, start.arrow.filter(|_| start.open <= 0.0)), (Hit::AddGroup, start.add), (Hit::Profile, start.profile)];
         all.retain(|c| c.1.is_some());
         all.sort_by(|a, b| a.1.map_or(0.0, |r| r.right()).total_cmp(&b.1.map_or(0.0, |r| r.right())));
         all.into_iter().map(|c| c.0).collect()
@@ -760,7 +837,7 @@ impl SonariApp {
     /// Its middle button on a line of the groups': a tab closes, and a set opens a tab in it.
     pub(super) fn middle_on_group_line(&mut self, window: &mut MakoAppWindow, row: SideRow, front: bool) {
         match row {
-            SideRow::Tab { id, pinned: false } => self.close_tab(window, id),
+            SideRow::Tab { id, pinned: false, .. } => self.close_tab(window, id),
             SideRow::Set(set) if self.open_in_set(set, None, START_URL).is_some() => {
                 self.relayout();
                 if front {
@@ -793,8 +870,10 @@ mod tests {
             assert_eq!(part_at(group, 3, r, at(150.0)), PageHit::Side(3));
             assert_eq!(part_at(SideRow::Set(None), 0, r, at(50.0)), PageHit::Side(0), "the window's own has no menu button");
             assert_eq!(part_at(SideRow::Set(None), 0, r, at(30.0)), PageHit::SideOpen(0));
-            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: false }, 1, r, at(29.0)), PageHit::SideClose(1));
-            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: true }, 1, r, at(29.0)), PageHit::Side(1), "a pinned tab is not closed there");
+            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: false, sound: None }, 1, r, at(29.0)), PageHit::SideClose(1));
+            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: false, sound: None }, 1, r, at(52.0)), PageHit::Side(1));
+            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: false, sound: Some(true) }, 1, r, at(52.0)), PageHit::SideSound(1));
+            assert_eq!(part_at(SideRow::Tab { id: 1, pinned: true, sound: None }, 1, r, at(29.0)), PageHit::Side(1), "a pinned tab is not closed there");
         }
     }
 
@@ -887,7 +966,7 @@ mod tests {
         }
         let mut name = TextField::new("Sem T\u{ed}tulo", 100);
         name.select_all();
-        let tab = |id: u64, title: &str, url: &str, pinned: bool| plain_line(SideRow::Tab { id, pinned }, Entry::new(title, url));
+        let tab = |id: u64, title: &str, url: &str, pinned: bool| plain_line(SideRow::Tab { id, pinned, sound: (id == 3).then_some(false) }, Entry::new(title, url));
         let lines = |front: usize, tabs_too: bool| {
             let mut all = vec![
                 SideLine { expanded: true, ..plain_line(SideRow::Set(None), Entry::new("3 Abas", "")) },
@@ -957,8 +1036,11 @@ mod tests {
                         downloads: false,
                         slide: None,
                         extensions: false,
+                        home: false,
                         favorites_button: false,
                         privacy_button: false,
+                        profile: false,
+                        buttons: Default::default(),
                         drops: &[],
                     };
                     let layout = Layout::compute_with(input, beside);
@@ -968,7 +1050,7 @@ mod tests {
                         let geom = sidebar_geometry(area, layout.toolbar.height, s, lines, 0.0);
                         let mut look = *look;
                         if let Some(n) = line_after {
-                            look.held = Some(Held { id: 9, from: (0.0, 0.0), moved: true, over: Some((1, landing_line(geom.rows[*n], geom.rows[*n].bottom()))) });
+                            look.held = Some(Held { what: Grip::Group(9), from: (0.0, 0.0), moved: true, over: Some((1, landing_line(geom.rows[*n], geom.rows[*n].bottom()))) });
                         }
                         scene.draw_sidebar(&mut canvas, area, &geom, lines, &site_icons, *over, &look, &palette, dark, s);
                     }
@@ -1017,7 +1099,7 @@ mod tests {
                         drag_torn: false,
                         sliding: false,
                         bar: Default::default(),
-                        start: StartView { name: word, disabled: false, open: *open, focus: *focus },
+                        start: StartView { name: word, disabled: false, open: *open, focus: *focus, profile: None },
                     };
                     scene.draw_chrome(&mut canvas, &layout, &view, &palette, dark);
                     // The glass of the sidebar over what a window would have behind it.

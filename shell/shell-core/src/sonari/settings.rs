@@ -301,6 +301,16 @@ pub enum PagesInTabs {
     Always,
 }
 
+/// The buttons that close, minimize and maximize a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowButtons {
+    /// Mako's Marbles, on the left.
+    #[default]
+    Marbles,
+    /// As in any other window of Windows, on the right.
+    Windows,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabLayout {
     /// The address field over its own row of tabs.
@@ -310,6 +320,9 @@ pub enum TabLayout {
     Compact,
     /// The tabs as drops on a glass island under the toolbar, a site's tabs stacked in one.
     Drops,
+    /// The tabs one under the other on the sidebar. With it closed they are in their row, as in
+    /// Separate.
+    Vertical,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +456,47 @@ impl AutoPlay {
     pub const ALL: [Self; 3] = [Self::AllowAll, Self::StopMediaWithSound, Self::NeverAutoPlay];
 }
 
+/// When a tab that is not looked at closes by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloseTabs {
+    #[default]
+    Manually,
+    AfterOneDay,
+    AfterOneWeek,
+    AfterOneMonth,
+}
+
+impl CloseTabs {
+    pub const ALL: [Self; 4] = [Self::Manually, Self::AfterOneDay, Self::AfterOneWeek, Self::AfterOneMonth];
+
+    /// How long that is, in seconds.
+    pub const fn after(self) -> Option<i64> {
+        const DAY: i64 = 86_400;
+        match self {
+            Self::Manually => None,
+            Self::AfterOneDay => Some(DAY),
+            Self::AfterOneWeek => Some(7 * DAY),
+            Self::AfterOneMonth => Some(30 * DAY),
+        }
+    }
+}
+
+/// The letters no page may go under, as Safari's settings offer them; 0 lets every page be.
+pub const FONT_SIZES: [u8; 8] = [0, 9, 10, 11, 12, 14, 18, 24];
+
+/// A site searched from the address field by its name: `wikipedia sun`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickSite {
+    /// The site, as [`site_key`] has it.
+    pub site: String,
+    /// The address of a search there, `%s` where the words go.
+    pub address: String,
+}
+
+/// The most sites kept to search quickly.
+const MOST_QUICK: usize = 200;
+
 /// Page zoom steps, as in Safari's View menu.
 pub const ZOOM_STEPS: [f64; 13] = [
     0.5, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
@@ -493,6 +547,14 @@ pub struct SiteSettings {
     /// Its pages that can be read open in the Reader by themselves, or never do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader: Option<bool>,
+    /// Its light pages are darkened while Sonari is dark, or never are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub darken: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Permission>,
+    /// The profile its links from other programs open in, by its id; the last one used without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opens_in: Option<String>,
 }
 
 impl SiteSettings {
@@ -513,6 +575,7 @@ impl SiteSettings {
             PermissionKind::LocalFonts => &mut self.local_fonts,
             PermissionKind::Midi => &mut self.midi,
             PermissionKind::WindowManagement => &mut self.window_management,
+            PermissionKind::Screen => &mut self.screen,
         }
     }
 
@@ -579,6 +642,7 @@ pub struct SonariSettings {
     pub https_first: bool,
     // Appearance
     pub theme: ThemeChoice,
+    pub window_buttons: WindowButtons,
     pub show_home_button: bool,
     // Performance
     pub memory_saver: MemorySaver,
@@ -649,6 +713,29 @@ pub struct SonariSettings {
     // Updates
     /// Sonari looks for new versions of itself and gets them ready.
     pub auto_update: bool,
+    // What Safari's settings have besides.
+    /// Tabs not looked at for so long close by themselves.
+    pub close_tabs: CloseTabs,
+    /// What a private window searches with; none is what every other does.
+    pub private_engine: Option<SearchEngine>,
+    /// A site's name before the words searches there, on those of `quick_sites`.
+    pub quick_search: bool,
+    pub quick_sites: Vec<QuickSite>,
+    /// The first of the suggestions is loaded before it is chosen.
+    pub preload_top: bool,
+    /// No page shows letters smaller than this; 0 lets them be.
+    pub least_font: u8,
+    /// The Reading List's articles are kept whole, to be read with no connection.
+    pub offline_reading: bool,
+    /// A style sheet of the user's own, over every page's; empty is none.
+    pub style_sheet: String,
+    pub block_cookies: bool,
+    /// Private tabs left alone ask who is there before they are seen again.
+    pub lock_private: bool,
+    /// Light pages are darkened while Sonari is dark.
+    pub darken: bool,
+    pub screen: Permission,
+    pub profiles: super::profiles::Profiles,
 }
 
 impl SonariSettings {
@@ -683,11 +770,13 @@ impl SonariSettings {
         [None, Some(LanguagePreference::Auto)].into_iter().chain(own).collect()
     }
 
-    /// Every setting as it came, but the language, as a reset is not to be read in another one, and
-    /// the Start Page's pages, which have a reset of their own.
+    /// Every setting as it came, but the language, as a reset is not to be read in another one, the
+    /// Start Page's pages, which have a reset of their own, and the profiles, which are the user's
+    /// and no setting.
     pub fn reset(&mut self) {
         let start_pages = std::mem::take(&mut self.start_pages);
-        *self = Self { language: self.language, start_pages, ..Self::default() };
+        let profiles = std::mem::take(&mut self.profiles);
+        *self = Self { language: self.language, start_pages, profiles, ..Self::default() };
     }
 
     /// The language Sonari speaks, where Mako speaks `mako` and Windows is in `windows`.
@@ -706,6 +795,43 @@ impl SonariSettings {
             Some(custom) => custom.search_url(words),
             None => self.search_engine.search_url(words),
         }
+    }
+
+    /// The address of a search for `words` in a private window, when it searches with another engine.
+    pub fn private_search_url(&self, words: &str) -> String {
+        self.private_engine.map_or_else(|| self.search_url(words), |engine| engine.search_url(words))
+    }
+
+    /// Where `input` searches one of the quick sites: the site's name (`wikipedia`, or all of
+    /// `en.wikipedia.org`), a space and the words.
+    pub fn quick_url(&self, input: &str) -> Option<String> {
+        let (name, words) = input.trim().split_once(char::is_whitespace)?;
+        let words = words.trim();
+        if !self.quick_search || words.is_empty() || name.len() < 2 {
+            return None;
+        }
+        let name = name.to_lowercase();
+        let named = |site: &str| site == name || site.split('.').rev().nth(1).is_some_and(|own| own == name);
+        let quick = self.quick_sites.iter().find(|quick| named(&quick.site))?;
+        Some(quick.address.replace("%s", &super::encode_query(words)))
+    }
+
+    /// Keeps the search of a site, seen on its page, for it to be searched from the address field.
+    /// True when that is new.
+    pub fn learn_quick(&mut self, quick: QuickSite) -> bool {
+        let fine = !quick.site.is_empty() && quick.address.contains("%s") && site_key(&quick.address).is_some();
+        if !fine || self.quick_sites.contains(&quick) {
+            return false;
+        }
+        self.quick_sites.retain(|known| known.site != quick.site);
+        self.quick_sites.insert(0, quick);
+        self.quick_sites.truncate(MOST_QUICK);
+        true
+    }
+
+    /// Whether `url`'s light pages are darkened while Sonari is dark.
+    pub fn darken_for(&self, url: &str) -> bool {
+        self.site(url).and_then(|s| s.darken).unwrap_or(self.darken)
     }
 
     /// What the address field takes `input` to mean, searching with the engine chosen.
@@ -763,6 +889,7 @@ impl Default for SonariSettings {
             block_ads: true,
             https_first: false,
             theme: ThemeChoice::Device,
+            window_buttons: WindowButtons::Marbles,
             show_home_button: false,
             memory_saver: MemorySaver::Balanced,
             downloads_ask: false,
@@ -806,6 +933,19 @@ impl Default for SonariSettings {
             reduce_motion: false,
             welcomed: true,
             auto_update: true,
+            close_tabs: CloseTabs::Manually,
+            private_engine: None,
+            quick_search: true,
+            quick_sites: Vec::new(),
+            preload_top: true,
+            least_font: 0,
+            offline_reading: false,
+            style_sheet: String::new(),
+            block_cookies: false,
+            lock_private: false,
+            darken: false,
+            screen: Permission::Ask,
+            profiles: super::profiles::Profiles::default(),
         }
     }
 }
@@ -843,6 +983,30 @@ impl SonariSettings {
         }
         self.sites.retain(|key, site| !key.is_empty() && !site.is_empty());
         self.homepage = self.homepage.trim().to_string();
+        if !FONT_SIZES.contains(&self.least_font) {
+            self.least_font = 0;
+        }
+        self.quick_sites.retain(|quick| !quick.site.is_empty() && quick.address.contains("%s"));
+        self.quick_sites.truncate(MOST_QUICK);
+        self.profiles.sanitize();
+    }
+
+    /// The profile links to `url` open in, when its site has one of its own that is still there.
+    pub fn profile_for(&self, url: &str) -> Option<&str> {
+        let id = self.site(url)?.opens_in.as_deref()?;
+        self.profiles.get(id).filter(|_| self.profiles.several()).map(|profile| profile.id.as_str())
+    }
+
+    /// Profile `id` goes, and with it what sites had to do with it. Whether it was there.
+    pub fn remove_profile(&mut self, id: &str) -> bool {
+        let there = self.profiles.remove(id).is_some();
+        if there {
+            for site in self.sites.values_mut().filter(|site| site.opens_in.as_deref() == Some(id)) {
+                site.opens_in = None;
+            }
+            self.sites.retain(|_, site| !site.is_empty());
+        }
+        there
     }
 
     /// The address a new window or tab opens on, for `what`, given the page in front.
@@ -946,6 +1110,7 @@ impl SonariSettings {
             PermissionKind::LocalFonts => self.local_fonts,
             PermissionKind::Midi => self.midi,
             PermissionKind::WindowManagement => self.window_management,
+            PermissionKind::Screen => self.screen,
         }
     }
 }
@@ -963,12 +1128,15 @@ pub enum PermissionKind {
     LocalFonts,
     Midi,
     WindowManagement,
+    /// Showing the page a window, a tab or the whole screen.
+    Screen,
 }
 
 impl PermissionKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Camera,
         Self::Microphone,
+        Self::Screen,
         Self::Location,
         Self::Notifications,
         Self::Clipboard,
@@ -1123,6 +1291,7 @@ mod tests {
         let mut s = SonariSettings {
             page_zoom: 9.0,
             tab_layout: TabLayout::Compact,
+            window_buttons: WindowButtons::Windows,
             ..SonariSettings::default()
         };
         s.sites.insert("x.com".into(), SiteSettings::default());
@@ -1133,6 +1302,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<SonariSettings>(&json).unwrap(), s);
         let old: SonariSettings = serde_json::from_str(r#"{"javascript":false}"#).unwrap();
         assert!(!old.javascript);
+        assert_eq!(old.window_buttons, WindowButtons::Marbles, "the Marbles, till Windows' are asked for");
         assert_eq!(old.tracking, TrackingLevel::Balanced, "what the file does not say keeps its default");
         assert_eq!(MemorySaver::Maximum.minutes(), Some(5));
         assert!(UserAgent::Default.string().is_none() && UserAgent::Safari.string().is_some());
@@ -1201,5 +1371,41 @@ mod tests {
         assert_eq!(all[..2], [None, Some(LanguagePreference::Auto)]);
         let spoken: Vec<Language> = all[2..].iter().map(|choice| choice.unwrap().resolve(Language::default())).collect();
         assert_eq!(spoken, Language::ALL);
+    }
+
+    #[test]
+    fn a_site_searched_in_is_searched_by_its_name() {
+        let mut set = SonariSettings::default();
+        let quick = |site: &str, address: &str| QuickSite { site: site.into(), address: address.into() };
+        assert!(set.learn_quick(quick("en.wikipedia.org", "https://en.wikipedia.org/w/index.php?search=%s")));
+        assert!(!set.learn_quick(quick("en.wikipedia.org", "https://en.wikipedia.org/w/index.php?search=%s")), "known already");
+        assert!(!set.learn_quick(quick("a.example", "https://a.example/?q=")), "nowhere for the words to go");
+        assert!(!set.learn_quick(quick("a.example", "javascript:%s")));
+        let sun = Some("https://en.wikipedia.org/w/index.php?search=sun+king".to_string());
+        assert_eq!(set.quick_url("wikipedia sun king"), sun);
+        assert_eq!(set.quick_url(" En.Wikipedia.org  sun king "), sun);
+        for not in ["wikipedia", "wikipedia ", "wiki sun", "en sun", "org sun"] {
+            assert_eq!(set.quick_url(not), None, "{not}");
+        }
+        set.quick_search = false;
+        assert_eq!(set.quick_url("wikipedia sun"), None);
+    }
+
+    #[test]
+    fn a_private_window_searches_as_the_others_until_told_otherwise() {
+        let mut set = SonariSettings::default();
+        assert_eq!(set.private_search_url("a b"), set.search_url("a b"));
+        set.private_engine = Some(SearchEngine::DuckDuckGo);
+        assert!(set.private_search_url("a b").contains("duckduckgo.com") && !set.search_url("a b").contains("duckduckgo.com"));
+    }
+
+    #[test]
+    fn a_reset_leaves_the_profiles() {
+        let mut set = SonariSettings { least_font: 200, block_cookies: true, ..SonariSettings::default() };
+        set.sanitize();
+        assert_eq!(set.least_font, 0, "no such size");
+        let id = set.profiles.add("Escola", Default::default(), Default::default(), false).unwrap();
+        set.reset();
+        assert!(set.profiles.get(&id).is_some() && !set.block_cookies);
     }
 }

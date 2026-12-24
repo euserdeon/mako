@@ -49,6 +49,8 @@ pub(super) struct Told<'a> {
     pub search: &'a str,
     pub group: Option<Group>,
     pub card_size: Option<Size>,
+    /// Whose the window's buttons are and where downloads go, as they are called.
+    pub own: [String; 2],
 }
 
 /// What a control was set to.
@@ -437,6 +439,11 @@ impl Told<'_> {
             });
             rows.push(Row::Slider { field: Field::Dim, name: t.page_dim.to_string(), value: format_percent(&behind.dim.to_string(), self.lang), at: usize::from(behind.dim), steps: 101 });
         }
+        rows.push(Row::Heading(t.page_window.to_string()));
+        let [buttons, downloads] = &self.own;
+        rows.push(Row::Choice { field: Field::WindowButtons, name: t.caption_buttons.to_string(), value: buttons.clone() });
+        rows.push(Row::Choice { field: Field::Downloads, name: t.page_save_to.to_string(), value: downloads.clone() });
+
         rows.push(Row::Heading(t.page_layout.to_string()));
         rows.push(Row::Segments {
             field: Field::Grid,
@@ -629,6 +636,7 @@ fn put_own(widget: &mut Widget, field: Field, value: &Value<'_>, lang: Language,
 mod tests {
     use super::*;
     use shell_core::sonari::start::{Place, StartPages};
+    use shell_core::sonari::settings::{SonariSettings, WindowButtons};
     use shell_core::sonari_strings_in;
 
     const TODAY: Date = Date::new(2026, 12, 22);
@@ -652,6 +660,7 @@ mod tests {
             search,
             group: None,
             card_size: None,
+            own: crate::sonari::prefs::own_names(&SonariSettings::default(), sonari_strings_in(lang)),
         }
     }
 
@@ -702,10 +711,15 @@ mod tests {
             ("none chosen".into(), Tab::Selected, chosen(&[Kind::Clock], 0)),
             ("many".into(), Tab::Selected, chosen(&[Kind::Clock, Kind::Note, Kind::Date], 3)),
             ("page".into(), Tab::Page, chosen(&[Kind::Clock], 0)),
+            ("the other choices".into(), Tab::Page, chosen(&[Kind::Clock], 0)),
             ("gallery".into(), Tab::Widgets, chosen(&[Kind::Clock], 0)),
         ]);
         for (lang, (what, tab, edit)) in Language::ALL.into_iter().flat_map(|lang| edits.iter().map(move |edit| (lang, edit))) {
-            let told = Told { background: Background { from: StartBackground::Space, ..told(edit, lang, "").background }, ..told(edit, lang, "") };
+            let mut told = Told { background: Background { from: StartBackground::Space, ..told(edit, lang, "").background }, ..told(edit, lang, "") };
+            if what == "the other choices" {
+                let set = SonariSettings { window_buttons: WindowButtons::Windows, downloads_ask: true, ..Default::default() };
+                told.own = crate::sonari::prefs::own_names(&set, told.t);
+            }
             let rows = told.rows(*tab, &mut |text| scene.wrapped(text, WIDTH - 34.0, Typography::FOOTNOTE, FontFace::Regular));
             let area = RectF::new(0.0, 0.0, WIDTH, 2600.0);
             let view = PanelView {

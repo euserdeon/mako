@@ -174,10 +174,16 @@ pub struct ReopenWindow {
     /// The addresses of its tabs that are not pinned, and what each stacked with.
     pub tabs: Vec<String>,
     pub stacks: Vec<StackMark>,
+    /// When each was last looked at, in seconds since 1970 (none in files of older Sonaris).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<i64>,
     /// Which of its tabs was in front, the pinned ones counted.
     pub front: usize,
     /// The Tab Group in front of them.
     pub group: Option<GroupId>,
+    /// The profile its pages are of; the first has no name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
 }
 
 impl Reopen {
@@ -275,6 +281,8 @@ mod tests {
                     stacks: vec![StackMark::Auto, StackMark::Auto],
                     front: 1,
                     group: Some(7),
+                    seen: vec![100, 200],
+                    profile: "p2".into(),
                 },
                 ReopenWindow::default(),
             ],

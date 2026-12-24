@@ -37,9 +37,9 @@ pub(crate) enum Weight {
     Panel,
 }
 
-type Point = (f32, f32);
+pub(super) type Point = (f32, f32);
 
-enum Shape {
+pub(super) enum Shape {
     Line(Point, Point),
     /// Round its middle at a radius, clockwise between two turns, 0 being at the top.
     Arc(Point, f32, f32, f32),
@@ -51,9 +51,15 @@ enum Shape {
     /// A convex shape and how round its corners are, as [`laid`] gives it, drawn in by so much;
     /// only what is right of `from`.
     Body { corners: Vec<Point>, round: f32, inset: f32, from: f32 },
+    /// The outline of a wheel: its middle, its radius, how far its teeth go in and out, how many.
+    Cog(Point, f32, f32, f32),
+    /// An oval's outline: its middle, and its radius across and down.
+    Oval(Point, f32, f32),
+    /// The outline round several thick lines together: each with its ends and its radius.
+    Round(Vec<(Point, Point, f32)>),
 }
 
-struct Stroke {
+pub(super) struct Stroke {
     shape: Shape,
     /// Half its width; none for a shape that is full.
     half: f32,
@@ -80,41 +86,60 @@ impl Stroke {
                 let out = if self.clears { -thicker } else { thicker };
                 (convex_edge(corners, p.0, p.1) - round + inset - out).max(from - p.0)
             }
+            Shape::Cog(middle, radius, teeth, count) => {
+                let (x, y) = (p.0 - middle.0, p.1 - middle.1);
+                let (far, turn) = (x.hypot(y), y.atan2(x) * count);
+                // Flat at the tip of a tooth and between two, sloped from one to the other.
+                let steep = 1.7;
+                let edge = radius + teeth * (turn.cos() * steep).clamp(-1.0, 1.0);
+                let slope = if (turn.cos() * steep).abs() < 1.0 { teeth * steep * count * turn.sin() / far.max(0.1) } else { 0.0 };
+                along(((far - edge) / slope.hypot(1.0)).abs())
+            }
+            Shape::Oval(middle, across, down) => {
+                let (x, y) = (p.0 - middle.0, p.1 - middle.1);
+                let far = (x / across).hypot(y / down);
+                let steep = (x / (across * across)).hypot(y / (down * down)).max(1e-3);
+                along((far * (far - 1.0) / steep).abs())
+            }
+            Shape::Round(lines) => {
+                let out = lines.iter().map(|(a, b, radius)| segment_distance(p, *a, *b) - radius).fold(f32::MAX, f32::min);
+                along(out.abs())
+            }
         }
     }
 }
 
 /// The strokes of one mark, in the order they are laid.
 #[derive(Default)]
-struct Drawing(Vec<Stroke>);
+pub(super) struct Drawing(Vec<Stroke>);
 
 impl Drawing {
-    fn lay(&mut self, shape: Shape, half: f32) -> &mut Self {
+    pub(super) fn lay(&mut self, shape: Shape, half: f32) -> &mut Self {
         self.0.push(Stroke { shape, half, clears: false });
         self
     }
 
-    fn clear(&mut self, shape: Shape, half: f32) -> &mut Self {
+    pub(super) fn clear(&mut self, shape: Shape, half: f32) -> &mut Self {
         self.0.push(Stroke { shape, half, clears: true });
         self
     }
 
-    fn path(&mut self, points: &[Point], half: f32) -> &mut Self {
+    pub(super) fn path(&mut self, points: &[Point], half: f32) -> &mut Self {
         for pair in points.windows(2) {
             self.lay(Shape::Line(pair[0], pair[1]), half);
         }
         self
     }
 
-    fn frame(&mut self, frame: Frame, half: f32) -> &mut Self {
+    pub(super) fn frame(&mut self, frame: Frame, half: f32) -> &mut Self {
         self.lay(Shape::Edge(frame), half)
     }
 
-    fn ring(&mut self, middle: Point, radius: f32, half: f32) -> &mut Self {
+    pub(super) fn ring(&mut self, middle: Point, radius: f32, half: f32) -> &mut Self {
         self.lay(Shape::Arc(middle, radius, 0.0, 1.0), half)
     }
 
-    fn dot(&mut self, middle: Point, radius: f32) -> &mut Self {
+    pub(super) fn dot(&mut self, middle: Point, radius: f32) -> &mut Self {
         self.lay(Shape::Dot(middle, radius), 0.0)
     }
 
@@ -122,7 +147,7 @@ impl Drawing {
         self.path(&[(x - reach, y), (x + reach, y)], half).path(&[(x, y - reach), (x, y + reach)], half)
     }
 
-    fn cross(&mut self, (x, y): Point, reach: f32, half: f32) -> &mut Self {
+    pub(super) fn cross(&mut self, (x, y): Point, reach: f32, half: f32) -> &mut Self {
         self.path(&[(x - reach, y - reach), (x + reach, y + reach)], half)
             .path(&[(x - reach, y + reach), (x + reach, y - reach)], half)
     }
@@ -134,7 +159,7 @@ impl Drawing {
     }
 
     /// `front` over the same shape moved by `(x, y)`, which stops `gap` short of it.
-    fn pair(&mut self, front: Frame, (x, y): Point, gap: f32, half: f32) -> &mut Self {
+    pub(super) fn pair(&mut self, front: Frame, (x, y): Point, gap: f32, half: f32) -> &mut Self {
         let out = half + gap;
         let around = Frame { x: front.x - out, y: front.y - out, w: front.w + out * 2.0, h: front.h + out * 2.0, r: front.r + out };
         self.frame(front.moved(x, y), half).clear(Shape::Full(around), 0.0).frame(front, half)
@@ -207,6 +232,38 @@ impl Drawing {
             .lay(Shape::Arc(at(14.2, 12.75), 3.05, from, to), HALF)
             .path(&[at(14.2, 15.8), at(9.6, 15.8)], HALF)
             .path(&[at(9.9, 7.2), at(7.4, 9.7), at(9.9, 12.2)], HALF)
+    }
+
+    /// How much of each pixel of a room `side` pixels a side it covers, moved by `(dx, dy)` DIPs.
+    pub(super) fn cover(&self, side: usize, s: f32, (dx, dy): Point, thicker: f32) -> Vec<u8> {
+        let strokes = &self.0;
+        // What of a square `wide` DIPs a side round `p` is covered, taking each edge as straight.
+        let cover = |p: Point, wide: f32| {
+            strokes.iter().fold(0.0f32, |cover, stroke| {
+                let own = (0.5 - stroke.distance(p, thicker) / wide).clamp(0.0, 1.0);
+                if stroke.clears { cover * (1.0 - own) } else { cover.max(own) }
+            })
+        };
+        let (pixel, grain) = (1.0 / s, 1.0 / (s * GRAIN as f32));
+        let mut mask = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                let (left, top) = (x as f32 * pixel - dx, y as f32 * pixel - dy);
+                let middle = (left + pixel * 0.5, top + pixel * 0.5);
+                // A pixel no edge runs through is all covered or not at all.
+                let plain = strokes.iter().all(|stroke| stroke.distance(middle, thicker).abs() > pixel * 0.75);
+                let covered = if plain {
+                    cover(middle, pixel)
+                } else {
+                    (0..GRAIN * GRAIN)
+                        .map(|n| cover((left + (0.5 + (n % GRAIN) as f32) * grain, top + (0.5 + (n / GRAIN) as f32) * grain), grain))
+                        .sum::<f32>()
+                        / (GRAIN * GRAIN) as f32
+                };
+                mask.push((covered * 255.0).round() as u8);
+            }
+        }
+        mask
     }
 
     fn padlock(&mut self, shackle: f32, to: f32) -> &mut Self {
@@ -609,34 +666,7 @@ pub(crate) fn mask(icon: WebIcon, weight: Weight, s: f32) -> Vec<u8> {
     let settle = |edge: Option<f32>, out: f32| edge.map_or(0.0, |edge| (((edge + out) * s).round() - (edge + out) * s) / s);
     let (left, bottom) = edges(icon);
     let (dx, dy) = (settle(left, -thicker), settle(bottom, thicker));
-    let strokes = drawing(icon).0;
-    // What of a square `wide` DIPs a side round `p` is covered, taking each edge as straight.
-    let cover = |p: Point, wide: f32| {
-        strokes.iter().fold(0.0f32, |cover, stroke| {
-            let own = (0.5 - stroke.distance(p, thicker) / wide).clamp(0.0, 1.0);
-            if stroke.clears { cover * (1.0 - own) } else { cover.max(own) }
-        })
-    };
-    let (pixel, grain) = (1.0 / s, 1.0 / (s * GRAIN as f32));
-    let mut mask = Vec::with_capacity(side * side);
-    for y in 0..side {
-        for x in 0..side {
-            let (left, top) = (x as f32 * pixel - dx, y as f32 * pixel - dy);
-            let middle = (left + pixel * 0.5, top + pixel * 0.5);
-            // A pixel no edge runs through is all covered or not at all.
-            let plain = strokes.iter().all(|stroke| stroke.distance(middle, thicker).abs() > pixel * 0.75);
-            let covered = if plain {
-                cover(middle, pixel)
-            } else {
-                (0..GRAIN * GRAIN)
-                    .map(|n| cover((left + (0.5 + (n % GRAIN) as f32) * grain, top + (0.5 + (n / GRAIN) as f32) * grain), grain))
-                    .sum::<f32>()
-                    / (GRAIN * GRAIN) as f32
-            };
-            mask.push((covered * 255.0).round() as u8);
-        }
-    }
-    mask
+    drawing(icon).cover(side, s, (dx, dy), thicker)
 }
 
 /// The marks of the panels drawn so far, each kept for the scale it was drawn at.

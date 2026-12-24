@@ -104,14 +104,14 @@ impl Table {
 
 /// A script the engine runs in each document a page makes, until it is taken back.
 #[derive(Debug, Default)]
-struct Given {
+pub(super) struct Given {
     host: String,
     /// The engine's name for it, once it said so.
     id: RefCell<Option<String>>,
     taken_back: Cell<bool>,
 }
 
-fn give(view: &ICoreWebView2, host: String, js: &str) -> Rc<Given> {
+pub(super) fn give(view: &ICoreWebView2, host: String, js: &str) -> Rc<Given> {
     let given = Rc::new(Given { host, ..Given::default() });
     let (ours, again) = (given.clone(), view.clone());
     let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
@@ -126,7 +126,7 @@ fn give(view: &ICoreWebView2, host: String, js: &str) -> Rc<Given> {
     given
 }
 
-fn take_back(view: &ICoreWebView2, given: &Given) {
+pub(super) fn take_back(view: &ICoreWebView2, given: &Given) {
     given.taken_back.set(true);
     if let Some(id) = given.id.take() {
         // SAFETY: One this thread's page was given.
@@ -167,6 +167,16 @@ pub(super) fn say(view: &ICoreWebView2, session: Option<&str>, says: Option<&str
     }
 }
 
+/// The engine's own way to darken a page that has no dark look, or a frame in it. Told nothing, it
+/// takes back what was said before.
+fn darken(view: &ICoreWebView2, session: Option<&str>, on: bool) {
+    let says = if on { r#"{"enabled":true}"# } else { "{}" };
+    match session {
+        Some(session) => frame_devtools(view, session, "Emulation.setAutoDarkModeOverride", says, || {}),
+        None => devtools(view, "Emulation.setAutoDarkModeOverride", says, || {}),
+    }
+}
+
 /// Gives one page and its frames their part.
 #[derive(Clone, Debug)]
 pub(super) struct Giver {
@@ -174,11 +184,13 @@ pub(super) struct Giver {
     table: Rc<RefCell<Shared>>,
     says: Rc<RefCell<Says>>,
     state: Rc<RefCell<State>>,
+    /// Its light pages are darkened.
+    dark: Rc<Cell<bool>>,
 }
 
 impl Giver {
     pub(super) fn new(table: Shared, says: Says) -> Self {
-        Self { table: Rc::new(RefCell::new(table)), says: Rc::new(RefCell::new(says)), state: Rc::default() }
+        Self { table: Rc::new(RefCell::new(table)), says: Rc::new(RefCell::new(says)), state: Rc::default(), dark: Rc::default() }
     }
 
     /// The page sets off for `url`.
@@ -205,6 +217,17 @@ impl Giver {
     /// Whether there is anything to give a frame, which it has to wait for.
     pub(super) fn has_any(&self) -> bool {
         self.table.borrow().borrow().is_some() || self.says().is_some()
+    }
+
+    /// Has what is light in the page, and in its frames, darkened from now on, or left as it is.
+    pub(super) fn darken(&self, view: &ICoreWebView2, on: bool) {
+        if self.dark.replace(on) == on {
+            return;
+        }
+        darken(view, None, on);
+        for session in &self.state.borrow().sessions {
+            darken(view, Some(session), on);
+        }
     }
 
     fn says(&self) -> Option<Rc<str>> {
@@ -282,11 +305,19 @@ impl Giver {
         if let Some(says) = self.says() {
             say(view, Some(session), Some(&says));
         }
+        if self.dark.get() {
+            darken(view, Some(session), true);
+        }
         let state = &mut *self.state.borrow_mut();
         state.sessions.push(session.to_string());
         for (_, js) in &state.frames {
             give_frame(view, session, js);
         }
+    }
+
+    /// DevTools' names for the frames of other sites that are there.
+    pub(super) fn sessions(&self) -> Vec<String> {
+        self.state.borrow().sessions.clone()
     }
 
     pub(super) fn frame_gone(&self, session: &str) {

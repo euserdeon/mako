@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use shell_core::i18n::fill;
 use shell_core::sonari::display_address;
 use shell_core::sonari::settings::TabLayout;
 use shell_ui::RectF;
@@ -27,6 +28,7 @@ use self::page::Says;
 use super::SonariApp;
 use super::glass_layer::GlassLayer;
 use super::layout::Hit;
+use super::prefs_lists::profile_name;
 use crate::app_window::{AppWakeHandle, MakoAppWindow};
 
 /// How long the mouse rests on a thing before its tooltip shows: 1.5 s, as measured by others on
@@ -390,7 +392,6 @@ impl SonariApp {
             || self.privacy.panel_open()
             || self.privacy.report_open()
             || self.welcome.open()
-            || self.controls.listing()
             || self.arranging()
             || self.front_sheet().is_some()
             || self.pending_menu.is_some()
@@ -437,8 +438,10 @@ impl SonariApp {
                 Hit::Sidebar => t.tip_sidebar_show,
                 Hit::TabGroups => t.groups_title,
                 Hit::AddGroup => t.groups_add,
+                Hit::Profile => return Some(fill(t.tip_profile, &[&profile_name(self.profile_shown_on_bar()?, t)])),
                 Hit::Back => t.tip_back,
                 Hit::Forward => t.tip_forward,
+                Hit::Home => t.tip_home,
                 Hit::PageMenu => t.tip_page_menu,
                 Hit::Reload if self.tabs.active().is_some_and(|tab| tab.loading) => t.tip_stop,
                 Hit::Reload => t.tip_reload,

@@ -71,7 +71,7 @@ impl SonariApp {
                 self.refill(set);
             }
         }
-        self.shared.groups.wake();
+        self.group_list.wake();
         if self.tabs.is_empty() {
             // Nothing of this window's is left to come back to: the other one has it.
             self.moved_out = true;
@@ -136,6 +136,7 @@ impl SonariApp {
             self.status = None;
         }
         self.last_front.remove(&id);
+        self.rest.forget(id);
         let trackers = self.lift_trackers(id);
         let reader = self.reader.lift(id);
         let tab = self.tabs.take(id)?;
@@ -272,14 +273,15 @@ impl SonariApp {
     /// in another window.
     pub(super) fn leave(&mut self, window: &mut MakoAppWindow) {
         if !std::mem::replace(&mut self.closing, true) {
-            // What is being written on a widget, or typed on the panel, is kept.
+            // What is being written on a widget, or typed on the panel or in the settings, is kept.
+            self.commit_field(window);
             self.end_writing(window);
             self.commit_typing(window);
             self.retries_end(window);
             self.end_naming(true);
             self.tell_last(window.hwnd());
             self.persist(window);
-            if self.shared.has_others(window.hwnd(), self.private) {
+            if self.shared.has_others(window.hwnd(), &self.kin()) {
                 let kept: Vec<Kept> = self
                     .web
                     .downloading_pages()
@@ -290,7 +292,7 @@ impl SonariApp {
                     })
                     .collect();
                 if !kept.is_empty() {
-                    self.shared.order(Order::Keep { kept, private: self.private });
+                    self.shared.order(Order::Keep { kept, kin: self.kin() });
                 }
             } else {
                 self.web.files_rest();

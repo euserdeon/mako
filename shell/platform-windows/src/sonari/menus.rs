@@ -26,6 +26,9 @@ pub(super) enum Action {
     NewTab,
     NewWindow,
     NewPrivateWindow,
+    /// A window of the profile of this id.
+    ProfileWindow(String),
+    ManageProfiles,
     ReopenTab,
     Reload(u64),
     Duplicate(u64),
@@ -79,6 +82,10 @@ pub(super) enum Action {
     Favorite(FavAction),
     /// Something done to a line of a list of the settings, known by its id.
     Line(super::prefs_work::LineAct, String),
+    /// A choice of a pop-up of the settings, by its place there.
+    Pref(super::prefs::Key, usize),
+    /// A folder of Favorites for the profile being made, by its place in the menu.
+    SheetFolder(usize),
     ShowFavorites,
     RemoveReading(usize),
     MarkRead(usize),

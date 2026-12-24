@@ -164,8 +164,8 @@ impl Layout {
             let before = self.start.right();
             let gone = self.nav_group.x - before + self.nav_group.width;
             (row.x, row.width) = (row.x - gone, row.width + gone);
-            if let Some(shield) = self.privacy.as_mut() {
-                shield.x -= gone;
+            for button in [&mut self.privacy, &mut self.home].into_iter().flatten() {
+                button.x -= gone;
             }
             let none = RectF::new(before, self.nav_group.y, 0.0, self.nav_group.height);
             (self.nav_group, self.back, self.forward) = (none, none, none);

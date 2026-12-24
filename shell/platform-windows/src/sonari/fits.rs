@@ -22,10 +22,11 @@ use super::favorites::{FavoriteAsk, Takes};
 use super::tab_groups::GroupAsk;
 use super::find::{self, FindBar};
 use super::menu_look::Pill;
-use super::prefs::{self, About, Pane, PrefsView, Shape};
+use super::prefs::{self, About, Pane};
+use super::prefs_form::{self, PrefsView, Shape, WIDTH};
+use super::prefs_work::{Gone, RemoveAsk};
 use super::prefs_list::ListState;
 use super::prefs_lists::Page;
-use super::prefs_places::Place;
 use super::prefs_page_tests::{self, Shot, at_rest};
 use super::privacy_panel::{self, PanelState, Standing};
 use super::privacy_sheet::{self, SheetState};
@@ -63,7 +64,7 @@ fn the_settings() {
     stages.extend([Trouble::Offline, Trouble::Unavailable, Trouble::Untrusted, Trouble::Folder].map(Stage::Failed));
     let shown = Pane::ALL.into_iter().flat_map(|pane| {
         // The updates are said in one section alone.
-        let stages = if pane == Pane::Updates { stages.clone() } else { vec![Stage::Unknown] };
+        let stages = if pane == Pane::About { stages.clone() } else { vec![Stage::Unknown] };
         stages.into_iter().map(move |stage| (pane, stage))
     });
     let shown: Vec<_> = shown.collect();
@@ -79,16 +80,16 @@ fn the_settings() {
         };
         let page = Page { title: pane.label(t).to_string(), groups: prefs::groups(pane, &SonariSettings::default(), t, &about), ..Page::default() };
         let state = ListState::default();
-        for width in [1240.0, 1000.0, 860.0] {
-            let area = RectF::new(0.0, 0.0, width, 2400.0);
-            let geom = prefs::lay_out(&mut scene.text, area, 1.0, &page, &Shape { scroll: 0.0, inside: false, state: &state, undo: false }, t);
-            let (icons, search) = (std::collections::HashMap::new(), TextField::new("", 10));
-            let view = PrefsView { update_waits: update.is_waiting(), ..at_rest(pane, &page, &geom, &state, &search, &icons, t) };
-            let mut px = vec![0u32; width as usize * 2400];
-            scene.text.watch_cut();
-            scene.draw_prefs(&mut Canvas::new(&mut px, width as usize, 2400), area, &view, &ThemeTokens::light(), false, 1.0);
-            all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {pane:?} {width}: {words}")));
-        }
+        let tall = prefs_form::wanted(&mut scene.text, &page, t, 1.0);
+        let area = RectF::new(0.0, 0.0, WIDTH, tall);
+        let shape = Shape { scroll: 0.0, side_scroll: 0.0, inside: false, searching: false, state: &state, undo: false, end: 0.0 };
+        let geom = prefs_form::lay_out(&mut scene.text, area, 1.0, &page, &shape, t);
+        let (icons, search) = (std::collections::HashMap::new(), TextField::new("", 10));
+        let view = PrefsView { update_waits: update.is_waiting(), ..at_rest(pane, &page, &geom, &state, &search, &icons, t) };
+        let mut px = vec![0u32; WIDTH as usize * tall as usize];
+        scene.text.watch_cut();
+        scene.draw_prefs(&mut Canvas::new(&mut px, WIDTH as usize, tall as usize), area, &view, &ThemeTokens::light(), 1.0);
+        all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {pane:?}: {words}")));
     }
     none(&all);
 }
@@ -101,20 +102,19 @@ fn the_lists_and_pages_of_the_settings() {
     for lang in Language::ALL {
         let t = sonari_strings_in(lang);
         for place in prefs_page_tests::places() {
-            // The kinds of setting have the same words but for their name.
-            let widths: &[usize] = if matches!(place, Place::Topic(_)) { &[860] } else { &[1240, 860] };
-            for &width in widths {
-                for (sample, undo) in [(&full, true), (&none, false)] {
-                    let mut shot = Shot { undo, said: undo.then_some(t.list_removed), ..Shot::of(sample, place.clone()) };
-                    if width == 860 && undo {
+            for (sample, undo) in [(&full, true), (&none, false)] {
+                let mut shot = Shot { undo, said: undo.then_some(t.list_removed), ..Shot::of(sample, place.clone()) };
+                if undo {
+                    shot.state.adding = Some(TextField::new("x", 200));
+                    shot.state.wrong = true;
+                }
+                for choosing in [false, true] {
+                    if choosing {
                         shot.state.choose(true, true);
-                    } else if undo {
-                        shot.state.adding = Some(TextField::new("x", 200));
-                        shot.state.wrong = true;
                     }
                     scene.text.watch_cut();
-                    shot.draw(&mut scene, t, (width, 1500), 1.0, false);
-                    all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {place:?} {width}: {words}")));
+                    shot.draw(&mut scene, t, (WIDTH as usize, 1500), 1.0, false);
+                    all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {place:?}: {words}")));
                 }
             }
         }
@@ -146,8 +146,12 @@ fn the_questions() {
         AskKind::Shortcut,
         AskKind::Engine(None),
         AskKind::Engine(Some(shell_core::sonari::settings::CustomEngine { name: name(), address: SITE.into() })),
-        AskKind::Remove(super::prefs_work::RemoveAsk { ids: vec![name()], name: name() }),
-        AskKind::Remove(super::prefs_work::RemoveAsk { ids: vec![name(); 12], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::Extensions, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::Extensions, ids: vec![name(); 12], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::Data, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::Data, ids: vec![name(); 12], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::Profile, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::LastProfile, ids: vec![name()], name: name() }),
         AskKind::OpenApp { app: "spotify".into(), site: SITE.into() },
         favorite(FavoriteAsk::Add { folder: 0 }),
         favorite(FavoriteAsk::Edit { id: 1, name: name(), address: SITE.into() }),
@@ -159,6 +163,7 @@ fn the_questions() {
         AskKind::Group(GroupAsk { id: 1, name: name(), first: SITE.into(), others: 1 }),
         AskKind::Group(GroupAsk { id: 1, name: name(), first: SITE.into(), others: 12 }),
         AskKind::Files,
+        AskKind::Help,
         AskKind::Downloads { files: 1, kept: false },
         AskKind::Downloads { files: 3, kept: true },
         AskKind::Restart { files: true, private: true },
@@ -175,6 +180,34 @@ fn the_questions() {
         });
         let lines = geom.title.iter().chain(&geom.message).filter(|(line, _)| line.ends_with('…')).map(|(line, _)| line.clone());
         all.extend(found.into_iter().chain(lines).map(|words| format!("{lang:?} {:?}: {words}", sheet.ask.kind)));
+    }
+    none(&all);
+}
+
+/// What the question mark of each section tells is read whole, in the window as it is meanwhile.
+#[test]
+fn the_help_of_the_settings() {
+    let mut text = texts();
+    let mut all = Vec::new();
+    let full = prefs_page_tests::sample(3, 3);
+    for (lang, place) in Language::ALL.into_iter().flat_map(|lang| prefs_page_tests::places().into_iter().map(move |place| (lang, place))) {
+        let t = sonari_strings_in(lang);
+        let message = super::prefs_lists::page(&place, &full.facts(t)).help;
+        if message.is_empty() {
+            continue;
+        }
+        let ask = Ask { request: 0, tab: 1, url: String::new(), origin: place.pane().label(t).into(), kind: AskKind::Help, message };
+        let sheet = Sheet::new(ask, Instant::now());
+        let words = dialog::words(t, &sheet.ask);
+        let (w, h) = (WIDTH, super::prefs_window::SHEET_ROOM);
+        let geom = dialog::geometry(&mut text, &words, &sheet, w, h, 1.0);
+        assert!(geom.secondary.is_none() && geom.panel.y >= 0.0 && geom.panel.bottom() <= h, "{lang:?} {place:?} {:?}", geom.panel);
+        assert_eq!(sheet.escape(), sheet.answer(dialog::Part::Primary).unwrap());
+        let found = cut(&mut text, w, h, |canvas, text| {
+            dialog::draw(canvas, text, &words, &sheet, &geom, None, false, &ThemeTokens::light(), GlassProfile::default(), 1.0);
+        });
+        let lines = geom.message.iter().filter(|(line, _)| line.ends_with('…')).map(|(line, _)| line.clone());
+        all.extend(found.into_iter().chain(lines).map(|words| format!("{lang:?} {place:?}: {words}")));
     }
     none(&all);
 }

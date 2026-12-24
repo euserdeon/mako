@@ -23,6 +23,8 @@ pub(super) enum Pick {
     PagePicture,
     Photo,
     Pictures,
+    /// The style sheet every page gets.
+    StyleSheet,
     /// A page of widgets to write, and one to read.
     SavePage,
     OpenPage,
@@ -125,10 +127,15 @@ impl SonariApp {
 
     /// The engine said which extensions it has.
     pub(super) fn extensions_listed(&mut self, mut list: Vec<ExtensionInfo>) {
+        // Changed here: the other windows ask too.
+        if std::mem::take(&mut self.extensions_changed) {
+            self.shared.order(super::together::Order::Extensions);
+        }
         // Only what was added here: the engine's own (its PDF viewer, its clipboard) stay out.
         list.retain(|e| extensions::folder_of(&e.id).is_some());
         list.sort_by_key(|e| e.name.to_lowercase());
         let mut proxied = false;
+        self.about.listing = false;
         self.about.extensions = list
             .iter()
             .map(|e| {
@@ -166,6 +173,11 @@ impl SonariApp {
     pub(super) fn set_extension_enabled(&mut self, n: usize, on: bool) {
         if let Some(ext) = self.engine_extensions.get(n) {
             self.web.extensions(ExtensionOp::Enable(ext.id.clone(), on));
+            self.extensions_changed = true;
+            // Shown at once; the engine says how it is when it is done.
+            if let Some(row) = self.about.extensions.get_mut(n) {
+                row.enabled = on;
+            }
         }
     }
 
@@ -186,7 +198,8 @@ impl SonariApp {
         if let Some(ext) = self.engine_extensions.get(n) {
             let id = ext.id.clone();
             self.web.extensions(ExtensionOp::Remove(id.clone()));
-            extensions::forget(&id);
+            self.extensions_changed = true;
+            extensions::forget(&id, &self.profile);
         }
     }
 
@@ -274,7 +287,10 @@ impl SonariApp {
             return;
         }
         match extensions::keep(&staged) {
-            Some(folder) => self.web.extensions(ExtensionOp::Add(folder)),
+            Some(folder) => {
+                self.web.extensions(ExtensionOp::Add(folder));
+                self.extensions_changed = true;
+            }
             None => {
                 extensions::discard(&staged);
                 self.about.extension_status = self.strings().ext_unpack_failed.to_string();
@@ -284,7 +300,7 @@ impl SonariApp {
     }
 
     pub(super) fn extension_added(&mut self, id: &str, folder: &std::path::Path) {
-        extensions::remember_id(folder, id);
+        extensions::remember_id(folder, id, &self.profile);
         let name = extensions::read_manifest(folder).map(|m| m.name).unwrap_or_default();
         let t = self.strings();
         self.about.extension_status = fill(t.ext_added, &[&name]);
@@ -301,11 +317,11 @@ impl SonariApp {
         self.damage.mark(super::Damage::Full);
     }
 
-    /// Opening the Extensions section reads it afresh; the Updates one looks for them.
+    /// Opening the Extensions section reads it afresh; the one about Sonari looks for updates.
     pub(super) fn entered_pane(&mut self, pane: Pane) {
         match pane {
             Pane::Extensions => self.refresh_extensions(),
-            Pane::Updates => self.entered_updates(),
+            Pane::About => self.entered_updates(),
             _ => {}
         }
     }

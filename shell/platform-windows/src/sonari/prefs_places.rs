@@ -1,9 +1,10 @@
-//! The places of Sonari's settings: each section, and the pages inside them (all the websites, one
-//! website, one permission, what AutoFill keeps, an extension). Each has an address of its own,
-//! the section it is part of and the place it goes back up to; the places seen are what Back and
-//! Forward go through.
+//! The places of Sonari's settings: each section, and the pages of those that have several (all the
+//! websites, one website, one permission, what AutoFill keeps, an extension, a profile). Each has
+//! an address of its own, the section it is part of and the place it goes back up to; the places
+//! seen are what Back and Forward go through.
 
 use shell_core::sonari::SETTINGS_URL;
+use shell_core::sonari::profiles;
 use shell_core::sonari::settings::site_key;
 use shell_core::sonari::site_list::{Topic, typed_site};
 
@@ -43,10 +44,19 @@ pub(super) enum Place {
     /// One site, by the key its settings are kept under, with all it can be set to.
     Site(String),
     Kept(Kept),
+    /// The search engines added by hand.
+    Engines,
+    /// The sites searched in from the address field.
+    Quick,
+    /// What every site keeps on this PC.
+    Data,
     /// The other browsers' extensions, to add from.
     Offers,
     /// One extension, by the engine's id for it.
     Extension(String),
+    /// One profile, by its id, and the extensions it has.
+    Profile(String),
+    ProfileExtensions(String),
 }
 
 impl Default for Place {
@@ -60,36 +70,49 @@ const ONE_SITE: &str = "site";
 /// Chrome's page of one site: `siteDetails?site=https://example.com`.
 const CHROME_SITE: &str = "sitedetails";
 const OFFERS: &str = "browsers";
+const ENGINES: &str = "engines";
+const QUICK: &str = "websites";
+const DATA: &str = "data";
+const PASSWORDS: &str = "list";
+/// The profile that was always there, whose id is no word.
+const FIRST_PROFILE: &str = "first";
+const OWN_EXTENSIONS: &str = "extensions";
 
 impl Place {
-    /// The section it is part of, lit in the list on the left.
-    pub(super) fn pane(&self) -> Pane {
-        match self {
-            Self::Pane(pane) => *pane,
-            Self::Sites | Self::Site(_) => Pane::Websites,
-            Self::Topic(Topic::Trackers) => Pane::Privacy,
-            Self::Topic(_) => Pane::Websites,
-            Self::Kept(_) => Pane::AutoFill,
-            Self::Offers | Self::Extension(_) => Pane::Extensions,
+    /// Where a section starts: one that is all lists starts in one of them.
+    pub(super) fn of(pane: Pane) -> Self {
+        match pane {
+            Pane::Websites => Self::Topic(Topic::Reader),
+            other => Self::Pane(other),
         }
     }
 
-    /// Where the way up goes; none from a section.
+    /// The section it is part of, lit in the row on top.
+    pub(super) fn pane(&self) -> Pane {
+        match self {
+            Self::Pane(pane) => *pane,
+            Self::Sites | Self::Site(_) | Self::Topic(_) => Pane::Websites,
+            Self::Kept(Kept::Passwords) => Pane::Passwords,
+            Self::Kept(_) => Pane::AutoFill,
+            Self::Engines | Self::Quick => Pane::Search,
+            Self::Data => Pane::Privacy,
+            Self::Offers | Self::Extension(_) => Pane::Extensions,
+            Self::Profile(_) | Self::ProfileExtensions(_) => Pane::Profiles,
+        }
+    }
+
+    /// Where the way up goes; none from a section, nor from what is listed beside its page.
     pub(super) fn up(&self) -> Option<Self> {
         match self {
-            Self::Pane(_) => None,
             Self::Site(_) => Some(Self::Sites),
-            other => Some(Self::Pane(other.pane())),
+            Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers => Some(Self::of(self.pane())),
+            _ => None,
         }
     }
 
     /// How far inside its section it is.
     fn depth(&self) -> u8 {
-        match self {
-            Self::Pane(_) => 0,
-            Self::Site(_) => 2,
-            _ => 1,
-        }
+        u8::from(self.up().is_some())
     }
 
     pub(super) fn address(&self) -> String {
@@ -99,9 +122,16 @@ impl Place {
             Self::Sites => format!("{SETTINGS_URL}/{pane}/{ALL_SITES}"),
             Self::Topic(topic) => format!("{SETTINGS_URL}/{}/{}", Pane::Websites.slug(), topic.slug()),
             Self::Site(site) => format!("{SETTINGS_URL}/{pane}/{ONE_SITE}/{site}"),
+            Self::Kept(Kept::Passwords) => format!("{SETTINGS_URL}/{pane}/{PASSWORDS}"),
             Self::Kept(kept) => format!("{SETTINGS_URL}/{pane}/{}", kept.slug()),
+            Self::Engines => format!("{SETTINGS_URL}/{pane}/{ENGINES}"),
+            Self::Quick => format!("{SETTINGS_URL}/{pane}/{QUICK}"),
+            Self::Data => format!("{SETTINGS_URL}/{pane}/{DATA}"),
             Self::Offers => format!("{SETTINGS_URL}/{pane}/{OFFERS}"),
             Self::Extension(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
+            Self::Profile(id) if id == profiles::FIRST => format!("{SETTINGS_URL}/{pane}/{FIRST_PROFILE}"),
+            Self::Profile(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
+            Self::ProfileExtensions(id) => format!("{}/{OWN_EXTENSIONS}", Self::Profile(id.clone()).address()),
         }
     }
 
@@ -113,19 +143,25 @@ impl Place {
         let first = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
         let after = rest.get(first.len()..).unwrap_or_default();
         let inside = match (pane, first.as_str()) {
-            // `chrome://settings/passwords` is a page of its own there.
-            (Pane::AutoFill, "") if section.eq_ignore_ascii_case(Kept::Passwords.slug()) => Some(Self::Kept(Kept::Passwords)),
             (_, "") => None,
             (Pane::Websites, ALL_SITES) => Some(Self::Sites),
             (Pane::Websites, ONE_SITE) => typed_site(after.trim_start_matches('/')).map(Self::Site),
             (Pane::Websites, CHROME_SITE) => after.split_once("site=").and_then(|(_, url)| site_key(url.split('&').next()?)).map(Self::Site),
             (Pane::Websites, slug) => Topic::from_slug(slug).map(Self::Topic),
             (Pane::AutoFill, slug) => Kept::ALL.into_iter().find(|kept| kept.slug() == slug).map(Self::Kept),
+            (Pane::Passwords, PASSWORDS) => Some(Self::Kept(Kept::Passwords)),
+            (Pane::Search, ENGINES) => Some(Self::Engines),
+            (Pane::Search, QUICK) => Some(Self::Quick),
+            (Pane::Privacy, DATA) => Some(Self::Data),
+            (Pane::Profiles, id) if id == FIRST_PROFILE || profiles::is_id(id) => {
+                let id = if id == FIRST_PROFILE { profiles::FIRST } else { id }.to_string();
+                Some(if after.trim_matches('/') == OWN_EXTENSIONS { Self::ProfileExtensions(id) } else { Self::Profile(id) })
+            }
             (Pane::Extensions, OFFERS) => Some(Self::Offers),
             (Pane::Extensions, id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_lowercase()) => Some(Self::Extension(id.to_string())),
             _ => None,
         };
-        Some(inside.unwrap_or(Self::Pane(pane)))
+        Some(inside.unwrap_or(Self::of(pane)))
     }
 }
 
@@ -208,8 +244,9 @@ mod tests {
     use shell_core::sonari::{OwnPage, internal_address, own_page};
 
     fn every_place() -> Vec<Place> {
-        let mut places: Vec<Place> = Pane::ALL.into_iter().map(Place::Pane).collect();
-        places.push(Place::Sites);
+        let mut places: Vec<Place> = Pane::ALL.into_iter().map(Place::of).collect();
+        places.extend([Place::Sites, Place::Engines, Place::Quick, Place::Data]);
+        places.extend([profiles::FIRST, "p1", "p23"].into_iter().flat_map(|id| [Place::Profile(id.into()), Place::ProfileExtensions(id.into())]));
         places.extend(Topic::ALL.map(Place::Topic));
         places.extend(["example.com", "localhost:8080", "news.example.com"].map(|site| Place::Site(site.into())));
         places.extend(Kept::ALL.map(Place::Kept));
@@ -237,11 +274,17 @@ mod tests {
         for (address, place) in [
             ("chrome://settings/content/all", Place::Sites),
             ("chrome://settings/content/popups", Place::Topic(Topic::PopUps)),
-            ("chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com", Place::Pane(Pane::Websites)),
+            ("chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com", Place::of(Pane::Websites)),
             ("chrome://settings/content/siteDetails?site=https://www.example.com/", Place::Site("example.com".into())),
-            ("chrome://settings/passwords", Place::Kept(Kept::Passwords)),
-            ("chrome://settings/content/nothing-like-it", Place::Pane(Pane::Websites)),
-            ("chrome://settings/content/site/", Place::Pane(Pane::Websites)),
+            ("chrome://settings/passwords", Place::Pane(Pane::Passwords)),
+            ("chrome://settings/autofill/passwords", Place::Kept(Kept::Passwords)),
+            ("chrome://settings/content/nothing-like-it", Place::of(Pane::Websites)),
+            ("chrome://settings/content/site/", Place::of(Pane::Websites)),
+            // Where they were before the settings were as Safari's.
+            ("chrome://settings/languages", Place::Pane(Pane::Appearance)),
+            ("chrome://settings/downloads", Place::Pane(Pane::General)),
+            ("chrome://settings/updates", Place::Pane(Pane::About)),
+            ("chrome://settings/profiles/../x", Place::Pane(Pane::Profiles)),
             ("chrome://settings/privacy", Place::Pane(Pane::Privacy)),
         ] {
             let own = internal_address(address).unwrap();
@@ -264,7 +307,7 @@ mod tests {
                 steps += 1;
                 assert!(steps < 4, "{place:?} never gets to the top");
             }
-            assert!(matches!(now, Place::Pane(_)));
+            assert_eq!(now.pane(), place.pane(), "{place:?} leaves its section");
         }
     }
 
@@ -278,13 +321,13 @@ mod tests {
         let mut steps = Steps::default();
         steps.on_tab(Some(1));
         assert!(!steps.can(1, false) && !steps.can(1, true));
-        steps.leave(step(Place::Pane(Pane::Websites), 120.0));
+        steps.leave(step(Place::of(Pane::Websites), 120.0));
         steps.leave(step(Place::Sites, 900.0));
         assert!(steps.can(1, false) && !steps.can(1, true) && !steps.can(2, false));
         let all = steps.step(step(site.clone(), 0.0), false, |_| true).unwrap();
         assert_eq!(all, step(Place::Sites, 900.0));
-        assert!(steps.is_out_of(&Place::Sites) && steps.is_out_of(&site));
-        assert!(!steps.is_out_of(&Place::Pane(Pane::Websites)) && !steps.is_out_of(&Place::Offers));
+        assert!(steps.is_out_of(&site));
+        assert!(!steps.is_out_of(&Place::Sites) && !steps.is_out_of(&Place::Offers));
         assert_eq!(steps.step(all, true, |_| true), Some(step(site.clone(), 0.0)));
         // A new choice drops what was ahead.
         let all = steps.step(step(site, 0.0), false, |_| true).unwrap();

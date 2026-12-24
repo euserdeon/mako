@@ -362,7 +362,8 @@ fn field_of(m: &Value) -> Field {
 impl super::SonariApp {
     /// Settings for the engine: its own AutoFill stays off while Sonari draws it.
     pub(super) fn engine_settings(&self) -> SonariSettings {
-        engine_settings(&self.prefs.settings, self.forms.own(), self.appearance.interface)
+        // The settings have no page to fill: what the engine is told is what those that have say.
+        engine_settings(&self.prefs.settings, self.forms.own() || self.is_settings(), self.appearance.interface)
     }
 
     /// A message from a page's script (`sonari: "af"`), from page `tab` at `source`.
@@ -372,6 +373,9 @@ impl super::SonariApp {
         };
         if m.get("sonari").and_then(Value::as_str) == Some("sel") {
             return self.select_asked(window, tab, &m);
+        }
+        if m.get("sonari").and_then(Value::as_str) == Some("quick") {
+            return self.learn_quick(window, source, m.get("address").and_then(Value::as_str).unwrap_or_default());
         }
         if m.get("sonari").and_then(Value::as_str) != Some("af") {
             return;

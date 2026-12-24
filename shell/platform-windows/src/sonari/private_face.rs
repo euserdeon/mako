@@ -4,6 +4,8 @@
 //!
 //! Its own units: the disc is 100 in radius, its middle at 0, 0.
 
+use std::cell::OnceCell;
+
 use mako_ui::canvas::Canvas;
 use mako_ui::color::straight_to_premul;
 use mako_ui::geom::RectF;
@@ -30,6 +32,7 @@ const TRAVEL: f32 = 7.0;
 const RIM: f32 = 3.7;
 const BRIDGE: f32 = 3.4;
 const SMILE: f32 = 3.7;
+const LID: f32 = 3.0;
 const BRIM: f32 = 5.4;
 const RIBBON: f32 = 1.7;
 
@@ -47,6 +50,8 @@ const CROWN: Line<8> = ((-41.0, -33.0), [
 const RIBBON_LINE: Line<1> = ((-41.0, -41.0), [[(-14.0, -36.5), (14.0, -36.5), (41.0, -41.0)]]);
 const BRIM_LINE: Line<1> = ((-70.0, -19.0), [[(-46.0, -7.0), (46.0, -7.0), (70.0, -19.0)]]);
 const BRIDGE_LINE: Line<1> = ((-9.0, 17.0), [[(-5.0, 12.5), (5.0, 12.5), (9.0, 17.0)]]);
+/// A closed eye, around the middle of its lens.
+const LID_LINE: Line<1> = ((-10.0, -1.5), [[(-6.0, 6.5), (6.0, 6.5), (10.0, -1.5)]]);
 /// Its right corner goes up.
 const SMILE_LINE: Line<1> = ((-21.0, 60.0), [[(-6.0, 70.0), (17.0, 69.0), (29.0, 53.0)]]);
 
@@ -139,12 +144,13 @@ pub(super) fn side(unit: f32) -> usize {
     (BOX * 2.0 * unit).ceil() as usize
 }
 
-/// How it stands: where it looks (1 is as far as its eyes go), and how much lower its hat is than
-/// at rest.
+/// How it stands: where it looks (1 is as far as its eyes go), how much lower its hat is than at
+/// rest, and whether its eyes are closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Pose {
     pub gaze: Point,
     pub hat: f32,
+    pub asleep: bool,
 }
 
 /// The face, painted for one size.
@@ -153,6 +159,8 @@ pub(super) struct Face {
     /// The disc, the glasses and the smile; the hat.
     still: IconBitmap,
     hat: IconBitmap,
+    /// The eyes when they are closed, painted once they are.
+    lids: OnceCell<IconBitmap>,
 }
 
 impl Face {
@@ -184,14 +192,27 @@ impl Face {
             };
             vec![(cover(top.min(brim.away(p) - BRIM)), glyph(p.1))]
         });
-        Self { unit, still, hat }
+        Self { unit, still, hat, lids: OnceCell::new() }
+    }
+
+    fn lids(&self) -> &IconBitmap {
+        self.lids.get_or_init(|| {
+            let lid = Drawn::new(&LID_LINE);
+            painted(self.unit, |p| {
+                let away = lid.away((p.0.abs() - LENS.0, p.1 - EYES.1)) - LID;
+                vec![((0.5 - away * self.unit).clamp(0.0, 1.0), glyph(p.1))]
+            })
+        })
     }
 
     /// Draws it with the corner of its box at `at`, a whole pixel.
     pub(super) fn draw(&self, canvas: &mut Canvas<'_>, at: Point, pose: &Pose) {
         let place = |dy: f32| RectF::new(at.0, at.1 + dy, self.still.width as f32, self.still.height as f32);
         canvas.blit_bitmap(&self.still, place(0.0), 1.0);
-        for side in [-1.0, 1.0] {
+        if pose.asleep {
+            canvas.blit_bitmap(self.lids(), place(0.0), 1.0);
+        }
+        for side in [-1.0, 1.0].into_iter().filter(|_| !pose.asleep) {
             let (x, y) = (EYES.0 + LENS.0 * side + pose.gaze.0 * TRAVEL, EYES.1 + pose.gaze.1 * TRAVEL);
             let middle = (at.0 + (x + BOX) * self.unit, at.1 + (y + BOX) * self.unit);
             canvas.fill_circle(middle.0, middle.1, PUPIL * self.unit, 0xFF00_0000 | glyph(y));
@@ -247,6 +268,18 @@ mod tests {
     }
 
     #[test]
+    fn asleep_its_eyes_are_lines_and_look_at_nothing() {
+        for unit in [0.5, 1.0, 2.0] {
+            let px = drawn(unit, &Pose { asleep: true, ..Pose::default() });
+            assert!(px == drawn(unit, &Pose { asleep: true, gaze: (-1.0, 0.0), hat: 0.0 }), "they do not follow");
+            for side in [-LENS.0, LENS.0] {
+                assert!(light(&px, unit, (side, EYES.1 + 4.5)) > 180, "the lid at {unit}");
+                assert!(light(&px, unit, (side, EYES.1 - 6.0)) < 0x90, "nothing over it at {unit}");
+            }
+        }
+    }
+
+    #[test]
     fn its_smile_is_higher_on_one_side() {
         let smile = points(SMILE_LINE.0, &SMILE_LINE.1);
         assert!(smile[0].1 - smile[smile.len() - 1].1 >= 6.0);
@@ -255,9 +288,9 @@ mod tests {
     #[test]
     fn its_eyes_go_where_it_looks_and_stay_behind_their_glasses() {
         let unit = 2.0;
-        let still = drawn(unit, &Pose { gaze: (0.0, 0.0), hat: 0.0 });
+        let still = drawn(unit, &Pose::default());
         for gaze in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7)] {
-            let px = drawn(unit, &Pose { gaze, hat: 0.0 });
+            let px = drawn(unit, &Pose { gaze, ..Pose::default() });
             for x in [-LENS.0, LENS.0] {
                 assert!(light(&px, unit, (x + gaze.0 * TRAVEL, EYES.1 + gaze.1 * TRAVEL)) > 200);
                 assert!(light(&px, unit, (x - gaze.0 * TRAVEL, EYES.1 - gaze.1 * TRAVEL)) < 0x90);

@@ -22,8 +22,10 @@ use super::desk::{self, Desk};
 use super::download_work::FileNews;
 use super::group_side::SideLanding;
 use super::moving::{Kept, Moving};
+use super::prefs_places::Place;
+use super::prefs_window::{opening_place, settings_asked};
 use super::update::{self, Launch, Updater};
-use super::{PRIVATE_ARG, SonariApp, left, open_window, rebuild_window, tab_groups, web};
+use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, tab_groups, web};
 use crate::app_window::hosted::{Hosted, run_hosted};
 use crate::dcomp::DCompContext;
 use crate::dpi::all_monitors_metrics;
@@ -40,6 +42,20 @@ const STEP: f32 = 28.0;
 /// toolbar, a little in.
 const GRIP: (f32, f32) = (180.0, 22.0);
 
+/// What two windows have to be alike in for a tab to go from one to the other with its page: private
+/// or not, and of the same profile. The private ones are of none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Kin {
+    pub(super) private: bool,
+    pub(super) profile: String,
+}
+
+impl Kin {
+    pub(super) fn new(private: bool, profile: &str) -> Self {
+        Self { private, profile: if private { String::new() } else { profile.to_string() } }
+    }
+}
+
 /// A window to open.
 #[derive(Default)]
 pub(super) struct Opening {
@@ -48,12 +64,18 @@ pub(super) struct Opening {
     pub(super) urls: Vec<String>,
     /// Tabs of another window to show, as they are.
     pub(super) tabs: Vec<Moving>,
+    /// What a page of another window opens, and the address of that page.
+    pub(super) popup: Option<Box<(super::web::Popup, String)>>,
     /// Where, when it matters.
     pub(super) place: Option<ScreenRect>,
     /// Asked for by starting Sonari, not from one of its windows.
     pub(super) launched: bool,
     /// A window that was open before, to open as it was.
-    pub(super) again: Option<LeftWindow>,
+    pub(super) again: Option<Box<LeftWindow>>,
+    /// The profile whose pages it shows.
+    pub(super) profile: String,
+    /// It is the window of the settings, at this place in them.
+    pub(super) settings: Option<Place>,
 }
 
 impl Opening {
@@ -78,28 +100,59 @@ impl Opening {
 pub(super) enum Order {
     Open(Opening),
     /// `tabs` go to `window`, from its `at`th place on.
-    Join { tabs: Vec<Moving>, window: HWND, private: bool, at: usize },
+    Join { tabs: Vec<Moving>, window: HWND, kin: Kin, at: usize },
     /// Tab `tab` of the window `from`, dragged by Windows' own drag, was let go in `window`: among
     /// its tabs, or on its sidebar.
     Fetch { from: HWND, tab: u64, window: HWND, at: usize, side: Option<SideLanding> },
     /// Every other window like `window` gives it its tabs.
     Merge { window: HWND },
     /// The settings changed in `from`: the others follow.
-    Follow { from: HWND, settings: Box<SonariSettings>, pinned: Vec<String> },
+    Follow { from: HWND, settings: Box<SonariSettings>, pins: Pins },
     /// What `from` has to say of the files in its list.
-    Files { from: HWND, private: bool, news: Vec<FileNews> },
+    Files { from: HWND, kin: Kin, news: Vec<FileNews> },
     /// Files still coming to a window that closed.
-    Keep { kept: Vec<Kept>, private: bool },
-    /// The history from `since` on was cleared, or all of it: what closed since then goes too.
-    Forget { since: Option<i64> },
+    Keep { kept: Vec<Kept>, kin: Kin },
+    /// The history of `profile` from `since` on was cleared, or all of it: what closed since then goes
+    /// too.
+    Forget { from: HWND, profile: String, since: Option<i64> },
+    /// The settings at a place in them, or where they were, on the display `near` is on: about what
+    /// `profile` has, or the last window used.
+    Settings { place: Option<Place>, near: Option<ScreenRect>, profile: Option<String> },
+    /// What the window of the settings has one that browses do.
+    Elsewhere(Errand),
+    /// The extensions changed: every window reads them again.
+    Extensions,
+    /// What this site kept in `profile` is gone: its pages start again without it.
+    Emptied { profile: String, site: String },
+    /// This profile was deleted: its windows close and what was its own goes.
+    Gone(String),
+    /// The files of the profiles that are no more go.
+    Sweep,
+    /// Something came to the library in `from`: the others take it in.
+    Library { from: HWND },
     /// Sonari starts again with these windows, as the new version when one is ready.
     Restart,
 }
 
-#[derive(Clone, Copy)]
+/// The pinned tabs of the first profile, and those of the others.
+pub(super) type Pins = (Vec<String>, std::collections::BTreeMap<String, Vec<String>>);
+
+/// Something about pages, asked for where there are none.
+pub(super) enum Errand {
+    /// Shows this address in a tab.
+    Page(String),
+    /// What a key asks for.
+    Run(Command),
+    /// Shows this Tab Group.
+    Group(shell_core::sonari::groups::GroupId),
+    PrivacyReport,
+    Welcome,
+}
+
+#[derive(Clone)]
 struct Peer {
     hwnd: HWND,
-    private: bool,
+    kin: Kin,
 }
 
 /// What the windows have together.
@@ -108,16 +161,28 @@ pub(super) struct Shared {
     /// What their pages share.
     pub(super) common: web::Common,
     orders: RefCell<VecDeque<Order>>,
+    /// Those for once the windows that are leaving left.
+    last: RefCell<Vec<Order>>,
     peers: RefCell<Vec<Peer>>,
     opened: Cell<u64>,
-    /// The Tab Groups, which are every window's.
-    pub(super) groups: tab_groups::Store,
+    /// The Tab Groups of each profile, which are every window's of it.
+    groups: RefCell<std::collections::BTreeMap<String, Rc<tab_groups::Store>>>,
     /// The windows that can be opened again.
     pub(super) left: left::Store,
     /// What the menus of every window see what is behind through, once one is started.
     menu_glass: RefCell<Option<MenuCapture>>,
+    /// The copies of the Reading List's articles.
+    pub(super) copies: super::offline::Copies,
     /// Newer versions of Sonari.
     pub(super) updates: Updater,
+    /// Where the window of the settings was left on the screen, and in the settings.
+    pub(super) settings_spot: Cell<Option<(i32, i32)>>,
+    pub(super) settings_place: RefCell<Place>,
+    /// The sites open in the windows that browse and the address of the page used last, told to the
+    /// settings while they are open; and what tells whether they changed.
+    pub(super) open_sites: RefCell<Vec<String>>,
+    pub(super) front_page: RefCell<Option<String>>,
+    pages: Cell<u64>,
 }
 
 impl Shared {
@@ -128,6 +193,11 @@ impl Shared {
 
     pub(super) fn order(&self, order: Order) {
         self.orders.borrow_mut().push_back(order);
+    }
+
+    /// `order` is carried out the next time no window is busy, after those that are leaving left.
+    fn order_last(&self, order: Order) {
+        self.last.borrow_mut().push(order);
     }
 
     /// The number of the first tab of the next window: no two windows have a tab of the same one.
@@ -156,31 +226,51 @@ impl Shared {
         self.peers.borrow().is_empty()
     }
 
-    /// Whether there is a window that is not private.
-    pub(super) fn has_normal(&self) -> bool {
-        self.peers.borrow().iter().any(|p| !p.private)
+    /// The Tab Groups of `profile`, read the first time.
+    pub(super) fn groups_of(&self, profile: &str) -> Rc<tab_groups::Store> {
+        let mut all = self.groups.borrow_mut();
+        let store = all.entry(profile.to_string()).or_insert_with(|| {
+            let store = tab_groups::Store::default();
+            store.load(profile_work::own_file(profile, tab_groups::FILE));
+            Rc::new(store)
+        });
+        Rc::clone(store)
+    }
+
+    fn all_groups(&self) -> Vec<Rc<tab_groups::Store>> {
+        self.groups.borrow().values().cloned().collect()
+    }
+
+    /// Whether there is a window like `kin`.
+    pub(super) fn has_any(&self, kin: &Kin) -> bool {
+        self.peers.borrow().iter().any(|p| p.kin == *kin)
     }
 
     /// Whether there is a private window.
     pub(super) fn has_private(&self) -> bool {
-        self.peers.borrow().iter().any(|p| p.private)
+        self.peers.borrow().iter().any(|p| p.kin.private)
     }
 
-    /// Whether there is another window like `hwnd`, private or not.
-    pub(super) fn has_others(&self, hwnd: HWND, private: bool) -> bool {
-        self.peers.borrow().iter().any(|p| p.hwnd != hwnd && p.private == private)
+    /// Whether there is another window like `hwnd`, which is as `kin`.
+    pub(super) fn has_others(&self, hwnd: HWND, kin: &Kin) -> bool {
+        self.peers.borrow().iter().any(|p| p.hwnd != hwnd && p.kin == *kin)
     }
 
-    /// Whether there is more than one window like the asking one, private or not.
-    pub(super) fn several(&self, private: bool) -> bool {
-        self.peers.borrow().iter().filter(|p| p.private == private).count() > 1
+    /// Whether there is more than one window like `kin`.
+    pub(super) fn several(&self, kin: &Kin) -> bool {
+        self.peers.borrow().iter().filter(|p| p.kin == *kin).count() > 1
+    }
+
+    /// Whether window `hwnd` is like `kin`.
+    pub(super) fn is_like(&self, hwnd: HWND, kin: &Kin) -> bool {
+        self.peers.borrow().iter().any(|p| p.hwnd == hwnd && p.kin == *kin)
     }
 
     /// The other window like `hwnd` that is under `at` of the screen, with nothing over it there.
-    pub(super) fn window_at(&self, at: (i32, i32), hwnd: HWND, private: bool) -> Option<HWND> {
+    pub(super) fn window_at(&self, at: (i32, i32), hwnd: HWND, kin: &Kin) -> Option<HWND> {
         // SAFETY: Reads which window is there.
         let top = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) };
-        self.peers.borrow().iter().find(|p| p.hwnd == top && p.hwnd != hwnd && p.private == private).map(|p| p.hwnd)
+        self.peers.borrow().iter().find(|p| p.hwnd == top && p.hwnd != hwnd && p.kin == *kin).map(|p| p.hwnd)
     }
 }
 
@@ -205,7 +295,6 @@ pub(super) fn carried() -> Option<Carried> {
 pub(super) struct Carried {
     pub(super) window: HWND,
     pub(super) tab: u64,
-    pub(super) private: bool,
 }
 
 /// Tells `window`, another of this Sonari's, that a tab is held at `at` of the screen, or no longer
@@ -245,11 +334,15 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     };
     let shared = Rc::new(Shared::of(version));
     shared.updates.tidy();
-    shared.groups.load(super::default_library_path().with_file_name(tab_groups::FILE));
-    shared.left.load(super::default_library_path().with_file_name(left::FILE), &kept_preferences());
+    let kept = kept_preferences();
+    shared.settings_spot.set(kept.settings_spot);
+    shared.left.load(super::default_library_path().with_file_name(left::FILE), &kept);
+    shared.left.keep_profiles(&kept.settings.profiles);
+    profile_work::sweep(&kept.settings.profiles);
+    let deleted = profile_work::sweep_engine(&kept.settings.profiles);
     let mut windows = Vec::new();
     for again in shared.left.started_again(launch.windows().windows) {
-        let opening = Opening { again: Some(again), ..Opening::default() };
+        let opening = Opening { again: Some(Box::new(again)), ..Opening::default() };
         windows.extend(open(&shared, opening, &windows));
         shared.count(&windows);
     }
@@ -258,6 +351,9 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         start(&shared, Opening::launch(args), &mut windows)?;
     }
     try_glass_ahead();
+    if let Some(window) = last_used(&windows) {
+        window.with(|_, app| deleted.into_iter().for_each(|name| app.web.delete_profile(name)));
+    }
     loop {
         run_hosted(&mut windows, |windows| between(&shared, windows));
         // Told to quit with windows still open.
@@ -311,10 +407,11 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
         other.with(|_, app| app.save_library());
     }
     let maximized = opening.again.as_ref().is_some_and(|again| again.window.maximized);
-    let taken: Vec<ScreenRect> = others.iter().filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
+    let taken: Vec<ScreenRect> = others.iter().filter(|w| !is_settings(w)).filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
     let (window, mut app) = open_window(shared, opening, &taken)?;
     // What is still coming is not read from the disk: each of the others knows of all of it.
-    let coming = others.iter().find_map(|w| w.with(|_, other| (other.private == app.private).then(|| other.coming_files())).flatten());
+    let kin = app.kin();
+    let coming = others.iter().find_map(|w| browses(w, &kin).then(|| w.with(|_, other| other.coming_files())).flatten());
     app.hear_files(&coming.unwrap_or_default());
     let window = Hosted::new(window, app);
     window.open();
@@ -330,12 +427,47 @@ fn kept_preferences() -> SonariPreferences {
     raw.ok().and_then(|raw| SonariPreferences::from_json(&raw)).unwrap_or_default()
 }
 
+/// The settings at `place`, or where they were, in front: there is one window of them, opened now when
+/// there is none, on the display `near` is on.
+fn show_settings(shared: &Rc<Shared>, place: Option<Place>, near: Option<ScreenRect>, profile: Option<String>, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    let profile = profile.or_else(|| last_used(windows)?.with(|_, app| app.profile.clone()));
+    if let Some(window) = the_settings(windows) {
+        window.with(|window, app| {
+            if let Some(profile) = &profile {
+                app.settings_of(profile);
+            }
+            app.open_settings_at(window, place);
+            app.paint(window);
+            window.focus_and_restore();
+        });
+        return Ok(());
+    }
+    let near = near.or_else(|| last_used(windows)?.with(|window, _| window.window_rect()));
+    let settings = place.unwrap_or_else(|| shared.settings_place.borrow().clone());
+    let rect = opening_place(shared.settings_spot.get(), near, crate::pointer_rest::pointer_at());
+    let window = open(shared, Opening { settings: Some(settings), place: Some(rect), profile: profile.unwrap_or_default(), ..Opening::default() }, windows)?;
+    windows.push(window);
+    shared.count(windows);
+    // It opens knowing what the others have open.
+    shared.pages.set(0);
+    Ok(())
+}
+
 /// Opens what is asked for, after the windows of the last session when Sonari opens with them.
-fn start(shared: &Rc<Shared>, opening: Opening, windows: &mut Vec<Window>) -> Result<(), PortError> {
+fn start(shared: &Rc<Shared>, mut opening: Opening, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    // The settings are no page of a window that browses.
+    let asked = opening.urls.iter().rev().find_map(|url| settings_asked(url));
+    if let Some(place) = asked {
+        opening.urls.retain(|url| settings_asked(url).is_none());
+        if opening.urls.is_empty() && opening.tabs.is_empty() {
+            return show_settings(shared, place, opening.place, None, windows);
+        }
+        shared.order(Order::Settings { place, near: None, profile: None });
+    }
     let first = opening.launched && !opening.private && last_used(windows).is_none();
     if first && kept_preferences().settings.opens_with == OpensWith::LastSession {
         for again in shared.left.take_session() {
-            let opening = Opening { again: Some(again), ..Opening::default() };
+            let opening = Opening { again: Some(Box::new(again)), ..Opening::default() };
             windows.push(open(shared, opening, windows)?);
             shared.count(windows);
         }
@@ -343,19 +475,52 @@ fn start(shared: &Rc<Shared>, opening: Opening, windows: &mut Vec<Window>) -> Re
             return Ok(());
         }
     }
-    if opening.is_links()
-        && let Some(window) = last_used(windows)
-    {
-        window.with(|window, app| {
-            app.show_links(window, &opening.urls);
-            app.paint(window);
-            window.focus_and_restore();
-        });
-        return Ok(());
+    if opening.is_links() {
+        // Those of sites that open in a profile of their own, there.
+        for (profile, urls) in apart(&mut opening.urls, &kept_preferences().settings) {
+            match last_used_of(windows, Some(&profile)) {
+                Some(window) => show_links(window, &urls),
+                None => {
+                    windows.push(open(shared, Opening { profile, urls, ..Opening::default() }, windows)?);
+                    shared.count(windows);
+                }
+            }
+        }
+        if opening.urls.is_empty() {
+            return Ok(());
+        }
+        if let Some(window) = last_used(windows) {
+            show_links(window, &opening.urls);
+            return Ok(());
+        }
     }
     windows.push(open(shared, opening, windows)?);
     shared.count(windows);
     Ok(())
+}
+
+/// Takes from `urls` those whose site opens in a profile of its own, each profile's together.
+fn apart(urls: &mut Vec<String>, set: &SonariSettings) -> Vec<(String, Vec<String>)> {
+    let mut own: Vec<(String, Vec<String>)> = Vec::new();
+    urls.retain(|url| {
+        let Some(profile) = set.profile_for(url) else {
+            return true;
+        };
+        match own.iter_mut().find(|(id, _)| id == profile) {
+            Some((_, urls)) => urls.push(url.clone()),
+            None => own.push((profile.to_string(), vec![url.clone()])),
+        }
+        false
+    });
+    own
+}
+
+fn show_links(window: &Window, urls: &[String]) {
+    window.with(|window, app| {
+        app.show_links(window, urls);
+        app.paint(window);
+        window.focus_and_restore();
+    });
 }
 
 /// With no window busy: does what they asked for, and lets go of those that are leaving.
@@ -370,12 +535,17 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
         };
         carry_out(shared, order, windows);
         shared.count(windows);
-        shared.groups.wake();
+        shared.all_groups().iter().for_each(|store| store.wake());
     }
-    tab_groups::sync(shared, windows);
+    for store in shared.all_groups() {
+        let of = |app: &SonariApp| !app.is_settings() && Rc::ptr_eq(&app.group_list, &store);
+        let mine: Vec<&Window> = windows.iter().filter(|w| !w.is_leaving() && w.with(|_, app| of(app)) == Some(true)).collect();
+        tab_groups::sync(&store, &mine);
+    }
+    tell_pages(shared, windows);
     if shared.left.is_due() {
-        let open = windows.iter().filter(|w| !w.is_leaving());
-        let open = open.filter_map(|w| w.with(|window, app| (!app.private).then(|| app.as_left(window))).flatten());
+        let open = windows.iter().filter(|w| browses_openly(w));
+        let open = open.filter_map(|w| w.with(|window, app| app.as_left(window)));
         shared.left.are_now(open.collect());
     }
     while let Some(n) = windows.iter().position(Hosted::is_leaving) {
@@ -383,12 +553,63 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
         finish(shared, window, windows);
         shared.count(windows);
     }
+    let last = shared.last.take();
+    for order in last {
+        carry_out(shared, order, windows);
+    }
+}
+
+/// The settings, while they are open, know the pages the other windows show.
+fn tell_pages(shared: &Shared, windows: &[Window]) {
+    use std::hash::{Hash, Hasher};
+    let Some(settings) = the_settings(windows) else {
+        return;
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let open = || windows.iter().filter(|w| browses_openly(w));
+    for window in open() {
+        window.with(|_, app| (app.active, app.pages_mark())).hash(&mut hasher);
+    }
+    let mark = hasher.finish().max(1);
+    if shared.pages.replace(mark) == mark {
+        return;
+    }
+    let mut sites: Vec<String> = open().filter_map(|w| w.with(|_, app| app.pages_open().0)).flatten().collect();
+    sites.sort_unstable();
+    sites.dedup();
+    let front = last_used(windows).and_then(|w| w.with(|_, app| app.pages_open().1)).flatten();
+    let before = (shared.open_sites.replace(sites), shared.front_page.replace(front));
+    if (&before.0, &before.1) != (&*shared.open_sites.borrow(), &*shared.front_page.borrow()) {
+        settings.with(|window, app| {
+            app.pages_changed();
+            app.paint(window);
+        });
+    }
+}
+
+/// Whether `window` is one with pages, like `kin`, that stays open.
+fn browses(window: &Window, kin: &Kin) -> bool {
+    !window.is_leaving() && window.with(|_, app| !app.is_settings() && app.kin() == *kin) == Some(true)
+}
+
+/// Whether it is one with pages, of any profile, and not private.
+fn browses_openly(window: &Window) -> bool {
+    !window.is_leaving() && window.with(|_, app| !app.is_settings() && !app.private) == Some(true)
+}
+
+fn is_settings(window: &Window) -> bool {
+    window.with(|_, app| app.is_settings()) == Some(true)
+}
+
+fn the_settings(windows: &[Window]) -> Option<&Window> {
+    windows.iter().find(|w| !w.is_leaving() && is_settings(w))
 }
 
 impl Shared {
+    /// The windows that browse are each other's peers; the one of the settings is no window of pages.
     fn count(&self, windows: &[Window]) {
-        let peers = windows.iter().filter(|w| !w.is_leaving());
-        *self.peers.borrow_mut() = peers.filter_map(|w| w.with(|_, app| Peer { hwnd: w.hwnd(), private: app.private })).collect();
+        let peers = windows.iter().filter(|w| !w.is_leaving() && !is_settings(w));
+        *self.peers.borrow_mut() = peers.filter_map(|w| w.with(|_, app| Peer { hwnd: w.hwnd(), kin: app.kin() })).collect();
         self.updates.rings(windows.iter().filter_map(|w| w.with(|window, _| window.wake_handle())).collect());
     }
 }
@@ -399,10 +620,16 @@ fn staying(windows: &[Window], hwnd: HWND) -> Option<&Window> {
 
 /// The window last used that is not private: of all of them, the one nearest the front.
 fn last_used(windows: &[Window]) -> Option<&Window> {
+    last_used_of(windows, None)
+}
+
+/// The same of those of `profile`.
+fn last_used_of<'a>(windows: &'a [Window], profile: Option<&str>) -> Option<&'a Window> {
     use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow};
     /// Windows may come and go meanwhile: never round and round.
     const MOST: usize = 10_000;
-    let open: Vec<&Window> = windows.iter().filter(|w| !w.is_leaving() && w.with(|_, app| app.private) == Some(false)).collect();
+    let of_it = |w: &Window| profile.is_none_or(|id| w.with(|_, app| app.profile == id) == Some(true));
+    let open: Vec<&Window> = windows.iter().filter(|w| browses_openly(w) && of_it(w)).collect();
     if open.len() < 2 {
         return open.first().copied();
     }
@@ -425,10 +652,10 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
     match order {
         // One that cannot be made leaves the others as they are.
         Order::Open(opening) => drop(start(shared, opening, windows)),
-        Order::Join { tabs, window, private, at } => match staying(windows, window) {
+        Order::Join { tabs, window, kin, at } => match staying(windows, window) {
             Some(window) => join(window, tabs, at),
             // It closed meanwhile: they get one of their own.
-            None => shared.order(Order::Open(Opening { private, tabs, ..Opening::default() })),
+            None => shared.order(Order::Open(Opening { private: kin.private, profile: kin.profile, tabs, ..Opening::default() })),
         },
         Order::Fetch { from, tab, window, at, side } => {
             if let (Some(from), Some(window)) = (staying(windows, from), staying(windows, window)) {
@@ -451,8 +678,8 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
             let Some(window) = staying(windows, into) else {
                 return;
             };
-            let private = window.with(|_, app| app.private);
-            for other in windows.iter().filter(|w| w.hwnd() != into && !w.is_leaving() && w.with(|_, app| app.private) == private) {
+            let kin = window.with(|_, app| app.kin()).unwrap_or_default();
+            for other in windows.iter().filter(|w| w.hwnd() != into && browses(w, &kin)) {
                 let tabs = other.with(|window, app| app.lift_own(window));
                 // After its own there, with the tab in front of them staying so.
                 window.with(|window, app| {
@@ -462,23 +689,21 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
             }
             window.with(|window, app| app.paint(window));
         }
-        Order::Follow { from, settings, pinned } => {
+        Order::Follow { from, settings, pins } => {
             for other in windows.iter().filter(|w| w.hwnd() != from && !w.is_leaving()) {
-                other.with(|window, app| app.follow(window, &settings, &pinned));
+                other.with(|window, app| app.follow(window, &settings, &pins));
             }
         }
-        Order::Files { from, private, news } => {
-            for other in windows.iter().filter(|w| w.hwnd() != from && !w.is_leaving()) {
+        Order::Files { from, kin, news } => {
+            for other in windows.iter().filter(|w| w.hwnd() != from && browses(w, &kin)) {
                 other.with(|window, app| {
-                    if app.private == private {
-                        app.hear_files(&news);
-                        app.paint(window);
-                    }
+                    app.hear_files(&news);
+                    app.paint(window);
                 });
             }
         }
-        Order::Keep { kept, private } => {
-            let next = windows.iter().find(|w| !w.is_leaving() && w.with(|_, app| app.private) == Some(private));
+        Order::Keep { kept, kin } => {
+            let next = windows.iter().find(|w| browses(w, &kin));
             match next {
                 Some(window) => {
                     window.with(|_, app| app.keep(kept));
@@ -488,16 +713,68 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
                 None => drop(kept),
             }
         }
-        Order::Forget { since } => {
-            for window in windows.iter().filter(|w| w.with(|_, app| app.private) == Some(false)) {
-                window.with(|_, app| app.tabs.forget_closed_since(since));
+        Order::Forget { from, profile, since } => {
+            let kin = Kin::new(false, &profile);
+            for window in windows.iter().filter(|w| w.with(|_, app| app.kin()).as_ref() == Some(&kin)) {
+                window.with(|window, app| {
+                    app.tabs.forget_closed_since(since);
+                    if window.hwnd() != from {
+                        app.hear_forgotten(since);
+                        app.paint(window);
+                    }
+                });
             }
-            shared.left.forget(since);
+            shared.left.forget(&profile, since);
+        }
+        // One that cannot be made leaves the others as they are.
+        Order::Settings { place, near, profile } => drop(show_settings(shared, place, near, profile, windows)),
+        Order::Elsewhere(errand) => run_errand(shared, errand, windows),
+        Order::Extensions => {
+            for window in windows.iter().filter(|w| !w.is_leaving()) {
+                window.with(|_, app| app.web.extensions(web::ExtensionOp::List));
+            }
+        }
+        Order::Emptied { profile, site } => {
+            let kin = Kin::new(false, &profile);
+            for window in windows.iter().filter(|w| browses(w, &kin)) {
+                window.with(|_, app| app.reload_site(&site));
+            }
+        }
+        Order::Gone(profile) => {
+            let kin = Kin::new(false, &profile);
+            for window in windows.iter().filter(|w| browses(w, &kin)) {
+                window.with(|window, app| {
+                    app.leaves_anyway = true;
+                    app.leave(window);
+                });
+            }
+            // The settings are about one that is still there.
+            if let Some(settings) = the_settings(windows) {
+                settings.with(|window, app| {
+                    let shown = app.profile.clone();
+                    app.turn_to_profile(&shown);
+                    app.paint(window);
+                });
+            }
+            shared.groups.borrow_mut().remove(&profile);
+            shared.left.keep_profiles(&kept_preferences().settings.profiles);
+            // Its files go once its windows, which write them last, are gone.
+            shared.order_last(Order::Sweep);
+        }
+        Order::Sweep => profile_work::sweep(&kept_preferences().settings.profiles),
+        Order::Library { from } => {
+            for other in windows.iter().filter(|w| w.hwnd() != from && !w.is_leaving()) {
+                other.with(|window, app| {
+                    app.sync_library();
+                    app.forms.refresh();
+                    app.paint(window);
+                });
+            }
         }
         Order::Restart => {
             // The one last used opens last, in front of the others.
             let front = last_used(windows).map(Hosted::hwnd);
-            let normal = windows.iter().filter(|w| !w.is_leaving() && w.with(|_, app| app.private) == Some(false));
+            let normal = windows.iter().filter(|w| browses_openly(w));
             let mut open: Vec<&Window> = normal.collect();
             open.sort_by_key(|w| Some(w.hwnd()) == front);
             let again = open.iter().filter_map(|w| w.with(|window, app| app.as_it_is(window))).collect();
@@ -511,6 +788,28 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
             }
         }
     }
+}
+
+/// Does `errand` in the window last used, or in a new one, which comes to the front.
+fn run_errand(shared: &Rc<Shared>, errand: Errand, windows: &mut Vec<Window>) {
+    let opened = last_used(windows).is_none();
+    if opened {
+        let urls = match &errand {
+            Errand::Page(url) => vec![url.clone()],
+            _ => Vec::new(),
+        };
+        if start(shared, Opening { urls, ..Opening::default() }, windows).is_err() {
+            return;
+        }
+    }
+    let Some(window) = last_used(windows) else {
+        return;
+    };
+    window.with(|window, app| {
+        app.run_errand(window, errand, opened);
+        app.paint(window);
+        window.focus_and_restore();
+    });
 }
 
 fn join(window: &Window, tabs: Vec<Moving>, at: usize) {
@@ -654,6 +953,26 @@ mod tests {
         assert!(!Opening { urls: link.urls, ..Opening::default() }.is_links(), "Open in New Window is one");
         assert_eq!(opening.urls, ["https://a.com/", "C:\\b.html"]);
         assert!(!Opening::launch(&[]).private);
+    }
+
+    #[test]
+    fn links_go_to_the_profile_their_site_opens_in() {
+        use shell_core::sonari::profiles::{FIRST, Symbol, Tint};
+        let mut set = SonariSettings::default();
+        let work = set.profiles.add("Trabalho", Symbol::Work, Tint::Pink, false).unwrap();
+        set.edit_site("https://loja.example/", |site| site.opens_in = Some(work.clone()));
+        set.edit_site("https://casa.example/", |site| site.opens_in = Some(FIRST.to_string()));
+        let all = || ["https://loja.example/a", "https://outro.example/", "https://casa.example/", "https://www.loja.example/b"].map(str::to_string).to_vec();
+        let mut urls = all();
+        let own = apart(&mut urls, &set);
+        assert_eq!(urls, ["https://outro.example/"]);
+        assert_eq!(own[0], (work.clone(), vec!["https://loja.example/a".to_string(), "https://www.loja.example/b".to_string()]));
+        assert_eq!(own[1], (FIRST.to_string(), vec!["https://casa.example/".to_string()]));
+        // With that profile gone, and no other left, they go where every link does.
+        assert!(set.remove_profile(&work) && !set.remove_profile(&work));
+        assert!(set.site("https://loja.example/").is_none());
+        let mut urls = all();
+        assert!(apart(&mut urls, &set).is_empty() && urls == all());
     }
 
     #[test]

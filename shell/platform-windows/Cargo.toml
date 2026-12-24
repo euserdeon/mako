@@ -23,6 +23,7 @@ space-core.workspace = true
 notes-core.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
+windows-future = "0.101"
 # Sonari's pages: the WebView2 runtime Windows keeps up to date. Its bindings are made with an
 # older `windows`, kept apart under another name; COM pointers cross between the two raw.
 webview2-com = "0.39"
@@ -57,6 +58,7 @@ windows = { version = "0.101", features = [
     "UI_Notifications",
     "UI_Notifications_Management",
     "UI_ViewManagement",
+    "Security_Credentials_UI",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -83,6 +85,7 @@ windows = { version = "0.101", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging",

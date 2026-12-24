@@ -131,6 +131,7 @@ pub(super) fn kind_label(t: &SonariStrings, kind: PermissionKind) -> &'static st
         PermissionKind::LocalFonts => t.site_fonts,
         PermissionKind::Midi => t.site_midi,
         PermissionKind::WindowManagement => t.site_window_management,
+        PermissionKind::Screen => t.site_screen,
     }
 }
 
@@ -147,6 +148,7 @@ fn kind_icon(kind: PermissionKind) -> WebIcon {
         PermissionKind::LocalFonts => WebIcon::Letters,
         PermissionKind::Midi => WebIcon::Keys,
         PermissionKind::WindowManagement => WebIcon::Windows,
+        PermissionKind::Screen => WebIcon::PictureInPicture,
     }
 }
 

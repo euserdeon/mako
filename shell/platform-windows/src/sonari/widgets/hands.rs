@@ -19,7 +19,6 @@ use super::weather::Search;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinCursor, WinModifiers, vk};
-use crate::sonari::controls::step_at;
 use crate::sonari::menus::Action;
 use crate::sonari::scene::field_style;
 use crate::sonari::{Damage, SonariApp, Surface};
@@ -96,6 +95,12 @@ fn pull_at(y: f32, page: RectF, s: f32) -> f32 {
     };
     let part = part.clamp(-1.0, 1.0);
     part * part.abs() * FASTEST * s
+}
+
+/// The step of `count` nearest `x` along `rail`.
+fn step_at(rail: RectF, x: f32, count: usize) -> usize {
+    let t = ((x - rail.x) / rail.width.max(1.0)).clamp(0.0, 1.0);
+    (t * count.saturating_sub(1) as f32).round() as usize
 }
 
 impl SonariApp {
@@ -1144,6 +1149,14 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Option<Sides> {
         sides_at(RECT, (x, y), (true, true), 1.0)
+    }
+
+    #[test]
+    fn a_slider_snaps_to_its_nearest_step() {
+        let r = RectF::new(46.0, 11.0, 144.0, 4.0);
+        assert_eq!(step_at(r, r.x - 50.0, 9), 0);
+        assert_eq!(step_at(r, r.right() + 50.0, 9), 8);
+        assert_eq!(step_at(r, r.x + r.width * 0.5, 9), 4);
     }
 
     #[test]

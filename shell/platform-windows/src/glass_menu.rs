@@ -1871,6 +1871,7 @@ fn build_menu_runtime(
                 }
                 AnchorPlacement::Left | AnchorPlacement::Right => (4.0 * scale).round() as i32,
                 AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
+                AnchorPlacement::Over => 0,
             };
             let (cx, cy, _) = compute_menu_origin(
                 anchor,

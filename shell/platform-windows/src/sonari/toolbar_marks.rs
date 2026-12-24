@@ -26,6 +26,7 @@ pub(super) enum Icon {
     Chevron,
     Back,
     Forward,
+    Home,
     Share,
     NewTab,
     Overview,
@@ -111,11 +112,12 @@ impl Pen {
 
 impl Icon {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 20] = [
+    pub(super) const ALL: [Self; 21] = [
         Self::Sidebar,
         Self::Chevron,
         Self::Back,
         Self::Forward,
+        Self::Home,
         Self::Share,
         Self::NewTab,
         Self::Overview,
@@ -139,6 +141,7 @@ impl Icon {
     fn edges(self) -> Option<Point> {
         match self {
             Self::Sidebar => Some((10.0, 26.0)),
+            Self::Home => Some((11.0, 26.0)),
             Self::Share => Some((11.0, 27.0)),
             Self::NewTab => Some((17.0, 19.0)),
             Self::Overview => Some((13.0, 27.0)),
@@ -171,6 +174,14 @@ impl Icon {
             Self::Chevron => pen.head(p, (17.57, 20.18), [(13.83, 16.48), (21.31, 16.48)], 0.74),
             Self::Back => pen.head(p, (14.78, 17.92), [(21.24, 11.70), (21.24, 24.14)], 0.84),
             Self::Forward => pen.head(p, (21.33, 17.92), [(14.87, 11.70), (14.87, 24.14)], 0.84),
+            Self::Home => {
+                // The walls start under the roof, which reaches out over them; the door is open below.
+                let walls = Frame { x: 11.70, y: 11.0, w: 12.60, h: 14.30, r: 2.0 };
+                let door = Frame { x: 16.05, y: 19.75, w: 3.90, h: 9.0, r: 1.1 };
+                pen.head(p, (18.0, 10.20), [(9.40, 17.60), (26.60, 17.60)], 0.74)
+                    .max(pen.stroke(walls.distance(p), 0.70) * pen.past(y - 15.9))
+                    .max(pen.stroke(door.distance(p), 0.62) * pen.past(25.3 - y))
+            }
             Self::Share => {
                 let tray = Frame { x: 11.70, y: 14.51, w: 13.20, h: 11.79, r: 2.60 };
                 let stem = 18.32;
@@ -416,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_marks_sit_in_the_middle_of_their_buttons() {
-        for mark in [Icon::Back, Icon::Forward, Icon::Share, Icon::NewTab, Icon::Overview, Icon::Downloads, Icon::Extensions, Icon::Book, Icon::Glasses, Icon::Clock, Icon::Closed] {
+        for mark in [Icon::Back, Icon::Forward, Icon::Home, Icon::Share, Icon::NewTab, Icon::Overview, Icon::Downloads, Icon::Extensions, Icon::Book, Icon::Glasses, Icon::Clock, Icon::Closed] {
             for s in [1.0, 1.5, 2.0] {
                 let [left, top, right, bottom] = reach(mark, s);
                 let (x, y) = ((left + right) * 0.5 - ROOM * 0.5, (top + bottom) * 0.5 - ROOM * 0.5);
@@ -433,7 +444,7 @@ mod tests {
                 let (side, mask) = (room(s), mask(mark, s));
                 let at = |x: usize, y: usize| mask[y * side + x];
                 let (x, y) = ((left * s).round() as usize, (bottom * s).round() as usize);
-                assert!((0..side).all(|n| at(x - 1, n) == 0 || matches!(mark, Icon::NewTab | Icon::Overview | Icon::Laptop)), "{mark:?} at {s}: nothing before its left edge");
+                assert!((0..side).all(|n| at(x - 1, n) == 0 || matches!(mark, Icon::NewTab | Icon::Overview | Icon::Laptop | Icon::Home)), "{mark:?} at {s}: nothing before its left edge");
                 assert!((0..side).any(|n| at(x, n) >= 250), "{mark:?} at {s}: its left edge is whole");
                 assert!(mark == Icon::Book || (0..side).any(|n| at(n, y - 1) >= 250), "{mark:?} at {s}: its bottom edge is whole");
             }

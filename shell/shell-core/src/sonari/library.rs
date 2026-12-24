@@ -104,7 +104,7 @@ pub fn is_remembered(url: &str) -> bool {
 }
 
 /// What two addresses of the same page share, whatever their trailing slash or fragment.
-pub(super) fn page_key(url: &str) -> String {
+pub fn page_key(url: &str) -> String {
     let url = url.split('#').next().unwrap_or(url);
     url.trim_end_matches('/').to_ascii_lowercase()
 }
@@ -126,6 +126,13 @@ pub struct Library {
     pub utc_offset: i64,
 }
 
+/// What of a library is put there by hand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shelf {
+    pub favorites: Vec<Bookmark>,
+    pub reading_list: Vec<ReadingItem>,
+}
+
 impl Library {
     pub fn from_json(raw: &str) -> Option<Self> {
         let mut library: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
@@ -135,6 +142,18 @@ impl Library {
 
     pub fn to_json(&self) -> Option<String> {
         serde_json::to_string(self).ok()
+    }
+
+    /// The Favorites and the Reading List change places with those on `shelf`: a profile that shows
+    /// another's keeps its own there meanwhile.
+    pub fn swap_shelf(&mut self, shelf: &mut Shelf) {
+        std::mem::swap(&mut self.favorites, &mut shelf.favorites);
+        std::mem::swap(&mut self.reading_list, &mut shelf.reading_list);
+    }
+
+    /// Those it has now.
+    pub fn shelf(&self) -> Shelf {
+        Shelf { favorites: self.favorites.clone(), reading_list: self.reading_list.clone() }
     }
 
     /// Becomes what another window last wrote (`disk`: its Favorites and Reading List, which

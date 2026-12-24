@@ -7,18 +7,18 @@ use shell_core::i18n::sonari_strings_in;
 use shell_core::sonari::settings::{Permission, PermissionKind};
 
 use super::dialog::{self, Answer, Ask, AskKind, Part, Sheet};
-use super::{SonariApp, Surface};
+use super::{Damage, SonariApp, Surface};
 use crate::app_window::MakoAppWindow;
 
 impl SonariApp {
     /// The question on screen: the first one of the tab in front.
     pub(super) fn front_sheet(&self) -> Option<usize> {
-        let front = self.tabs.active_id()?;
+        let front = self.tabs.active_id().filter(|_| !self.is_locked())?;
         // What Sonari itself asks is asked over its own pages too (the Settings, the Favorites).
         let web = self.surface() == Surface::Web;
         self.sheets
             .iter()
-            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Downloads { .. } | AskKind::Restart { .. })))
+            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. })))
     }
 
     pub(super) fn ask(&mut self, window: &mut MakoAppWindow, ask: Ask) {
@@ -59,7 +59,12 @@ impl SonariApp {
         } else if let AskKind::Group(what) = &sheet.ask.kind {
             self.group_answered(window, what, &answer);
         } else if let AskKind::Remove(what) = &sheet.ask.kind {
-            self.remove_answered(what, &answer);
+            self.remove_answered(window, what, &answer);
+        } else if let AskKind::Profile(new) = &sheet.ask.kind {
+            self.profile_answered(window, new, &answer);
+        } else if sheet.ask.kind == AskKind::Help {
+            // It was only to be read; the window had made room for it.
+            self.damage.mark(Damage::Full);
         } else if let AskKind::Password(login) = &sheet.ask.kind {
             self.password_answered(login, &answer);
         } else if matches!(sheet.ask.kind, AskKind::Downloads { .. }) {
@@ -130,7 +135,7 @@ impl SonariApp {
     pub(super) fn drop_sheets(&mut self, tab: u64) {
         let mut n = 0;
         while n < self.sheets.len() {
-            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Password(_)) {
+            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Password(_)) {
                 if let Some(sheet) = self.sheets.remove(n) {
                     self.web.answer(sheet.ask.request, Answer::Cancel);
                 }
@@ -159,7 +164,10 @@ impl SonariApp {
         };
         let sheet = &self.sheets[n];
         let words = dialog::words(strings, &sheet.ask);
-        let geom = dialog::geometry(&mut self.scene.text, &words, sheet, w as f32, h as f32, s);
+        let geom = match &sheet.ask.kind {
+            AskKind::Profile(new) => super::profile_sheet::geometry(&mut self.scene.text, &words, new, strings, (w as f32, h as f32), s),
+            _ => dialog::geometry(&mut self.scene.text, &words, sheet, w as f32, h as f32, s),
+        };
         // An app's own icon, for the question about opening it.
         let mut pending = false;
         let icon = match &sheet.ask.kind {
@@ -184,7 +192,11 @@ impl SonariApp {
         self.list_pixels.resize(w * h, 0);
         {
             let mut canvas = Canvas::new(&mut self.list_pixels, w, h);
-            dialog::draw(&mut canvas, &mut self.scene.text, &words, sheet, &geom, icon, pending, &palette, glass, s);
+            if matches!(sheet.ask.kind, AskKind::Profile(_)) {
+                self.scene.draw_new_profile(&mut canvas, &words, sheet, &geom, strings, &palette, s);
+            } else {
+                dialog::draw(&mut canvas, &mut self.scene.text, &words, sheet, &geom, icon, pending, &palette, glass, s);
+            }
         }
         let whole = RectF::new(0.0, 0.0, w as f32, h as f32);
         let on = super::glass::panel_glass(geom.panel, whole, dialog::panel_radius(sheet, s));
@@ -224,6 +236,11 @@ impl SonariApp {
                 sheet.focus = part;
                 sheet.pressed = None;
             }
+            // A pop-up opens as the button goes down.
+            Some(Part::Folder) => {
+                sheet.pressed = None;
+                self.use_sheet_part(n, Part::Folder, false);
+            }
             _ => {
                 sheet.pressed = part;
                 sheet.hover = part;
@@ -246,6 +263,12 @@ impl SonariApp {
             if part == Some(Part::Check) {
                 self.sheets[n].checked = !self.sheets[n].checked;
                 self.sheets[n].focus = Some(Part::Check);
+            }
+            return true;
+        }
+        if matches!(pressed, Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_)) {
+            if part == Some(pressed) {
+                self.use_sheet_part(n, pressed, false);
             }
             return true;
         }

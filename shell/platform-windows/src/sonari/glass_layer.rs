@@ -72,6 +72,8 @@ pub(super) enum Rank {
     Card,
     /// The popovers and the questions.
     Top,
+    /// The balloons of a profile's symbol and colour, which come out of a question too.
+    Picks,
     /// Signing in.
     Identity,
     /// What is dragged.

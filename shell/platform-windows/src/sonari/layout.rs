@@ -7,9 +7,9 @@
 //! tab in front a wide pill, every other drop (one tab, or a site's stack) a round drop.
 //! The sidebar, when open, takes a column on the left under the toolbar.
 
-use mako_chrome::{ChromeRect, TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
+use mako_chrome::TrafficLightsLayout;
 use shell_core::sonari::drops::{Drop, drop_of};
-use shell_core::sonari::settings::TabLayout;
+use shell_core::sonari::settings::{TabLayout, WindowButtons};
 use shell_ui::RectF;
 
 use super::glass::{EDGE, GAP, ITEM};
@@ -17,6 +17,7 @@ use super::tab_bar::Ask;
 use super::start_buttons::{Beside, StartButtons};
 use super::tab_compact;
 use super::transitions::Slide;
+use super::win_buttons;
 
 /// Sizes in DIPs.
 pub(super) const TOOLBAR_H: f32 = 52.0;
@@ -53,8 +54,11 @@ pub(super) enum Hit {
     TabGroups,
     /// "Add Tab Group", on the open sidebar.
     AddGroup,
+    /// The mark of the window's profile.
+    Profile,
     Back,
     Forward,
+    Home,
     PageMenu,
     Address,
     /// The speaker in the field: the page in front makes a sound, or was silenced.
@@ -104,7 +108,7 @@ pub(super) enum DropTarget {
 impl Hit {
     /// A button that answers a click with a menu rather than an action of its own.
     pub(super) fn opens_menu(self) -> bool {
-        matches!(self, Self::Share | Self::TabGroups | Self::AddGroup)
+        matches!(self, Self::Share | Self::TabGroups | Self::AddGroup | Self::Profile)
     }
 }
 
@@ -127,10 +131,16 @@ pub(super) struct LayoutInput<'a> {
     pub downloads: bool,
     /// The extensions' button shows (some are installed).
     pub extensions: bool,
+    /// The toolbar has the Home button.
+    pub home: bool,
     /// The toolbar has the Favorites button.
     pub favorites_button: bool,
     /// The shield shows before the address field.
     pub privacy_button: bool,
+    /// The window's profile is told, for there are several.
+    pub profile: bool,
+    /// Whose the window's own buttons are, and so at which end of the toolbar.
+    pub buttons: WindowButtons,
     /// How far open the sliding parts are while they move; None when they are where they go.
     pub slide: Option<Slide>,
     /// The tabs as drops (Drops only; empty otherwise).
@@ -162,6 +172,8 @@ pub(super) struct Layout {
     pub downloads: Option<RectF>,
     pub extensions: Option<RectF>,
     pub favorites_button: Option<RectF>,
+    /// The Home button, a capsule of its own after Back and Forward.
+    pub home: Option<RectF>,
     /// The Privacy Report's shield, a capsule of its own.
     pub privacy: Option<RectF>,
     pub new_tab: RectF,
@@ -218,13 +230,10 @@ impl Layout {
         let w = input.width.max(1) as f32;
         let h = input.height.max(1) as f32;
         let toolbar_h = (TOOLBAR_H * s).round();
-        let lights = TrafficLightsLayout::compute_centered_in_band(
-            ChromeRect::new(0.0, 0.0, w, toolbar_h),
-            TrafficLightSide::Left,
-            18.0,
-            s,
-            TrafficLightMetrics::default(),
-        );
+        let lights = win_buttons::place(input.buttons, w, toolbar_h, 18.0, s, false);
+        // Windows' take the toolbar's end; its start is then Sonari's own from the edge.
+        let theirs = win_buttons::are_windows(&lights);
+        let end = if theirs { lights.group_rect.x } else { w };
         let middle = |height: f32| ((toolbar_h - height) * 0.5).round();
         // Every glass capsule of the toolbar is one height, and every button in them one
         // width, as in Safari 26.
@@ -240,12 +249,14 @@ impl Layout {
         let left = (sidebar_w * open).round();
         let extras = [input.favorites_button, input.extensions, input.downloads];
         let count = (3 + extras.iter().filter(|&&on| on).count()) as f32;
-        let actions_group = snap(RectF::new(w - EDGE * s - item * count, top, item * count, capsule));
+        let actions_group = snap(RectF::new(end - EDGE * s - item * count, top, item * count, capsule));
         // The sidebar's button and the Tab Groups' arrow, or the group's name, which leaves the
         // others and the least of the field their room.
-        let start_x = lights.group_rect.right() + 14.0 * s;
-        let others = item * 2.0 + (GAP + EDGE * 2.0 + FIELD_LEAST_W) * s;
-        let start = StartButtons::place(beside, RectF::new(start_x, top, actions_group.x - others - start_x, capsule), sidebar_w, open, s);
+        let start_x = if theirs { EDGE * s } else { lights.group_rect.right() + 14.0 * s };
+        let mark = if input.profile { item + GAP * s } else { 0.0 };
+        let others = mark + item * 2.0 + (GAP + EDGE * 2.0 + FIELD_LEAST_W) * s;
+        let mut start = StartButtons::place(beside, RectF::new(start_x, top, actions_group.x - others - start_x, capsule), sidebar_w, open, s);
+        start.profile = input.profile.then(|| cell(start.right().max(left) + GAP * s));
         let sidebar_button = start.button;
         // Back and Forward share one capsule, and so do the buttons at the end.
         let nav_group = snap(RectF::new(start.right().max(left) + GAP * s, top, item * 2.0, capsule));
@@ -266,6 +277,10 @@ impl Layout {
 
         let room_left = nav_group.right() + EDGE * s;
         let room_right = actions_group.x - EDGE * s;
+        // A window too narrow for it and the field keeps the field.
+        let after = item + (GAP * s).round();
+        let home = (input.home && room_right - room_left - after >= FIELD_LEAST_W * s).then(|| cell(nav_group.right() + (GAP * s).round()));
+        let room_left = home.map_or(room_left, |home| home.right() + EDGE * s);
         // The shield stands right before the field, as in Safari; a window too narrow for both
         // keeps the field.
         let beside = item + (GAP * s).round();
@@ -280,7 +295,7 @@ impl Layout {
         let mut compact_row = None;
         let mut track = None;
         let address = match input.mode {
-            TabLayout::Separate | TabLayout::Drops => {
+            TabLayout::Separate | TabLayout::Vertical | TabLayout::Drops => {
                 let field_w = (room_right - room_left).min(FIELD_MOST_W * s).max(0.0);
                 let field_x = (w * 0.5 - field_w * 0.5)
                     .min(room_right - field_w)
@@ -410,6 +425,7 @@ impl Layout {
             downloads,
             extensions,
             favorites_button,
+            home,
             privacy,
             new_tab,
             overview,
@@ -522,6 +538,9 @@ impl Layout {
                 return Some(hit);
             }
         }
+        if self.home.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Home);
+        }
         if self.downloads.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Downloads);
         }
@@ -615,7 +634,7 @@ impl LayoutInput<'_> {
         let open = |b: bool| if b { 1.0 } else { 0.0 };
         Slide {
             sidebar: open(self.sidebar && !self.full_screen),
-            strip: open(self.mode != TabLayout::Compact && self.tabs >= 2),
+            strip: open(!matches!(self.mode, TabLayout::Compact | TabLayout::Vertical) && self.tabs >= 2),
             favorites: open(self.favorites.is_some()),
         }
     }
@@ -741,8 +760,42 @@ fn drops_on_island(input: &LayoutInput<'_>, strip: RectF, s: f32) -> Island {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vertical_has_no_row_of_tabs() {
+        let of = |mode| layout(1251, 1.0, mode, 5, 0);
+        let (row, side) = (of(TabLayout::Separate), of(TabLayout::Vertical));
+        assert!(row.tab_strip.is_some() && row.tabs.len() == 5);
+        assert!(side.tab_strip.is_none() && side.tabs.is_empty());
+        assert_eq!(side.page.y, side.toolbar.bottom(), "the page starts right under the toolbar");
+        assert_eq!(side.address, row.address);
+    }
+
+    #[test]
+    fn the_home_button_stands_between_the_arrows_and_the_field() {
+        for (width, scale) in [(1251, 1.0), (1900, 1.5), (2500, 2.0), (560, 1.0)] {
+            for mode in [TabLayout::Separate, TabLayout::Compact, TabLayout::Vertical] {
+                for (home, privacy_button) in [(false, false), (true, false), (true, true)] {
+                    let l = Layout::compute(LayoutInput { home, privacy_button, ..input_of(width, scale, mode, 3, 0) });
+                    let Some(button) = l.home else {
+                        assert!(!home || width == 560, "there is room for it at {width}");
+                        continue;
+                    };
+                    assert_eq!((button.y, button.height), (l.nav_group.y, l.nav_group.height));
+                    assert!(button.x >= l.nav_group.right() + 4.0 * scale);
+                    let next = l.privacy.unwrap_or(l.compact_row.unwrap_or(l.address));
+                    assert!(next.x >= button.right() + 4.0 * scale, "{mode:?} {width}: {next:?} after {button:?}");
+                    assert_eq!(l.hit_test(button.center_x(), button.center_y(), &[]), Some(Hit::Home));
+                }
+            }
+        }
+    }
+
     fn layout(width: u32, scale: f32, mode: TabLayout, tabs: usize, pinned: usize) -> Layout {
-        Layout::compute(LayoutInput {
+        Layout::compute(input_of(width, scale, mode, tabs, pinned))
+    }
+
+    fn input_of(width: u32, scale: f32, mode: TabLayout, tabs: usize, pinned: usize) -> LayoutInput<'static> {
+        LayoutInput {
             width,
             height: 800,
             scale,
@@ -756,10 +809,13 @@ mod tests {
             downloads: false,
             slide: None,
             extensions: false,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             drops: &[],
-        })
+        }
     }
 
     /// Drops for `urls` with the tab `active` in front.
@@ -788,8 +844,11 @@ mod tests {
             downloads: false,
             slide: None,
             extensions: false,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             drops: &drops,
         });
         (l, drops)
@@ -912,6 +971,32 @@ mod tests {
     }
 
     #[test]
+    fn windows_buttons_have_the_toolbars_end_to_themselves() {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            for mode in [TabLayout::Separate, TabLayout::Compact, TabLayout::Drops, TabLayout::Vertical] {
+                for (wide, sidebar) in [(1400.0f32, false), (1400.0, true), (800.0, false), (560.0, false)] {
+                    let of = |buttons| {
+                        Layout::compute(LayoutInput { buttons, sidebar, ..input_of((wide * scale) as u32, scale, mode, 3, 0) })
+                    };
+                    let (ours, theirs) = (of(WindowButtons::Marbles), of(WindowButtons::Windows));
+                    let what = format!("{mode:?} {wide} {sidebar} {scale}");
+                    assert!(theirs.actions_group.right() < theirs.lights.minimize.x, "{what}");
+                    assert_eq!(theirs.lights.close.right(), theirs.width, "{what}");
+                    assert!(theirs.sidebar_button.x >= 0.0 && theirs.nav_group.x <= ours.nav_group.x, "its start is free of them: {what}");
+                    // Nothing else changes place under the toolbar.
+                    assert_eq!((theirs.page, theirs.tab_strip), (ours.page, ours.tab_strip), "{what}");
+                    let field = if mode == TabLayout::Compact { theirs.tabs[2] } else { theirs.address };
+                    assert!(field.width > 60.0 * scale && field.right() <= theirs.actions_group.x, "{what}: {field:?}");
+                    // The room beside them still moves the window; they do not.
+                    let min = theirs.lights.minimize;
+                    assert!(!theirs.is_drag_area(min.center_x(), min.center_y()));
+                    assert!(theirs.is_drag_area(min.x - 3.0 * scale, min.center_y()), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_glass_capsule_is_one_height_on_one_line() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for downloads in [false, true] {
@@ -929,8 +1014,11 @@ mod tests {
                     downloads,
                     slide: None,
                     extensions: false,
+                    home: false,
                     favorites_button: false,
                     privacy_button: false,
+                    profile: false,
+                    buttons: Default::default(),
                     drops: &[],
                 });
                 let capsules = [l.sidebar_button, l.nav_group, l.address, l.actions_group];
@@ -1039,8 +1127,11 @@ mod tests {
                     downloads: false,
                     slide: Some(Slide { sidebar: 0.0, strip, favorites: 0.0 }),
                     extensions: false,
+                    home: false,
                     favorites_button: false,
                     privacy_button: false,
+                    profile: false,
+                    buttons: Default::default(),
                     drops: &[],
                 });
                 let bar = l.tab_strip.expect("there while it slides");
@@ -1072,8 +1163,11 @@ mod tests {
             downloads: true,
             slide: None,
             extensions: false,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             drops: &[],
         });
         assert_eq!(l.favorites.len(), 3);
@@ -1100,8 +1194,11 @@ mod tests {
                 downloads: true,
                 slide: None,
                 extensions: true,
+                home: false,
                 favorites_button: true,
                 privacy_button: false,
+                profile: false,
+                buttons: Default::default(),
                 drops: &[],
             });
             let more = l.favorites_more.expect("20 of them do not fit");
@@ -1163,8 +1260,11 @@ mod tests {
             downloads: false,
             slide: None,
             extensions: false,
+            home: false,
             favorites_button: false,
             privacy_button: false,
+            profile: false,
+            buttons: Default::default(),
             drops: &[],
         });
         assert!(!l.has_chrome() && l.sidebar.is_none());
@@ -1189,8 +1289,11 @@ mod tests {
                         full_screen: false,
                         downloads: false,
                         extensions: false,
+                        home: false,
                         favorites_button: true,
                         privacy_button,
+                        profile: false,
+                        buttons: Default::default(),
                         slide: None,
                         drops: &[],
                     })

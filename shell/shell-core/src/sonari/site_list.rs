@@ -12,8 +12,12 @@ use super::settings::{PermissionKind, SiteSettings, site_key};
 pub enum Topic {
     Zoom,
     Reader,
+    /// Its light pages are darkened.
+    Darken,
     AutoPlay,
     PopUps,
+    /// The profile its links open in.
+    Profile,
     /// It may load ads and trackers.
     Trackers,
     /// The apps it opens without asking.
@@ -22,24 +26,27 @@ pub enum Topic {
 }
 
 impl Topic {
-    pub const ALL: [Self; 17] = [
-        Self::Permission(PermissionKind::Location),
+    pub const ALL: [Self; 20] = [
+        Self::Reader,
+        Self::Trackers,
+        Self::AutoPlay,
+        Self::Zoom,
+        Self::Darken,
         Self::Permission(PermissionKind::Camera),
         Self::Permission(PermissionKind::Microphone),
-        Self::Permission(PermissionKind::Notifications),
-        Self::Permission(PermissionKind::Sensors),
+        Self::Permission(PermissionKind::Screen),
+        Self::Permission(PermissionKind::Location),
         Self::Permission(PermissionKind::Downloads),
+        Self::Permission(PermissionKind::Notifications),
+        Self::PopUps,
+        Self::Profile,
+        Self::Apps,
+        Self::Permission(PermissionKind::Sensors),
         Self::Permission(PermissionKind::FileEditing),
         Self::Permission(PermissionKind::Clipboard),
         Self::Permission(PermissionKind::LocalFonts),
         Self::Permission(PermissionKind::Midi),
         Self::Permission(PermissionKind::WindowManagement),
-        Self::Zoom,
-        Self::AutoPlay,
-        Self::Reader,
-        Self::PopUps,
-        Self::Trackers,
-        Self::Apps,
     ];
 
     /// Its part of the address: `mako://settings/content/camera`, with Chrome's names where it has
@@ -48,9 +55,11 @@ impl Topic {
         match self {
             Self::Zoom => "zoomlevels",
             Self::Reader => "reader",
+            Self::Darken => "darkmode",
             Self::AutoPlay => "autoplay",
             Self::PopUps => "popups",
             Self::Trackers => "trackers",
+            Self::Profile => "openinprofile",
             Self::Apps => "handlers",
             Self::Permission(kind) => match kind {
                 PermissionKind::Camera => "camera",
@@ -64,6 +73,7 @@ impl Topic {
                 PermissionKind::LocalFonts => "localfonts",
                 PermissionKind::Midi => "mididevices",
                 PermissionKind::WindowManagement => "windowmanagement",
+                PermissionKind::Screen => "screencapture",
             },
         }
     }
@@ -79,9 +89,11 @@ impl SiteSettings {
         match topic {
             Topic::Zoom => self.zoom.is_some(),
             Topic::Reader => self.reader.is_some(),
+            Topic::Darken => self.darken.is_some(),
             Topic::AutoPlay => self.auto_play.is_some(),
             Topic::PopUps => self.pop_ups.is_some(),
             Topic::Trackers => self.allow_trackers,
+            Topic::Profile => self.opens_in.is_some(),
             Topic::Apps => !self.apps.is_empty(),
             Topic::Permission(kind) => self.permission(kind).is_some(),
         }
@@ -92,9 +104,11 @@ impl SiteSettings {
         match topic {
             Topic::Zoom => self.zoom = None,
             Topic::Reader => self.reader = None,
+            Topic::Darken => self.darken = None,
             Topic::AutoPlay => self.auto_play = None,
             Topic::PopUps => self.pop_ups = None,
             Topic::Trackers => self.allow_trackers = false,
+            Topic::Profile => self.opens_in = None,
             Topic::Apps => self.apps.clear(),
             Topic::Permission(kind) => self.set_permission(kind, None),
         }
@@ -159,10 +173,12 @@ mod tests {
         let mut site = SiteSettings {
             zoom: Some(1.5),
             reader: Some(true),
+            darken: Some(true),
             auto_play: Some(AutoPlay::AllowAll),
             pop_ups: Some(PopUps::Allow),
             allow_trackers: true,
             apps: vec!["mailto".into()],
+            opens_in: Some("p1".into()),
             ..SiteSettings::default()
         };
         for kind in PermissionKind::ALL {

@@ -1,27 +1,32 @@
 //! The settings at work: going from a place to another and back, what the lists' lines and buttons
 //! do, taking entries away and putting them back, and the keyboard over all of the page.
-//! What each place has is in `prefs_lists.rs`; how a list looks is in `prefs_list.rs`.
+//! What each place has is in `prefs_lists.rs`; how a page looks is in `prefs_form.rs`, a list in
+//! `prefs_list.rs`; what a click on a control does is in `prefs_press.rs`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use mako_ui::widgets::text_field::TextField;
 use shell_ui::WebIcon;
 use shell_core::i18n::{counted, fill};
+use shell_core::sonari::profiles;
 use shell_core::SonariStrings;
 use shell_core::sonari::autofill::{Entry as Typed, Login};
-use shell_core::sonari::settings::{CustomEngine, PermissionKind, SiteSettings, site_key};
-use shell_core::sonari::site_list::{typed_site, visits_by_site};
+use shell_core::sonari::library::Library;
+use shell_core::sonari::settings::{CustomEngine, QuickSite, SiteSettings};
+use shell_core::sonari::site_list::{Topic, typed_site, visits_by_site};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 use super::dialog::{Answer, Ask, AskKind};
 use super::menus::{Action, Builder, PendingMenu};
-use super::prefs::{self, Control, Key, Pane, PrefHit, PrefsGeom, Shape};
+use super::prefs::{self, Control, Key, Pane, PrefHit};
+use super::prefs_form::{self, PrefsGeom, Shape};
 use super::prefs_list::{ListHit, ListState, Mark, Opens};
-use super::prefs_lists::{self, Facts, Page, SiteData};
+use super::prefs_lists::{self, AllData, Facts, Page, SiteData};
 use super::prefs_places::{Kept, Left, Place, Step, Steps};
 use super::site_data::SiteAsk;
-use super::{Damage, SonariApp, Surface, is_own_page, own_page, OwnPage};
+use super::together::{Errand, Order};
+use super::{Damage, OwnPage, SonariApp, Surface, is_own_page, own_page};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
 /// How far beside its place a page comes in from, in DIPs.
@@ -35,6 +40,7 @@ enum Undo {
     /// Sites, with all they had of their own.
     Sites(Vec<(String, SiteSettings)>),
     Engines(Vec<CustomEngine>, Option<usize>),
+    Quick(Vec<QuickSite>),
     Kept { logins: Vec<Login>, entries: Vec<Typed>, never: Vec<String> },
 }
 
@@ -47,14 +53,23 @@ pub(super) struct PrefsNav {
     /// ring.
     focus: Option<PrefHit>,
     ring: bool,
-    /// What the button went down on: only there does letting go of it do something.
+    /// What the button went down on: only there does letting go of it do something. And whether it
+    /// was the second click there.
     pub pressed: Option<PrefHit>,
+    pub double: bool,
     page: Option<Rc<Page>>,
     visits: HashMap<String, (u32, i64)>,
     data: SiteData,
+    all_data: AllData,
+    /// How many sites are still to say that what they kept is gone.
+    emptying: usize,
     undo: Option<Undo>,
     said: Option<String>,
     slide: Spring1D,
+    /// The page listed beside the one shown is to be seen there, once there is room for it.
+    side_due: bool,
+    /// The profile the settings are about, while the extensions of another one are shown.
+    home: Option<String>,
 }
 
 impl Default for PrefsNav {
@@ -66,12 +81,17 @@ impl Default for PrefsNav {
             focus: None,
             ring: false,
             pressed: None,
+            double: false,
             page: None,
             visits: HashMap::new(),
             data: SiteData::Unknown,
+            all_data: AllData::Unknown,
+            emptying: 0,
             undo: None,
             said: None,
             slide: Spring1D::new(0.0),
+            side_due: true,
+            home: None,
         }
     }
 }
@@ -107,6 +127,11 @@ impl PrefsNav {
         self.state.add_focused = focus == PrefHit::List(ListHit::AddField);
     }
 
+    /// The keyboard goes on from `focus`, where a click was: it has no ring.
+    pub(super) fn rest_on(&mut self, focus: PrefHit) {
+        (self.focus, self.ring) = (Some(focus), false);
+    }
+
     /// How the place shown is being looked at, for it to be found the same coming back.
     fn left(&self) -> Left {
         let entries = self.page.as_ref().and_then(|page| page.list.as_ref()).map(|list| &list.entries);
@@ -125,19 +150,38 @@ impl PrefsNav {
     }
 }
 
-/// Whether to remove extensions: they go with what they keep, for good.
+/// Whether to remove what cannot be put back as it was.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RemoveAsk {
+    pub what: Gone,
     pub ids: Vec<String>,
     /// The first one's name.
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gone {
+    /// Extensions, with what they keep.
+    Extensions,
+    /// All that sites keep on this PC.
+    Data,
+    /// A profile, with all that is its own; and the last one there is beside the first, with which
+    /// profiles are over.
+    Profile,
+    LastProfile,
+}
+
 impl RemoveAsk {
     /// Its title, its message and its main button.
     pub(super) fn words(&self, t: &SonariStrings) -> (String, String, &'static str) {
-        let title = if self.ids.len() == 1 { fill(t.ext_remove_title, &[&self.name]) } else { fill(t.ext_remove_many, &[&self.ids.len()]) };
-        (title, t.ext_remove_message.to_string(), t.ext_remove)
+        let one = self.ids.len() == 1;
+        let named = |one_is: &str, many: &str| if one { fill(one_is, &[&self.name]) } else { fill(many, &[&self.ids.len()]) };
+        match self.what {
+            Gone::Extensions => (named(t.ext_remove_title, t.ext_remove_many), t.ext_remove_message.to_string(), t.ext_remove),
+            Gone::Data => (named(t.data_remove_title, t.data_remove_many), t.data_remove_message.to_string(), t.menu_remove),
+            Gone::Profile => (fill(t.profile_delete_title, &[&self.name]), t.profile_delete_message.to_string(), t.profile_delete),
+            Gone::LastProfile => (fill(t.profile_delete_title, &[&self.name]), format!("{} {}", t.profile_delete_message, t.profile_delete_last), t.profile_delete_stop),
+        }
     }
 }
 
@@ -174,8 +218,22 @@ impl SonariApp {
         Step { place: self.prefs_nav.place.clone(), scroll: self.prefs_scroll, query: self.prefs_search.text().to_string(), left: self.prefs_nav.left() }
     }
 
+    /// `place`, or what there is instead of it: the section of the profiles has a page for each once
+    /// there are several, and one may be gone.
+    pub(super) fn settled(&self, place: Place) -> Place {
+        let all = &self.prefs.settings.profiles;
+        let first = || Place::Profile(profiles::FIRST.to_string());
+        match place {
+            Place::Profile(_) | Place::ProfileExtensions(_) if !all.several() => Place::Pane(Pane::Profiles),
+            Place::Pane(Pane::Profiles) if all.several() => first(),
+            Place::Profile(id) | Place::ProfileExtensions(id) if all.get(&id).is_none() => first(),
+            other => other,
+        }
+    }
+
     /// Goes to `place`, chosen on the page: Back returns to where it was.
     pub(super) fn go_to(&mut self, place: Place) {
+        let place = self.settled(place);
         let query = self.prefs_search.text().to_string();
         if query.is_empty() && place == self.prefs_nav.place {
             return;
@@ -183,10 +241,13 @@ impl SonariApp {
         let step = self.step_now();
         self.prefs_nav.steps.on_tab(self.tabs.active_id());
         self.prefs_nav.steps.leave(step);
+        // From one beside the page to another, the list of them stays where it is.
+        let beside = place.pane() == self.pane() && self.prefs_nav.place.up().is_none() && place.up().is_none();
         self.prefs_search = TextField::new("", 200);
         self.prefs_search_focused = false;
         let inside = if place.up().is_some() { 1.0 } else { 0.0 };
         self.enter(place, 0.0, inside);
+        self.prefs_nav.side_due = !beside;
         // From the search of the settings to a list with some of it: it goes on there.
         if !query.is_empty() && inside > 0.0 {
             self.prefs_nav.state.search = TextField::new(&query, 200);
@@ -201,7 +262,7 @@ impl SonariApp {
     /// Shows `place`, and says so in the address. It comes in from the side `from` tells: from the
     /// right going in or on, from the left coming back.
     fn enter(&mut self, place: Place, scroll: f32, from: f32) {
-        self.controls.reset();
+        let place = self.settled(place);
         let other = place.pane() != self.pane();
         let nav = &mut self.prefs_nav;
         nav.place = place;
@@ -211,9 +272,14 @@ impl SonariApp {
         self.pref_field = None;
         self.pref_hover = None;
         self.prefs_scroll = scroll;
+        if other {
+            self.prefs_side_scroll = 0.0;
+        }
+        self.prefs_nav.side_due = true;
         let slide = if self.reduced_motion() { 0.0 } else { from * SLIDE };
         self.prefs_nav.slide = Spring1D::new(slide);
         self.prefs_nav.slide.set_target(0.0);
+        self.turn_to_place();
         if other {
             self.entered_pane(self.pane());
         }
@@ -229,12 +295,47 @@ impl SonariApp {
         self.damage.mark(Damage::Full);
     }
 
+    /// The extensions of a profile are those the engine has for it: the window is about that one while
+    /// they are shown, and the page of one of them, and then about the one it was about before. Nothing
+    /// else that is done here ever goes to a profile that was only looked at.
+    fn turn_to_place(&mut self) {
+        match self.prefs_nav.place.clone() {
+            Place::ProfileExtensions(id) => {
+                let was = self.profile.clone();
+                self.prefs_nav.home.get_or_insert(was);
+                self.turn_to_profile(&id);
+            }
+            Place::Extension(_) => {}
+            _ => {
+                if let Some(home) = self.prefs_nav.home.take() {
+                    self.turn_to_profile(&home);
+                }
+            }
+        }
+    }
+
+    /// The settings were asked for from a window of `profile`: they are about that one.
+    pub(super) fn settings_of(&mut self, profile: &str) {
+        match &mut self.prefs_nav.home {
+            Some(home) => *home = profile.to_string(),
+            None => self.turn_to_profile(profile),
+        }
+    }
+
     /// Reads what the place shows that is not in the settings.
     fn read_place(&mut self) {
         self.prefs_nav.data = SiteData::Unknown;
         match &self.prefs_nav.place {
             Place::Sites | Place::Topic(_) => self.prefs_nav.visits = visits_by_site(&self.library.history),
             Place::Pane(Pane::AutoFill) | Place::Kept(_) => self.forms.refresh(),
+            Place::Data => self.ask_all_data(),
+            Place::Profile(_) => {
+                self.about.first_folders = if self.profile == profiles::FIRST {
+                    folder_names(&self.library)
+                } else {
+                    super::profile_work::first_library().as_ref().map(folder_names).unwrap_or_default()
+                };
+            }
             Place::Site(site) => {
                 let site = site.clone();
                 self.ask_site_keeps(&site);
@@ -243,23 +344,9 @@ impl SonariApp {
         }
     }
 
-    /// The settings open at `place`, in the tab that shows them or in a new one.
-    pub(super) fn open_settings_at(&mut self, window: &mut MakoAppWindow, place: Place) {
-        let settings = |page: OwnPage<'_>| matches!(page, OwnPage::Settings(_));
-        if self.tabs.all().iter().any(|tab| own_page(&tab.url).is_some_and(settings)) {
-            self.open_own(window, &self.prefs_nav.place.address(), settings);
-            return self.go_to(place);
-        }
-        self.open_own(window, &place.address(), settings);
-        self.prefs_nav.steps.on_tab(self.tabs.active_id());
-        if place != self.prefs_nav.place {
-            self.enter(place, 0.0, 0.0);
-        }
-    }
-
     /// Shows settings section `pane`, and says so in the address.
     pub(super) fn set_pane(&mut self, pane: Pane) {
-        self.go_to(Place::Pane(pane));
+        self.go_to(Place::of(pane));
     }
 
     /// The place an address of the settings names.
@@ -267,7 +354,7 @@ impl SonariApp {
         let Some(OwnPage::Settings(section)) = self.tabs.active().and_then(|t| own_page(&t.url)) else {
             return;
         };
-        let place = section.and_then(Place::parse).unwrap_or_else(|| self.prefs_nav.place.clone());
+        let place = self.settled(section.and_then(Place::parse).unwrap_or_else(|| self.prefs_nav.place.clone()));
         let same = self.prefs_nav.steps.on_tab(self.tabs.active_id());
         if place != self.prefs_nav.place {
             let step = self.step_now();
@@ -302,9 +389,10 @@ impl SonariApp {
         }
         self.prefs_nav.steps.on_tab(self.tabs.active_id());
         let now = self.step_now();
-        let extensions = &self.about.extensions;
+        let (extensions, profiles) = (&self.about.extensions, &self.prefs.settings.profiles);
         let there = |place: &Place| match place {
             Place::Extension(id) => extensions.iter().any(|ext| ext.id == *id),
+            Place::Profile(id) | Place::ProfileExtensions(id) => profiles.several() && profiles.get(id).is_some(),
             _ => true,
         };
         let Some(step) = self.prefs_nav.steps.step(now, forward, there) else {
@@ -332,7 +420,12 @@ impl SonariApp {
         if let Some(page) = &self.prefs_nav.page {
             return Rc::clone(page);
         }
-        let open: BTreeSet<String> = self.tabs.all().iter().filter_map(|tab| site_key(&tab.url)).collect();
+        // A profile that shares the first one's Favorites chooses among the folders of those.
+        let profile = self.prefs.settings.profiles.get(&self.profile);
+        let theirs = profile.filter(|profile| profile.shares_favorites && profile.id != profiles::FIRST).and_then(|_| super::profile_work::first_library());
+        self.about.folders = folder_names(theirs.as_ref().unwrap_or(&self.library));
+        self.about.start_folder = profile.map_or(0, |profile| profile.start_folder);
+        let open = self.shared.open_sites.borrow().iter().cloned().collect();
         let facts = Facts {
             set: &self.prefs.settings,
             t: self.strings(),
@@ -341,7 +434,9 @@ impl SonariApp {
             visits: &self.prefs_nav.visits,
             open: &open,
             data: self.prefs_nav.data,
+            all_data: &self.prefs_nav.all_data,
             restored: matches!(self.prefs_nav.undo, Some(Undo::Sites(_))),
+            whose: self.whose(),
         };
         let mut page = match self.prefs_search.text() {
             query if !query.trim().is_empty() => prefs_lists::found(query, &facts),
@@ -374,12 +469,9 @@ impl SonariApp {
         let page = self.prefs_page();
         let known = |page: &Page, n: usize| page.list.as_ref().and_then(|list| list.entries.get(n)).map(|entry| entry.id.clone());
         let moved = |hit: Option<PrefHit>| match hit {
-            Some(PrefHit::Control(Key::Line(n)) | PrefHit::List(ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n))) => known(&old, n) != known(&page, n),
+            Some(PrefHit::Control(Key::Line(n)) | PrefHit::List(ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n) | ListHit::Open(n))) => known(&old, n) != known(&page, n),
             _ => false,
         };
-        if self.controls.of_line().is_some_and(|n| known(&old, n) != known(&page, n)) {
-            self.controls.reset();
-        }
         if moved(self.prefs_nav.pressed) {
             self.prefs_nav.pressed = None;
         }
@@ -395,8 +487,17 @@ impl SonariApp {
         let s = self.scale;
         let t = self.strings();
         let nav = &self.prefs_nav;
-        let shape = Shape { scroll: self.prefs_scroll, inside: self.prefs_search.is_empty() && nav.place.up().is_some(), state: &nav.state, undo: nav.undo.is_some() };
-        let mut geom = prefs::lay_out(&mut self.scene.text, self.layout.page, s, page, &shape, t);
+        let looks = !self.prefs_search.is_empty();
+        let shape = Shape {
+            scroll: self.prefs_scroll,
+            side_scroll: self.prefs_side_scroll,
+            inside: !looks && nav.place.up().is_some(),
+            searching: looks || self.prefs_search_focused,
+            state: &nav.state,
+            undo: nav.undo.is_some(),
+            end: super::win_buttons::room(self.prefs.settings.window_buttons, true),
+        };
+        let mut geom = prefs_form::lay_out(&mut self.scene.text, self.layout.page, s, page, &shape, t);
         let slide = self.prefs_nav.slide.value;
         if slide != 0.0 {
             geom.slide((slide * s).round());
@@ -414,9 +515,16 @@ impl SonariApp {
         self.ask_own_icon(&page.groups);
         let mut geom = self.prefs_geom(&page);
         // What went from it left it shorter than how far down it was.
-        let most = (geom.height - geom.content.height).max(0.0);
-        if self.prefs_scroll > most {
-            self.prefs_scroll = most;
+        let mut beside = self.prefs_side_scroll;
+        if self.prefs_nav.side_due && !self.prefs_was().1 {
+            self.prefs_nav.side_due = false;
+            if let Some(n) = page.side.as_ref().and_then(|side| side.chosen) {
+                beside += geom.side_reveal(n);
+            }
+        }
+        let now = (self.prefs_scroll.min(geom.most()), beside.clamp(0.0, geom.side_most()));
+        if now != (self.prefs_scroll, self.prefs_side_scroll) {
+            (self.prefs_scroll, self.prefs_side_scroll) = now;
             geom = self.prefs_geom(&page);
         }
         let shown = geom.list.iter().flat_map(|g| &g.lines).filter_map(|(n, _)| page.list.as_ref()?.entries.get(*n));
@@ -462,17 +570,54 @@ impl SonariApp {
         }
     }
 
-    /// What `site` kept is gone: its pages open here start again without it.
+    /// What `site` kept is gone: its pages, open in the other windows, start again without it.
     pub(super) fn site_emptied(&mut self, site: &str) {
-        let pages: Vec<u64> = self.tabs.all().iter().filter(|tab| site_key(&tab.url).as_deref() == Some(site)).map(|tab| tab.id).collect();
-        for id in pages {
-            self.web.reload(id);
-        }
+        self.shared.order(Order::Emptied { profile: self.profile.clone(), site: site.to_string() });
+        self.prefs_nav.emptying = self.prefs_nav.emptying.saturating_sub(1);
         // Counted again, for what could not go to be told too.
         if self.prefs_nav.place == Place::Site(site.to_string()) {
             self.ask_site_keeps(site);
             self.damage.mark(Damage::Full);
+        } else if self.prefs_nav.place == Place::Data && self.prefs_nav.emptying == 0 {
+            self.ask_all_data();
         }
+    }
+
+    /// Asks which sites keep something on this PC. What was known of it shows until they are told.
+    /// What the sites kept is asked for again, in another profile.
+    pub(super) fn forget_all_data(&mut self) {
+        self.prefs_nav.all_data = AllData::Unknown;
+        if matches!(self.prefs_nav.place, Place::Data) {
+            self.ask_all_data();
+        }
+    }
+
+    fn ask_all_data(&mut self) {
+        if self.web.ask_site(SiteAsk::Every) && self.prefs_nav.all_data == AllData::Unknown {
+            self.prefs_nav.all_data = AllData::Counting;
+        }
+    }
+
+    /// The sites that keep something on this PC, each with how many cookies.
+    pub(super) fn every_site_keeps(&mut self, mut sites: Vec<(String, usize)>) {
+        sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.prefs_nav.all_data = AllData::Known(sites);
+        if self.prefs_nav.place == Place::Data {
+            self.damage.mark(Damage::Full);
+        }
+    }
+
+    /// Clears what `sites` keep on this PC.
+    fn empty_sites(&mut self, sites: &[String]) {
+        for site in sites {
+            if self.web.ask_site(SiteAsk::Empty(site.clone())) {
+                self.prefs_nav.emptying += 1;
+            }
+        }
+        if let AllData::Known(known) = &mut self.prefs_nav.all_data {
+            known.retain(|(site, _)| !sites.contains(site));
+        }
+        self.damage.mark(Damage::Full);
     }
 }
 
@@ -484,17 +629,7 @@ impl SonariApp {
         self.prefs.settings.edit_site(&site_url(site), change);
     }
 
-    /// What was answered this time by a page of `site` gives way to what is chosen here.
-    fn forget_told(&mut self, site: &str, kind: Option<PermissionKind>) {
-        let pages: Vec<u64> = self.tabs.all().iter().filter(|tab| site_key(&tab.url).as_deref() == Some(site)).map(|tab| tab.id).collect();
-        for id in pages {
-            if let Some(told) = self.told.get_mut(&id) {
-                told.retain(|(k, _)| kind.is_some_and(|kind| kind != *k));
-            }
-        }
-    }
-
-    /// Takes choice `index` of the pop-up or slider `key`. True when it changed the settings, and
+    /// Takes choice `index` of `key`. True when it changed the settings, and
     /// not only how a list is shown.
     pub(super) fn choose_pref(&mut self, key: Key, index: usize) -> bool {
         let page = self.prefs_page();
@@ -516,15 +651,39 @@ impl SonariApp {
                 let (Some(entry), Place::Topic(topic)) = (list.and_then(|list| list.entries.get(n)), self.prefs_nav.place.clone()) else {
                     return false;
                 };
-                self.change_site(&entry.id, |own| prefs_lists::choose(own, topic, Some(index)));
-                self.forget_told(&entry.id, prefs_lists::permission_of(topic));
+                let all = self.prefs.settings.profiles.clone();
+                self.change_site(&entry.id, |own| prefs_lists::choose(own, topic, Some(index), &all));
             }
             Key::Own(topic) => {
                 let Place::Site(site) = self.prefs_nav.place.clone() else {
                     return false;
                 };
-                self.change_site(&site, |own| prefs_lists::choose(own, topic, index.checked_sub(1)));
-                self.forget_told(&site, prefs_lists::permission_of(topic));
+                let all = self.prefs.settings.profiles.clone();
+                // What a site with no profile of its own does is one of the choices, and not before them.
+                let index = if topic == Topic::Profile { Some(index) } else { index.checked_sub(1) };
+                self.change_site(&site, |own| prefs_lists::choose(own, topic, index, &all));
+            }
+            Key::ProfileSymbol | Key::ProfileTint | Key::ProfileFavorites | Key::ProfileWindows | Key::ProfileTabs => {
+                let Some(profile) = self.profile_shown().and_then(|id| self.prefs.settings.profiles.get_mut(&id)) else {
+                    return false;
+                };
+                match key {
+                    Key::ProfileSymbol => profile.symbol = profiles::Symbol::ALL.get(index).copied().unwrap_or(profile.symbol),
+                    Key::ProfileTint => profile.tint = profiles::Tint::ALL.get(index).copied().unwrap_or(profile.tint),
+                    Key::ProfileFavorites => prefs_lists::choose_favorites(profile, index, &self.about.first_folders),
+                    // The first choice is what is said in General.
+                    _ => {
+                        let page = index.checked_sub(1).and_then(|n| prefs::NEW_PAGES.get(n)).copied();
+                        if key == Key::ProfileTabs { profile.new_tabs = page } else { profile.new_windows = page }
+                    }
+                }
+            }
+            Key::StartFolder => {
+                let folder = index.checked_sub(1).and_then(|n| self.about.folders.get(n)).map_or(0, |(id, _)| *id);
+                let Some(profile) = self.prefs.settings.profiles.get_mut(&self.profile) else {
+                    return false;
+                };
+                profile.start_folder = folder;
             }
             _ => prefs::set_choice(&mut self.prefs.settings, key, index),
         }
@@ -536,10 +695,18 @@ impl SonariApp {
     pub(super) fn turn_line(&mut self, key: Key, on: bool) -> bool {
         match key {
             Key::ExtEnabled(n) => self.set_extension_enabled(n, on),
-            Key::Line(n) if self.pane() == Pane::Extensions => self.set_extension_enabled(n, on),
             Key::Own(topic) => {
                 if let Place::Site(site) = self.prefs_nav.place.clone() {
-                    self.change_site(&site, |own| if on { prefs_lists::choose(own, topic, Some(0)) } else { own.forget(topic) });
+                    let all = self.prefs.settings.profiles.clone();
+                    self.change_site(&site, |own| if on { prefs_lists::choose(own, topic, Some(0), &all) } else { own.forget(topic) });
+                }
+            }
+            // The extensions of a profile, each with its box.
+            Key::Line(n) if matches!(self.prefs_nav.place, Place::ProfileExtensions(_)) => {
+                let page = self.prefs_page();
+                let id = page.list.as_ref().and_then(|list| list.entries.get(n)).map(|entry| entry.id.as_str());
+                if let Some(at) = self.about.extensions.iter().position(|ext| Some(ext.id.as_str()) == id) {
+                    self.set_extension_enabled(at, on);
                 }
             }
             _ => return false,
@@ -553,7 +720,7 @@ impl SonariApp {
         match key {
             Key::Line(n) => match self.prefs_nav.place {
                 Place::Offers => self.add_from_elsewhere(n),
-                Place::Pane(Pane::Search) => {
+                Place::Engines => {
                     self.prefs_nav.settle();
                     self.prefs.settings.custom_engine = (n < self.prefs.settings.custom_engines.len()).then_some(n);
                     self.settings_changed(window);
@@ -578,14 +745,10 @@ impl SonariApp {
                             self.prefs_nav.data = SiteData::Counting;
                         }
                     }
-                    Key::SiteOpen => {
-                        self.open_tab(window, &site_url(&site), true);
-                        self.after_switch(window);
-                    }
+                    Key::SiteOpen => self.send(Errand::Page(site_url(&site))),
                     Key::SiteRestore => {
                         if let Some(own) = self.prefs.settings.sites.remove(&site) {
                             self.prefs_nav.undo = Some(Undo::Sites(vec![(site.clone(), own)]));
-                            self.forget_told(&site, None);
                             self.settings_changed(window);
                         }
                     }
@@ -616,7 +779,7 @@ impl SonariApp {
         let id_of = |n: usize| list.entries.get(n).map(|entry| entry.id.clone());
         match hit {
             ListHit::Search | ListHit::AddField => {}
-            ListHit::Add if nav.place.pane() == Pane::Search => self.ask_engine(window, None),
+            ListHit::Add if nav.place == Place::Engines => self.ask_engine(window, None),
             ListHit::Add => {
                 nav.state.adding = Some(TextField::new("", 200));
                 nav.state.wrong = false;
@@ -628,7 +791,7 @@ impl SonariApp {
             ListHit::ChooseAll => nav.state.pick_all(list),
             ListHit::Cancel => nav.state.choose(false, still),
             ListHit::Remove => {
-                let ids = nav.state.chosen.clone();
+                let ids = nav.state.going(list);
                 self.remove_lines(window, ids);
             }
             ListHit::RemoveAll => {
@@ -638,6 +801,18 @@ impl SonariApp {
             ListHit::Undo => self.undo_removal(window),
             ListHit::Drop(n) => self.remove_lines(window, id_of(n).into_iter().collect()),
             ListHit::Check(n) => nav.state.pick(list, n, mods.shift),
+            ListHit::Open(n) => {
+                nav.focus = Some(PrefHit::List(ListHit::Line(n)));
+                self.open_line_of_list(window, n);
+            }
+            ListHit::Line(n) if list.boxed => {
+                nav.focus = Some(PrefHit::List(hit));
+                if std::mem::take(&mut nav.double) && !mods.ctrl && !mods.shift {
+                    self.open_line_of_list(window, n);
+                } else {
+                    nav.state.select(list, n, mods.ctrl, mods.shift);
+                }
+            }
             ListHit::Line(n) => {
                 nav.focus = Some(PrefHit::List(hit));
                 if mods.ctrl || mods.shift || nav.state.choosing {
@@ -684,34 +859,46 @@ impl SonariApp {
         };
         if self.prefs.settings.sites.get(&site).is_none_or(|own| !own.has(topic)) {
             let first = prefs_lists::first_choice(&self.prefs.settings, topic);
-            self.change_site(&site, |own| prefs_lists::choose(own, topic, Some(first)));
-            self.forget_told(&site, prefs_lists::permission_of(topic));
+            let all = self.prefs.settings.profiles.clone();
+            self.change_site(&site, |own| prefs_lists::choose(own, topic, Some(first), &all));
             self.settings_changed(window);
         }
         // Where it is now, whatever was being looked for.
         self.prefs_nav.state.search = TextField::new("", 200);
         self.prefs_nav.page = None;
         let page = self.prefs_page();
-        if let Some(n) = page.list.as_ref().and_then(|list| list.find(&site)) {
+        if let Some((list, n)) = page.list.as_ref().and_then(|list| Some((list, list.find(&site)?))) {
+            if list.boxed {
+                self.prefs_nav.state.select(list, n, false, false);
+            }
             self.prefs_nav.put(PrefHit::List(ListHit::Line(n)));
             self.reveal_focus();
         }
     }
 
-    /// Takes the entries `ids` out of the list of the page, for `Undo` to put back; extensions,
-    /// which cannot be put back as they were, are asked about first.
+    /// Takes the entries `ids` out of the list of the page, for `Undo` to put back; what sites keep,
+    /// which cannot be put back, is asked about first when it is of several.
     fn remove_lines(&mut self, window: &mut MakoAppWindow, ids: HashSet<String>) {
         let page = self.prefs_page();
         let Some(list) = page.list.as_ref().filter(|_| !ids.is_empty()) else {
             return;
         };
         let undo = match self.prefs_nav.place.clone() {
-            Place::Pane(Pane::Extensions) => {
+            Place::Data => {
                 let mut ids: Vec<String> = ids.into_iter().collect();
                 ids.sort_unstable();
-                return self.ask_remove_extensions(window, ids);
+                if ids.len() == 1 {
+                    return self.empty_sites(&ids);
+                }
+                return self.ask_remove(window, RemoveAsk { what: Gone::Data, name: ids[0].clone(), ids });
             }
-            Place::Pane(Pane::Search) => {
+            Place::Quick => {
+                let sites = &mut self.prefs.settings.quick_sites;
+                let undo = Undo::Quick(sites.clone());
+                sites.retain(|quick| !ids.contains(&quick.site));
+                undo
+            }
+            Place::Engines => {
                 let set = &mut self.prefs.settings;
                 let undo = Undo::Engines(set.custom_engines.clone(), set.custom_engine);
                 for n in (0..set.custom_engines.len()).rev() {
@@ -746,9 +933,6 @@ impl SonariApp {
                     own.forget(topic);
                     !own.is_empty()
                 });
-                for (site, _) in &before {
-                    self.forget_told(site, None);
-                }
                 Undo::Sites(before)
             }
         };
@@ -769,6 +953,9 @@ impl SonariApp {
         let page = self.prefs_page();
         let next = page.list.as_ref().and_then(|list| list.lines().nth(first).or_else(|| list.lines().next_back()));
         self.prefs_nav.focus = next.filter(|_| on_line).map(|n| PrefHit::List(ListHit::Line(n)));
+        if let (Some(PrefHit::List(ListHit::Line(n))), Some(list)) = (self.prefs_nav.focus, page.list.as_ref().filter(|list| list.boxed)) {
+            self.prefs_nav.state.select(list, n, false, false);
+        }
         self.pref_hover = None;
         self.damage.mark(Damage::Full);
     }
@@ -781,6 +968,7 @@ impl SonariApp {
                 self.prefs.settings.custom_engines = engines;
                 self.prefs.settings.custom_engine = chosen;
             }
+            Some(Undo::Quick(sites)) => self.prefs.settings.quick_sites = sites,
             Some(Undo::Kept { logins, entries, never }) => {
                 self.forms.refresh();
                 let store = &mut self.forms.store;
@@ -798,39 +986,76 @@ impl SonariApp {
         self.damage.mark(Damage::Full);
     }
 
-    fn ask_remove_extensions(&mut self, window: &mut MakoAppWindow, ids: Vec<String>) {
-        let (Some(tab), Some(first)) = (self.tabs.active_id(), self.about.extensions.iter().find(|ext| ids.contains(&ext.id))) else {
+    fn ask_remove(&mut self, window: &mut MakoAppWindow, what: RemoveAsk) {
+        let Some(tab) = self.tabs.active_id() else {
             return;
         };
-        let kind = AskKind::Remove(RemoveAsk { name: first.title.clone(), ids });
         self.sheets.retain(|sheet| !matches!(sheet.ask.kind, AskKind::Remove(_)));
-        self.ask(window, Ask { request: 0, tab, url: String::new(), origin: String::new(), kind, message: String::new() });
+        self.ask(window, Ask { request: 0, tab, url: String::new(), origin: String::new(), kind: AskKind::Remove(what), message: String::new() });
+        // The window may have to grow for it.
+        self.damage.mark(Damage::Full);
+    }
+
+    /// Asks whether to delete the profile shown.
+    pub(super) fn ask_delete_profile(&mut self, window: &mut MakoAppWindow) {
+        let Some(id) = self.profile_shown().filter(|id| id != profiles::FIRST) else {
+            return;
+        };
+        let name = self.prefs.settings.profiles.get(&id).map(|profile| prefs_lists::profile_name(profile, self.strings()).to_string());
+        if let Some(name) = name {
+            let what = if self.prefs.settings.profiles.others.len() > 1 { Gone::Profile } else { Gone::LastProfile };
+            self.ask_remove(window, RemoveAsk { what, ids: vec![id], name });
+        }
+    }
+
+    /// The profile whose page is shown.
+    pub(super) fn profile_shown(&self) -> Option<String> {
+        match &self.prefs_nav.place {
+            Place::Profile(id) | Place::ProfileExtensions(id) => Some(id.clone()),
+            _ => None,
+        }
     }
 
     /// Asks whether to remove the extension listed `n`th.
     pub(super) fn ask_remove_extension(&mut self, window: &mut MakoAppWindow, n: usize) {
         if let Some(ext) = self.about.extensions.get(n) {
-            let ids = vec![ext.id.clone()];
-            self.ask_remove_extensions(window, ids);
+            let what = RemoveAsk { what: Gone::Extensions, ids: vec![ext.id.clone()], name: ext.title.clone() };
+            self.ask_remove(window, what);
         }
     }
 
-    pub(super) fn remove_answered(&mut self, asked: &RemoveAsk, answer: &Answer) {
+    pub(super) fn remove_answered(&mut self, window: &mut MakoAppWindow, asked: &RemoveAsk, answer: &Answer) {
+        self.damage.mark(Damage::Full);
         if *answer != Answer::Allow {
             return;
         }
-        for id in &asked.ids {
-            if let Some(n) = self.about.extensions.iter().position(|ext| ext.id == *id) {
-                self.remove_extension(n);
+        match asked.what {
+            Gone::Extensions => {
+                for id in &asked.ids {
+                    if let Some(n) = self.about.extensions.iter().position(|ext| ext.id == *id) {
+                        self.remove_extension(n);
+                    }
+                }
+                // The page of one that is gone has nothing to show.
+                if matches!(&self.prefs_nav.place, Place::Extension(id) if asked.ids.contains(id)) {
+                    self.enter(Place::Pane(Pane::Extensions), 0.0, 0.0);
+                }
+            }
+            Gone::Data => {
+                let still = self.reduced_motion();
+                self.prefs_nav.state.choose(false, still);
+                self.empty_sites(&asked.ids);
+            }
+            Gone::Profile | Gone::LastProfile => {
+                // First out of its extensions, which the window is about while they are shown.
+                self.enter(Place::Profile(profiles::FIRST.to_string()), 0.0, 0.0);
+                for id in &asked.ids {
+                    self.delete_profile(window, id);
+                }
+                // With the last one gone, the section has no profiles to show.
+                self.enter(Place::Profile(profiles::FIRST.to_string()), 0.0, 0.0);
             }
         }
-        let still = self.reduced_motion();
-        self.prefs_nav.state.choose(false, still);
-        // The page of one that is gone has nothing to show.
-        if matches!(&self.prefs_nav.place, Place::Extension(id) if asked.ids.contains(id)) {
-            self.prefs_up();
-        }
-        self.damage.mark(Damage::Full);
     }
 }
 
@@ -846,11 +1071,16 @@ impl SonariApp {
         nav.ring = false;
         nav.leave_fields();
         let Some(hit) = hit else {
+            // Beside the lines, none of them is chosen any longer.
+            if !nav.state.choosing && !nav.state.chosen.is_empty() {
+                nav.state.choose(false, true);
+                self.damage.mark(Damage::Full);
+            }
             return;
         };
         // The box and the "−" of a line are on the line.
         let on = match hit {
-            PrefHit::List(ListHit::Check(n) | ListHit::Drop(n)) | PrefHit::Control(Key::Line(n)) => PrefHit::List(ListHit::Line(n)),
+            PrefHit::List(ListHit::Check(n) | ListHit::Drop(n) | ListHit::Open(n)) | PrefHit::Control(Key::Line(n)) => PrefHit::List(ListHit::Line(n)),
             other => other,
         };
         nav.focus = Some(on);
@@ -858,11 +1088,13 @@ impl SonariApp {
         nav.state.add_focused = on == PrefHit::List(ListHit::AddField);
     }
 
-    /// Find, in the settings: the list's own search where there is one, else that of them all.
+    /// Find, in the settings: the list's own search where there is one, else that of them all, which
+    /// a second time asks for too.
     pub(super) fn search_settings(&mut self) {
         let page = self.prefs_page();
         let geom = self.prefs_geom(&page);
-        let own = self.prefs_nav.place.up().is_some() && geom.list.as_ref().is_some_and(|at| at.stops().contains(&ListHit::Search));
+        let there = self.prefs_search.is_empty() && !self.prefs_nav.state.search_focused;
+        let own = there && geom.list.as_ref().is_some_and(|at| at.stops().contains(&ListHit::Search));
         self.focus_pref(if own { PrefHit::List(ListHit::Search) } else { PrefHit::Search });
         // A field shows that it is typed in by its caret.
         self.prefs_nav.ring = false;
@@ -873,7 +1105,7 @@ impl SonariApp {
 impl SonariApp {
     /// The menu of what is at `(x, y)` in the list, when there is something: shown next.
     pub(super) fn list_menu_at(&mut self, x: f32, y: f32) -> bool {
-        let (_, Some(PrefHit::List(ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n)) | PrefHit::Control(Key::Line(n)))) = self.page_hit_at(x, y) else {
+        let (_, Some(PrefHit::List(ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n) | ListHit::Open(n)) | PrefHit::Control(Key::Line(n)))) = self.page_hit_at(x, y) else {
             return false;
         };
         let menu = self.line_menu(n).map(|menu| menu.pending((x, y), shell_ui::AnchorPlacement::Cursor));
@@ -883,6 +1115,13 @@ impl SonariApp {
     fn show_line_menu(&mut self, n: usize, menu: Option<PendingMenu>) -> bool {
         let some = menu.is_some();
         if some {
+            // It is of what is chosen, or of the line alone when that is another.
+            let page = self.prefs_page();
+            if let Some(list) = page.list.as_ref().filter(|list| list.boxed)
+                && !self.prefs_nav.state.chosen.contains(&list.entries[n].id)
+            {
+                self.prefs_nav.state.select(list, n, false, false);
+            }
             self.prefs_nav.focus = Some(PrefHit::List(ListHit::Line(n)));
             self.pending_menu = menu;
             self.damage.mark(Damage::Full);
@@ -903,7 +1142,7 @@ impl SonariApp {
             Opens::Nothing => {}
         }
         if let Mark::Site(site) = &entry.mark
-            && !matches!(self.prefs_nav.place, Place::Pane(_))
+            && self.prefs_nav.place != Place::Engines
             && !site.is_empty()
         {
             b.item(t.site_visit, WebIcon::NewTab, None, Action::Open { url: site_url(site), new_tab: true });
@@ -917,7 +1156,7 @@ impl SonariApp {
         }
         if entry.goes {
             b.separator();
-            if !self.prefs_nav.state.choosing {
+            if !self.prefs_nav.state.choosing && !page.list.as_ref().is_some_and(|list| list.boxed) {
                 b.item(t.list_choose, WebIcon::Check, None, act(LineAct::Choose));
             }
             b.item(t.menu_remove, WebIcon::Trash, None, act(LineAct::Remove));
@@ -933,6 +1172,10 @@ impl SonariApp {
         };
         match act {
             LineAct::Open => self.open_line_of_list(window, n),
+            LineAct::Remove if list.boxed && self.prefs_nav.state.chosen.contains(id) => {
+                let ids = self.prefs_nav.state.going(list);
+                self.remove_lines(window, ids);
+            }
             LineAct::Remove => self.remove_lines(window, HashSet::from([id.to_string()])),
             LineAct::Choose => {
                 let still = self.reduced_motion();
@@ -949,22 +1192,40 @@ impl SonariApp {
     /// What Tab goes through on the page, in order.
     fn prefs_stops(&mut self, page: &Page, geom: &PrefsGeom) -> Vec<PrefHit> {
         let mut stops = vec![PrefHit::Search, PrefHit::Pane(self.pane())];
+        if let Some(side) = &page.side {
+            // The pages beside it are one stop, as the lines of a list.
+            stops.extend((!side.items.is_empty()).then(|| PrefHit::Side(side.chosen.unwrap_or(0))));
+            stops.extend(side.adds.then_some(PrefHit::SideAdd));
+            stops.extend(side.removes.then_some(PrefHit::SideRemove));
+        }
         stops.extend(geom.up.map(|_| PrefHit::Up));
+        // The halves are one stop too, the one shown.
+        stops.extend((!page.halves.is_empty()).then_some(PrefHit::Half(page.half)));
+        let before = stops.len();
         for (n, row) in page.groups.iter().flat_map(|g| &g.rows).enumerate() {
-            if row.key != Key::Info {
-                stops.push(PrefHit::Control(row.key));
+            match row.control {
+                // What is typed over the row of a box takes its place.
+                _ if row.off || row.key == Key::Info || geom.rows.len() <= n => {}
+                // Of several pictures, the chosen one.
+                Control::Pictures(_, chosen) => stops.push(PrefHit::Picture(row.key, chosen)),
+                // Then the button for the rest of them.
+                Control::Symbols(symbol) => stops.extend([PrefHit::Picture(row.key, prefs::index_of(&profiles::Symbol::ALL, symbol)), PrefHit::Control(row.key)]),
+                _ => stops.push(PrefHit::Control(row.key)),
             }
             if row.page.is_some() {
                 stops.push(PrefHit::Page(n));
             }
         }
         if let (Some(list), Some(at)) = (&page.list, &geom.list) {
+            // Under a box, what every other site gets is at the end.
+            let under = if at.boxed { stops.split_off(before) } else { Vec::new() };
             let mut of_list = at.stops();
             if of_list.first() == Some(&ListHit::Search) {
                 stops.push(PrefHit::List(of_list.remove(0)));
             }
             let own = [Key::ListShow, Key::ListOrder].into_iter().filter(|key| at.controls.iter().any(|(k, _, _)| k == key));
             stops.extend(own.map(PrefHit::Control));
+            let after = if at.boxed { of_list.split_off(usize::from(of_list.first() == Some(&ListHit::Undo))) } else { Vec::new() };
             stops.extend(of_list.into_iter().map(PrefHit::List));
             // The lines are one stop: the one the keyboard was on, or the first.
             let was = self.prefs_nav.focus.and_then(|focus| match focus {
@@ -972,7 +1233,9 @@ impl SonariApp {
                 _ => None,
             });
             stops.extend(was.or_else(|| list.lines().next()).map(|n| PrefHit::List(ListHit::Line(n))));
+            stops.extend(after.into_iter().map(PrefHit::List).chain(under));
         }
+        stops.extend(geom.help.map(|_| PrefHit::Help));
         stops
     }
 
@@ -991,7 +1254,7 @@ impl SonariApp {
         self.focus_pref(stops[to]);
     }
 
-    fn focus_pref(&mut self, to: PrefHit) {
+    pub(super) fn focus_pref(&mut self, to: PrefHit) {
         self.prefs_nav.put(to);
         self.prefs_search_focused = to == PrefHit::Search;
         if to == PrefHit::Search {
@@ -1008,30 +1271,43 @@ impl SonariApp {
     fn reveal_focus(&mut self) {
         let page = self.prefs_page();
         let geom = self.prefs_geom(&page);
+        // Only its lines scroll in a box: the rest is always seen.
+        let boxed = geom.list.as_ref().is_some_and(|at| at.boxed);
         let rect = match self.prefs_nav.focus {
+            Some(PrefHit::Control(_)) if boxed => None,
+            Some(PrefHit::List(hit)) if boxed && !hit.is_in_line() => None,
+            Some(PrefHit::List(ListHit::Line(n))) if boxed && page.list.as_ref().is_some_and(|list| list.lines().next() == Some(n)) => {
+                // With the heading over it.
+                self.prefs_scroll = 0.0;
+                None
+            }
             Some(PrefHit::List(hit)) => geom.list.as_ref().zip(page.list.as_ref()).and_then(|(at, list)| at.rect_of(list, hit)),
-            Some(PrefHit::Control(key)) => geom.rows.iter().find(|(k, _, _)| *k == key).map(|(_, row, _)| *row),
-            Some(PrefHit::Page(n)) => geom.rows.get(n).map(|(_, row, _)| *row),
+            Some(PrefHit::Control(key) | PrefHit::Picture(key, _)) => geom.rows.iter().find(|row| row.key == key).map(|row| row.rect),
+            Some(PrefHit::Page(n)) => geom.rows.get(n).map(|row| row.rect),
+            Some(PrefHit::Side(n)) => {
+                self.prefs_side_scroll = (self.prefs_side_scroll + geom.side_reveal(n)).clamp(0.0, geom.side_most());
+                None
+            }
             Some(PrefHit::Up) => geom.up,
             _ => None,
         };
         let Some(rect) = rect else {
             return;
         };
-        let margin = 14.0 * self.scale;
+        let margin = if boxed { 4.0 } else { 14.0 } * self.scale;
         let (top, bottom) = (geom.content.y + margin, geom.content.bottom() - margin);
         if rect.y < top {
             self.prefs_scroll -= top - rect.y;
         } else if rect.bottom() > bottom {
             self.prefs_scroll += rect.bottom() - bottom;
         }
-        self.prefs_scroll = self.prefs_scroll.clamp(0.0, (geom.height - geom.content.height).max(0.0));
+        self.prefs_scroll = self.prefs_scroll.clamp(0.0, geom.most());
     }
 
     fn scroll_prefs(&mut self, by: f32) {
         let page = self.prefs_page();
         let geom = self.prefs_geom(&page);
-        self.prefs_scroll = (self.prefs_scroll + by).clamp(0.0, (geom.height - geom.content.height).max(0.0));
+        self.prefs_scroll = (self.prefs_scroll + by).clamp(0.0, geom.most());
         self.damage.mark(Damage::Full);
     }
 
@@ -1048,7 +1324,7 @@ impl SonariApp {
             self.prefs_scroll = 0.0;
             // It was on what was found, which is not of the page there again.
             self.prefs_nav.focus = None;
-        } else if state.choosing {
+        } else if state.choosing || !state.chosen.is_empty() {
             state.choose(false, still);
         } else if state.search_focused || !state.search.is_empty() {
             state.search = TextField::new("", 200);
@@ -1067,21 +1343,26 @@ impl SonariApp {
         const A: u16 = b'A' as u16;
         const Z: u16 = b'Z' as u16;
         const F10: u16 = 0x79;
-        // The homepage's field has its own keys, but for the one that goes on from it.
-        let writing = self.pref_field.is_some();
-        if mods.alt || (writing && key != vk::TAB) {
+        // A field typed in has its own keys, but for the one that goes on from it.
+        let writing = self.pref_field.as_ref().map(|(key, _)| *key);
+        if mods.alt || (writing.is_some() && key != vk::TAB) {
             return false;
         }
         match key {
             vk::TAB if !mods.ctrl => {
-                if writing {
-                    self.commit_homepage(window);
-                    self.prefs_nav.focus = Some(PrefHit::Control(Key::Homepage));
+                if let Some(written) = writing {
+                    self.commit_field(window);
+                    self.prefs_nav.focus = Some(PrefHit::Control(written));
                 }
                 self.tab_along(mods.shift);
                 return true;
             }
-            vk::ESCAPE => return self.prefs_escape(),
+            vk::ESCAPE => {
+                if !self.prefs_escape() {
+                    self.leave(window);
+                }
+                return true;
+            }
             _ => {}
         }
         let page = self.prefs_page();
@@ -1097,7 +1378,7 @@ impl SonariApp {
                 }
                 vk::ENTER | vk::DOWN if self.prefs_search_focused => {
                     let geom = self.prefs_geom(&page);
-                    let first = self.prefs_stops(&page, &geom).into_iter().nth(2);
+                    let first = self.prefs_stops(&page, &geom).into_iter().find(|stop| matches!(stop, PrefHit::Page(_) | PrefHit::Control(_) | PrefHit::Picture(..) | PrefHit::List(_)));
                     if let Some(first) = first.filter(|_| key == vk::DOWN || !self.prefs_search.is_empty()) {
                         self.focus_pref(first);
                     }
@@ -1116,14 +1397,17 @@ impl SonariApp {
             Some(PrefHit::List(ListHit::Line(n))) => Some(n),
             _ => None,
         };
-        let room = self.layout.page.height;
+        let room = self.prefs_geom(&page).content.height;
         let entry = |n: usize| page.list.as_ref().and_then(|list| list.entries.get(n));
-        let some_go = lines.iter().any(|&n| entry(n).is_some_and(|entry| entry.goes));
+        let boxed = page.list.as_ref().is_some_and(|list| list.boxed);
+        let some_go = lines.iter().any(|&n| boxed || entry(n).is_some_and(|entry| entry.goes));
         self.page_mods = mods;
         match key {
             A if mods.ctrl && some_go => {
-                let still = self.reduced_motion();
-                self.prefs_nav.state.choose(true, still);
+                if !boxed {
+                    let still = self.reduced_motion();
+                    self.prefs_nav.state.choose(true, still);
+                }
                 if let Some(list) = &page.list {
                     self.prefs_nav.state.pick_all(list);
                 }
@@ -1136,29 +1420,47 @@ impl SonariApp {
                 }
                 self.prefs_up();
             }
-            vk::UP | vk::DOWN => return self.arrow_along(window, key == vk::DOWN, line, &lines, mods),
+            vk::UP | vk::DOWN => return self.arrow_along(key == vk::DOWN, line, &lines, mods),
             vk::LEFT | vk::RIGHT => {
-                let Some(PrefHit::Control(key_of)) = self.prefs_nav.focus else {
-                    return false;
-                };
-                return self.nudge_slider(window, key_of, key == vk::RIGHT);
+                let by = if key == vk::RIGHT { 1 } else { -1 };
+                match self.prefs_nav.focus {
+                    Some(PrefHit::Pane(pane)) => {
+                        let at = Pane::ALL.iter().position(|&p| p == pane).unwrap_or(0);
+                        let to = Pane::ALL[at.saturating_add_signed(by).min(Pane::ALL.len() - 1)];
+                        self.set_pane(to);
+                        self.focus_pref(PrefHit::Pane(to));
+                    }
+                    Some(PrefHit::Picture(of, n)) => self.pick_beside(window, of, n, by),
+                    Some(PrefHit::Half(n)) => {
+                        let to = n.saturating_add_signed(by);
+                        if let Some((_, place)) = page.halves.get(to) {
+                            self.go_to(place.clone());
+                            self.focus_pref(PrefHit::Half(to));
+                        }
+                    }
+                    _ => return false,
+                }
             }
             vk::HOME | vk::END | vk::PAGE_UP | vk::PAGE_DOWN => {
                 let down = matches!(key, vk::END | vk::PAGE_DOWN);
                 let whole = matches!(key, vk::HOME | vk::END);
                 match line {
                     Some(now) => {
-                        let by = if whole { lines.len() } else { (room / (super::prefs_list::LINE_H * self.scale)) as usize }.max(2) as isize - 1;
+                        let tall = page.list.as_ref().map_or(1.0, |list| list.line_h()) * self.scale;
+                        let by = if whole { lines.len() } else { (room / tall) as usize }.max(2) as isize - 1;
                         if let Some(to) = beside(&lines, Some(now), if down { by } else { -by }) {
-                            self.focus_pref(PrefHit::List(ListHit::Line(to)));
+                            self.go_to_line(to, mods);
                         }
                     }
                     None => self.scroll_prefs(if whole { f32::MAX } else { room * 0.85 } * if down { 1.0 } else { -1.0 }),
                 }
             }
             vk::DELETE => {
-                let chosen = &self.prefs_nav.state.chosen;
-                let ids: HashSet<String> = if chosen.is_empty() { line.and_then(entry).filter(|entry| entry.goes).map(|entry| entry.id.clone()).into_iter().collect() } else { chosen.clone() };
+                let state = &self.prefs_nav.state;
+                let ids: HashSet<String> = match &page.list {
+                    Some(list) if !state.chosen.is_empty() => state.going(list),
+                    _ => line.and_then(entry).filter(|entry| entry.goes).map(|entry| entry.id.clone()).into_iter().collect(),
+                };
                 if ids.is_empty() {
                     return false;
                 }
@@ -1179,6 +1481,13 @@ impl SonariApp {
                 };
                 self.prefs_nav.ring = true;
                 match focus {
+                    PrefHit::List(ListHit::Line(n)) if boxed => {
+                        if key == vk::SPACE && entry(n).is_some_and(|entry| entry.control.is_some()) {
+                            self.use_control(window, Key::Line(n));
+                        } else {
+                            self.open_line_of_list(window, n);
+                        }
+                    }
                     PrefHit::List(ListHit::Line(n)) if key == vk::SPACE || self.prefs_nav.state.choosing => {
                         let has = entry(n).is_some_and(|entry| matches!(entry.control, Some(Control::Toggle(_) | Control::Choice(..) | Control::Button(_))));
                         if has && !self.prefs_nav.state.choosing {
@@ -1204,7 +1513,7 @@ impl SonariApp {
     }
 
     /// Up and Down: along the lines, along the sections, or the page itself.
-    fn arrow_along(&mut self, window: &mut MakoAppWindow, down: bool, line: Option<usize>, lines: &[usize], mods: WinModifiers) -> bool {
+    fn arrow_along(&mut self, down: bool, line: Option<usize>, lines: &[usize], mods: WinModifiers) -> bool {
         let by = if down { 1 } else { -1 };
         match self.prefs_nav.focus {
             Some(PrefHit::List(ListHit::Line(_))) => {
@@ -1212,27 +1521,20 @@ impl SonariApp {
                     // Up from the first goes back to what is over the lines.
                     self.tab_along(true);
                 } else if let Some(to) = beside(lines, line, by) {
-                    self.focus_pref(PrefHit::List(ListHit::Line(to)));
-                    let page = self.prefs_page();
-                    if mods.shift
-                        && self.prefs_nav.state.choosing
-                        && let Some(list) = &page.list
-                    {
-                        self.prefs_nav.state.pick(list, to, true);
-                    }
+                    self.go_to_line(to, mods);
                 }
             }
-            Some(PrefHit::Pane(pane)) => {
-                let at = Pane::ALL.iter().position(|&p| p == pane).unwrap_or(0);
-                let to = Pane::ALL[at.saturating_add_signed(by).min(Pane::ALL.len() - 1)];
-                self.set_pane(to);
-                self.focus_pref(PrefHit::Pane(to));
-            }
-            Some(PrefHit::Control(key)) => {
-                if !self.nudge_slider(window, key, !down) {
-                    self.tab_along(!down);
+            Some(PrefHit::Side(n)) => {
+                let page = self.prefs_page();
+                let items = page.side.as_ref().map_or(&[][..], |side| &side.items);
+                let to = n.saturating_add_signed(by).min(items.len().saturating_sub(1));
+                if let Some(item) = items.get(to).filter(|_| to != n) {
+                    self.go_to(item.place.clone());
+                    self.focus_pref(PrefHit::Side(to));
                 }
             }
+            // The way on from the sections is down, and there is none up.
+            Some(PrefHit::Pane(_)) if !down => {}
             Some(_) => self.tab_along(!down),
             None if down && !lines.is_empty() && self.prefs_nav.place.up().is_some() => self.focus_pref(PrefHit::List(ListHit::Line(lines[0]))),
             None => self.scroll_prefs(by as f32 * LINE_SCROLL * self.scale),
@@ -1241,15 +1543,47 @@ impl SonariApp {
         true
     }
 
+    /// The keyboard goes to line `n`: with it goes what is chosen, in a box, or with Shift what lies
+    /// between while lines are chosen.
+    fn go_to_line(&mut self, n: usize, mods: WinModifiers) {
+        self.focus_pref(PrefHit::List(ListHit::Line(n)));
+        let page = self.prefs_page();
+        let state = &mut self.prefs_nav.state;
+        match &page.list {
+            Some(list) if list.boxed => state.select(list, n, false, mods.shift),
+            Some(list) if mods.shift && state.choosing => state.pick(list, n, true),
+            _ => {}
+        }
+    }
+
     /// Return or the space bar on a control: what a click there does.
     fn use_control(&mut self, window: &mut MakoAppWindow, key: Key) {
-        if key == Key::Homepage {
-            return self.edit_homepage();
-        }
-        if !self.open_control(key) {
+        if !self.open_choice(key) {
             self.activate_pref(window, PrefHit::Control(key));
         }
     }
+
+    /// The picture after (or before) the `n`th of `key` is chosen, as the arrows do.
+    fn pick_beside(&mut self, window: &mut MakoAppWindow, key: Key, n: usize, by: isize) {
+        let page = self.prefs_page();
+        let to = match page.row(key, self.strings()).map(|row| row.control) {
+            Some(Control::Pictures(all, _)) => n.checked_add_signed(by).filter(|&to| to < all.len()),
+            // Along those that are seen.
+            Some(Control::Symbols(chosen)) => super::profile_picks::beside_on_line(chosen, n, by),
+            _ => None,
+        };
+        if let Some(to) = to {
+            self.pick_pref(window, key, to);
+            self.focus_pref(PrefHit::Picture(key, to));
+        }
+    }
+}
+
+/// The folders of Favorites there are, by their ids: their names are set in by how deep they are.
+pub(super) fn folder_names(library: &Library) -> Vec<(u64, String)> {
+    let mut folders = Vec::new();
+    super::widgets::editing::folders(&library.favorites, 0, &mut folders);
+    folders.into_iter().map(|(folder, deep)| (folder.id, format!("{}{}", "\u{2003}".repeat(deep), folder.label()))).collect()
 }
 
 /// Whether nothing of `known` is `same`.
@@ -1321,11 +1655,13 @@ mod tests {
     }
 
     #[test]
-    fn removing_extensions_says_which_or_how_many() {
+    fn removing_says_which_or_how_many() {
         let t = shell_core::i18n::sonari_strings_in(shell_core::Language::EnUs);
-        let one = RemoveAsk { ids: vec!["a".into()], name: "Tradutor".into() }.words(t);
-        assert!(one.0.contains("Tradutor"));
-        let many = RemoveAsk { ids: vec!["a".into(), "b".into(), "c".into()], name: "Tradutor".into() }.words(t);
-        assert!(many.0.contains('3') && !many.0.contains("Tradutor"));
+        for what in [Gone::Extensions, Gone::Data] {
+            let one = RemoveAsk { what, ids: vec!["a".into()], name: "Tradutor".into() }.words(t);
+            assert!(one.0.contains("Tradutor"));
+            let many = RemoveAsk { what, ids: vec!["a".into(), "b".into(), "c".into()], name: "Tradutor".into() }.words(t);
+            assert!(many.0.contains('3') && !many.0.contains("Tradutor"));
+        }
     }
 }

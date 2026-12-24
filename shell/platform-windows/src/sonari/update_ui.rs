@@ -1,10 +1,11 @@
-//! What a window does with Sonari's newer versions: the Updates section of the Settings, the word
+//! What a window does with Sonari's newer versions: the section about Sonari in the Settings, the word
 //! that one is ready, and starting again for it.
 
 use shell_core::sonari::update::{ReopenWindow, Stage, Trouble};
 
 use super::dialog::{Ask, AskKind};
-use super::prefs::{Control, Group, Pane, UPDATE_ICON};
+use super::prefs::{Control, Group, Pane};
+use super::prefs_form::UPDATE_ICON;
 use super::{BLANK_URL, Damage, SonariApp, Surface, history_page, together};
 use crate::app_window::MakoAppWindow;
 
@@ -29,14 +30,14 @@ impl SonariApp {
         }
         // Said once, to who is not looking at it already.
         let ready = |stage: Stage| matches!(stage, Stage::Ready { .. });
-        if ready(look.stage) && !ready(before) && self.active && !opened {
+        if ready(look.stage) && !ready(before) && self.active && !opened && !self.is_settings() {
             self.say(self.strings().update_notice);
         }
     }
 
     /// Whether the updates are on screen: their section, or a search of the Settings.
     fn shows_updates(&self) -> bool {
-        self.surface() == Surface::Settings && (self.pane() == Pane::Updates || !self.prefs_search.is_empty())
+        self.surface() == Surface::Settings && (self.pane() == Pane::About || !self.prefs_search.is_empty())
     }
 
     /// Has Sonari's own icon read once `groups` show it.
@@ -47,7 +48,7 @@ impl SonariApp {
         }
     }
 
-    /// The Updates section opens: a first look does not wait for Sonari to settle.
+    /// The section about Sonari opens: a first look does not wait for Sonari to settle.
     pub(super) fn entered_updates(&mut self) {
         if self.settings().auto_update {
             self.shared.updates.look_when_due(true);
@@ -64,7 +65,6 @@ impl SonariApp {
             Stage::Ready { .. } => self.ask_restart(window),
             Stage::Failed(Trouble::Folder) => {
                 self.open_tab(window, super::update::PAGE, true);
-                self.after_switch(window);
             }
             Stage::Unknown | Stage::Newest | Stage::Failed(_) => self.shared.updates.look_now(self.settings().auto_update),
         }
@@ -101,8 +101,11 @@ impl SonariApp {
             maximized: window.is_maximized() && self.full_screen.is_none(),
             tabs: loose().map(|t| t.url.clone()).collect(),
             stacks: loose().map(|t| t.stack).collect(),
+            // The one in front is looked at until now, but that is no news to write down.
+            seen: loose().map(|t| t.seen).collect(),
             front: tabs.iter().position(|t| Some(t.id) == front).unwrap_or(0),
             group: self.tabs.group(),
+            profile: self.profile.clone(),
         }
     }
 }

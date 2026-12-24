@@ -29,6 +29,10 @@ use super::scene::Scene;
 /// A line and a part's heading, in DIPs.
 pub(super) const LINE_H: f32 = 50.0;
 const HEAD_H: f32 = 32.0;
+/// The same in a box, where a line has one line of words.
+const BOX_LINE_H: f32 = 29.0;
+/// Its name with the line under it, and what is left before the first line of what it names.
+const BOX_HEAD_H: f32 = 34.0;
 /// Between a part's card and the next part's heading.
 const PART_GAP: f32 = 12.0;
 /// Lines placed past each edge of the page, so a quick scroll never shows a gap.
@@ -180,6 +184,9 @@ pub(super) struct List {
     pub add: Option<&'static str>,
     /// It is the page, and not the end of a section.
     pub whole: bool,
+    /// It scrolls in a box of its own, with what can be done under it: a click chooses a line there
+    /// and a second one opens it (`prefs_sites.rs`).
+    pub boxed: bool,
     /// What [`List::arrange`] made of it: how it is listed now, and its rows.
     pub order: Order,
     pub show: Show,
@@ -199,6 +206,7 @@ impl List {
             shows: Vec::new(),
             add: None,
             whole: true,
+            boxed: false,
             order: Order::Name,
             show: Show::All,
             searching: false,
@@ -207,11 +215,22 @@ impl List {
         }
     }
 
+    /// How tall a line of it is, in DIPs.
+    pub(super) fn line_h(&self) -> f32 {
+        if self.boxed { BOX_LINE_H } else { LINE_H }
+    }
+
+    pub(super) fn head_h(&self) -> f32 {
+        if self.boxed { BOX_HEAD_H } else { HEAD_H }
+    }
+
     /// Puts the entries in order under their parts, with those only that `state` lets through.
     pub(super) fn arrange(&mut self, state: &ListState) {
+        // What is looked for has no say once the field for it is gone.
+        let typed = if self.has_tools() { state.search.text() } else { "" };
         self.order = if self.orders.contains(&state.order) { state.order } else { self.orders.first().copied().unwrap_or_default() };
         self.show = if self.shows.iter().any(|(show, _)| *show == state.show) { state.show } else { Show::All };
-        let words: Vec<String> = state.search.text().split_whitespace().map(str::to_lowercase).collect();
+        let words: Vec<String> = typed.split_whitespace().map(str::to_lowercase).collect();
         self.searching = !words.is_empty();
         let mut kept: Vec<(usize, String)> = self
             .entries
@@ -224,6 +243,7 @@ impl List {
             })
             .map(|(n, entry)| (n, entry.title.to_lowercase()))
             .collect();
+        let (line_h, head_h) = (self.line_h(), self.head_h());
         let entries = &self.entries;
         let first = |n: usize| match self.order {
             Order::Name => 0,
@@ -248,12 +268,12 @@ impl List {
                 if self.parts.get(own).is_some_and(|name| !name.is_empty()) {
                     self.rows.push(Shown::Head(own));
                     self.tops.push(y);
-                    y += HEAD_H;
+                    y += head_h;
                 }
             }
             self.rows.push(Shown::Line(n));
             self.tops.push(y);
-            y += LINE_H;
+            y += line_h;
         }
         self.tops.push(y);
     }
@@ -281,12 +301,12 @@ impl List {
     }
 
     /// Whether it has a search, an order and a filter: a long one does, and any that is a page.
-    fn has_tools(&self) -> bool {
-        !self.entries.is_empty() && (self.whole || self.entries.len() > FEW)
+    pub(super) fn has_tools(&self) -> bool {
+        !self.entries.is_empty() && (self.whole && !self.boxed || self.entries.len() > FEW)
     }
 
     /// The rows that reach into `top..bottom` (DIPs below the first), a few more each side.
-    fn visible(&self, top: f32, bottom: f32) -> Range<usize> {
+    pub(super) fn visible(&self, top: f32, bottom: f32) -> Range<usize> {
         let n = self.rows.len();
         let first = self.tops[1..].partition_point(|&end| end <= top);
         let last = self.tops[..n].partition_point(|&start| start < bottom);
@@ -299,19 +319,19 @@ impl List {
         let (label, control) = match key {
             Key::Line(n) => {
                 let entry = self.entries.get(n)?;
-                (entry.title.clone(), entry.control.clone()?)
+                (entry.title.as_str(), entry.control.clone()?)
             }
             Key::ListOrder => {
                 let at = self.orders.iter().position(|order| *order == self.order)?;
-                (String::new(), Control::Choice(self.orders.iter().map(|order| order.label(t).to_string()).collect(), at))
+                ("", Control::Choice(self.orders.iter().map(|order| order.label(t).to_string()).collect(), at))
             }
             Key::ListShow => {
                 let at = self.shows.iter().position(|(show, _)| *show == self.show)?;
-                (String::new(), Control::Choice(self.shows.iter().map(|(_, label)| label.clone()).collect(), at))
+                ("", Control::Choice(self.shows.iter().map(|(_, label)| label.clone()).collect(), at))
             }
             _ => return None,
         };
-        Some(Row { key, label, control, page: None })
+        Some(Row::new(key, label, control))
     }
 
     /// How many there are, or how many of them are listed.
@@ -401,9 +421,38 @@ impl ListState {
         self.anchor = Some(entry.id.clone());
     }
 
+    /// A click on line `n` of a list in a box: it alone is chosen; with `more` it is one more, or
+    /// one less, and with `through` all from the last one chosen are.
+    pub(super) fn select(&mut self, list: &List, n: usize, more: bool, through: bool) {
+        let Some(entry) = list.entries.get(n) else {
+            return;
+        };
+        let lines: Vec<usize> = list.lines().collect();
+        let place = |id: &str| lines.iter().position(|&k| list.entries[k].id == id);
+        let from = self.anchor.as_deref().filter(|_| through).and_then(place);
+        if let (Some(from), Some(to)) = (from, place(&entry.id)) {
+            if !more {
+                self.chosen.clear();
+            }
+            self.chosen.extend(lines[from.min(to)..=from.max(to)].iter().map(|&k| list.entries[k].id.clone()));
+            return;
+        }
+        if !more {
+            self.chosen = HashSet::from([entry.id.clone()]);
+        } else if !self.chosen.remove(&entry.id) {
+            self.chosen.insert(entry.id.clone());
+        }
+        self.anchor = Some(entry.id.clone());
+    }
+
+    /// Those chosen that can be taken out of `list`.
+    pub(super) fn going(&self, list: &List) -> HashSet<String> {
+        list.entries.iter().filter(|entry| entry.goes && self.chosen.contains(&entry.id)).map(|entry| entry.id.clone()).collect()
+    }
+
     /// Every line listed, or none when they all were.
     pub(super) fn pick_all(&mut self, list: &List) {
-        let all: HashSet<String> = list.lines().map(|n| &list.entries[n]).filter(|entry| entry.goes).map(|entry| entry.id.clone()).collect();
+        let all: HashSet<String> = list.lines().map(|n| &list.entries[n]).filter(|entry| entry.goes || list.boxed).map(|entry| entry.id.clone()).collect();
         self.chosen = if all.is_subset(&self.chosen) { HashSet::new() } else { all };
     }
 
@@ -416,8 +465,13 @@ impl ListState {
         };
         let lines = list.rows.iter().filter(|row| is_gone(row)).count();
         self.gap_at = first;
-        self.gap = Spring1D::new(if still { 0.0 } else { (lines as f32 * LINE_H).min(MOST_GAP) });
+        self.gap = Spring1D::new(if still { 0.0 } else { (lines as f32 * list.line_h()).min(MOST_GAP) });
         self.gap.set_target(0.0);
+    }
+
+    /// How far the lines from row `row` on still have to come up, in DIPs.
+    pub(super) fn gap(&self, row: usize) -> f32 {
+        if row >= self.gap_at { self.gap.value.max(0.0) } else { 0.0 }
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -469,40 +523,50 @@ pub(super) enum ListHit {
     Check(usize),
     /// Its cross.
     Drop(usize),
+    /// Its chevron, in a list where a click only chooses the line.
+    Open(usize),
+}
+
+impl ListHit {
+    /// Whether it is of one of the lines, which may scroll in less than the page.
+    pub(super) fn is_in_line(self) -> bool {
+        matches!(self, Self::Line(_) | Self::Check(_) | Self::Drop(_) | Self::Open(_))
+    }
 }
 
 /// A button over the lines.
 #[derive(Clone, Debug, PartialEq)]
-struct Button {
-    hit: ListHit,
-    rect: RectF,
-    caption: &'static str,
+pub(super) struct Button {
+    pub hit: ListHit,
+    pub rect: RectF,
+    pub caption: &'static str,
     /// What is waited for: in the accent.
-    strong: bool,
-    off: bool,
+    pub strong: bool,
+    pub off: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ListGeom {
-    search: Option<RectF>,
-    said: RectF,
-    buttons: Vec<Button>,
-    add_field: Option<RectF>,
-    wrong: Option<RectF>,
-    heads: Vec<(usize, RectF)>,
-    cards: Vec<RectF>,
+    pub boxed: bool,
+    pub search: Option<RectF>,
+    pub said: RectF,
+    pub buttons: Vec<Button>,
+    pub add_field: Option<RectF>,
+    pub wrong: Option<RectF>,
+    pub heads: Vec<(usize, RectF)>,
+    pub cards: Vec<RectF>,
     /// The lines on screen: which entry, and where.
     pub lines: Vec<(usize, RectF)>,
     /// The controls of the lines on screen, and the list's own.
     pub controls: Vec<(Key, RectF, RectF)>,
-    empty: Option<RectF>,
+    pub empty: Option<RectF>,
     /// Where the first row is, and the whole of the list's end.
-    top: f32,
+    pub top: f32,
     pub bottom: f32,
-    left: f32,
-    column: f32,
-    scale: f32,
-    edit: f32,
+    pub left: f32,
+    pub column: f32,
+    pub scale: f32,
+    pub edit: f32,
 }
 
 /// Where a list is laid out: its column, where it starts and the part of the window that shows it.
@@ -621,7 +685,7 @@ fn place_lines(text: &mut TextEngine, g: &mut ListGeom, list: &List, state: &Lis
     let (s, left, column, top) = (g.scale, g.left, g.column, g.top);
     let gap = state.gap.value.max(0.0);
     // Where row `row` starts on screen, with those closing up still on their way.
-    let at = |row: usize| (top + (list.tops[row] + if row >= state.gap_at { gap } else { 0.0 }) * s).round();
+    let at = |row: usize| (top + (list.tops[row] + state.gap(row)) * s).round();
     let shown = list.visible((view.y - top) / s - gap, (view.bottom() - top) / s);
     let crosses = list.crosses();
     let mut card: Option<RectF> = None;
@@ -647,8 +711,8 @@ fn place_lines(text: &mut TextEngine, g: &mut ListGeom, list: &List, state: &Lis
                 if let Some(control) = &list.entries[n].control {
                     let wide = control_width(text, control, s).min(column * 0.45).round();
                     let tall = match control {
-                        Control::Toggle(_) => (mako_ui::widgets::switch::TRACK_HEIGHT * s).round(),
-                        _ => (26.0 * s).round(),
+                        Control::Toggle(_) => (super::prefs_form::CHECK * s).round(),
+                        _ => (24.0 * s).round(),
                     };
                     let right = rect.right() - 14.0 * s - after_control(&list.entries[n], crosses, s);
                     g.controls.push((Key::Line(n), rect, RectF::new((right - wide).round(), (rect.center_y() - tall * 0.5).round(), wide, tall)));
@@ -700,6 +764,10 @@ impl ListGeom {
         }
         let &(n, rect) = self.lines.iter().find(|(_, r)| r.contains(x, y))?;
         let entry = list.entries.get(n)?;
+        if self.boxed {
+            let opens = entry.opens != Opens::Nothing && x >= super::prefs_sites::chevron(rect, self.scale).x;
+            return Some(if opens { ListHit::Open(n) } else { ListHit::Line(n) });
+        }
         if choosing {
             return entry.goes.then_some(ListHit::Check(n));
         }
@@ -711,9 +779,9 @@ impl ListGeom {
         match hit {
             ListHit::Search => self.search,
             ListHit::AddField => self.add_field,
-            ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n) => {
+            ListHit::Line(n) | ListHit::Check(n) | ListHit::Drop(n) | ListHit::Open(n) => {
                 let row = list.rows.iter().position(|row| *row == Shown::Line(n))?;
-                Some(RectF::new(self.left, (self.top + list.tops[row] * self.scale).round(), self.column, (LINE_H * self.scale).round()))
+                Some(RectF::new(self.left, (self.top + list.tops[row] * self.scale).round(), self.column, (list.line_h() * self.scale).round()))
             }
             _ => self.buttons.iter().find(|b| b.hit == hit).map(|b| b.rect),
         }
@@ -726,6 +794,15 @@ impl ListGeom {
         let (typing, over): (Vec<&Button>, Vec<&Button>) = self.buttons.iter().filter(|b| !b.off).partition(|b| matches!(b.hit, ListHit::AddOk | ListHit::AddCancel));
         // They are laid out from the right.
         stops.extend(over.iter().rev().map(|b| b.hit));
+        if self.boxed {
+            // Those under a box from the left, but for the one over it.
+            stops.sort_by_key(|hit| match hit {
+                ListHit::Search => 0,
+                ListHit::Undo => 1,
+                ListHit::Remove => 2,
+                _ => 3,
+            });
+        }
         stops.extend(field);
         stops.extend(typing.iter().map(|b| b.hit));
         stops
@@ -758,6 +835,16 @@ pub(super) struct ListView<'a> {
     pub strings: &'a SonariStrings,
     /// What was last done to it, said in the count's place.
     pub said: Option<&'a str>,
+}
+
+impl ListView<'_> {
+    pub(super) fn over(&self, hit: ListHit) -> bool {
+        self.hovered == Some(hit)
+    }
+
+    pub(super) fn held(&self, hit: ListHit) -> bool {
+        self.pressed == Some(hit) && self.over(hit)
+    }
 }
 
 /// The colours of a page's button at rest, under the pointer and held.
@@ -795,7 +882,7 @@ impl Scene {
         }
         if let (Some(rect), Some(field)) = (g.add_field, view.state.adding.as_ref()) {
             let look = TextInputLook { focused: view.state.add_focused, invalid: view.state.wrong, ..TextInputLook::default() };
-            draw_text_input(canvas, &mut self.text, rect, field, t.list_add_hint, look, palette, s);
+            draw_text_input(canvas, &mut self.text, rect, field, t.list_add_hint, look, &super::prefs_form::written_palette(palette), s);
         }
         if let Some(rect) = g.wrong {
             self.text.draw_text_in_rect(canvas, t.list_add_wrong, rect, FontFace::Regular, (Typography::FOOTNOTE * s).round(), palette.destructive);
@@ -824,6 +911,10 @@ impl Scene {
         let size = (Typography::BODY * s).round();
         let none = list.entries.is_empty();
         let (title, detail) = if none { (list.names.empty, list.names.empty_detail) } else { (t.find_none, "") };
+        // Not known yet.
+        if title.is_empty() {
+            return;
+        }
         if !list.whole {
             draw_card(canvas, rect, palette, s);
             return self.text.draw_text_centered(canvas, title, rect, FontFace::Regular, size, palette.secondary);
@@ -840,7 +931,7 @@ impl Scene {
         let Some(entry) = view.list.entries.get(n) else {
             return;
         };
-        let on = |hit: Option<ListHit>| matches!(hit, Some(ListHit::Line(k) | ListHit::Check(k) | ListHit::Drop(k)) if k == n);
+        let on = |hit: Option<ListHit>| matches!(hit, Some(ListHit::Line(k) | ListHit::Check(k) | ListHit::Drop(k) | ListHit::Open(k)) if k == n);
         let hovered = on(view.hovered);
         let chosen = state.chosen.contains(&entry.id);
         let icon = g.icon(rect);
@@ -885,8 +976,8 @@ impl Scene {
         }
         // While lines are chosen a click opens none.
         if entry.opens != Opens::Nothing && !state.choosing {
-            let glyph = if entry.opens == Opens::Edit { cup::PENCIL } else { cup::CHEVRON_RIGHT };
-            let mask = self.glyphs.mask(glyph, (11.0 * s).round() as u32);
+            let (glyph, size) = if entry.opens == Opens::Edit { (cup::PENCIL, 17.0) } else { (cup::CHEVRON_RIGHT, 11.0) };
+            let mask = self.glyphs.mask(glyph, (size * s).round() as u32);
             canvas.blit_centered_mask(mask, rect.right() - 18.0 * s, rect.center_y(), with_alpha(palette.primary, if hovered { 0.55 } else { 0.3 }));
         }
         if entry.goes && !state.choosing && hovered {
@@ -901,7 +992,7 @@ impl Scene {
         }
     }
 
-    fn draw_mark(&mut self, canvas: &mut Canvas<'_>, mark: &Mark, rect: RectF, view: &ListView<'_>, palette: &Palette, s: f32) {
+    pub(super) fn draw_mark(&mut self, canvas: &mut Canvas<'_>, mark: &Mark, rect: RectF, view: &ListView<'_>, palette: &Palette, s: f32) {
         match mark {
             Mark::Site(site) => self.draw_site_mark(canvas, site, rect, view.sites),
             Mark::Extension(key, on) => self.draw_extension_mark(canvas, key, *on, rect, view.extensions, palette, s),
@@ -1078,6 +1169,31 @@ mod tests {
         state.pick(&list, 3, false);
         let g = laid(&list, &state, 0.0);
         assert_eq!(g.hit(&list, true, remove.rect.center_x(), remove.rect.center_y()), Some(ListHit::Remove));
+    }
+
+    /// As in Safari's: a click has it alone, Ctrl one more or less, Shift all between.
+    #[test]
+    fn in_a_box_a_click_chooses_a_line_and_the_keys_held_more_of_them() {
+        let mut list = sites(8);
+        list.boxed = true;
+        list.entries[4].goes = false;
+        let mut state = ListState::default();
+        list.arrange(&state);
+        assert!((list.tops[1] - list.tops[0] - BOX_LINE_H).abs() < 0.01);
+        let chosen = |state: &ListState| {
+            let mut all: Vec<usize> = list.entries.iter().enumerate().filter(|(_, e)| state.chosen.contains(&e.id)).map(|(n, _)| n).collect();
+            all.sort_unstable();
+            all
+        };
+        state.select(&list, 2, false, false);
+        state.select(&list, 6, false, false);
+        assert_eq!(chosen(&state), [6]);
+        state.select(&list, 3, false, true);
+        assert_eq!(chosen(&state), [3, 4, 5, 6]);
+        state.select(&list, 5, true, false);
+        assert_eq!(chosen(&state), [3, 4, 6]);
+        assert_eq!(state.going(&list).len(), 2, "one that has nothing of its own is chosen, and stays");
+        assert!(!state.choosing, "with no boxes to tick");
     }
 
     #[test]
