@@ -821,7 +821,7 @@ impl Island {
     /// The page that comes and the one it pushes out, while they move.
     pub fn sliding(&self) -> Option<IslandSlide> {
         let (pushes, from) = self.pushes;
-        (!self.slide.is_still() && self.view.is_open()).then(|| IslandSlide {
+        (!self.slide.is_still() && self.view.is_open()).then_some(IslandSlide {
             pushes,
             from,
             left: self.slide.value / ISLAND_TRAVEL,

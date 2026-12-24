@@ -275,7 +275,7 @@ fn luminance_of(rect: ScreenRect, pixel: impl Fn(i32, i32) -> Option<u32>) -> Op
         sum += 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
         count += 1;
     }
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 #[cfg(test)]

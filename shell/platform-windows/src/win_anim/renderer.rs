@@ -2391,7 +2391,7 @@ mod tests {
                 let most = 93.0 * GLIDE_RATE / 2.0 / rate;
                 assert!((before.x - now.x) as f32 <= most, "{rate} Hz: jumped {} px", before.x - now.x);
                 assert_eq!((now.y, now.width, now.height), (1010, 52, 52));
-                there = there.or((now == closed).then(|| frame as f32 / rate));
+                there = there.or((now == closed).then_some(frame as f32 / rate));
                 before = now;
             }
             let there = there.expect("gets there");
