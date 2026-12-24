@@ -16,5 +16,6 @@
 //!
 //! Major ABI versions (`60 / 6 / 62 / 62`) are verified at load time before any struct access.
 
+pub(crate) mod demuxer;
 pub(crate) mod ffi;
 pub(crate) mod wrappers;
