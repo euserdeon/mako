@@ -59,6 +59,22 @@ function Get-Sum([string]$Path) {
     (Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# The libraries that are inside the program, each with the license files it comes with.
+function Get-Licenses {
+    $names = @(& cargo tree --locked -p sonari-bin -e normal --target x86_64-pc-windows-msvc --prefix none --format "{p}") |
+        ForEach-Object { ($_ -split " ")[0..1] -join " " } | Sort-Object -Unique
+    if ($LASTEXITCODE -or -not $names) { throw "cargo tree failed ($LASTEXITCODE)" }
+    $about = (& cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc) | ConvertFrom-Json
+    $line = "=" * 80
+    $all = foreach ($one in $about.packages | Where-Object { $_.source -and "$($_.name) v$($_.version)" -in $names } | Sort-Object name, version) {
+        "$line`n$($one.name) $($one.version)`n$($one.license)`n$($one.repository)`n$line`n"
+        $files = @(Get-ChildItem (Split-Path $one.manifest_path) -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)' })
+        foreach ($file in $files) { [System.IO.File]::ReadAllText($file.FullName).Trim() + "`n" }
+    }
+    if (-not $all) { throw "No library was found: the licenses would be missing." }
+    ($all -join "`n").Replace("`r`n", "`n").Replace("`n", "`r`n")
+}
+
 # The picture beside the installer's first and last page: Sonari's icon on its own soft sky.
 function New-SidePicture([string]$Icon, [string]$Path) {
     Add-Type -AssemblyName System.Drawing
@@ -150,14 +166,20 @@ try {
         "Sonari is free software under the GNU General Public License, version 3 (LICENSE.txt).",
         "Its source code: https://github.com/euserdeon/mako/tree/$Commit",
         "",
-        "Trackers are recognized with EasyPrivacy, by the EasyList authors (https://easylist.to),",
-        "under the GNU General Public License, version 3 or later.",
-        "The icons are Cupertino Icons (LICENSE-CupertinoIcons.txt)."
+        "Trackers and ads are recognized with EasyPrivacy and EasyList, by the EasyList authors",
+        "(https://easylist.to), with the uBlock filters, by Raymond Hill and the uBlock Origin",
+        "contributors (https://github.com/uBlockOrigin/uAssets), and with the AdGuard",
+        "Spanish/Portuguese filter (https://github.com/AdguardTeam/AdguardFilters). The page scripts",
+        "and stand-ins they name are uBlock Origin's (https://github.com/gorhill/uBlock). All of them",
+        "are under the GNU General Public License, version 3, or later where they say so.",
+        "The icons are Cupertino Icons (LICENSE-CupertinoIcons.txt).",
+        "The libraries inside the program, with their licenses, are in LICENSES.txt."
     )
     Copy-Item $Program (Join-Path $stage "mako-sonari.exe")
     Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
     Copy-Item "crates\mako-ui\assets\cupertino\LICENSE" (Join-Path $stage "LICENSE-CupertinoIcons.txt")
     [System.IO.File]::WriteAllText((Join-Path $stage "SOURCE.txt"), ($about -join "`r`n") + "`r`n", $plain)
+    [System.IO.File]::WriteAllText((Join-Path $stage "LICENSES.txt"), (Get-Licenses), $plain)
 
     $icon = Join-Path $repo "shell\sonari-bin\assets\mako-sonari.ico"
     $side = Join-Path $out "side.bmp"

@@ -30,9 +30,9 @@ use crate::app_window::AppWakeHandle;
 use crate::web::{Server, Streamed, stream};
 
 /// Where the releases are, for people.
-pub(super) const PAGE: &str = "https://github.com/euserdeon/sonari/releases";
+pub(super) const PAGE: &str = "https://github.com/trymakos/sonari/releases";
 const HOST: &str = "github.com";
-const RELEASES: &str = "/euserdeon/sonari/releases";
+const RELEASES: &str = "/trymakos/sonari/releases";
 /// The public half of the key releases are signed with. `scripts/sonari-update-key.ps1` makes both;
 /// with none here, no release is trusted and none is looked for.
 const KEY: &str = include_str!("update-key.txt");
@@ -763,8 +763,8 @@ mod tests {
         (port, served)
     }
 
-    const LATEST: &str = "/euserdeon/sonari/releases/latest/download/sonari-update.json";
-    const PROGRAM: &str = "/euserdeon/sonari/releases/download/v0.2.0/mako-sonari.exe";
+    const LATEST: &str = "/trymakos/sonari/releases/latest/download/sonari-update.json";
+    const PROGRAM: &str = "/trymakos/sonari/releases/download/v0.2.0/mako-sonari.exe";
     const OLD: &[u8] = b"the one that runs";
     const NEW: &[u8] = b"the one that is newer";
 

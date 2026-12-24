@@ -96,7 +96,7 @@ Sonari alone, with its installer (NSIS 3) and what it updates itself with:
 .\scripts\package-sonari.ps1 -Unsigned
 ```
 
-Its version is its own, in `shell/sonari-bin/Cargo.toml`. For a release, make the key once with `scripts/sonari-update-key.ps1` and leave `-Unsigned` out: Sonari only takes updates signed with it.
+Its version is its own, in `shell/sonari-bin/Cargo.toml`. Its releases are in [trymakos/sonari](https://github.com/trymakos/sonari/releases), where Sonari looks for newer ones. For a release, leave `-Unsigned` out: Sonari only takes updates signed with the private half of its key, which `scripts/sonari-update-key.ps1` made once and is not in this repository.
 
 Keep all ten executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-sonari.exe`, `mako-ctl.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 

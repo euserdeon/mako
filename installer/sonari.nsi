@@ -26,7 +26,7 @@ RequestExecutionLevel user
 !endif
 !define PROGRAM "mako-sonari.exe"
 !define ENTRY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Mako${NAME}"
-!define SITE "https://github.com/euserdeon/sonari"
+!define SITE "https://github.com/trymakos/sonari"
 
 Name "${NAME}"
 OutFile "${OUT}"
@@ -182,6 +182,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${PROGRAM}.part"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\LICENSE-CupertinoIcons.txt"
+  Delete "$INSTDIR\LICENSES.txt"
   Delete "$INSTDIR\SOURCE.txt"
   Delete "$INSTDIR\uninstall.exe"
   ; Never what someone else put in the folder.
