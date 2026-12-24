@@ -120,6 +120,11 @@ pub struct DecodedVideoFrame {
     payload: DecodedPayload,
 }
 
+// SAFETY: `ID3D11Texture2D` lives on Mako's multithread-protected `ID3D11Device` (`Gpu::alone_video`),
+// and `AvFrame` owns refcounted buffers; ownership transfers cleanly from the decode thread to the
+// presentation thread with no aliased mutable access.
+unsafe impl Send for DecodedVideoFrame {}
+
 impl DecodedVideoFrame {
     /// Borrows this decoded frame as a [`VideoFrameSurface`] without copying plane bytes.
     pub fn as_surface(&self) -> Option<VideoFrameSurface<'_>> {

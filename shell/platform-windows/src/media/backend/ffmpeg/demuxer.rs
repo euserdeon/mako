@@ -180,6 +180,35 @@ impl<T> BoundedPacketQueue<T> {
         self.not_empty.notify_all();
     }
 
+    /// Pops the next queued item without blocking, skipping any stale-generation entries.
+    pub(crate) fn try_pop(&self) -> Option<(T, SeekGeneration)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some((item, generation)) = state.items.pop_front() {
+            self.not_full.notify_one();
+            if generation.is_current(state.generation) {
+                return Some((item, generation));
+            }
+        }
+        None
+    }
+
+    /// Inspects the front current-generation item without popping, discarding any leading stale
+    /// items first.
+    pub(crate) fn peek_with<R>(&self, f: impl FnOnce(&T, SeekGeneration) -> R) -> Option<R> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some((_, generation)) = state.items.front() {
+            if generation.is_current(state.generation) {
+                break;
+            }
+            state.items.pop_front();
+            self.not_full.notify_one();
+        }
+        state
+            .items
+            .front()
+            .map(|(item, generation)| f(item, *generation))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.state
             .lock()

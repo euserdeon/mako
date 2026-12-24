@@ -19,5 +19,9 @@
 pub(crate) mod audio_decoder;
 pub(crate) mod demuxer;
 pub(crate) mod ffi;
+pub mod session;
 pub(crate) mod video_decoder;
 pub(crate) mod wrappers;
+
+pub use session::{FfmpegMediaBackend, WakeCallback};
+pub use video_decoder::DecodedVideoFrame;

@@ -20,5 +20,6 @@ pub use audio_ring::{
     audio_ring_channel,
 };
 pub use audio_sink::WasapiAudioSink;
+pub use backend::{DecodedVideoFrame, FfmpegMediaBackend, WakeCallback};
 pub use shader::VideoShaderParams;
 pub use video_pipeline::{VideoFrameSurface, VideoPresenter};

@@ -8,3 +8,5 @@
 //! strictly encapsulated inside `backend::ffmpeg` behind [`media_core::MediaBackend`].
 
 pub mod ffmpeg;
+
+pub use ffmpeg::{DecodedVideoFrame, FfmpegMediaBackend, WakeCallback};
