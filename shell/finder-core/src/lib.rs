@@ -8,6 +8,7 @@
 pub mod config;
 pub mod format;
 pub mod model;
+pub mod picker;
 pub mod sort;
 pub mod state;
 pub mod tags;
@@ -22,6 +23,10 @@ pub use format::{
 pub use model::{
     FileEntry, FileKind, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn,
     SortOrder, SpecialFolderGlyph, ViewMode,
+};
+pub use picker::{
+    PickerError, PickerFilter, PickerMode, PickerRequest, PickerResult, PickerState,
+    is_valid_windows_filename,
 };
 pub use sort::{compare_natural, sort_entries};
 pub use state::{

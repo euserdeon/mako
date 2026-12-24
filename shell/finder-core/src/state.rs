@@ -14,6 +14,7 @@ use crate::model::{
     FileEntry, FileKind, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
     ViewMode,
 };
+use crate::picker::PickerState;
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
 use crate::theme::{FinderTheme, FinderThemeMode};
@@ -916,16 +917,23 @@ impl FinderTab {
 
     /// Recomputes `visible_indices` from the inline quick-filter query (case-insensitive substring).
     pub fn rebuild_visible_indices(&mut self) {
+        self.rebuild_visible_indices_for_picker(None);
+    }
+
+    /// Recomputes `visible_indices`, additionally filtering entries by active [`PickerState`] when
+    /// Finder runs as a modal file/folder picker.
+    pub fn rebuild_visible_indices_for_picker(&mut self, picker: Option<&PickerState>) {
         self.visible_indices.clear();
         let query = self.search_query.text().trim().to_ascii_lowercase();
         let filter_inline = !query.is_empty() && !matches!(self.location, FinderLocation::Search { .. });
-        if !filter_inline {
-            self.visible_indices.extend(0..self.entries.len());
-        } else {
-            for (idx, entry) in self.entries.iter().enumerate() {
-                if entry.name.to_ascii_lowercase().contains(&query) {
-                    self.visible_indices.push(idx);
-                }
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(picker) = picker
+                && !picker.entry_is_visible(entry)
+            {
+                continue;
+            }
+            if !filter_inline || entry.name.to_ascii_lowercase().contains(&query) {
+                self.visible_indices.push(idx);
             }
         }
         let max_vis = self.visible_indices.len();
@@ -1018,6 +1026,8 @@ pub struct FinderModel {
     pub quick_look: Option<QuickLookState>,
     pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
+    /// Present when Finder runs as a modal Open/Save/Folder picker for another Mako app.
+    pub picker: Option<PickerState>,
     pub window_focused: bool,
     pub utc_offset_secs: i32,
 }
@@ -1052,6 +1062,7 @@ impl FinderModel {
             quick_look: None,
             go_to_folder: None,
             drag: None,
+            picker: None,
             window_focused: true,
             utc_offset_secs,
         }
@@ -1071,6 +1082,13 @@ impl FinderModel {
         };
         self.theme = FinderTheme::from_appearance(&appearance, os_dark);
         was_dark != dark
+    }
+
+    /// Refreshes the active tab's `visible_indices`, applying active [`PickerState`] filtering if any.
+    pub fn refresh_active_visible(&mut self) {
+        let picker = self.picker.clone();
+        self.active_tab_mut()
+            .rebuild_visible_indices_for_picker(picker.as_ref());
     }
 
     pub fn active_tab(&self) -> &FinderTab {
