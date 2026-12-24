@@ -45,6 +45,24 @@ pub(super) enum PanelPresenter {
     },
 }
 
+impl PanelPresenter {
+    /// As `MenuShader::take_turn`; always where there is no swap chain.
+    fn take_turn(&self) -> bool {
+        match self {
+            Self::Shader { shader, .. } => shader.take_turn(),
+            Self::Layered { .. } => true,
+        }
+    }
+
+    /// As `MenuShader::turn_came`.
+    fn turn_came(&self) -> bool {
+        match self {
+            Self::Shader { shader, .. } => shader.turn_came(),
+            Self::Layered { .. } => true,
+        }
+    }
+}
+
 /// The text of a panel turning from dark to light or back as what is behind it changes: what the
 /// panel looked like until then melts into what it looks like now.
 pub(super) struct InkTurn {
@@ -1272,11 +1290,16 @@ pub(super) fn run_frames(
             if let Some(clock) = clock {
                 clock.arm();
             }
-            // SAFETY: The swap chain or the clock owns `handle` for the panel's lifetime.
-            frame_slot = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
-                || last.elapsed() >= FRAME_STALL;
+            let ready = if clock.is_some() {
+                // SAFETY: The clock owns `handle` for the panel's lifetime.
+                unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+            } else {
+                // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
+                unsafe { (*rt_ptr).presenter.take_turn() }
+            };
+            frame_slot = ready || last.elapsed() >= FRAME_STALL;
             if !frame_slot {
-                // SAFETY: As above.
+                // SAFETY: The swap chain or the clock owns `handle` for the panel's lifetime.
                 let wait = unsafe {
                     MsgWaitForMultipleObjectsEx(
                         Some(&[handle]),
@@ -1286,7 +1309,10 @@ pub(super) fn run_frames(
                     )
                 };
                 // A frame slot, or no wake-up within 100 ms (never stall the frames).
-                frame_slot = wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT;
+                frame_slot = wait == WAIT_TIMEOUT
+                    || wait == WAIT_OBJECT_0
+                        // SAFETY: As for `take_turn`.
+                        && (clock.is_some() || unsafe { (*rt_ptr).presenter.turn_came() });
                 continue;
             }
         } else if waitable.is_none() {
@@ -1456,8 +1482,10 @@ pub(super) fn run_glass_panel<'a>(
             unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
         };
         if excluded
-            && let Ok(shader) = MenuShader::new(ctx, hwnd, win_rect, backdrop.capture_source)
+            && let Ok(mut shader) = MenuShader::new(ctx, hwnd, win_rect, backdrop.capture_source)
         {
+            // Redrawn at rest too (`redraw_dirty`), without waiting for a turn.
+            shader.count_turns();
             if let Some(wh) = shader.waitable_handle() {
                 let _ = unsafe { WaitForSingleObject(wh, 100) };
             }

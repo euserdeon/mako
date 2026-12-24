@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
     IDXGISwapChain2,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 use crate::gpu::Gpu;
@@ -174,10 +176,51 @@ impl DCompContext {
             _target: target,
             _visual: visual,
             waitable_handle,
+            turns: None,
             width: w,
             height: h,
             flags,
         })
+    }
+}
+
+/// Whose turn it is on a swap chain that is to have one frame on its way at a time. Its event comes
+/// once for each frame it takes, those handed over without waiting for it too (the one a window
+/// opens with, or one after a stall). Counted as turns, theirs would keep one more frame waiting in
+/// line from then on, each time that happens, and what is on the screen that much later.
+pub(crate) struct FrameTurns {
+    /// The next frame has its turn.
+    ready: bool,
+    /// Frames handed over before their turn whose event has yet to come.
+    early: u32,
+    /// The last event was that of the last early one: if none follows, it was not early after all.
+    settled: bool,
+}
+
+/// A new chain takes a frame at once, whether or not its first event was waited for already.
+impl Default for FrameTurns {
+    fn default() -> Self {
+        Self { ready: true, early: 0, settled: false }
+    }
+}
+
+impl FrameTurns {
+    /// The chain's event came. Whether the next frame may be drawn.
+    fn came(&mut self) -> bool {
+        self.settled = self.early == 1;
+        if self.early > 0 {
+            self.early -= 1;
+        } else {
+            self.ready = true;
+        }
+        self.ready
+    }
+
+    /// A frame is handed over.
+    fn handed(&mut self) {
+        if !std::mem::take(&mut self.ready) && !std::mem::take(&mut self.settled) {
+            self.early += 1;
+        }
     }
 }
 
@@ -189,6 +232,8 @@ pub struct DCompWindowSurface {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     waitable_handle: Option<HANDLE>,
+    /// `count_turns`.
+    turns: Option<RefCell<FrameTurns>>,
     width: u32,
     height: u32,
     flags: u32,
@@ -204,7 +249,44 @@ impl DCompWindowSurface {
         unsafe { self.swap_chain.GetBuffer(0) }
     }
 
+    /// From now on it keeps count of the turns its event gives (`FrameTurns`). Whoever waits for
+    /// that event itself says so (`turn_came`).
+    pub(crate) fn count_turns(&mut self) {
+        self.turns = Some(RefCell::default());
+    }
+
+    /// Its event was waited for, and came. Whether a frame may be drawn now.
+    pub(crate) fn turn_came(&self) -> bool {
+        self.turns.as_ref().is_none_or(|turns| turns.borrow_mut().came())
+    }
+
+    /// Whether a frame may be drawn now, without waiting for it.
+    pub(crate) fn take_turn(&self) -> bool {
+        let Some(handle) = self.waitable_handle else {
+            return true;
+        };
+        // SAFETY: The live swap chain's own event, looked at without waiting.
+        let came = || unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+        let Some(turns) = &self.turns else {
+            return came();
+        };
+        let mut turns = turns.borrow_mut();
+        while came() {
+            turns.came();
+        }
+        turns.ready
+    }
+
+    /// A frame is about to be handed over, in its turn or not.
+    fn hand_over(&self) {
+        if let Some(turns) = &self.turns {
+            self.take_turn();
+            turns.borrow_mut().handed();
+        }
+    }
+
     pub(crate) fn present_gpu(&self) -> windows::core::Result<()> {
+        self.hand_over();
         // SAFETY: The window thread submits the render and the flip on the same device.
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
     }
@@ -229,6 +311,7 @@ impl DCompWindowSurface {
     }
 
     pub(crate) fn present_gpu_vsync(&self) -> windows::core::Result<()> {
+        self.hand_over();
         // SAFETY: Queues a VSync-aligned flip on this DirectComposition swap chain so
         // `waitable_handle()` wakes on exact monitor hardware VSync (120/144/240 Hz).
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)).ok() }
@@ -309,5 +392,91 @@ impl Drop for DCompWindowSurface {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameTurns;
+
+    /// A swap chain and whoever draws on it, refresh by refresh.
+    #[derive(Default)]
+    struct Drawn {
+        turns: FrameTurns,
+        /// Frames on their way to the screen, and events nobody has looked at.
+        waiting: u32,
+        events: u32,
+    }
+
+    impl Drawn {
+        fn hand_over(&mut self) {
+            // As `DCompWindowSurface::take_turn`.
+            for _ in 0..std::mem::take(&mut self.events) {
+                self.turns.came();
+            }
+            self.turns.handed();
+            self.waiting += 1;
+        }
+
+        /// The chain takes a frame, and one is drawn if that makes it its turn.
+        fn refresh(&mut self) -> bool {
+            if self.waiting > 0 {
+                self.waiting -= 1;
+                self.events += 1;
+            }
+            let due = self.events > 0 && {
+                self.events -= 1;
+                self.turns.came()
+            };
+            if due {
+                self.hand_over();
+            }
+            due
+        }
+    }
+
+    #[test]
+    fn a_frame_goes_out_at_every_refresh_from_the_first() {
+        // Its first event, waited for by whoever made the window or not.
+        for events in [0, 1] {
+            let mut drawn = Drawn { events, ..Drawn::default() };
+            drawn.hand_over();
+            assert!((0..100).all(|_| drawn.refresh()), "{events}");
+            assert_eq!((drawn.waiting, drawn.events), (1, 0));
+        }
+    }
+
+    #[test]
+    fn frames_out_of_turn_leave_no_line_behind_them_however_often() {
+        let mut drawn = Drawn { events: 1, ..Drawn::default() };
+        for _ in 0..40 {
+            // As it opens, and after a stall.
+            drawn.hand_over();
+            drawn.hand_over();
+            for _ in 0..4 {
+                drawn.refresh();
+            }
+            for _ in 0..20 {
+                assert!(drawn.refresh());
+                assert_eq!((drawn.waiting, drawn.events), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_that_never_came_does_not_hold_the_frames_up_again_and_again() {
+        let mut drawn = Drawn::default();
+        drawn.hand_over();
+        assert!((0..10).all(|_| drawn.refresh()));
+        // Lost: none is on its way, and nothing is to come until one goes out for lack of it.
+        drawn.waiting = 0;
+        let mut stalls = 0;
+        for _ in 0..100 {
+            if !drawn.refresh() && drawn.waiting == 0 {
+                stalls += 1;
+                drawn.hand_over();
+            }
+        }
+        assert!(stalls <= 2, "{stalls}");
     }
 }

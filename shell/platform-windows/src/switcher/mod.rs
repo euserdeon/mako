@@ -520,7 +520,10 @@ impl SwitcherWindow {
 
         let shader_glass =
             crate::glass_popup::try_create_dwm_shader(dcomp, hwnd, r, capture, "switcher")
-                .map(SwitcherGlass::Shader);
+                .map(|mut shader| {
+                    shader.count_turns();
+                    SwitcherGlass::Shader(shader)
+                });
         crate::shell_diag(&format!(
             "switcher: glass at {r:?}: shader={} dcomp={} capture={} dwm_visual={}",
             shader_glass.is_some(),
@@ -587,6 +590,14 @@ impl SwitcherWindow {
         match &self.glass {
             SwitcherGlass::Shader(shader) => shader.waitable_handle(),
             SwitcherGlass::Plain(_) => None,
+        }
+    }
+
+    /// What `frame_handle` waits for came. Whether a frame may be drawn now.
+    fn frame_came(&self) -> bool {
+        match &self.glass {
+            SwitcherGlass::Shader(shader) if self.clock.is_none() => shader.turn_came(),
+            _ => true,
         }
     }
 
@@ -1375,13 +1386,15 @@ impl FrameWait {
 
     /// Waits for input or, while it is `animating`, for the next frame: for `paced`
     /// (`SwitcherWindow::frame_handle`), or for a timer of one `period` where there is neither a
-    /// swap chain nor a clock to wait for. Returns whether a frame is due.
+    /// swap chain nor a clock to wait for. Returns whether a frame is due: `turn` says whether
+    /// `paced`, when it comes, gives one its turn (`SwitcherWindow::frame_came`).
     fn wait(
         &mut self,
         animating: bool,
         shown: bool,
         paced: Option<HANDLE>,
         period: Duration,
+        turn: impl FnOnce() -> bool,
     ) -> bool {
         let frame = if !animating {
             None
@@ -1408,11 +1421,14 @@ impl FrameWait {
         // Input alone wakes the loop without drawing: a frame drawn between two refreshes takes
         // the next one's place, and the motion skips. But with both there Windows names only the
         // input, so the frame is asked for by itself.
-        let due = !animating
-            || woke == WAIT_OBJECT_0
-            || woke == WAIT_TIMEOUT
-            // SAFETY: A live handle (`paced`, or this timer), looked at without waiting.
-            || frame.is_none_or(|frame| unsafe { WaitForSingleObject(frame, 0) } == WAIT_OBJECT_0);
+        let due = if !animating || woke == WAIT_TIMEOUT {
+            true
+        } else {
+            let came = woke == WAIT_OBJECT_0
+                // SAFETY: A live handle (`paced`, or this timer), looked at without waiting.
+                || frame.is_none_or(|frame| unsafe { WaitForSingleObject(frame, 0) } == WAIT_OBJECT_0);
+            came && (paced.is_none() || turn())
+        };
         if due {
             self.set = None;
         }
@@ -1472,7 +1488,9 @@ fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
             None
         };
         let frame_due =
-            frames.wait(animating, rt.session != 0, paced, rt.period) || last.elapsed() >= FRAME_STALL;
+            frames.wait(animating, rt.session != 0, paced, rt.period, || {
+                rt.window.as_ref().is_none_or(SwitcherWindow::frame_came)
+            }) || last.elapsed() >= FRAME_STALL;
 
         let turn = Instant::now();
         let mut msg = MSG::default();
@@ -1651,7 +1669,7 @@ mod tests {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
                 let _ = PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0));
             }
-            if frames.wait(true, true, paced, Duration::from_millis(8)) {
+            if frames.wait(true, true, paced, Duration::from_millis(8), || true) {
                 return Some(turns);
             }
         }

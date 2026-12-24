@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::ColorRgb;
 use tidal_glass::tidal_glass::GlassShape;
-use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, RECT, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::core::{BOOL, Error, Result, s};
 
@@ -1232,6 +1232,21 @@ impl MenuShader {
         })
     }
 
+    /// As the surface's own (`DCompWindowSurface::count_turns`).
+    pub(crate) fn count_turns(&mut self) {
+        self.surface.count_turns();
+    }
+
+    /// As the surface's own (`DCompWindowSurface::take_turn`).
+    pub(crate) fn take_turn(&self) -> bool {
+        self.surface.take_turn()
+    }
+
+    /// As the surface's own (`DCompWindowSurface::turn_came`).
+    pub(crate) fn turn_came(&self) -> bool {
+        self.surface.turn_came()
+    }
+
     pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
         self.surface.waitable_handle()
     }
@@ -1497,10 +1512,8 @@ impl MenuShader {
     /// Leaves nothing drawn, for a window about to be hidden until the next time: it comes up with
     /// the last frame it had, for as long as the GPU, busy with a game, has not got to the new one.
     pub(crate) fn present_nothing(&self) -> Result<()> {
-        if let Some(handle) = self.waitable_handle() {
-            // SAFETY: The live swap chain's own event: this frame takes its turn as any other.
-            unsafe { WaitForSingleObject(handle, 0) };
-        }
+        // This frame takes its turn as any other.
+        self.surface.take_turn();
         let turn = self.gpu.turn();
         // SAFETY: The surface's own target, on the device it was made with.
         unsafe { turn.ClearRenderTargetView(&self.target, &[0.0; 4]) };
@@ -1573,10 +1586,7 @@ impl MenuShader {
 
     pub(crate) fn present_backdrop(&mut self) -> Result<bool> {
         if self.update_backdrop()? {
-            // SAFETY: The live swap chain owns the frame-latency event.
-            if let Some(handle) = self.waitable_handle()
-                && unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0
-            {
+            if !self.surface.take_turn() {
                 return Ok(false);
             }
             let gpu = self.gpu.clone();
