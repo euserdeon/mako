@@ -13,6 +13,7 @@ pub mod audio_sink;
 pub mod backend;
 pub mod shader;
 pub mod subtitles;
+pub mod thumbnail_worker;
 pub mod video_pipeline;
 
 pub use audio_dsp::{AudioDspPipeline, MAX_DRIFT_ADJUSTMENT};
@@ -26,4 +27,5 @@ pub use shader::VideoShaderParams;
 pub use subtitles::{
     ActiveSubtitleMode, SubtitleCompositor, SubtitleEngine, SubtitlePaintKey, SubtitleRenderContent,
 };
+pub use thumbnail_worker::ThumbnailWorker;
 pub use video_pipeline::{VideoFrameSurface, VideoPresenter};
