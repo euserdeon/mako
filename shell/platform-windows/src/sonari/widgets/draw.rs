@@ -122,11 +122,16 @@ fn level_at(picture: &IconBitmap, rect: RectF) -> Option<f32> {
     (count > 0).then(|| all / count as f32)
 }
 
+/// How much light a page gives for its words to be dark, in the dark and in the light: white words
+/// are let go of sooner in the light, and dark ones in the dark.
+pub(in crate::sonari) const DARK_EDGE: f32 = 0.40;
+pub(in crate::sonari) const LIGHT_EDGE: f32 = 0.28;
+
 /// What each of a page's widgets, at `rects` of `picture`, has behind it. Their words are all light
 /// or all dark, as the theme is or the other way where most of the page is better read so; but for
 /// those that could not be read then. Each comes with whether its words were light before: they
 /// stay so until the other way is clearly better.
-pub(in crate::sonari) fn unders(picture: &IconBitmap, rects: &[(RectF, Option<bool>)], dark: bool) -> Vec<Under> {
+pub(in crate::sonari) fn unders(picture: &IconBitmap, rects: &[(RectF, Option<bool>)], dark: bool, edge: f32) -> Vec<Under> {
     const STAYS: f32 = 0.03;
     let levels: Vec<Option<f32>> = rects.iter().map(|&(rect, _)| level_at(picture, rect)).collect();
     let (mut light, mut area) = (0.0, 0.0);
@@ -138,8 +143,7 @@ pub(in crate::sonari) fn unders(picture: &IconBitmap, rects: &[(RectF, Option<bo
     }
     let kept = |light: bool| if light { STAYS } else { -STAYS };
     let most: i32 = rects.iter().filter_map(|r| r.1).map(|light| if light { 1 } else { -1 }).sum();
-    // White words are let go of sooner in the light, and dark ones in the dark.
-    let edge = if dark { 0.40 } else { 0.28 } + if most == 0 { 0.0 } else { kept(most > 0) };
+    let edge = edge + if most == 0 { 0.0 } else { kept(most > 0) };
     let page = if area > 0.0 { light / area <= edge } else { dark };
     let edge = if page { 0.35 } else { 0.24 };
     rects
@@ -240,9 +244,9 @@ fn ring_over(rect: RectF, play: RectF, s: f32) -> ((f32, f32), f32) {
 }
 
 /// The heading of a widget that has one.
-fn title_of<'a>(item: &'a Item, t: &'a SonariStrings) -> &'a str {
+fn title_of<'a>(item: &'a Item, data: &'a StartData, t: &'a SonariStrings) -> &'a str {
     match (&item.view, item.kind) {
-        (_, Kind::Favorites) => t.start_favorites,
+        (_, Kind::Favorites) => data.favorites_title.as_deref().unwrap_or(t.start_favorites),
         (_, Kind::Frequent) => t.start_frequent,
         (_, Kind::Reading) => t.start_reading_list,
         (_, Kind::Closed) => t.start_recently_closed,
@@ -368,7 +372,7 @@ impl Scene {
         };
         let mut canvas = canvas.with_clip(ClipRect::from_rect_f(rect));
         let t = look.strings;
-        let title = title_of(item, t);
+        let title = title_of(item, data, t);
         if item.title && !title.is_empty() {
             self.say(&mut canvas, &ink, title, heading(rect, s), Along::Left, FontFace::Semibold, 17.0, ink.main());
         }
@@ -1223,7 +1227,7 @@ mod tests {
 
     fn inks(picture: &IconBitmap, rects: &[RectF], dark: bool, were: Option<bool>) -> Vec<bool> {
         let rects: Vec<_> = rects.iter().map(|&r| (r, were)).collect();
-        unders(picture, &rects, dark).iter().map(|u| u.light).collect()
+        unders(picture, &rects, dark, if dark { DARK_EDGE } else { LIGHT_EDGE }).iter().map(|u| u.light).collect()
     }
 
     const LEFT: RectF = RectF { x: 0.0, y: 0.0, width: 70.0, height: 40.0 };

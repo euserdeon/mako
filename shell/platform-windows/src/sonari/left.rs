@@ -169,7 +169,7 @@ impl SonariApp {
     }
 
     /// Whether this window has a Start Page and nothing else, but for the pinned tabs.
-    fn is_untouched(&self) -> bool {
+    pub(super) fn is_untouched(&self) -> bool {
         let mut loose = self.tabs.own().iter().filter(|tab| !tab.pinned);
         let start = loose.next().is_some_and(|tab| (is_start(&tab.url) || tab.url.eq_ignore_ascii_case(BLANK_URL)) && !tab.can_back);
         start && loose.next().is_none() && self.tabs.group().is_none()

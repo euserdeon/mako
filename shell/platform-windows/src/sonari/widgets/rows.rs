@@ -653,7 +653,7 @@ mod tests {
             lang,
             today: TODAY,
             edit,
-            background: Background { from: StartBackground::Wallpaper, path: String::new(), colors: None, blur: 0, dim: 31 },
+            background: Background { from: StartBackground::Wallpaper, path: String::new(), colors: None, blur: 0, dim: 31, pattern: None },
             folder: String::new(),
             weather: &Search::Nothing,
             typing: None,

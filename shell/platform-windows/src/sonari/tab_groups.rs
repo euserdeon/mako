@@ -533,6 +533,8 @@ impl SonariApp {
     pub(super) fn beside(&self) -> Beside {
         if self.private {
             Beside::Word(self.groups.width)
+        } else if self.profile_shown_on_bar().is_some() {
+            Beside::Profile(self.groups.width)
         } else if self.tabs.group().is_some() {
             Beside::Named(self.groups.width)
         } else {
@@ -540,18 +542,20 @@ impl SonariApp {
         }
     }
 
-    /// The name of the group in front, or what a private window is called.
+    /// The name of the group in front, else of the profile when there are several, or what a private
+    /// window is called.
     pub(super) fn start_name(&self) -> String {
         match self.tabs.group() {
             _ if self.private => self.strings().private_word.to_string(),
             Some(id) => self.group_name(id),
-            None => String::new(),
+            None => self.profile_told().unwrap_or_default(),
         }
     }
 
     pub(super) fn measure_start_name(&mut self) {
         let name = self.start_name();
-        let face = if self.private { FontFace::Semibold } else { FontFace::Regular };
+        let strong = self.private || self.profile_shown_on_bar().is_some();
+        let face = if strong { FontFace::Semibold } else { FontFace::Regular };
         let size = (Typography::BODY * self.scale).round();
         self.groups.width = if name.is_empty() { 0.0 } else { self.scene.text.measure_width(&name, face, size).ceil() };
     }
@@ -563,7 +567,6 @@ impl SonariApp {
         };
         let builder = match hit {
             Hit::AddGroup => self.add_group_menu(),
-            Hit::Profile => self.profiles_menu(),
             _ => self.groups_menu(),
         };
         self.groups.menu = Some(hit);
@@ -576,12 +579,14 @@ impl SonariApp {
         let front = self.tabs.group();
         let mut b = Builder::default();
         let show = |set| Action::Groups(GroupAction::Show(set));
+        self.profile_head(&mut b);
         b.item_with(&self.own_label(), GlassMenuIcon::None, None, show(None), front.is_none(), true);
         for (id, name) in self.all_groups() {
             b.item_with(&name, GlassMenuIcon::None, None, show(Some(id)), front == Some(id), true);
         }
         b.separator().item(t.group_new_empty, WebIcon::Duplicate, Some(KEY_NEW), Action::Groups(GroupAction::New));
         self.add_with_tabs(&mut b);
+        self.profile_foot(&mut b);
         b
     }
 

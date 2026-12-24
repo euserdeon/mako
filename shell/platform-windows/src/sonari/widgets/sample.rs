@@ -114,7 +114,7 @@ mod tests {
     use shell_core::{Appearance, ScreenRect, sonari_strings_in};
     use shell_ports::FontSourcePort;
 
-    use super::super::draw::PageLook;
+    use super::super::draw::{DARK_EDGE, LIGHT_EDGE, PageLook};
     use super::super::{Laid, StartData, start_geometry};
     use super::*;
     use crate::finder_fonts::Win32FontSource;
@@ -215,7 +215,7 @@ mod tests {
             let cover = pictures.get(&PICTURE);
             let drawn = IconBitmap::new(w as u32, h as u32, behind.clone());
             let rects: Vec<_> = geom.panels.iter().map(|p| (p.rect, None)).collect();
-            let inks = geom.panels.iter().map(|p| p.id).zip(crate::sonari::widgets::draw::unders(&drawn, &rects, dark)).collect();
+            let inks = geom.panels.iter().map(|p| p.id).zip(crate::sonari::widgets::draw::unders(&drawn, &rects, dark, if dark { DARK_EDGE } else { LIGHT_EDGE })).collect();
             let look = PageLook { strings: sonari_strings_in(lang), palette: &palette, scale: s, icons: &icons, pictures: &pictures, cover, credit: None, glassy: true, inks: Some(&inks) };
             scene.draw_start(&mut Canvas::new(&mut behind, w, h), area, &geom, &data, None, &look, StartLayer::Middle);
             let rgb: Vec<u8> = behind.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();

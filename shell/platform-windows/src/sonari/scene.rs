@@ -186,10 +186,13 @@ pub(super) struct Scene {
     moving: [Option<MovingCapsule>; 4],
 }
 
+/// What a toolbar capsule is made of: its glass, and what that is full of when it is not itself.
+type Shell = (GlassProfile, Option<u32>);
+
 /// A toolbar capsule's glass over the toolbar's colours, its margin round it, and what it was
 /// drawn for (its size and height in the toolbar, not its place across).
 struct MovingCapsule {
-    key: (u32, u32, u32, (u32, u32), GlassProfile, bool),
+    key: (u32, u32, u32, (u32, u32), Shell, bool),
     margin: usize,
     width: usize,
     height: usize,
@@ -222,6 +225,8 @@ struct BaseKey {
     toolbar_x: f32,
     capsules: [RectF; 7],
     colours: (u32, u32),
+    /// What its capsules are full of in the place of glass, over a profile's Start Page.
+    full: Option<u32>,
     glass: GlassProfile,
     dark: bool,
     private: bool,
@@ -263,7 +268,7 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
     }
     if key.sidebar_button {
         shells.push(layout.sidebar_button);
-        shells.extend(layout.start.group);
+        shells.extend(layout.start.group.filter(|_| key.capsules[1].width > 0.0));
     }
     if !key.private && layout.compact_row.is_none() {
         // The Smart Search field is the Finder's search field: a quiet fill and a hairline, no
@@ -271,7 +276,7 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
         shells.push(layout.address);
     }
     for rect in shells {
-        glass_shell(&mut c, rect, palette, key.glass, s);
+        shell(&mut c, rect, palette, (key.glass, key.full), s);
     }
     pixels
 }
@@ -405,7 +410,13 @@ impl Scene {
         // bars under it are drawn here.
         let band = RectF::new(layout.toolbar.x, 0.0, layout.width - layout.toolbar.x, layout.chrome.height);
         let at_rest = |hit| view.buttons.motion(hit) == Default::default();
-        let sidebar_still = at_rest(Hit::Sidebar) && at_rest(Hit::TabGroups) && layout.sidebar.is_none() && !view.sliding;
+        // A profile's capsule in its colour is drawn with what is on it, and lights on its own.
+        let front = view.lights.state.focused;
+        let coloured = layout.start.symbol && view.start.capsule(palette, front).is_some();
+        let group = layout.start.group.filter(|_| !coloured);
+        let sidebar_still = at_rest(Hit::Sidebar) && (coloured || at_rest(Hit::TabGroups)) && layout.sidebar.is_none() && !view.sliding;
+        let full = view.start.face.and_then(|face| face.shell());
+        let glass = (view.glass, full);
         // While the sidebar slides the capsules at the start move every frame: the kept part holds
         // only what stays (the field, the buttons at the end), and those two are drawn live, so
         // the toolbar's glass is not drawn whole again each frame.
@@ -421,9 +432,10 @@ impl Scene {
             capsules: if view.sliding {
                 [RectF::default(), RectF::default(), RectF::default(), RectF::default(), shield, field, layout.actions_group]
             } else {
-                [layout.sidebar_button, layout.start.group.unwrap_or_default(), layout.nav_group, home, shield, field, layout.actions_group]
+                [layout.sidebar_button, group.unwrap_or_default(), layout.nav_group, home, shield, field, layout.actions_group]
             },
             colours: (top, bottom),
+            full,
             glass: view.glass,
             dark,
             private: view.private,
@@ -433,20 +445,23 @@ impl Scene {
         };
         self.draw_base(canvas, layout, key, palette, layout.toolbar.x);
         if view.sliding && arrows {
-            self.moving_capsule(canvas, 1, layout.nav_group, layout.toolbar.height, (top, bottom), view.glass, palette, s, 1.0);
+            self.moving_capsule(canvas, 1, layout.nav_group, layout.toolbar.height, (top, bottom), glass, palette, s, 1.0);
         }
         if let Some(home) = layout.home.filter(|_| view.sliding) {
-            self.moving_capsule(canvas, 3, home, layout.toolbar.height, (top, bottom), view.glass, palette, s, 1.0);
+            self.moving_capsule(canvas, 3, home, layout.toolbar.height, (top, bottom), glass, palette, s, 1.0);
         }
         if band.height > layout.toolbar.height {
             let below = RectF::new(band.x, layout.toolbar.height, band.width, band.height - layout.toolbar.height);
             canvas.fill_rounded_gradient(below, 0.0, bottom, bottom);
         }
-        let line = s.round().max(1.0);
-        canvas.fill_rect(
-            RectF::new(band.x, layout.chrome.bottom() - line, band.width, line),
-            with_alpha(palette.separator, if view.tint.is_some() { 0.5 } else { 1.0 }),
-        );
+        // A profile's Start Page and the toolbar are one, with no line between them.
+        if !view.start.face.is_some_and(|face| face.over_page) {
+            let line = s.round().max(1.0);
+            canvas.fill_rect(
+                RectF::new(band.x, layout.chrome.bottom() - line, band.width, line),
+                with_alpha(palette.separator, if view.tint.is_some() { 0.5 } else { 1.0 }),
+            );
+        }
 
         if canvas.is_visible(inflate(layout.toolbar, 8.0 * s)) {
             self.draw_lights(canvas, &layout.lights, &view.lights, palette);
@@ -459,19 +474,18 @@ impl Scene {
                 let shared = layout.start.group.is_none();
                 let press = |hit| view.buttons.motion(hit).press.clamp(-0.3, 1.2);
                 let own = if shared && press(Hit::TabGroups).abs() > press(Hit::Sidebar).abs() { press(Hit::TabGroups) } else { press(Hit::Sidebar) };
-                for (n, rect, press) in [(0, Some(layout.sidebar_button), own), (2, layout.start.group, press(Hit::TabGroups))] {
+                for (n, rect, press) in [(0, Some(layout.sidebar_button), own), (2, group, press(Hit::TabGroups))] {
                     let Some(rect) = rect else {
                         continue;
                     };
                     let grow = press * 1.5 * s;
                     if grow.abs() < 0.01 {
-                        self.moving_capsule(canvas, n, rect, layout.toolbar.height, (top, bottom), view.glass, palette, s, glassy);
+                        self.moving_capsule(canvas, n, rect, layout.toolbar.height, (top, bottom), glass, palette, s, glassy);
                     } else {
-                        glass_shell(canvas, inflate(rect, grow), palette, view.glass, s);
+                        shell(canvas, inflate(rect, grow), palette, glass, s);
                     }
                 }
             }
-            let front = view.lights.state.focused;
             let ink = |weight: Weight, enabled: bool| super::glass::ink(palette.dark, weight, enabled, front);
             self.draw_start_buttons(canvas, layout, view, palette);
             let (back, forward) = view.history;
@@ -570,7 +584,7 @@ impl Scene {
     /// not the toolbar's own colour (the glass, its shadow) is copied, so it never wipes what is
     /// beside it. `shown` is how much of it there is.
     #[allow(clippy::too_many_arguments)]
-    fn moving_capsule(&mut self, canvas: &mut Canvas<'_>, n: usize, rect: RectF, band_h: f32, colours: (u32, u32), glass: GlassProfile, palette: &Palette, s: f32, shown: f32) {
+    fn moving_capsule(&mut self, canvas: &mut Canvas<'_>, n: usize, rect: RectF, band_h: f32, colours: (u32, u32), glass: Shell, palette: &Palette, s: f32, shown: f32) {
         let (w, h) = (rect.width.round() as u32, rect.height.round() as u32);
         let key = (w, h, rect.y.round() as u32, colours, glass, palette.dark);
         if self.moving[n].as_ref().is_none_or(|c| c.key != key) {
@@ -592,7 +606,7 @@ impl Scene {
                     }
                 }
                 let at = RectF::new(margin as f32, margin as f32, w as f32, h as f32);
-                glass_shell(&mut c, at, palette, glass, s);
+                shell(&mut c, at, palette, glass, s);
             }
             self.moving[n] = Some(MovingCapsule { key, margin, width, height, pixels });
         }
@@ -1139,6 +1153,14 @@ fn below(y: f32) -> ClipRect {
 }
 
 /// A toolbar capsule with the Finder's glass.
+/// A capsule of the toolbar: of glass, or full of a colour over a profile's page.
+fn shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, (glass, full): Shell, s: f32) {
+    match full {
+        Some(fill) => super::glass::full(canvas, rect, fill, 1.0),
+        None => glass_shell(canvas, rect, palette, glass, s),
+    }
+}
+
 fn glass_shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, glass: GlassProfile, s: f32) {
     super::glass::draw(canvas, rect, rect.height * 0.5, glass, palette.dark, s);
 }
@@ -1232,7 +1254,6 @@ mod bench {
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
-                profile: false,
                 buttons: Default::default(),
                 drops: &drops,
             });
@@ -1428,7 +1449,6 @@ mod bench {
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
-                profile: false,
                 buttons: Default::default(),
                 drops: &[],
             });
@@ -1598,7 +1618,6 @@ mod bench {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &[],
         });
@@ -1614,6 +1633,7 @@ mod bench {
                 capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), RectF::default(), layout.address, layout.actions_group],
                 colours: (colour, colour),
                 glass: GlassProfile::default(),
+                full: None,
                 dark,
                 private: false,
                 sidebar_button: true,
@@ -1676,7 +1696,6 @@ mod bench {
                     home: false,
                     favorites_button: false,
                     privacy_button: false,
-                    profile: false,
                     buttons: Default::default(),
                     drops: &[],
                 });
@@ -1770,7 +1789,6 @@ mod bench {
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
-                profile: false,
                 buttons: Default::default(),
                 drops: &[],
             });

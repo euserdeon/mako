@@ -116,7 +116,6 @@ fn sonari_toolbar_snapshot() {
                     home: row.all,
                     favorites_button: row.all,
                     privacy_button: row.all,
-                    profile: false,
                     buttons: Default::default(),
                     drops: &[],
                 });

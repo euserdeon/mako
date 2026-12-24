@@ -147,6 +147,8 @@ pub(super) enum Laid {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct StartData {
     pub favorites: Vec<Entry>,
+    /// Whose they are, when there are several profiles.
+    pub favorites_title: Option<String>,
     pub frequent: Vec<Entry>,
     pub reading: Vec<Entry>,
     pub closed: Vec<Entry>,

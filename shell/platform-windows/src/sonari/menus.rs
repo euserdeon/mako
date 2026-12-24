@@ -29,6 +29,8 @@ pub(super) enum Action {
     /// A window of the profile of this id.
     ProfileWindow(String),
     ManageProfiles,
+    /// This window gives its place to one of that profile.
+    SwitchProfile(String),
     ReopenTab,
     Reload(u64),
     Duplicate(u64),
@@ -174,6 +176,12 @@ impl Builder {
                 items,
             });
         }
+        self
+    }
+
+    /// A small heading over the rows that come.
+    pub(super) fn section(&mut self, label: &str) -> &mut Self {
+        self.entries.push(GlassMenuEntry::section(label));
         self
     }
 

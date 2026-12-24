@@ -15,6 +15,7 @@ use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::text_field::{FieldEvent, FieldStyle, TextField};
 use shell_core::IconBitmap;
+use shell_core::i18n::fill;
 use shell_core::sonari::groups::GroupId;
 use shell_core::sonari::settings::TabLayout;
 use shell_core::sonari::{OwnPage, START_URL, own_page};
@@ -22,6 +23,7 @@ use shell_ui::AnchorPlacement;
 
 use super::glass;
 use super::layout::Hit;
+use super::prefs_lists::profile_name;
 use super::pages::{Entry, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, Sign, LINE_CHEVRON};
 use super::scene::{Badge, Scene, field_style};
 use super::tab_groups::State;
@@ -123,6 +125,8 @@ pub(super) struct SideLook<'a> {
     menu: Option<SideRow>,
     onto: Option<SideLanding>,
     held: Option<Held>,
+    /// What the sidebar's glass is over, when that is a profile's own page.
+    pub(super) tone: Option<u32>,
 }
 
 impl<'a> SideLook<'a> {
@@ -134,6 +138,7 @@ impl<'a> SideLook<'a> {
             menu: state.menu_line,
             onto: carried.or(state.onto),
             held: state.held.filter(|h| h.moved),
+            tone: None,
         }
     }
 }
@@ -182,10 +187,13 @@ impl Scene {
             _ => false,
         });
         let faint = if held { 0.4 } else { 1.0 };
-        let ink = with_alpha(if full { 0xFF_FFFFFF } else if line.selected { palette.blue } else { palette.primary }, faint);
+        // On a profile's colour only the sign of the line chosen has the accent's: words in it would
+        // not be read there.
+        let accent = with_alpha(palette.blue, faint);
+        let ink = with_alpha(if full { 0xFF_FFFFFF } else if line.selected && look.tone.is_none() { palette.blue } else { palette.primary }, faint);
         let quiet = if full { with_alpha(0xFF_FFFFFF, 0.9) } else { palette.secondary };
         let (side_ink, chevron_ink) = glass::side_ink(dark);
-        let sign_ink = if full || line.selected { ink } else { with_alpha(side_ink, faint) };
+        let sign_ink = if full { ink } else if line.selected { accent } else { with_alpha(side_ink, faint) };
         let (cx, cy) = (rect.x + at.0 * s, rect.center_y());
         match (set, line.glyph) {
             (Some(Some(_)), Some(sign)) => self.side_sign(canvas, sign, cx, cy - s, sign_ink, s),
@@ -214,7 +222,19 @@ impl Scene {
         };
         let x = rect.x + at.1 * s;
         let words = RectF::new(x, rect.y, (rect.right() - room * s - x).max(4.0), rect.height);
-        self.text.draw_text_in_rect(canvas, &line.entry.title, words, FontFace::Regular, (Typography::BODY * s).round(), ink);
+        let size = (Typography::BODY * s).round();
+        if line.entry.detail.is_empty() {
+            self.text.draw_text_in_rect(canvas, &line.entry.title, words, FontFace::Regular, size, ink);
+        } else {
+            // A profile's name stands out from how many tabs it has, chosen or not.
+            let (name, rest) = if full { (ink, quiet) } else { (with_alpha(palette.primary, faint), with_alpha(palette.primary, 0.62 * faint)) };
+            let wide = self.text.measure_width(&line.entry.title, FontFace::Regular, size).ceil().min(words.width);
+            self.text.draw_text_in_rect(canvas, &line.entry.title, RectF { width: wide + 1.0, ..words }, FontFace::Regular, size, name);
+            let left = words.width - wide;
+            if left > 24.0 * s {
+                self.text.draw_text_in_rect(canvas, &line.entry.detail, RectF { x: words.x + wide, width: left, ..words }, FontFace::Regular, size, rest);
+            }
+        }
         let mid = |from_end: f32| rect.right() - from_end * s;
         let mark = |hit: PageHit| if hovered == Some(hit) && !full { with_alpha(palette.primary, 0.85) } else { quiet };
         if set.is_some() && buttons {
@@ -257,9 +277,17 @@ impl SonariApp {
     pub(super) fn group_lines(&self) -> Vec<SideLine> {
         let mut lines = Vec::new();
         self.set_lines(None, &self.own_label(), &mut lines);
-        let groups = self.all_groups();
+        let (groups, profile) = (self.all_groups(), self.profile_shown_on_bar());
+        if let Some((line, profile)) = lines.first_mut().zip(profile) {
+            // Whose the tabs are, and then how many.
+            line.glyph = Some(Sign::Profile(profile.symbol));
+            line.entry.detail = format!(" \u{2014} {}", line.entry.title);
+            line.entry.title = profile_name(profile, self.strings()).to_string();
+        }
         if !groups.is_empty() {
-            lines.push(plain_line(SideRow::Header, Entry::new(self.strings().groups_title, "")));
+            let t = self.strings();
+            let title = profile.map_or(t.groups_title.to_string(), |profile| fill(t.groups_title_of, &[&profile_name(profile, t)]));
+            lines.push(plain_line(SideRow::Header, Entry::new(&title, "")));
         }
         for (id, name) in groups {
             self.set_lines(Some(id), &name, &mut lines);
@@ -711,7 +739,7 @@ impl SonariApp {
     /// The controls at the toolbar's start that can have the keyboard, in their order.
     fn start_controls(&self) -> Vec<Hit> {
         let start = &self.layout.start;
-        let mut all = vec![(Hit::Sidebar, (!self.overview).then_some(start.icon)), (Hit::TabGroups, start.arrow.filter(|_| start.open <= 0.0)), (Hit::AddGroup, start.add), (Hit::Profile, start.profile)];
+        let mut all = vec![(Hit::Sidebar, (!self.overview).then_some(start.icon)), (Hit::TabGroups, start.arrow.filter(|_| start.open <= 0.0)), (Hit::AddGroup, start.add)];
         all.retain(|c| c.1.is_some());
         all.sort_by(|a, b| a.1.map_or(0.0, |r| r.right()).total_cmp(&b.1.map_or(0.0, |r| r.right())));
         all.into_iter().map(|c| c.0).collect()
@@ -950,7 +978,9 @@ mod tests {
         use mako_ui::widgets::button::ButtonPhysics;
         use super::super::layout::{Layout, LayoutInput};
         use super::super::scene::View;
+        use super::super::profile_face::{Face, page_colour, side_colour};
         use super::super::start_buttons::{Beside, StartView};
+        use shell_core::sonari::profiles::{Symbol, Tint};
         use shell_core::sonari::Tabs;
         use shell_core::sonari::settings::TabLayout;
 
@@ -1008,19 +1038,45 @@ mod tests {
             (Beside::Named(0.0), "Sem T\u{ed}tulo", None, None, None, Some((lines(5, true), SideLook { naming: Some((1, &name)), ..focused }, None, None))),
             (Beside::Arrow, "", None, None, None, Some((lines(2, false), SideLook { onto: Some(SideLanding::Onto(Some(2))), menu: Some(SideRow::Set(Some(1))), ..focused }, Some(2), None))),
         ];
+        // Those of a profile: its first line says whose the tabs are.
+        let face = |tint: Tint, first: bool, over_page: bool| Some(Face { symbol: Symbol::Work, tint, first, over_page });
+        let whose = || {
+            let mut all = lines(0, false);
+            all[0].glyph = Some(Sign::Profile(Symbol::Work));
+            all[0].entry = Entry { detail: " \u{2014} 3 Abas".into(), ..Entry::new("Trabalho", "") };
+            Some((all, focused, None, None))
+        };
+        let profiles: Vec<(State<'_>, Option<Face>)> = vec![
+            ((Beside::Profile(0.0), "Trabalho", None, None, None, None), face(Tint::Pink, false, false)),
+            ((Beside::Profile(0.0), "Trabalho", Some(Hit::TabGroups), None, None, None), face(Tint::Pink, false, false)),
+            ((Beside::Profile(0.0), "Trabalho", None, Some(Hit::TabGroups), None, None), face(Tint::Pink, false, false)),
+            ((Beside::Profile(0.0), long, None, None, Some(Hit::TabGroups), None), face(Tint::None, false, false)),
+            ((Beside::Profile(0.0), "Pessoal", None, None, None, None), face(Tint::None, true, false)),
+            ((Beside::Profile(0.0), "Trabalho", None, None, None, None), face(Tint::Pink, false, true)),
+            ((Beside::Profile(0.0), "Trabalho", None, None, None, None), face(Tint::Yellow, false, true)),
+            ((Beside::Profile(0.0), "Trabalho", None, None, None, whose()), face(Tint::Pink, false, true)),
+            ((Beside::Profile(0.0), "Trabalho", None, None, None, whose()), face(Tint::Pink, false, false)),
+        ];
+        let states: Vec<_> = states.into_iter().map(|state| (state, None)).chain(profiles).collect();
         for s in [1.0f32, 1.5, 2.0] {
             for dark in [false, true] {
                 let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
                 let (w, h) = ((640.0 * s) as usize, (400.0 * s) as usize);
                 let band = |with: bool| if with { (330.0 * s) as usize } else { (56.0 * s) as usize };
                 let mut sheet: Vec<u32> = Vec::new();
-                for (beside, word, hovered, open, focus, side) in &states {
-                    let face = if matches!(beside, Beside::Word(_)) { FontFace::Semibold } else { FontFace::Regular };
-                    let wide = scene.text.measure_width(word, face, (Typography::BODY * s).round()).ceil();
+                for ((beside, word, hovered, open, focus, side), face) in &states {
+                    // In the dark only a deep colour goes up into the toolbar.
+                    let face = face.map(|face| Face { over_page: face.over_page && (!dark || face.tint.is_deep()), ..face });
+                    let paged = face.filter(|face| face.over_page).map(|face| (page_colour(face.tint, dark), face.tint.is_deep(), side_colour(face.tint, dark)));
+                    let theme = palette;
+                    let (palette, chrome_dark) = paged.map_or((palette, dark), |(_, deep, _)| (Palette::from_appearance(&shell_core::Appearance::default(), deep), deep));
+                    let strong = if matches!(beside, Beside::Word(_) | Beside::Profile(_)) { FontFace::Semibold } else { FontFace::Regular };
+                    let wide = scene.text.measure_width(word, strong, (Typography::BODY * s).round()).ceil();
                     let beside = match beside {
                         Beside::Arrow => Beside::Arrow,
                         Beside::Named(_) => Beside::Named(wide),
                         Beside::Word(_) => Beside::Word(wide),
+                        Beside::Profile(_) => Beside::Profile(wide),
                     };
                     let input = LayoutInput {
                         width: w as u32,
@@ -1039,7 +1095,6 @@ mod tests {
                         home: false,
                         favorites_button: false,
                         privacy_button: false,
-                        profile: false,
                         buttons: Default::default(),
                         drops: &[],
                     };
@@ -1052,7 +1107,8 @@ mod tests {
                         if let Some(n) = line_after {
                             look.held = Some(Held { what: Grip::Group(9), from: (0.0, 0.0), moved: true, over: Some((1, landing_line(geom.rows[*n], geom.rows[*n].bottom()))) });
                         }
-                        scene.draw_sidebar(&mut canvas, area, &geom, lines, &site_icons, *over, &look, &palette, dark, s);
+                        look.tone = paged.and_then(|(_, _, side)| side);
+                        scene.draw_sidebar(&mut canvas, area, &geom, lines, &site_icons, *over, &look, &theme, dark, s);
                     }
                     let view = View {
                         lights: Default::default(),
@@ -1089,7 +1145,7 @@ mod tests {
                         adder: Default::default(),
                         overview: false,
                         downloads: None,
-                        tint: None,
+                        tint: paged.map(|(colour, _, _)| colour),
                         buttons: &buttons,
                         glass: shell_core::GlassProfile::default(),
                         asleep: &none,
@@ -1099,9 +1155,9 @@ mod tests {
                         drag_torn: false,
                         sliding: false,
                         bar: Default::default(),
-                        start: StartView { name: word, disabled: false, open: *open, focus: *focus, profile: None },
+                        start: StartView { name: word, disabled: false, open: *open, focus: *focus, face, side_dark: Some(dark) },
                     };
-                    scene.draw_chrome(&mut canvas, &layout, &view, &palette, dark);
+                    scene.draw_chrome(&mut canvas, &layout, &view, &palette, chrome_dark);
                     // The glass of the sidebar over what a window would have behind it.
                     let under = if dark { 0x20u32 } else { 0xD8 };
                     for p in &mut px[..w * band(side.is_some())] {

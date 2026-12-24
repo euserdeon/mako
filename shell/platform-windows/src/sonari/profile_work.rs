@@ -259,16 +259,16 @@ impl SonariApp {
         let t = self.strings();
         for profile in all.all() {
             let label = shell_core::i18n::fill(t.menu_profile_window, &[&profile_name(profile, t)]);
-            b.item(&label, WebIcon::Windows, None, Action::ProfileWindow(profile.id.clone()));
+            b.item(&label, super::profile_face::icon(profile), None, Action::ProfileWindow(profile.id.clone()));
         }
     }
 
-    /// The menu of the mark in the toolbar.
-    pub(super) fn profiles_menu(&self) -> Builder {
-        let mut b = Builder::default();
-        self.profile_rows(&mut b);
-        b.separator().item(self.strings().menu_profiles_manage, WebIcon::Gear, None, Action::ManageProfiles);
-        b
+    /// The end of the menu of the toolbar's capsule.
+    pub(super) fn profile_foot(&self, b: &mut Builder) {
+        if self.profile_shown_on_bar().is_some() {
+            self.profile_rows(b.separator());
+            b.separator().item(self.strings().menu_profiles_manage, WebIcon::Gear, None, Action::ManageProfiles);
+        }
     }
 
     /// Profile `id` was deleted: the engine lets go of what it kept there, its windows close and its

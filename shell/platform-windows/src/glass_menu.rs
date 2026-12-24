@@ -56,7 +56,7 @@ use crate::logs::{self, Log};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::pointer_rest::{POINTER_REACH_DIP, PointerRest, is_modifier, pointer_at};
-use crate::sonari::menu_marks;
+use crate::sonari::{menu_marks, profile_marks};
 use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
 use mako_ui::sdf::GlyphCache;
@@ -3814,6 +3814,7 @@ const ICON_RADIUS: f32 = 6.1;
 fn icon_side(icon: GlassMenuIcon, r: f32) -> usize {
     match icon {
         GlassMenuIcon::Web(_) => menu_marks::room(r / ICON_RADIUS),
+        GlassMenuIcon::Profile(symbol) => profile_marks::side(symbol, profile_marks::MENU * r / ICON_RADIUS),
         _ => ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize,
     }
 }
@@ -3825,6 +3826,9 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     let symbol = match icon {
         GlassMenuIcon::Web(mark) => {
             return RenderedLabel { width: side, height: side, alpha: menu_marks::mask(mark, menu_marks::Weight::Menu, r / ICON_RADIUS) };
+        }
+        GlassMenuIcon::Profile(symbol) => {
+            return RenderedLabel { width: side, height: side, alpha: profile_marks::drawn(symbol, profile_marks::MENU * r / ICON_RADIUS).alpha };
         }
         GlassMenuIcon::None => return RenderedLabel { width: side, height: side, alpha: vec![0; side * side] },
         GlassMenuIcon::Emoji => return RenderedLabel { width: side, height: side, alpha: smiling_face(side, r) },

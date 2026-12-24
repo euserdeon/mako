@@ -89,15 +89,16 @@ fn laid(symbol: Symbol) -> Laid {
             cuts.path(&[(8.6, 16.6), (16.0, 20.3), (23.4, 16.6)], 0.62);
         }
         Symbol::Work => {
-            body.frame(Frame { x: 5.8, y: 10.8, w: 20.4, h: 14.4, r: 2.4 }, HALF).path(&[(12.0, 11.0), (12.0, 7.6), (20.0, 7.6), (20.0, 11.0)], 0.9);
-            cuts.lay(Shape::Full(Frame { x: 12.9, y: 8.5, w: 6.2, h: 1.5, r: 0.0 }), 0.0);
-            cuts.path(&[(5.0, 17.4), (14.2, 17.4)], 0.6).path(&[(17.8, 17.4), (27.0, 17.4)], 0.6);
+            body.frame(Frame { x: 6.8, y: 11.2, w: 18.4, h: 13.2, r: 2.2 }, HALF).path(&[(12.4, 11.4), (12.4, 8.3), (19.6, 8.3), (19.6, 11.4)], 0.85);
+            cuts.lay(Shape::Full(Frame { x: 13.25, y: 9.15, w: 5.5, h: 1.45, r: 0.0 }), 0.0);
+            cuts.path(&[(6.0, 17.3), (14.4, 17.3)], 0.55).path(&[(17.6, 17.3), (26.0, 17.3)], 0.55);
         }
         Symbol::Tools => {
-            // A hammer.
-            body.path(&[(7.4, 12.6), (7.4, 7.0), (19.6, 7.0), (25.0, 12.6), (7.4, 12.6)], HALF);
-            body.path(&[(12.8, 12.6), (12.8, 25.6), (17.2, 25.6), (17.2, 12.6)], HALF);
-            cuts.path(&[(11.4, 14.0), (18.6, 14.0)], 0.55);
+            // A hammer, held up: drawn upright and turned an eighth.
+            let turned = |x: f32, y: f32| (15.6 + (x - y) * std::f32::consts::FRAC_1_SQRT_2, 19.0 + (x + y) * std::f32::consts::FRAC_1_SQRT_2);
+            body.path(&[turned(-8.6, -3.4), turned(-8.6, -9.0), turned(3.6, -9.0), turned(9.0, -3.4), turned(-8.6, -3.4)], HALF);
+            body.path(&[turned(-3.2, -3.4), turned(-3.2, 9.6), turned(1.2, 9.6), turned(1.2, -3.4)], HALF);
+            cuts.path(&[turned(-4.6, -2.0), turned(2.6, -2.0)], 0.55);
         }
         Symbol::Building => {
             body.frame(Frame { x: 9.2, y: 6.2, w: 13.6, h: 19.8, r: 1.4 }, HALF).path(&[(6.4, 26.0), (25.6, 26.0)], HALF);
@@ -212,6 +213,9 @@ fn laid(symbol: Symbol) -> Laid {
     }
     laid
 }
+
+/// How large a unit is on a menu's row, in DIPs: the symbols are as tall as in the toolbar.
+pub(crate) const MENU: f32 = 14.0 / INK;
 
 /// How many pixels a side `symbol` is drawn in, at `s` pixels a unit.
 pub(crate) fn side(symbol: Symbol, s: f32) -> usize {

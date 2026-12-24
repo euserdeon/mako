@@ -3,16 +3,19 @@
 //! front they share one capsule; the group in front has a capsule of its own, with its name; a
 //! private window says so there, and has no arrow. With the sidebar open both are icons on it, with
 //! no glass, and the arrow gives its place to "Add Tab Group".
+//!
+//! With several profiles that second capsule is always there, in the profile's colour: its symbol,
+//! and its name or that of the group in front ([`Face`]).
 
 use mako_ui::canvas::{Canvas, ClipRect};
 use mako_ui::color::with_alpha;
-use mako_ui::geom::{RectF, inset_rect};
+use mako_ui::geom::{RectF, inflate, inset_rect};
 use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
-use shell_core::sonari::profiles::{Symbol, Tint};
 
 use super::glass::Weight;
 use super::layout::{Hit, Layout};
+use super::profile_face::Face;
 use super::scene::{Scene, View};
 use super::toolbar_marks::{Icon, ROOM};
 
@@ -26,6 +29,13 @@ const APART: f32 = 8.0;
 const NAME_X: f32 = 13.0;
 const NAME_ROOM: f32 = 42.0;
 const NAMED_MOST: f32 = 200.0;
+/// In a profile's: the middle of its symbol, before the name, and all that is not name. With no room
+/// for a name the symbol is alone.
+const SYMBOL_X: f32 = 20.0;
+const LABEL_X: f32 = 31.5;
+const LABEL_ROOM: f32 = 59.0;
+/// How tall the symbol is.
+const SYMBOL: f32 = 14.0;
 /// A private window's word: where it starts in the capsule, and what is after it.
 const WORD_X: f32 = 40.0;
 const WORD_AFTER: f32 = 11.0;
@@ -35,8 +45,6 @@ const OPEN_ICON: f32 = 21.5;
 const OPEN_ADD: f32 = 54.0;
 const OPEN_W: f32 = 33.0;
 const OPEN_PILL: (f32, f32) = (34.0, 23.0);
-/// How wide the round of the profile is.
-const PROFILE_W: f32 = 24.0;
 
 /// What stands beside the sidebar's icon while the sidebar is closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,6 +54,8 @@ pub(super) enum Beside {
     Arrow,
     /// The group in front: its name, this many pixels wide, and the arrow.
     Named(f32),
+    /// The window's profile: its symbol, its name or the group's in front, this wide, and the arrow.
+    Profile(f32),
     /// The word that says the window is private, this wide.
     Word(f32),
 }
@@ -56,14 +66,14 @@ pub(super) struct StartButtons {
     /// The capsule the icon is in, and the icon's own part of it.
     pub button: RectF,
     pub icon: RectF,
-    /// The capsule of the group in front.
+    /// The capsule of the group in front, or of the profile.
     pub group: Option<RectF>,
+    /// That capsule starts with the profile's symbol.
+    pub symbol: bool,
     /// Where the arrow answers.
     pub arrow: Option<RectF>,
     /// "Add Tab Group", on the open sidebar.
     pub add: Option<RectF>,
-    /// The mark of the window's profile, right after them; on the open sidebar, after it.
-    pub profile: Option<RectF>,
     /// How far open the sidebar is, 0 to 1: the glass and the arrow go as it opens.
     pub open: f32,
 }
@@ -81,7 +91,7 @@ impl StartButtons {
         let whole = match beside {
             Beside::Arrow => BOTH_W * s,
             Beside::Word(word) if (WORD_X + WORD_AFTER) * s + word <= room => (WORD_X + WORD_AFTER) * s + word,
-            Beside::Word(_) | Beside::Named(_) => ICON_W * s,
+            Beside::Word(_) | Beside::Named(_) | Beside::Profile(_) => ICON_W * s,
         };
         let button = snap(at, whole * shown + icon_w * open);
         let icon = snap(at, icon_w);
@@ -91,9 +101,10 @@ impl StartButtons {
                 let wide = (ARROW_W * s).round().min(button.width);
                 out.arrow = Some(RectF::new(button.right() - wide, top, wide, height));
             }
-            Beside::Named(name) if open < 1.0 => {
-                // A window too narrow for the name keeps the arrow.
-                let wide = (name + NAME_ROOM * s).min(NAMED_MOST * s).min(room - (ICON_W + APART) * s).max(ARROW_W * s);
+            Beside::Named(name) | Beside::Profile(name) if open < 1.0 => {
+                out.symbol = matches!(beside, Beside::Profile(_));
+                // A window too narrow for the name keeps the arrow, or the profile's symbol.
+                let wide = (name + if out.symbol { LABEL_ROOM } else { NAME_ROOM } * s).min(NAMED_MOST * s).min(room - (ICON_W + APART) * s).max(ARROW_W * s);
                 let group = snap(button.right() + APART * s * shown, wide * shown);
                 out.group = Some(group);
                 out.arrow = Some(group);
@@ -109,13 +120,10 @@ impl StartButtons {
 
     /// Where the last of them ends.
     pub(super) fn right(&self) -> f32 {
-        self.profile.or(self.group).unwrap_or(self.button).right()
+        self.group.unwrap_or(self.button).right()
     }
 
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if self.profile.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Profile);
-        }
         if self.add.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::AddGroup);
         }
@@ -130,11 +138,12 @@ impl StartButtons {
         self.button.contains(x, y).then_some(Hit::Sidebar)
     }
 
-    /// The name of the group in front goes here.
+    /// The name of the group in front, or of the profile, goes here.
     fn name(&self, s: f32) -> Option<RectF> {
         let group = self.group?;
-        let x = group.x + NAME_X * s;
-        let room = group.right() - (NAME_ROOM - NAME_X) * s - x;
+        let (before, all) = if self.symbol { (LABEL_X, LABEL_ROOM) } else { (NAME_X, NAME_ROOM) };
+        let x = group.x + before * s;
+        let room = group.right() - (all - before) * s - x;
         (room >= 12.0 * s).then(|| RectF::new(x, group.y, room, group.height))
     }
 
@@ -149,7 +158,6 @@ impl StartButtons {
             Hit::Sidebar => Some(self.icon),
             Hit::TabGroups => self.arrow,
             Hit::AddGroup => self.add.map(pill),
-            Hit::Profile => self.profile,
             _ => None,
         }
     }
@@ -163,7 +171,7 @@ pub(super) fn left_of(open: f32) -> f32 {
 /// The two controls of the toolbar's start as a [`View`] has them.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct StartView<'a> {
-    /// The name of the group in front, or the private window's word.
+    /// The name of the group in front or of the profile, or the private window's word.
     pub name: &'a str,
     /// The sidebar's button does nothing now (the tab overview is over all).
     pub disabled: bool,
@@ -171,8 +179,18 @@ pub(super) struct StartView<'a> {
     pub open: Option<Hit>,
     /// The one with the keyboard.
     pub focus: Option<Hit>,
-    /// What the window's profile is told by.
-    pub profile: Option<(Symbol, Tint)>,
+    /// What the window's profile is told by, when there are several.
+    pub face: Option<Face>,
+    /// Whether the sidebar is dark, when the toolbar may not be as it is: open, the buttons are there.
+    pub side_dark: Option<bool>,
+}
+
+impl StartView<'_> {
+    /// What the capsule of the profile is full of, in a window that is in `front` or behind. None
+    /// when there is none, or it is of glass as any other.
+    pub(super) fn capsule(&self, palette: &Palette, front: bool) -> Option<u32> {
+        self.face?.capsule(palette, front)
+    }
 }
 
 impl Scene {
@@ -182,8 +200,18 @@ impl Scene {
         let at = layout.start;
         let start = view.start;
         let front = view.lights.state.focused;
-        let ink = |weight: Weight, enabled: bool| super::glass::ink(palette.dark, weight, enabled, front);
-        for hit in [Hit::Sidebar, Hit::TabGroups, Hit::AddGroup, Hit::Profile] {
+        let dark = start.side_dark.filter(|_| at.open >= 0.5).unwrap_or(palette.dark);
+        let ink = |weight: Weight, enabled: bool| super::glass::ink(dark, weight, enabled, front);
+        let shown = left_of(at.open);
+        let full = start.capsule(palette, front);
+        if let Some((capsule, fill)) = at.group.zip(full).filter(|_| shown > 0.0) {
+            let motion = view.buttons.motion(Hit::TabGroups);
+            let held = if start.open == Some(Hit::TabGroups) { 1.0 } else { motion.press.clamp(0.0, 1.0) };
+            let capsule = inflate(capsule, motion.press.clamp(-0.3, 1.2) * 1.5 * s);
+            let lit = (0.1 * motion.hover.clamp(0.0, 1.0)).max(0.2 * held);
+            super::glass::full(canvas, capsule, super::profile_face::lighter(fill, lit), shown);
+        }
+        for hit in [Hit::Sidebar, Hit::TabGroups, Hit::AddGroup] {
             let Some(well) = at.well(hit, s) else {
                 continue;
             };
@@ -192,7 +220,9 @@ impl Scene {
             }
             let motion = view.buttons.motion(hit);
             let held = if start.open == Some(hit) { 1.0 } else { motion.press };
-            super::glass::whole_well(canvas, well, motion.hover, held, palette.dark);
+            if hit != Hit::TabGroups || full.is_none() {
+                super::glass::whole_well(canvas, well, motion.hover, held, dark);
+            }
             if start.focus == Some(hit) {
                 canvas.focus_ring(inset_rect(well, 3.0 * s), well.height * 0.5 - 3.0 * s, with_alpha(palette.blue, 0.85), s);
             }
@@ -203,29 +233,30 @@ impl Scene {
         if let Some(add) = at.add {
             super::group_marks::add_group(canvas, add.center_x(), add.center_y(), ink(Weight::Soft, true), s);
         }
-        if let Some((cell, (symbol, tint))) = at.profile.zip(start.profile) {
-            let side = (PROFILE_W * s).round();
-            let mark = RectF::new((cell.center_x() - side * 0.5).round(), (cell.center_y() - side * 0.5).round(), side, side);
-            self.draw_profile_mark(canvas, symbol, tint, mark, palette);
-        }
-        let shown = left_of(at.open);
         if shown <= 0.0 {
             return;
         }
         let size = (Typography::BODY * s).round();
-        if let Some(name) = at.name(s) {
-            self.text.draw_text_in_rect(canvas, start.name, name, FontFace::Regular, size, with_alpha(ink(Weight::Full, true), shown));
+        // White on a colour, the toolbar's own on glass.
+        let over = start.face.zip(full).map_or(ink(Weight::Full, true), |(face, _)| face.ink(palette.dark, front));
+        let name = at.name(s);
+        if let Some((group, face)) = at.group.zip(start.face).filter(|_| at.symbol) {
+            let cx = if name.is_some() { group.x + SYMBOL_X * s } else { group.center_x() };
+            self.profile_marks.draw(canvas, face.symbol, (cx, group.center_y()), SYMBOL * s, with_alpha(over, shown));
+        }
+        if let Some(name) = name {
+            let face = if at.symbol { FontFace::Semibold } else { FontFace::Regular };
+            self.text.draw_text_in_rect(canvas, start.name, name, face, size, with_alpha(over, shown));
         } else if view.private && at.button.width > at.icon.width + 8.0 * s {
             let x = at.button.x + WORD_X * s;
             let word = RectF::new(x, at.button.y, at.button.right() - x, at.button.height);
             let mut inside = canvas.with_clip(ClipRect::from_rect_f(word));
             self.text.draw_text_in_rect(&mut inside, start.name, RectF { width: word.width + 40.0 * s, ..word }, FontFace::Semibold, size, with_alpha(ink(Weight::Full, true), 0.55 * shown));
         }
-        if let Some(arrow) = at.arrow {
-            self.marks.draw(canvas, Icon::Chevron, arrow.right() - ROOM * s, arrow.y, with_alpha(ink(Weight::Full, true), shown), s);
+        if let Some(arrow) = at.arrow.filter(|_| !at.symbol || name.is_some()) {
+            self.marks.draw(canvas, Icon::Chevron, arrow.right() - ROOM * s, arrow.y, with_alpha(over, shown), s);
         }
     }
-
 }
 
 #[cfg(test)]
@@ -285,7 +316,7 @@ mod tests {
 
     #[test]
     fn on_the_open_sidebar_there_is_the_icon_and_add_tab_group() {
-        for beside in [Beside::Arrow, Beside::Named(80.0)] {
+        for beside in [Beside::Arrow, Beside::Named(80.0), Beside::Profile(56.0)] {
             let b = at(beside, 1.0, 1.0);
             assert!(b.arrow.is_none() && b.group.is_none());
             assert!((b.icon.center_x() - (264.0 - 21.5)).abs() <= 0.5);
@@ -298,20 +329,27 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_is_the_last_of_them_and_all_of_it_answers() {
-        let mut b = at(Beside::Named(54.0), 0.0, 1.0);
-        let before = b.right();
-        let mark = RectF::new(before + 8.0, 8.0, 36.0, 36.0);
-        b.profile = Some(mark);
-        assert_eq!(b.right(), mark.right());
-        assert_eq!(b.hit(mark.x + 1.0, 20.0), Some(Hit::Profile));
-        assert_eq!(b.well(Hit::Profile, 1.0), Some(mark));
-        assert_eq!(b.hit(before + 4.0, 20.0), None);
+    fn a_profile_has_its_symbol_and_its_name_in_one_capsule() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            // The numbers of Safari: "Trabalho" is 54 wide there and its capsule 113.
+            let b = at(Beside::Profile(54.0 * s), 0.0, s);
+            let capsule = b.group.unwrap();
+            assert!((capsule.width - 113.0 * s).abs() <= 1.0 && (capsule.x - b.button.right() - 8.0 * s).abs() <= 1.0);
+            assert!((b.name(s).unwrap().x - capsule.x - 31.5 * s).abs() < 0.1 && (b.name(s).unwrap().width - 54.0 * s).abs() <= 1.0);
+            for x in [capsule.x + 1.0, capsule.center_x(), capsule.right() - 1.0] {
+                assert_eq!(b.hit(x, capsule.center_y()), Some(Hit::TabGroups), "all of it opens the menu");
+            }
+        }
+        // A long name is cut at 200, and in a narrow window the symbol stays, alone.
+        assert_eq!(at(Beside::Profile(400.0), 0.0, 1.0).group.unwrap().width, 200.0);
+        let narrow = StartButtons::place(Beside::Profile(54.0), RectF::new(86.0, 8.0, 60.0, 36.0), 264.0, 0.0, 1.0);
+        assert_eq!(narrow.group.unwrap().width, 36.0);
+        assert!(narrow.name(1.0).is_none() && narrow.symbol);
     }
 
     #[test]
     fn opening_the_sidebar_never_makes_them_jump() {
-        for beside in [Beside::Arrow, Beside::Named(150.0), Beside::Word(47.0)] {
+        for beside in [Beside::Arrow, Beside::Named(150.0), Beside::Profile(120.0), Beside::Word(47.0)] {
             let mut last = at(beside, 0.0, 1.0);
             for n in 1..=200 {
                 let b = at(beside, n as f32 / 200.0, 1.0);

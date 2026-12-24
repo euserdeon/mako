@@ -68,6 +68,8 @@ pub(super) struct Opening {
     pub(super) popup: Option<Box<(super::web::Popup, String)>>,
     /// Where, when it matters.
     pub(super) place: Option<ScreenRect>,
+    /// It fills its display, `place` being where it goes back to.
+    pub(super) maximized: bool,
     /// Asked for by starting Sonari, not from one of its windows.
     pub(super) launched: bool,
     /// A window that was open before, to open as it was.
@@ -406,7 +408,7 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
     for other in others {
         other.with(|_, app| app.save_library());
     }
-    let maximized = opening.again.as_ref().is_some_and(|again| again.window.maximized);
+    let maximized = opening.maximized || opening.again.as_ref().is_some_and(|again| again.window.maximized);
     let taken: Vec<ScreenRect> = others.iter().filter(|w| !is_settings(w)).filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
     let (window, mut app) = open_window(shared, opening, &taken)?;
     // What is still coming is not read from the disk: each of the others knows of all of it.

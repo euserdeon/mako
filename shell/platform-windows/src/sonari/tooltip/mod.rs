@@ -28,7 +28,6 @@ use self::page::Says;
 use super::SonariApp;
 use super::glass_layer::GlassLayer;
 use super::layout::Hit;
-use super::prefs_lists::profile_name;
 use crate::app_window::{AppWakeHandle, MakoAppWindow};
 
 /// How long the mouse rests on a thing before its tooltip shows: 1.5 s, as measured by others on
@@ -436,9 +435,12 @@ impl SonariApp {
                 Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAudio(_) if self.settings().tab_layout != TabLayout::Compact => return None,
                 Hit::Sidebar if self.settings().sidebar => t.tip_sidebar_hide,
                 Hit::Sidebar => t.tip_sidebar_show,
-                Hit::TabGroups => t.groups_title,
+                // With a group in front the capsule has its name, and this is where the profile's is.
+                Hit::TabGroups => match self.profile_told() {
+                    Some(name) => return Some(fill(t.tip_profile, &[&name])),
+                    None => t.groups_title,
+                },
                 Hit::AddGroup => t.groups_add,
-                Hit::Profile => return Some(fill(t.tip_profile, &[&profile_name(self.profile_shown_on_bar()?, t)])),
                 Hit::Back => t.tip_back,
                 Hit::Forward => t.tip_forward,
                 Hit::Home => t.tip_home,

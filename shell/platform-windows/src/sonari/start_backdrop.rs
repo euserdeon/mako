@@ -13,7 +13,8 @@ use shell_core::sonari::start::{Material, WidgetLook};
 use shell_core::theme::DockThemeMode;
 use shell_core::{Appearance, DockTheme, IconBitmap, ScreenRect};
 
-use super::start_work::SourceKey;
+use super::profile_marks;
+use super::start_work::{Pattern, SourceKey};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::AppWakeHandle;
 use crate::glass_menu::gpu::GlassTile;
@@ -459,10 +460,37 @@ fn on_page(picture: &IconBitmap, key: &CoverKey) -> IconBitmap {
         Some((top, bottom)) => {
             canvas.fill_rounded_gradient(area, 0.0, 0xFF00_0000 | top, 0xFF00_0000 | bottom);
             canvas.fill_rect(area, veil(key));
+            if let Some(pattern) = key.source.pattern {
+                strew(&mut canvas, (w as f32, h as f32), pattern);
+            }
         }
         None => super::start_slide::backdrop(&mut canvas, area, Some(picture), key.dark),
     }
     IconBitmap::new(w, h, pixels)
+}
+
+/// How far apart the symbols on a profile's page are, across and down, how far from its top the
+/// first of them, and how tall. Safari's, measured.
+const APART: (f32, f32) = (120.0, 80.0);
+const FIRST_AT: f32 = 30.0;
+const TALL: f32 = 40.0;
+
+/// The symbol of a profile all over a page of that size: every other row is moved by half, and one
+/// is fainter than the next. A symbol is in the page's middle, where it stays as it grows wider.
+fn strew(canvas: &mut Canvas<'_>, (w, h): (f32, f32), pattern: Pattern) {
+    let s = pattern.scale as f32 / 100.0;
+    let mark = profile_marks::drawn(pattern.symbol, TALL * s / profile_marks::INK);
+    let inks = if pattern.dark { [0x0D_000000, 0x05_000000] } else { [0x2E_FFFFFF, 0x16_FFFFFF] };
+    let (across, down) = (APART.0 * s, APART.1 * s);
+    let half = (w * 0.5 / across).ceil() as i32 + 1;
+    for row in 0..=(h / down).ceil() as i32 {
+        let shift = if row % 2 == 0 { 0.0 } else { across * 0.5 };
+        for n in -half..=half {
+            let at = (w * 0.5 + n as f32 * across + shift, FIRST_AT * s + row as f32 * down);
+            let faint = (n + row / 2).rem_euclid(2) == 0;
+            profile_marks::put(canvas, &mark, at, inks[usize::from(faint)]);
+        }
+    }
 }
 
 /// `page` behind the glass of `studio` when there is one, and `glass` drawn over it.
@@ -552,6 +580,26 @@ mod tests {
     fn key(width: u32) -> BackdropKey {
         let cover = CoverKey { source: SourceKey::default(), width, height: 4, page: (width, 4), dark: true, blur: 0, dim: 0 };
         BackdropKey { cover, glass: Glass { scale: 1.0, ..Glass::default() } }
+    }
+
+    #[test]
+    fn a_profiles_symbol_is_all_over_its_page() {
+        use shell_core::sonari::profiles::Symbol;
+        for (scale, s) in [(100, 1.0f32), (150, 1.5)] {
+            let (w, h) = ((600.0 * s) as u32, (320.0 * s) as u32);
+            let pattern = Pattern { symbol: Symbol::Badge, dark: false, scale };
+            let source = SourceKey { background: Some(StartBackground::Plain), colors: Some((0xED_709E, 0xED_709E)), pattern: Some(pattern), ..SourceKey::default() };
+            let cover = CoverKey { source, width: w, height: h, page: (w, h), dark: true, blur: 0, dim: 0 };
+            let page = on_page(&IconBitmap::new(1, 1, vec![0]), &cover);
+            let inked = |cx: f32, cy: f32| {
+                let near = |x: f32, y: f32| page.bgra_premul[(y * s) as usize * w as usize + (x * s) as usize];
+                (0..400).map(|n| near(cx - 20.0 + (n % 20) as f32 * 2.0, cy - 20.0 + (n / 20) as f32 * 2.0)).max().unwrap()
+            };
+            // One in the middle, those of the next row between them, and one fainter than the next.
+            let (here, beside, below, between) = (inked(300.0, 30.0), inked(420.0, 30.0), inked(360.0, 110.0), inked(360.0, 30.0));
+            assert_eq!(between, 0xFF_ED709E);
+            assert!(here > between && beside > here && below > between, "{here:X} {beside:X} {below:X}");
+        }
     }
 
     /// A thread that makes a flat picture, slowly enough for more to be asked meanwhile.

@@ -692,13 +692,6 @@ impl Scene {
         canvas.blit_centered_mask(mask, rect.center_x(), rect.center_y(), 0xFF_FFFFFF);
     }
 
-    /// A profile's symbol on a round of its colour, on the sidebar's own row.
-    pub(super) fn draw_profile_mark(&mut self, canvas: &mut Canvas<'_>, symbol: Symbol, tint: Tint, rect: RectF, palette: &Palette) {
-        let deep = tint.is_deep() || tint == Tint::None;
-        canvas.fill_circle(rect.center_x(), rect.center_y(), rect.width * 0.5, tint.argb().unwrap_or(palette.blue));
-        self.profile_marks.draw(canvas, symbol, (rect.center_x(), rect.center_y()), rect.width * 0.58, if deep { 0xFF_FFFFFF } else { 0xD8_000000 });
-    }
-
     fn draw_pref_page(&mut self, canvas: &mut Canvas<'_>, view: &PrefsView<'_>, palette: &Palette, s: f32) {
         let t = view.strings;
         let g = view.geom;

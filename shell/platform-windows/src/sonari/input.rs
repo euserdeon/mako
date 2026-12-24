@@ -54,7 +54,6 @@ fn is_button(hit: Hit) -> bool {
             | Hit::Overview
             | Hit::TabGroups
             | Hit::AddGroup
-            | Hit::Profile
     )
 }
 
@@ -539,7 +538,7 @@ impl SonariApp {
 
     /// The menu of a button that has one: the Share button's, and those of the Tab Groups.
     pub(super) fn open_button_menu(&mut self, hit: Hit) {
-        if matches!(hit, Hit::TabGroups | Hit::AddGroup | Hit::Profile) {
+        if matches!(hit, Hit::TabGroups | Hit::AddGroup) {
             return self.open_groups_menu(hit);
         }
         let url = self.tabs.active().map(|t| t.url.clone()).unwrap_or_default();
@@ -723,7 +722,7 @@ impl SonariApp {
             Hit::FavoritesMore => self.toggle_favorites_menu(window, Hung::More),
             Hit::Favorites => self.toggle_favorites_menu(window, Hung::Button),
             Hit::Privacy => self.toggle_privacy(window),
-            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup | Hit::Profile => {}
+            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup => {}
         }
     }
 
@@ -868,7 +867,7 @@ impl SonariApp {
                 self.profile_rows(&mut menu);
                 Some(menu)
             }
-            Some(hit @ Hit::Profile) => {
+            Some(hit @ Hit::TabGroups) if self.profile_shown_on_bar().is_some() => {
                 self.open_groups_menu(hit);
                 None
             }
@@ -1502,7 +1501,8 @@ impl AppWindowHandler for SonariApp {
                         self.put_away();
                     }
                 }
-                if self.chrome_state.on_focus_changed(active) {
+                // With its own menu open the window looks as it did, for it is not left.
+                if self.chrome_state.on_focus_changed(active || !self.front.lost()) {
                     self.chrome_anim.sync_targets(&self.chrome_state);
                 }
                 if active {
@@ -1755,6 +1755,9 @@ impl AppWindowHandler for SonariApp {
             // Left from the menu, the page has the keyboard again as the window comes back: given
             // to it now, Windows would tell the window that it is in front.
             let left = self.front.menu_closed(self.active);
+            if left && self.chrome_state.on_focus_changed(false) {
+                self.chrome_anim.sync_targets(&self.chrome_state);
+            }
             self.groups.menu = None;
             self.groups.menu_line = None;
             self.group_list.wake();

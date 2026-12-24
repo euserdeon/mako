@@ -54,8 +54,6 @@ pub(super) enum Hit {
     TabGroups,
     /// "Add Tab Group", on the open sidebar.
     AddGroup,
-    /// The mark of the window's profile.
-    Profile,
     Back,
     Forward,
     Home,
@@ -108,7 +106,7 @@ pub(super) enum DropTarget {
 impl Hit {
     /// A button that answers a click with a menu rather than an action of its own.
     pub(super) fn opens_menu(self) -> bool {
-        matches!(self, Self::Share | Self::TabGroups | Self::AddGroup | Self::Profile)
+        matches!(self, Self::Share | Self::TabGroups | Self::AddGroup)
     }
 }
 
@@ -137,8 +135,6 @@ pub(super) struct LayoutInput<'a> {
     pub favorites_button: bool,
     /// The shield shows before the address field.
     pub privacy_button: bool,
-    /// The window's profile is told, for there are several.
-    pub profile: bool,
     /// Whose the window's own buttons are, and so at which end of the toolbar.
     pub buttons: WindowButtons,
     /// How far open the sliding parts are while they move; None when they are where they go.
@@ -253,10 +249,8 @@ impl Layout {
         // The sidebar's button and the Tab Groups' arrow, or the group's name, which leaves the
         // others and the least of the field their room.
         let start_x = if theirs { EDGE * s } else { lights.group_rect.right() + 14.0 * s };
-        let mark = if input.profile { item + GAP * s } else { 0.0 };
-        let others = mark + item * 2.0 + (GAP + EDGE * 2.0 + FIELD_LEAST_W) * s;
-        let mut start = StartButtons::place(beside, RectF::new(start_x, top, actions_group.x - others - start_x, capsule), sidebar_w, open, s);
-        start.profile = input.profile.then(|| cell(start.right().max(left) + GAP * s));
+        let others = item * 2.0 + (GAP + EDGE * 2.0 + FIELD_LEAST_W) * s;
+        let start = StartButtons::place(beside, RectF::new(start_x, top, actions_group.x - others - start_x, capsule), sidebar_w, open, s);
         let sidebar_button = start.button;
         // Back and Forward share one capsule, and so do the buttons at the end.
         let nav_group = snap(RectF::new(start.right().max(left) + GAP * s, top, item * 2.0, capsule));
@@ -812,7 +806,6 @@ mod tests {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &[],
         }
@@ -847,7 +840,6 @@ mod tests {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &drops,
         });
@@ -1017,7 +1009,6 @@ mod tests {
                     home: false,
                     favorites_button: false,
                     privacy_button: false,
-                    profile: false,
                     buttons: Default::default(),
                     drops: &[],
                 });
@@ -1130,7 +1121,6 @@ mod tests {
                     home: false,
                     favorites_button: false,
                     privacy_button: false,
-                    profile: false,
                     buttons: Default::default(),
                     drops: &[],
                 });
@@ -1166,7 +1156,6 @@ mod tests {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &[],
         });
@@ -1197,7 +1186,6 @@ mod tests {
                 home: false,
                 favorites_button: true,
                 privacy_button: false,
-                profile: false,
                 buttons: Default::default(),
                 drops: &[],
             });
@@ -1263,7 +1251,6 @@ mod tests {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &[],
         });
@@ -1292,7 +1279,6 @@ mod tests {
                         home: false,
                         favorites_button: true,
                         privacy_button,
-                        profile: false,
                         buttons: Default::default(),
                         slide: None,
                         drops: &[],

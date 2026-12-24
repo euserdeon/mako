@@ -239,6 +239,8 @@ pub enum GlassMenuIcon {
     TabGroup,
     /// One of Sonari's own.
     Web(WebIcon),
+    /// What a profile of Sonari is told by.
+    Profile(shell_core::sonari::profiles::Symbol),
 }
 
 /// The symbols of Sonari's menus and of its panels, drawn there to the shapes and the weight

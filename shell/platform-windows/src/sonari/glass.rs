@@ -226,6 +226,15 @@ pub(super) fn whole_well(canvas: &mut Canvas<'_>, cell: RectF, hover: f32, press
     canvas.fill_rounded_rect(cell, radius, with_alpha(Look::of(dark).selected, amount));
 }
 
+/// A capsule full of one colour, `shown` as much as that, with the light line of the others along
+/// its edge.
+pub(super) fn full(canvas: &mut Canvas<'_>, rect: RectF, fill: u32, shown: f32) {
+    let radius = rect.height * 0.5;
+    canvas.fill_rounded_rect(rect, radius, with_alpha(fill, shown));
+    let line = with_alpha(0x4D_FFFFFF, shown * (fill >> 24) as f32 / 255.0);
+    canvas.stroke_rounded_rect_specular(rect, radius, line, line);
+}
+
 /// The line between two cells, at `x`, centred on `cy`.
 pub(super) fn divider(canvas: &mut Canvas<'_>, x: f32, cy: f32, dark: bool, s: f32) {
     let h = (DIVIDER * s).round();

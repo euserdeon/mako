@@ -185,6 +185,8 @@ pub(super) enum Sign {
     Star,
     /// One of the symbol font's.
     Letter(char),
+    /// A profile's.
+    Profile(shell_core::sonari::profiles::Symbol),
 }
 
 /// The lines of the sidebar as Safari 26 has them, in DIPs: how far they are from its sides, how
@@ -459,7 +461,7 @@ impl Scene {
         let mut canvas = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(area));
         // Glass: what is behind the window shows through, blurred, as in Safari's sidebar.
         canvas.clear_rect(area);
-        canvas.fill_rect(area, if dark { 0xC0_1C1C1F } else { 0xB4_EDEDF0 });
+        canvas.fill_rect(area, look.tone.unwrap_or(if dark { 0xC0_1C1C1F } else { 0xB4_EDEDF0 }));
         let line_w = s.round().max(1.0);
         canvas.fill_rect(RectF::new(area.right() - line_w, area.y, line_w, area.height), palette.separator);
         let mut inside = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(geom.list));
@@ -499,7 +501,7 @@ impl Scene {
             let first = rect.height.min((LINE * s).round());
             let cx = rect.x + if indent > 0.0 { LINE_SITE } else { LINE_SIGN } * s + indent;
             let cy = rect.y + first * 0.5;
-            let ink = if line.selected { palette.blue } else { palette.primary };
+            let ink = if line.selected && look.tone.is_none() { palette.blue } else { palette.primary };
             let (sign_ink, chevron_ink) = super::glass::side_ink(dark);
             match line.glyph {
                 Some(sign) => {
@@ -535,6 +537,7 @@ impl Scene {
             Sign::Mark(mark) => self.marks.draw(canvas, mark, cx - ROOM * 0.5 * s, cy - ROOM * 0.5 * s, ink, s),
             Sign::Star => super::marks::star(canvas, cx, cy + 0.3 * s, 6.6 * s, 0.9 * s, 0.0, ink, |_, _| 0.0),
             Sign::Letter(letter) => self.sign(canvas, letter, 19.0 * s, cx, cy, ink),
+            Sign::Profile(symbol) => self.profile_marks.draw(canvas, symbol, (cx, cy), 18.0 * s, ink),
         }
     }
 }

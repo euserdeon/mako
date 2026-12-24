@@ -1248,7 +1248,6 @@ mod tests {
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             slide: None,
             drops: &[],

@@ -6,14 +6,16 @@ use std::collections::HashMap;
 use shell_core::i18n::fill;
 use shell_core::sonari::display_address;
 use shell_core::sonari::library::{Bookmark, Place};
+use shell_core::sonari::profiles::{Symbol, Tint};
 use shell_core::sonari::settings::{NewPage, StartBackground};
 use shell_core::sonari::start::{Kind, PageBackground};
 use mako_ui::geom::RectF;
 
 use super::dialog::{Ask, AskKind};
+use super::profile_face::page_colour;
 use super::start_backdrop::{BackdropKey, CoverKey, Glass, SOFT};
 use super::start_slide::{Painter, ShotKey, StartShot, drawn_on};
-use super::widgets::draw::PageLook;
+use super::widgets::draw::{DARK_EDGE, LIGHT_EDGE, PageLook};
 use super::widgets::{StartData, StartGeom, View};
 use super::{Surface, SonariApp, now_secs};
 use crate::app_window::MakoAppWindow;
@@ -30,6 +32,18 @@ pub(super) struct SourceKey {
     pub stamp: i64,
     /// Two colours in place of a picture, the page's top and its foot.
     pub colors: Option<(u32, u32)>,
+    /// What is repeated all over them.
+    pub pattern: Option<Pattern>,
+}
+
+/// The symbol of a profile all over its Start Page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pattern {
+    pub symbol: Symbol,
+    /// It is darker than what it is on, not lighter.
+    pub dark: bool,
+    /// Hundredths of a pixel for each point.
+    pub scale: u32,
 }
 
 /// What is behind the page in front.
@@ -38,6 +52,7 @@ pub(super) struct Background {
     pub from: StartBackground,
     pub path: String,
     pub colors: Option<(u32, u32)>,
+    pub pattern: Option<Pattern>,
     /// How far out of focus and how much dimmed, in hundredths.
     pub blur: u8,
     pub dim: u8,
@@ -157,8 +172,15 @@ impl SonariApp {
         self.set_start_background(window, StartBackground::Picture);
     }
 
-    /// What is behind the page in front: what that page says, else what Settings does.
+    /// What is behind the page in front: what that page says, else the profile's own colour, else
+    /// what Settings does.
     pub(super) fn background_now(&self) -> Background {
+        if let Some((tint, symbol)) = self.profile_page() {
+            let (dark, scale) = (self.dark(), (self.scale * 100.0).round() as u32);
+            let colour = page_colour(tint, dark) & 0xFF_FFFF;
+            let pattern = Pattern { symbol, dark: tint == Tint::None && !dark, scale };
+            return Background { from: StartBackground::Plain, path: String::new(), colors: Some((colour, colour)), pattern: Some(pattern), blur: 0, dim: 0 };
+        }
         let set = self.settings();
         let page = self.board();
         let own = page.and_then(|p| p.background.as_ref());
@@ -182,6 +204,7 @@ impl SonariApp {
             from,
             path,
             colors,
+            pattern: None,
             blur: page.and_then(|p| p.blur).unwrap_or(blur),
             // Colours were chosen to be seen.
             dim: page.and_then(|p| p.dim).unwrap_or(if colors.is_some() { 0 } else { dim }),
@@ -198,7 +221,7 @@ impl SonariApp {
                 background: Some(background),
                 path: String::new(),
                 stamp: if behind.blur >= SOFT { 0 } else { i64::from(width) << 32 | i64::from(height) },
-                colors: None,
+                ..SourceKey::default()
             },
             StartBackground::Space => {
                 let now = now_secs();
@@ -210,7 +233,7 @@ impl SonariApp {
                     background: Some(background),
                     path: kept.as_ref().map(|p| p.path.to_string_lossy().into_owned()).unwrap_or_default(),
                     stamp: kept.as_ref().map_or(0, |p| p.fetched),
-                    colors: None,
+                    ..SourceKey::default()
                 };
                 self.space_picture = kept;
                 key
@@ -223,9 +246,11 @@ impl SonariApp {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64),
                 path: picture,
-                colors: None,
+                ..SourceKey::default()
             },
-            StartBackground::Plain => SourceKey { background: Some(background), colors: behind.colors, ..SourceKey::default() },
+            StartBackground::Plain => {
+                SourceKey { background: Some(background), colors: behind.colors, pattern: behind.pattern, ..SourceKey::default() }
+            }
         }
     }
 
@@ -396,11 +421,16 @@ impl SonariApp {
     /// the pixels of the picture.
     fn read_inks(&mut self, there: &StartGeom, data: &StartData) -> Vec<RectF> {
         let dark = self.dark();
+        // On a profile's colour the words are white where Safari's are, whatever the theme.
+        let (dark, edge) = match self.profile_page() {
+            Some((tint, _)) if tint != Tint::None => (tint.is_deep(), if tint.is_deep() { 0.47 } else { LIGHT_EDGE }),
+            _ => (dark, if dark { DARK_EDGE } else { LIGHT_EDGE }),
+        };
         let mut inks = HashMap::with_capacity(data.items.len());
         let mut changed = Vec::new();
         if let Some((_, made)) = self.start_backdrop.as_ref().filter(|(_, made)| made.glassy) {
             let rects: Vec<_> = there.panels.iter().map(|p| (p.rect, self.start_inks.get(&p.id).map(|u| u.light))).collect();
-            let unders = super::widgets::draw::unders(&made.picture, &rects, dark);
+            let unders = super::widgets::draw::unders(&made.picture, &rects, dark, edge);
             for ((panel, item), now) in there.panels.iter().zip(&data.items).zip(unders) {
                 let were = self.start_inks.get(&item.id);
                 if were.is_none_or(|were| were.light != now.light || (item.kind == Kind::Date && were.level != now.level)) {
@@ -539,6 +569,7 @@ impl SourceKey {
     fn is_of(&self, behind: &Background) -> bool {
         self.background == Some(behind.from)
             && self.colors == behind.colors
+            && self.pattern == behind.pattern
             && match behind.from {
                 StartBackground::Picture => self.path == behind.path,
                 // Out of focus, it is made from a small one.

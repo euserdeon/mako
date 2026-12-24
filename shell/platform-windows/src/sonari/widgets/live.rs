@@ -414,6 +414,7 @@ impl SonariApp {
     pub(super) fn start_data_of(&self, board: Option<&StartBoard>) -> StartData {
         let mut data = StartData {
             favorites: self.start_favorites(),
+            favorites_title: self.profile_told().map(|name| fill(self.strings().start_favorites_of, &[&name])),
             shortcut: !self.private,
             credit: self.space_behind(),
             ..StartData::default()

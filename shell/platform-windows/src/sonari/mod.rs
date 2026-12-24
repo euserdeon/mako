@@ -92,7 +92,8 @@ mod prefs_press;
 mod prefs_sites;
 mod prefs_window;
 mod prefs_work;
-mod profile_marks;
+mod profile_face;
+pub(crate) mod profile_marks;
 mod profile_picks;
 mod profile_sheet;
 mod profile_work;
@@ -1330,7 +1331,6 @@ impl SonariApp {
             home: settings.show_home_button,
             favorites_button: settings.favorites_button,
             privacy_button: settings.privacy_button,
-            profile: self.profile_shown_on_bar().is_some(),
             buttons: settings.window_buttons,
             slide,
             drops: if settings.tab_layout == TabLayout::Drops { &self.drop_list } else { &[] },
@@ -2098,11 +2098,14 @@ impl SonariApp {
         let title = self
             .tabs
             .active()
-            .map(|tab| tab.label(strings.new_tab).into_owned())
+            .map(|tab| tab.label(strings.page_start).into_owned())
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| strings.app_title.to_string());
-        let title = match self.tabs.group() {
-            Some(id) => format!("{} — {title}", self.group_name(id)),
+        // The group's name takes the profile's place, as in the toolbar.
+        let of = self.tabs.group().map(|id| self.group_name(id)).or_else(|| self.profile_told());
+        let title = match of {
+            Some(name) => format!("{name} — {title}"),
+            None if self.private => format!("{title}, {}", strings.private_browsing),
             None => title,
         };
         window.set_title(&title);
@@ -2930,6 +2933,8 @@ impl SonariApp {
             self.take_up_settings();
             self.wear_look(window);
             self.speak(window);
+            // It says the profile's name, which may be another by now.
+            self.sync_title(window);
         }
         // The other window has just written them.
         if self.sync_pages() || changed {
@@ -3594,6 +3599,7 @@ impl SonariApp {
             Action::NewTab => self.new_tab(window),
             Action::NewWindow => self.open_window(self.private),
             Action::NewPrivateWindow => self.open_window(true),
+            Action::SwitchProfile(profile) => self.switch_profile(window, profile),
             Action::ManageProfiles => self.open_settings(window, Pane::Profiles),
             Action::ProfileWindow(profile) => {
                 self.shared.order(together::Order::Open(together::Opening { profile, ..Default::default() }));
@@ -4756,7 +4762,7 @@ impl SonariApp {
         let credit_w = credit.as_deref().map_or(0.0, |credit| {
             self.scene.text.measure_width(credit, FontFace::Regular, credit_size) + 8.0 * s
         });
-        let profile = self.profile_shown_on_bar().map(|profile| (profile.symbol, profile.tint));
+        let (face, tone, side_tone) = (self.face(dark), self.page_tone(dark), self.side_tone(dark));
         let mut root = Canvas::new(&mut self.frame, self.width as usize, self.height as usize);
         let mut canvas = root.with_clip(ClipRect {
             x0: dirty.x,
@@ -4972,7 +4978,8 @@ impl SonariApp {
             );
         }
         if let (Some((geom, lines)), Some(area)) = (sidebar, self.layout.sidebar) {
-            let look = group_side::SideLook::of(&self.groups, self.carry.over_side(), self.active);
+            let mut look = group_side::SideLook::of(&self.groups, self.carry.over_side(), self.chrome_state.focused);
+            look.tone = side_tone;
             self.scene.draw_sidebar(
                 &mut canvas,
                 area,
@@ -4999,10 +5006,14 @@ impl SonariApp {
         let base = palette.background | 0xFF00_0000;
         // The Reader's back goes on into the toolbar, whatever the page's own colour.
         let back = reading.filter(|_| !self.private);
-        self.fade.aim(back.or(tint.map(|t| fade::toolbar_tint(base, t, dark))).unwrap_or(base));
+        let own = tone.map(|(colour, _)| colour);
+        self.fade.aim(own.or(back).or(tint.map(|t| fade::toolbar_tint(base, t, dark))).unwrap_or(base));
         let shown = self.fade.now();
         let tint = (!self.private && shown != base).then_some(shown);
         let (chrome_palette, chrome_dark) = match tint {
+            // A profile's colour says by itself what is read on it.
+            Some(_) if tone.is_some_and(|(_, deep)| deep != dark) => (tokens(&self.appearance, !dark), !dark),
+            _ if tone.is_some() => (palette, dark),
             Some(tint) => (tokens(&self.appearance, is_dark_color(tint)), is_dark_color(tint)),
             None => (palette, dark),
         };
@@ -5062,7 +5073,8 @@ impl SonariApp {
                 disabled: self.overview,
                 open: self.groups.menu,
                 focus: self.groups.ring.filter(|_| self.active),
-                profile,
+                face,
+                side_dark: Some(dark),
             },
         };
         self.scene
@@ -5266,7 +5278,7 @@ fn open_window(
     opening: together::Opening,
     taken: &[ScreenRect],
 ) -> Result<(MakoAppWindow, SonariApp), PortError> {
-    let together::Opening { private, urls, tabs, popup, place, launched, again, settings, profile } = opening;
+    let together::Opening { private, urls, tabs, popup, place, launched, again, settings, profile, maximized: _ } = opening;
     let alone = shared.is_empty();
     // The first window of a new profile, opened for nothing in particular.
     let greets = alone && !private && urls.is_empty() && tabs.is_empty() && popup.is_none() && settings.is_none();
@@ -5430,7 +5442,6 @@ fn open_window(
             home: false,
             favorites_button: false,
             privacy_button: false,
-            profile: false,
             buttons: Default::default(),
             drops: &[],
         }, start_buttons::Beside::Arrow),
