@@ -12,6 +12,7 @@ pub mod audio_ring;
 pub mod audio_sink;
 pub mod backend;
 pub mod shader;
+pub mod subtitles;
 pub mod video_pipeline;
 
 pub use audio_dsp::{AudioDspPipeline, MAX_DRIFT_ADJUSTMENT};
@@ -22,4 +23,5 @@ pub use audio_ring::{
 pub use audio_sink::WasapiAudioSink;
 pub use backend::{DecodedVideoFrame, FfmpegMediaBackend, WakeCallback};
 pub use shader::VideoShaderParams;
+pub use subtitles::{ActiveSubtitleMode, SubtitleEngine, SubtitleRenderContent};
 pub use video_pipeline::{VideoFrameSurface, VideoPresenter};
