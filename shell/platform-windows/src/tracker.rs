@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use shell_core::{Appearance, Language, SettingsPage, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
-    ActivityMessage, CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
-    default_activity_pipe_name, default_calendar_pipe_name, default_pipe_name,
-    default_settings_pipe_name, once_it_listens, send_activity_message, send_calendar_message,
-    send_dock_message, send_settings_message,
+    ActivityMessage, CalendarMessage, DockMessage, IpcError, IpcThemeMode, MediaMessage,
+    SettingsMessage, default_activity_pipe_name, default_calendar_pipe_name,
+    default_media_pipe_name, default_pipe_name, default_settings_pipe_name, once_it_listens,
+    send_activity_message, send_calendar_message, send_dock_message, send_media_message,
+    send_settings_message,
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{
@@ -464,6 +465,44 @@ pub fn spawn_open_activity(message: ActivityMessage) {
             }
             let _ = once_it_listens(STARTS_WITHIN, || send_activity_message(&pipe, &message));
         });
+}
+
+/// Opens Mako Media: forwards `message` to the running instance over its pipe
+/// (bringing it forward), or launches `mako-media.exe` from the Dock's own folder.
+pub fn spawn_open_media(message: MediaMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-media".into())
+        .spawn(move || {
+            let pipe = default_media_pipe_name();
+            if send_media_message(&pipe, &message).is_ok() {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-media.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == MediaMessage::Focus {
+                return;
+            }
+            let _ = once_it_listens(STARTS_WITHIN, || send_media_message(&pipe, &message));
+        });
+}
+
+/// The appearance Mako Media has not been told yet, and whether a worker is telling it.
+static MEDIA_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+/// Tells an open Mako Media window that the appearance (theme, accent, glass, language) changed.
+pub fn spawn_notify_media(appearance: Appearance) {
+    tell_appearance(&MEDIA_NOTE, "mako-dock-media", appearance, |appearance| {
+        let message = MediaMessage::AppearanceChanged { appearance };
+        send_media_message(&default_media_pipe_name(), &message)
+    });
 }
 
 /// The appearance Activity Monitor has not been told yet, and whether a worker is telling it.

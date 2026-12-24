@@ -250,6 +250,7 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
         // Its window is titled after the page in front, never after itself.
         "mako-sonari" => "Sonari".to_string(),
         "mako-notes" => "Notes".to_string(),
+        "mako-media" => "Media".to_string(),
         "explorer" => "Explorer".to_string(),
         "msedge" => "Microsoft Edge".to_string(),
         "chrome" => "Google Chrome".to_string(),
@@ -404,5 +405,13 @@ mod tests {
         let only_min = [&aot_minimized];
         assert_eq!(primary_app_window(&only_min).map(|w| w.id), Some(WindowId(12)));
         assert!(app_windows_all_minimized(&only_min));
+    }
+
+    #[test]
+    fn display_name_recognizes_mako_media() {
+        assert_eq!(
+            display_name_from_exe(r"C:\Program Files\Mako\mako-media.exe", "movie.mkv"),
+            "Media"
+        );
     }
 }

@@ -16,7 +16,7 @@ use shell_core::{
     should_show_in_dock, ui_strings,
 };
 use shell_core::i18n::settings_strings;
-use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode};
+use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage, IpcThemeMode, MediaMessage};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -55,7 +55,8 @@ use crate::system_status::{
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
 use crate::tracker::{
-    Front, app_to_return_to, spawn_open_activity, spawn_open_calendar, spawn_tell_finder,
+    Front, app_to_return_to, spawn_open_activity, spawn_open_calendar, spawn_open_media,
+    spawn_tell_finder,
 };
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
@@ -1107,6 +1108,10 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
         SpotlightAction::OpenSettingsPage(page) => TopBarEffect::OpenSettingsPage(page),
         SpotlightAction::OpenActivityMonitor => {
             spawn_open_activity(ActivityMessage::Focus);
+            TopBarEffect::ActivatedExternal
+        }
+        SpotlightAction::OpenMediaPlayer => {
+            spawn_open_media(MediaMessage::Focus);
             TopBarEffect::ActivatedExternal
         }
         SpotlightAction::SetTheme(interface) => TopBarEffect::SetInterfaceTheme(interface),

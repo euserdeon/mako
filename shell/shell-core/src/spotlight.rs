@@ -54,6 +54,8 @@ pub enum SpotlightAction {
     OpenSettingsPage(SettingsPage),
     /// Open Mako Activity Monitor.
     OpenActivityMonitor,
+    /// Open Mako Media.
+    OpenMediaPlayer,
     /// Open a folder directly inside Mako Finder.
     OpenFinderPath(String),
     /// Switch Mako's interface theme live.
@@ -518,6 +520,11 @@ fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
             if item.target.to_ascii_lowercase().ends_with("mako-activity.exe") =>
         {
             SpotlightAction::OpenActivityMonitor
+        }
+        SpotlightItemKind::App
+            if item.target.to_ascii_lowercase().ends_with("mako-media.exe") =>
+        {
+            SpotlightAction::OpenMediaPlayer
         }
         _ => SpotlightAction::LaunchTarget(item.target.clone()),
     };
@@ -1570,5 +1577,18 @@ mod tests {
             .filter(|e| e.action == SpotlightAction::OpenActivityMonitor)
             .count();
         assert_eq!(act_count, 1, "Activity Monitor must not be duplicated: {act_res:?}");
+
+        // Mako Media catalog entry resolves cleanly to OpenMediaPlayer.
+        let media_catalog = vec![SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Mako Media".into(),
+            subtitle: "Apps".into(),
+            target: r"C:\Mako\mako-media.exe".into(),
+        }];
+        let media_res = build_spotlight_results("mako media", &media_catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert!(
+            media_res.iter().any(|e| e.action == SpotlightAction::OpenMediaPlayer),
+            "Mako Media catalog entry should resolve to OpenMediaPlayer: {media_res:?}"
+        );
     }
 }
