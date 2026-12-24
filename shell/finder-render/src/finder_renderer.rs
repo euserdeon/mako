@@ -4,11 +4,14 @@ use std::collections::HashMap;
 
 use finder_core::{
     BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
-    FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind,
-    SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
-    format_macos_date, format_status_bar,
+    FileEntry, FinderLocation, LocalDateTime, PickerError, PickerMode, QuickLookContent,
+    SidebarIconKind, SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short,
+    format_file_size, format_macos_date, format_status_bar,
 };
-use finder_ui::{DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind};
+use finder_ui::{
+    DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind,
+    PickerFooterLayout,
+};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::pill_overlap;
@@ -21,7 +24,7 @@ use mako_ui::widgets::segmented::{
     Segment, draw_segmented,
 };
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
-use mako_ui::widgets::text_field::{FieldStyle, TextField};
+use mako_ui::widgets::text_field::{FieldStyle, TextField, TextInputLook, draw_text_input};
 use mako_ui::widgets::toolbar::{
     SegmentFace, ToolbarCell, ToolbarMetrics, ToolbarSegment, draw_toolbar_glass, draw_toolbar_group,
     draw_toolbar_segmented,
@@ -136,7 +139,11 @@ impl FinderRenderer {
             self.render_toolbar(&mut canvas, ctx);
             self.render_content(&mut canvas, ctx);
             self.render_path_bar(&mut canvas, ctx);
-            self.render_status_bar(&mut canvas, ctx);
+            if let Some(footer) = layout.picker_footer {
+                self.render_picker_footer(&mut canvas, ctx, footer);
+            } else {
+                self.render_status_bar(&mut canvas, ctx);
+            }
             if model.quick_look.is_some() {
                 self.render_quick_look(&mut canvas, ctx);
             }
@@ -243,12 +250,21 @@ impl FinderRenderer {
         }
 
         if effective_dirty.contains(DirtyRegion::STATUS) {
-            let r = layout.status_bar_rect;
-            let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
-            let mut sub = canvas.with_clip(clip);
-            sub.fill_rect(r, theme.content_bg);
-            self.render_status_bar(&mut sub, ctx);
-            push_clip_rect(&mut present_rects, clip);
+            if let Some(footer) = layout.picker_footer {
+                let r = footer.rect;
+                let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+                let mut sub = canvas.with_clip(clip);
+                sub.fill_rect(r, theme.content_bg);
+                self.render_picker_footer(&mut sub, ctx, footer);
+                push_clip_rect(&mut present_rects, clip);
+            } else {
+                let r = layout.status_bar_rect;
+                let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+                let mut sub = canvas.with_clip(clip);
+                sub.fill_rect(r, theme.content_bg);
+                self.render_status_bar(&mut sub, ctx);
+                push_clip_rect(&mut present_rects, clip);
+            }
         }
 
         present_rects
@@ -2194,6 +2210,169 @@ impl FinderRenderer {
             FontFace::Regular,
             (11.5 * s).round(),
             theme.text_muted,
+        );
+    }
+
+    fn render_picker_footer(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        ctx: &FinderRenderContext<'_>,
+        footer: PickerFooterLayout,
+    ) {
+        let ctrl = ctx.controller;
+        let model = &ctrl.model;
+        let Some(ref picker) = model.picker else {
+            return;
+        };
+        let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
+        let glass = model.appearance.glass;
+        let s = ctrl.layout.scale;
+        let t = finder_strings();
+
+        // Subtle footer backdrop + hairline top separator
+        canvas.fill_rect(footer.rect, theme.content_bg);
+        canvas.fill_rect(
+            RectF::new(
+                footer.rect.x,
+                footer.rect.y,
+                footer.rect.width,
+                (1.0 * s).max(1.0),
+            ),
+            theme.divider_hairline,
+        );
+
+        // Save As label + filename input field
+        if let (Some(lbl_rect), Some(inp_rect)) = (footer.name_label_rect, footer.name_input_rect) {
+            self.text.draw_text_right(
+                canvas,
+                t.picker_save_as_label,
+                lbl_rect,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_secondary,
+            );
+            draw_text_input(
+                canvas,
+                &mut self.text,
+                inp_rect,
+                &picker.name_field,
+                t.name,
+                TextInputLook {
+                    focused: picker.name_focused,
+                    invalid: picker.validation_error.is_some(),
+                    ..TextInputLook::default()
+                },
+                &tokens,
+                s,
+            );
+        }
+
+        // Optional New Folder button (Save / Choose Folder)
+        if let Some(nf_rect) = footer.new_folder_btn {
+            let can_mkdir = model.active_tab().location.as_dir_path().is_some();
+            draw_button(
+                canvas,
+                &mut self.text,
+                nf_rect,
+                t.new_folder,
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered: ctrl.hovered == FinderHitTarget::PickerNewFolder,
+                    pressed: ctrl.pressed == FinderHitTarget::PickerNewFolder,
+                    focused: false,
+                    disabled: !can_mkdir,
+                },
+                glass,
+                &tokens,
+                s,
+            );
+        }
+
+        // Optional Filter dropdown button (opens Mako's glass menu on click)
+        if let Some(filter_rect) = footer.filter_btn {
+            let filter_label = picker
+                .active_filter()
+                .map_or_else(|| t.picker_all_files.to_string(), |f| f.display_label());
+            let label_with_chevron = format!("{filter_label} ▾");
+            draw_button(
+                canvas,
+                &mut self.text,
+                filter_rect,
+                &label_with_chevron,
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered: ctrl.hovered == FinderHitTarget::PickerFilter,
+                    pressed: ctrl.pressed == FinderHitTarget::PickerFilter,
+                    focused: false,
+                    disabled: picker.filters.len() <= 1,
+                },
+                glass,
+                &tokens,
+                s,
+            );
+        }
+
+        // Inline validation error (if any)
+        if let (Some(err_rect), Some(err)) = (footer.error_rect, picker.validation_error) {
+            let msg = match err {
+                PickerError::EmptyFileName => t.picker_empty_name,
+                PickerError::InvalidFileName => t.picker_invalid_name,
+                PickerError::NotAFile | PickerError::NotADirectory => t.location_unavailable,
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                msg,
+                err_rect,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                tokens.destructive,
+            );
+        }
+
+        // Cancel button
+        draw_button(
+            canvas,
+            &mut self.text,
+            footer.cancel_btn,
+            t.cancel,
+            ButtonVariant::Secondary,
+            ButtonLook {
+                hovered: ctrl.hovered == FinderHitTarget::PickerCancel,
+                pressed: ctrl.pressed == FinderHitTarget::PickerCancel,
+                focused: false,
+                disabled: false,
+            },
+            glass,
+            &tokens,
+            s,
+        );
+
+        // Primary Confirm button (Open / Save / Choose)
+        let selected = model
+            .active_tab()
+            .active_entry_for_view(model.config.view_mode);
+        let can_confirm = picker.can_confirm(&model.active_tab().location, selected);
+        let confirm_label = match picker.mode {
+            PickerMode::OpenFile => t.open,
+            PickerMode::SaveFile => t.picker_save_btn,
+            PickerMode::PickFolder => t.picker_choose_btn,
+        };
+        draw_button(
+            canvas,
+            &mut self.text,
+            footer.confirm_btn,
+            confirm_label,
+            ButtonVariant::Primary,
+            ButtonLook {
+                hovered: ctrl.hovered == FinderHitTarget::PickerConfirm,
+                pressed: ctrl.pressed == FinderHitTarget::PickerConfirm,
+                focused: false,
+                disabled: !can_confirm,
+            },
+            glass,
+            &tokens,
+            s,
         );
     }
 

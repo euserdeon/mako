@@ -1196,6 +1196,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     inspector_copy_path: "Copy Path",
     inspector_terminal: "Terminal",
     inspector_reveal: "Reveal",
+    picker_open_title: "Open",
+    picker_save_title: "Save",
+    picker_choose_folder_title: "Choose Folder",
+    picker_save_btn: "Save",
+    picker_choose_btn: "Choose",
+    picker_save_as_label: "Save As:",
+    picker_all_files: "All Files",
+    picker_invalid_name: "Invalid file name",
+    picker_empty_name: "Enter a file name",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

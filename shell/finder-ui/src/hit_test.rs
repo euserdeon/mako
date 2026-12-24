@@ -73,6 +73,12 @@ pub enum FinderHitTarget {
     PathBarSegment(usize),
     PathBarBackground,
     StatusActionButton,
+    PickerNameInput,
+    PickerNewFolder,
+    PickerFilter,
+    PickerCancel,
+    PickerConfirm,
+    PickerFooterBg,
 }
 
 /// Hit-tests `(x, y)` against the computed `FinderLayout`.
@@ -281,6 +287,34 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if hit_track.contains(x, y) {
             return FinderHitTarget::ScrollbarTrack;
         }
+    }
+
+    // 8a. Modal Picker Footer Bar
+    if let Some(footer) = layout.picker_footer
+        && footer.rect.contains(x, y)
+    {
+        if footer.confirm_btn.contains(x, y) {
+            return FinderHitTarget::PickerConfirm;
+        }
+        if footer.cancel_btn.contains(x, y) {
+            return FinderHitTarget::PickerCancel;
+        }
+        if let Some(input) = footer.name_input_rect
+            && input.contains(x, y)
+        {
+            return FinderHitTarget::PickerNameInput;
+        }
+        if let Some(nf) = footer.new_folder_btn
+            && nf.contains(x, y)
+        {
+            return FinderHitTarget::PickerNewFolder;
+        }
+        if let Some(filter) = footer.filter_btn
+            && filter.contains(x, y)
+        {
+            return FinderHitTarget::PickerFilter;
+        }
+        return FinderHitTarget::PickerFooterBg;
     }
 
     // 8b. Bottom Path Bar breadcrumbs

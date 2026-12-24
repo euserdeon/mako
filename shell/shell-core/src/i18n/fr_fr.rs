@@ -1202,6 +1202,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     inspector_copy_path: "Copier",
     inspector_terminal: "Terminal",
     inspector_reveal: "Afficher",
+    picker_open_title: "Ouvrir",
+    picker_save_title: "Enregistrer",
+    picker_choose_folder_title: "Choisir un dossier",
+    picker_save_btn: "Enregistrer",
+    picker_choose_btn: "Choisir",
+    picker_save_as_label: "Enregistrer sous :",
+    picker_all_files: "Tous les fichiers",
+    picker_invalid_name: "Nom de fichier invalide",
+    picker_empty_name: "Saisissez un nom de fichier",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

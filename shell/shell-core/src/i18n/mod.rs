@@ -951,6 +951,16 @@ catalog! {
         inspector_copy_path,
         inspector_terminal,
         inspector_reveal,
+        // Modal File / Folder Picker footer.
+        picker_open_title,
+        picker_save_title,
+        picker_choose_folder_title,
+        picker_save_btn,
+        picker_choose_btn,
+        picker_save_as_label,
+        picker_all_files,
+        picker_invalid_name,
+        picker_empty_name,
     }
 }
 
