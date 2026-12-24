@@ -23,5 +23,7 @@ pub use audio_ring::{
 pub use audio_sink::WasapiAudioSink;
 pub use backend::{DecodedVideoFrame, FfmpegMediaBackend, WakeCallback};
 pub use shader::VideoShaderParams;
-pub use subtitles::{ActiveSubtitleMode, SubtitleEngine, SubtitleRenderContent};
+pub use subtitles::{
+    ActiveSubtitleMode, SubtitleCompositor, SubtitleEngine, SubtitlePaintKey, SubtitleRenderContent,
+};
 pub use video_pipeline::{VideoFrameSurface, VideoPresenter};

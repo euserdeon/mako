@@ -8,6 +8,9 @@
 //!   BGRA8 Direct2D overlay pipeline.
 
 pub(crate) mod libass_ffi;
+pub mod renderer;
+
+pub use renderer::{SubtitleCompositor, SubtitlePaintKey};
 
 use std::collections::VecDeque;
 use std::path::Path;
