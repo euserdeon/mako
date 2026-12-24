@@ -698,7 +698,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     animate_opening: "Animate opening applications",
     show_indicators: "Show indicators for open applications",
     show_recents: "Show suggested and recent apps in Dock",
-    app_icons: "Use Mako's icons for the apps it knows",
+    app_icons: "Show apps' icons in Mako's style",
     custom_icons_row: "Custom app icons",
     custom_icons_none: "Use Change Icon… in an app’s Dock menu",
     custom_icons_restore_all: "Restore All",

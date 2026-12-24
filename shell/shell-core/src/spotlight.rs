@@ -414,6 +414,7 @@ pub fn build_spotlight_results(
                 SpotlightItemKind::OpenWindow if score >= 2_500 => 12_000,
                 SpotlightItemKind::OpenWindow => 320,
                 SpotlightItemKind::App => 120,
+                SpotlightItemKind::Tool => 100,
                 SpotlightItemKind::Folder => 80,
                 SpotlightItemKind::Clipboard => 60,
                 _ => 0,

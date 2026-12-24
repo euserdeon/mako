@@ -13,6 +13,7 @@ pub mod error;
 pub mod hud;
 pub mod island;
 pub mod i18n;
+pub mod installed_apps;
 pub mod launcher;
 pub mod lyrics;
 pub mod menu_bar;

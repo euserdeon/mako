@@ -948,6 +948,8 @@ pub enum SpotlightItemKind {
     Action,
     Setting,
     App,
+    /// One of Windows' own tools, a console or a script: found, but not shown among the apps.
+    Tool,
     Folder,
     RecentFile,
 }

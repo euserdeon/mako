@@ -101,7 +101,11 @@ mod hud;
 #[cfg(windows)]
 mod island;
 #[cfg(windows)]
+mod icon_square;
+#[cfg(windows)]
 pub mod icons;
+#[cfg(windows)]
+mod installed_apps;
 #[cfg(windows)]
 pub mod launcher;
 #[cfg(windows)]

@@ -888,7 +888,7 @@ impl LauncherPanel {
             let at = (r.x + 30.0 * s, r.cy());
             let on_disk = match (entry.kind, &entry.action) {
                 (
-                    SpotlightItemKind::App | SpotlightItemKind::RecentFile,
+                    SpotlightItemKind::App | SpotlightItemKind::Tool | SpotlightItemKind::RecentFile,
                     SpotlightAction::LaunchTarget(target),
                 ) => Some((target.as_str(), false)),
                 (_, SpotlightAction::OpenFinderPath(path)) => Some((path.as_str(), true)),

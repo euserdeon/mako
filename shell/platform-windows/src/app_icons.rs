@@ -152,7 +152,7 @@ fn names<'a>(path: &'a str, id: &'a str) -> Vec<&'a str> {
     // A site installed from a browser is run by the browser, and a game by its shop: neither is it.
     // Only the whole id tells which it is (`steam://rungameid/365670 = blender`).
     let another = |id: &str| id.contains("_crx_") || id.contains("_pwa_") || id.contains("://");
-    if let Some(whole) = [id, path].into_iter().find(|id| another(id)) {
+    if let Some(whole) = [id, packaged_id, path].into_iter().find(|id| another(id)) {
         return vec![whole];
     }
     let stem = |path: &'a str| {
@@ -176,10 +176,16 @@ fn names<'a>(path: &'a str, id: &'a str) -> Vec<&'a str> {
     all
 }
 
+/// Whether apps are shown with Mako's icons, and those it has none for on a square of the same shape
+/// (`icon_square`).
+pub(crate) fn shown() -> bool {
+    SHOWN.load(Ordering::Relaxed)
+}
+
 /// Mako's icon for an app, at most `side` pixels wide, if there is one and they are shown. COM is
 /// to be started on this thread.
 pub(crate) fn icon_of(path: &str, id: &str, side: u32) -> Option<IconBitmap> {
-    if !SHOWN.load(Ordering::Relaxed) {
+    if !shown() {
         return None;
     }
     let file = {
@@ -321,6 +327,7 @@ mod tests {
             (r"C:\Users\a\Discord\app-1.0\Discord.exe".to_owned(), "discord", "discord"),
             (r"C:\Apps\Code.exe".to_owned(), "", "vscode"),
             ("steam://rungameid/365670".to_owned(), "", "blender"),
+            (r"shell:AppsFolder\steam://rungameid/365670".to_owned(), "", "blender"),
             ("".to_owned(), "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "whatsapp"),
             (r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g!App".to_owned(), "", "whatsapp"),
             (r"shell:AppsFolder\{6D80-77}\Discord\Code.exe".to_owned(), "", "vscode"),

@@ -46,6 +46,7 @@ use super::{
 };
 use crate::finder_fs::reveal_path_in_explorer;
 use crate::glass_menu::gpu::CardPlace;
+use crate::installed_apps::file_of;
 use crate::launcher::docks::{
     DockGlass, DockSide, OpenLauncher, Pouring, PouringGlass, dock_glass_on, keep_behind_dock,
     set_launcher_window,
@@ -217,7 +218,7 @@ enum LauncherContextTarget {
 }
 
 fn looks_like_fs_path(target: &str) -> bool {
-    target.contains('\\') || target.contains('/')
+    std::path::Path::new(target).is_absolute()
 }
 
 fn parent_folder_for(path: &str) -> String {
@@ -583,10 +584,10 @@ impl LauncherPanel {
             name.strip_suffix("(x86)").is_some_and(|own| names.contains(own.trim_end()))
         };
         let apps: Vec<usize> = of_kind(SpotlightItemKind::App).filter(|i| !twin(i)).collect();
-        let mut used: Vec<(f32, usize)> = apps
-            .iter()
-            .map(|&i| (self.usage.of(&catalog[i].target, &catalog[i].title), i))
-            .collect();
+        let usage_of = |i: usize| (self.usage.of(&catalog[i].target, &catalog[i].title), i);
+        // A tool of Windows' is among them for who uses it.
+        let tools = of_kind(SpotlightItemKind::Tool).map(usage_of).filter(|(uses, _)| *uses > 0.0);
+        let mut used: Vec<(f32, usize)> = apps.iter().map(|&i| usage_of(i)).chain(tools).collect();
         // Apps never used keep the catalog's order, which begins with the Dock's own.
         used.sort_by(|a, b| b.0.total_cmp(&a.0));
         let shown = self.plan.used.map_or(0, |grid| grid.fits());
@@ -2565,7 +2566,9 @@ impl GlassPanelController for LauncherPanel {
                 let Some(&cat_idx) = idx else {
                     return PanelAction::None;
                 };
-                let target = self.catalog[cat_idx].target.clone();
+                // Where the app itself is, not its entry in Windows' list.
+                let listed = &self.catalog[cat_idx].target;
+                let target = file_of(listed).unwrap_or_else(|| listed.clone());
                 let entries = path_menu(&target);
                 self.context_target = Some(LauncherContextTarget::Item {
                     control,
@@ -2609,7 +2612,7 @@ impl GlassPanelController for LauncherPanel {
                 };
                 match &entry.action {
                     SpotlightAction::OpenFinderPath(path) | SpotlightAction::LaunchTarget(path) => {
-                        let target = path.clone();
+                        let target = file_of(path).unwrap_or_else(|| path.clone());
                         let entries = path_menu(&target);
                         self.context_target = Some(LauncherContextTarget::Item {
                             control,

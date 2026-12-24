@@ -2657,7 +2657,8 @@ mod windows_app {
                     }
                 }
                 TopBarEffect::LaunchTarget(target) => {
-                    if target.eq_ignore_ascii_case("mako-finder.exe") {
+                    let program = target.rsplit(['\\', '/']).next().unwrap_or(&target);
+                    if program.eq_ignore_ascii_case("mako-finder.exe") {
                         self.open_finder_at(Self::user_home());
                     } else if let Some(win) = self.window_of_target(&target) {
                         self.bring_forward(win);

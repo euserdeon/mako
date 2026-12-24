@@ -19,7 +19,7 @@ use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, GetWindowThreadProcessId,
@@ -450,7 +450,10 @@ pub(crate) fn extract_tray_icon_bitmap(
     desired_size: u32,
 ) -> IconBitmap {
     let target = desired_size.clamp(16, 64);
-    let raw = extract_best_icon_standalone(app_id, exec_path, None, target.max(48));
+    // There they are signs, not apps: without a square under them.
+    let raw = chosen_app_icon(app_id, exec_path, target.max(48))
+        .or_else(|| icon_it_came_with(exec_path, None, target.max(48)))
+        .unwrap_or_else(|| generate_monogram_icon(app_id, target.max(96)));
     downscale_area_premul(raw, target)
 }
 
@@ -472,40 +475,53 @@ fn extract_best_icon_standalone(
     window: Option<WindowId>,
     desired_size: u32,
 ) -> IconBitmap {
-    // The icon the user gave the app goes before any other, Mako's own included.
-    if let Some(given) = crate::custom_icons::icon_for(app_id, desired_size.max(128)) {
-        return given;
+    if let Some(chosen) = chosen_app_icon(app_id, exec_path, desired_size) {
+        return chosen;
     }
-    if let Some(own) = own_icon(app_id, desired_size) {
-        return own;
+    match icon_it_came_with(exec_path, window, desired_size) {
+        Some(icon) if crate::app_icons::shown() => crate::icon_square::on_a_square(icon),
+        Some(icon) => icon,
+        // Final crisp 128x128 squircle monogram fallback.
+        None => generate_monogram_icon(app_id, desired_size.max(96)),
     }
-    if let Some(bmp) = crate::app_icons::icon_of(exec_path, app_id, desired_size.max(128)) {
-        return bmp;
-    }
+}
+
+/// The icon that goes before the one the app came with: the user's for it, before any other, or
+/// Mako's.
+fn chosen_app_icon(app_id: &str, exec_path: &str, desired_size: u32) -> Option<IconBitmap> {
+    crate::custom_icons::icon_for(app_id, desired_size.max(128))
+        .or_else(|| own_icon(app_id, desired_size))
+        .or_else(|| crate::app_icons::icon_of(exec_path, app_id, desired_size.max(128)))
+}
+
+fn icon_it_came_with(
+    exec_path: &str,
+    window: Option<WindowId>,
+    desired_size: u32,
+) -> Option<IconBitmap> {
     let packaged = exec_path.to_ascii_lowercase().contains("\\windowsapps\\");
     if packaged {
         // Packaged EXEs often embed only a generic document placeholder. The real logo lives in
         // the package's asset catalog, reachable through the window process's AUMID.
         if let Some(bmp) = packaged_app_icon(exec_path, window, desired_size) {
-            return bmp;
+            return Some(bmp);
         }
         if let Some(bmp) = window.and_then(extract_icon_from_window) {
-            return bmp;
+            return Some(bmp);
         }
     }
     // 1. Prefer high-resolution (256x256 / 128x128) icons from the executable / Shell Jumbo list
     //    over `WM_GETICON`, which typically returns low-res 32x32 icons.
     if let Some(bmp) = extract_high_res_icon_from_exec(exec_path) {
-        return bmp;
+        return Some(bmp);
     }
     // 2. Fallback to window-reported icon (handles UWP / dynamic icons without a direct exe icon).
     if let Some(win_id) = window
         && let Some(bmp) = extract_icon_from_window(win_id)
     {
-        return bmp;
+        return Some(bmp);
     }
-    // 3. Final crisp 128x128 squircle monogram fallback.
-    generate_monogram_icon(app_id, desired_size.max(96))
+    None
 }
 
 struct OwnedProcess(HANDLE);
@@ -1220,6 +1236,55 @@ pub fn build_stack_composite_icon(top_icons: &[IconBitmap], size: u32) -> IconBi
     IconBitmap::new(size, size, dst)
 }
 
+/// The icon that goes before the one the app `target` opens came with: the user's for it, or else
+/// Mako's.
+fn chosen_icon(target: &str, side: u32) -> Option<IconBitmap> {
+    if let Some(given) = crate::custom_icons::icon_for_target(target, side) {
+        return Some(given);
+    }
+    let icon_of = |path: &str| crate::app_icons::icon_of(path, "", side);
+    let Some((name, program, args)) = crate::installed_apps::listed(target) else {
+        return icon_of(target);
+    };
+    // The id Windows lists it under may tell nothing: then its program does, unless that is only
+    // what runs it (a browser), or its name.
+    let own = shell_core::StartedApp::of(&program, &args).and_then(|started| match started {
+        shell_core::StartedApp::Program(exe) | shell_core::StartedApp::Updated { exe, .. } => icon_of(&exe),
+        shell_core::StartedApp::Package { .. } => None,
+    });
+    own.or_else(|| icon_of(target)).or_else(|| icon_of(&name))
+}
+
+/// Whether `target`, which may open an app, is one: a shortcut may lead to a folder or a file, and
+/// an address to a site.
+fn starts_a_program(target: &str) -> bool {
+    let is_exe = |path: &str| {
+        let path = Path::new(path);
+        path.extension().is_some_and(|end| end.eq_ignore_ascii_case("exe"))
+            && !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    };
+    match Path::new(target).extension().and_then(|end| end.to_str()) {
+        Some(end) if end.eq_ignore_ascii_case("lnk") => {
+            crate::started_app::read_link(target).is_some_and(|(program, _)| is_exe(&program))
+        }
+        Some(end) if end.eq_ignore_ascii_case("url") => false,
+        _ => true,
+    }
+}
+
+/// What Explorer pictures `path` with, `side` pixels wide or more.
+fn shell_image(path: &str, side: u32, how: SIIGBF) -> Option<IconBitmap> {
+    let wide = to_wide_null(path);
+    let size = SIZE { cx: side as i32, cy: side as i32 };
+    // SAFETY: A terminated name, and a picture that is ours to read and free.
+    let image = unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        factory.GetImage(size, how | SIIGBF_BIGGERSIZEOK).ok()?
+    };
+    crate::finder_fs::hbitmap_to_icon_bitmap(image)
+}
+
 /// Extracts a high-DPI premultiplied BGRA icon/thumbnail for a file or folder (for Stack popovers
 /// and Stack Dock preview composites). Intended for background COM STA worker threads.
 pub fn extract_path_icon_bitmap(path: &Path, is_dir: bool, size: u32) -> IconBitmap {
@@ -1233,23 +1298,18 @@ pub fn extract_path_icon_bitmap(path: &Path, is_dir: bool, size: u32) -> IconBit
         || path.extension().is_some_and(|end| {
             ["exe", "lnk", "url", "appref-ms"].iter().any(|app| end.eq_ignore_ascii_case(app))
         });
-    if is_app && let Some(bmp) = crate::custom_icons::icon_for_target(&path_str, target) {
+    if is_app && let Some(bmp) = chosen_icon(&path_str, target) {
         return bmp;
     }
-    if is_app && let Some(bmp) = crate::app_icons::icon_of(&path_str, "", target) {
-        return bmp;
-    }
-    let wide = to_wide_null(&path_str);
-    if let Ok(factory) = unsafe {
-        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)
-    } {
-        let side = target.max(64) as i32;
-        let sz = SIZE { cx: side, cy: side };
-        if let Ok(hbmp) = unsafe { factory.GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK) }
-            && let Some(bmp) = crate::finder_fs::hbitmap_to_icon_bitmap(hbmp)
-        {
-            return downscale_area_premul(bmp, target);
+    if is_app && crate::app_icons::shown() && starts_a_program(&path_str) {
+        // From the largest there is: it is made smaller to lie on a square.
+        let icon = shell_image(&path_str, 256, SIIGBF_ICONONLY).map(trim_jumbo_padding_if_needed);
+        if let Some(icon) = icon.or_else(|| extract_high_res_icon_from_exec(&path_str)) {
+            return downscale_area_premul(crate::icon_square::on_a_square(icon), target);
         }
+    }
+    if let Some(bmp) = shell_image(&path_str, target.max(64), SIIGBF_RESIZETOFIT) {
+        return downscale_area_premul(bmp, target);
     }
     if let Some(bmp) = extract_high_res_icon_from_exec(&path_str) {
         return downscale_area_premul(bmp, target);
@@ -1520,5 +1580,37 @@ mod tests {
             different > packaged.bgra_premul.len() / 4,
             "package icon must differ substantially from the executable placeholder"
         );
+    }
+
+    /// Every icon of the apps here as the launcher shows them, on light and on dark: where to write
+    /// the picture in `MAKO_ICONS_SHEET`.
+    #[test]
+    #[ignore = "reads the apps installed here"]
+    fn icons_of_the_apps_here() {
+        const ACROSS: usize = 24;
+        const CELL: usize = 72;
+        let _com = crate::tracker::ComStaGuard::init();
+        let apps = crate::installed_apps::apps(&[], shell_core::Language::PtBr);
+        let began = std::time::Instant::now();
+        let icons: Vec<IconBitmap> =
+            apps.iter().map(|app| extract_path_icon_bitmap(Path::new(&app.target), false, 64)).collect();
+        println!("{} icons in {:?}", icons.len(), began.elapsed());
+        let half = icons.len().div_ceil(ACROSS) * CELL;
+        let w = ACROSS * CELL;
+        let mut rgb = [[0xF2u8, 0xF2, 0xF5].repeat(w * half), [0x1Eu8, 0x1E, 0x20].repeat(w * half)].concat();
+        for (at, icon) in icons.iter().enumerate() {
+            for (i, px) in icon.bgra_premul.iter().enumerate() {
+                let [b, g, r, a] = px.to_le_bytes();
+                let x = at % ACROSS * CELL + 4 + i % icon.width as usize;
+                let y = at / ACROSS * CELL + 4 + i / icon.width as usize;
+                for y in [y, y + half] {
+                    for (under, top) in rgb[(y * w + x) * 3..][..3].iter_mut().zip([r, g, b]) {
+                        *under = top.saturating_add((u32::from(*under) * u32::from(255 - a) / 255) as u8);
+                    }
+                }
+            }
+        }
+        let png = crate::test_png::encode_png(w as u32, 2 * half as u32, &rgb);
+        std::fs::write(std::env::var_os("MAKO_ICONS_SHEET").unwrap(), png).unwrap();
     }
 }

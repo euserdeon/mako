@@ -107,7 +107,7 @@ pub(super) fn draw_result_badge(
         SpotlightItemKind::Calculator => set::EQUAL,
         SpotlightItemKind::Converter => set::ARROW_RIGHT_ARROW_LEFT,
         SpotlightItemKind::OpenWindow => set::MACWINDOW,
-        SpotlightItemKind::App => set::SQUARE_GRID_2X2_FILL,
+        SpotlightItemKind::App | SpotlightItemKind::Tool => set::SQUARE_GRID_2X2_FILL,
         SpotlightItemKind::Folder => set::FOLDER,
         SpotlightItemKind::RecentFile => set::DOC_FILL,
     };
