@@ -1,0 +1,12 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Pure platform-agnostic media playback domain model, A/V master clock, playlist queue, HDR/track descriptors, preferences, and backend ports for Mako Media."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

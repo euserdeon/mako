@@ -1,0 +1,13 @@
+#![forbid(unsafe_code)]
+//! Pure platform-agnostic domain logic for Mako Media (`mako-media.exe`).
+//!
+//! Zero OS, zero windowing, zero GPU, and zero native decoder dependencies.
+
+pub mod error;
+pub mod playback;
+
+pub use error::MediaError;
+pub use playback::{
+    PlaybackEffect, PlaybackSession, PlaybackSpeed, PlaybackState, SeekGeneration, SeekTarget,
+    TransportCommand, Volume,
+};
