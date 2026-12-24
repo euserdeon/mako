@@ -65,7 +65,7 @@ Pre-1.0 portable builds are currently unsigned, so Windows SmartScreen may show 
 
 ## 6. Collecting Diagnostics for Bug Reports
 
-When filing a [Bug Report](https://github.com/euserdeon/mako/issues/new?template=bug_report.yml), the following details help reproduce issues rapidly:
+When filing a [Bug Report](https://github.com/trymakos/mako/issues/new?template=bug_report.yml), the following details help reproduce issues rapidly:
 
 1. **Windows version & build:** Run `winver` or:
    ```powershell
