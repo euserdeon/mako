@@ -26,21 +26,25 @@ const RESAMPLER_CHUNK_FRAMES: usize = 512;
 /// 2. **Asynchronous sinc resampler (`rubato::Async`)**: handles sample-rate mismatch and smooth
 ///    clock-drift correction (`±2%`). Bypassed when `input_rate == output_rate` and drift is `1.0`.
 pub struct AudioDspPipeline {
-    input_rate: u32,
-    output_rate: u32,
+    input_rate: NonZeroU32,
+    output_rate: NonZeroU32,
+    channels_u16: NonZeroU16,
     channels: usize,
     speed: PlaybackSpeed,
     drift_ratio: f64,
-    stretcher: TimeStretch,
+    stretcher: Option<TimeStretch>,
     stretch_scratch: Vec<f32>,
     stretch_out: Vec<f32>,
-    resampler: Async<f32>,
+    resampler: Option<Async<f32>>,
     resample_queue: Vec<f32>,
     resample_scratch: Vec<f32>,
 }
 
 impl AudioDspPipeline {
     /// Constructs a new DSP pipeline for `(input_rate -> output_rate, channels)`.
+    ///
+    /// Both the WSOLA time-stretcher and Rubato sinc filter bank are allocated lazily on first
+    /// non-unity use so normal 1.0× playback at native rate incurs zero DSP heap footprint.
     pub fn new(input_rate: u32, output_rate: u32, channels: u16) -> Result<Self, MediaError> {
         let in_rate = NonZeroU32::new(input_rate).ok_or_else(|| MediaError::DecodeFailed {
             detail: "audio DSP input sample rate must be non-zero".into(),
@@ -52,57 +56,28 @@ impl AudioDspPipeline {
             detail: "audio DSP channel count must be non-zero".into(),
         })?;
 
-        let stretcher = TimeStretch::new(in_rate, ch).map_err(|err| MediaError::DecodeFailed {
-            detail: format!("failed to initialize WSOLA time-stretcher: {err}"),
-        })?;
-        let min_stretch = stretcher.min_output_buff_size();
-        // Keep scratch an exact multiple of `min_output_buff_size()` as required by `wsola::pull`.
-        let stretch_scratch = vec![0.0f32; min_stretch.saturating_mul(4).max(min_stretch)];
-
-        let base_ratio = f64::from(out_rate.get()) / f64::from(in_rate.get());
-        let params = SincInterpolationParameters {
-            sinc_len: 128,
-            f_cutoff: Some(0.95),
-            interpolation: SincInterpolationType::Cubic,
-            oversampling_factor: 128,
-            window: WindowFunction::BlackmanHarris2,
-        };
-        let resampler = Async::<f32>::new_sinc(
-            base_ratio,
-            1.0 + MAX_DRIFT_ADJUSTMENT,
-            &params,
-            RESAMPLER_CHUNK_FRAMES,
-            usize::from(ch.get()),
-            FixedAsync::Input,
-        )
-        .map_err(|err| MediaError::DecodeFailed {
-            detail: format!("failed to initialize rubato resampler: {err}"),
-        })?;
-
-        let max_out_frames = resampler.output_frames_max();
-        let resample_scratch = vec![0.0f32; max_out_frames.saturating_mul(usize::from(ch.get()))];
-
         Ok(Self {
-            input_rate: in_rate.get(),
-            output_rate: out_rate.get(),
+            input_rate: in_rate,
+            output_rate: out_rate,
+            channels_u16: ch,
             channels: usize::from(ch.get()),
             speed: PlaybackSpeed::NORMAL,
             drift_ratio: 1.0,
-            stretcher,
-            stretch_scratch,
+            stretcher: None,
+            stretch_scratch: Vec::new(),
             stretch_out: Vec::new(),
-            resampler,
+            resampler: None,
             resample_queue: Vec::new(),
-            resample_scratch,
+            resample_scratch: Vec::new(),
         })
     }
 
     pub const fn input_rate(&self) -> u32 {
-        self.input_rate
+        self.input_rate.get()
     }
 
     pub const fn output_rate(&self) -> u32 {
-        self.output_rate
+        self.output_rate.get()
     }
 
     pub const fn channels(&self) -> usize {
@@ -117,6 +92,64 @@ impl AudioDspPipeline {
         self.drift_ratio
     }
 
+    #[cfg(test)]
+    pub const fn has_stretcher(&self) -> bool {
+        self.stretcher.is_some()
+    }
+
+    #[cfg(test)]
+    pub const fn has_resampler(&self) -> bool {
+        self.resampler.is_some()
+    }
+
+    fn ensure_stretcher(&mut self) -> Result<(), MediaError> {
+        if self.stretcher.is_none() {
+            let mut stretcher =
+                TimeStretch::new(self.input_rate, self.channels_u16).map_err(|err| {
+                    MediaError::DecodeFailed {
+                        detail: format!("failed to initialize WSOLA time-stretcher: {err}"),
+                    }
+                })?;
+            stretcher.set_tempo(self.speed.as_f32());
+            let min_stretch = stretcher.min_output_buff_size();
+            // Keep scratch an exact multiple of `min_output_buff_size()` as required by `wsola::pull`.
+            self.stretch_scratch = vec![0.0f32; min_stretch.saturating_mul(4).max(min_stretch)];
+            self.stretcher = Some(stretcher);
+        }
+        Ok(())
+    }
+
+    fn ensure_resampler(&mut self) -> Result<(), MediaError> {
+        if self.resampler.is_none() {
+            let base_ratio = f64::from(self.output_rate.get()) / f64::from(self.input_rate.get());
+            let params = SincInterpolationParameters {
+                sinc_len: 128,
+                f_cutoff: Some(0.95),
+                interpolation: SincInterpolationType::Cubic,
+                oversampling_factor: 128,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            let mut resampler = Async::<f32>::new_sinc(
+                base_ratio,
+                1.0 + MAX_DRIFT_ADJUSTMENT,
+                &params,
+                RESAMPLER_CHUNK_FRAMES,
+                self.channels,
+                FixedAsync::Input,
+            )
+            .map_err(|err| MediaError::DecodeFailed {
+                detail: format!("failed to initialize rubato resampler: {err}"),
+            })?;
+            if (self.drift_ratio - 1.0).abs() >= 1e-7 {
+                let _ = resampler.set_resample_ratio_relative(self.drift_ratio, true);
+            }
+            let max_out_frames = resampler.output_frames_max();
+            self.resample_scratch = vec![0.0f32; max_out_frames.saturating_mul(self.channels)];
+            self.resampler = Some(resampler);
+        }
+        Ok(())
+    }
+
     /// Updates playback speed (pitch-preserving via WSOLA).
     pub fn set_speed(&mut self, speed: PlaybackSpeed) {
         if (speed.as_f32() - self.speed.as_f32()).abs() < 1e-5 {
@@ -124,9 +157,11 @@ impl AudioDspPipeline {
         }
         let was_normal = self.speed.is_normal();
         self.speed = speed;
-        self.stretcher.set_tempo(speed.as_f32());
-        if speed.is_normal() && !was_normal {
-            self.stretcher.reset();
+        if let Some(stretcher) = self.stretcher.as_mut() {
+            stretcher.set_tempo(speed.as_f32());
+            if speed.is_normal() && !was_normal {
+                stretcher.reset();
+            }
         }
     }
 
@@ -143,14 +178,20 @@ impl AudioDspPipeline {
             return;
         }
         self.drift_ratio = clamped;
-        let _ = self.resampler.set_resample_ratio_relative(clamped, true);
+        if let Some(resampler) = self.resampler.as_mut() {
+            let _ = resampler.set_resample_ratio_relative(clamped, true);
+        }
     }
 
-    /// Resets all buffered DSP history (must be called after a seek or stream switch).
+    /// Resets all buffered DSP history without allocating unused stages.
     pub fn reset(&mut self) {
-        self.stretcher.reset();
+        if let Some(stretcher) = self.stretcher.as_mut() {
+            stretcher.reset();
+        }
         self.stretch_out.clear();
-        self.resampler.reset();
+        if let Some(resampler) = self.resampler.as_mut() {
+            resampler.reset();
+        }
         self.resample_queue.clear();
     }
 
@@ -176,14 +217,19 @@ impl AudioDspPipeline {
             return Ok(());
         }
 
-        // Stage 1: Pitch-preserving WSOLA time-stretch (bypassed at 1.0x).
+        // Stage 1: Pitch-preserving WSOLA time-stretch (bypassed and unallocated at 1.0x).
         self.stretch_out.clear();
         let after_stretch: &[f32] = if self.speed.is_normal() {
             input
         } else {
-            self.stretcher.push(input);
+            self.ensure_stretcher()?;
+            let stretcher = self
+                .stretcher
+                .as_mut()
+                .expect("stretcher initialized by ensure_stretcher");
+            stretcher.push(input);
             loop {
-                match self.stretcher.pull(&mut self.stretch_scratch) {
+                match stretcher.pull(&mut self.stretch_scratch) {
                     Ok(written) if written > 0 => {
                         self.stretch_out
                             .extend_from_slice(&self.stretch_scratch[..written]);
@@ -203,7 +249,7 @@ impl AudioDspPipeline {
             return Ok(());
         }
 
-        // Stage 2: Sample-rate conversion + drift resampling (bypassed when unity).
+        // Stage 2: Sample-rate conversion + drift resampling (bypassed and unallocated when unity).
         if self.is_resampler_bypassed() && self.resample_queue.is_empty() {
             out.extend_from_slice(after_stretch);
             return Ok(());
@@ -215,11 +261,13 @@ impl AudioDspPipeline {
 
     /// Drains any buffered WSOLA / resampler tail samples at end-of-stream into `out`.
     pub fn drain(&mut self, out: &mut Vec<f32>) -> Result<(), MediaError> {
-        if !self.speed.is_normal() {
-            self.stretcher.set_draining();
+        if !self.speed.is_normal()
+            && let Some(stretcher) = self.stretcher.as_mut()
+        {
+            stretcher.set_draining();
             self.stretch_out.clear();
             loop {
-                match self.stretcher.pull(&mut self.stretch_scratch) {
+                match stretcher.pull(&mut self.stretch_scratch) {
                     Ok(written) if written > 0 => {
                         self.stretch_out
                             .extend_from_slice(&self.stretch_scratch[..written]);
@@ -245,10 +293,15 @@ impl AudioDspPipeline {
             self.pump_resampler(out)?;
             let rem_frames = self.resample_queue.len() / self.channels;
             if rem_frames > 0 {
-                let needed_in = self.resampler.input_frames_next();
+                self.ensure_resampler()?;
+                let resampler = self
+                    .resampler
+                    .as_mut()
+                    .expect("resampler initialized by ensure_resampler");
+                let needed_in = resampler.input_frames_next();
                 let padded_samples = needed_in.saturating_mul(self.channels);
                 self.resample_queue.resize(padded_samples, 0.0);
-                let out_frames_max = self.resampler.output_frames_max();
+                let out_frames_max = resampler.output_frames_max();
                 let out_samples_max = out_frames_max.saturating_mul(self.channels);
                 if self.resample_scratch.len() < out_samples_max {
                     self.resample_scratch.resize(out_samples_max, 0.0);
@@ -270,13 +323,12 @@ impl AudioDspPipeline {
                     detail: format!("resampler drain output adapter error: {err}"),
                 })?;
                 let indexing = rubato::Indexing::new().partial_len(rem_frames);
-                let (_used, produced) = self
-                    .resampler
+                let (_used, produced) = resampler
                     .process_into_buffer(&in_adapter, &mut out_adapter, Some(&indexing))
                     .map_err(|err| MediaError::DecodeFailed {
                         detail: format!("resampler drain failed: {err}"),
                     })?;
-                let expected_out = ((rem_frames as f64) * self.resampler.resample_ratio())
+                let expected_out = ((rem_frames as f64) * resampler.resample_ratio())
                     .round()
                     .clamp(0.0, produced as f64) as usize;
                 out.extend_from_slice(
@@ -293,14 +345,19 @@ impl AudioDspPipeline {
     }
 
     fn pump_resampler(&mut self, out: &mut Vec<f32>) -> Result<(), MediaError> {
+        self.ensure_resampler()?;
+        let resampler = self
+            .resampler
+            .as_mut()
+            .expect("resampler initialized by ensure_resampler");
         let mut consumed_samples = 0usize;
         loop {
-            let needed_frames = self.resampler.input_frames_next();
+            let needed_frames = resampler.input_frames_next();
             let needed_samples = needed_frames.saturating_mul(self.channels);
             if self.resample_queue.len().saturating_sub(consumed_samples) < needed_samples {
                 break;
             }
-            let out_frames_max = self.resampler.output_frames_max();
+            let out_frames_max = resampler.output_frames_max();
             let out_samples_max = out_frames_max.saturating_mul(self.channels);
             if self.resample_scratch.len() < out_samples_max {
                 self.resample_scratch.resize(out_samples_max, 0.0);
@@ -321,8 +378,7 @@ impl AudioDspPipeline {
                 detail: format!("resampler output adapter error: {err}"),
             })?;
 
-            let (used_frames, produced_frames) = self
-                .resampler
+            let (used_frames, produced_frames) = resampler
                 .process_into_buffer(&in_adapter, &mut out_adapter, None)
                 .map_err(|err| MediaError::DecodeFailed {
                     detail: format!("resampler process failed: {err}"),
@@ -377,10 +433,35 @@ mod tests {
     #[test]
     fn unity_bypass_is_bit_exact() {
         let mut dsp = AudioDspPipeline::new(48_000, 48_000, 2).expect("init dsp");
+        assert!(!dsp.has_stretcher());
+        assert!(!dsp.has_resampler());
         let input = generate_stereo_sine(48_000, 440.0, 2_048);
         let mut out = Vec::new();
         dsp.process(&input, &mut out).expect("process");
+        dsp.drain(&mut out).expect("drain");
+        dsp.reset();
         assert_eq!(out, input);
+        assert!(
+            !dsp.has_stretcher() && !dsp.has_resampler(),
+            "unity 1.0x playback must not allocate WSOLA or Rubato stages"
+        );
+    }
+
+    #[test]
+    fn stages_allocate_independently_only_when_used() {
+        let mut dsp = AudioDspPipeline::new(48_000, 48_000, 2).expect("init dsp");
+        let input = generate_stereo_sine(48_000, 440.0, 2_048);
+        let mut out = Vec::new();
+
+        dsp.set_speed(PlaybackSpeed::new(1.25));
+        assert!(!dsp.has_stretcher(), "set_speed alone should stay lazy");
+        dsp.process(&input, &mut out).expect("process 1.25x");
+        assert!(dsp.has_stretcher());
+        assert!(!dsp.has_resampler());
+
+        dsp.set_drift_ratio(1.01);
+        dsp.process(&input, &mut out).expect("process drift");
+        assert!(dsp.has_resampler());
     }
 
     #[test]
