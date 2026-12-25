@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mako_ui::letter_curve;
 use shell_core::{DockTheme, ScreenRect, TopBarItemId};
 use tidal_glass::math::{
     ColorRgb, Spring1D, SpringParams, Vec2, sdf_continuous_rect_with_grad,
@@ -255,10 +256,11 @@ struct MenuRowLayout {
     icon_mask: Option<RenderedLabel>,
 }
 
-struct ThreadPriorityGuard(i32);
+/// The priority the Dock and its panels have while they move, for the thread that made this.
+pub(crate) struct ThreadPriorityGuard(i32);
 
 impl ThreadPriorityGuard {
-    fn boost_above_normal() -> Self {
+    pub(crate) fn boost_above_normal() -> Self {
         // SAFETY: Queries and raises current UI thread priority for jitter-free 120 Hz open morph.
         let prev = unsafe { GetThreadPriority(GetCurrentThread()) };
         unsafe {
@@ -360,7 +362,8 @@ fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<Rend
     if text.is_empty() {
         return None;
     }
-    let w = (ui_text::measure(text, font.0).ceil() as i32 + 4).clamp(8, 380) as usize;
+    let most = (font.0.size_px * 27.2).max(380.0) as i32;
+    let w = (ui_text::measure(text, font.0).ceil() as i32 + 4).clamp(8, most) as usize;
     let h = row_height.max(16) as usize;
     let mut pixels = vec![0u32; w * h];
     ui_text::draw_line(
@@ -370,7 +373,8 @@ fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<Rend
         RectF::new(1.0, 0.0, w as f32 - 1.0, h as f32),
         font.0,
         Align::Left,
-        0xFFFF_FFFF,
+        // As dark letters are drawn: those that come to be light get the rest in `blit_letters`.
+        0xFF00_0000,
     );
     Some(RenderedLabel {
         width: w,
@@ -1756,7 +1760,7 @@ impl GlassMenuRuntime {
                     GlassMenuEntry::Section { .. } => {
                         if let Some(ref mask) = row.label_mask {
                             let ty = live_y.max(0) as usize;
-                            blit_text_mask(
+                            blit_letters(
                                 dst,
                                 w,
                                 h,
@@ -1862,7 +1866,7 @@ impl GlassMenuRuntime {
 
                         if let Some(ref mask) = row.label_mask {
                             let ty = live_y.max(0) as usize;
-                            blit_text_mask(
+                            blit_letters(
                                 dst,
                                 w,
                                 h,
@@ -1885,7 +1889,7 @@ impl GlassMenuRuntime {
                                 .round()
                                 .max(0.0) as usize;
                             let ty = live_y.max(0) as usize;
-                            blit_text_mask(
+                            blit_letters(
                                 dst,
                                 w,
                                 h,
@@ -1939,7 +1943,7 @@ impl GlassMenuRuntime {
 
                         if let Some(ref mask) = row.label_mask {
                             let ty = live_y.max(0) as usize;
-                            blit_text_mask(
+                            blit_letters(
                                 dst,
                                 w,
                                 h,
@@ -1978,7 +1982,7 @@ impl GlassMenuRuntime {
                 let (alpha, y) = row_position(self.rows_top + middle);
                 if self.scroll.scrolls() && strength * alpha > 0.02 {
                     let half = [mask.width as f32 * 0.5, mask.height as f32 * 0.5];
-                    blit_text_mask(
+                    blit_letters(
                         dst,
                         w,
                         h,
@@ -3899,6 +3903,10 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
         GlassMenuIcon::ViewIcons => set::SQUARE_GRID_2X2,
         GlassMenuIcon::ViewList => set::LIST_BULLET,
         GlassMenuIcon::ViewColumns => set::RECTANGLE_SPLIT_3X1,
+        GlassMenuIcon::ViewGallery => {
+            let alpha = mako_ui::icons::gallery_mask(side as u32, r * 2.0);
+            return RenderedLabel { width: side, height: side, alpha };
+        }
     };
     let alpha = set::mask_at(symbol, side as u32, r * 2.35);
     RenderedLabel { width: side, height: side, alpha }
@@ -3994,6 +4002,24 @@ fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
     }
 }
 
+/// A label in `col`, light letters as strong as light letters are.
+#[allow(clippy::too_many_arguments)]
+fn blit_letters(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &RenderedLabel,
+    dst_x: usize,
+    dst_y: usize,
+    col: ColorRgb,
+    opacity: f32,
+    clip_to_glass: Option<&[u32]>,
+) {
+    let part = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let curve = letter_curve(part(col.r) << 16 | part(col.g) << 8 | part(col.b));
+    blit_mask(dst, w, h, mask, dst_x, dst_y, col, opacity, clip_to_glass, curve);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_text_mask(
     dst: &mut [u32],
@@ -4005,6 +4031,22 @@ fn blit_text_mask(
     col: ColorRgb,
     opacity: f32,
     clip_to_glass: Option<&[u32]>,
+) {
+    blit_mask(dst, w, h, mask, dst_x, dst_y, col, opacity, clip_to_glass, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_mask(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &RenderedLabel,
+    dst_x: usize,
+    dst_y: usize,
+    col: ColorRgb,
+    opacity: f32,
+    clip_to_glass: Option<&[u32]>,
+    curve: Option<&[u8; 256]>,
 ) {
     let max_y = (dst_y + mask.height).min(h);
     let max_x = (dst_x + mask.width).min(w);
@@ -4024,7 +4066,8 @@ fn blit_text_mask(
             if clip_to_glass.is_some_and(|mask| mask[y * w + x] >> 24 < 200) {
                 continue;
             }
-            let a_raw = m_row[x - dst_x] as u32;
+            let kept = m_row[x - dst_x];
+            let a_raw = u32::from(curve.map_or(kept, |curve| curve[usize::from(kept)]));
             if a_raw == 0 {
                 continue;
             }
@@ -4047,6 +4090,19 @@ pub(crate) use tests::menu_picture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_whole_at_every_scale() {
+        use shell_core::i18n::{Language, desktop_strings_in};
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let font = OwnedFont(TextStyle::new(false, 13.0, scale));
+            for lang in Language::ALL {
+                let text = desktop_strings_in(lang).new_folder_with;
+                let label = rasterize_label(&font, text, 28).unwrap();
+                assert!(label.width as f32 >= ui_text::measure(text, font.0), "{text} at {scale}");
+            }
+        }
+    }
     use crate::menu_styler::SELECTION_BLUE;
 
     /// A context menu at rest over `desktop`, with one row chosen, drawn offscreen to look at.
@@ -4090,7 +4146,7 @@ mod tests {
                 g: shade,
                 b: shade,
             };
-            blit_text_mask(
+            blit_letters(
                 &mut over,
                 w,
                 h,
@@ -4131,7 +4187,7 @@ mod tests {
         (size, crate::launcher::snapshots::over(&desktop, &glass))
     }
 
-    const EVERY_ICON: [GlassMenuIcon; 46] = {
+    const EVERY_ICON: [GlassMenuIcon; 47] = {
         use GlassMenuIcon as I;
         [
             I::Pin, I::Unpin, I::Close, I::Taskbar, I::Autostart, I::Appearance, I::Open, I::QuickLook, I::NewFolder,
@@ -4139,7 +4195,7 @@ mod tests {
             I::NewTab, I::Folder, I::File, I::Settings, I::ForceQuit, I::Sleep, I::Restart, I::Shutdown, I::Lock,
             I::Hide, I::ShowAll, I::Undo, I::Redo, I::SelectAll, I::Search, I::Home, I::Downloads, I::Computer,
             I::Minimize, I::Maximize, I::TileLeft, I::TileRight, I::Center, I::Help, I::ViewIcons, I::ViewList,
-            I::ViewColumns,
+            I::ViewColumns, I::ViewGallery,
         ]
     };
 

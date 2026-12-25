@@ -34,8 +34,14 @@ pub fn format_percent(number: &str, lang: Language) -> String {
 }
 
 /// Formats a byte count in Finder's compact readable style (`"420 B"`, `"1.4 KB"`, `"120 KB"`, `"104 GB"`),
-/// using one decimal digit for values below 100 and zero decimals from 100 upward.
+/// using one decimal digit for values below 100 and zero decimals from 100 upward. The mark between
+/// them is the active language's: `"1,4 KB"`.
 pub fn format_bytes_compact(bytes: u64) -> String {
+    let mark = crate::i18n::sonari_strings_in(crate::i18n::active_language()).decimal_mark;
+    compact(bytes).replace('.', mark)
+}
+
+fn compact(bytes: u64) -> String {
     let b = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")
@@ -157,6 +163,7 @@ mod tests {
 
         assert_eq!(format_bytes_compact(420), "420 B");
         assert_eq!(format_bytes_compact(1536), "1.5 KB");
+        crate::i18n::with_language(Language::PtBr, || assert_eq!(format_bytes_compact(1536), "1,5 KB"));
         assert_eq!(format_bytes_compact(120 * 1024), "120 KB");
         assert_eq!(format_bytes_compact(104 * 1024 * 1024 * 1024), "104 GB");
     }

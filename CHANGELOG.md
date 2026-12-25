@@ -241,6 +241,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **Long rows of a menu are whole at 125% and more:** they were cut short with an ellipsis.
 - **Notes, and Mako's other apps, open from the launcher's search:** Windows was asked for `mako-notes.exe` by its name alone and answered that there was no such thing. It is now given the place where it is, beside Mako, and an app that is not there is not listed.
 - **The Dock comes back by itself after the graphics driver is updated or reset:** what it draws with goes with the driver, and nothing made it again. The main Dock still slid out and took clicks, but was not seen until Mako was started again, and `Alt+Tab` lost its glass. Mako now starts anew once the card has been back for some three seconds, and asks for administrator rights again if it had them. If the card is lost four times in a row, each within ten minutes, Mako closes and Windows' taskbar comes back.
 - **A hidden Dock stays hidden while something else of Mako's opens:** any of its popups counted as a menu of the Dock, so the emoji picker, Spotlight and the menu bar's menus called it out, over a full-screen app too. Now only its own menus, its Stacks and the launcher do.

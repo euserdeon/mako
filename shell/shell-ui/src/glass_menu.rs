@@ -228,6 +228,7 @@ pub enum GlassMenuIcon {
     ViewIcons,
     ViewList,
     ViewColumns,
+    ViewGallery,
     /// A smiling face.
     Emoji,
 }
