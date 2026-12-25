@@ -345,7 +345,8 @@ pub enum FinderEffect {
     ToggleMaximizeWindow,
     CloseWindow,
     /// User confirmed a file or folder path in modal Picker mode.
-    PickerConfirm(PathBuf),
+    /// What was chosen: one path, or more when who asked takes several files.
+    PickerConfirm(Vec<PathBuf>),
     /// User cancelled modal Picker mode.
     PickerCancel,
     SaveConfig,
@@ -3400,7 +3401,10 @@ impl FinderController {
                 }
             }
             KeyCode::Enter => {
-                if let Some(entry) = self
+                let takes_several = self.model.picker.as_ref().is_some_and(|it| it.multiple);
+                if takes_several && self.model.active_tab().selected_entries().len() > 1 {
+                    self.confirm_picker(effects);
+                } else if let Some(entry) = self
                     .model
                     .active_tab()
                     .active_entry_for_view(self.model.config.view_mode)
@@ -4419,7 +4423,7 @@ impl FinderController {
         }
     }
 
-    /// Attempts to confirm the active modal Picker, emitting `PickerConfirm(path)` on success or
+    /// Attempts to confirm the active modal Picker, emitting `PickerConfirm` on success or
     /// setting `validation_error` when the Save filename is invalid.
     pub fn confirm_picker(&mut self, effects: &mut Vec<FinderEffect>) {
         let loc = self.model.active_tab().location.clone();
@@ -4432,13 +4436,21 @@ impl FinderController {
             .model
             .picker
             .as_ref()
-            .map(|p| p.resolve_confirm(&loc, selected.as_ref()));
+            .map(|p| {
+                let tab = self.model.active_tab();
+                // Columns choose one at a time.
+                if p.multiple && self.model.config.view_mode != ViewMode::Columns {
+                    p.resolve_all(&loc, &tab.selected_entries())
+                } else {
+                    p.resolve_confirm(&loc, selected.as_ref()).map(|path| vec![path])
+                }
+            });
         match outcome {
-            Some(Ok(path)) => {
+            Some(Ok(paths)) => {
                 if let Some(ref mut p) = self.model.picker {
                     p.validation_error = None;
                 }
-                effects.push(FinderEffect::PickerConfirm(path));
+                effects.push(FinderEffect::PickerConfirm(paths));
             }
             Some(Err(err)) => {
                 if let Some(ref mut p) = self.model.picker {
@@ -4463,7 +4475,7 @@ impl FinderController {
             match picker.mode {
                 PickerMode::OpenFile => {
                     if picker.entry_is_visible(entry) {
-                        effects.push(FinderEffect::PickerConfirm(entry.path.clone()));
+                        effects.push(FinderEffect::PickerConfirm(vec![entry.path.clone()]));
                     }
                 }
                 PickerMode::SaveFile => {
@@ -7001,6 +7013,19 @@ mod tests {
         ctrl.set_picker_filter(1);
         assert_eq!(ctrl.model.active_tab().visible_len(), 3);
 
+        // Enter opens every file that is chosen, for who takes several, and no folder among them.
+        ctrl.model.active_tab_mut().selection.select_all(3);
+        let enter = || UiInput::KeyDown { key: KeyCode::Enter, mods: Modifiers::default() };
+        let path_at = |ctrl: &FinderController, at| {
+            ctrl.model.active_tab().visible_entry(at).expect("a row").path.clone()
+        };
+        let files = vec![path_at(&ctrl, 1), path_at(&ctrl, 2)];
+        let one = ctrl.handle_input(enter());
+        assert!(one.contains(&FinderEffect::PickerConfirm(vec![files[1].clone()])));
+        ctrl.model.picker.as_mut().expect("it is choosing").multiple = true;
+        let all = ctrl.handle_input(enter());
+        assert!(all.contains(&FinderEffect::PickerConfirm(files)));
+
         // Double-clicking a file confirms PickerConfirm (never OpenPath).
         let row1 = ctrl.layout.list_rows[1].pill_rect;
         let expected_path = ctrl.model.active_tab().visible_entry(1).unwrap().path.clone();
@@ -7009,7 +7034,7 @@ mod tests {
             y: row1.center_y(),
             mods: Modifiers::default(),
         });
-        assert!(dbl.contains(&FinderEffect::PickerConfirm(expected_path)));
+        assert!(dbl.contains(&FinderEffect::PickerConfirm(vec![expected_path])));
         assert!(!dbl.iter().any(|e| matches!(e, FinderEffect::OpenPath(_))));
 
         // Double-clicking a folder navigates into it rather than confirming.
@@ -7042,7 +7067,7 @@ mod tests {
         folder_ctrl.confirm_picker(&mut confirm);
         assert_eq!(
             confirm,
-            vec![FinderEffect::PickerConfirm(PathBuf::from(r"C:\Users\Deon"))]
+            vec![FinderEffect::PickerConfirm(vec![PathBuf::from(r"C:\Users\Deon")])]
         );
     }
 
@@ -7151,9 +7176,9 @@ mod tests {
         });
         assert_eq!(
             ok,
-            vec![FinderEffect::PickerConfirm(
+            vec![FinderEffect::PickerConfirm(vec![
                 PathBuf::from(r"C:\Users\Deon").join("readme.md")
-            )]
+            ])]
         );
     }
 }

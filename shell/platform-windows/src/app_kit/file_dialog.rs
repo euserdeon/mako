@@ -4,7 +4,7 @@
 //! [`FileDialogRequest`] entry point so Notes, Settings, Sonari, Custom Icons, and Dock Stacks
 //! share one consistent dialog pipeline (no duplicated COM `IFileDialog` code).
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -123,10 +123,10 @@ impl FileDialogRequest {
     }
 }
 
-struct StaGuard(bool);
+pub(crate) struct StaGuard(bool);
 
 impl StaGuard {
-    fn init() -> Self {
+    pub(crate) fn init() -> Self {
         // SAFETY: Thread-local STA initialization balanced in `Drop`.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         Self(hr.is_ok())
@@ -242,6 +242,39 @@ pub(crate) fn show_native(req: &FileDialogRequest) -> Option<PathBuf> {
     }
 }
 
+/// What is asked of a Finder that is opened to choose, and where it leaves the answer. Gone with this.
+pub(crate) struct Exchange {
+    request: TempFileGuard,
+    result: TempFileGuard,
+}
+
+impl Exchange {
+    pub(crate) fn new(asks: &PickerRequest) -> Option<Self> {
+        let nonce = PICKER_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let place = |what: &str| {
+            TempFileGuard(std::env::temp_dir().join(format!("mako-picker-{what}-{pid}-{nonce}.json")))
+        };
+        let exchange = Self { request: place("req"), result: place("res") };
+        std::fs::write(&exchange.request.0, serde_json::to_string(asks).ok()?).ok()?;
+        Some(exchange)
+    }
+
+    pub(crate) fn args(&self) -> [OsString; 4] {
+        [
+            "--picker-request".into(),
+            self.request.0.clone().into(),
+            "--picker-result".into(),
+            self.result.0.clone().into(),
+        ]
+    }
+
+    /// `None` when the Finder ended with no answer, as when it fails. That nothing was chosen is one.
+    pub(crate) fn answer(&self) -> Option<PickerResult> {
+        serde_json::from_str(&std::fs::read_to_string(&self.result.0).ok()?).ok()
+    }
+}
+
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
@@ -271,6 +304,7 @@ fn to_picker_request(req: &FileDialogRequest) -> PickerRequest {
         default_name: req.default_name.clone(),
         initial_dir: req.initial_dir.clone(),
         over: req.owner.or_else(window_of_this_thread).and_then(rect_of),
+        ..Default::default()
     }
 }
 
@@ -281,7 +315,7 @@ fn window_of_this_thread() -> Option<HWND> {
     (!window.is_invalid()).then_some(window)
 }
 
-fn rect_of(window: HWND) -> Option<ScreenRect> {
+pub(crate) fn rect_of(window: HWND) -> Option<ScreenRect> {
     let mut rect = RECT::default();
     // SAFETY: a pure query into a stack local; a window that is gone only makes it fail.
     unsafe { GetWindowRect(window, &mut rect) }.ok()?;
@@ -374,23 +408,9 @@ fn resolve_finder_picker_exe() -> Option<PathBuf> {
 /// Returns `Ok(Some(path))` on confirm, `Ok(None)` when the user cancelled, or `Err(())` when
 /// spawning or protocol exchange failed (triggering transparent fallback to `show_native`).
 fn show_finder_picker(finder_exe: &Path, req: &FileDialogRequest) -> Result<Option<PathBuf>, ()> {
-    let nonce = PICKER_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = std::env::temp_dir();
-    let req_guard = TempFileGuard(tmp.join(format!("mako-picker-req-{pid}-{nonce}.json")));
-    let res_guard = TempFileGuard(tmp.join(format!("mako-picker-res-{pid}-{nonce}.json")));
-
-    let payload = serde_json::to_string(&to_picker_request(req)).map_err(|_| ())?;
-    std::fs::write(&req_guard.0, payload).map_err(|_| ())?;
-
+    let exchange = Exchange::new(&to_picker_request(req)).ok_or(())?;
     allow_foreground_handoff();
-    let mut picker = Command::new(finder_exe)
-        .arg("--picker-request")
-        .arg(&req_guard.0)
-        .arg("--picker-result")
-        .arg(&res_guard.0)
-        .spawn()
-        .map_err(|_| ())?;
+    let mut picker = Command::new(finder_exe).args(exchange.args()).spawn().map_err(|_| ())?;
     let held = req
         .owner
         .or_else(window_of_this_thread)
@@ -403,8 +423,7 @@ fn show_finder_picker(finder_exe: &Path, req: &FileDialogRequest) -> Result<Opti
         None => return Ok(None),
     }
 
-    let raw = std::fs::read_to_string(&res_guard.0).map_err(|_| ())?;
-    let parsed: PickerResult = serde_json::from_str(&raw).map_err(|_| ())?;
+    let parsed = exchange.answer().ok_or(())?;
     Ok(validate_picker_result(req.mode, parsed.chosen))
 }
 

@@ -116,6 +116,10 @@ pub struct PickerRequest {
     pub initial_dir: Option<PathBuf>,
     /// The window that asks, for the picker to open over it.
     pub over: Option<ScreenRect>,
+    /// More than one file may be opened at once.
+    pub multiple: bool,
+    /// Which of `filters` it begins with.
+    pub active_filter: usize,
 }
 
 impl Default for PickerRequest {
@@ -128,6 +132,8 @@ impl Default for PickerRequest {
             default_name: None,
             initial_dir: None,
             over: None,
+            multiple: false,
+            active_filter: 0,
         }
     }
 }
@@ -137,6 +143,23 @@ impl Default for PickerRequest {
 #[serde(default)]
 pub struct PickerResult {
     pub chosen: Option<PathBuf>,
+    /// The other files, when more than one could be chosen.
+    pub also: Vec<PathBuf>,
+    /// Which of the filters it was chosen with.
+    pub filter: usize,
+}
+
+impl PickerResult {
+    /// `None` is that nothing was chosen.
+    pub fn new(chosen: Option<Vec<PathBuf>>, filter: usize) -> Self {
+        let mut chosen = chosen.unwrap_or_default().into_iter();
+        Self { chosen: chosen.next(), also: chosen.collect(), filter }
+    }
+
+    /// Everything that was chosen, in the order it was shown in.
+    pub fn all(self) -> Vec<PathBuf> {
+        self.chosen.into_iter().chain(self.also).collect()
+    }
 }
 
 /// Which files a tab shows while one is picked. Folders always do, to go into them.
@@ -172,6 +195,8 @@ pub struct PickerState {
     pub title: Option<String>,
     pub filters: Vec<PickerFilter>,
     pub active_filter: usize,
+    /// More than one file may be opened at once.
+    pub multiple: bool,
     pub default_ext: Option<String>,
     /// Editable file name input (active in [`PickerMode::SaveFile`]).
     pub name_field: TextField,
@@ -200,8 +225,9 @@ impl PickerState {
         Self {
             mode: req.mode,
             title: req.title.filter(|t| !t.trim().is_empty()),
+            active_filter: if req.active_filter < req.filters.len() { req.active_filter } else { 0 },
             filters: req.filters,
-            active_filter: 0,
+            multiple: req.multiple && req.mode == PickerMode::OpenFile,
             default_ext,
             name_field,
             name_focused: req.mode == PickerMode::SaveFile,
@@ -310,6 +336,20 @@ impl PickerState {
                 Ok(dir.join(final_name))
             }
         }
+    }
+
+    /// [`Self::resolve_confirm`] of everything `selected`, for who may open more than one file.
+    /// Folders among the files are left out, as Windows' own dialog does.
+    pub fn resolve_all(
+        &self,
+        current_location: &FinderLocation,
+        selected: &[&FileEntry],
+    ) -> Result<Vec<PathBuf>, PickerError> {
+        let files: Vec<PathBuf> = selected
+            .iter()
+            .filter_map(|entry| self.resolve_confirm(current_location, Some(entry)).ok())
+            .collect();
+        if files.is_empty() { Err(PickerError::NotAFile) } else { Ok(files) }
     }
 
     /// Returns whether the primary Confirm button should be enabled right now.
@@ -524,16 +564,44 @@ mod tests {
             default_name: Some("nota.md".into()),
             initial_dir: Some(PathBuf::from(r"C:\Users\Daniel\Documents")),
             over: Some(ScreenRect::new(-1300, 40, 900, 600)),
+            multiple: true,
+            active_filter: 1,
         };
         let json = serde_json::to_string(&req).unwrap();
         let decoded: PickerRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, req);
 
-        let res = PickerResult {
-            chosen: Some(PathBuf::from(r"C:\Users\Daniel\Documents\nota.md")),
-        };
+        let notes = [PathBuf::from(r"C:\Notes\a.md"), PathBuf::from(r"C:\Notes\b.md")];
+        let res = PickerResult::new(Some(notes.to_vec()), 1);
+        assert_eq!(res.chosen.as_ref(), notes.first(), "who asks for one file reads this one");
         let res_json = serde_json::to_string(&res).unwrap();
         let decoded_res: PickerResult = serde_json::from_str(&res_json).unwrap();
         assert_eq!(decoded_res, res);
+        assert_eq!((decoded_res.filter, decoded_res.all()), (1, notes.to_vec()));
+        assert!(PickerResult::new(None, 0).all().is_empty());
+    }
+
+    #[test]
+    fn several_files_are_opened_only_by_who_takes_them() {
+        let asks = |mode, multiple, active_filter| {
+            let filters = vec![PickerFilter::new("Notes", "*.md"), PickerFilter::new("All", "*.*")];
+            let request = PickerRequest { mode, multiple, active_filter, filters, ..Default::default() };
+            PickerState::from_request(request)
+        };
+        assert!(asks(PickerMode::OpenFile, true, 0).multiple);
+        assert!(!asks(PickerMode::OpenFile, false, 0).multiple);
+        assert!(!asks(PickerMode::SaveFile, true, 0).multiple);
+        // It begins with the kind it was told, when there is one.
+        assert_eq!(asks(PickerMode::OpenFile, true, 1).active_filter, 1);
+        assert_eq!(asks(PickerMode::OpenFile, true, 2).active_filter, 0);
+
+        let loc = FinderLocation::Directory(PathBuf::from(r"C:\Work"));
+        let (note, other, picture) = (file("a.md", "md"), file("b.md", "md"), file("c.png", "png"));
+        let picker = asks(PickerMode::OpenFile, true, 0);
+        let paths = |files: &[&FileEntry]| files.iter().map(|it| it.path.clone()).collect::<Vec<_>>();
+        assert_eq!(picker.resolve_all(&loc, &[&note, &other]), Ok(paths(&[&note, &other])));
+        assert_eq!(picker.resolve_all(&loc, &[&note, &picture]), Ok(paths(&[&note])));
+        assert_eq!(picker.resolve_all(&loc, &[&picture]), Err(PickerError::NotAFile));
+        assert_eq!(picker.resolve_all(&loc, &[]), Err(PickerError::NotAFile));
     }
 }

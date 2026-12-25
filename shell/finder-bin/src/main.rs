@@ -1837,14 +1837,15 @@ mod windows_finder {
 
     impl FinderApp {
         /// Tells who asked what was picked, once: nothing, when it was given up.
-        fn write_picker_result(&mut self, chosen: Option<PathBuf>) {
+        fn write_picker_result(&mut self, chosen: Option<Vec<PathBuf>>) {
             let Some(dest) = self.picker_result.take() else { return };
-            if let Ok(json) = serde_json::to_string(&PickerResult { chosen }) {
+            let filter = self.controller.model.picker.as_ref().map_or(0, |picker| picker.active_filter);
+            if let Ok(json) = serde_json::to_string(&PickerResult::new(chosen, filter)) {
                 let _ = std::fs::write(dest, json);
             }
         }
 
-        fn end_picker(&mut self, window: &mut MakoAppWindow, chosen: Option<PathBuf>) {
+        fn end_picker(&mut self, window: &mut MakoAppWindow, chosen: Option<Vec<PathBuf>>) {
             self.write_picker_result(chosen);
             // Who asked comes forward again once this window is gone.
             allow_foreground_handoff();
@@ -2671,13 +2672,13 @@ mod windows_finder {
                         self.save_as_it_goes(window);
                         window.request_close();
                     }
-                    FinderEffect::PickerConfirm(path) => {
+                    FinderEffect::PickerConfirm(paths) => {
                         // To save over a file is to lose it: who asked for the name does not ask.
                         let saves = |picker: &PickerState| picker.mode == PickerMode::SaveFile;
-                        if self.controller.model.picker.as_ref().is_some_and(saves) && path.exists() {
-                            self.ask(window, Asked::SaveOver(path));
-                        } else {
-                            self.end_picker(window, Some(path));
+                        let saves = self.controller.model.picker.as_ref().is_some_and(saves);
+                        match paths.first().filter(|path| saves && path.exists()) {
+                            Some(path) => self.ask(window, Asked::SaveOver(path.clone())),
+                            None => self.end_picker(window, Some(paths)),
                         }
                     }
                     FinderEffect::PickerCancel => self.end_picker(window, None),
@@ -2834,7 +2835,7 @@ mod windows_finder {
                 Asked::Delete(paths) => {
                     let _ = self.fs_tx.send(FsJob::DeletePermanent { paths });
                 }
-                Asked::SaveOver(path) => self.end_picker(window, Some(path)),
+                Asked::SaveOver(path) => self.end_picker(window, Some(vec![path])),
                 Asked::EmptyTrash => self.ask_windows(|| {
                     trash::empty();
                     Some(deed_done(None, None))
