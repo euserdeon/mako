@@ -32,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClassNameW, GetWindowLongW, WS_MINIMIZEBOX,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_F4, VK_LWIN, VK_RWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_F4, VK_LWIN, VK_RWIN, VK_W,
+};
 
 use super::WorkerCmd;
 use crate::dwm_capture::WakeEvent;
@@ -235,7 +237,12 @@ impl CaptionWatch {
                             button: hit.button,
                         },
                     );
-                    (hit.button.is_some() || hit.zone.is_some()).then_some(Armed {
+                    let buttons = hit.button.is_some() || hit.zone.is_some();
+                    // Something of the app's own, as a tab with its close button.
+                    if !buttons && hit.hit == HTCLIENT {
+                        push(&to, &waker, WorkerCmd::MayClose { hwnd: hit.hwnd });
+                    }
+                    buttons.then_some(Armed {
                         hwnd: hit.hwnd,
                         at: pt,
                         button: hit.button,
@@ -320,14 +327,35 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
+/// What pressing a key does to the foreground window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyMeans {
+    /// It closes (Alt+F4).
+    Close,
+    /// It minimizes (Win+Down).
+    Minimize,
+    /// It closes what the window shows, and the window with it when that was all it had (Ctrl+W
+    /// and Ctrl+F4 on a tab, Ctrl+Shift+W).
+    MayClose,
+}
+
+fn key_means(vk: u32, ctrl: bool, alt: bool, win: bool) -> Option<KeyMeans> {
+    let is = |key: VIRTUAL_KEY| vk == u32::from(key.0);
+    match (ctrl, alt, win) {
+        (_, true, false) if is(VK_F4) => Some(KeyMeans::Close),
+        (_, _, true) if is(VK_DOWN) => Some(KeyMeans::Minimize),
+        (true, false, false) if is(VK_W) || is(VK_F4) => Some(KeyMeans::MayClose),
+        _ => None,
+    }
+}
+
 /// Alt+F4 closes and Win+Down minimizes the foreground window: like a caption click, the
-/// window is captured and the animation's first frame put over it before the app acts.
+/// window is captured and the animation's first frame put over it before the app acts. A key that
+/// only may close it has its close drawn ahead, unseen, and is not held back.
 fn on_key(msg: u32, vk: u32, flags: KBDLLHOOKSTRUCT_FLAGS) {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-    let is_f4 = vk == u32::from(VK_F4.0);
-    let is_down = vk == u32::from(VK_DOWN.0);
-    if !is_f4 && !is_down {
+    if ![VK_F4, VK_DOWN, VK_W].iter().any(|key| vk == u32::from(key.0)) {
         return;
     }
     if up {
@@ -342,16 +370,23 @@ fn on_key(msg: u32, vk: u32, flags: KBDLLHOOKSTRUCT_FLAGS) {
         return;
     }
     // SAFETY: Read-only key state queries.
-    let win_down = unsafe {
-        (GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0
-    };
-    let button = if is_f4 && (flags.0 & LLKHF_ALTDOWN.0) != 0 && !win_down {
-        CaptionButton::Close
-    } else if is_down && win_down {
-        CaptionButton::Minimize
-    } else {
-        return;
+    let held = |key: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(i32::from(key.0)) as u16 & 0x8000) != 0 };
+    let win = held(VK_LWIN) || held(VK_RWIN);
+    let button = match key_means(vk, held(VK_CONTROL), (flags.0 & LLKHF_ALTDOWN.0) != 0, win) {
+        Some(KeyMeans::Close) => CaptionButton::Close,
+        Some(KeyMeans::Minimize) => CaptionButton::Minimize,
+        // Held down it closes one tab after another: each may be the last.
+        Some(KeyMeans::MayClose) => {
+            if let Some(hwnd) = foreground_of_another() {
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow().as_ref() {
+                        push(&st.queue, &st.wake, WorkerCmd::MayClose { hwnd });
+                    }
+                });
+            }
+            return;
+        }
+        None => return,
     };
     let repeat = STATE.with(|s| {
         s.borrow_mut()
@@ -361,24 +396,28 @@ fn on_key(msg: u32, vk: u32, flags: KBDLLHOOKSTRUCT_FLAGS) {
     if repeat {
         return;
     }
-    // SAFETY: Read-only window queries.
-    let hwnd = unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() {
-            return;
-        }
-        let root = GetAncestor(fg, GA_ROOT);
-        let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(root, Some(&mut pid));
-        if root.is_invalid() || pid == std::process::id() {
-            return;
-        }
-        root.0 as isize
+    let Some(hwnd) = foreground_of_another() else {
+        return;
     };
     send_and_wait(
         |ack| WorkerCmd::KeyShortcut { hwnd, button, ack },
         KEY_WAIT,
     );
+}
+
+/// The foreground window, when it is not one of the shell's.
+fn foreground_of_another() -> Option<isize> {
+    // SAFETY: Read-only window queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+        (!root.is_invalid() && pid != std::process::id()).then_some(root.0 as isize)
+    }
 }
 
 /// Queues `make(ack)` for the worker and waits (at most `wait`) until it has put the
@@ -895,6 +934,22 @@ mod tests {
         let at = POINT { x: -100, y: 40 };
         assert!(same_spot(at, at) && same_spot(at, POINT { x: -98, y: 39 }));
         assert!(!same_spot(at, POINT { x: -97, y: 40 }));
+    }
+
+    #[test]
+    fn a_key_closes_minimizes_or_may_close() {
+        let [w, f4, down] = [VK_W, VK_F4, VK_DOWN].map(|key| u32::from(key.0));
+        let means = |vk, held: &str| {
+            key_means(vk, held.contains('c'), held.contains('a'), held.contains('w'))
+        };
+        assert_eq!(means(f4, "a"), Some(KeyMeans::Close));
+        assert_eq!(means(down, "w"), Some(KeyMeans::Minimize));
+        assert_eq!(means(w, "c"), Some(KeyMeans::MayClose));
+        assert_eq!(means(f4, "c"), Some(KeyMeans::MayClose));
+        // Typing, the widgets, and AltGr (which is Ctrl and Alt) close nothing.
+        for (vk, held) in [(w, ""), (w, "w"), (w, "ca"), (w, "cw"), (f4, ""), (f4, "aw"), (down, "c"), (down, "")] {
+            assert_eq!(means(vk, held), None, "{vk:#x} with {held:?}");
+        }
     }
 
     #[test]

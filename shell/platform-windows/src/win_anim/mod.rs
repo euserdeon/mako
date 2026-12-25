@@ -38,7 +38,7 @@ use shell_core::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -771,6 +771,10 @@ enum WorkerCmd {
         button: caption::CaptionButton,
         ack: caption::Ack,
     },
+    /// What closes a tab of the foreground window, and the window with its last (Ctrl+W, a click
+    /// on something of the app's own in its bar): its close is drawn ahead, unseen, for the app
+    /// may well keep it open (see `arm_close`).
+    MayClose { hwnd: isize },
     /// Maximize or restore a window, whichever it is not: `on_zoom` does it, under the picture of
     /// the window as it is, or right away when there is nothing to animate.
     Zoom {
@@ -1447,6 +1451,11 @@ fn worker_main(
                     }
                     caption::signal(&ack);
                 }
+                WorkerCmd::MayClose { hwnd: raw } => {
+                    if let Some(cap) = live.as_ref().filter(|cap| cap.hwnd == raw) {
+                        arm_close(raw, settings, cap, &mut registry, &mut cache, &cached_hwnds, &mut renderer);
+                    }
+                }
                 WorkerCmd::Activate {
                     hwnd: raw,
                     restore_signal,
@@ -1535,10 +1544,39 @@ fn worker_main(
         hook_events.clear();
         batch_hides.clear();
         drain_hook_events(&mut hook_events);
+        // A window whose close was drawn ahead went: before anything else, as every frame until
+        // then is one without it.
+        if let Some(raw) = renderer.armed().filter(|_| renderer.armed_window_went(Instant::now())) {
+            if registry.get(raw).is_some_and(|meta| !meta.covered) {
+                renderer.reveal_close(None, PROVISIONAL_CLOSE_WINDOW);
+                capture_log(&format!("genie: close of hwnd={raw:#x} was drawn ahead"));
+                force_immediate_frame = true;
+            } else {
+                renderer.disarm();
+            }
+        }
         // 4a. A Mako app's window about to show asks for the cover itself (`opening.rs`):
-        //     put it up now, then let the app show the window.
-        for raw in opening::drain_requests() {
-            let covered = cover_opening_mako_window(raw, &settings, &mut pending_launch, &mut renderer);
+        //     put it up now, then let the app show the window. One about to close asks for its
+        //     picture over it, and lets go of what it draws under that.
+        for (raw, ask) in opening::drain_requests() {
+            let covered = match ask {
+                opening::Ask::Opening => {
+                    cover_opening_mako_window(raw, &settings, &mut pending_launch, &mut renderer)
+                }
+                opening::Ask::Closing => cover_closing_mako_window(
+                    raw,
+                    settings,
+                    &targets,
+                    &winrt_device,
+                    &wake,
+                    &mut registry,
+                    &mut cache,
+                    &cached_hwnds,
+                    &mut in_flight,
+                    live.as_ref().filter(|cap| cap.hwnd == raw),
+                    &mut renderer,
+                ),
+            };
             opening::reply(raw, covered);
             if covered {
                 next_frame_at = Some(Instant::now() + frame_period);
@@ -2046,7 +2084,7 @@ fn wait_next_cycle(
             (remaining.as_millis() as u32).max(1)
         }
     } else {
-        let mut next_due = [renderer.idle_release_deadline(), renderer.still_deadline()]
+        let mut next_due = [renderer.idle_release_deadline(), renderer.still_deadline(), renderer.armed_deadline()]
             .into_iter()
             .flatten()
             .min();
@@ -2798,6 +2836,135 @@ fn caption_hold(
     start_caption_hold(raw, watch, hold_for, minimize, close, targets, registry, cache, renderer)
 }
 
+/// How long the close of a window is kept drawn ahead: past what an app takes from the key to its
+/// window going (0.2 to 0.6 s for a browser's last tab), and soon off the screen when it stays.
+const ARMED_CLOSE: Duration = Duration::from_millis(1500);
+
+/// `raw`, in front and seen by `live`, may be about to close by itself, or to stay with one tab
+/// less: draws the first frame of its close now, with nothing of it showing (see
+/// `OverlayRenderer::arm_close`).
+fn arm_close(
+    raw: isize,
+    settings: WindowAnimationSettings,
+    live: &LiveWindowCapture,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &mut OverlayRenderer,
+) {
+    if !settings.top_scale_active() || renderer.has_active() || !can_close_under_picture(raw, registry) {
+        return;
+    }
+    let deadline = Instant::now() + ARMED_CLOSE;
+    // A key held down asks again before the window has changed: it is drawn already.
+    if !live.is_unsaved() && renderer.keep_armed(raw, deadline) {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if let Some((win_rc, ext_rc)) = rects_on_screen(hwnd) {
+        live.moved(win_rc, ext_rc);
+    }
+    if !live.has_look() {
+        return;
+    }
+    save_live_look(live, cache, cached_hwnds, renderer);
+    let (Some(snap), Some(bounds)) = (cache.get(raw), extended_frame_bounds(hwnd)) else {
+        return;
+    };
+    if bounds.is_empty() || snap.extended_bounds != bounds {
+        return;
+    }
+    renderer.arm_close(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::ScaleClose,
+        started: false,
+        started_at: Instant::now(),
+        duration: AnimKind::ScaleClose.duration(),
+        monitor_bounds: monitor_bounds_for_rect(bounds),
+        src_rect: bounds,
+        dst_rect: bounds,
+        primary_tex: snap.texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: None,
+        backdrop_rect: ScreenRect::default(),
+        glass_patch: None,
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_ended_at: None,
+        provisional_close_until: None,
+        glide: None,
+        needs_close_cleanup: true,
+        hold: Some(close_hold(hwnd, bounds, deadline)),
+    });
+}
+
+fn close_hold(hwnd: HWND, bounds: ScreenRect, deadline: Instant) -> Hold {
+    Hold {
+        watch: HoldWatch::Close,
+        bounds,
+        deadline,
+        // SAFETY: Read-only state query.
+        enabled: unsafe { IsWindowEnabled(hwnd) }.as_bool(),
+    }
+}
+
+/// A Mako app is about to close its window `raw` and asks for its picture over it first: what was
+/// drawn ahead when there is one, as the app may have emptied its window since.
+#[allow(clippy::too_many_arguments)]
+fn cover_closing_mako_window(
+    raw: isize,
+    settings: WindowAnimationSettings,
+    targets: &DockIconTargets,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    in_flight: &mut Vec<InFlightCapture>,
+    live: Option<&LiveWindowCapture>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    // Closed by its marble, a key or the Dock: its picture is over it already.
+    if renderer.has_active_for(raw) {
+        return true;
+    }
+    if !can_close_under_picture(raw, registry) {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if renderer.armed() == Some(raw)
+        && let Some(bounds) = extended_frame_bounds(hwnd)
+        && !renderer.armed_window_went(Instant::now())
+        && renderer.armed() == Some(raw)
+    {
+        let hold = close_hold(hwnd, bounds, Instant::now() + CAPTION_CLOSE_HOLD);
+        let shown = renderer.reveal_close(Some(hold), PROVISIONAL_CLOSE_WINDOW);
+        // SAFETY: Waits for the frame with the picture in it, as `present_frame_zero_and_flush`.
+        let _ = unsafe { DwmFlush() };
+        return shown;
+    }
+    caption_hold(
+        raw,
+        Some(caption::CaptionButton::Close),
+        KEY_CAPTURE_WAIT,
+        settings,
+        targets,
+        winrt_device,
+        wake,
+        registry,
+        cache,
+        cached_hwnds,
+        in_flight,
+        live,
+        renderer,
+    )
+}
+
 /// Puts the first frame of the minimize (genie) or close animation over `raw`, held at
 /// progress 0 until the window minimizes or goes away (see `renderer::Hold`).
 #[allow(clippy::too_many_arguments)]
@@ -2875,13 +3042,7 @@ fn start_caption_hold(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: kind == AnimKind::ScaleClose,
-        hold: Some(Hold {
-            watch,
-            bounds: src,
-            deadline: now + hold_for,
-            // SAFETY: Read-only state query.
-            enabled: unsafe { IsWindowEnabled(hwnd) }.as_bool(),
-        }),
+        hold: Some(Hold { watch, ..close_hold(hwnd, src, now + hold_for) }),
     });
     capture_log(&format!(
         "genie: caption hold hwnd={raw:#x} watch={watch:?} frame zero {}",

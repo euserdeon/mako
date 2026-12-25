@@ -321,7 +321,7 @@ fn dots_of(source: &IWICBitmapSource) -> Result<(u32, u32, Vec<u8>, bool), Troub
         let mut dots = vec![0u8; size.ok_or(Trouble::Unknown)?];
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, source)?;
         source.CopyPixels(std::ptr::null(), width * 4, &mut dots)?;
-        let solid = dots.chunks_exact(4).all(|dot| dot[3] == 255);
+        let solid = dots.as_chunks::<4>().0.iter().all(|dot| dot[3] == 255);
         Ok((width, height, dots, solid))
     }
 }
@@ -330,7 +330,7 @@ fn dots_of(source: &IWICBitmapSource) -> Result<(u32, u32, Vec<u8>, bool), Troub
 fn on_paper(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<IWICBitmapSource, Trouble> {
     let (width, height, mut dots, solid) = dots_of(source)?;
     if !solid {
-        for dot in dots.chunks_exact_mut(4) {
+        for dot in dots.as_chunks_mut::<4>().0 {
             let alpha = u32::from(dot[3]);
             for ink in &mut dot[..3] {
                 *ink = ((u32::from(*ink) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;

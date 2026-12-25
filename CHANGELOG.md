@@ -95,7 +95,6 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Activity Monitor (`mako-activity.exe`):** what runs on the computer and what it uses, as macOS' own: CPU, memory, energy, disk and network, with search, details and *Force Quit*. Open it from the Mako menu, Spotlight or the launcher.
   - A program is ended only if it is still the one asked about, as Windows gives a dead one's number to a new one, and one Windows cannot live without is never ended. *Quit* asks a window to close and never ends a program by force on its own.
   - It reads nothing while minimized. What each program sends and receives needs Mako run as administrator.
-
 - **Dynamic Island (off by default):** *Settings → Dynamic Island* puts an island at the top of the display, which grows out of the edge with what is going on and goes again after it.
   - What plays, with its cover, its controls and how far it is; volume, brightness and what the sound comes out of; the timer that runs, alarms and what comes next in the calendar; the last texts copied; a tray for files, texts, links and pictures, dropped on it and dragged out elsewhere; how busy the processor, the memory, the graphics card and the network are; and what other apps notify of, once the user allows that in Windows' privacy settings. Any of them can be turned off.
   - With two things at once the more urgent has the island, and the other is in a drop beside it. What is paused gives the island up a few seconds later. The pointer over it makes it grow a little, a click opens it, one elsewhere closes it, and the wheel turns the volume. Its pages push one another out, each thing on them sliding to its place.
@@ -256,7 +255,6 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Desktop:** icons and names glide to their new place and size, also after *Clean Up*, another order, or a drop on the grid.
 - **Settings → Desktop & Dock:** the apps with marbles are on a page of their own, opened from one row that says how many are off. The list made the page longer with every app open.
 - **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
-
 - **Mako takes less of the computer** (#72, #74, #78):
   - The Docks, the menu bars, the panels, the island, `Alt+Tab` and the captures behind their glass share one graphics device, where each had its own of 16 threads and 16 to 48 MB. Only the window animations keep theirs.
   - The desktop takes 93 MB and not 141, until its first menu is opened.
@@ -326,6 +324,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Desktop, icon size:** icons that snap to the grid stay in their column and row when their size, the spacing or the text changes, instead of trading places at every step of the slider. One that no longer fits takes the nearest free cell and goes back once there is room.
 - **Marbles on apps that were open before Mako** are in the right place and colour as it starts. They could keep those the app's bar had the last time, until the app was clicked.
 - **Closing a window with a marble or from the Dock** no longer blinks: it was gone for a moment, with its marbles left behind, before its animation began.
+- **Closing the last tab of a browser with `Ctrl+W` no longer blinks:** the window was gone for some frames, with its marbles left behind, then back whole as its close began. The first frame of that close is now drawn, unseen, as the keys are pressed, and shows only if the window goes. Mako's own apps are no longer seen empty as they close either.
 - **A window that closes behind others** goes quietly, where its animation used to come out over them.
 - **A click in the Dock always does what it is for:** should the window animations get stuck, the Dock goes on without them, and a window closing can no longer get them stuck.
 - **An app with its video floating (Picture-in-Picture):** the Dock and `Alt+Tab` bring its window forward again, where the little one was taken for it.
