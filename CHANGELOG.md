@@ -11,6 +11,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **A site installed as an app in Sonari is an app of its own in the Dock:** it has its name, its icon and a number for what is new in it, beside Sonari and not under it, in the Dock, the window switcher, Mission Control and Spotlight. A right click has the site's own shortcuts. One that is removed leaves the Dock.
 - **Quick Actions in the Finder**: turn pictures a quarter (a photo loses nothing), put them in a PDF and make a JPEG or a PNG of them. The *File* menu also adds a folder to the Dock, and *Edit* shows what was copied. A picture that changed no longer keeps its old thumbnail.
 - **Copying and moving in the Finder shows how far it is**: a small window with what goes where, how much is done, how long is left and a button to stop. It goes on when the Finder is closed, and several run side by side. A name that is taken is asked about: *Keep Both*, *Stop* or *Replace*. A copy can now be undone.
 - **Get Info is Mako's own window**, in the Finder and on the desktop: what a file, a folder or a disk is, how much room it takes to the byte, where it is and when it changed, its tags, whether it is locked or hidden, what opens it and a preview. Several items open a window each, or one summary with `Ctrl`+`Alt`+`I`.

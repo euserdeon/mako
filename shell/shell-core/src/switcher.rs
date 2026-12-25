@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::policy::should_show_in_dock;
 use crate::window::{
-    WindowId, WindowInfo, app_windows_all_minimized, app_windows_focused, display_name_from_exe,
+    WindowId, WindowInfo, app_windows_all_minimized, app_windows_focused,
     normalize_app_id, order_app_window_ids, primary_app_window,
 };
 
@@ -114,7 +114,7 @@ impl MruWindowOrder {
             let window_ids = order_app_window_ids(&wins);
             entries.push(SwitcherAppEntry {
                 app_id: key.clone(),
-                display_name: display_name_from_exe(&primary.exe_path, &primary.title),
+                display_name: primary.app_name(),
                 exec_path: primary.exe_path.clone(),
                 primary_window: primary.id,
                 windows: window_ids,

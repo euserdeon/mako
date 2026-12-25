@@ -27,8 +27,7 @@ use shell_core::app_menus::AppMenus;
 use shell_core::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, IconBitmap,
     Language, MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
-    SpotlightItem, SpotlightItemKind, WifiNetwork, WindowId, WindowInfo, display_name_from_exe,
-    normalize_app_id, should_show_in_dock, ui_strings,
+    SpotlightItem, SpotlightItemKind, WifiNetwork, WindowId, WindowInfo, normalize_app_id, should_show_in_dock, ui_strings,
 };
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
@@ -2080,7 +2079,7 @@ fn build_active_info(win: &WindowInfo, eligible: &[&WindowInfo]) -> ActiveAppInf
     let display_name = if is_finder {
         "Finder".to_string()
     } else {
-        display_name_from_exe(&win.exe_path, &win.title)
+        win.app_name()
     };
 
     let app_windows: Vec<ActiveAppWindow> = eligible

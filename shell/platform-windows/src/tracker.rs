@@ -1312,6 +1312,7 @@ unsafe extern "system" fn win_event_proc(
     // An app's new window may open in the middle of its display (`window_rules`).
     if !is_system_ev {
         crate::window_rules::heard(event, hwnd);
+        crate::site_apps::heard(event, hwnd);
     }
     // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
     // to only wake on the active foreground window's title change.
@@ -1527,6 +1528,10 @@ fn inspect_window_cached(
     if app_id == "applicationframehost" {
         // Group UWP apps hosted inside ApplicationFrameHost by their window title.
         app_id = normalize_app_id("", &title);
+    }
+    // A site's app is one of its own, though Sonari runs them all.
+    if let Some(key) = crate::site_apps::key_of(hwnd) {
+        app_id = key;
     }
 
     Some(WindowInfo {

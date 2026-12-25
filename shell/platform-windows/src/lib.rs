@@ -155,6 +155,8 @@ mod settings_shadow;
 #[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
+pub mod site_apps;
+#[cfg(windows)]
 pub mod stack_fs;
 #[cfg(windows)]
 mod started_app;

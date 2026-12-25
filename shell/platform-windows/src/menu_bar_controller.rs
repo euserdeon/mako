@@ -1793,7 +1793,8 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
                 if !should_show_in_dock(w, ctx.shell_pid) || w.pid == 0 {
                     continue;
                 }
-                let id = if !w.app_id.trim().is_empty() {
+                // A site's app goes with the browser that runs it: ending one ends the other.
+                let id = if !w.app_id.trim().is_empty() && !shell_core::is_site_app(&w.app_id) {
                     w.app_id.to_ascii_lowercase()
                 } else {
                     normalize_app_id(&w.exe_path, &w.title)

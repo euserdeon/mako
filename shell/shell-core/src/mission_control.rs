@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::policy::should_show_in_dock;
-use crate::window::{ScreenRect, WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
+use crate::window::{ScreenRect, WindowId, WindowInfo, normalize_app_id};
 
 // ---- Preferences ---------------------------------------------------------------------------
 
@@ -308,7 +308,7 @@ pub fn choose_expose_windows(
             continue;
         }
         let title = if info.title.trim().is_empty() {
-            display_name_from_exe(&info.exe_path, &info.title)
+            info.app_name()
         } else {
             info.title.trim().to_string()
         };

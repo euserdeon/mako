@@ -612,6 +612,9 @@ pub(crate) fn is_eligible_anim_window(hwnd: HWND, shell_pid: u32) -> bool {
 }
 
 pub(crate) fn resolve_window_app_id(hwnd: HWND) -> String {
+    if let Some(key) = crate::site_apps::key_of(hwnd) {
+        return key;
+    }
     let mut pid = 0u32;
     // SAFETY: Read-only window PID, executable path, and title lookup.
     unsafe {

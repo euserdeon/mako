@@ -291,6 +291,17 @@ fn read_reg_sz(key: HKEY, name: PCWSTR) -> Option<String> {
     Some(String::from_utf16_lossy(trimmed))
 }
 
+/// A text below `HKCU`, `None` when there is none.
+pub(crate) fn hkcu_str(subkey: &str, name: Option<&str>) -> Option<String> {
+    let subkey = to_wide_null(subkey);
+    let mut raw = HKEY::default();
+    // SAFETY: Read-only open of a per-user key, closed when dropped.
+    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), None, KEY_QUERY_VALUE, &raw mut raw) }.ok().ok()?;
+    let key = OwnedRegKey(raw);
+    let name = name.map(to_wide_null);
+    read_reg_sz(key.0, name.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr())))
+}
+
 fn write_reg_sz(key: HKEY, name: PCWSTR, value: &str) -> Result<(), String> {
     let wide = to_wide_null(value);
     // SAFETY: `wide` is NUL-terminated UTF-16; slice length in bytes matches `wide.len() * 2`.
