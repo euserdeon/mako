@@ -652,6 +652,7 @@ const INDEX: &[IndexedItem] = &[
         extras: &[
             |t| t.defaults_file_manager,
             |t| t.defaults_activity_section,
+            |t| t.defaults_media_section,
             |t| t.defaults_shell_section,
         ],
     },
@@ -720,6 +721,16 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::Clips(ClipsControl::Clear)),
         title: |t| t.defaults_clips_clear,
         extras: &[|t| t.defaults, |t| t.defaults_clips_section, |t| t.defaults_clips_clear_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::MediaSystem)),
+        title: |t| t.defaults_media_system,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_media_section,
+            |t| t.defaults_media_system_hint,
+        ],
     },
     IndexedItem {
         page: Page::Defaults,

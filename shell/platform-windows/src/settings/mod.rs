@@ -56,8 +56,9 @@ use crate::app_window::{
 };
 use crate::default_apps::{
     activity_exe_path, finder_exe_path, is_activity_default_task_manager,
-    is_finder_default_folder_handler, restore_all_windows_default_apps,
-    set_activity_default_task_manager, set_finder_default_folder_handler,
+    is_finder_default_folder_handler, is_media_registered_default_app, media_exe_path,
+    restore_all_windows_default_apps, set_activity_default_task_manager,
+    set_finder_default_folder_handler, set_media_registered_default_app,
 };
 use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
 use crate::wallpaper::{apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info};
@@ -294,8 +295,10 @@ pub fn run_settings_app() -> Result<(), PortError> {
         dynamic_wallpaper: loaded_config.dynamic_wallpaper,
         finder_system_default: is_finder_default_folder_handler(),
         activity_system_default: is_activity_default_task_manager(),
+        media_system_default: is_media_registered_default_app(),
         finder_available: finder_exe_path().is_some(),
         activity_available: activity_exe_path().is_some(),
+        media_available: media_exe_path().is_some(),
         emoji_pack: EmojiPack::now(),
     };
     let monitor = pointer_monitor_metrics();
@@ -375,6 +378,7 @@ enum WallpaperPickResult {
 struct DefaultsSyncResult {
     finder_system_default: Option<bool>,
     activity_system_default: Option<bool>,
+    media_system_default: Option<bool>,
 }
 
 fn wallpaper_display_name(path: Option<&Path>) -> String {
@@ -479,8 +483,10 @@ impl SettingsApp {
                     dynamic_wallpaper: false,
                     finder_system_default: false,
                     activity_system_default: false,
+                    media_system_default: false,
                     finder_available: true,
                     activity_available: true,
+                    media_available: true,
                     emoji_pack: EmojiPack::Missing,
                 },
                 search: scene::SearchView {
@@ -963,6 +969,15 @@ impl SettingsApp {
                 let ctrl = Control::Defaults(DefaultsControl::ActivitySystem);
                 self.switch.begin(ctrl, self.view.general.activity_system_default);
                 self.view.general.activity_system_default = activity_on;
+                self.mark_control(Some(ctrl));
+                changed = true;
+            }
+            if let Some(media_on) = sync.media_system_default
+                && self.view.general.media_system_default != media_on
+            {
+                let ctrl = Control::Defaults(DefaultsControl::MediaSystem);
+                self.switch.begin(ctrl, self.view.general.media_system_default);
+                self.view.general.media_system_default = media_on;
                 self.mark_control(Some(ctrl));
                 changed = true;
             }
@@ -1456,6 +1471,7 @@ impl SettingsApp {
                                 .send(DefaultsSyncResult {
                                     finder_system_default: Some(actual),
                                     activity_system_default: None,
+                                    media_system_default: None,
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1488,6 +1504,38 @@ impl SettingsApp {
                                 .send(DefaultsSyncResult {
                                     finder_system_default: None,
                                     activity_system_default: Some(actual),
+                                    media_system_default: None,
+                                })
+                                .is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            Control::Defaults(DefaultsControl::MediaSystem) => {
+                if !self.view.general.media_available && !self.view.general.media_system_default {
+                    self.switch.cancel();
+                    return;
+                }
+                let next = !self.view.general.media_system_default;
+                self.view.general.media_system_default = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let tx = self.defaults_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-media-default".into())
+                        .spawn(move || {
+                            let _ = set_media_registered_default_app(next);
+                            let actual = is_media_registered_default_app();
+                            if tx
+                                .send(DefaultsSyncResult {
+                                    finder_system_default: None,
+                                    activity_system_default: None,
+                                    media_system_default: Some(actual),
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1522,6 +1570,7 @@ impl SettingsApp {
                                 .send(DefaultsSyncResult {
                                     finder_system_default: Some(is_finder_default_folder_handler()),
                                     activity_system_default: Some(is_activity_default_task_manager()),
+                                    media_system_default: Some(is_media_registered_default_app()),
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1532,6 +1581,7 @@ impl SettingsApp {
                 } else {
                     self.view.general.finder_system_default = false;
                     self.view.general.activity_system_default = false;
+                    self.view.general.media_system_default = false;
                     self.mark_pane();
                 }
                 return;
@@ -2562,17 +2612,23 @@ impl AppWindowHandler for SettingsApp {
                 if focused && self.os_side_effects {
                     let finder_on = is_finder_default_folder_handler();
                     let activity_on = is_activity_default_task_manager();
+                    let media_on = is_media_registered_default_app();
                     let finder_avail = finder_exe_path().is_some();
                     let activity_avail = activity_exe_path().is_some();
+                    let media_avail = media_exe_path().is_some();
                     if self.view.general.finder_system_default != finder_on
                         || self.view.general.activity_system_default != activity_on
+                        || self.view.general.media_system_default != media_on
                         || self.view.general.finder_available != finder_avail
                         || self.view.general.activity_available != activity_avail
+                        || self.view.general.media_available != media_avail
                     {
                         self.view.general.finder_system_default = finder_on;
                         self.view.general.activity_system_default = activity_on;
+                        self.view.general.media_system_default = media_on;
                         self.view.general.finder_available = finder_avail;
                         self.view.general.activity_available = activity_avail;
+                        self.view.general.media_available = media_avail;
                         if self.page == Page::Defaults {
                             self.mark_pane();
                         }
@@ -3461,8 +3517,10 @@ mod tests {
                 dynamic_wallpaper: true,
                 finder_system_default: false,
                 activity_system_default: false,
+                media_system_default: false,
                 finder_available: true,
                 activity_available: true,
+                media_available: true,
                 emoji_pack: match name.strip_prefix("defaults-emoji-").and_then(|state| state.split('-').next()) {
                     Some("coming") => EmojiPack::Coming(42),
                     Some("failed") => EmojiPack::Failed,
@@ -4681,6 +4739,7 @@ mod tests {
             Control::Defaults(DefaultsControl::FinderSystem),
             Control::Defaults(DefaultsControl::ActivityShortcut),
             Control::Defaults(DefaultsControl::ActivitySystem),
+            Control::Defaults(DefaultsControl::MediaSystem),
             Control::GeneralReplaceTaskbar,
             Control::ToggleLauncherKey,
             Control::ToggleWindowSwitcher,
@@ -4719,6 +4778,8 @@ mod tests {
         assert!(app.view.general.finder_system_default);
         app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
         assert!(app.view.general.activity_system_default);
+        app.activate(Control::Defaults(DefaultsControl::MediaSystem));
+        assert!(app.view.general.media_system_default);
         run_and_check(&mut app, "toggle OS default handlers");
         assert!(!app.needs_frame(false), "OS toggles settled to 0% idle");
 
@@ -4786,16 +4847,20 @@ mod tests {
         assert!(!app.view.appearance.clipboard.win_v, "Win+V is Windows' again");
         assert!(!app.view.general.finder_system_default);
         assert!(!app.view.general.activity_system_default);
+        assert!(!app.view.general.media_system_default);
         run_and_check(&mut app, "restore Windows defaults");
         assert!(!app.needs_frame(false), "restore settled to 0% idle");
 
         // Missing sibling binaries block enabling, while still allowing turning off an active one.
         app.view.general.finder_available = false;
         app.view.general.activity_available = false;
+        app.view.general.media_available = false;
         app.activate(Control::Defaults(DefaultsControl::FinderSystem));
         app.activate(Control::Defaults(DefaultsControl::ActivitySystem));
+        app.activate(Control::Defaults(DefaultsControl::MediaSystem));
         assert!(!app.view.general.finder_system_default);
         assert!(!app.view.general.activity_system_default);
+        assert!(!app.view.general.media_system_default);
 
         app.view.general.finder_system_default = true;
         app.activate(Control::Defaults(DefaultsControl::FinderSystem));

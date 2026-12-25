@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11Device4, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11Predicate,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11Device4, ID3D11DeviceContext, ID3D11Multithread, ID3D11Predicate,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIDevice1,
@@ -49,6 +49,8 @@ struct Device {
     within: AtomicU32,
     /// Others draw with it too (`Gpu::shared`).
     by_many: bool,
+    /// Created with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` for D3D11VA zero-copy decode.
+    video_support: bool,
     /// What is drawn with later (`Gpu::keep`).
     ahead: Mutex<Vec<Program>>,
 }
@@ -80,7 +82,7 @@ impl Gpu {
     pub(crate) fn shared(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
         let first = adapter.is_none().then(first_adapter).flatten();
         let Some(id) = adapter.or(first.as_ref()).and_then(adapter_id) else {
-            return Self::make(adapter, true);
+            return Self::make(adapter, true, false);
         };
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
         shared.retain(|(_, device)| device.strong_count() > 0);
@@ -89,7 +91,7 @@ impl Gpu {
             .filter(|(of, _)| *of == id)
             .find_map(|(_, device)| device.upgrade().map(Self).filter(Self::works));
         there.or_else(|| {
-            let made = Self::make(adapter, true)?;
+            let made = Self::make(adapter, true, false)?;
             shared.push((id, Arc::downgrade(&made.0)));
             Some(made)
         })
@@ -97,10 +99,18 @@ impl Gpu {
 
     /// One that nobody else draws with.
     pub(crate) fn alone(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
-        Self::make(adapter, false)
+        Self::make(adapter, false, false)
     }
 
-    fn make(adapter: Option<&IDXGIAdapter>, by_many: bool) -> Option<Self> {
+    /// A dedicated, multithread-protected D3D11 device created with
+    /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` for zero-copy D3D11VA video decoding and presentation.
+    ///
+    /// Kept separate from `Gpu::shared` so video decode/present never contends with the Dock.
+    pub(crate) fn alone_video(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
+        Self::make(adapter, false, true)
+    }
+
+    fn make(adapter: Option<&IDXGIAdapter>, by_many: bool, video_support: bool) -> Option<Self> {
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -109,14 +119,20 @@ impl Gpu {
         ];
         let kind =
             if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        let flags = if video_support {
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+        } else {
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+        };
         let (mut device, mut context) = (None, None);
-        // SAFETY: Creates a hardware BGRA-capable D3D11 device owned by this struct.
+        // SAFETY: Creates a hardware BGRA-capable D3D11 device (optionally with video support)
+        // owned by this struct.
         unsafe {
             D3D11CreateDevice(
                 adapter,
                 kind,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -131,16 +147,29 @@ impl Gpu {
             // SAFETY: Keep frame queue depth at 1 for minimal input-to-photon latency.
             let _ = unsafe { queue.SetMaximumFrameLatency(1) };
         }
-        if by_many {
-            // SAFETY: Has each call wait for whoever has its turn, those of Windows' own too, as
-            // when it presents or captures.
+        if by_many || video_support {
+            // SAFETY: Has each call wait for whoever has its turn — required for shared devices
+            // and for D3D11VA decoder threads sharing a video device with the presenter.
             let _ = unsafe { turns.SetMultithreadProtected(true) };
         }
-        Some(Self(Arc::new(Device { device, context, turns, within: AtomicU32::new(0), by_many, ahead: Mutex::default() })))
+        Some(Self(Arc::new(Device {
+            device,
+            context,
+            turns,
+            within: AtomicU32::new(0),
+            by_many,
+            video_support,
+            ahead: Mutex::default(),
+        })))
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
         &self.0.device
+    }
+
+    /// Whether this device was created with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.
+    pub(crate) fn supports_video(&self) -> bool {
+        self.0.video_support
     }
 
     /// Keeps `program`, made with this device, for as long as that lives. The display's driver turns
@@ -405,11 +434,18 @@ mod tests {
         assert!(Arc::ptr_eq(&first.0, &elsewhere.expect("the thread went well").0));
         let alone = Gpu::alone(None).expect("a device");
         assert!(!Arc::ptr_eq(&first.0, &alone.0));
+        assert!(!alone.supports_video());
         assert_eq!(alone.context_alone(), &alone.0.context);
         // As Windows does once it captures with it.
         // SAFETY: A device of the test's own.
         let _ = unsafe { alone.0.turns.SetMultithreadProtected(true) };
         assert_eq!(alone.context_alone(), &alone.0.context);
+        if let Some(video) = Gpu::alone_video(None) {
+            assert!(!Arc::ptr_eq(&first.0, &video.0));
+            assert!(video.supports_video());
+            // SAFETY: Read-only query on this test-owned multithread interface.
+            assert!(unsafe { video.0.turns.GetMultithreadProtected() }.as_bool());
+        }
     }
 
     #[test]

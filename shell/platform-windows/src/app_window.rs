@@ -478,6 +478,22 @@ impl AppWindowConfig {
             capabilities: WindowCapabilities::STANDARD,
         }
     }
+
+    /// Preset for Mako Media (`MakoMediaWindow`).
+    pub(crate) fn media(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoMediaWindow".to_string(),
+            title: "Mako Media".to_string(),
+            initial_rect: rect,
+            min_size: (640, 400),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: true,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
 }
 
 /// Converts a minimum window size in DIPs into physical pixels at `dpi`.
@@ -1023,6 +1039,19 @@ impl MakoAppWindow {
     /// window has no compositor backdrop.
     pub(crate) fn top_layer(&self) -> Option<crate::comp_backdrop::TopLayer> {
         self.host_backdrop.as_ref()?.add_top_layer().ok()
+    }
+
+    /// Binds a DXGI composition `swap_chain` into a compositor visual **below** the window's drawn
+    /// UI overlay (clipped to the window's squircle), for zero-copy GPU video behind Mako controls.
+    /// Returns `None` if the window has no compositor backdrop.
+    pub(crate) fn add_swapchain_layer(
+        &self,
+        swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    ) -> Option<crate::comp_backdrop::SwapChainLayer> {
+        self.host_backdrop
+            .as_ref()?
+            .add_swapchain_below_overlay(swap_chain)
+            .ok()
     }
 
     /// Gives this window the keyboard back from a child that holds it (a web page).

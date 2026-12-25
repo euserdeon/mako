@@ -700,6 +700,9 @@ catalog! {
         defaults_activity_shortcut_hint,
         defaults_activity_system,
         defaults_activity_system_hint,
+        defaults_media_section,
+        defaults_media_system,
+        defaults_media_system_hint,
         defaults_shell_section,
         defaults_emoji_section,
         defaults_emoji_key,
@@ -2243,6 +2246,66 @@ catalog! {
 }
 
 catalog! {
+    /// What Mako Media says.
+    pub struct MediaStrings {
+        app_title,
+        open_file,
+        open_subtitle,
+        empty_title,
+        empty_hint,
+        play,
+        pause,
+        stop,
+        previous,
+        next,
+        mute,
+        unmute,
+        fullscreen,
+        exit_fullscreen,
+        step_frame_forward,
+        step_frame_backward,
+        menu_audio_track,
+        menu_subtitle_track,
+        menu_subtitles_off,
+        menu_load_subtitle,
+        menu_speed,
+        speed_normal,
+        menu_aspect_ratio,
+        aspect_auto,
+        aspect_fill,
+        aspect_stretch,
+        aspect_16_9,
+        aspect_4_3,
+        aspect_21_9,
+        menu_repeat,
+        repeat_off,
+        repeat_all,
+        repeat_one,
+        menu_shuffle,
+        menu_av_offset,
+        menu_subtitle_delay,
+        offset_reset,
+        offset_ms_value,
+        menu_hardware_decode,
+        menu_chapters,
+        menu_playlist,
+        status_loading,
+        status_buffering,
+        status_ended,
+        status_software_fallback,
+        error_not_found,
+        error_unsupported_format,
+        error_open_failed,
+        error_decode_failed,
+        error_audio_unavailable,
+        track_numbered,
+        chapter_numbered,
+        filter_media_files,
+        filter_subtitle_files,
+    }
+}
+
+catalog! {
     /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
     pub struct UiStrings (lang) {
         // Top-level horizontal menus
@@ -2821,6 +2884,22 @@ pub const fn sonari_strings_in(lang: Language) -> &'static SonariStrings {
     }
 }
 
+/// Mako Media's texts in the language this process speaks.
+pub fn media_strings() -> &'static MediaStrings {
+    media_strings_in(active_language())
+}
+
+pub const fn media_strings_in(lang: Language) -> &'static MediaStrings {
+    match lang {
+        Language::PtBr => &pt_br::MEDIA,
+        Language::EnUs => &en_us::MEDIA,
+        Language::EsEs => &es_es::MEDIA,
+        Language::FrFr => &fr_fr::MEDIA,
+        Language::DeDe => &de_de::MEDIA,
+        Language::ItIt => &it_it::MEDIA,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2905,6 +2984,7 @@ mod tests {
             all.extend(notes_strings_in(lang).entries());
             all.extend(space_strings(lang).entries());
             all.extend(sonari_strings_in(lang).entries());
+            all.extend(media_strings_in(lang).entries());
             all.extend(ui_strings(lang).entries());
             all.extend(crate::calendar::calendar_strings(lang).entries());
             all

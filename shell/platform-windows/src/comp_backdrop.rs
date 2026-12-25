@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISurface2};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISurface2, IDXGISwapChain1};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
@@ -647,6 +647,39 @@ impl HostBackdrop {
         Ok(visual)
     }
 
+    /// Binds a DXGI flip-model `swap_chain` into a compositor visual inserted **below** the
+    /// window's drawn UI overlay (and above its glass backdrop), clipped to the window's squircle.
+    ///
+    /// Used by hardware-accelerated video playback so zero-copy GPU frames render natively behind
+    /// Mako's chrome, controls, and Liquid Glass overlays. Drop the returned [`SwapChainLayer`]
+    /// before destroying the window.
+    pub(crate) fn add_swapchain_below_overlay(
+        &self,
+        swap_chain: &IDXGISwapChain1,
+    ) -> Result<SwapChainLayer> {
+        let interop = self.compositor.cast::<ICompositorInterop>()?;
+        // SAFETY: `swap_chain` is a live DXGI swapchain created for composition on a compatible
+        // D3D11/DXGI device; the compositor retains a COM reference to the wrapped surface.
+        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swap_chain) }?;
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+        let visual = self.compositor.CreateSpriteVisual()?;
+        visual.SetBrush(&brush)?;
+        visual.SetSize(Vector2::new(
+            self.size.Width as f32,
+            self.size.Height as f32,
+        ))?;
+        self.root
+            .Children()?
+            .InsertBelow(&visual, &self.overlay_visual)?;
+        Ok(SwapChainLayer {
+            root: self.root.clone(),
+            visual,
+            _brush: brush,
+        })
+    }
+
     pub(crate) fn set_opacity(&self, opacity: f32) -> Result<()> {
         self.root.SetOpacity(opacity.clamp(0.0, 1.0))
     }
@@ -835,6 +868,38 @@ fn surface_size(rect: ScreenRect) -> SizeInt32 {
     SizeInt32 {
         Width: rect.width.max(1),
         Height: rect.height.max(1),
+    }
+}
+
+/// A DXGI swapchain visual hosted below the window's UI overlay (`HostBackdrop::add_swapchain_below_overlay`).
+///
+/// Removes itself from the compositor visual tree on drop. Drop before the window.
+pub(crate) struct SwapChainLayer {
+    root: ContainerVisual,
+    visual: SpriteVisual,
+    _brush: CompositionSurfaceBrush,
+}
+
+impl SwapChainLayer {
+    /// Positions and sizes the swapchain visual in physical client pixels.
+    pub(crate) fn set_bounds(&self, x: f32, y: f32, width: f32, height: f32) -> Result<()> {
+        self.visual
+            .SetOffset(windows_numerics::Vector3::new(x, y, 0.0))?;
+        self.visual
+            .SetSize(Vector2::new(width.max(1.0), height.max(1.0)))
+    }
+
+    /// Shows or hides the swapchain visual without tearing down its surface.
+    pub(crate) fn set_visible(&self, visible: bool) -> Result<()> {
+        self.visual.SetIsVisible(visible)
+    }
+}
+
+impl Drop for SwapChainLayer {
+    fn drop(&mut self) {
+        if let Ok(children) = self.root.Children() {
+            let _ = children.Remove(&self.visual);
+        }
     }
 }
 

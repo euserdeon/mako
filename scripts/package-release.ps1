@@ -15,6 +15,7 @@
 param(
     [string]$Version = "",
     [string]$OutputDir = "dist",
+    [string]$FfmpegDir = "",
     [switch]$StaticCrt,
     [switch]$SkipBuild
 )
@@ -44,6 +45,7 @@ try {
         "activity-bin",
         "space-bin",
         "notes-bin",
+        "media-bin",
         "desktop-bin",
         "ctl-bin",
         "shell-recovery"
@@ -56,6 +58,7 @@ try {
         "mako-activity.exe",
         "mako-space.exe",
         "mako-notes.exe",
+        "mako-media.exe",
         "mako-desktop.exe",
         "mako-ctl.exe",
         "shell-recovery.exe"
@@ -111,6 +114,23 @@ try {
         Copy-Item $src (Join-Path $stageDir $bin) -Force
     }
 
+    # Optionally stage FFmpeg 8.x / libass shared runtime DLLs next to mako-media.exe when supplied.
+    $mediaRuntimeSource = if (-not [string]::IsNullOrWhiteSpace($FfmpegDir)) {
+        $FfmpegDir
+    } else {
+        $env:MAKO_FFMPEG_DIR
+    }
+    $stagedDlls = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($mediaRuntimeSource) -and (Test-Path $mediaRuntimeSource)) {
+        foreach ($dll in @("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "libass-9.dll", "ass.dll")) {
+            $dllSrc = Join-Path $mediaRuntimeSource $dll
+            if (Test-Path $dllSrc) {
+                Copy-Item $dllSrc (Join-Path $stageDir $dll) -Force
+                $stagedDlls.Add($dll)
+            }
+        }
+    }
+
     foreach ($doc in @("README.md", "CHANGELOG.md", "LICENSE")) {
         $src = Join-Path $RepoRoot $doc
         if (Test-Path $src) {
@@ -121,11 +141,15 @@ try {
     # The icons inside the executables come under a licence that goes with them.
     Copy-Item (Join-Path $RepoRoot "crates/mako-ui/assets/cupertino/LICENSE") (Join-Path $stageDir "LICENSE-CupertinoIcons.txt") -Force
 
-    # Write SHA-256 checksums for every executable in the staged bundle.
+    # Write SHA-256 checksums for every executable (and any bundled runtime DLL) in the staged bundle.
     $sumLines = New-Object System.Collections.Generic.List[string]
     foreach ($bin in $binaries) {
         $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $stageDir $bin)).Hash.ToLowerInvariant()
         $sumLines.Add("$hash  $bin")
+    }
+    foreach ($dll in $stagedDlls) {
+        $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $stageDir $dll)).Hash.ToLowerInvariant()
+        $sumLines.Add("$hash  $dll")
     }
     $sumsPath = Join-Path $stageDir "SHA256SUMS.txt"
     [System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))

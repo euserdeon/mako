@@ -39,6 +39,46 @@ const TASKMGR_IFEO_SUBKEY: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe");
 const DEBUGGER_VALUE: PCWSTR = w!("Debugger");
 
+/// Per-user ProgID registered for Mako Media under `HKCU\Software\Classes`.
+pub const MEDIA_PROG_ID: &str = "MakoMedia.File";
+const MEDIA_REGISTERED_APP_NAME: &str = "MakoMedia";
+const MEDIA_CAPABILITIES_SUBKEY_STR: &str = r"Software\Mako\MakoMedia\Capabilities";
+
+const MEDIA_PROGID_ROOT_SUBKEY: PCWSTR = w!(r"Software\Classes\MakoMedia.File");
+const MEDIA_PROGID_ICON_SUBKEY: PCWSTR = w!(r"Software\Classes\MakoMedia.File\DefaultIcon");
+const MEDIA_PROGID_SHELL_SUBKEY: PCWSTR = w!(r"Software\Classes\MakoMedia.File\shell");
+const MEDIA_PROGID_OPEN_SUBKEY: PCWSTR = w!(r"Software\Classes\MakoMedia.File\shell\open");
+const MEDIA_PROGID_OPEN_CMD_SUBKEY: PCWSTR =
+    w!(r"Software\Classes\MakoMedia.File\shell\open\command");
+const MEDIA_PROGID_ENQUEUE_SUBKEY: PCWSTR = w!(r"Software\Classes\MakoMedia.File\shell\enqueue");
+const MEDIA_PROGID_ENQUEUE_CMD_SUBKEY: PCWSTR =
+    w!(r"Software\Classes\MakoMedia.File\shell\enqueue\command");
+
+const MEDIA_APP_ROOT_SUBKEY: PCWSTR = w!(r"Software\Classes\Applications\mako-media.exe");
+const MEDIA_APP_SUPPORTED_TYPES_SUBKEY: PCWSTR =
+    w!(r"Software\Classes\Applications\mako-media.exe\SupportedTypes");
+const MEDIA_APP_SHELL_SUBKEY: PCWSTR = w!(r"Software\Classes\Applications\mako-media.exe\shell");
+const MEDIA_APP_OPEN_SUBKEY: PCWSTR =
+    w!(r"Software\Classes\Applications\mako-media.exe\shell\open");
+const MEDIA_APP_OPEN_CMD_SUBKEY: PCWSTR =
+    w!(r"Software\Classes\Applications\mako-media.exe\shell\open\command");
+
+const MEDIA_VENDOR_ROOT_SUBKEY: PCWSTR = w!(r"Software\Mako");
+const MEDIA_APP_CAP_PARENT_SUBKEY: PCWSTR = w!(r"Software\Mako\MakoMedia");
+const MEDIA_CAPABILITIES_SUBKEY: PCWSTR = w!(r"Software\Mako\MakoMedia\Capabilities");
+const MEDIA_FILE_ASSOCS_SUBKEY: PCWSTR =
+    w!(r"Software\Mako\MakoMedia\Capabilities\FileAssociations");
+const REGISTERED_APPLICATIONS_SUBKEY: PCWSTR = w!(r"Software\RegisteredApplications");
+
+/// Common video and audio extensions advertised by Mako Media in Windows' per-user
+/// `RegisteredApplications` / `Open With` capabilities.
+pub const MEDIA_ASSOCIATED_EXTENSIONS: &[&str] = &[
+    // Video
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg",
+    ".mpeg", ".ogv", ".3gp", // Audio
+    ".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".aiff", ".alac",
+];
+
 const APPLY_TASKMGR_FLAG: &str = "--apply-taskmgr-default";
 const BACKUP_PATH_FLAG: &str = "--backup-path";
 const ELEVATED_HELPER_TIMEOUT_MS: u32 = 15_000;
@@ -203,6 +243,11 @@ pub fn activity_exe_path() -> Option<PathBuf> {
     sibling_mako_exe("mako-activity.exe")
 }
 
+/// Resolves `mako-media.exe` sitting next to the current Mako executable.
+pub fn media_exe_path() -> Option<PathBuf> {
+    sibling_mako_exe("mako-media.exe")
+}
+
 /// Formats the `HKCU\Software\Classes\Folder\shell\open\command` value for `mako-finder.exe`.
 pub fn folder_command_for_exe(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
@@ -224,6 +269,31 @@ pub fn taskmgr_debugger_for_exe(exe: &Path) -> String {
 /// Returns whether an IFEO `Debugger` string invokes `mako-activity.exe`.
 pub fn command_targets_mako_activity(command: &str) -> bool {
     command_targets_exe(command, "mako-activity.exe")
+}
+
+/// Formats the shell `open` command for `mako-media.exe`.
+pub fn media_open_command_for_exe(exe: &Path) -> String {
+    format!("\"{}\" \"%1\"", exe.display())
+}
+
+/// Formats the shell `enqueue` command for `mako-media.exe`.
+pub fn media_enqueue_command_for_exe(exe: &Path) -> String {
+    format!("\"{}\" --enqueue \"%1\"", exe.display())
+}
+
+/// Returns whether a shell open command string invokes `mako-media.exe`.
+pub fn command_targets_mako_media(command: &str) -> bool {
+    command_targets_exe(command, "mako-media.exe")
+}
+
+/// Pure predicate deciding whether Mako Media's per-user Windows registration is active.
+pub(crate) fn is_media_registration_active(
+    open_command: Option<&str>,
+    registered_capabilities: Option<&str>,
+) -> bool {
+    open_command.is_some_and(command_targets_mako_media)
+        && registered_capabilities
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case(MEDIA_CAPABILITIES_SUBKEY_STR))
 }
 
 fn command_targets_exe(command: &str, expected_file_name: &str) -> bool {
@@ -631,11 +701,198 @@ pub fn set_activity_default_task_manager(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// Restores all OS-level default-app overrides owned by Mako (per-user folder handler, and
-/// `taskmgr.exe` IFEO only if it is currently active so standard users see no unnecessary UAC).
+fn create_hkcu_key(subkey: PCWSTR) -> Result<OwnedRegKey, String> {
+    let mut raw = HKEY::default();
+    // SAFETY: Creates or opens a non-volatile per-user `HKCU` registry key with write rights.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &raw mut raw,
+            None,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("RegCreateKeyExW failed: {e}"))?;
+    Ok(OwnedRegKey(raw))
+}
+
+fn read_hkcu_media_state() -> (Option<String>, Option<String>) {
+    let open_cmd = {
+        let mut raw = HKEY::default();
+        // SAFETY: Read-only open of Mako Media's per-user ProgID command key.
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                MEDIA_PROGID_OPEN_CMD_SUBKEY,
+                None,
+                KEY_QUERY_VALUE,
+                &raw mut raw,
+            )
+        };
+        if opened.is_ok() {
+            let key = OwnedRegKey(raw);
+            read_reg_sz(key.0, PCWSTR::null())
+        } else {
+            None
+        }
+    };
+    let registered_cap = {
+        let mut raw = HKEY::default();
+        // SAFETY: Read-only open of `HKCU\Software\RegisteredApplications`.
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                REGISTERED_APPLICATIONS_SUBKEY,
+                None,
+                KEY_QUERY_VALUE,
+                &raw mut raw,
+            )
+        };
+        if opened.is_ok() {
+            let key = OwnedRegKey(raw);
+            let name_w = to_wide_null(MEDIA_REGISTERED_APP_NAME);
+            read_reg_sz(key.0, PCWSTR(name_w.as_ptr()))
+        } else {
+            None
+        }
+    };
+    (open_cmd, registered_cap)
+}
+
+/// Returns whether Mako Media is currently registered in `HKCU` for Windows *Open With* and
+/// *Settings → Default Apps*.
+pub fn is_media_registered_default_app() -> bool {
+    let (open_cmd, registered_cap) = read_hkcu_media_state();
+    is_media_registration_active(open_cmd.as_deref(), registered_cap.as_deref())
+}
+
+/// Registers (`enabled = true`) or removes (`enabled = false`) Mako Media's per-user Windows
+/// file-association capabilities under `HKCU\Software\Classes` and
+/// `HKCU\Software\RegisteredApplications`.
+///
+/// Requires no administrator privileges and never alters Windows' `UserChoice` hashes: users can
+/// pick Mako Media from *Open With* or *Windows Settings → Apps → Default Apps*.
+pub fn set_media_registered_default_app(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let Some(media_exe) = media_exe_path() else {
+            return Err("mako-media.exe was not found next to Mako".to_string());
+        };
+        let open_cmd = media_open_command_for_exe(&media_exe);
+        let enqueue_cmd = media_enqueue_command_for_exe(&media_exe);
+        let default_icon = format!("{},0", media_exe.display());
+
+        // 1. ProgID: `HKCU\Software\Classes\MakoMedia.File`
+        let prog_root = create_hkcu_key(MEDIA_PROGID_ROOT_SUBKEY)?;
+        write_reg_sz(prog_root.0, PCWSTR::null(), "Mako Media File")?;
+        let prog_icon = create_hkcu_key(MEDIA_PROGID_ICON_SUBKEY)?;
+        write_reg_sz(prog_icon.0, PCWSTR::null(), &default_icon)?;
+        let prog_open_cmd = create_hkcu_key(MEDIA_PROGID_OPEN_CMD_SUBKEY)?;
+        write_reg_sz(prog_open_cmd.0, PCWSTR::null(), &open_cmd)?;
+        let prog_enqueue = create_hkcu_key(MEDIA_PROGID_ENQUEUE_SUBKEY)?;
+        write_reg_sz(prog_enqueue.0, PCWSTR::null(), "Add to Mako Media Queue")?;
+        let prog_enqueue_cmd = create_hkcu_key(MEDIA_PROGID_ENQUEUE_CMD_SUBKEY)?;
+        write_reg_sz(prog_enqueue_cmd.0, PCWSTR::null(), &enqueue_cmd)?;
+
+        // 2. Application entry for "Open With": `HKCU\Software\Classes\Applications\mako-media.exe`
+        let app_root = create_hkcu_key(MEDIA_APP_ROOT_SUBKEY)?;
+        write_reg_sz(app_root.0, w!("FriendlyAppName"), "Mako Media")?;
+        let app_open_cmd = create_hkcu_key(MEDIA_APP_OPEN_CMD_SUBKEY)?;
+        write_reg_sz(app_open_cmd.0, PCWSTR::null(), &open_cmd)?;
+        let supported_types = create_hkcu_key(MEDIA_APP_SUPPORTED_TYPES_SUBKEY)?;
+        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
+            let ext_w = to_wide_null(ext);
+            write_reg_sz(supported_types.0, PCWSTR(ext_w.as_ptr()), "")?;
+        }
+
+        // 3. Capabilities + `RegisteredApplications` for Windows Settings -> Default Apps
+        let caps = create_hkcu_key(MEDIA_CAPABILITIES_SUBKEY)?;
+        write_reg_sz(caps.0, w!("ApplicationName"), "Mako Media")?;
+        write_reg_sz(
+            caps.0,
+            w!("ApplicationDescription"),
+            "Mako native video and audio player",
+        )?;
+        let file_assocs = create_hkcu_key(MEDIA_FILE_ASSOCS_SUBKEY)?;
+        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
+            let ext_w = to_wide_null(ext);
+            write_reg_sz(file_assocs.0, PCWSTR(ext_w.as_ptr()), MEDIA_PROG_ID)?;
+        }
+
+        let reg_apps = create_hkcu_key(REGISTERED_APPLICATIONS_SUBKEY)?;
+        let app_name_w = to_wide_null(MEDIA_REGISTERED_APP_NAME);
+        write_reg_sz(
+            reg_apps.0,
+            PCWSTR(app_name_w.as_ptr()),
+            MEDIA_CAPABILITIES_SUBKEY_STR,
+        )?;
+        notify_shell_associations_changed();
+        return Ok(());
+    }
+
+    // Disabling: remove our `RegisteredApplications` entry and leaf-up prune only Mako's keys.
+    let mut reg_raw = HKEY::default();
+    // SAFETY: Opens `HKCU\Software\RegisteredApplications` to remove our own value.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            REGISTERED_APPLICATIONS_SUBKEY,
+            None,
+            KEY_SET_VALUE,
+            &raw mut reg_raw,
+        )
+    }
+    .is_ok()
+    {
+        let reg_key = OwnedRegKey(reg_raw);
+        let app_name_w = to_wide_null(MEDIA_REGISTERED_APP_NAME);
+        // SAFETY: Deletes only the `MakoMedia` value created by Mako.
+        let _ = unsafe { RegDeleteValueW(reg_key.0, PCWSTR(app_name_w.as_ptr())) };
+    }
+
+    for subkey in [
+        MEDIA_FILE_ASSOCS_SUBKEY,
+        MEDIA_CAPABILITIES_SUBKEY,
+        MEDIA_APP_CAP_PARENT_SUBKEY,
+        MEDIA_VENDOR_ROOT_SUBKEY,
+        MEDIA_APP_OPEN_CMD_SUBKEY,
+        MEDIA_APP_OPEN_SUBKEY,
+        MEDIA_APP_SHELL_SUBKEY,
+        MEDIA_APP_SUPPORTED_TYPES_SUBKEY,
+        MEDIA_APP_ROOT_SUBKEY,
+        MEDIA_PROGID_ENQUEUE_CMD_SUBKEY,
+        MEDIA_PROGID_ENQUEUE_SUBKEY,
+        MEDIA_PROGID_OPEN_CMD_SUBKEY,
+        MEDIA_PROGID_OPEN_SUBKEY,
+        MEDIA_PROGID_SHELL_SUBKEY,
+        MEDIA_PROGID_ICON_SUBKEY,
+        MEDIA_PROGID_ROOT_SUBKEY,
+    ] {
+        // SAFETY: Deletes only Mako-owned per-user subkeys; `RegDeleteKeyW` fails harmlessly if
+        // missing or non-empty (e.g. `Software\Mako` if other subkeys exist).
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey) };
+    }
+    notify_shell_associations_changed();
+    Ok(())
+}
+
+/// Restores all OS-level default-app overrides owned by Mako (per-user folder handler, Mako Media
+/// per-user registration, and `taskmgr.exe` IFEO only if it is currently active so standard users
+/// see no unnecessary UAC).
 pub fn restore_all_windows_default_apps() -> Result<(), String> {
     let mut first_err: Option<String> = None;
     if let Err(err) = set_finder_default_folder_handler(false) {
+        first_err = Some(err);
+    }
+    if is_media_registered_default_app()
+        && let Err(err) = set_media_registered_default_app(false)
+        && first_err.is_none()
+    {
         first_err = Some(err);
     }
     if is_activity_default_task_manager()
@@ -814,5 +1071,44 @@ mod tests {
             taskmgr_previous_debugger: None,
         };
         assert_eq!(DefaultAppsBackup::decode(&no_prior.encode()), no_prior);
+    }
+
+    #[test]
+    fn media_registration_commands_predicates_and_extensions_are_valid() {
+        let exe = Path::new(r"C:\Program Files\Mako\mako-media.exe");
+        let open = media_open_command_for_exe(exe);
+        assert_eq!(open, r#""C:\Program Files\Mako\mako-media.exe" "%1""#);
+        assert!(command_targets_mako_media(&open));
+        assert!(command_targets_mako_media(r"X:\mako\mako-media.exe"));
+        assert!(!command_targets_mako_media(r#""C:\Program Files\VideoLAN\VLC\vlc.exe" "%1""#));
+
+        let enqueue = media_enqueue_command_for_exe(exe);
+        assert_eq!(
+            enqueue,
+            r#""C:\Program Files\Mako\mako-media.exe" --enqueue "%1""#
+        );
+        assert!(command_targets_mako_media(&enqueue));
+
+        assert!(is_media_registration_active(
+            Some(&open),
+            Some(MEDIA_CAPABILITIES_SUBKEY_STR)
+        ));
+        assert!(!is_media_registration_active(Some(&open), None));
+        assert!(!is_media_registration_active(
+            None,
+            Some(MEDIA_CAPABILITIES_SUBKEY_STR)
+        ));
+
+        // All advertised extensions are unique, lowercase, and start with `.`.
+        let mut seen = std::collections::HashSet::new();
+        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
+            assert!(ext.starts_with('.'), "extension `{ext}` must start with '.'");
+            assert_eq!(ext, ext.to_ascii_lowercase(), "extension `{ext}` must be lowercase");
+            assert!(seen.insert(ext), "duplicate extension `{ext}`");
+        }
+        assert!(seen.contains(".mp4"));
+        assert!(seen.contains(".mkv"));
+        assert!(seen.contains(".mp3"));
+        assert!(seen.contains(".flac"));
     }
 }

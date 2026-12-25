@@ -319,6 +319,49 @@ pub enum DesktopMessage {
     Quit,
 }
 
+/// Messages sent to Mako Media (`\\.\pipe\mako-media-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
+pub enum MediaMessage {
+    /// Bring the existing Mako Media window forward (single instance).
+    Focus,
+    /// Open one or more local media files, either replacing the queue or appending to it.
+    OpenFiles {
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        enqueue: bool,
+    },
+    /// Toggle play/pause on the running player.
+    TogglePlayPause,
+    /// The shell's appearance changed (theme, accent, glass, language, reduce motion).
+    AppearanceChanged { appearance: Appearance },
+    /// The language chosen in Settings changed.
+    LanguageChanged { language: Language },
+    /// Close the media player cleanly.
+    Quit,
+}
+
+impl MediaMessage {
+    /// Decodes and validates one `MediaMessage`, rejecting non-file/device/pipe paths.
+    pub fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        let message: Self = decode_message(line)?;
+        match &message {
+            Self::OpenFiles { paths, .. }
+                if paths.is_empty()
+                    || !paths.iter().all(|path| {
+                        path.to_str()
+                            .is_some_and(|s| !s.trim().is_empty() && may_be_a_file(s))
+                    }) =>
+            {
+                Err(Refusal::Malformed)
+            }
+            _ => Ok(message),
+        }
+    }
+}
+
 fn sanitize_username(username: &str) -> String {
     let sanitized: String = username
         .chars()
@@ -385,6 +428,12 @@ pub fn desktop_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-desktop-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-media-<user>`.
+pub fn media_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-media-{suffix}")
+}
+
 fn current_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -429,6 +478,11 @@ pub fn default_activity_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-desktop-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_desktop_pipe_name() -> String {
     desktop_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-media-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_media_pipe_name() -> String {
+    media_pipe_name_for_user(&current_user())
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -523,6 +577,11 @@ pub fn send_desktop_message(pipe_path: &str, msg: &DesktopMessage) -> Result<(),
 
 /// Sends a single `SpaceMessage` to a listening Mako Space named pipe.
 pub fn send_space_message(pipe_path: &str, msg: &SpaceMessage) -> Result<(), IpcError> {
+    say(pipe_path, msg).map(|_| ())
+}
+
+/// Sends a single `MediaMessage` to a listening Mako Media named pipe.
+pub fn send_media_message(pipe_path: &str, msg: &MediaMessage) -> Result<(), IpcError> {
     say(pipe_path, msg).map(|_| ())
 }
 
@@ -908,7 +967,65 @@ mod tests {
             dock_pipe_name_for_user("Daniel Silva"),
             r"\\.\pipe\mako-dock-daniel_silva"
         );
+        assert_eq!(
+            media_pipe_name_for_user("Daniel Silva"),
+            r"\\.\pipe\mako-media-daniel_silva"
+        );
         assert_eq!(pipe_name_for_user(""), r"\\.\pipe\mako-finder-default");
         assert_eq!(dock_pipe_name_for_user(""), r"\\.\pipe\mako-dock-default");
+        assert_eq!(media_pipe_name_for_user(""), r"\\.\pipe\mako-media-default");
+    }
+
+    #[test]
+    fn media_messages_round_trip_and_validate_paths() {
+        for msg in [
+            MediaMessage::Focus,
+            MediaMessage::OpenFiles {
+                paths: vec![
+                    PathBuf::from(r"C:\Videos\film.mkv"),
+                    PathBuf::from(r"\\nas\media\episode.mp4"),
+                ],
+                enqueue: true,
+            },
+            MediaMessage::TogglePlayPause,
+            MediaMessage::AppearanceChanged {
+                appearance: Appearance::default(),
+            },
+            MediaMessage::LanguageChanged {
+                language: Language::PtBr,
+            },
+            MediaMessage::Quit,
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(MediaMessage::decode(line.as_bytes()).unwrap(), msg);
+        }
+
+        // Reject empty file list, blank paths, relative traversal, and device/pipe paths.
+        let empty = encode_line(&MediaMessage::OpenFiles {
+            paths: Vec::new(),
+            enqueue: false,
+        })
+        .unwrap();
+        assert!(MediaMessage::decode(empty.as_bytes()).is_err());
+
+        for bad in [
+            "",
+            "   ",
+            r"..\secret.mkv",
+            r"relative.mp4",
+            r"\\.\pipe\mako-dock",
+            r"\\nas\pipe\stream.mkv",
+            r"\\?\GLOBALROOT\Device\NamedPipe\x.mp4",
+        ] {
+            let line = encode_line(&MediaMessage::OpenFiles {
+                paths: vec![PathBuf::from(bad)],
+                enqueue: false,
+            })
+            .unwrap();
+            assert!(
+                MediaMessage::decode(line.as_bytes()).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

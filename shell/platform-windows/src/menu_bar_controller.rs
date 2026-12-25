@@ -16,7 +16,7 @@ use shell_core::{
     should_show_in_dock, ui_strings,
 };
 use shell_core::i18n::settings_strings;
-use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage};
+use shell_ipc::{ActivityMessage, CalendarMessage, DockMessage, MediaMessage};
 use shell_core::app_menus::{
     AppCommand, AppMenuRow, AppMenus, BarMenu, KeyCombo, MAX_OWN_MENUS, bar_menus, own_named,
 };
@@ -58,7 +58,7 @@ use crate::system_status::{
 };
 use crate::tracker::{
     Front, app_to_return_to, grant_foreground_for_click, spawn_open_activity, spawn_open_calendar,
-    spawn_open_settings_page, spawn_tell_finder,
+    spawn_open_media, spawn_open_settings_page, spawn_tell_finder,
 };
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
@@ -1144,6 +1144,10 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
         SpotlightAction::OpenSettingsPage(page) => TopBarEffect::OpenSettingsPage(page),
         SpotlightAction::OpenActivityMonitor => {
             spawn_open_activity(ActivityMessage::Focus);
+            TopBarEffect::ActivatedExternal
+        }
+        SpotlightAction::OpenMediaPlayer => {
+            spawn_open_media(MediaMessage::Focus);
             TopBarEffect::ActivatedExternal
         }
         SpotlightAction::SetTheme(interface) => TopBarEffect::SetInterfaceTheme(interface),

@@ -69,6 +69,8 @@ pub(super) enum DefaultsControl {
     ActivityShortcut,
     /// Register Mako Activity Monitor as the Windows Task Manager IFEO debugger (`HKLM`).
     ActivitySystem,
+    /// Register Mako Media in `HKCU` for Windows Open With and Default Apps.
+    MediaSystem,
     /// Intercept `Win+.` to open Mako's emojis.
     EmojiKey,
     /// Download Google's emojis, give that up, or delete them.
@@ -98,6 +100,10 @@ impl DefaultsControl {
                 general.activity_system_default,
                 !general.activity_available && !general.activity_system_default,
             ),
+            Self::MediaSystem => (
+                general.media_system_default,
+                !general.media_available && !general.media_system_default,
+            ),
             Self::EmojiKey => (prefs.emoji_win_dot, false),
             Self::EmojiNoto => {
                 let here = general.emoji_pack == EmojiPack::Ready;
@@ -120,7 +126,11 @@ impl DefaultsControl {
             }
             Self::EmojiKey => prefs.emoji_win_dot = !prefs.emoji_win_dot,
             Self::EmojiNoto => prefs.emoji_noto = !prefs.emoji_noto,
-            Self::FinderSystem | Self::ActivitySystem | Self::EmojiPack | Self::RestoreWindows => return false,
+            Self::FinderSystem
+            | Self::ActivitySystem
+            | Self::MediaSystem
+            | Self::EmojiPack
+            | Self::RestoreWindows => return false,
         }
         true
     }
@@ -198,6 +208,15 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 6] {
                     t.defaults_activity_system_hint,
                 ),
             ],
+        },
+        Part {
+            title: t.defaults_media_section,
+            card: CardKind::DefaultsMedia,
+            rows: vec![sw(
+                Control::Defaults(DefaultsControl::MediaSystem),
+                t.defaults_media_system,
+                t.defaults_media_system_hint,
+            )],
         },
         Part {
             title: t.defaults_shell_section,
@@ -312,12 +331,18 @@ mod tests {
             DefaultsControl::ActivitySystem.toggle_state(&prefs, missing_bins),
             Some((false, true))
         );
+        assert_eq!(
+            DefaultsControl::MediaSystem.toggle_state(&prefs, missing_bins),
+            Some((false, true))
+        );
 
         let active_while_missing = GeneralState {
             finder_system_default: true,
             activity_system_default: true,
+            media_system_default: true,
             finder_available: false,
             activity_available: false,
+            media_available: false,
             ..GeneralState::default()
         };
         assert_eq!(
@@ -326,6 +351,10 @@ mod tests {
         );
         assert_eq!(
             DefaultsControl::ActivitySystem.toggle_state(&prefs, active_while_missing),
+            Some((true, false))
+        );
+        assert_eq!(
+            DefaultsControl::MediaSystem.toggle_state(&prefs, active_while_missing),
             Some((true, false))
         );
 

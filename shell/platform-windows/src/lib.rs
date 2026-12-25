@@ -19,6 +19,8 @@ pub mod app_window;
 #[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
+mod audio_device_watch;
+#[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
 mod sonari;
@@ -124,6 +126,8 @@ mod installed_apps;
 pub mod launcher;
 #[cfg(windows)]
 pub mod live_backdrop;
+#[cfg(windows)]
+pub mod media;
 #[cfg(windows)]
 pub mod menu_bar_controller;
 #[cfg(windows)]
@@ -240,8 +244,9 @@ pub use dcomp::DCompContext;
 #[cfg(windows)]
 pub use default_apps::{
     activity_exe_path, finder_exe_path, handle_default_apps_cli, is_activity_default_task_manager,
-    is_finder_default_folder_handler, open_folder_in_explorer, restore_all_windows_default_apps,
-    set_activity_default_task_manager, set_finder_default_folder_handler,
+    is_finder_default_folder_handler, is_media_registered_default_app, media_exe_path,
+    open_folder_in_explorer, restore_all_windows_default_apps, set_activity_default_task_manager,
+    set_finder_default_folder_handler, set_media_registered_default_app,
 };
 #[cfg(windows)]
 pub use desktop::{DesktopService, restore_explorer_icons, run_desktop_app};
@@ -302,6 +307,8 @@ pub use icons::{
 };
 #[cfg(windows)]
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
+#[cfg(windows)]
+pub use media::{default_media_prefs_path, run_media_app};
 #[cfg(windows)]
 pub use menu_bar_controller::{
     BarItemJob, TopBarEffect, TopBarModalJob, TopBarRefreshScope, TopBarSessionContext,
@@ -378,8 +385,8 @@ pub use tiling::{
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
     spawn_notify_activity, spawn_notify_calendar, spawn_notify_finder,
-    spawn_notify_finder_language, spawn_notify_notes, spawn_notify_settings, spawn_open_activity,
-    spawn_open_calendar, spawn_tell_settings,
+    spawn_notify_finder_language, spawn_notify_media, spawn_notify_notes, spawn_notify_settings,
+    spawn_open_activity, spawn_open_calendar, spawn_open_media, spawn_tell_settings,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
     spawn_show_in_finder_or_explorer,
 };

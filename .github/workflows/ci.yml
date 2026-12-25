@@ -103,6 +103,8 @@ jobs:
             "shell/desktop-ui/src/lib.rs"
             "shell/space-core/src/lib.rs"
             "shell/notes-core/src/lib.rs"
+            "shell/media-core/src/lib.rs"
+            "shell/media-bin/src/main.rs"
             "shell/notes-bin/src/main.rs"
             "shell/space-bin/src/main.rs"
             "shell/sonari-bin/src/main.rs"
@@ -137,7 +139,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Windows binaries
-        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p notes-bin -p ctl-bin -p shell-recovery
+        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p notes-bin -p media-bin -p ctl-bin -p shell-recovery
 
       - name: Check tidal-glass feature matrix
         run: |
