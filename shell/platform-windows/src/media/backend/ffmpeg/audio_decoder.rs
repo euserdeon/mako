@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use media_core::{AudioFormat, MediaError, PlaybackSpeed};
+use media_core::{AudioFormat, MediaError, PlaybackSpeed, SeekGeneration};
 
 use super::ffi::{AVCodecParameters, AVRational, FfmpegApi};
 use super::wrappers::{
@@ -41,6 +41,8 @@ pub(crate) struct AudioDecoder {
     swr_buf: Vec<f32>,
     dsp_buf: Vec<f32>,
     last_pts_us: i64,
+    seek_preroll_target_us: Option<i64>,
+    preroll_skipped: usize,
 }
 
 // SAFETY: Owned exclusively by the session's audio decode worker thread.
@@ -70,6 +72,8 @@ impl AudioDecoder {
             swr_buf: Vec::new(),
             dsp_buf: Vec::new(),
             last_pts_us: 0,
+            seek_preroll_target_us: None,
+            preroll_skipped: 0,
         })
     }
 
@@ -81,12 +85,15 @@ impl AudioDecoder {
         self.dsp.set_drift_ratio(relative_ratio);
     }
 
-    /// Flushes codec buffers and DSP history after a seek.
-    pub(crate) fn flush(&mut self) {
+    /// Flushes codec buffers and DSP history after a seek, optionally discarding decoded pre-roll
+    /// audio frames strictly preceding `seek_target_us`.
+    pub(crate) fn flush(&mut self, seek_target_us: Option<i64>) {
         self.codec.flush();
         self.dsp.reset();
         self.swr_buf.clear();
         self.dsp_buf.clear();
+        self.seek_preroll_target_us = seek_target_us;
+        self.preroll_skipped = 0;
     }
 
     /// Decodes one compressed packet (or `None` on EOF to drain decoder + DSP tail) and pushes
@@ -97,6 +104,7 @@ impl AudioDecoder {
         &mut self,
         packet: Option<&AvPacket>,
         producer: &mut AudioRingProducer,
+        generation: SeekGeneration,
         should_abort: impl Fn() -> bool,
     ) -> Result<bool, MediaError> {
         let _ = self.codec.send_packet(packet)?;
@@ -108,7 +116,7 @@ impl AudioDecoder {
             let mut frame = AvFrame::new(Arc::clone(&self.api))?;
             match self.codec.receive_frame(&mut frame)? {
                 ReceiveStatus::FrameReady => {
-                    self.process_decoded_frame(&frame, producer, &should_abort)?;
+                    self.process_decoded_frame(&frame, producer, generation, &should_abort)?;
                 }
                 ReceiveStatus::NeedMoreInput => return Ok(false),
                 ReceiveStatus::EndOfStream => {
@@ -120,6 +128,8 @@ impl AudioDecoder {
                             &self.dsp_buf,
                             self.output_format.channels as usize,
                             self.last_pts_us,
+                            self.dsp.speed(),
+                            generation,
                             &should_abort,
                         );
                     }
@@ -133,6 +143,7 @@ impl AudioDecoder {
         &mut self,
         frame: &AvFrame,
         producer: &mut AudioRingProducer,
+        generation: SeekGeneration,
         should_abort: &impl Fn() -> bool,
     ) -> Result<(), MediaError> {
         let nb_samples = frame.nb_samples();
@@ -168,8 +179,17 @@ impl AudioDecoder {
         let start_pts_us = rescale_to_us(frame.best_effort_timestamp(), self.time_base)
             .unwrap_or(self.last_pts_us);
         let frame_dur_us = ((nb_samples as u64 * 1_000_000) / u64::from(in_rate)) as i64;
-        let end_pts_us = start_pts_us.saturating_add(frame_dur_us);
-        self.last_pts_us = end_pts_us;
+        let raw_end_pts_us = start_pts_us.saturating_add(frame_dur_us);
+        self.last_pts_us = raw_end_pts_us;
+
+        if let Some(target_us) = self.seek_preroll_target_us {
+            if raw_end_pts_us <= target_us && self.preroll_skipped < 512 {
+                self.preroll_skipped += 1;
+                return Ok(());
+            }
+            self.seek_preroll_target_us = None;
+            self.preroll_skipped = 0;
+        }
 
         self.swr_buf.clear();
         if let Some((_, swr)) = self.swr.as_mut() {
@@ -182,11 +202,16 @@ impl AudioDecoder {
         self.dsp_buf.clear();
         self.dsp.process(&self.swr_buf, &mut self.dsp_buf)?;
         if !self.dsp_buf.is_empty() {
+            let end_pts_us = raw_end_pts_us
+                .saturating_sub(self.dsp.buffered_input_duration_us())
+                .max(0);
             push_with_backpressure(
                 producer,
                 &self.dsp_buf,
                 usize::from(self.output_format.channels.max(1)),
                 end_pts_us,
+                self.dsp.speed(),
+                generation,
                 should_abort,
             );
         }
@@ -201,6 +226,8 @@ pub(crate) fn push_with_backpressure(
     interleaved: &[f32],
     channels: usize,
     end_pts_us: i64,
+    chunk_speed: PlaybackSpeed,
+    generation: SeekGeneration,
     should_abort: &impl Fn() -> bool,
 ) -> usize {
     if channels == 0 || interleaved.len() < channels {
@@ -213,7 +240,8 @@ pub(crate) fn push_with_backpressure(
             break;
         }
         let slice = &interleaved[offset_frames * channels..total_frames * channels];
-        let written = producer.push_interleaved(slice, end_pts_us);
+        let written =
+            producer.push_interleaved_for_generation(slice, end_pts_us, chunk_speed, generation);
         if written > 0 {
             offset_frames += written;
         } else {
@@ -255,17 +283,41 @@ mod tests {
             received
         });
 
-        let written = push_with_backpressure(&mut prod, &payload, 2, 50_000, &|| false);
+        let written = push_with_backpressure(
+            &mut prod,
+            &payload,
+            2,
+            50_000,
+            PlaybackSpeed::NORMAL,
+            SeekGeneration::INITIAL,
+            &|| false,
+        );
         assert_eq!(written, total_frames);
         assert_eq!(consumer.join().unwrap(), total_frames);
 
         // Edge cases: zero channels or undersized slice return 0 immediately.
         assert_eq!(
-            push_with_backpressure(&mut prod, &payload, 0, 0, &|| false),
+            push_with_backpressure(
+                &mut prod,
+                &payload,
+                0,
+                0,
+                PlaybackSpeed::NORMAL,
+                SeekGeneration::INITIAL,
+                &|| false
+            ),
             0
         );
         assert_eq!(
-            push_with_backpressure(&mut prod, &[0.1], 2, 0, &|| false),
+            push_with_backpressure(
+                &mut prod,
+                &[0.1],
+                2,
+                0,
+                PlaybackSpeed::NORMAL,
+                SeekGeneration::INITIAL,
+                &|| false
+            ),
             0
         );
 
@@ -277,9 +329,15 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
             abort_trigger.store(true, Ordering::Release);
         });
-        let partial = push_with_backpressure(&mut full_prod, &payload, 2, 50_000, &|| {
-            abort.load(Ordering::Acquire)
-        });
+        let partial = push_with_backpressure(
+            &mut full_prod,
+            &payload,
+            2,
+            50_000,
+            PlaybackSpeed::NORMAL,
+            SeekGeneration::INITIAL,
+            &|| abort.load(Ordering::Acquire),
+        );
         canceler.join().unwrap();
         assert!(partial < total_frames);
         assert_eq!(partial, full_prod.capacity_frames());

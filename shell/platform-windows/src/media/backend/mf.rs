@@ -1149,12 +1149,53 @@ fn extract_audio_f32_into(
     let _ = unsafe { buffer.Unlock() };
 }
 
+/// Maximum video frames skipped during Media Foundation seek pre-roll from keyframe to target.
+const MAX_SEEK_PREROLL_FRAMES: usize = 300;
+/// Maximum pre-target audio samples discarded after a Media Foundation seek.
+const MAX_AUDIO_PREROLL_SAMPLES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekPrerollDecision {
+    SkipAndHold,
+    DeliverTarget,
+}
+
+/// Classifies a decoded video frame during keyframe-to-target seek pre-roll.
+fn classify_seek_preroll(
+    frame_pts_us: i64,
+    target_us: i64,
+    skipped_frames: usize,
+) -> SeekPrerollDecision {
+    if frame_pts_us < target_us && skipped_frames < MAX_SEEK_PREROLL_FRAMES {
+        SeekPrerollDecision::SkipAndHold
+    } else {
+        SeekPrerollDecision::DeliverTarget
+    }
+}
+
+/// Computes the un-stretched input media duration (microseconds) of a decoded MF audio sample.
+///
+/// Always uses the original input sample duration (never the WSOLA-stretched output frame count)
+/// so playback speed changes from 0.25x..4.0x cannot bias `written_pts_us`.
+fn compute_audio_input_duration_us(
+    sample_duration_100ns: Option<i64>,
+    input_frames: usize,
+    input_sample_rate: u32,
+) -> i64 {
+    if let Some(d100) = sample_duration_100ns
+        && d100 > 0
+    {
+        return d100 / 10;
+    }
+    ((input_frames as u64).saturating_mul(1_000_000) / u64::from(input_sample_rate.max(1))) as i64
+}
+
 fn push_audio_with_backpressure(
     producer: &mut AudioRingProducer,
     samples: &[f32],
-    pts_us: i64,
+    end_pts_us: i64,
+    chunk_speed: PlaybackSpeed,
     channels: usize,
-    sample_rate: u32,
     control: &MfControl,
     generation: SeekGeneration,
 ) -> bool {
@@ -1163,15 +1204,14 @@ fn push_audio_with_backpressure(
     }
     let ch = channels.max(1);
     let total_frames = samples.len() / ch;
-    let total_dur_us = (total_frames as i64) * 1_000_000 / sample_rate.max(1) as i64;
-    let end_pts_us = pts_us.saturating_add(total_dur_us);
     let mut offset_frames = 0usize;
     while offset_frames < total_frames {
         if control.stop.load(Ordering::Acquire) || control.current_generation() != generation {
             return false;
         }
         let slice = &samples[offset_frames * ch..total_frames * ch];
-        let pushed_frames = producer.push_interleaved(slice, end_pts_us);
+        let pushed_frames =
+            producer.push_interleaved_for_generation(slice, end_pts_us, chunk_speed, generation);
         if pushed_frames > 0 {
             offset_frames += pushed_frames;
         } else {
@@ -1391,6 +1431,12 @@ fn run_mf_worker(
     let mut eos_emitted = false;
     let mut need_initial_video_frame = video_info.is_some();
     let mut last_video_pts_us: i64 = 0;
+    let mut seek_preroll_target_us: Option<i64> = None;
+    let mut preroll_skipped: usize = 0;
+    let mut last_preroll_frame: Option<DecodedVideoFrame> = None;
+    let mut pending_seek_gen: Option<SeekGeneration> = None;
+    let mut audio_preroll_target_us: Option<i64> = None;
+    let mut audio_preroll_skipped: usize = 0;
 
     let mut audio_output: Option<(AudioRingProducer, AudioFormat)> = None;
     let mut dsp: Option<AudioDspPipeline> = None;
@@ -1444,17 +1490,34 @@ fn run_mf_worker(
             audio_eos = audio_info.is_none();
             eos_emitted = false;
             need_initial_video_frame = video_info.is_some();
-            let _ = &mut last_video_pts_us;
             last_video_pts_us = clamped_us;
+            preroll_skipped = 0;
+            last_preroll_frame = None;
+            audio_preroll_skipped = 0;
 
             match seek_res {
                 Ok(()) => {
-                    control.push_event(BackendEvent::SeekCompleted {
-                        generation: seek_gen,
-                        position_us: clamped_us,
-                    });
+                    if video_info.is_some() {
+                        // `SetCurrentPosition` lands on the preceding keyframe; silently pre-roll
+                        // intermediate video frames before signaling `SeekCompleted` so the UI
+                        // never fast-forwards through pre-target frames.
+                        seek_preroll_target_us = Some(clamped_us);
+                        pending_seek_gen = Some(seek_gen);
+                        audio_preroll_target_us = Some(clamped_us);
+                    } else {
+                        seek_preroll_target_us = None;
+                        pending_seek_gen = None;
+                        audio_preroll_target_us = Some(clamped_us);
+                        control.push_event(BackendEvent::SeekCompleted {
+                            generation: seek_gen,
+                            position_us: clamped_us,
+                        });
+                    }
                 }
                 Err(e) => {
+                    seek_preroll_target_us = None;
+                    pending_seek_gen = None;
+                    audio_preroll_target_us = None;
                     control.push_event(BackendEvent::Error {
                         generation: seek_gen,
                         error: MediaError::SeekFailed {
@@ -1467,11 +1530,16 @@ fn run_mf_worker(
         }
 
         let is_playing = control.playing.load(Ordering::Acquire);
+        let prerolling_video = seek_preroll_target_us.is_some();
         let want_video = !video_eos
-            && (need_initial_video_frame
+            && (prerolling_video
+                || need_initial_video_frame
                 || step_forward
                 || (is_playing && control.video_queue_len() < MAX_BUFFERED_VIDEO_FRAMES));
+        // Hold audio decoding while video keyframe-to-target pre-roll is running so audio cannot
+        // race ahead and pull `MasterClock` past the target video frame.
         let want_audio = !audio_eos
+            && !prerolling_video
             && is_playing
             && audio_output
                 .as_ref()
@@ -1514,6 +1582,10 @@ fn run_mf_worker(
                 )
             };
             if let Err(e) = hr {
+                seek_preroll_target_us = None;
+                preroll_skipped = 0;
+                last_preroll_frame = None;
+                pending_seek_gen = None;
                 control.push_event(BackendEvent::Error {
                     generation: active_gen,
                     error: MediaError::DecodeFailed {
@@ -1532,9 +1604,29 @@ fn run_mf_worker(
                 if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
                     video_eos = true;
                 }
-                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || video_eos {
                     video_eos = true;
                     need_initial_video_frame = false;
+                    if seek_preroll_target_us.take().is_some() {
+                        preroll_skipped = 0;
+                        let settled_pts = if let Some(fallback) = last_preroll_frame.take() {
+                            let pts = fallback.meta.pts_us;
+                            last_video_pts_us = pts;
+                            control.push_video_frame(fallback);
+                            pts
+                        } else {
+                            last_video_pts_us
+                        };
+                        if let Some(seek_gen) = pending_seek_gen.take()
+                            && seek_gen == active_gen
+                        {
+                            audio_preroll_target_us = Some(settled_pts);
+                            control.push_event(BackendEvent::SeekCompleted {
+                                generation: seek_gen,
+                                position_us: settled_pts,
+                            });
+                        }
+                    }
                 } else if let Some(sample) = sample_opt
                     && let Some(vi) = &video_info
                 {
@@ -1559,14 +1651,40 @@ fn run_mf_worker(
                         )
                     };
                     if let Some(frame) = frame {
-                        last_video_pts_us = pts_us;
-                        need_initial_video_frame = false;
-                        control.push_video_frame(frame);
-                        if step_forward {
-                            control.push_event(BackendEvent::PositionUpdated {
-                                generation: active_gen,
-                                position_us: pts_us,
-                            });
+                        if let Some(target_us) = seek_preroll_target_us {
+                            match classify_seek_preroll(pts_us, target_us, preroll_skipped) {
+                                SeekPrerollDecision::SkipAndHold => {
+                                    last_preroll_frame = Some(frame);
+                                    preroll_skipped += 1;
+                                }
+                                SeekPrerollDecision::DeliverTarget => {
+                                    seek_preroll_target_us = None;
+                                    preroll_skipped = 0;
+                                    last_preroll_frame = None;
+                                    last_video_pts_us = pts_us;
+                                    need_initial_video_frame = false;
+                                    control.push_video_frame(frame);
+                                    if let Some(seek_gen) = pending_seek_gen.take()
+                                        && seek_gen == active_gen
+                                    {
+                                        audio_preroll_target_us = Some(pts_us);
+                                        control.push_event(BackendEvent::SeekCompleted {
+                                            generation: seek_gen,
+                                            position_us: pts_us,
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            last_video_pts_us = pts_us;
+                            need_initial_video_frame = false;
+                            control.push_video_frame(frame);
+                            if step_forward {
+                                control.push_event(BackendEvent::PositionUpdated {
+                                    generation: active_gen,
+                                    position_us: pts_us,
+                                });
+                            }
                         }
                     }
                 }
@@ -1627,6 +1745,7 @@ fn run_mf_worker(
                     && let Some((prod, out_fmt)) = audio_output.as_mut()
                 {
                     let pts_us = (timestamp_100ns / 10).max(0);
+                    let sample_dur_100ns = unsafe { sample.GetSampleDuration() }.ok();
                     extract_audio_f32_into(
                         &sample,
                         &mut pcm_scratch,
@@ -1634,29 +1753,46 @@ fn run_mf_worker(
                         out_fmt.channels,
                     );
                     if !pcm_scratch.is_empty() {
-                        let out_ch = out_fmt.channels as usize;
-                        let out_slice: &[f32] = if let Some(pipeline) = dsp.as_mut() {
-                            let speed = control.speed();
-                            let drift = control.drift_ratio();
-                            pipeline.set_speed(speed);
-                            pipeline.set_drift_ratio(drift);
-                            dsp_out.clear();
-                            if pipeline.process(&pcm_scratch, &mut dsp_out).is_ok() {
-                                &dsp_out
-                            } else {
-                                &pcm_scratch
+                        let out_ch = out_fmt.channels.max(1) as usize;
+                        let input_frames = pcm_scratch.len() / out_ch;
+                        let input_dur_us = compute_audio_input_duration_us(
+                            sample_dur_100ns,
+                            input_frames,
+                            ai.sample_rate,
+                        );
+                        let raw_end_pts_us = pts_us.saturating_add(input_dur_us);
+
+                        // Discard audio frames strictly preceding the settled seek target so
+                        // keyframe-aligned seeks never drag MasterClock behind the video frame.
+                        if let Some(target_us) = audio_preroll_target_us {
+                            if raw_end_pts_us <= target_us
+                                && audio_preroll_skipped < MAX_AUDIO_PREROLL_SAMPLES
+                            {
+                                audio_preroll_skipped += 1;
+                                continue;
                             }
-                        } else {
-                            &pcm_scratch
-                        };
+                            audio_preroll_target_us = None;
+                            audio_preroll_skipped = 0;
+                        }
+
+                        let speed = control.speed();
+                        let (out_slice, dsp_delay_us): (&[f32], i64) =
+                            if let Some(pipeline) = dsp.as_mut() {
+                                let drift = control.drift_ratio();
+                                pipeline.set_speed(speed);
+                                pipeline.set_drift_ratio(drift);
+                                dsp_out.clear();
+                                if pipeline.process(&pcm_scratch, &mut dsp_out).is_ok() {
+                                    (&dsp_out, pipeline.buffered_input_duration_us())
+                                } else {
+                                    (&pcm_scratch, 0)
+                                }
+                            } else {
+                                (&pcm_scratch, 0)
+                            };
+                        let end_pts_us = raw_end_pts_us.saturating_sub(dsp_delay_us).max(0);
                         if !push_audio_with_backpressure(
-                            prod,
-                            out_slice,
-                            pts_us,
-                            out_ch,
-                            out_fmt.sample_rate,
-                            &control,
-                            active_gen,
+                            prod, out_slice, end_pts_us, speed, out_ch, &control, active_gen,
                         ) {
                             continue;
                         }
@@ -1990,5 +2126,46 @@ mod tests {
             "audio-only WAV must immediately return None without opening a video thumbnail reader"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mf_seek_preroll_skips_pre_target_frames_until_target_or_cap() {
+        assert_eq!(
+            classify_seek_preroll(8_000_000, 12_000_000, 0),
+            SeekPrerollDecision::SkipAndHold
+        );
+        assert_eq!(
+            classify_seek_preroll(11_966_000, 12_000_000, MAX_SEEK_PREROLL_FRAMES - 1),
+            SeekPrerollDecision::SkipAndHold
+        );
+        // Reaching or passing target delivers immediately.
+        assert_eq!(
+            classify_seek_preroll(12_000_000, 12_000_000, 15),
+            SeekPrerollDecision::DeliverTarget
+        );
+        assert_eq!(
+            classify_seek_preroll(12_033_000, 12_000_000, 15),
+            SeekPrerollDecision::DeliverTarget
+        );
+        // Safety cap prevents infinite skipping on broken timestamps.
+        assert_eq!(
+            classify_seek_preroll(9_000_000, 12_000_000, MAX_SEEK_PREROLL_FRAMES),
+            SeekPrerollDecision::DeliverTarget
+        );
+    }
+
+    #[test]
+    fn mf_audio_input_duration_uses_unstretched_input_timing() {
+        // Sample duration in 100-ns units (21.333 ms AAC frame) takes precedence regardless of speed.
+        assert_eq!(
+            compute_audio_input_duration_us(Some(213_333), 1_024, 48_000),
+            21_333
+        );
+        // Fallback computes directly from un-stretched input frame count and input sample rate.
+        assert_eq!(compute_audio_input_duration_us(None, 1_024, 48_000), 21_333);
+        assert_eq!(
+            compute_audio_input_duration_us(Some(0), 2_400, 48_000),
+            50_000
+        );
     }
 }

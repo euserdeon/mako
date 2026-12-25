@@ -92,7 +92,7 @@ enum VideoQueueItem {
 /// Serialized items delivered from the demuxer to the audio decode worker.
 enum AudioQueueItem {
     Packet(AvPacket),
-    FlushCodec,
+    FlushCodec { seek_target_us: Option<i64> },
     SwitchStream(Option<AudioStreamSpec>),
 }
 
@@ -935,7 +935,12 @@ fn demux_loop(
                         });
                     }
                     if active_audio_stream.is_some() {
-                        let _ = audio_pkt_queue.push(AudioQueueItem::FlushCodec, seek_gen);
+                        let _ = audio_pkt_queue.push(
+                            AudioQueueItem::FlushCodec {
+                                seek_target_us: Some(target_us),
+                            },
+                            seek_gen,
+                        );
                     }
                     control.wake_all();
                 }
@@ -996,7 +1001,12 @@ fn demux_loop(
                     active_gen,
                 );
                 if active_audio_stream.is_some() {
-                    let _ = audio_pkt_queue.push(AudioQueueItem::FlushCodec, active_gen);
+                    let _ = audio_pkt_queue.push(
+                        AudioQueueItem::FlushCodec {
+                            seek_target_us: None,
+                        },
+                        active_gen,
+                    );
                 }
                 control.wake_all();
             }
@@ -1521,7 +1531,7 @@ fn audio_worker_main(
                 if let (Some(dec), Some(prod)) = (decoder.as_mut(), producer.as_mut()) {
                     dec.set_speed(control.speed());
                     dec.set_drift_ratio(control.drift_ratio());
-                    let _ = dec.decode_packet(None, prod, || {
+                    let _ = dec.decode_packet(None, prod, generation, || {
                         control.is_shutdown()
                             || !control.is_playing()
                             || !generation.is_current(control.current_generation())
@@ -1549,9 +1559,9 @@ fn audio_worker_main(
                     continue;
                 }
                 match item {
-                    AudioQueueItem::FlushCodec => {
+                    AudioQueueItem::FlushCodec { seek_target_us } => {
                         if let Some(dec) = decoder.as_mut() {
-                            dec.flush();
+                            dec.flush(seek_target_us);
                         }
                         if let Some(prod) = producer.as_ref() {
                             prod.request_flush();
@@ -1570,7 +1580,7 @@ fn audio_worker_main(
                         };
                         dec.set_speed(control.speed());
                         dec.set_drift_ratio(control.drift_ratio());
-                        if let Err(error) = dec.decode_packet(Some(&pkt), prod, || {
+                        if let Err(error) = dec.decode_packet(Some(&pkt), prod, generation, || {
                             control.is_shutdown()
                                 || !control.is_playing()
                                 || !generation.is_current(control.current_generation())
