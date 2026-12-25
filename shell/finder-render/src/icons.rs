@@ -10,80 +10,39 @@ use shell_ports::DiskKind;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
+use crate::file_art::FileArt;
+
 /// Toolbar and UI control monochrome glyphs (canonical definition in `mako-ui`).
 pub use mako_ui::icons::ToolbarIconKind;
 
-/// Visual category for procedural macOS-style file icons inside `MacIconAtlas`.
+/// What Mako has to show for a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileIconVariant {
     Drive(DiskKind),
-    Pdf,
-    Image,
-    Audio,
-    Video,
-    DiskImage,
-    Archive,
-    Code,
-    TextDoc,
-    Spreadsheet,
-    Application,
+    /// The drawing of its extension.
+    Drawn(FileArt),
+    /// A plain sheet: nothing is known of it.
     Generic,
 }
 
 impl FileIconVariant {
-    /// Classifies a file entry by its `FileKind` and lowercase extension.
+    /// Classifies a file entry by its `FileKind` and extension.
     pub fn from_kind_and_ext(kind: FileKind, ext: &str) -> Self {
-        match ext.to_ascii_lowercase().as_str() {
-            "pdf" => return Self::Pdf,
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" | "heic" => {
-                return Self::Image;
-            }
-            "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" => return Self::Audio,
-            film if FileKind::is_previewable_film(film) => return Self::Video,
-            "iso" | "img" | "dmg" | "vhd" | "vhdx" => return Self::DiskImage,
-            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => {
-                return Self::Archive;
-            }
-            "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "html" | "css" | "scss" | "json"
-            | "toml" | "yaml" | "yml" | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "sh"
-            | "ps1" => return Self::Code,
-            "xls" | "xlsx" | "csv" | "ods" => return Self::Spreadsheet,
-            "txt" | "md" | "markdown" | "doc" | "docx" | "rtf" | "odt" | "log" => {
-                return Self::TextDoc;
-            }
-            _ => {}
-        }
         match kind {
             FileKind::Drive(kind) => Self::Drive(kind),
-            FileKind::Pdf => Self::Pdf,
-            FileKind::Image => Self::Image,
-            FileKind::Audio => Self::Audio,
-            FileKind::Video => Self::Video,
-            FileKind::Archive => Self::Archive,
-            FileKind::Code => Self::Code,
-            FileKind::Document | FileKind::Text => Self::TextDoc,
-            FileKind::Application => Self::Application,
-            _ => Self::Generic,
+            _ => FileArt::of(ext).map_or(Self::Generic, Self::Drawn),
         }
     }
 
-    /// Returns `true` for common file types that should always render with Mako's
-    /// macOS-style procedural SDF icons rather than being overwritten by Windows Shell icons.
+    /// Whether Mako's icon is shown and that of Windows is not even asked for. A program has one of
+    /// its own, and what Mako does not know may have one too.
     #[inline]
-    pub const fn is_macos_styled(self) -> bool {
-        matches!(
-            self,
-            Self::Drive(_)
-                | Self::Pdf
-                | Self::Image
-                | Self::Audio
-                | Self::Video
-                | Self::DiskImage
-                | Self::Archive
-                | Self::Code
-                | Self::TextDoc
-                | Self::Spreadsheet
-        )
+    pub fn is_macos_styled(self) -> bool {
+        match self {
+            Self::Drive(_) => true,
+            Self::Drawn(art) => !art.may_have_its_own(),
+            Self::Generic => false,
+        }
     }
 }
 
@@ -137,10 +96,6 @@ impl MacIconAtlas {
             .or_insert_with(|| render_macos_folder(glyph, sz, theme))
     }
 
-    pub fn file_fallback_icon(&mut self, kind: FileKind, size: u32) -> &IconBitmap {
-        self.file_icon(kind, "", size)
-    }
-
     pub fn file_icon(&mut self, kind: FileKind, ext: &str, size: u32) -> &IconBitmap {
         let variant = FileIconVariant::from_kind_and_ext(kind, ext);
         let sz = size.clamp(14, 256);
@@ -150,7 +105,11 @@ impl MacIconAtlas {
         }
         self.file_fallbacks
             .entry(key)
-            .or_insert_with(|| render_file_type_icon(variant, sz))
+            .or_insert_with(|| match variant {
+                FileIconVariant::Drive(kind) => crate::disk_art::icon(kind, sz),
+                FileIconVariant::Drawn(art) => art.icon(sz),
+                FileIconVariant::Generic => render_plain_sheet(sz),
+            })
     }
 
     pub fn sidebar_mask(&mut self, kind: SidebarIconKind, size: u32) -> &[u8] {
@@ -759,11 +718,8 @@ pub fn frame_pdf_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
     IconBitmap::new(size, size, px)
 }
 
-/// Renders a crisp minimalist macOS Tahoe procedural SDF icon tailored to each `FileIconVariant`.
-fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
-    if let FileIconVariant::Drive(kind) = variant {
-        return crate::disk_art::icon(kind, size);
-    }
+/// The sheet, its corner folded, of a file of which nothing is known.
+fn render_plain_sheet(size: u32) -> IconBitmap {
     let s = size as usize;
     let sf = size as f32;
     let mut px = vec![0u32; s * s];
@@ -772,308 +728,12 @@ fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
     let sh_dy = sf * 0.032;
     let sh_spread = (sf * 0.095).max(2.2);
     let hairline = ColorRgb::new(0.81, 0.82, 0.86);
-
-    if variant == FileIconVariant::Audio {
-        // Minimalist macOS Tahoe Audio tile: crisp white squircle card + centered soft-gray beamed eighth note
-        let hw = sf * 0.40;
-        let hh = sf * 0.40;
-        let r = (sf * 0.11).max(2.0);
-        let tile_top = ColorRgb::new(0.985, 0.986, 0.990);
-        let tile_bot = ColorRgb::new(0.945, 0.947, 0.955);
-        let note_col = ColorRgb::new(0.76, 0.77, 0.80);
-
-        for y in 0..s {
-            let fy = y as f32 + 0.5;
-            let ly = fy - cy;
-            let vt = ((ly + hh) / (2.0 * hh)).clamp(0.0, 1.0);
-            let bg = tile_top.lerp(tile_bot, vt);
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let lx = fx - cx;
-                let d_card = sdf_box(lx, ly, hw, hh, r);
-                let d_sh = sdf_box(lx, ly - sh_dy, hw, hh, r);
-                let mut out = 0u32;
-                let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.18);
-                if sh_a > 1e-3 {
-                    out = pack_premul_argb(ColorRgb::BLACK, sh_a);
-                }
-                let cov = (0.5 - d_card).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let mut col = card_border_tint(bg, d_card, hairline, 0.55);
-                    let nx = lx / hw;
-                    let ny = ly / hh;
-                    // Left & right slightly tilted oval noteheads
-                    let h1x = (nx + 0.24) * 0.92 + (ny - 0.36) * 0.22;
-                    let h1y = -(nx + 0.24) * 0.22 + (ny - 0.36) * 1.18;
-                    let n1 = (h1x * h1x + h1y * h1y).sqrt() - 0.175;
-                    let h2x = (nx - 0.24) * 0.92 + (ny - 0.24) * 0.22;
-                    let h2y = -(nx - 0.24) * 0.22 + (ny - 0.24) * 1.18;
-                    let n2 = (h2x * h2x + h2y * h2y).sqrt() - 0.175;
-                    // Vertical stems + bold angled top beam
-                    let s1 = sdf_segment(nx, ny, -0.10, 0.33, -0.10, -0.34) - 0.056;
-                    let s2 = sdf_segment(nx, ny, 0.38, 0.21, 0.38, -0.46) - 0.056;
-                    let b1 = sdf_segment(nx, ny, -0.10, -0.36, 0.38, -0.48) - 0.072;
-                    let b2 = sdf_segment(nx, ny, -0.10, -0.27, 0.38, -0.39) - 0.062;
-                    let d_note = n1.min(n2).min(s1).min(s2).min(b1).min(b2);
-                    let note_cov = (0.5 - d_note * hw).clamp(0.0, 1.0);
-                    if note_cov > 1e-3 {
-                        col = col.lerp(note_col, note_cov);
-                    }
-                    out = blend_premul_over(out, pack_premul_argb(col, cov));
-                }
-                px[y * s + x] = out;
-            }
-        }
-        return IconBitmap::new(size, size, px);
-    }
-
-    if variant == FileIconVariant::Image {
-        // Minimalist macOS Tahoe white-matted photo fallback (replaced live when thumbnail loads)
-        let frame_w = sf * 0.42;
-        let frame_h = sf * 0.35;
-        let frame_r = (sf * 0.085).max(1.8);
-        let border = (sf * 0.055).clamp(1.3, 3.6);
-        let mat_top = ColorRgb::new(0.995, 0.996, 1.0);
-        let mat_bot = ColorRgb::new(0.952, 0.955, 0.966);
-        let sky_top = ColorRgb::new(0.92, 0.93, 0.95);
-        let sky_bot = ColorRgb::new(0.87, 0.88, 0.91);
-        let mtn_far = ColorRgb::new(0.79, 0.80, 0.84);
-        let mtn_near = ColorRgb::new(0.71, 0.73, 0.77);
-        let sun_col = ColorRgb::new(0.99, 0.99, 1.0);
-        for y in 0..s {
-            let fy = y as f32 + 0.5;
-            let ly = fy - cy;
-            let vt = ((ly + frame_h) / (2.0 * frame_h)).clamp(0.0, 1.0);
-            let mat = mat_top.lerp(mat_bot, vt);
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let lx = fx - cx;
-                let d_outer = sdf_box(lx, ly, frame_w, frame_h, frame_r);
-                let d_sh = sdf_box(lx, ly - sh_dy, frame_w, frame_h, frame_r);
-                let mut out = 0u32;
-                let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.18);
-                if sh_a > 1e-3 {
-                    out = pack_premul_argb(ColorRgb::BLACK, sh_a);
-                }
-                let cov = (0.5 - d_outer).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let mut col = card_border_tint(mat, d_outer, hairline, 0.52);
-                    let ihw = (frame_w - border).max(2.0);
-                    let ihh = (frame_h - border).max(2.0);
-                    let d_inner = sdf_box(lx, ly, ihw, ihh, (frame_r - border * 0.5).max(0.8));
-                    let inner_cov = (0.5 - d_inner).clamp(0.0, 1.0);
-                    if inner_cov > 1e-3 {
-                        let nx = lx / ihw;
-                        let ny = ly / ihh;
-                        let t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
-                        let mut inner = sky_top.lerp(sky_bot, t);
-                        let d_sun = ((nx - 0.42).powi(2) + (ny + 0.36).powi(2)).sqrt() - 0.20;
-                        if d_sun < 0.0 {
-                            inner = sun_col;
-                        }
-                        if ny > 0.06 + (nx - 0.24).abs() * 0.92 {
-                            inner = mtn_far;
-                        }
-                        if ny > -0.10 + (nx + 0.22).abs() * 1.12 {
-                            inner = mtn_near;
-                        }
-                        col = col.lerp(inner, inner_cov);
-                    }
-                    out = blend_premul_over(out, pack_premul_argb(col, cov));
-                }
-                px[y * s + x] = out;
-            }
-        }
-        return IconBitmap::new(size, size, px);
-    }
-
-    if variant == FileIconVariant::Video {
-        // Minimalist macOS Tahoe Video tile: white rounded card with subtle sprockets & soft-gray play glyph
-        let hw = sf * 0.41;
-        let hh = sf * 0.35;
-        let r = (sf * 0.10).max(1.8);
-        let tile_top = ColorRgb::new(0.985, 0.986, 0.990);
-        let tile_bot = ColorRgb::new(0.945, 0.947, 0.955);
-        let sprocket = ColorRgb::new(0.84, 0.85, 0.88);
-        let play_col = ColorRgb::new(0.73, 0.74, 0.78);
-        for y in 0..s {
-            let fy = y as f32 + 0.5;
-            let ly = fy - cy;
-            let vt = ((ly + hh) / (2.0 * hh)).clamp(0.0, 1.0);
-            let bg = tile_top.lerp(tile_bot, vt);
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let lx = fx - cx;
-                let d_card = sdf_box(lx, ly, hw, hh, r);
-                let d_sh = sdf_box(lx, ly - sh_dy, hw, hh, r);
-                let mut out = 0u32;
-                let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.18);
-                if sh_a > 1e-3 {
-                    out = pack_premul_argb(ColorRgb::BLACK, sh_a);
-                }
-                let cov = (0.5 - d_card).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let mut col = card_border_tint(bg, d_card, hairline, 0.55);
-                    let nx = lx / hw;
-                    let ny = ly / hh;
-                    if nx.abs() > 0.74 && nx.abs() < 0.87 && ny.abs() < 0.78 {
-                        let slot = ((ny * 2.4 + 2.4).fract() - 0.5).abs();
-                        if slot < 0.24 {
-                            col = sprocket;
-                        }
-                    } else {
-                        let px_n = nx * 1.15;
-                        let py_n = ny * 0.95;
-                        if (-0.24..=0.34).contains(&px_n) && py_n.abs() <= (0.34 - px_n) * 0.72 {
-                            col = play_col;
-                        }
-                    }
-                    out = blend_premul_over(out, pack_premul_argb(col, cov));
-                }
-                px[y * s + x] = out;
-            }
-        }
-        return IconBitmap::new(size, size, px);
-    }
-
-    if matches!(
-        variant,
-        FileIconVariant::TextDoc | FileIconVariant::Code | FileIconVariant::Spreadsheet
-    ) {
-        // Minimalist macOS Tahoe rounded white paper sheet (NO dog-ear, matching Image 3)
-        let hw = sf * 0.35;
-        let hh = sf * 0.42;
-        let r = (sf * 0.08).max(1.8);
-        let paper_top = ColorRgb::new(1.0, 1.0, 1.0);
-        let paper_bot = ColorRgb::new(0.968, 0.970, 0.978);
-        let text_dark = ColorRgb::new(0.46, 0.48, 0.52);
-        let text_mid = ColorRgb::new(0.62, 0.64, 0.68);
-        let code_kw = ColorRgb::new(0.45, 0.51, 0.82);
-        let code_str = ColorRgb::new(0.32, 0.64, 0.62);
-        let sheet_hdr = ColorRgb::new(0.84, 0.93, 0.87);
-        let sheet_grid = ColorRgb::new(0.76, 0.80, 0.83);
-
-        for y in 0..s {
-            let fy = y as f32 + 0.5;
-            let ly = fy - cy;
-            let vt = ((ly + hh) / (2.0 * hh)).clamp(0.0, 1.0);
-            let paper = paper_top.lerp(paper_bot, vt);
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let lx = fx - cx;
-                let d_card = sdf_box(lx, ly, hw, hh, r);
-                let d_sh = sdf_box(lx, ly - sh_dy, hw, hh, r);
-                let mut out = 0u32;
-                let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.18);
-                if sh_a > 1e-3 {
-                    out = pack_premul_argb(ColorRgb::BLACK, sh_a);
-                }
-                let cov = (0.5 - d_card).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let mut col = card_border_tint(paper, d_card, hairline, 0.55);
-                    let nx = lx / hw;
-                    let ny = ly / hh;
-                    match variant {
-                        FileIconVariant::TextDoc => {
-                            // Crisp miniature paragraph blocks (matching Image 3)
-                            let lines: &[(f32, f32, f32, bool)] = &[
-                                (-0.74, -0.74, 0.42, true),
-                                (-0.62, -0.74, 0.12, false),
-                                (-0.46, -0.74, 0.68, false),
-                                (-0.36, -0.74, 0.72, false),
-                                (-0.26, -0.74, 0.54, false),
-                                (-0.10, -0.74, 0.70, false),
-                                (0.00, -0.74, 0.74, false),
-                                (0.10, -0.74, 0.62, false),
-                                (0.20, -0.74, 0.34, false),
-                                (0.36, -0.74, 0.72, false),
-                                (0.46, -0.74, 0.68, false),
-                                (0.56, -0.74, 0.70, false),
-                                (0.66, -0.74, 0.44, false),
-                            ];
-                            let line_h = (0.028_f32).max(1.0 / hh);
-                            for &(ly_n, x0, x1, bold) in lines {
-                                if (ny - ly_n).abs() <= line_h && nx >= x0 && nx <= x1 {
-                                    // Subtle word-gap modulation for organic typeset realism
-                                    let wave = (nx * 14.0 + ly_n * 23.0).sin() * 0.5 + 0.5;
-                                    let ink = if bold { text_dark } else { text_mid };
-                                    col = col.lerp(ink, 0.55 + 0.35 * wave);
-                                    break;
-                                }
-                            }
-                        }
-                        FileIconVariant::Code => {
-                            // Clean indented syntax-tinted micro-lines on pure white paper
-                            let lines: &[(f32, f32, f32, u8)] = &[
-                                (-0.68, -0.72, 0.16, 1),
-                                (-0.54, -0.52, 0.48, 0),
-                                (-0.42, -0.52, 0.62, 2),
-                                (-0.30, -0.34, 0.50, 0),
-                                (-0.18, -0.52, 0.22, 1),
-                                (-0.02, -0.72, 0.32, 1),
-                                (0.10, -0.52, 0.68, 0),
-                                (0.22, -0.34, 0.56, 2),
-                                (0.34, -0.34, 0.42, 0),
-                                (0.46, -0.52, 0.26, 0),
-                                (0.60, -0.72, -0.10, 1),
-                            ];
-                            let line_h = (0.032_f32).max(1.1 / hh);
-                            for &(ly_n, x0, x1, tone) in lines {
-                                if (ny - ly_n).abs() <= line_h && nx >= x0 && nx <= x1 {
-                                    let ink = match tone {
-                                        1 => code_kw,
-                                        2 => code_str,
-                                        _ => text_mid,
-                                    };
-                                    col = col.lerp(ink, 0.82);
-                                    break;
-                                }
-                            }
-                        }
-                        FileIconVariant::Spreadsheet => {
-                            // Minimalist white sheet with subtle tinted table header + cell grid
-                            let gl = -0.74;
-                            let gr = 0.74;
-                            let gt = -0.66;
-                            let gb = 0.66;
-                            if nx >= gl && nx <= gr && ny >= gt && ny <= gb {
-                                if ny < gt + 0.24 {
-                                    col = sheet_hdr;
-                                }
-                                let bw = (0.025_f32).max(0.85 / hw);
-                                let on_h = (ny - gt).abs() < bw
-                                    || (ny - (gt + 0.24)).abs() < bw
-                                    || (ny - (gt + 0.52)).abs() < bw
-                                    || (ny - (gt + 0.80)).abs() < bw
-                                    || (ny - (gt + 1.08)).abs() < bw
-                                    || (ny - gb).abs() < bw;
-                                let on_v = (nx - gl).abs() < bw
-                                    || (nx + 0.24).abs() < bw
-                                    || (nx - 0.24).abs() < bw
-                                    || (nx - gr).abs() < bw;
-                                if on_h || on_v {
-                                    col = sheet_grid;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    out = blend_premul_over(out, pack_premul_argb(col, cov));
-                }
-                px[y * s + x] = out;
-            }
-        }
-        return IconBitmap::new(size, size, px);
-    }
-
-    // Authentic macOS curled dog-ear document base for DiskImage, Archive, Pdf fallback, Application, Generic
     let half_w = sf * 0.34;
     let half_h = sf * 0.42;
     let r = (sf * 0.058).max(1.3);
     let fold = sf * 0.21;
     let paper_top = ColorRgb::new(0.992, 0.993, 0.996);
     let paper_bot = ColorRgb::new(0.948, 0.950, 0.958);
-    let stroke = (sf * 0.055).clamp(0.85, 2.0) / half_w.max(1.0);
 
     for y in 0..s {
         let fy = y as f32 + 0.5;
@@ -1098,90 +758,6 @@ fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
             let cov = (0.5 - d_page).clamp(0.0, 1.0);
             if cov > 1e-3 {
                 let mut col = paper;
-                let nx = lx / half_w.max(1.0);
-                let ny = ly / half_h.max(1.0);
-
-                match variant {
-                    FileIconVariant::DiskImage => {
-                        // Exact macOS Tahoe Disk Image icon (Image 5: light-gray cartridge + downward arrow)
-                        let drv_d = sdf_box(nx, ny - 0.08, 0.54, 0.44, 0.09);
-                        let drv_cov = (0.5 - drv_d * half_w).clamp(0.0, 1.0);
-                        if drv_cov > 1e-3 {
-                            let body_t = ((ny + 0.36) / 0.88).clamp(0.0, 1.0);
-                            let mut drv = ColorRgb::new(0.92, 0.925, 0.94)
-                                .lerp(ColorRgb::new(0.85, 0.855, 0.875), body_t);
-                            // Subtle vertical side bevels
-                            if nx.abs() > 0.45 {
-                                drv = drv.lerp(ColorRgb::new(0.76, 0.77, 0.80), 0.55);
-                            }
-                            // Metallic lower bezel strip + tiny white LED dot on bottom-right
-                            if ny > 0.38 {
-                                drv = ColorRgb::new(0.71, 0.72, 0.75);
-                                let d_led =
-                                    ((nx - 0.36).powi(2) + (ny - 0.45).powi(2)).sqrt() - 0.045;
-                                if d_led < 0.0 {
-                                    drv = ColorRgb::new(0.97, 0.98, 1.0);
-                                }
-                            }
-                            // Centered downward arrow (`↓`) inside the cartridge
-                            let shaft = sdf_box(nx, ny - 0.02, 0.10, 0.16, 0.03);
-                            let head_y = ny - 0.12;
-                            let head = if (0.0..=0.22).contains(&head_y) {
-                                nx.abs() - (0.22 - head_y) * 1.15
-                            } else {
-                                1.0
-                            };
-                            let arrow_cov = (0.5 - shaft.min(head) * half_w).clamp(0.0, 1.0);
-                            if arrow_cov > 1e-3 {
-                                drv = drv.lerp(ColorRgb::new(0.66, 0.67, 0.70), arrow_cov);
-                            }
-                            col = col.lerp(drv, drv_cov);
-                        }
-                    }
-                    FileIconVariant::Archive => {
-                        // Minimalist silver-gray zipper track + metallic pull tab on white macOS sheet
-                        if nx.abs() < 0.16 && ny > -0.78 && ny < 0.62 {
-                            let tooth_row = ((ny * 7.5 + 7.5).floor() as i32) & 1;
-                            let on_tooth = if tooth_row == 0 { nx < 0.02 } else { nx > -0.02 };
-                            if on_tooth && ((ny * 7.5 + 7.5).fract()) < 0.58 {
-                                col = ColorRgb::new(0.69, 0.70, 0.74);
-                            }
-                        }
-                        let d_pull = sdf_box(nx, ny - 0.48, 0.21, 0.19, 0.08);
-                        let pull_cov = (0.5 - d_pull * half_w).clamp(0.0, 1.0);
-                        if pull_cov > 1e-3 {
-                            let hole = sdf_box(nx, ny - 0.51, 0.08, 0.07, 0.03);
-                            let pull_col = if hole < 0.0 {
-                                paper
-                            } else {
-                                ColorRgb::new(0.62, 0.64, 0.68)
-                            };
-                            col = col.lerp(pull_col, pull_cov);
-                        }
-                    }
-                    FileIconVariant::Pdf => {
-                        // Clean macOS PDF fallback (replaced live when page-1 PDF thumbnail loads)
-                        let line_c = ColorRgb::new(0.76, 0.78, 0.82);
-                        for &(ly_n, x1) in &[(-0.42_f32, 0.18_f32), (-0.24, 0.56), (-0.08, 0.48)] {
-                            if (ny - ly_n).abs() < 0.036 && nx > -0.60 && nx < x1 {
-                                col = line_c;
-                            }
-                        }
-                        // Compact understated crimson PDF pill accent near bottom
-                        let d_pill = sdf_box(nx, ny - 0.44, 0.56, 0.19, 0.08);
-                        let pill_cov = (0.5 - d_pill * half_w).clamp(0.0, 1.0);
-                        if pill_cov > 1e-3 {
-                            let mut pcol = ColorRgb::new(0.88, 0.27, 0.25);
-                            // Crisp minimalist white bar motif inside badge
-                            let d_bar = sdf_segment(nx, ny, -0.32, 0.44, 0.32, 0.44) - stroke * 0.9;
-                            let b_cov = (0.5 - d_bar * half_w).clamp(0.0, 1.0);
-                            pcol = pcol.lerp(ColorRgb::WHITE, b_cov * 0.92);
-                            col = col.lerp(pcol, pill_cov);
-                        }
-                    }
-                    _ => {}
-                }
-
                 // Soft cast shadow underneath the curled top-right dog-ear flap
                 let fold_x = half_w - fold;
                 let fold_y = -half_h + fold;
@@ -1327,50 +903,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn procedural_file_icons_render_distinct_bitmaps_for_common_extensions() {
-        let mut atlas = MacIconAtlas::new();
-        let exts = [
-            (FileKind::Pdf, "pdf", FileIconVariant::Pdf),
-            (FileKind::Image, "png", FileIconVariant::Image),
-            (FileKind::Audio, "mp3", FileIconVariant::Audio),
-            (FileKind::Video, "mp4", FileIconVariant::Video),
-            (FileKind::Archive, "img", FileIconVariant::DiskImage),
-            (FileKind::Archive, "zip", FileIconVariant::Archive),
-            (FileKind::Code, "rs", FileIconVariant::Code),
-            (FileKind::Text, "md", FileIconVariant::TextDoc),
-            (FileKind::Document, "xlsx", FileIconVariant::Spreadsheet),
-            (FileKind::Unknown, "bin", FileIconVariant::Generic),
-        ];
-
-        let mut samples = Vec::new();
-        for (kind, ext, expected) in exts {
-            assert_eq!(FileIconVariant::from_kind_and_ext(kind, ext), expected);
-            let bmp16 = atlas.file_icon(kind, ext, 16);
-            assert_eq!((bmp16.width, bmp16.height), (16, 16));
-            assert!(bmp16.bgra_premul.iter().any(|&p| (p >> 24) > 0));
-
-            let bmp48 = atlas.file_icon(kind, ext, 48);
-            assert_eq!((bmp48.width, bmp48.height), (48, 48));
-            assert!(bmp48.bgra_premul.iter().any(|&p| (p >> 24) > 0));
-            samples.push((ext, bmp48.bgra_premul.clone()));
+    fn each_file_has_the_icon_of_its_extension_and_the_system_gives_only_what_mako_lacks() {
+        let of = FileIconVariant::from_kind_and_ext;
+        // Whatever `FileKind` knows by its extension is drawn, or it would look unlike the rest.
+        let known = "png jpg jpeg gif bmp webp ico tif tiff svg avif heic pdf doc docx odt rtf xls xlsx csv ppt \
+                     pptx mp3 wav flac ogg aac m4a wma opus mp4 mkv avi mov wmv webm m4v rs toml json yaml yml ts \
+                     tsx js jsx py c h cpp hpp cs go java kt swift html css scss xml sql sh ps1 bat cmd lua zig zip \
+                     7z rar tar gz xz bz2 zst iso img dmg vhd vhdx msi appx msix com url txt md markdown log ini \
+                     cfg conf env gitignore lock";
+        for ext in known.split_whitespace() {
+            let kind = FileKind::from_extension(false, ext);
+            assert_ne!(kind, FileKind::Unknown, "{ext}");
+            assert!(matches!(of(kind, ext), FileIconVariant::Drawn(_)), "{ext}");
+            assert!(of(kind, ext).is_macos_styled(), "{ext}");
         }
-
-        assert!(FileIconVariant::Pdf.is_macos_styled());
-        assert!(FileIconVariant::Image.is_macos_styled());
-        assert!(FileIconVariant::Archive.is_macos_styled());
-        assert!(!FileIconVariant::Application.is_macos_styled());
+        // Programs bring their own icon, and Mako's stands in until it is there.
+        for ext in ["exe", "lnk"] {
+            let variant = of(FileKind::from_extension(false, ext), ext);
+            assert!(matches!(variant, FileIconVariant::Drawn(_)) && !variant.is_macos_styled(), "{ext}");
+        }
+        assert_eq!(of(FileKind::Unknown, "bin"), FileIconVariant::Generic);
         assert!(!FileIconVariant::Generic.is_macos_styled());
+        // A disk is one whatever its name ends in.
+        let disk = FileKind::Drive(DiskKind::Hard);
+        assert_eq!(of(disk, "zip"), FileIconVariant::Drive(DiskKind::Hard));
 
-        // Verify each category renders a visually distinct icon
-        for i in 0..samples.len() {
-            for j in (i + 1)..samples.len() {
-                assert_ne!(
-                    samples[i].1, samples[j].1,
-                    "icons for {} and {} should be distinct",
-                    samples[i].0, samples[j].0
-                );
+        let mut atlas = MacIconAtlas::new();
+        for (kind, ext) in [(FileKind::Video, "mp4"), (FileKind::Unknown, "bin"), (disk, "")] {
+            for size in [16, 48] {
+                let icon = atlas.file_icon(kind, ext, size);
+                assert_eq!((icon.width, icon.height), (size, size));
+                assert!(icon.bgra_premul.iter().any(|&px| px >> 24 > 0));
             }
         }
+        assert_eq!(atlas.file_fallbacks.len(), 6);
     }
 
     #[test]

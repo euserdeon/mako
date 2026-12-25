@@ -420,6 +420,44 @@ fn finder_picker_snapshot() {
     }
 }
 
+/// A file of each kind Mako has an icon for, before any preview is there.
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn finder_file_icons_snapshot() {
+    let Some(dir) = std::env::var_os("MAKO_FINDER_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = FinderRenderer::new(&Win32FontSource.load_ui_fonts());
+    let now_local = LocalDateTime { year: 2026, month: 12, day: 25, hour: 10, minute: 0, second: 0 };
+    let kinds = "mp3 mp4 png pdf docx txt xlsx pptx epub py html json sh sql ipynb exe msi apk dll sys ini lnk \
+                 url bak ttf blend srt eml ics vcf torrent zip rar 7z gz iso dmg bin";
+    let entries = || {
+        let file = files().into_iter().find(|file| !file.is_dir).unwrap();
+        let of = |extension: &str| FileEntry {
+            name: format!("{extension}.{extension}"),
+            path: PathBuf::from(format!(r"C:\Users\Someone\{extension}.{extension}")),
+            extension: extension.to_string(),
+            kind: finder_core::FileKind::from_extension(false, extension),
+            ..file.clone()
+        };
+        kinds.split_whitespace().map(of).collect::<Vec<_>>()
+    };
+    for (theme_name, theme) in [("dark", FinderThemeMode::Dark), ("light", FinderThemeMode::Light)] {
+        for (name, mode, scale) in [
+            ("icons", ViewMode::Icons, 1.0f32),
+            ("icons-2x", ViewMode::Icons, 2.0),
+            ("list", ViewMode::List, 1.0),
+            ("gallery", ViewMode::Gallery, 1.0),
+        ] {
+            let (w, h) = ((1180.0 * scale) as usize, (780.0 * scale) as usize);
+            let ctrl = FinderController::new(model(mode, entries(), theme), w as f32, h as f32, scale);
+            let path = dir.join(format!("finder-files-{name}-{theme_name}.png"));
+            write_snap(&mut renderer, &ctrl, &HashMap::new(), now_local, w, h, &path);
+        }
+    }
+}
+
 fn write_snap(
     renderer: &mut FinderRenderer,
     controller: &FinderController,

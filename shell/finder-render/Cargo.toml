@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 finder-core.workspace = true
 finder-ui.workspace = true
+flate2.workspace = true
 mako-chrome.workspace = true
 mako-ui.workspace = true
 shell-core.workspace = true

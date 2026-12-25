@@ -44,6 +44,7 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 fontdue = "0.9"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 mako-chrome = { path = "crates/mako-chrome" }
 mako-ui = { path = "crates/mako-ui" }
 tidal-glass = { path = "crates/tidal-glass", default-features = false }

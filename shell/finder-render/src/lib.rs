@@ -7,6 +7,7 @@
 
 pub mod chrome;
 mod disk_art;
+mod file_art;
 pub mod finder_renderer;
 pub mod icon_cache;
 pub mod icons;

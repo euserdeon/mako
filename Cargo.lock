@@ -590,6 +590,7 @@ version = "0.1.0"
 dependencies = [
  "finder-core",
  "finder-ui",
+ "flate2",
  "mako-chrome",
  "mako-ui",
  "shell-core",

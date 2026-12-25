@@ -754,7 +754,10 @@ fn need_of(item: &DesktopItem, preview: bool) -> Option<(String, IconNeed)> {
             },
         ));
     }
-    if FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled() {
+    // A site kept here may bring its icon, as a game does: Mako's is for one that has none.
+    if entry.extension != "url"
+        && FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled()
+    {
         return None;
     }
     if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk" | "url") {

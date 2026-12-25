@@ -517,6 +517,24 @@ fn the_first_icon_is_where_the_finder_puts_it() {
     assert!((line - parts.icon.bottom() - 14.5).abs() < 0.6);
 }
 
+/// A game's shortcut is a site with an icon of its own, and Mako's would hide it.
+#[test]
+fn the_system_is_asked_only_for_icons_that_mako_does_not_have() {
+    let mut ui = desktop();
+    let names = ["a.torrent", "b.msi", "c.json", "game.url", "app.lnk", "x.unknown"];
+    ui.set_files(names.iter().map(|name| item(name, false, 1)).collect());
+    let mut asked: Vec<String> = Scene::new()
+        .wants(&ui)
+        .into_iter()
+        .map(|want| match want.need {
+            crate::scene::IconNeed::Own { path } => path.file_name().unwrap().to_string_lossy().into_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked, [r#"Kind { extension: "unknown" }"#, "app.lnk", "game.url"]);
+}
+
 /// Nothing is drawn while nothing changes, and a change draws only where it is.
 #[test]
 fn only_what_changes_is_drawn() {
