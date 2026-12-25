@@ -50,9 +50,18 @@ Source: "{#StageDir}\mako-calendar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-activity.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-space.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-notes.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-media.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\shell-recovery.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Media plays more kinds of file with these, when the package has them.
+Source: "{#StageDir}\avutil-60.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\swresample-6.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\avcodec-62.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\avformat-62.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\libass-9.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\ass-9.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\libass.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,6 +75,7 @@ Name: "{group}\Mako Calendar"; Filename: "{app}\mako-calendar.exe"
 Name: "{group}\Mako Activity Monitor"; Filename: "{app}\mako-activity.exe"
 Name: "{group}\Mako Space"; Filename: "{app}\mako-space.exe"
 Name: "{group}\Mako Notes"; Filename: "{app}\mako-notes.exe"
+Name: "{group}\Mako Media"; Filename: "{app}\mako-media.exe"
 Name: "{group}\Mako Emergency Recovery"; Filename: "{app}\shell-recovery.exe"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Mako"; Filename: "{app}\mako-shell.exe"; Tasks: desktopicon

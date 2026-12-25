@@ -977,7 +977,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_system_hint: "Redireciona o taskmgr.exe no sistema todo (pede permissão de administrador)",
     defaults_media_section: "Reprodutor de Mídia",
     defaults_media_system: "Registrar o Mako Media no Windows",
-    defaults_media_system_hint: "Adiciona o Mako Media ao Abrir Com e Apps Padrão do Windows para vídeo e áudio (por usuário)",
+    defaults_media_system_hint: "No Abrir Com e nos Apps Padrão para vídeo e áudio (por usuário)",
     defaults_shell_section: "Substituições do Shell do Windows",
     defaults_emoji_section: "Emoji",
     defaults_emoji_key: "Abrir com Win+.",

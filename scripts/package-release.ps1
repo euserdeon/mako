@@ -122,7 +122,7 @@ try {
     }
     $stagedDlls = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($mediaRuntimeSource) -and (Test-Path $mediaRuntimeSource)) {
-        foreach ($dll in @("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "libass-9.dll", "ass.dll")) {
+        foreach ($dll in @("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "libass-9.dll", "ass-9.dll", "libass.dll")) {
             $dllSrc = Join-Path $mediaRuntimeSource $dll
             if (Test-Path $dllSrc) {
                 Copy-Item $dllSrc (Join-Path $stageDir $dll) -Force
