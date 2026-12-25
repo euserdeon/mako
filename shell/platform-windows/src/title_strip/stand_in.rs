@@ -494,7 +494,7 @@ impl Drop for StandIn {
 /// Makes a non-layered top-level window of another app temporarily invisible (`alpha = 0`), marked
 /// with [`MARK`] so `shell-recovery.exe` and [`bring_back_all`] always restore it on crash.
 /// Returns its original `GWL_EXSTYLE` when hidden, or `None` if it already uses `WS_EX_LAYERED`.
-pub(super) fn hide_clear(hwnd: HWND) -> Option<isize> {
+pub(crate) fn hide_clear(hwnd: HWND) -> Option<isize> {
     // SAFETY: Plain style read/write on a top-level window; original style is recorded in `MARK`.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -512,7 +512,7 @@ pub(super) fn hide_clear(hwnd: HWND) -> Option<isize> {
 }
 
 /// Restores a window hidden by [`hide_clear`] to full opacity and its original `GWL_EXSTYLE`.
-pub(super) fn show_clear(hwnd: HWND, style: isize) {
+pub(crate) fn show_clear(hwnd: HWND, style: isize) {
     // SAFETY: Reverses `hide_clear` using the saved extended style.
     unsafe {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);

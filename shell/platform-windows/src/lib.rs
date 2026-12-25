@@ -47,6 +47,7 @@ pub mod disks;
 #[cfg(windows)]
 pub mod trash;
 #[cfg(windows)]
+pub mod file_dialogs;
 pub mod file_info;
 #[cfg(windows)]
 pub mod quick_actions;

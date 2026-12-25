@@ -69,6 +69,7 @@ use self::known::Known;
 use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
+pub(crate) use self::stand_in::{hide_clear, show_clear};
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Sink, Surface};
 use crate::comp_backdrop::Frosts;

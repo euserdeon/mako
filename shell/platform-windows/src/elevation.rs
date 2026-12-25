@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, CoCreateInstance, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessWithTokenW, GetCurrentProcess, INFINITE, OpenProcess,
+    CREATE_NO_WINDOW, CreateProcessWithTokenW, GetCurrentProcess, GetProcessId, INFINITE, OpenProcess,
     OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
     WaitForSingleObject,
 };
@@ -188,6 +188,15 @@ fn desktop_of_explorer() -> windows::core::Result<IShellDispatch2> {
 pub(crate) struct UserProcess(Owned);
 
 impl UserProcess {
+    pub fn handle(&self) -> HANDLE {
+        self.0.0
+    }
+
+    pub fn id(&self) -> u32 {
+        // SAFETY: The handle is owned by `self`.
+        unsafe { GetProcessId(self.0.0) }
+    }
+
     pub fn wait(&self) {
         // SAFETY: The handle is owned by `self`.
         unsafe { WaitForSingleObject(self.0.0, INFINITE) };
