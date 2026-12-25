@@ -91,8 +91,7 @@ pub struct MacIconAtlas {
     cached_scale_q: u16,
     folders: HashMap<(SpecialFolderGlyph, u32, FinderThemeMode), IconBitmap>,
     file_fallbacks: HashMap<(FileIconVariant, u32), IconBitmap>,
-    sidebar_symbols: mako_ui::icons::SymbolAtlas,
-    sidebar_fallbacks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
+    sidebar_masks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
 }
 
 impl Default for MacIconAtlas {
@@ -107,8 +106,7 @@ impl MacIconAtlas {
             cached_scale_q: 0,
             folders: HashMap::new(),
             file_fallbacks: HashMap::new(),
-            sidebar_symbols: mako_ui::icons::SymbolAtlas::new(),
-            sidebar_fallbacks: HashMap::new(),
+            sidebar_masks: HashMap::new(),
         }
     }
 
@@ -118,8 +116,7 @@ impl MacIconAtlas {
             self.cached_scale_q = q;
             self.folders.clear();
             self.file_fallbacks.clear();
-            self.sidebar_symbols.clear();
-            self.sidebar_fallbacks.clear();
+            self.sidebar_masks.clear();
         }
     }
 
@@ -157,40 +154,18 @@ impl MacIconAtlas {
 
     pub fn sidebar_mask(&mut self, kind: SidebarIconKind, size: u32) -> &[u8] {
         let sz = size.clamp(8, 64);
-        if let Some(symbol) = sidebar_cupertino_symbol(kind) {
-            return self.sidebar_symbols.mask(symbol, sz);
-        }
         let key = (kind, sz);
-        if !self.sidebar_fallbacks.contains_key(&key) && self.sidebar_fallbacks.len() >= 128 {
-            self.sidebar_fallbacks.clear();
+        if !self.sidebar_masks.contains_key(&key) && self.sidebar_masks.len() >= 128 {
+            self.sidebar_masks.clear();
         }
-        self.sidebar_fallbacks
+        self.sidebar_masks
             .entry(key)
             .or_insert_with(|| crate::sidebar_glyphs::mask(kind, sz))
     }
 
-    /// Returns the cached Cupertino folder symbol mask for Path Bar and Go to Folder rows.
+    /// The folder's mask for the path bar and *Go to Folder*.
     pub fn folder_mask(&mut self, size: u32) -> &[u8] {
-        self.sidebar_symbols.mask(mako_ui::cupertino::FOLDER, size.max(8))
-    }
-}
-
-/// Maps Finder sidebar icons onto `mako_ui::cupertino` symbols where available.
-fn sidebar_cupertino_symbol(kind: SidebarIconKind) -> Option<char> {
-    use mako_ui::cupertino as icon;
-    match kind {
-        SidebarIconKind::Recents => Some(icon::CLOCK),
-        SidebarIconKind::Applications => Some(icon::SQUARE_GRID_2X2),
-        SidebarIconKind::Desktop => Some(icon::RECTANGLE_DOCK),
-        SidebarIconKind::Documents => Some(icon::DOC),
-        SidebarIconKind::Downloads => Some(icon::ARROW_DOWN_CIRCLE),
-        SidebarIconKind::Pictures => Some(icon::PHOTO),
-        SidebarIconKind::Music => Some(icon::MUSIC_NOTE),
-        SidebarIconKind::Videos => Some(icon::FILM),
-        SidebarIconKind::Home => Some(icon::HOUSE),
-        SidebarIconKind::OneDrive => Some(icon::CLOUD),
-        SidebarIconKind::ThisPc => Some(icon::DESKTOPCOMPUTER),
-        SidebarIconKind::Drive | SidebarIconKind::TagDot(_) => None,
+        self.sidebar_mask(SidebarIconKind::Folder, size)
     }
 }
 

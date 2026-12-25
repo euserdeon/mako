@@ -11,6 +11,8 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Finder: a new sidebar.** Larger rows and a new set of icons, drawn for Mako, white in dark mode and black in light mode. The folder on screen is in the accent colour, on a pale pill. The sizes were measured on macOS.
+  - Recents stands alone at the top, and a folder kept in Favorites has the icon of a folder.
 - **A clipboard history on `Win+V`:** in place of Windows' own, which macOS only has inside Spotlight. It opens by the text cursor, and pastes what is chosen in the app in front. *Edit → Clipboard* and Spotlight open it too.
   - Text, formatted text, links, pictures and files, each with a preview, the app it came from and when. Type to search, `Enter` to paste, `Shift+Enter` to paste without the format; pin, delete one, or clear them all.
   - What a password manager marks as secret is never kept. The history stays on this PC, encrypted for the user's Windows account.

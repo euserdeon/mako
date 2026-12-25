@@ -20,7 +20,7 @@ use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar
 use mako_ui::widgets::segmented::{
     Segment, draw_segmented,
 };
-use mako_ui::widgets::sidebar::draw_sidebar_pills;
+use mako_ui::widgets::sidebar::SidebarPills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
 use mako_ui::widgets::toolbar::{
     SegmentFace, ToolbarCell, ToolbarMetrics, ToolbarSegment, draw_toolbar_glass, draw_toolbar_group,
@@ -365,6 +365,7 @@ impl FinderRenderer {
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
         let mut sb_canvas = canvas.with_clip(ClipRect::from_rect_f(layout.sidebar_scroll_viewport));
 
+        let row_radius = (8.0 * s).round();
         let motion = ctrl.sidebar_motion();
         let selection_y = motion.selection_y.or_else(|| {
             layout.sidebar_sections.iter().find_map(|sec_layout| {
@@ -380,18 +381,24 @@ impl FinderRenderer {
             .iter()
             .find_map(|sec| sec.items.first().map(|it| it.rect))
         {
-            draw_sidebar_pills(&mut sb_canvas, model_rect, &motion, selection_y, &tokens, s);
+            let pills = SidebarPills {
+                selection: theme.sidebar_selected_bg,
+                hover: theme.sidebar_item_hover_bg,
+                radius: row_radius,
+            };
+            pills.draw(&mut sb_canvas, model_rect, &motion, selection_y);
         }
 
         let header_px = (11.0 * s).round();
         let item_px = (13.0 * s).round();
-        let icon_sz = (15.0 * s).round() as u32;
+        let icon_sz = (19.0 * s).round() as u32;
 
         for sec_layout in &layout.sidebar_sections {
             let Some(section) = model.sidebar_sections.get(sec_layout.section_idx) else {
                 continue;
             };
-            if sec_layout.title_rect.bottom() >= layout.sidebar_scroll_viewport.y
+            if !section.title.is_empty()
+                && sec_layout.title_rect.bottom() >= layout.sidebar_scroll_viewport.y
                 && sec_layout.title_rect.y <= layout.sidebar_scroll_viewport.bottom()
             {
                 self.text.draw_text_in_rect(
@@ -413,7 +420,6 @@ impl FinderRenderer {
                 let Some(item) = section.items.get(item_layout.item_idx) else {
                     continue;
                 };
-                let is_active = item.location == *active_loc;
                 let is_drop = matches!(
                     drag_target,
                     Some(DropTarget::SidebarItem { section_idx, item_idx, .. })
@@ -431,32 +437,33 @@ impl FinderRenderer {
                 let focused_sidebar =
                     model.window_focused && ctrl.focused_sidebar_item() == Some((item_layout.section_idx, item_layout.item_idx));
                 if focused_sidebar {
-                    sb_canvas.focus_ring(item_layout.rect, 7.0 * s, with_alpha(tokens.blue, 0.78), s);
+                    sb_canvas.focus_ring(item_layout.rect, row_radius, with_alpha(tokens.blue, 0.78), s);
                 }
                 if is_drop {
-                    sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.drop_target_fill);
+                    sb_canvas.fill_rounded_rect(item_layout.rect, row_radius, theme.drop_target_fill);
                     sb_canvas.stroke_rounded_rect_specular(
                         item_layout.rect,
-                        7.0 * s,
+                        row_radius,
                         theme.drop_target_ring,
                         theme.drop_target_ring,
                     );
                 }
 
-                // Icon or Colored Tag Dot
-                let icon_cx = item_layout.rect.x + (15.0 * s).round();
+                // The row of the folder on screen is in the accent colour, name and icon.
+                let row_color =
+                    blend_straight(theme.sidebar_item_text, theme.sidebar_selected_text, covered);
+                let icon_cx = item_layout.rect.x + (19.5 * s).round();
                 let icon_cy = item_layout.rect.center_y();
                 match item.icon {
                     SidebarIconKind::TagDot(color) => {
-                        sb_canvas.fill_circle(icon_cx, icon_cy, (4.5 * s).round(), color.argb());
+                        sb_canvas.fill_circle(icon_cx, icon_cy, 6.0 * s, color.argb());
                     }
                     other => {
                         let mask = self.icons.sidebar_mask(other, icon_sz);
                         let mask_side = mask.len().isqrt();
                         let ix = (icon_cx - mask_side as f32 * 0.5).round() as i32;
                         let iy = (icon_cy - mask_side as f32 * 0.5).round() as i32;
-                        let tint = blend_straight(theme.sidebar_icon_tint, 0xFF_FFFFFF, covered);
-                        sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, tint);
+                        sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, row_color);
                     }
                 }
 
@@ -470,26 +477,20 @@ impl FinderRenderer {
                 );
                 let right_badge_pad = if has_status_dot { 20.0 * s } else { 8.0 * s };
 
-                let text_x = item_layout.rect.x + (29.0 * s).round();
+                let text_x = item_layout.rect.x + (36.0 * s).round();
                 let text_rect = RectF::new(
                     text_x,
                     item_layout.rect.y,
                     (item_layout.rect.right() - text_x - right_badge_pad).max(20.0),
                     item_layout.rect.height,
                 );
-                let face = if is_active || covered > 0.5 {
-                    FontFace::Semibold
-                } else {
-                    FontFace::Regular
-                };
-                let label_color = blend_straight(theme.sidebar_item_text, 0xFF_FFFFFF, covered);
                 self.text.draw_text_in_rect(
                     &mut sb_canvas,
                     &item.label,
                     text_rect,
-                    face,
+                    FontFace::Regular,
                     item_px,
-                    label_color,
+                    row_color,
                 );
 
                 if let Some(state) = drive_state {

@@ -52,8 +52,11 @@ pub struct FinderTheme {
     pub sidebar_item_active_bg: u32,
     pub sidebar_item_hover_bg: u32,
     pub sidebar_section_text: u32,
+    /// A row's icon and name.
     pub sidebar_item_text: u32,
-    pub sidebar_icon_tint: u32,
+    /// The pill under the row of the folder on screen, and its icon and name.
+    pub sidebar_selected_bg: u32,
+    pub sidebar_selected_text: u32,
 
     // Top Liquid Glass toolbar capsules & tabs
     pub toolbar_pill_bg: u32,
@@ -116,6 +119,8 @@ impl FinderTheme {
             FinderThemeMode::Light
         };
         let accent = tokens.blue;
+        let neutral =
+            |alpha| with_alpha(if tokens.dark { 0xFF_FFFFFF } else { 0xFF_000000 }, alpha);
         Self {
             mode,
             window_bg: tokens.background,
@@ -135,10 +140,11 @@ impl FinderTheme {
             sidebar_border_bottom: tokens.panel_rim_low,
             sidebar_shadow: tokens.panel_shadow,
             sidebar_item_active_bg: tokens.blue_row,
-            sidebar_item_hover_bg: tokens.row_hover,
-            sidebar_section_text: tokens.muted,
+            sidebar_item_hover_bg: neutral(if tokens.dark { 0.045 } else { 0.028 }),
+            sidebar_section_text: tokens.secondary,
             sidebar_item_text: tokens.primary,
-            sidebar_icon_tint: accent,
+            sidebar_selected_bg: neutral(if tokens.dark { 0.07 } else { 0.042 }),
+            sidebar_selected_text: accent,
 
             toolbar_pill_bg: tokens.control,
             toolbar_pill_hover_bg: tokens.control_hover,
@@ -182,9 +188,9 @@ impl FinderTheme {
     pub fn from_appearance(appearance: &Appearance, os_dark: bool) -> Self {
         let tokens = ThemeTokens::from_appearance(appearance, os_dark);
         let mut theme = Self::from_tokens(&tokens);
-        // Graphite's own grey is too dark for thin icons on the dark sidebar.
+        // Graphite's own grey would leave the selected row dimmer than the others.
         if appearance.accent == AccentColor::Graphite {
-            theme.sidebar_icon_tint = tokens.secondary;
+            theme.sidebar_selected_text = tokens.primary;
         }
         theme
     }
@@ -211,11 +217,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphite_sidebar_icons_stay_legible() {
+    fn graphite_keeps_the_selected_sidebar_row_legible() {
         let app = Appearance { accent: AccentColor::Graphite, ..Appearance::default() };
         for dark in [false, true] {
             let tokens = ThemeTokens::from_appearance(&app, dark);
-            assert_eq!(FinderTheme::from_appearance(&app, dark).sidebar_icon_tint, tokens.secondary);
+            assert_eq!(FinderTheme::from_appearance(&app, dark).sidebar_selected_text, tokens.primary);
         }
     }
 
@@ -230,6 +236,7 @@ mod tests {
         assert_eq!(theme.window_bg, tokens.background);
         assert_eq!(theme.row_selected_focused_bg, tokens.blue_row);
         assert_eq!(theme.drop_target_ring, tokens.blue);
-        assert_eq!(theme.sidebar_icon_tint, 0xFF00_0000 | AccentColor::Purple.rgb());
+        assert_eq!(theme.sidebar_selected_text, 0xFF00_0000 | AccentColor::Purple.rgb());
+        assert_eq!(theme.sidebar_item_text, tokens.primary);
     }
 }

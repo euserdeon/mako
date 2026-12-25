@@ -397,6 +397,8 @@ pub enum SidebarIconKind {
     Applications,
     Desktop,
     Documents,
+    /// A folder the user keeps in Favorites.
+    Folder,
     Downloads,
     Pictures,
     Music,

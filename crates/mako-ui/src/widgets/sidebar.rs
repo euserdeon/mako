@@ -271,24 +271,41 @@ pub fn draw_sidebar_pills(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    let radius = (CornerRadius::ROW_PILL * s).round();
-    let pill = |center: f32| {
-        RectF::new(
-            model.x,
-            center - model.height * 0.5,
-            model.width,
-            model.height,
-        )
+    let look = SidebarPills {
+        selection: tokens.blue_row,
+        hover: with_alpha(tokens.primary, 0.08),
+        radius: (CornerRadius::ROW_PILL * s).round(),
     };
-    if motion.hover_alpha > 0.002 {
-        canvas.fill_rounded_rect(
-            pill(motion.hover_y),
-            radius,
-            with_alpha(tokens.primary, 0.08 * motion.hover_alpha.min(1.0)),
-        );
-    }
-    if let Some(y) = selection_y {
-        canvas.fill_rounded_rect(pill(y), radius, tokens.blue_row);
+    look.draw(canvas, model, motion, selection_y);
+}
+
+/// The look of a sidebar's gliding selection and hover pills.
+#[derive(Debug, Clone, Copy)]
+pub struct SidebarPills {
+    pub selection: u32,
+    pub hover: u32,
+    pub radius: f32,
+}
+
+impl SidebarPills {
+    /// Draws both pills, each as large as the row `model`.
+    pub fn draw(
+        self,
+        canvas: &mut Canvas<'_>,
+        model: RectF,
+        motion: &SidebarMotion,
+        selection_y: Option<f32>,
+    ) {
+        let pill = |center: f32| {
+            RectF::new(model.x, center - model.height * 0.5, model.width, model.height)
+        };
+        if motion.hover_alpha > 0.002 {
+            let color = with_alpha(self.hover, motion.hover_alpha.min(1.0));
+            canvas.fill_rounded_rect(pill(motion.hover_y), self.radius, color);
+        }
+        if let Some(y) = selection_y {
+            canvas.fill_rounded_rect(pill(y), self.radius, self.selection);
+        }
     }
 }
 

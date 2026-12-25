@@ -1,9 +1,9 @@
-//! The Finder sidebar's line icons, rasterized from the Mako icon set's own vector shapes.
+//! The Finder sidebar's line icons, rasterized from Mako's own vector shapes.
 //!
-//! Each icon is its SVG's `path`, `rect` and `circle` elements, copied as they are: a 24 unit
-//! square drawn with a 0.85 unit round stroke. Sidebar rows show them at about 15 px, where that
-//! stroke would be half a pixel, so [`mask`] thickens it to the weight of the row's text and
-//! moves the straight strokes onto whole pixels.
+//! Each icon is drawn in a 24 unit square with a round pen, as SVG's `path`, `rect` and `circle`
+//! elements, and at most one small part of it is solid. Sidebar rows show them at about 19 px:
+//! [`mask`] gives the pen the weight of the row's text and moves the straight strokes onto whole
+//! pixels.
 
 use finder_core::SidebarIconKind;
 
@@ -17,9 +17,11 @@ enum Shape {
     Circle(f32, f32, f32),
     /// A filled `<circle>` with no stroke: centre and radius.
     Dot(f32, f32, f32),
+    /// The inside of closed shapes, solid.
+    Solid(&'static [Shape]),
 }
 
-use Shape::{Circle, Dot, Path, Rect};
+use Shape::{Circle, Dot, Path, Rect, Solid};
 
 /// The middle of the 24 unit square the icons are drawn in.
 const CENTER: f32 = 12.0;
@@ -36,67 +38,68 @@ const MIN_WEIGHT: f32 = 0.076;
 fn shapes(kind: SidebarIconKind) -> &'static [Shape] {
     match kind {
         SidebarIconKind::Home => &[
-            Path("M3.5 11L12 4l8.5 7"),
-            Path("M6 9v9.7A1.3 1.3 0 0 0 7.3 20h9.4a1.3 1.3 0 0 0 1.3-1.3V9"),
-            Path("M10 20v-3.8a2 2 0 0 1 4 0V20"),
+            Path("M3 11.8L12 4l9 7.8"),
+            Path("M5.6 9.6v8.2A2.2 2.2 0 0 0 7.8 20h8.4a2.2 2.2 0 0 0 2.2-2.2V9.6"),
+            Solid(&[Path("M9.8 20v-4.8a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2V20z")]),
         ],
-        SidebarIconKind::Recents => &[
-            Path("M18.36 5.64A9 9 0 1 1 9.67 3.31"),
-            Dot(15.44, 3.68, 0.75),
-            Path("M12 7v5l3.2 2"),
-        ],
+        SidebarIconKind::Recents => &[Circle(12.0, 12.0, 8.5), Path("M12 7v5l3.3 2")],
         SidebarIconKind::Applications => &[
-            Rect(3.5, 3.5, 7.0, 7.0, 1.6),
-            Rect(13.5, 3.5, 7.0, 7.0, 1.6),
-            Rect(3.5, 13.5, 7.0, 7.0, 1.6),
-            Circle(17.0, 17.0, 3.5),
+            Rect(3.4, 3.4, 6.6, 6.6, 1.9),
+            Rect(14.0, 3.4, 6.6, 6.6, 1.9),
+            Rect(3.4, 14.0, 6.6, 6.6, 1.9),
+            Circle(17.3, 17.3, 3.3),
         ],
         SidebarIconKind::Desktop => &[
-            Path("M2.5 13.5h19"),
-            Path("M4.5 13.5v7M19.5 13.5v7"),
-            Rect(7.0, 4.5, 10.0, 6.5, 1.2),
-            Path("M12 11v2.5M10 13.5h4"),
+            Rect(3.0, 4.8, 18.0, 14.4, 2.6),
+            Path("M3 8.4h18"),
+            Solid(&[Rect(7.0, 13.8, 10.0, 2.6, 0.8)]),
         ],
         SidebarIconKind::Documents => &[
-            Path("M8.5 5.5V4.3A1.3 1.3 0 0 1 9.8 3h6.4l3.8 3.8v10.9a1.3 1.3 0 0 1-1.3 1.3h-1.2"),
             Path(
-                "M5.3 5.5h7.2l3.5 3.5v10.7A1.3 1.3 0 0 1 14.7 21H5.3A1.3 1.3 0 0 1 4 19.7V6.8A1.3 \
-                 1.3 0 0 1 5.3 5.5z",
+                "M7.4 3h5.9L18.8 8.5v10.3a2.2 2.2 0 0 1-2.2 2.2H7.4a2.2 2.2 0 0 1-2.2-2.2V5.2A2.2 \
+                 2.2 0 0 1 7.4 3z",
             ),
-            Path("M12.5 5.5v2.7a.8.8 0 0 0 .8.8H16"),
-            Path("M7 13h6M7 16h6"),
+            Path("M13 3.2v3.8a1.8 1.8 0 0 0 1.8 1.8h3.8"),
         ],
-        SidebarIconKind::Downloads => &[
-            Path("M12 3.5v11M7.5 10l4.5 4.5 4.5-4.5"),
-            Path("M3.5 14.5v3.7a2.3 2.3 0 0 0 2.3 2.3h12.4a2.3 2.3 0 0 0 2.3-2.3v-3.7"),
+        SidebarIconKind::Folder => &[
+            Path(
+                "M3 17V7a2.2 2.2 0 0 1 2.2-2.2h3.4a2.2 2.2 0 0 1 1.5.6l1 .9a2.2 2.2 0 0 0 \
+                 1.5.6h6.2A2.2 2.2 0 0 1 21 9.1V17a2.2 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 17z",
+            ),
+            Path("M3 10.6h18"),
         ],
+        SidebarIconKind::Downloads => {
+            &[Circle(12.0, 12.0, 8.5), Path("M12 7.4v8.8M8.7 12.9l3.3 3.3 3.3-3.3")]
+        }
         SidebarIconKind::Pictures => &[
-            Rect(3.5, 4.5, 17.0, 15.0, 2.0),
-            Path("M3.8 17l5-5.5 4.5 4.5 2.5-2.5 4.3 4.3"),
-            Circle(16.0, 8.5, 1.6),
+            Rect(3.0, 4.8, 18.0, 14.4, 2.6),
+            Path("M4 18l5.2-5.6 3.6 3.8 2.6-2.6 5 4.6"),
+            Dot(15.8, 9.0, 1.7),
         ],
         SidebarIconKind::Music => &[
-            Path("M9 17V6.5l10-2v10.5M9 9.5l10-2"),
-            Circle(7.0, 17.0, 2.0),
-            Circle(17.0, 15.0, 2.0),
+            Path("M8.9 17.6V6.4l10.4-2.6v11.4M8.9 9.8l10.4-2.6"),
+            Dot(6.5, 17.6, 2.8),
+            Dot(16.9, 15.2, 2.8),
         ],
         SidebarIconKind::Videos => &[
-            Rect(3.5, 9.5, 17.0, 10.5, 1.5),
-            Path("M3.9 9.5l-.5-2.6a1.3 1.3 0 0 1 1-1.5l13.8-2.6a1.3 1.3 0 0 1 1.5 1l.5 2.6z"),
-            Path("M8.3 4.6l2.3 3.6M13.4 3.7l2.3 3.6"),
-            Path("M10.5 12.5v4.5l3.8-2.25z"),
+            Rect(3.0, 4.8, 18.0, 14.4, 2.6),
+            Path("M7.4 4.8v14.4M16.6 4.8v14.4"),
+            Path("M3 9.6h4.4M3 14.4h4.4M16.6 9.6h4.4M16.6 14.4h4.4"),
         ],
         SidebarIconKind::ThisPc => &[
-            Rect(5.0, 5.0, 14.0, 10.0, 1.2),
-            Path("M2.5 17h19l-.9 1.8a1.3 1.3 0 0 1-1.2.7H4.6a1.3 1.3 0 0 1-1.2-.7z"),
+            Rect(3.0, 4.0, 18.0, 12.4, 2.4),
+            Path("M12 16.4v3.6M8 20h8"),
         ],
         SidebarIconKind::Drive => &[
-            Rect(3.0, 6.5, 18.0, 11.0, 2.5),
-            Path("M3 12.5h18M6 15h5"),
-            Dot(17.5, 15.0, 0.7),
+            Path(
+                "M3 14.6l2.5-7.5A2.4 2.4 0 0 1 7.8 5.4h8.4a2.4 2.4 0 0 1 2.3 1.7l2.5 7.5v1.8a2.2 \
+                 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 16.4z",
+            ),
+            Path("M3.4 13.4h17.2"),
+            Dot(17.2, 16.1, 1.0),
         ],
         SidebarIconKind::OneDrive => &[Path(
-            "M7.5 18.5h10a3.5 3.5 0 0 0 .3-7A5.5 5.5 0 0 0 7.3 10.6a4 4 0 0 0 .2 7.9z",
+            "M7.4 18.4h9.8a3.8 3.8 0 0 0 .7-7.5A6 6 0 0 0 6.6 9.8a4.4 4.4 0 0 0 .8 8.6z",
         )],
         SidebarIconKind::TagDot(_) => &[Dot(CENTER, CENTER, LIVE * 0.25)],
     }
@@ -124,6 +127,8 @@ struct Outline {
     segments: Vec<(Point, Point)>,
     /// Filled circles: centre and how far the disc reaches past the pen's own round tip.
     dots: Vec<(Point, f32)>,
+    /// Closed lines whose inside is solid.
+    solids: Vec<Vec<(Point, Point)>>,
     weight: f32,
     /// Where the upright (x) and level (y) strokes run: what is worth a whole pixel.
     stems_x: Vec<f32>,
@@ -155,6 +160,12 @@ impl Outline {
                     outline.arc((x + r, y), r, false, true, (x - r, y));
                 }
                 Dot(x, y, r) => outline.dots.push(((x, y), (r - STROKE * 0.5).max(0.0))),
+                Solid(closed) => {
+                    let inside = Self::of(closed);
+                    outline.stems_x.extend(inside.stems_x);
+                    outline.stems_y.extend(inside.stems_y);
+                    outline.solids.push(inside.segments);
+                }
             }
         }
         for stems in [&mut outline.stems_x, &mut outline.stems_y] {
@@ -259,7 +270,7 @@ impl Outline {
         let put = |p: Point| {
             (xs.snap(place(p.0)).clamp(low, high), ys.snap(place(p.1)).clamp(low, high))
         };
-        for (a, b) in &mut self.segments {
+        for (a, b) in self.segments.iter_mut().chain(self.solids.iter_mut().flatten()) {
             (*a, *b) = (put(*a), put(*b));
         }
         for (center, reach) in &mut self.dots {
@@ -276,8 +287,22 @@ impl Outline {
             .iter()
             .map(|&(a, b)| mako_ui::sdf::segment(x, y, a.0, a.1, b.0, b.1));
         let dots = self.dots.iter().map(|&((cx, cy), reach)| (x - cx).hypot(y - cy) - reach);
-        strokes.chain(dots).fold(f32::MAX, f32::min) - self.weight * 0.5
+        let pen = strokes.chain(dots).fold(f32::MAX, f32::min) - self.weight * 0.5;
+        self.solids.iter().map(|closed| inside(closed, x, y)).fold(pen, f32::min)
     }
+}
+
+/// Signed distance from `(x, y)` to the closed line `closed`, negative inside it.
+fn inside(closed: &[(Point, Point)], x: f32, y: f32) -> f32 {
+    let mut distance = f32::MAX;
+    let mut within = false;
+    for &(a, b) in closed {
+        distance = distance.min(mako_ui::sdf::segment(x, y, a.0, a.1, b.0, b.1));
+        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+            within = !within;
+        }
+    }
+    if within { -distance } else { distance }
 }
 
 /// Moves one axis so its stems fall on whole pixels, carrying what is between them along.
@@ -368,11 +393,12 @@ mod tests {
     use super::*;
     use finder_core::TagColor;
 
-    const KINDS: [SidebarIconKind; 13] = [
+    const KINDS: [SidebarIconKind; 14] = [
         SidebarIconKind::Recents,
         SidebarIconKind::Applications,
         SidebarIconKind::Desktop,
         SidebarIconKind::Documents,
+        SidebarIconKind::Folder,
         SidebarIconKind::Downloads,
         SidebarIconKind::Pictures,
         SidebarIconKind::Music,
@@ -384,7 +410,7 @@ mod tests {
         SidebarIconKind::TagDot(TagColor::Blue),
     ];
     /// The sidebar's icons at 100%, 125%, 150% and 200%.
-    const SIDEBAR_SIZES: [u32; 4] = [15, 19, 23, 30];
+    const SIDEBAR_SIZES: [u32; 4] = [19, 24, 29, 38];
 
     #[test]
     fn every_icon_has_its_own_mask_at_every_size() {
@@ -418,17 +444,26 @@ mod tests {
 
     #[test]
     fn straight_strokes_are_sharp_at_every_scale() {
-        // The desk's top is the widest line of the set: a row of solid pixels, and the rows
-        // beside it nearly clear.
+        // The folder's three level lines: rows of solid pixels, and the rows beside them nearly
+        // clear.
         for size in SIDEBAR_SIZES {
             let side = size as usize;
-            let mask = mask(SidebarIconKind::Desktop, size);
-            let column: Vec<u8> = (0..side).map(|y| mask[y * side + side / 5]).collect();
+            let mask = mask(SidebarIconKind::Folder, size);
+            let column: Vec<u8> = (0..side).map(|y| mask[y * side + side * 3 / 5]).collect();
             let solid = column.iter().filter(|&&a| a > 215).count();
             let smeared = column.iter().filter(|&&a| (90..=200).contains(&a)).count();
-            assert!(solid >= 1, "no solid row at {size}: {column:?}");
+            assert!(solid >= 3, "a line is not solid at {size}: {column:?}");
             assert_eq!(smeared, 0, "smeared at {size}: {column:?}");
         }
+    }
+
+    #[test]
+    fn a_solid_part_is_full_and_ends_at_its_edge() {
+        let square: &[Shape] = &[Solid(&[Rect(6.0, 6.0, 12.0, 12.0, 0.0)])];
+        let outline = Outline::of(square);
+        assert!((outline.distance(12.0, 12.0) + 6.0).abs() < 1e-3);
+        assert!(outline.distance(6.0, 12.0).abs() < 1e-3);
+        assert!((outline.distance(3.0, 12.0) - 3.0).abs() < 1e-3);
     }
 
     #[test]

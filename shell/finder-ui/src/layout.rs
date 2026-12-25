@@ -290,7 +290,7 @@ impl FinderLayout {
         let traffic_lights = chrome.traffic_lights;
 
         // Sidebar scrollable sections
-        let sb_top = traffic_lights.close.bottom() + (14.0 * s).round();
+        let sb_top = traffic_lights.close.bottom() + (18.0 * s).round();
         let sidebar_scroll_viewport = RectF::new(
             sidebar_rect.x,
             sb_top,
@@ -299,22 +299,22 @@ impl FinderLayout {
         );
         let mut cursor_y = sidebar_scroll_viewport.y - sidebar_scroll;
         let mut sidebar_sections = Vec::with_capacity(model.sidebar_sections.len());
-        let item_h = (27.0 * s).round();
-        let header_h = (20.0 * s).round();
-        let section_gap = (10.0 * s).round();
-        let item_pad_x = (8.0 * s).round();
+        // Rows and titles are as tall as macOS has them: 32, and the title low in its own.
+        let item_h = (32.0 * s).round();
+        let header_h = (17.0 * s).round();
+        let item_pad_x = (10.0 * s).round();
 
         for (sec_idx, section) in model.sidebar_sections.iter().enumerate() {
-            if sec_idx > 0 {
-                cursor_y += section_gap;
-            }
+            let title_h = if section.title.is_empty() { 0.0 } else { header_h };
             let title_rect = RectF::new(
-                sidebar_rect.x + 14.0 * s,
-                cursor_y,
-                sidebar_rect.width - 24.0 * s,
-                header_h,
+                sidebar_rect.x + item_pad_x + (6.0 * s).round(),
+                cursor_y + if title_h > 0.0 { item_h - header_h } else { 0.0 },
+                (sidebar_rect.width - 2.0 * item_pad_x - (6.0 * s).round()).max(40.0),
+                title_h,
             );
-            cursor_y += header_h + 2.0 * s;
+            if title_h > 0.0 {
+                cursor_y += item_h;
+            }
 
             let mut items = Vec::with_capacity(section.items.len());
             for item_idx in 0..section.items.len() {
@@ -329,7 +329,7 @@ impl FinderLayout {
                     item_idx,
                     rect,
                 });
-                cursor_y += item_h + (1.0 * s).round();
+                cursor_y += item_h;
             }
             sidebar_sections.push(SidebarSectionLayout {
                 section_idx: sec_idx,
@@ -1367,6 +1367,31 @@ mod tests {
             let l = FinderLayout::compute(&model, 900.0, height, 1.0, 0.0, 0.0, 0.0);
             let insp = l.preview_inspector.expect("preview inspector");
             assert!(insp.action_quick_look.y >= insp.tag_dots[0].bottom(), "at {height}");
+        }
+    }
+
+    #[test]
+    fn a_sidebar_title_takes_a_row_and_no_title_takes_none() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let place = FinderLocation::Directory(PathBuf::from(r"C:\Files"));
+            let mut model = FinderModel::new(FinderConfig::default(), TagStore::new(), place, 0);
+            model.rebuild_sidebar(&[], Vec::new());
+            let l = FinderLayout::compute(&model, 1140.0 * s, 700.0 * s, s, 0.0, 0.0, 0.0);
+            let row = (32.0 * s).round();
+            assert_eq!(l.sidebar_sections[0].title_rect.height, 0.0);
+            assert_eq!(l.sidebar_sections[0].items[0].rect.y, l.sidebar_scroll_viewport.y);
+            let mut below = l.sidebar_scroll_viewport.y;
+            for (i, section) in l.sidebar_sections.iter().enumerate() {
+                if i > 0 {
+                    let title = section.title_rect;
+                    assert!(title.y >= below && title.bottom() <= below + row, "{i} at {s}");
+                    below += row;
+                }
+                for item in &section.items {
+                    assert_eq!((item.rect.y, item.rect.height), (below, row));
+                    below += row;
+                }
+            }
         }
     }
 

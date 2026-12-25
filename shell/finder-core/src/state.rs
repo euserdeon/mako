@@ -1135,7 +1135,8 @@ impl FinderModel {
         self.theme = FinderTheme::from_mode(self.config.theme);
     }
 
-    /// Rebuilds the macOS sidebar sections (`Favorites`, optional `OneDrive`, `Locations`, `Tags`).
+    /// Rebuilds the macOS sidebar sections (Recents, `Favorites`, optional `OneDrive`, `Locations`,
+    /// `Tags`).
     pub fn rebuild_sidebar(
         &mut self,
         known_folders: &[(shell_ports::KnownFolderKind, String, PathBuf)],
@@ -1145,13 +1146,14 @@ impl FinderModel {
         let t = finder_strings();
         self.drives = drives;
 
-        let mut favorites = Vec::new();
-        favorites.push(SidebarItem {
+        // Recents stands alone above the sections, with no title.
+        let recents = SidebarItem {
             id: "fav:recents".to_string(),
             label: t.recents.to_string(),
             icon: SidebarIconKind::Recents,
             location: FinderLocation::Recents,
-        });
+        };
+        let mut favorites = Vec::new();
         favorites.push(SidebarItem {
             id: "fav:applications".to_string(),
             label: t.applications.to_string(),
@@ -1201,7 +1203,7 @@ impl FinderModel {
                 favorites.push(SidebarItem {
                     id: format!("fav:pin:{pin_key}"),
                     label,
-                    icon: SidebarIconKind::Documents,
+                    icon: SidebarIconKind::Folder,
                     location: FinderLocation::Directory(pin.clone()),
                 });
             }
@@ -1233,10 +1235,10 @@ impl FinderModel {
             })
             .collect();
 
-        let mut sections = vec![SidebarSection {
-            title: t.favorites.to_string(),
-            items: favorites,
-        }];
+        let mut sections = vec![
+            SidebarSection { title: String::new(), items: vec![recents] },
+            SidebarSection { title: t.favorites.to_string(), items: favorites },
+        ];
         if !onedrive_items.is_empty() {
             sections.push(SidebarSection {
                 title: "OneDrive".to_string(),
@@ -1631,5 +1633,21 @@ mod tests {
         let (fwd_b, fwd_scroll_b) = tab.go_forward_with_scroll(30.0).expect("forward to B");
         assert_eq!(fwd_b, FinderLocation::Directory(PathBuf::from(r"C:\B")));
         assert!((fwd_scroll_b - 480.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn recents_stands_alone_above_the_titled_sections() {
+        let place = FinderLocation::Directory(PathBuf::from(r"C:\Files"));
+        let mut config = FinderConfig::default();
+        config.pinned_favorites.push(PathBuf::from(r"C:\Projects"));
+        let mut model = FinderModel::new(config, TagStore::new(), place, 0);
+        model.rebuild_sidebar(&[], Vec::new());
+        let sections = &model.sidebar_sections;
+        assert!(sections[0].title.is_empty());
+        let first: Vec<_> = sections[0].items.iter().map(|item| item.icon).collect();
+        assert_eq!(first, [SidebarIconKind::Recents]);
+        assert!(sections[1..].iter().all(|section| !section.title.is_empty()));
+        let favorites: Vec<_> = sections[1].items.iter().map(|item| item.icon).collect();
+        assert_eq!(favorites, [SidebarIconKind::Applications, SidebarIconKind::Folder]);
     }
 }

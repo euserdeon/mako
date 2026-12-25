@@ -163,7 +163,7 @@ fn finder_sidebar_snapshot() {
     let now_local = LocalDateTime { year: 2026, month: 12, day: 4, hour: 18, minute: 0, second: 0 };
     for (theme_name, theme) in [("dark", FinderThemeMode::Dark), ("light", FinderThemeMode::Light)] {
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let (w, h) = ((900.0 * scale) as usize, (760.0 * scale) as usize);
+            let (w, h) = ((900.0 * scale) as usize, (860.0 * scale) as usize);
             let mut columns = Vec::new();
             let mut column_w = 0;
             for state in 0..6 {
@@ -189,6 +189,7 @@ fn finder_sidebar_snapshot() {
                     is_removable: false,
                     is_network: false,
                 };
+                m.config.pinned_favorites = vec![PathBuf::from(r"C:\Projects")];
                 with_language(Language::PtBr, || m.rebuild_sidebar(&folders, vec![drive]));
                 let accent = match state {
                     3 => AccentColor::Purple,
@@ -203,7 +204,7 @@ fn finder_sidebar_snapshot() {
                 }
                 let mut ctrl = FinderController::new(m, w as f32, h as f32, scale);
                 if state == 1 {
-                    let row = ctrl.layout.sidebar_sections[0].items[5].rect;
+                    let row = ctrl.layout.sidebar_sections[1].items[4].rect;
                     let (x, y) = (row.center_x(), row.center_y());
                     ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
                 }
