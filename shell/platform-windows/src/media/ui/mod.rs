@@ -276,7 +276,8 @@ pub(crate) struct UiVisualState {
     pub subtitle_key: Option<SubtitlePaintKey>,
     pub chapter_idx: Option<usize>,
     pub scrub_bounds: Option<RectF>,
-    pub scrub_hover_pts_us: Option<i64>,
+    pub scrub_hover_sec: Option<i64>,
+    pub scrub_chapter_idx: Option<usize>,
     pub scrub_thumb_stamp: Option<(i64, u32, u32)>,
     pub status_banner: Option<String>,
 }
@@ -293,7 +294,8 @@ pub(crate) struct DynamicUiInput<'a> {
     pub subtitle_key: Option<SubtitlePaintKey>,
     pub chapter_idx: Option<usize>,
     pub scrub_bounds: Option<RectF>,
-    pub scrub_hover_pts_us: Option<i64>,
+    pub scrub_hover_sec: Option<i64>,
+    pub scrub_chapter_idx: Option<usize>,
     pub scrub_thumb_stamp: Option<(i64, u32, u32)>,
     pub status_banner: Option<&'a str>,
 }
@@ -354,7 +356,8 @@ pub(crate) fn compute_dynamic_damage(
     }
 
     let scrub_changed = input.scrub_bounds != prev.scrub_bounds
-        || input.scrub_hover_pts_us != prev.scrub_hover_pts_us
+        || input.scrub_hover_sec != prev.scrub_hover_sec
+        || input.scrub_chapter_idx != prev.scrub_chapter_idx
         || input.scrub_thumb_stamp != prev.scrub_thumb_stamp;
     if scrub_changed {
         if let Some(old) = prev.scrub_bounds {
@@ -364,7 +367,8 @@ pub(crate) fn compute_dynamic_damage(
             damage.mark(new);
         }
         prev.scrub_bounds = input.scrub_bounds;
-        prev.scrub_hover_pts_us = input.scrub_hover_pts_us;
+        prev.scrub_hover_sec = input.scrub_hover_sec;
+        prev.scrub_chapter_idx = input.scrub_chapter_idx;
         prev.scrub_thumb_stamp = input.scrub_thumb_stamp;
     }
 
@@ -908,8 +912,8 @@ impl MediaApp {
                 self.clock.reset_for_seek(0, now_us);
                 self.clock.set_paused(true, now_us);
                 let limits = self.decode_limits();
+                self.thumb_worker.close();
                 self.backend.open(&path, generation, &limits);
-                self.thumb_worker.open(&path, limits);
                 self.damage.mark_full();
             }
             PlaybackEffect::ResumeBackend => {
@@ -1208,7 +1212,7 @@ impl MediaApp {
                     self.select_subtitle_by_id(Some(sub_id));
                 }
 
-                // Configure VideoPresenter & SwapChainLayer.
+                // Configure VideoPresenter, SwapChainLayer, and video-only ThumbnailWorker.
                 if self.metadata.has_video {
                     self.recompute_layout(window);
                     if let Some(p) = self.presenter.as_mut() {
@@ -1220,9 +1224,16 @@ impl MediaApp {
                         let _ = p.set_layer_visible(true);
                     }
                     self.flush_presenter_resize();
-                } else if let Some(p) = self.presenter.as_mut() {
-                    p.clear();
-                    let _ = p.set_layer_visible(false);
+                    if let Some(src) = self.session.source() {
+                        let limits = self.decode_limits();
+                        self.thumb_worker.open(src, limits);
+                    }
+                } else {
+                    self.thumb_worker.close();
+                    if let Some(p) = self.presenter.as_mut() {
+                        p.clear();
+                        let _ = p.set_layer_visible(false);
+                    }
                 }
                 self.sync_glass_backdrop_width(window);
 
@@ -1663,27 +1674,40 @@ impl MediaApp {
             .iter()
             .position(|c| c.contains(position_us));
 
-        let (scrub_bounds, scrub_hover_pts_us, scrub_thumb_stamp) =
+        let (scrub_bounds, scrub_hover_sec, scrub_chapter_idx, scrub_thumb_stamp) =
             if let Some(frac) = self.scrub.hover_fraction() {
                 let hover_pts = self.scrub.hover_pts_us();
-                let has_ch = self
+                let ch_idx = self
                     .metadata
-                    .chapter_at(hover_pts)
-                    .is_some_and(|c| !c.title.is_empty());
-                let thumb = self.scrub.hover_bucket().and_then(|bucket| {
-                    self.thumb_worker
-                        .get_exact(bucket)
-                        .or_else(|| self.thumb_worker.get_nearest(hover_pts, 15_000_000))
-                });
+                    .chapters
+                    .iter()
+                    .position(|c| c.contains(hover_pts) && !c.title.is_empty());
+                let thumb = if has_video {
+                    self.scrub.hover_bucket().and_then(|bucket| {
+                        self.thumb_worker
+                            .get_exact(bucket)
+                            .or_else(|| self.thumb_worker.get_nearest(hover_pts, 15_000_000))
+                    })
+                } else {
+                    None
+                };
                 let (tw, th) = thumb.as_ref().map_or((0, 0), |t| (t.width, t.height));
                 let stamp = thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
                 (
-                    Some(scrub_popover_bounds(&self.layout, frac, tw, th, has_ch)),
-                    Some(hover_pts),
+                    Some(scrub_popover_bounds(
+                        &self.layout,
+                        frac,
+                        has_video,
+                        tw,
+                        th,
+                        ch_idx.is_some(),
+                    )),
+                    Some(hover_pts.max(0) / 1_000_000),
+                    ch_idx,
                     stamp,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             };
 
         let input = DynamicUiInput {
@@ -1696,7 +1720,8 @@ impl MediaApp {
             subtitle_key,
             chapter_idx,
             scrub_bounds,
-            scrub_hover_pts_us,
+            scrub_hover_sec,
+            scrub_chapter_idx,
             scrub_thumb_stamp,
             status_banner: status_banner.as_deref(),
         };
@@ -1736,18 +1761,26 @@ impl MediaApp {
             .and_then(|i| self.metadata.chapters.get(i))
             .map(|c| c.title.as_str())
             .filter(|t| !t.is_empty());
-        let scrub_chapter = self
-            .scrub
-            .hover_fraction()
-            .and_then(|_| self.metadata.chapter_at(self.scrub.hover_pts_us()))
-            .map(|c| c.title.as_str())
-            .filter(|t| !t.is_empty());
-        let scrub_thumb = self.scrub.hover_bucket().and_then(|bucket| {
-            self.thumb_worker.get_exact(bucket).or_else(|| {
-                self.thumb_worker
-                    .get_nearest(self.scrub.hover_pts_us(), 15_000_000)
-            })
+        let scrub_chapter_idx = self.scrub.hover_fraction().and_then(|_| {
+            let pts = self.scrub.hover_pts_us();
+            self.metadata
+                .chapters
+                .iter()
+                .position(|c| c.contains(pts) && !c.title.is_empty())
         });
+        let scrub_chapter = scrub_chapter_idx
+            .and_then(|i| self.metadata.chapters.get(i))
+            .map(|c| c.title.as_str());
+        let scrub_thumb = if has_video {
+            self.scrub.hover_bucket().and_then(|bucket| {
+                self.thumb_worker.get_exact(bucket).or_else(|| {
+                    self.thumb_worker
+                        .get_nearest(self.scrub.hover_pts_us(), 15_000_000)
+                })
+            })
+        } else {
+            None
+        };
         let status_banner = self.status_banner_text();
 
         let strings = self.strings();
@@ -1789,12 +1822,20 @@ impl MediaApp {
         };
         self.visual.scrub_bounds = self.scrub.hover_fraction().map(|frac| {
             let (tw, th) = scrub_thumb.as_ref().map_or((0, 0), |t| (t.width, t.height));
-            scrub_popover_bounds(&self.layout, frac, tw, th, scrub_chapter.is_some())
+            scrub_popover_bounds(
+                &self.layout,
+                frac,
+                has_video,
+                tw,
+                th,
+                scrub_chapter.is_some(),
+            )
         });
-        self.visual.scrub_hover_pts_us = self
+        self.visual.scrub_hover_sec = self
             .scrub
             .hover_fraction()
-            .map(|_| self.scrub.hover_pts_us());
+            .map(|_| self.scrub.hover_pts_us().max(0) / 1_000_000);
+        self.visual.scrub_chapter_idx = scrub_chapter_idx;
         self.visual.scrub_thumb_stamp = scrub_thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
         self.visual.status_banner = status_banner.clone();
 
@@ -2681,7 +2722,9 @@ impl AppWindowHandler for MediaApp {
                         let action = self
                             .thumb_worker
                             .with_cache(|cache| self.scrub.on_hover_move(frac, dur, now_us, cache));
-                        if let ScrubAction::DecodeThumbnail(req) = action {
+                        if self.metadata.has_video
+                            && let ScrubAction::DecodeThumbnail(req) = action
+                        {
                             self.thumb_worker.request(req);
                         }
                     } else if self.scrub.is_visible() {
@@ -2932,8 +2975,10 @@ impl AppWindowHandler for MediaApp {
                 self.drain_async_channels(window);
                 self.present_pending_video_frames(false);
 
-                // Poll debounced scrub hover thumbnail dispatch.
-                if let Some(dur) = self.session.duration_us() {
+                // Poll debounced scrub hover thumbnail dispatch (video streams only).
+                if self.metadata.has_video
+                    && let Some(dur) = self.session.duration_us()
+                {
                     let now_us = self.mono_us();
                     let action = self
                         .thumb_worker
@@ -3154,7 +3199,8 @@ mod tests {
                     subtitle_key: Some(sub_key_a),
                     chapter_idx: None,
                     scrub_bounds: None,
-                    scrub_hover_pts_us: None,
+                    scrub_hover_sec: None,
+                    scrub_chapter_idx: None,
                     scrub_thumb_stamp: None,
                     status_banner: None,
                 },
@@ -3180,7 +3226,8 @@ mod tests {
                 subtitle_key: Some(sub_key_b),
                 chapter_idx: None,
                 scrub_bounds: None,
-                scrub_hover_pts_us: None,
+                scrub_hover_sec: None,
+                scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
                 status_banner: None,
             },
@@ -3228,7 +3275,8 @@ mod tests {
                 subtitle_key: None,
                 chapter_idx: None,
                 scrub_bounds: None,
-                scrub_hover_pts_us: None,
+                scrub_hover_sec: None,
+                scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
                 status_banner: None,
             },
@@ -3250,7 +3298,8 @@ mod tests {
                 subtitle_key: None,
                 chapter_idx: None,
                 scrub_bounds: None,
-                scrub_hover_pts_us: None,
+                scrub_hover_sec: None,
+                scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
                 status_banner: None,
             },
@@ -3304,5 +3353,107 @@ mod tests {
         assert_eq!(pixels.len(), 0);
         assert_eq!(pixels.capacity(), 0);
         assert!(!damage.is_dirty());
+    }
+
+    #[test]
+    fn dynamic_damage_throttles_scrub_jitter_and_updates_popover_union_only() {
+        let layout = Layout::compute(LayoutInput {
+            width: 1040,
+            height: 640,
+            dpi_scale: 1.0,
+            full_screen: false,
+            has_media: true,
+            has_video: true,
+            hud_alpha: 1.0,
+            playlist_progress: 0.0,
+            playlist_len: 0,
+            playlist_scroll_px: 0.0,
+        });
+        let pop_a = scrub_popover_bounds(&layout, 0.25, true, 160, 90, false);
+        let pop_b = scrub_popover_bounds(&layout, 0.50, true, 160, 90, false);
+        let mut prev = UiVisualState {
+            elapsed_sec: 10,
+            seek_px: ((10_000_000.0 / 120_000_000.0) * layout.seek_track.width as f64).round()
+                as i32,
+            hud_alpha_q: 255,
+            scrub_bounds: Some(pop_a),
+            scrub_hover_sec: Some(30),
+            scrub_chapter_idx: None,
+            scrub_thumb_stamp: Some((30_000_000, 160, 90)),
+            ..UiVisualState::default()
+        };
+
+        // Identical pixel-snapped popover rect, formatted second, and thumbnail -> 0 damage.
+        let mut jitter = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: true,
+                position_us: 10_000_000,
+                duration_us: Some(120_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub_bounds: Some(pop_a),
+                scrub_hover_sec: Some(30),
+                scrub_chapter_idx: None,
+                scrub_thumb_stamp: Some((30_000_000, 160, 90)),
+                status_banner: None,
+            },
+            &mut jitter,
+        );
+        assert!(!jitter.is_dirty());
+
+        // Moving popover to a new position marks ONLY old and new popover rects (not full screen).
+        let mut moved = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: true,
+                position_us: 10_000_000,
+                duration_us: Some(120_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub_bounds: Some(pop_b),
+                scrub_hover_sec: Some(60),
+                scrub_chapter_idx: None,
+                scrub_thumb_stamp: Some((30_000_000, 160, 90)),
+                status_banner: None,
+            },
+            &mut moved,
+        );
+        assert!(moved.is_dirty());
+        assert!(!moved.full);
+        assert_eq!(moved.parts, vec![pop_a, pop_b]);
+
+        // Arriving thumbnail updates ONLY the current popover rect.
+        let mut thumb_arrived = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: true,
+                position_us: 10_000_000,
+                duration_us: Some(120_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub_bounds: Some(pop_b),
+                scrub_hover_sec: Some(60),
+                scrub_chapter_idx: None,
+                scrub_thumb_stamp: Some((60_000_000, 160, 90)),
+                status_banner: None,
+            },
+            &mut thumb_arrived,
+        );
+        assert!(thumb_arrived.is_dirty());
+        assert!(!thumb_arrived.full);
+        assert_eq!(thumb_arrived.parts, vec![pop_b]);
     }
 }

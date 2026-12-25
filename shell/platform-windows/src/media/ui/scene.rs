@@ -135,8 +135,19 @@ impl MediaScene {
         let hud_bounds = hud_capsule_bounds(layout);
         let banner_bounds = status_banner_band(layout);
         let scrub_bounds = view.scrub_hover_fraction.map(|frac| {
-            let (tw, th) = view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height));
-            scrub_popover_bounds(layout, frac, tw, th, view.scrub_chapter_title.is_some())
+            let (tw, th) = if view.has_video {
+                view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height))
+            } else {
+                (0, 0)
+            };
+            scrub_popover_bounds(
+                layout,
+                frac,
+                view.has_video,
+                tw,
+                th,
+                view.scrub_chapter_title.is_some(),
+            )
         });
 
         for dirty in dirty_rects {
@@ -909,72 +920,153 @@ impl MediaScene {
         alpha: f32,
     ) {
         let s = layout.scale;
-        let (tw, th) = view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height));
-        let pop = layout.scrub_popover_rect(fraction, tw, th, view.scrub_chapter_title.is_some());
-        let radius = (CornerRadius::CARD * s).round();
-        let pad = (6.0 * s).round();
+        let (tw, th) = if view.has_video {
+            view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height))
+        } else {
+            (0, 0)
+        };
+        let pop = layout.scrub_popover_rect(
+            fraction,
+            view.has_video,
+            tw,
+            th,
+            view.scrub_chapter_title.is_some(),
+        );
+        let dark_surface = view.has_video || view.tokens.dark;
+        let radius = if view.has_video {
+            (CornerRadius::CARD * s).round()
+        } else {
+            (pop.height * 0.5).min((CornerRadius::CARD * s).round())
+        };
 
         canvas.drop_shadow(
             pop,
             radius,
             (16.0 * s).round(),
             (6.0 * s).round(),
-            with_alpha(0xFF_000000, 0.45 * alpha),
+            with_alpha(
+                0xFF_000000,
+                (if dark_surface { 0.45 } else { 0.16 }) * alpha,
+            ),
         );
-        canvas.fill_rounded_rect(pop, radius, with_alpha(0xFF_18181C, 0.94 * alpha));
+        let fill = if dark_surface {
+            with_alpha(0xFF_18181C, 0.94 * alpha)
+        } else {
+            with_alpha(0xFF_FFFFFF, 0.94 * alpha)
+        };
+        canvas.fill_rounded_rect(pop, radius, fill);
         canvas.stroke_rounded_rect_specular(
             pop,
             radius,
-            with_alpha(0xFF_FFFFFF, 0.28 * alpha),
-            with_alpha(0xFF_FFFFFF, 0.08 * alpha),
+            with_alpha(
+                0xFF_FFFFFF,
+                (if dark_surface { 0.28 } else { 0.90 }) * alpha,
+            ),
+            with_alpha(
+                if dark_surface {
+                    0xFF_FFFFFF
+                } else {
+                    0xFF_000000
+                },
+                (if dark_surface { 0.08 } else { 0.12 }) * alpha,
+            ),
         );
 
-        let label_h = if view.scrub_chapter_title.is_some() {
-            (36.0 * s).round()
+        let ts_color = if dark_surface {
+            with_alpha(0xFF_FFFFFF, 0.94 * alpha)
         } else {
-            (22.0 * s).round()
+            with_alpha(view.tokens.primary, alpha)
         };
-        let img_rect = RectF::new(
-            pop.x + pad,
-            pop.y + pad,
-            (pop.width - pad * 2.0).max(8.0),
-            (pop.height - label_h - pad * 2.0).max(8.0),
-        );
-        canvas.fill_rounded_rect(img_rect, (6.0 * s).round(), with_alpha(0xFF_28282E, alpha));
-        if let Some(thumb) = view.scrub_thumbnail {
-            blit_thumbnail_into_canvas(canvas, thumb, img_rect, alpha);
-        }
-
+        let ch_color = if dark_surface {
+            with_alpha(0xFF_C4C4CC, 0.85 * alpha)
+        } else {
+            with_alpha(view.tokens.secondary, alpha)
+        };
         let ts = format_time_us(view.scrub_hover_pts_us);
-        let ts_rect = RectF::new(
-            pop.x + pad,
-            img_rect.bottom() + (3.0 * s).round(),
-            pop.width - pad * 2.0,
-            (16.0 * s).round(),
-        );
-        self.text.draw_text_centered(
-            canvas,
-            &ts,
-            ts_rect,
-            FontFace::Mono,
-            (Typography::FOOTNOTE * s).round(),
-            with_alpha(0xFF_FFFFFF, 0.94 * alpha),
-        );
-        if let Some(ch) = view.scrub_chapter_title {
-            let ch_rect = RectF::new(
+
+        if view.has_video {
+            let pad = (6.0 * s).round();
+            let label_h = if view.scrub_chapter_title.is_some() {
+                (36.0 * s).round()
+            } else {
+                (22.0 * s).round()
+            };
+            let img_rect = RectF::new(
                 pop.x + pad,
-                ts_rect.bottom(),
+                pop.y + pad,
+                (pop.width - pad * 2.0).max(8.0),
+                (pop.height - label_h - pad * 2.0).max(8.0),
+            );
+            canvas.fill_rounded_rect(img_rect, (6.0 * s).round(), with_alpha(0xFF_28282E, alpha));
+            if let Some(thumb) = view.scrub_thumbnail {
+                blit_thumbnail_into_canvas(canvas, thumb, img_rect, alpha);
+            }
+
+            let ts_rect = RectF::new(
+                pop.x + pad,
+                img_rect.bottom() + (3.0 * s).round(),
                 pop.width - pad * 2.0,
-                (15.0 * s).round(),
+                (16.0 * s).round(),
             );
             self.text.draw_text_centered(
                 canvas,
-                ch,
-                ch_rect,
-                FontFace::Regular,
-                (Typography::MICRO * s).round(),
-                with_alpha(0xFF_C4C4CC, 0.85 * alpha),
+                &ts,
+                ts_rect,
+                FontFace::Mono,
+                (Typography::FOOTNOTE * s).round(),
+                ts_color,
             );
+            if let Some(ch) = view.scrub_chapter_title {
+                let ch_rect = RectF::new(
+                    pop.x + pad,
+                    ts_rect.bottom(),
+                    pop.width - pad * 2.0,
+                    (15.0 * s).round(),
+                );
+                self.text.draw_text_centered(
+                    canvas,
+                    ch,
+                    ch_rect,
+                    FontFace::Regular,
+                    (Typography::MICRO * s).round(),
+                    ch_color,
+                );
+            }
+        } else {
+            let pad_x = (8.0 * s).round();
+            let pad_y = (5.0 * s).round();
+            let inner_w = (pop.width - pad_x * 2.0).max(16.0);
+            if let Some(ch) = view.scrub_chapter_title {
+                let ts_rect = RectF::new(pop.x + pad_x, pop.y + pad_y, inner_w, (16.0 * s).round());
+                let ch_rect =
+                    RectF::new(pop.x + pad_x, ts_rect.bottom(), inner_w, (15.0 * s).round());
+                self.text.draw_text_centered(
+                    canvas,
+                    &ts,
+                    ts_rect,
+                    FontFace::Mono,
+                    (Typography::FOOTNOTE * s).round(),
+                    ts_color,
+                );
+                self.text.draw_text_centered(
+                    canvas,
+                    ch,
+                    ch_rect,
+                    FontFace::Regular,
+                    (Typography::MICRO * s).round(),
+                    ch_color,
+                );
+            } else {
+                let ts_rect = RectF::new(pop.x + pad_x, pop.y, inner_w, pop.height);
+                self.text.draw_text_centered(
+                    canvas,
+                    &ts,
+                    ts_rect,
+                    FontFace::Mono,
+                    (Typography::FOOTNOTE * s).round(),
+                    ts_color,
+                );
+            }
         }
     }
 
@@ -1189,12 +1281,13 @@ pub(crate) fn hud_capsule_bounds(layout: &Layout) -> RectF {
 pub(crate) fn scrub_popover_bounds(
     layout: &Layout,
     fraction: f64,
+    has_video: bool,
     thumb_w: u32,
     thumb_h: u32,
     has_chapter: bool,
 ) -> RectF {
     let s = layout.scale;
-    let pop = layout.scrub_popover_rect(fraction, thumb_w, thumb_h, has_chapter);
+    let pop = layout.scrub_popover_rect(fraction, has_video, thumb_w, thumb_h, has_chapter);
     shadow_bounds(pop, (16.0 * s).round(), (6.0 * s).round())
 }
 
@@ -1806,6 +1899,87 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn audio_scrub_popover_renders_compact_pill_without_video_box() {
+        let fonts = Win32FontSource.load_ui_fonts();
+        let mut scene = MediaScene::new(&fonts);
+        let strings = media_strings_in(Language::EnUs);
+        let lights = Lights::default();
+        let sub_style = SubtitleStyle::default();
+        let w = 800usize;
+        let h = 500usize;
+        let layout = Layout::compute(LayoutInput {
+            width: w as u32,
+            height: h as u32,
+            dpi_scale: 1.0,
+            full_screen: false,
+            has_media: true,
+            has_video: false,
+            hud_alpha: 1.0,
+            playlist_progress: 0.0,
+            playlist_len: 0,
+            playlist_scroll_px: 0.0,
+        });
+
+        for dark in [false, true] {
+            let tokens = ThemeTokens::new(dark);
+            let mut baseline = vec![0u32; w * h];
+            let mut with_hover = vec![0u32; w * h];
+            let make_view = |hover: Option<f64>| MediaView {
+                strings,
+                tokens: &tokens,
+                lights: &lights,
+                title: "Track 01",
+                subtitle_caption: None,
+                state: &PlaybackState::Playing,
+                has_media: true,
+                has_video: false,
+                position_us: 30_000_000,
+                duration_us: Some(120_000_000),
+                volume: Volume::new(0.8),
+                muted: false,
+                speed: PlaybackSpeed::NORMAL,
+                full_screen: false,
+                subtitles_active: false,
+                repeat: RepeatMode::Off,
+                shuffle: false,
+                hud_alpha: 1.0,
+                seek_knob_scale: 0.0,
+                vol_knob_scale: 0.0,
+                playlist_progress: 0.0,
+                playlist_titles: &[],
+                playlist_current: None,
+                chapters: &[],
+                hovered: None,
+                pressed: None,
+                focused: None,
+                scrub_hover_fraction: hover,
+                scrub_hover_pts_us: 45_000_000,
+                scrub_chapter_title: None,
+                scrub_thumbnail: None,
+                status_banner: None,
+                audio_artist_album: Some("Artist"),
+                audio_codec_badge: Some("MP3 44100 Hz"),
+                subtitle_style: &sub_style,
+                subtitle_content: &SubtitleRenderContent::Empty,
+            };
+
+            scene.paint(&mut baseline, w, h, &layout, &make_view(None));
+            scene.paint(&mut with_hover, w, h, &layout, &make_view(Some(0.4)));
+
+            let pill = layout.scrub_popover_rect(0.4, false, 0, 0, false);
+            let cx = pill.center_x() as usize;
+            let cy = pill.center_y() as usize;
+            // Inside the compact time pill, pixels differ from baseline.
+            assert_ne!(with_hover[cy * w + cx], baseline[cy * w + cx]);
+
+            // Above the compact pill where a 160x90 video thumbnail box would have stood, pixels
+            // remain identical to the baseline audio stage (no ghost video box!).
+            let ghost_y = (pill.y - 45.0).max(0.0) as usize;
+            assert_eq!(with_hover[ghost_y * w + cx], baseline[ghost_y * w + cx]);
         }
     }
 }

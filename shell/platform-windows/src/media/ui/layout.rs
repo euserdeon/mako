@@ -510,37 +510,55 @@ impl Layout {
         ((x - self.volume_track.x) / self.volume_track.width).clamp(0.0, 1.0)
     }
 
-    /// Computes the pixel-snapped hover thumbnail popover rect anchored above `fraction` on the
+    /// Computes the pixel-snapped hover scrub popover rect anchored above `fraction` on the
     /// seekbar, clamped cleanly inside window margins.
+    ///
+    /// When `has_video` is `false` (audio-only media), returns a compact timestamp/chapter pill
+    /// without reserving an empty `160×90` video thumbnail box.
     pub(crate) fn scrub_popover_rect(
         &self,
         fraction: f64,
+        has_video: bool,
         thumb_w: u32,
         thumb_h: u32,
         has_chapter_label: bool,
     ) -> RectF {
         let s = self.scale;
-        let pad = (6.0 * s).round();
-        let label_h = if has_chapter_label {
-            (36.0 * s).round()
+        let (pop_w, pop_h) = if !has_video {
+            let pad_y = (5.0 * s).round();
+            let label_h = if has_chapter_label {
+                (32.0 * s).round()
+            } else {
+                (18.0 * s).round()
+            };
+            let w = if has_chapter_label {
+                (148.0 * s).round()
+            } else {
+                (76.0 * s).round()
+            };
+            (w, label_h + pad_y * 2.0)
         } else {
-            (22.0 * s).round()
-        };
-        let img_w = if thumb_w > 0 {
-            (thumb_w as f32).min((184.0 * s).round())
-        } else {
-            (160.0 * s).round()
-        };
-        let img_h = if thumb_w > 0 && thumb_h > 0 {
-            (img_w * (thumb_h as f32 / thumb_w as f32))
-                .round()
-                .clamp((64.0 * s).round(), (116.0 * s).round())
-        } else {
-            (90.0 * s).round()
+            let pad = (6.0 * s).round();
+            let label_h = if has_chapter_label {
+                (36.0 * s).round()
+            } else {
+                (22.0 * s).round()
+            };
+            let img_w = if thumb_w > 0 {
+                (thumb_w as f32).min((184.0 * s).round())
+            } else {
+                (160.0 * s).round()
+            };
+            let img_h = if thumb_w > 0 && thumb_h > 0 {
+                (img_w * (thumb_h as f32 / thumb_w as f32))
+                    .round()
+                    .clamp((64.0 * s).round(), (116.0 * s).round())
+            } else {
+                (90.0 * s).round()
+            };
+            (img_w + pad * 2.0, img_h + label_h + pad * 2.0)
         };
 
-        let pop_w = img_w + pad * 2.0;
-        let pop_h = img_h + label_h + pad * 2.0;
         let anchor_x =
             self.seek_track.x + self.seek_track.width * (fraction.clamp(0.0, 1.0) as f32);
         let margin = (12.0 * s).round();
@@ -635,10 +653,42 @@ mod tests {
             }
 
             // Scrub popover stays strictly within stage bounds at 0% and 100%.
-            let pop_left = layout.scrub_popover_rect(0.0, 240, 135, true);
-            let pop_right = layout.scrub_popover_rect(1.0, 240, 135, false);
+            let pop_left = layout.scrub_popover_rect(0.0, true, 240, 135, true);
+            let pop_right = layout.scrub_popover_rect(1.0, true, 240, 135, false);
             assert!(pop_left.x >= 0.0);
             assert!(pop_right.right() <= layout.stage_rect.width);
+        }
+    }
+
+    #[test]
+    fn audio_scrub_popover_is_compact_time_pill_without_video_box() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let layout = Layout::compute(LayoutInput {
+                width: (960.0 * scale) as u32,
+                height: (600.0 * scale) as u32,
+                dpi_scale: scale,
+                full_screen: false,
+                has_media: true,
+                has_video: false,
+                hud_alpha: 1.0,
+                playlist_progress: 0.0,
+                playlist_len: 1,
+                playlist_scroll_px: 0.0,
+            });
+            let audio_pill = layout.scrub_popover_rect(0.5, false, 0, 0, false);
+            let audio_chapter = layout.scrub_popover_rect(0.5, false, 0, 0, true);
+            let video_pop = layout.scrub_popover_rect(0.5, true, 0, 0, false);
+
+            assert!(
+                audio_pill.height < 40.0 * scale,
+                "audio scrub pill should be compact, got height={}",
+                audio_pill.height
+            );
+            assert!(audio_pill.width < video_pop.width);
+            assert!(audio_pill.height < video_pop.height * 0.4);
+            assert!(audio_chapter.height > audio_pill.height);
+            assert!(audio_chapter.height < video_pop.height * 0.5);
+            assert!(audio_pill.x >= 0.0 && audio_pill.right() <= layout.stage_rect.width);
         }
     }
 
