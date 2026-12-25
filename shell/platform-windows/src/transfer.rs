@@ -299,13 +299,16 @@ impl IOperationsProgressDialog_Impl for Teller_Impl {
 #[implement(IFileOperationProgressSink)]
 struct Hearer {
     from: PathBuf,
+    /// `from` as Windows spells it, which is how it tells of it: in full where `from` has a short
+    /// name (`RUNNER~1`), and in the letter case it has on the disk.
+    known_as: PathBuf,
     watch: Arc<Watch>,
 }
 
 impl Hearer_Impl {
     /// What is inside a folder is told of too, and is not written down.
     fn hear(&self, item: Ref<IShellItem>, result: HRESULT, made: Ref<IShellItem>) {
-        if item.as_ref().and_then(path_of).as_ref() != Some(&self.from) && result.is_ok() {
+        if item.as_ref().and_then(path_of).as_ref() != Some(&self.known_as) && result.is_ok() {
             return;
         }
         let mut done = held(&self.watch.done);
@@ -468,9 +471,10 @@ fn operate(paths: &[PathBuf], into: &Path, moves: bool, keep_both: bool, watch: 
         work.SetProgressDialog(&teller)?;
         let into = item_of(into)?;
         for path in paths {
-            let hearer: IFileOperationProgressSink =
-                Hearer { from: path.clone(), watch: Arc::clone(watch) }.into();
             let item = item_of(path)?;
+            let known_as = path_of(&item).unwrap_or_else(|| path.clone());
+            let hearer: IFileOperationProgressSink =
+                Hearer { from: path.clone(), known_as, watch: Arc::clone(watch) }.into();
             if moves {
                 work.MoveItem(&item, &into, PCWSTR::null(), &hearer)?;
             } else {
@@ -908,6 +912,20 @@ mod tests {
         // Where it is already it is left alone.
         assert_eq!(place.carry(&["b/two.txt"], "b", true, false), Outcome::default());
         assert_eq!(place.read("b/two.txt"), "two");
+    }
+
+    /// Windows tells of an item by the name it has for it, which may be spelled in another way than
+    /// the one asked with: a short name (`RUNNER~1`), or other letter case.
+    #[test]
+    fn what_was_asked_for_in_another_spelling_is_told_too() {
+        let place = Place::new("spelling");
+        let asked = PathBuf::from(place.at("a/two.txt").to_string_lossy().to_uppercase());
+        let order =
+            Transfer { from: vec![asked.clone()], into: place.at("b"), moves: true, keep_both: true, asked_in: None };
+        let done = perform(&order, &Arc::default());
+        assert_eq!((done.failed, place.read("b/two.txt")), (None, "two".into()));
+        assert_eq!(done.pairs.len(), 1, "undoing needs to know of it");
+        assert_eq!(done.pairs[0].0, asked);
     }
 
     #[test]

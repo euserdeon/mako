@@ -3445,26 +3445,30 @@ mod tests {
             if dock_rgb.is_none() {
                 dock_cap.with_frame(true, |frame| {
                     if let Some(f) = frame {
-                        dock_rgb = Some(read_center_rgb(
+                        let rgb = read_center_rgb(
                             &reader_dev,
                             &reader_ctx,
                             &f.crop,
                             f.region.width as u32,
                             f.region.height as u32,
-                        ));
+                        );
+                        // Black is a screen the test's windows are not on yet: a slow PC's first.
+                        dock_rgb = (rgb != (0, 0, 0)).then_some(rgb);
                     }
                 });
             }
             if menu_rgb.is_none() {
                 menu_cap.with_frame(true, |frame| {
                     if let Some(f) = frame {
-                        menu_rgb = Some(read_center_rgb(
+                        let rgb = read_center_rgb(
                             &reader_dev,
                             &reader_ctx,
                             &f.crop,
                             f.region.width as u32,
                             f.region.height as u32,
-                        ));
+                        );
+                        // Black is a screen the test's windows are not on yet: a slow PC's first.
+                        menu_rgb = (rgb != (0, 0, 0)).then_some(rgb);
                     }
                 });
             }
