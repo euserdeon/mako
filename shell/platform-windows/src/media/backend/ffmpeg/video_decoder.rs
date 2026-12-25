@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use media_core::{
     ColorDescriptor, DecodeLimits, DecoderMode, FallbackReason, MediaError, PixelFormat,
@@ -11,6 +11,7 @@ use media_core::{
 };
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+use windows::Win32::Media::MediaFoundation::IMFSample;
 use windows::core::Interface;
 
 use super::demuxer::estimate_dpb_bytes;
@@ -101,6 +102,51 @@ pub(crate) fn validate_video_stream_limits(
     Ok(())
 }
 
+/// Bounded pool of reusable CPU NV12 frame buffers eliminating per-frame 3-12 MB heap churn
+/// during software fallback decoding (e.g. Media Foundation software NV12).
+#[derive(Clone, Default)]
+pub struct Nv12BufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    max_buffers: usize,
+}
+
+impl Nv12BufferPool {
+    pub fn new(max_buffers: usize) -> Self {
+        let cap = max_buffers.max(1);
+        Self {
+            buffers: Arc::new(Mutex::new(Vec::with_capacity(cap))),
+            max_buffers: cap,
+        }
+    }
+
+    pub fn acquire(&self) -> Vec<u8> {
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    pub fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < self.max_buffers {
+            pool.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
 /// Decoded video frame backing payload owned until presentation finishes.
 enum DecodedPayload {
     HardwareD3d11 {
@@ -109,6 +155,12 @@ enum DecodedPayload {
         // Keeps the FFmpeg DPB pool slot alive while the presenter copies/samples `texture`.
         _frame: AvFrame,
     },
+    HardwareD3d11Mf {
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        // Keeps the Media Foundation DXVA sample slot locked until presentation completes.
+        _sample: IMFSample,
+    },
     Software {
         frame: AvFrame,
     },
@@ -116,6 +168,7 @@ enum DecodedPayload {
         data: Vec<u8>,
         stride: u32,
         uv_offset: usize,
+        pool: Option<Nv12BufferPool>,
     },
 }
 
@@ -125,9 +178,22 @@ pub struct DecodedVideoFrame {
     payload: DecodedPayload,
 }
 
+impl Drop for DecodedVideoFrame {
+    fn drop(&mut self) {
+        if let DecodedPayload::OwnedNv12 {
+            data,
+            pool: Some(pool),
+            ..
+        } = &mut self.payload
+        {
+            pool.recycle(std::mem::take(data));
+        }
+    }
+}
+
 // SAFETY: `ID3D11Texture2D` lives on Mako's multithread-protected `ID3D11Device` (`Gpu::alone_video`),
-// and `AvFrame` owns refcounted buffers; ownership transfers cleanly from the decode thread to the
-// presentation thread with no aliased mutable access.
+// `IMFSample` is MTA COM-refcounted, and `AvFrame` owns refcounted buffers; ownership transfers
+// cleanly from the decode thread to the presentation thread with no aliased mutable access.
 unsafe impl Send for DecodedVideoFrame {}
 
 impl DecodedVideoFrame {
@@ -140,6 +206,43 @@ impl DecodedVideoFrame {
                 data,
                 stride,
                 uv_offset,
+                pool: None,
+            },
+        }
+    }
+
+    /// Creates a pooled CPU `NV12` frame whose backing `Vec<u8>` returns to `pool` on drop.
+    pub fn from_pooled_nv12(
+        meta: VideoFrameMeta,
+        data: Vec<u8>,
+        stride: u32,
+        uv_offset: usize,
+        pool: Nv12BufferPool,
+    ) -> Self {
+        Self {
+            meta,
+            payload: DecodedPayload::OwnedNv12 {
+                data,
+                stride,
+                uv_offset,
+                pool: Some(pool),
+            },
+        }
+    }
+
+    /// Creates a zero-copy D3D11 hardware-decoded frame backed by a Media Foundation `IMFSample`.
+    pub fn from_d3d11_mf(
+        meta: VideoFrameMeta,
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        sample: IMFSample,
+    ) -> Self {
+        Self {
+            meta,
+            payload: DecodedPayload::HardwareD3d11Mf {
+                texture,
+                array_slice,
+                _sample: sample,
             },
         }
     }
@@ -151,6 +254,7 @@ impl DecodedVideoFrame {
                 data,
                 stride,
                 uv_offset,
+                ..
             } => {
                 let w = self.meta.width;
                 let h = self.meta.height;
@@ -172,6 +276,11 @@ impl DecodedVideoFrame {
                 })
             }
             DecodedPayload::HardwareD3d11 {
+                texture,
+                array_slice,
+                ..
+            }
+            | DecodedPayload::HardwareD3d11Mf {
                 texture,
                 array_slice,
                 ..

@@ -19,39 +19,76 @@ use std::time::Duration;
 
 use media_core::{
     AudioFormat, AudioTrackInfo, BackendEvent, ColorDescriptor, ColorPrimaries, ColorRange,
-    ColorSpace, ColorTransfer, DecodeLimits, DecoderMode, MediaBackend, MediaError, MediaMetadata,
-    MediaOpenResult, PixelFormat, PlaybackSpeed, SeekGeneration, ThumbnailImage, TrackId,
-    TrackInventory, VideoFrameMeta, VideoTrackInfo,
+    ColorSpace, ColorTransfer, DecodeLimits, DecoderMode, FallbackReason, MediaBackend, MediaError,
+    MediaMetadata, MediaOpenResult, PixelFormat, PlaybackSpeed, SeekGeneration, ThumbnailImage,
+    TrackId, TrackInventory, VideoFrameMeta, VideoTrackInfo,
 };
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFAudioFormat_Float,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
+    MF_PROPERTY_HANDLER_SERVICE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK,
+    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_ADTS, MFAudioFormat_ALAC, MFAudioFormat_Dolby_AC3,
+    MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC, MFAudioFormat_Float, MFAudioFormat_MP3,
+    MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_WMAudio_Lossless, MFAudioFormat_WMAudioV8,
+    MFAudioFormat_WMAudioV9, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFShutdown, MFStartup, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_HEVC_ES, MFVideoFormat_MJPG, MFVideoFormat_MP4V, MFVideoFormat_MPEG2,
+    MFVideoFormat_NV12, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoFormat_WMV3,
+    MFVideoFormat_WVC1,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToString};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{GUID, Interface, PCWSTR};
 
+use super::ffmpeg::video_decoder::Nv12BufferPool;
 use super::ffmpeg::{DecodedVideoFrame, WakeCallback};
 use crate::media::audio_dsp::AudioDspPipeline;
 use crate::media::audio_ring::{AudioClockShared, AudioRingProducer};
 use crate::tracker::to_wide_null;
 
-const MAX_BUFFERED_VIDEO_FRAMES: usize = 8;
+const MAX_BUFFERED_VIDEO_FRAMES: usize = 3;
 const MAX_MF_THUMBNAIL_READS: usize = 16;
 const AUDIO_BACKPRESSURE_POLL: Duration = Duration::from_millis(4);
 const STREAM_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const STREAM_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const STREAM_ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const STREAM_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
+
+// Official Windows Property System keys (`propkey.h`) for media metadata.
+const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xF29F_85E0_4FF9_1068_AB91_0800_2B27_B3D9),
+    pid: 2,
+};
+const PKEY_AUTHOR: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xF29F_85E0_4FF9_1068_AB91_0800_2B27_B3D9),
+    pid: 4,
+};
+const PKEY_MUSIC_ARTIST: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x56A3_372E_CE9C_11D2_9F0E_0060_97C6_86F6),
+    pid: 2,
+};
+const PKEY_MUSIC_ALBUM_TITLE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x56A3_372E_CE9C_11D2_9F0E_0060_97C6_86F6),
+    pid: 4,
+};
+
+struct SendD3d11Device(ID3D11Device);
+
+// SAFETY: `ID3D11Device` from `Gpu::alone_video` enables `SetMultithreadProtected(TRUE)` and is
+// bound via `IMFDXGIDeviceManager::ResetDevice` across the MF worker thread safely.
+unsafe impl Send for SendD3d11Device {}
 
 struct ComMtaGuard {
     should_uninit: bool,
@@ -179,7 +216,7 @@ impl MfControl {
             .video_frames
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if q.len() >= MAX_BUFFERED_VIDEO_FRAMES * 2 {
+        if q.len() > MAX_BUFFERED_VIDEO_FRAMES {
             q.pop_front();
         }
         q.push_back(frame);
@@ -221,6 +258,7 @@ impl ActiveMfSession {
 
 /// Native Windows 11 Media Foundation implementation of [`MediaBackend`].
 pub struct MediaFoundationBackend {
+    d3d11_device: Option<SendD3d11Device>,
     event_waker: Option<WakeCallback>,
     staged_events: VecDeque<BackendEvent>,
     staged_audio_output: Option<(AudioRingProducer, AudioFormat)>,
@@ -239,6 +277,7 @@ impl Default for MediaFoundationBackend {
 impl MediaFoundationBackend {
     pub fn new() -> Self {
         Self {
+            d3d11_device: None,
             event_waker: None,
             staged_events: VecDeque::new(),
             staged_audio_output: None,
@@ -252,6 +291,12 @@ impl MediaFoundationBackend {
     pub fn with_event_waker(mut self, waker: WakeCallback) -> Self {
         self.event_waker = Some(waker);
         self
+    }
+
+    /// Attaches (or detaches) a video-capable `ID3D11Device` for zero-copy DXGI/D3D11VA hardware
+    /// decoding on subsequent [`MediaBackend::open`] calls.
+    pub fn set_d3d11_device(&mut self, device: Option<ID3D11Device>) {
+        self.d3d11_device = device.map(SendD3d11Device);
     }
 
     pub fn set_audio_producer(&mut self, producer: AudioRingProducer, format: AudioFormat) {
@@ -371,18 +416,6 @@ impl MediaBackend for MediaFoundationBackend {
     fn open(&mut self, path: &Path, generation: SeekGeneration, limits: &DecodeLimits) {
         self.stop_active();
         self.active_generation = generation;
-        if !path.is_file() {
-            self.staged_events.push_back(BackendEvent::Error {
-                generation,
-                error: MediaError::NotFound {
-                    path: path.to_string_lossy().into_owned(),
-                },
-            });
-            if let Some(waker) = &self.event_waker {
-                waker();
-            }
-            return;
-        }
 
         let control = Arc::new(MfControl::new(
             generation,
@@ -406,11 +439,18 @@ impl MediaBackend for MediaFoundationBackend {
 
         let path_owned = path.to_path_buf();
         let limits_owned = *limits;
+        let hw_device = if limits.allow_hardware_decode {
+            self.d3d11_device
+                .as_ref()
+                .map(|d| SendD3d11Device(d.0.clone()))
+        } else {
+            None
+        };
         let ctrl_worker = Arc::clone(&control);
         let thread = thread::Builder::new()
             .name("mako-media-mf".into())
             .spawn(move || {
-                run_mf_worker(path_owned, generation, limits_owned, ctrl_worker);
+                run_mf_worker(path_owned, generation, limits_owned, hw_device, ctrl_worker);
             })
             .ok();
 
@@ -519,6 +559,7 @@ impl MediaBackend for MediaFoundationBackend {
 }
 
 struct VideoStreamInfo {
+    codec: &'static str,
     width: u32,
     height: u32,
     stride: i32,
@@ -530,8 +571,57 @@ struct VideoStreamInfo {
 }
 
 struct AudioStreamInfo {
+    codec: &'static str,
     sample_rate: u32,
     channels: u16,
+}
+
+/// Maps a Windows Media Foundation `MF_MT_SUBTYPE` GUID to a concise human-readable codec name.
+pub(crate) fn map_mf_subtype_name(subtype: GUID) -> &'static str {
+    if subtype == MFVideoFormat_H264 {
+        "H.264"
+    } else if subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES {
+        "HEVC"
+    } else if subtype == MFVideoFormat_AV1 {
+        "AV1"
+    } else if subtype == MFVideoFormat_VP90 {
+        "VP9"
+    } else if subtype == MFVideoFormat_VP80 {
+        "VP8"
+    } else if subtype == MFVideoFormat_MJPG {
+        "MJPEG"
+    } else if subtype == MFVideoFormat_WMV3 {
+        "WMV3"
+    } else if subtype == MFVideoFormat_WVC1 {
+        "VC-1"
+    } else if subtype == MFVideoFormat_MPEG2 {
+        "MPEG-2"
+    } else if subtype == MFVideoFormat_MP4V {
+        "MPEG-4"
+    } else if subtype == MFAudioFormat_AAC || subtype == MFAudioFormat_ADTS {
+        "AAC"
+    } else if subtype == MFAudioFormat_MP3 {
+        "MP3"
+    } else if subtype == MFAudioFormat_FLAC {
+        "FLAC"
+    } else if subtype == MFAudioFormat_Opus {
+        "Opus"
+    } else if subtype == MFAudioFormat_ALAC {
+        "ALAC"
+    } else if subtype == MFAudioFormat_PCM || subtype == MFAudioFormat_Float {
+        "PCM"
+    } else if subtype == MFAudioFormat_Dolby_AC3 {
+        "AC-3"
+    } else if subtype == MFAudioFormat_Dolby_DDPlus {
+        "E-AC-3"
+    } else if subtype == MFAudioFormat_WMAudioV8
+        || subtype == MFAudioFormat_WMAudioV9
+        || subtype == MFAudioFormat_WMAudio_Lossless
+    {
+        "WMA"
+    } else {
+        "Media"
+    }
 }
 
 fn unpack_u64_pair(packed: u64) -> (u32, u32) {
@@ -596,7 +686,7 @@ pub(crate) fn map_mf_color_descriptor(
     }
 }
 
-fn read_video_info(mt: &IMFMediaType) -> Option<VideoStreamInfo> {
+fn read_video_info(mt: &IMFMediaType, codec: &'static str) -> Option<VideoStreamInfo> {
     // SAFETY: Standard Media Foundation read-only attribute queries on a valid `IMFMediaType`.
     let packed_size = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
     let (width, height) = unpack_u64_pair(packed_size);
@@ -631,6 +721,7 @@ fn read_video_info(mt: &IMFMediaType) -> Option<VideoStreamInfo> {
         height,
     );
     Some(VideoStreamInfo {
+        codec,
         width,
         height,
         stride,
@@ -643,9 +734,12 @@ fn read_video_info(mt: &IMFMediaType) -> Option<VideoStreamInfo> {
 }
 
 fn configure_video_stream(reader: &IMFSourceReader) -> Option<VideoStreamInfo> {
-    // Probe whether a video stream exists.
+    // Probe whether a video stream exists and capture its native codec subtype for badges.
     // SAFETY: Queries native media type of the first video stream.
-    let _native = unsafe { reader.GetNativeMediaType(STREAM_VIDEO, 0) }.ok()?;
+    let native = unsafe { reader.GetNativeMediaType(STREAM_VIDEO, 0) }.ok()?;
+    let codec = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }
+        .map(map_mf_subtype_name)
+        .unwrap_or("Media");
     // SAFETY: Selects the first video stream and requests NV12 output.
     unsafe {
         let _ = reader.SetStreamSelection(STREAM_VIDEO, true);
@@ -656,13 +750,16 @@ fn configure_video_stream(reader: &IMFSourceReader) -> Option<VideoStreamInfo> {
             .SetCurrentMediaType(STREAM_VIDEO, None, &target)
             .ok()?;
         let negotiated = reader.GetCurrentMediaType(STREAM_VIDEO).ok()?;
-        read_video_info(&negotiated)
+        read_video_info(&negotiated, codec)
     }
 }
 
 fn configure_audio_stream(reader: &IMFSourceReader) -> Option<AudioStreamInfo> {
     // SAFETY: Queries native media type of the first audio stream and configures IEEE float PCM.
     let native = unsafe { reader.GetNativeMediaType(STREAM_AUDIO, 0) }.ok()?;
+    let codec = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }
+        .map(map_mf_subtype_name)
+        .unwrap_or("Media");
     let native_rate = unsafe { native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
         .unwrap_or(48_000)
         .clamp(8_000, 192_000);
@@ -698,9 +795,62 @@ fn configure_audio_stream(reader: &IMFSourceReader) -> Option<AudioStreamInfo> {
             .unwrap_or(native_channels)
             .clamp(1, 8) as u16;
         Some(AudioStreamInfo {
+            codec,
             sample_rate,
             channels,
         })
+    }
+}
+
+fn read_property_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    // SAFETY: Standard read-only property query; `PROPVARIANT` frees itself on drop.
+    let pv = unsafe { store.GetValue(key) }.ok()?;
+    let mut buf = [0u16; 256];
+    // SAFETY: Formats scalar or vector string properties (`VT_LPWSTR` / `VT_VECTOR`) into `buf`.
+    unsafe { PropVariantToString(&pv, &mut buf) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_mf_metadata(reader: &IMFSourceReader) -> (Option<String>, Option<String>, Option<String>) {
+    let mut store_opt: Option<IPropertyStore> = None;
+    // SAFETY: Requests optional read-only `IPropertyStore` from the open MF media source.
+    let hr = unsafe {
+        reader.GetServiceForStream(
+            STREAM_SOURCE,
+            &MF_PROPERTY_HANDLER_SERVICE,
+            &IPropertyStore::IID,
+            (&raw mut store_opt).cast::<*mut std::ffi::c_void>(),
+        )
+    };
+    if hr.is_err() {
+        return (None, None, None);
+    }
+    let Some(store) = store_opt else {
+        return (None, None, None);
+    };
+    let title = read_property_string(&store, &PKEY_TITLE);
+    let artist = read_property_string(&store, &PKEY_MUSIC_ARTIST)
+        .or_else(|| read_property_string(&store, &PKEY_AUTHOR));
+    let album = read_property_string(&store, &PKEY_MUSIC_ALBUM_TITLE);
+    (title, artist, album)
+}
+
+fn create_dxgi_device_manager(device: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
+    let mut reset_token = 0u32;
+    let mut mgr: Option<IMFDXGIDeviceManager> = None;
+    // SAFETY: Allocates a Media Foundation DXGI device manager and binds `device` to it.
+    unsafe {
+        MFCreateDXGIDeviceManager(&raw mut reset_token, &raw mut mgr).ok()?;
+        let mgr = mgr?;
+        mgr.ResetDevice(device, reset_token).ok()?;
+        Some(mgr)
     }
 }
 
@@ -722,18 +872,31 @@ fn query_duration_us(reader: &IMFSourceReader) -> Option<i64> {
     }
 }
 
-fn open_source_reader(path: &Path) -> Result<IMFSourceReader, MediaError> {
+fn open_source_reader(
+    path: &Path,
+    dxgi_mgr: Option<&IMFDXGIDeviceManager>,
+) -> Result<IMFSourceReader, MediaError> {
     let mut attrs: Option<IMFAttributes> = None;
     // SAFETY: Allocates an `IMFAttributes` store for configuring the MF source reader.
-    unsafe { MFCreateAttributes(&raw mut attrs, 2) }.map_err(|e| MediaError::OpenFailed {
+    unsafe { MFCreateAttributes(&raw mut attrs, 4) }.map_err(|e| MediaError::OpenFailed {
         detail: format!("MFCreateAttributes failed: {e}"),
     })?;
     let attrs = attrs.ok_or_else(|| MediaError::OpenFailed {
         detail: "MFCreateAttributes returned null".to_string(),
     })?;
-    // Enable Media Foundation's built-in video processor so any supported codec outputs NV12.
-    // SAFETY: Sets a standard UINT32 attribute on `attrs`.
-    let _ = unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) };
+    if let Some(mgr) = dxgi_mgr {
+        // Bind D3D11 device manager so MF decodes H.264/HEVC/AV1/VP9 directly into D3D11 textures.
+        // SAFETY: Sets standard DXGI manager and hardware transform attributes on `attrs`.
+        unsafe {
+            let _ = attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, mgr);
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+        }
+    } else {
+        // Enable Media Foundation's built-in video processor so any supported codec outputs NV12.
+        // SAFETY: Sets a standard UINT32 attribute on `attrs`.
+        let _ = unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) };
+    }
 
     let wide = to_wide_null(&path.to_string_lossy());
     // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the `MFCreateSourceReaderFromURL` call.
@@ -853,16 +1016,59 @@ fn extract_nv12_into(
     result
 }
 
-fn extract_nv12_frame(
+fn try_extract_d3d11_frame(
     sample: &IMFSample,
     info: &VideoStreamInfo,
     pts_us: i64,
     duration_us: Option<i64>,
     generation: SeekGeneration,
 ) -> Option<DecodedVideoFrame> {
-    let mut out = Vec::new();
-    let (stride, y_bytes) = extract_nv12_into(sample, info, &mut out)?;
-    Some(DecodedVideoFrame::from_nv12(
+    // SAFETY: Queries buffer 0 for `IMFDXGIBuffer` to obtain zero-copy `ID3D11Texture2D`.
+    let buffer: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }.ok()?;
+    let dxgi_buf: IMFDXGIBuffer = buffer.cast().ok()?;
+    let mut texture: Option<ID3D11Texture2D> = None;
+    // SAFETY: `GetResource` writes an `AddRef`'d `ID3D11Texture2D` pointer on success.
+    unsafe {
+        dxgi_buf
+            .GetResource(
+                &ID3D11Texture2D::IID,
+                (&raw mut texture).cast::<*mut std::ffi::c_void>(),
+            )
+            .ok()?;
+    }
+    let texture = texture?;
+    // SAFETY: Plain metadata getter on a live `IMFDXGIBuffer`.
+    let array_slice = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+    Some(DecodedVideoFrame::from_d3d11_mf(
+        VideoFrameMeta {
+            pts_us,
+            duration_us,
+            width: info.width,
+            height: info.height,
+            format: PixelFormat::Nv12,
+            color: info.color,
+            generation,
+        },
+        texture,
+        array_slice,
+        sample.clone(),
+    ))
+}
+
+fn extract_pooled_nv12_frame(
+    sample: &IMFSample,
+    info: &VideoStreamInfo,
+    pts_us: i64,
+    duration_us: Option<i64>,
+    generation: SeekGeneration,
+    pool: &Nv12BufferPool,
+) -> Option<DecodedVideoFrame> {
+    let mut out = pool.acquire();
+    let Some((stride, y_bytes)) = extract_nv12_into(sample, info, &mut out) else {
+        pool.recycle(out);
+        return None;
+    };
+    Some(DecodedVideoFrame::from_pooled_nv12(
         VideoFrameMeta {
             pts_us,
             duration_us,
@@ -875,6 +1081,7 @@ fn extract_nv12_frame(
         out,
         stride,
         y_bytes,
+        pool.clone(),
     ))
 }
 
@@ -983,8 +1190,20 @@ fn run_mf_worker(
     path: std::path::PathBuf,
     initial_gen: SeekGeneration,
     limits: DecodeLimits,
+    hw_device: Option<SendD3d11Device>,
     control: Arc<MfControl>,
 ) {
+    // Check file existence on the worker thread so unavailable network drives never stall the UI.
+    if !path.is_file() {
+        control.push_event(BackendEvent::Error {
+            generation: initial_gen,
+            error: MediaError::NotFound {
+                path: path.to_string_lossy().into_owned(),
+            },
+        });
+        return;
+    }
+
     let _com = ComMtaGuard::init();
     let _mf = match MfSessionGuard::startup() {
         Ok(g) => g,
@@ -997,18 +1216,89 @@ fn run_mf_worker(
         }
     };
 
-    let reader = match open_source_reader(&path) {
-        Ok(r) => r,
-        Err(error) => {
-            control.push_event(BackendEvent::Error {
-                generation: initial_gen,
-                error,
-            });
-            return;
-        }
-    };
+    let want_hw = limits.allow_hardware_decode && hw_device.is_some();
+    let mut dxgi_mgr = hw_device
+        .as_ref()
+        .and_then(|d| create_dxgi_device_manager(&d.0));
 
-    let mut video_info = configure_video_stream(&reader);
+    let (reader, mut video_info, mut hw_active, decoder_mode) = if let Some(mgr) = dxgi_mgr.as_ref()
+    {
+        match open_source_reader(&path, Some(mgr)) {
+            Ok(hw_reader) => {
+                let vi = configure_video_stream(&hw_reader);
+                if vi.is_some() {
+                    (hw_reader, vi, true, DecoderMode::HardwareD3d11Va)
+                } else {
+                    // Audio-only or video failed to configure with DXGI manager: reopen clean SW.
+                    drop(hw_reader);
+                    dxgi_mgr = None;
+                    let sw_reader = match open_source_reader(&path, None) {
+                        Ok(r) => r,
+                        Err(error) => {
+                            control.push_event(BackendEvent::Error {
+                                generation: initial_gen,
+                                error,
+                            });
+                            return;
+                        }
+                    };
+                    let sw_vi = configure_video_stream(&sw_reader);
+                    let mode = if sw_vi.is_some() {
+                        DecoderMode::SoftwareFallback {
+                            reason: FallbackReason::DeviceInitFailed,
+                        }
+                    } else {
+                        DecoderMode::SoftwareConfigured
+                    };
+                    (sw_reader, sw_vi, false, mode)
+                }
+            }
+            Err(_) => {
+                dxgi_mgr = None;
+                let sw_reader = match open_source_reader(&path, None) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        control.push_event(BackendEvent::Error {
+                            generation: initial_gen,
+                            error,
+                        });
+                        return;
+                    }
+                };
+                let sw_vi = configure_video_stream(&sw_reader);
+                let mode = if sw_vi.is_some() {
+                    DecoderMode::SoftwareFallback {
+                        reason: FallbackReason::DeviceInitFailed,
+                    }
+                } else {
+                    DecoderMode::SoftwareConfigured
+                };
+                (sw_reader, sw_vi, false, mode)
+            }
+        }
+    } else {
+        let sw_reader = match open_source_reader(&path, None) {
+            Ok(r) => r,
+            Err(error) => {
+                control.push_event(BackendEvent::Error {
+                    generation: initial_gen,
+                    error,
+                });
+                return;
+            }
+        };
+        let sw_vi = configure_video_stream(&sw_reader);
+        let mode = if want_hw && sw_vi.is_some() {
+            DecoderMode::SoftwareFallback {
+                reason: FallbackReason::DeviceInitFailed,
+            }
+        } else {
+            DecoderMode::SoftwareConfigured
+        };
+        (sw_reader, sw_vi, false, mode)
+    };
+    let _keep_dxgi_mgr = dxgi_mgr;
+
     if let Some(vi) = &video_info
         && !limits.accepts_dimensions(vi.width, vi.height)
     {
@@ -1036,12 +1326,13 @@ fn run_mf_worker(
     }
 
     let duration_us = query_duration_us(&reader);
+    let (meta_title, meta_artist, meta_album) = read_mf_metadata(&reader);
     let mut tracks = TrackInventory::default();
     if let Some(vi) = &video_info {
         let fps = (vi.fps_num as f32) / (vi.fps_den.max(1) as f32);
         tracks.video.push(VideoTrackInfo {
             id: TrackId(0),
-            codec: "mf".to_string(),
+            codec: vi.codec.to_string(),
             width: vi.width,
             height: vi.height,
             frame_rate_fps: if fps.is_finite() && fps > 0.0 {
@@ -1059,7 +1350,7 @@ fn run_mf_worker(
     if let Some(ai) = &audio_info {
         tracks.audio.push(AudioTrackInfo {
             id: TrackId(1),
-            codec: "mf".to_string(),
+            codec: ai.codec.to_string(),
             language: None,
             title: None,
             sample_rate: ai.sample_rate,
@@ -1069,10 +1360,13 @@ fn run_mf_worker(
     }
 
     let metadata = MediaMetadata {
-        title: path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string),
+        title: meta_title.or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        }),
+        artist: meta_artist,
+        album: meta_album,
         duration_us,
         has_video: video_info.is_some(),
         has_audio: audio_info.is_some(),
@@ -1085,9 +1379,11 @@ fn run_mf_worker(
         generation: initial_gen,
         metadata,
         tracks,
-        decoder_mode: DecoderMode::SoftwareConfigured,
+        decoder_mode,
         video_color,
     })));
+
+    let nv12_pool = Nv12BufferPool::new(MAX_BUFFERED_VIDEO_FRAMES + 1);
 
     let mut active_gen = initial_gen;
     let mut video_eos = video_info.is_none();
@@ -1228,7 +1524,8 @@ fn run_mf_worker(
             } else {
                 if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
                     && let Ok(mt) = unsafe { reader.GetCurrentMediaType(STREAM_VIDEO) }
-                    && let Some(updated) = read_video_info(&mt)
+                    && let Some(updated) =
+                        read_video_info(&mt, video_info.as_ref().map_or("Media", |v| v.codec))
                 {
                     video_info = Some(updated);
                 }
@@ -1245,8 +1542,23 @@ fn run_mf_worker(
                     let dur_us = unsafe { sample.GetSampleDuration() }
                         .ok()
                         .map(|d| (d / 10).max(0));
-                    if let Some(frame) = extract_nv12_frame(&sample, vi, pts_us, dur_us, active_gen)
-                    {
+                    let frame = if hw_active {
+                        if let Some(hw_frame) =
+                            try_extract_d3d11_frame(&sample, vi, pts_us, dur_us, active_gen)
+                        {
+                            Some(hw_frame)
+                        } else {
+                            hw_active = false;
+                            extract_pooled_nv12_frame(
+                                &sample, vi, pts_us, dur_us, active_gen, &nv12_pool,
+                            )
+                        }
+                    } else {
+                        extract_pooled_nv12_frame(
+                            &sample, vi, pts_us, dur_us, active_gen, &nv12_pool,
+                        )
+                    };
+                    if let Some(frame) = frame {
                         last_video_pts_us = pts_us;
                         need_initial_video_frame = false;
                         control.push_video_frame(frame);
@@ -1295,7 +1607,9 @@ fn run_mf_worker(
                     let ch = unsafe_get_u32(&mt, &MF_MT_AUDIO_NUM_CHANNELS)
                         .unwrap_or(2)
                         .clamp(1, 8) as u16;
+                    let codec = audio_info.as_ref().map_or("Media", |a| a.codec);
                     audio_info = Some(AudioStreamInfo {
+                        codec,
                         sample_rate: sr,
                         channels: ch,
                     });
@@ -1377,7 +1691,7 @@ impl MfThumbnailReader {
         }
         let com = ComMtaGuard::init();
         let mf = MfSessionGuard::startup().ok()?;
-        let reader = open_source_reader(path).ok()?;
+        let reader = open_source_reader(path, None).ok()?;
         let info = configure_video_stream(&reader)?;
         Some(Self {
             reader,
@@ -1428,7 +1742,7 @@ impl MfThumbnailReader {
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
                 && let Ok(mt) = unsafe { self.reader.GetCurrentMediaType(STREAM_VIDEO) }
-                && let Some(updated) = read_video_info(&mt)
+                && let Some(updated) = read_video_info(&mt, self.info.codec)
             {
                 self.info = updated;
             }
@@ -1494,13 +1808,25 @@ mod tests {
     }
 
     #[test]
-    fn mf_backend_starts_idle_and_reports_missing_file() {
-        let mut backend = MediaFoundationBackend::new();
+    fn mf_backend_starts_idle_and_reports_missing_file_asynchronously() {
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_cb = Arc::clone(&woken);
+        let mut backend = MediaFoundationBackend::new()
+            .with_event_waker(Arc::new(move || woken_cb.store(true, Ordering::Release)));
         let missing =
             std::env::temp_dir().join(format!("mako-mf-missing-{}.mp4", std::process::id()));
         backend.open(&missing, SeekGeneration::new(1), &DecodeLimits::default());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut events = Vec::new();
-        backend.poll_events(&mut events);
+        while std::time::Instant::now() < deadline && events.is_empty() {
+            backend.poll_events(&mut events);
+            if events.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        backend.close();
+        assert!(woken.load(Ordering::Acquire));
         assert!(matches!(
             events.first(),
             Some(BackendEvent::Error {
@@ -1508,6 +1834,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn mf_subtype_mapping_and_nv12_pool_recycling_work_cleanly() {
+        assert_eq!(map_mf_subtype_name(MFVideoFormat_H264), "H.264");
+        assert_eq!(map_mf_subtype_name(MFVideoFormat_HEVC), "HEVC");
+        assert_eq!(map_mf_subtype_name(MFVideoFormat_AV1), "AV1");
+        assert_eq!(map_mf_subtype_name(MFVideoFormat_VP90), "VP9");
+        assert_eq!(map_mf_subtype_name(MFAudioFormat_AAC), "AAC");
+        assert_eq!(map_mf_subtype_name(MFAudioFormat_MP3), "MP3");
+        assert_eq!(map_mf_subtype_name(MFAudioFormat_FLAC), "FLAC");
+        assert_eq!(map_mf_subtype_name(MFAudioFormat_Opus), "Opus");
+        assert_eq!(map_mf_subtype_name(MFAudioFormat_PCM), "PCM");
+        assert_eq!(map_mf_subtype_name(GUID::zeroed()), "Media");
+
+        // Verify NV12 buffer pool recycles backing allocation on DecodedVideoFrame::drop.
+        let pool = Nv12BufferPool::new(2);
+        let mut buf = vec![0u8; 64 * 96];
+        let orig_ptr = buf.as_ptr();
+        let meta = VideoFrameMeta {
+            pts_us: 0,
+            duration_us: None,
+            width: 64,
+            height: 64,
+            format: PixelFormat::Nv12,
+            color: ColorDescriptor::sdr_bt709(),
+            generation: SeekGeneration::INITIAL,
+        };
+        let frame = DecodedVideoFrame::from_pooled_nv12(meta, buf, 64, 64 * 64, pool.clone());
+        assert_eq!(pool.len(), 0);
+        drop(frame);
+        assert_eq!(pool.len(), 1);
+        buf = pool.acquire();
+        assert_eq!(buf.as_ptr(), orig_ptr, "pooled NV12 buffer must be reused");
     }
 
     #[test]
