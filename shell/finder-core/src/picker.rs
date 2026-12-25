@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use mako_ui::widgets::text_field::TextField;
 use serde::{Deserialize, Serialize};
+use shell_core::ScreenRect;
 
 use crate::model::{FileEntry, FinderLocation};
 
@@ -113,6 +114,8 @@ pub struct PickerRequest {
     pub default_ext: Option<String>,
     pub default_name: Option<String>,
     pub initial_dir: Option<PathBuf>,
+    /// The window that asks, for the picker to open over it.
+    pub over: Option<ScreenRect>,
 }
 
 impl Default for PickerRequest {
@@ -124,6 +127,7 @@ impl Default for PickerRequest {
             default_ext: None,
             default_name: None,
             initial_dir: None,
+            over: None,
         }
     }
 }
@@ -383,11 +387,11 @@ mod tests {
                 size_bytes: 100,
                 modified_unix_secs: 0,
                 created_unix_secs: 0,
+                accessed_unix_secs: 0,
                 extension: ext.to_string(),
             },
             Vec::new(),
         )
-                accessed_unix_secs: 0,
     }
 
     fn dir(name: &str) -> FileEntry {
@@ -402,11 +406,11 @@ mod tests {
                 size_bytes: 0,
                 modified_unix_secs: 0,
                 created_unix_secs: 0,
+                accessed_unix_secs: 0,
                 extension: String::new(),
             },
             Vec::new(),
         )
-                accessed_unix_secs: 0,
     }
 
     #[test]
@@ -519,6 +523,7 @@ mod tests {
             default_ext: Some("md".into()),
             default_name: Some("nota.md".into()),
             initial_dir: Some(PathBuf::from(r"C:\Users\Daniel\Documents")),
+            over: Some(ScreenRect::new(-1300, 40, 900, 600)),
         };
         let json = serde_json::to_string(&req).unwrap();
         let decoded: PickerRequest = serde_json::from_str(&json).unwrap();

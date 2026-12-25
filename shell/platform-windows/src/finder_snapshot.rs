@@ -398,7 +398,7 @@ fn finder_picker_snapshot() {
                 ],
                 default_ext: Some("md".to_string()),
                 default_name: Some("projeto-mako.md".to_string()),
-                initial_dir: None,
+                ..Default::default()
             });
             if theme == FinderThemeMode::Dark {
                 picker.validation_error = Some(PickerError::InvalidFileName);

@@ -95,6 +95,26 @@ pub(crate) fn monitor_metrics_near(asked_in: Option<ScreenRect>) -> MonitorMetri
     asked_in.map_or_else(pointer_monitor_metrics, monitor_metrics_at)
 }
 
+/// Where a window of `width` by `height` (in DIPs) that `over` asked for opens: over the middle of it,
+/// or in the middle of the monitor the pointer is on. Whole on its monitor either way.
+pub fn dialog_rect(over: Option<ScreenRect>, width: i32, height: i32) -> ScreenRect {
+    dialog_rect_on(monitor_metrics_near(over), over, width, height)
+}
+
+fn dialog_rect_on(monitor: MonitorMetrics, over: Option<ScreenRect>, width: i32, height: i32) -> ScreenRect {
+    let work = monitor.work_area;
+    let size = |dips: i32, room: i32| ((dips as f32 * monitor.dpi_scale).round() as i32).min(room);
+    let (width, height) = (size(width, work.width), size(height, work.height));
+    let around = over.unwrap_or(work);
+    let middle = |start: i32, length: i32, own: i32| start + (length - own) / 2;
+    ScreenRect::new(
+        middle(around.x, around.width, width).clamp(work.x, work.right() - width),
+        middle(around.y, around.height, height).clamp(work.y, work.bottom() - height),
+        width,
+        height,
+    )
+}
+
 /// One display: its device name (`\\.\DISPLAY2`, what a Dock on it is known by), whether it
 /// is the main one, and where it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -311,6 +331,25 @@ pub fn system_prefers_24h_clock() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_opens_over_the_window_that_asked_for_it_and_whole_on_its_monitor() {
+        let at_125 = monitor(1, ScreenRect::new(-1366, 0, 1366, 768), 1.25).metrics;
+        let work = at_125.work_area;
+        let over = ScreenRect::new(-1100, 100, 900, 600);
+        let rect = dialog_rect_on(at_125, Some(over), 600, 400);
+        assert_eq!((rect.width, rect.height), (750, 500));
+        assert_eq!((rect.x, rect.y), (-1025, 150));
+
+        // One half out of the screen does not take the dialog with it.
+        let half_out = ScreenRect::new(-1700, -300, 900, 600);
+        let rect = dialog_rect_on(at_125, Some(half_out), 600, 400);
+        assert_eq!((rect.x, rect.y), (work.x, work.y));
+
+        // Nobody's window: the middle. And never larger than the monitor.
+        let rect = dialog_rect_on(at_125, None, 4000, 4000);
+        assert_eq!(rect, work);
+    }
 
     fn monitor(hmon_raw: isize, screen: ScreenRect, dpi_scale: f32) -> MonitorEntry {
         MonitorEntry {

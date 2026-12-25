@@ -18,7 +18,7 @@ use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::pill_overlap;
 use mako_ui::icons::ToolbarIconAtlas;
-use mako_ui::tokens::ThemeTokens;
+use mako_ui::tokens::{ThemeTokens, Typography};
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
@@ -2703,10 +2703,19 @@ impl FinderRenderer {
 
         // Optional Filter dropdown button (opens Mako's glass menu on click)
         if let Some(filter_rect) = footer.filter_btn {
-            let filter_label = picker
-                .active_filter()
-                .map_or_else(|| t.picker_all_files.to_string(), |f| f.display_label());
-            let label_with_chevron = format!("{filter_label} ▾");
+            let mut label_with_chevron = picker.active_filter().map_or_else(
+                || format!("{} ▾", t.picker_all_files),
+                |f| format!("{} ▾", f.display_label()),
+            );
+            // The list says the endings too; the button only while they fit in it.
+            let room = filter_rect.width - filter_rect.height;
+            let size = (Typography::CAPTION * s).round();
+            if let Some(filter) = picker.active_filter()
+                && !filter.label.trim().is_empty()
+                && self.text.measure_width(&label_with_chevron, FontFace::Regular, size) > room
+            {
+                label_with_chevron = format!("{} ▾", filter.label.trim());
+            }
             draw_button(
                 canvas,
                 &mut self.text,

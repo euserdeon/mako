@@ -5,25 +5,33 @@
 //! share one consistent dialog pipeline (no duplicated COM `IFileDialog` code).
 
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use finder_core::{PickerFilter, PickerMode, PickerRequest, PickerResult};
-use shell_core::DockConfig;
-use windows::Win32::Foundation::HWND;
+use shell_core::{DockConfig, ScreenRect};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
     FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
     IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetWindowRect, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, SetForegroundWindow, TranslateMessage, WM_QUIT,
+};
 use windows::core::{GUID, HSTRING, PCWSTR};
 
+use crate::app_window::allow_foreground_handoff;
 use crate::tracker::to_wide_null;
 
 /// Kind of filesystem selection requested by a Mako app.
@@ -261,6 +269,80 @@ fn to_picker_request(req: &FileDialogRequest) -> PickerRequest {
         default_ext: req.default_ext.clone(),
         default_name: req.default_name.clone(),
         initial_dir: req.initial_dir.clone(),
+        over: req.owner.or_else(window_of_this_thread).and_then(rect_of),
+    }
+}
+
+/// The window this thread has in front, for a request that names none.
+fn window_of_this_thread() -> Option<HWND> {
+    // SAFETY: a pure query of this thread's own input state.
+    let window = unsafe { GetActiveWindow() };
+    (!window.is_invalid()).then_some(window)
+}
+
+fn rect_of(window: HWND) -> Option<ScreenRect> {
+    let mut rect = RECT::default();
+    // SAFETY: a pure query into a stack local; a window that is gone only makes it fail.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    (width > 0 && height > 0).then(|| ScreenRect::new(rect.left, rect.top, width, height))
+}
+
+/// A window that takes no input while a picker it asked for is open, as under Windows' own dialog.
+struct Held(HWND);
+
+impl Held {
+    fn window(window: HWND) -> Option<Self> {
+        // SAFETY: plain calls on a window of this process. One already held stays with who did it.
+        unsafe {
+            if !IsWindowEnabled(window).as_bool() {
+                return None;
+            }
+            let _ = EnableWindow(window, false);
+        }
+        Some(Self(window))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: as above. The picker gave the right to come forward away before it closed.
+        unsafe {
+            let _ = EnableWindow(self.0, true);
+            let _ = SetForegroundWindow(self.0);
+        }
+    }
+}
+
+/// Waits for the picker to end while the windows of this thread go on drawing: most of those who
+/// ask do it from the thread of their window, which would freeze (and a video in Sonari with it).
+fn wait_alive(picker: &mut Child) -> Option<ExitStatus> {
+    let ended = [HANDLE(picker.as_raw_handle())];
+    loop {
+        // SAFETY: the handle is the child's, which outlives the wait.
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&ended), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if woke == WAIT_OBJECT_0 || woke == WAIT_FAILED {
+            return picker.wait().ok();
+        }
+        let mut msg = MSG::default();
+        // SAFETY: takes and dispatches this thread's own messages.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                // The program ends: its own loop has to hear it, and nobody waits for an answer.
+                let _ = picker.kill();
+                let _ = picker.wait();
+                // SAFETY: posts to this thread's own queue.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return None;
+            }
+            // SAFETY: as above.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
     }
 }
 
@@ -299,15 +381,21 @@ fn show_finder_picker(finder_exe: &Path, req: &FileDialogRequest) -> Result<Opti
     let payload = serde_json::to_string(&to_picker_request(req)).map_err(|_| ())?;
     std::fs::write(&req_guard.0, payload).map_err(|_| ())?;
 
-    let status = Command::new(finder_exe)
+    allow_foreground_handoff();
+    let mut picker = Command::new(finder_exe)
         .arg("--picker-request")
         .arg(&req_guard.0)
         .arg("--picker-result")
         .arg(&res_guard.0)
-        .status()
+        .spawn()
         .map_err(|_| ())?;
-    if !status.success() {
-        return Err(());
+    let held = req.owner.or_else(window_of_this_thread).and_then(Held::window);
+    let status = wait_alive(&mut picker);
+    drop(held);
+    match status {
+        Some(status) if status.success() => {}
+        Some(_) => return Err(()),
+        None => return Ok(None),
     }
 
     let raw = std::fs::read_to_string(&res_guard.0).map_err(|_| ())?;

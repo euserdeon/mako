@@ -6822,7 +6822,7 @@ mod tests {
             ],
             default_ext: Some("md".to_string()),
             default_name: Some("untitled.md".to_string()),
-            initial_dir: None,
+            ..Default::default()
         }));
         ctrl.model.refresh_active_visible();
         ctrl.recompute_layout();

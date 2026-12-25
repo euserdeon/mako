@@ -49,10 +49,9 @@ mod windows_finder {
     use platform_windows::{Answer, disks, file_info, quick_actions, shell_files, trash};
     use platform_windows::{
         FinderBarMenu, FinderIpcServer, FinderMenuFrom, FinderMenuSpec, FinderQuestion, FinderShellWindow,
-        FinderWakeHandle,
-        FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
+        FinderWakeHandle, FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
-        allow_foreground_handoff, chosen_dock_config,
+        allow_foreground_handoff, chosen_dock_config, dialog_rect,
         Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
         finder_vk, local_utc_offset_secs, primary_monitor_metrics, system_ui_language,
         windows_apps_use_dark_theme,
@@ -556,6 +555,8 @@ mod windows_finder {
         EmptyTrash,
         /// Some of the names are taken where the files go.
         NamesTaken(Transfer),
+        /// The name chosen to save with is that of a file that is there.
+        SaveOver(PathBuf),
     }
 
     /// What to do once files were copied or moved.
@@ -1639,6 +1640,13 @@ mod windows_finder {
             }
         }
 
+        fn end_picker(&mut self, window: &mut MakoAppWindow, chosen: Option<PathBuf>) {
+            self.write_picker_result(chosen);
+            // Who asked comes forward again once this window is gone.
+            allow_foreground_handoff();
+            window.request_close();
+        }
+
         fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
             let frame = window.window_rect();
             let sb_w = (self.controller.layout.sidebar_rect.right().round() as i32)
@@ -2542,13 +2550,15 @@ mod windows_finder {
                         window.request_close();
                     }
                     FinderEffect::PickerConfirm(path) => {
-                        self.write_picker_result(Some(path));
-                        window.request_close();
+                        // To save over a file is to lose it: who asked for the name does not ask.
+                        let saves = |picker: &PickerState| picker.mode == PickerMode::SaveFile;
+                        if self.controller.model.picker.as_ref().is_some_and(saves) && path.exists() {
+                            self.ask(window, Asked::SaveOver(path));
+                        } else {
+                            self.end_picker(window, Some(path));
+                        }
                     }
-                    FinderEffect::PickerCancel => {
-                        self.write_picker_result(None);
-                        window.request_close();
-                    }
+                    FinderEffect::PickerCancel => self.end_picker(window, None),
                     FinderEffect::SaveConfig => {
                         self.save_config(window);
                     }
@@ -2661,6 +2671,10 @@ mod windows_finder {
                     };
                     (t.delete_question, body, t.delete_word)
                 }
+                Asked::SaveOver(path) => {
+                    let folder = path.parent().map(|folder| self.name_of(folder)).unwrap_or_default();
+                    (t.clash_title, fill(t.clash_one, &[&self.name_of(path), &folder]), t.replace_word)
+                }
                 Asked::NamesTaken(_) => return,
             };
             let question = FinderQuestion {
@@ -2686,7 +2700,7 @@ mod windows_finder {
             finder_core::format::short_name(&name)
         }
 
-        fn answered(&mut self, answer: Answer) {
+        fn answered(&mut self, window: &mut MakoAppWindow, answer: Answer) {
             let Some(about) = self.asked.take().filter(|_| answer != Answer::No) else { return };
             match about {
                 Asked::NamesTaken(order) => {
@@ -2695,6 +2709,7 @@ mod windows_finder {
                 Asked::Delete(paths) => {
                     let _ = self.fs_tx.send(FsJob::DeletePermanent { paths });
                 }
+                Asked::SaveOver(path) => self.end_picker(window, Some(path)),
                 Asked::EmptyTrash => self.ask_windows(|| {
                     trash::empty();
                     Some(deed_done(None, None))
@@ -3650,7 +3665,7 @@ mod windows_finder {
                     self.choose_in_menu(window, action);
                 }
                 FinderWindowEvent::ContextMenuDismissed => self.pending_menu = None,
-                FinderWindowEvent::Answered(answer) => self.answered(answer),
+                FinderWindowEvent::Answered(answer) => self.answered(window, answer),
                 FinderWindowEvent::BarCommand(command) => {
                     let paths = self.controller.selected_paths_for_active_view();
                     self.run_command(window, command, &paths);
@@ -3821,9 +3836,9 @@ mod windows_finder {
         let initial_location = FinderLocation::of_path(start_dir.clone());
 
         let monitor = primary_monitor_metrics();
-        let (default_w, default_h) = if is_picker { (940, 620) } else { (1140, 700) };
-        let last_rect = config.window_rect.filter(|r| !is_picker && r.width >= 680 && r.height >= 420);
-        let mut win_rect = last_rect.unwrap_or_else(|| {
+        let default_w = 1140;
+        let default_h = 700;
+        let mut win_rect = config.window_rect.filter(|r| r.width >= 680 && r.height >= 420).unwrap_or_else(|| {
             ScreenRect::new(
                 monitor.work_area.x + (monitor.work_area.width - default_w) / 2,
                 monitor.work_area.y + (monitor.work_area.height - default_h) / 2,
@@ -3831,6 +3846,9 @@ mod windows_finder {
                 default_h,
             )
         });
+        if let Some(request) = &picker_request {
+            win_rect = dialog_rect(request.over, 940, 620);
+        }
 
         if cli.new_window && !is_test {
             // Not right over the other one.

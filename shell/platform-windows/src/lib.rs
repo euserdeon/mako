@@ -258,7 +258,7 @@ pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 pub use dock_launch_log::{DockLaunchTrace, trace_dock_frame, tracing};
 #[cfg(windows)]
 pub use dpi::{
-    DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
+    DisplayInfo, MonitorEntry, all_monitors_metrics, dialog_rect, display_metrics, display_rect_of_window,
     displays, displays_changed, enable_per_monitor_v2, monitor_at, pointer_monitor, primary_monitor_metrics,
     system_prefers_24h_clock, system_ui_language, trim_process_working_set,
 };
