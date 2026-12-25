@@ -29,8 +29,9 @@ use media_core::{
     FrameDecision, FrameScheduler, MasterClock, MediaBackend, MediaError, MediaMetadata,
     MediaPreferences, PREVIOUS_RESTART_THRESHOLD_US, PlaybackEffect, PlaybackSession,
     PlaybackSpeed, PlaybackState, Playlist, PreviousAction, RepeatMode, ScrubAction,
-    ScrubPreviewState, SeekTarget, SubtitleFormat, SubtitleStyle, SyncSource, TrackId,
-    TrackInventory, TrackSelection, TransportCommand, VideoSink, discover_sidecar_subtitles,
+    ScrubPreviewState, SeekGeneration, SeekTarget, SubtitleFormat, SubtitleStyle, SyncSource,
+    TrackId, TrackInventory, TrackSelection, TransportCommand, VideoSink,
+    discover_sidecar_subtitles,
 };
 use shell_core::i18n::{Language, MediaStrings, fill, media_strings_in};
 use shell_core::{
@@ -63,9 +64,9 @@ use crate::finder_window::{
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::media::subtitles::SubtitlePaintKey;
 use crate::media::{
-    AdaptiveMediaBackend, DecodedVideoFrame, MediaSmtcPublisher, SmtcCommand, SmtcMetadata,
-    SmtcNavCaps, SmtcPlaybackState, SubtitleCompositor, SubtitleEngine, ThumbnailWorker,
-    VideoPresenter, WasapiAudioSink,
+    AdaptiveMediaBackend, AudioClockShared, DecodedVideoFrame, MediaSmtcPublisher, SmtcCommand,
+    SmtcMetadata, SmtcNavCaps, SmtcPlaybackState, SubtitleCompositor, SubtitleEngine,
+    ThumbnailWorker, VideoPresenter, WasapiAudioSink,
 };
 use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::system_ui_language;
@@ -78,6 +79,23 @@ const PRESENT_ATTEMPTS: u8 = 3;
 
 const MEDIA_FILE_PATTERN: &str = "*.mkv;*.mp4;*.m4v;*.mov;*.webm;*.avi;*.ts;*.m2ts;*.flv;*.wmv;*.mp3;*.flac;*.opus;*.ogg;*.m4a;*.aac;*.wav;*.wma";
 const SUBTITLE_FILE_PATTERN: &str = "*.srt;*.vtt;*.ass;*.ssa";
+
+/// Returns `true` only when `AudioClockShared` is safe to drive `MasterClock`: no seek is in
+/// flight, the session is actively playing audio, and the ring holds a valid post-flush PTS
+/// matching the session's active `SeekGeneration`.
+fn should_sync_audio_clock(
+    seek_in_flight: Option<SeekGeneration>,
+    has_audio: bool,
+    state: &PlaybackState,
+    shared: &AudioClockShared,
+    cur_gen: SeekGeneration,
+) -> bool {
+    seek_in_flight.is_none()
+        && has_audio
+        && matches!(state, PlaybackState::Playing)
+        && shared.has_valid_pts()
+        && shared.seek_generation() == cur_gen
+}
 
 /// Returns `true` for extensions that are exclusively audio containers so opening them never
 /// allocates a dedicated D3D11 video device or DXGI swapchain.
@@ -538,6 +556,7 @@ struct MediaApp {
     playlist: Playlist,
     clock: MasterClock,
     scheduler: FrameScheduler,
+    seek_in_flight: Option<SeekGeneration>,
     scrub: ScrubPreviewState,
     metadata: MediaMetadata,
     tracks: TrackInventory,
@@ -682,6 +701,7 @@ impl MediaApp {
             playlist,
             clock,
             scheduler: FrameScheduler::default(),
+            seek_in_flight: None,
             scrub: ScrubPreviewState::new(),
             metadata: MediaMetadata::default(),
             tracks: TrackInventory::default(),
@@ -939,6 +959,7 @@ impl MediaApp {
         match effect {
             PlaybackEffect::None => {}
             PlaybackEffect::Open { path, generation } => {
+                self.seek_in_flight = None;
                 self.audio_sink.pause();
                 self.audio_sink.flush();
                 self.subtitles.clear();
@@ -965,7 +986,9 @@ impl MediaApp {
             PlaybackEffect::ResumeBackend => {
                 self.backend.play();
                 self.audio_sink.resume();
-                self.clock.set_paused(false, now_us);
+                if self.seek_in_flight.is_none() {
+                    self.clock.set_paused(false, now_us);
+                }
                 self.last_pointer_activity = Instant::now();
                 self.damage.mark(hud_capsule_bounds(&self.layout));
             }
@@ -977,6 +1000,7 @@ impl MediaApp {
                 self.damage.mark(hud_capsule_bounds(&self.layout));
             }
             PlaybackEffect::StopBackend => {
+                self.seek_in_flight = None;
                 self.persist_prefs();
                 self.backend.close();
                 self.audio_sink.pause();
@@ -997,14 +1021,17 @@ impl MediaApp {
                 target_us,
                 generation,
             } => {
-                self.audio_sink.flush();
+                self.seek_in_flight = Some(generation);
+                self.audio_sink.set_seek_generation(generation);
                 self.scheduler.on_seek();
                 self.clock.reset_for_seek(target_us, now_us);
+                // Keep MasterClock frozen at `target_us` while the backend keyframe-to-target
+                // pre-roll settles so video never fast-forwards to catch up with a running clock.
+                self.clock.set_paused(true, now_us);
                 self.backend.seek(target_us, generation);
                 if matches!(self.session.state(), PlaybackState::Playing) {
                     self.backend.play();
                     self.audio_sink.resume();
-                    self.clock.set_paused(false, now_us);
                 }
                 self.damage.mark(hud_capsule_bounds(&self.layout));
             }
@@ -1021,7 +1048,9 @@ impl MediaApp {
             PlaybackEffect::UpdateSpeed(speed) => {
                 self.backend.set_speed(speed);
                 self.audio_sink.set_speed(speed);
-                self.clock.set_speed(speed, now_us);
+                if !self.metadata.has_audio || self.audio_sink.buffered_duration_us() == 0 {
+                    self.clock.set_speed(speed, now_us);
+                }
                 self.damage.mark(hud_capsule_bounds(&self.layout));
             }
             PlaybackEffect::UpdateAvOffsetMs(offset_ms) => {
@@ -1293,6 +1322,7 @@ impl MediaApp {
                             channels: 2,
                         });
                     if self.audio_sink.configure(out_fmt).is_ok() {
+                        self.audio_sink.set_seek_generation(opened.generation);
                         if let Some(prod) = self.audio_sink.take_producer() {
                             self.backend.set_audio_producer(prod, out_fmt);
                         }
@@ -1328,7 +1358,9 @@ impl MediaApp {
                     if self.metadata.has_audio {
                         self.audio_sink.resume();
                     }
-                    self.clock.set_paused(false, now_us);
+                    if self.seek_in_flight.is_none() {
+                        self.clock.set_paused(false, now_us);
+                    }
                 }
                 self.refresh_cached_strings();
                 self.update_window_title(window);
@@ -1340,7 +1372,14 @@ impl MediaApp {
                 position_us,
             } => {
                 if self.session.on_seek_settled(generation, position_us) {
+                    if self.seek_in_flight == Some(generation) {
+                        self.seek_in_flight = None;
+                    }
+                    self.scheduler.on_seek();
                     self.clock.reset_for_seek(position_us, now_us);
+                    if matches!(self.session.state(), PlaybackState::Playing) {
+                        self.clock.set_paused(false, now_us);
+                    }
                     self.present_pending_video_frames(true);
                     self.sync_smtc(true);
                     self.damage.mark(hud_capsule_bounds(&self.layout));
@@ -1370,6 +1409,9 @@ impl MediaApp {
             }
             BackendEvent::EndOfStream { generation } => {
                 if self.session.on_end_of_stream(generation) {
+                    if self.seek_in_flight == Some(generation) {
+                        self.seek_in_flight = None;
+                    }
                     self.audio_sink.pause();
                     self.clock.set_paused(true, now_us);
                     self.persist_prefs();
@@ -1389,6 +1431,9 @@ impl MediaApp {
             }
             BackendEvent::Error { generation, error } => {
                 if self.session.on_error(generation, error) {
+                    if self.seek_in_flight == Some(generation) {
+                        self.seek_in_flight = None;
+                    }
                     self.audio_sink.pause();
                     self.clock.set_paused(true, now_us);
                     self.damage.mark(hud_capsule_bounds(&self.layout));
@@ -1399,18 +1444,25 @@ impl MediaApp {
     }
 
     fn present_pending_video_frames(&mut self, force_first: bool) {
+        if self.seek_in_flight.is_some() && !force_first {
+            return;
+        }
         let cur_gen = self.session.seek_generation();
         let now_us = self.mono_us();
         if let Some(shared) = self.audio_sink.clock_shared()
-            && self.metadata.has_audio
-            && matches!(self.session.state(), PlaybackState::Playing)
-            && shared.written_pts_us() > 0
+            && should_sync_audio_clock(
+                self.seek_in_flight,
+                self.metadata.has_audio,
+                self.session.state(),
+                &shared,
+                cur_gen,
+            )
         {
             shared.sync_master_clock(&mut self.clock, now_us);
         }
 
         let clock_pts = self.clock.snapshot(now_us).pts_us;
-        if matches!(self.session.state(), PlaybackState::Playing) {
+        if self.seek_in_flight.is_none() && matches!(self.session.state(), PlaybackState::Playing) {
             self.session
                 .on_progress(cur_gen, self.clock.raw_pts_us(now_us));
         }
@@ -1420,6 +1472,10 @@ impl MediaApp {
                 break;
             };
             if force_first {
+                if meta.generation != cur_gen {
+                    let _ = self.backend.pop_video_frame();
+                    continue;
+                }
                 if let Some(frame) = self.backend.pop_video_frame() {
                     self.submit_video_frame(frame);
                 }
@@ -3511,5 +3567,76 @@ mod tests {
         for video in ["movie.mp4", "clip.mkv", "demo.webm", "stream.mov", "noext"] {
             assert!(!is_known_audio_only_path(Path::new(video)), "{video}");
         }
+    }
+
+    #[test]
+    fn audio_clock_sync_guard_blocks_pending_seek_and_stale_generations() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut prod, _cons, shared) = crate::media::audio_ring_channel(fmt, 120);
+        let gen1 = SeekGeneration::new(1);
+        let gen2 = SeekGeneration::new(2);
+        shared.set_seek_generation(gen1);
+
+        // No valid PTS yet -> must not sync.
+        assert!(!should_sync_audio_clock(
+            None,
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen1,
+        ));
+
+        let pcm = vec![0.0f32; 480 * 2];
+        assert_eq!(
+            prod.push_interleaved_for_generation(&pcm, 10_000_000, PlaybackSpeed::NORMAL, gen1),
+            480
+        );
+        // Valid gen1 audio while playing with no seek in flight -> allowed.
+        assert!(should_sync_audio_clock(
+            None,
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen1,
+        ));
+        // While a seek is in flight -> blocked even if old PTS were still present.
+        assert!(!should_sync_audio_clock(
+            Some(gen2),
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen2,
+        ));
+        // Mismatched generation -> blocked.
+        assert!(!should_sync_audio_clock(
+            None,
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen2,
+        ));
+        // After advancing seek generation, PTS is invalidated until fresh gen2 audio arrives.
+        shared.set_seek_generation(gen2);
+        assert!(!should_sync_audio_clock(
+            None,
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen2,
+        ));
+        assert_eq!(
+            prod.push_interleaved_for_generation(&pcm, 2_000_000, PlaybackSpeed::NORMAL, gen2),
+            480
+        );
+        assert!(should_sync_audio_clock(
+            None,
+            true,
+            &PlaybackState::Playing,
+            &shared,
+            gen2,
+        ));
     }
 }
