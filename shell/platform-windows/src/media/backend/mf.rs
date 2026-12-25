@@ -20,8 +20,8 @@ use std::time::Duration;
 use media_core::{
     AudioFormat, AudioTrackInfo, BackendEvent, ColorDescriptor, ColorPrimaries, ColorRange,
     ColorSpace, ColorTransfer, DecodeLimits, DecoderMode, MediaBackend, MediaError, MediaMetadata,
-    MediaOpenResult, PixelFormat, PlaybackSpeed, SeekGeneration, TrackId, TrackInventory,
-    VideoFrameMeta, VideoTrackInfo,
+    MediaOpenResult, PixelFormat, PlaybackSpeed, SeekGeneration, ThumbnailImage, TrackId,
+    TrackInventory, VideoFrameMeta, VideoTrackInfo,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
@@ -32,9 +32,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_Float, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFAudioFormat_Float,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -46,26 +46,33 @@ use crate::media::audio_ring::{AudioClockShared, AudioRingProducer};
 use crate::tracker::to_wide_null;
 
 const MAX_BUFFERED_VIDEO_FRAMES: usize = 8;
+const MAX_MF_THUMBNAIL_READS: usize = 16;
 const AUDIO_BACKPRESSURE_POLL: Duration = Duration::from_millis(4);
 const STREAM_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const STREAM_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const STREAM_ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const STREAM_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 
-struct ComMtaGuard;
+struct ComMtaGuard {
+    should_uninit: bool,
+}
 
 impl ComMtaGuard {
     fn init() -> Self {
-        // SAFETY: Balanced with `CoUninitialize` in `Drop` on the same worker thread.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self
+        // SAFETY: Balanced with `CoUninitialize` in `Drop` only when `CoInitializeEx` succeeded.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
     }
 }
 
 impl Drop for ComMtaGuard {
     fn drop(&mut self) {
-        // SAFETY: Balances `CoInitializeEx` on this worker thread.
-        unsafe { CoUninitialize() };
+        if self.should_uninit {
+            // SAFETY: Balances a successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -740,13 +747,13 @@ fn open_source_reader(path: &Path) -> Result<IMFSourceReader, MediaError> {
     Ok(reader)
 }
 
-fn extract_nv12_frame(
+/// Extracts a decoded NV12 `IMFSample` into the reusable `out` scratch buffer, returning
+/// `(stride_bytes, y_plane_bytes)`.
+fn extract_nv12_into(
     sample: &IMFSample,
     info: &VideoStreamInfo,
-    pts_us: i64,
-    duration_us: Option<i64>,
-    generation: SeekGeneration,
-) -> Option<DecodedVideoFrame> {
+    out: &mut Vec<u8>,
+) -> Option<(u32, usize)> {
     // SAFETY: Converts sample buffers into a single contiguous `IMFMediaBuffer`.
     let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
     let width = info.width;
@@ -764,9 +771,9 @@ fn extract_nv12_frame(
                 let out_stride = row_bytes;
                 let y_bytes = out_stride * height as usize;
                 let uv_bytes = out_stride * half_h as usize;
-                let mut out = vec![0u8; y_bytes + uv_bytes];
                 let abs_pitch = pitch.unsigned_abs() as usize;
                 if abs_pitch >= row_bytes {
+                    out.resize(y_bytes + uv_bytes, 0);
                     if pitch > 0 {
                         let total_rows = height as usize + half_h as usize;
                         // SAFETY: Locked NV12 surface has `height` Y rows followed by `half_h` UV rows.
@@ -805,20 +812,7 @@ fn extract_nv12_frame(
                             out[d..d + row_bytes].copy_from_slice(src_row);
                         }
                     }
-                    Some(DecodedVideoFrame::from_nv12(
-                        VideoFrameMeta {
-                            pts_us,
-                            duration_us,
-                            width,
-                            height,
-                            format: PixelFormat::Nv12,
-                            color: info.color,
-                            generation,
-                        },
-                        out,
-                        out_stride as u32,
-                        y_bytes,
-                    ))
+                    Some((out_stride as u32, y_bytes))
                 } else {
                     None
                 }
@@ -845,20 +839,9 @@ fn extract_nv12_frame(
             // SAFETY: `ptr` points to `cur_len` valid readable bytes while locked.
             let raw = unsafe { std::slice::from_raw_parts(ptr, needed) };
             let y_bytes = src_stride * height as usize;
-            Some(DecodedVideoFrame::from_nv12(
-                VideoFrameMeta {
-                    pts_us,
-                    duration_us,
-                    width,
-                    height,
-                    format: PixelFormat::Nv12,
-                    color: info.color,
-                    generation,
-                },
-                raw.to_vec(),
-                src_stride as u32,
-                y_bytes,
-            ))
+            out.clear();
+            out.extend_from_slice(raw);
+            Some((src_stride as u32, y_bytes))
         } else {
             None
         }
@@ -868,6 +851,31 @@ fn extract_nv12_frame(
     // SAFETY: Balances `buffer.Lock`.
     let _ = unsafe { buffer.Unlock() };
     result
+}
+
+fn extract_nv12_frame(
+    sample: &IMFSample,
+    info: &VideoStreamInfo,
+    pts_us: i64,
+    duration_us: Option<i64>,
+    generation: SeekGeneration,
+) -> Option<DecodedVideoFrame> {
+    let mut out = Vec::new();
+    let (stride, y_bytes) = extract_nv12_into(sample, info, &mut out)?;
+    Some(DecodedVideoFrame::from_nv12(
+        VideoFrameMeta {
+            pts_us,
+            duration_us,
+            width: info.width,
+            height: info.height,
+            format: PixelFormat::Nv12,
+            color: info.color,
+            generation,
+        },
+        out,
+        stride,
+        y_bytes,
+    ))
 }
 
 fn extract_audio_f32_into(
@@ -1345,81 +1353,136 @@ fn run_mf_worker(
     }
 }
 
-/// Decodes a single downscaled RGBA/BGRA thumbnail at `pts_us` via Windows Media Foundation for
-/// hover scrub previews when FFmpeg DLLs are not bundled.
+/// Stateful Windows Media Foundation thumbnail reader kept open for the lifetime of a
+/// single video file on the thumbnail worker thread.
+///
+/// Opens the container and configures the NV12 video decoder once, reuses a single NV12 scratch
+/// buffer across scrubs, skips `MF_SOURCE_READERF_STREAMTICK` / format-change notifications
+/// emitted after seeks, and checks `should_abort` so stale hover buckets cancel immediately.
+pub(crate) struct MfThumbnailReader {
+    // Declaration order guarantees `reader` drops BEFORE `MFShutdown` and `CoUninitialize`.
+    reader: IMFSourceReader,
+    info: VideoStreamInfo,
+    nv12_scratch: Vec<u8>,
+    _mf: MfSessionGuard,
+    _com: ComMtaGuard,
+}
+
+impl MfThumbnailReader {
+    /// Opens `path` for keyframe thumbnail decoding, returning `None` immediately when the file
+    /// does not exist or contains no video stream (e.g. audio-only `.mp3`/`.wav`/`.flac`).
+    pub(crate) fn open(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        let com = ComMtaGuard::init();
+        let mf = MfSessionGuard::startup().ok()?;
+        let reader = open_source_reader(path).ok()?;
+        let info = configure_video_stream(&reader)?;
+        Some(Self {
+            reader,
+            info,
+            nv12_scratch: Vec::new(),
+            _mf: mf,
+            _com: com,
+        })
+    }
+
+    /// Seeks the persistent `IMFSourceReader` to `pts_us`, reads the first decoded video frame
+    /// (skipping stream ticks and handling dynamic media-type updates), and downscales it into a
+    /// premultiplied BGRA [`ThumbnailImage`].
+    pub(crate) fn decode_at(
+        &mut self,
+        pts_us: i64,
+        max_w: u32,
+        max_h: u32,
+        should_abort: impl Fn() -> bool,
+    ) -> Option<ThumbnailImage> {
+        if should_abort() {
+            return None;
+        }
+        let ticks = pts_us.max(0).saturating_mul(10);
+        let pos_var = PROPVARIANT::from(ticks);
+        // SAFETY: Seeks persistent `IMFSourceReader` to requested thumbnail timestamp.
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &pos_var) }.ok()?;
+
+        for _ in 0..MAX_MF_THUMBNAIL_READS {
+            if should_abort() {
+                return None;
+            }
+            let mut flags = 0u32;
+            let mut timestamp_100ns = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            // SAFETY: Reads next decoded NV12 video sample from the persistent reader.
+            unsafe {
+                self.reader.ReadSample(
+                    STREAM_VIDEO,
+                    0,
+                    None,
+                    Some(&raw mut flags),
+                    Some(&raw mut timestamp_100ns),
+                    Some(&raw mut sample_opt),
+                )
+            }
+            .ok()?;
+
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
+                && let Ok(mt) = unsafe { self.reader.GetCurrentMediaType(STREAM_VIDEO) }
+                && let Some(updated) = read_video_info(&mt)
+            {
+                self.info = updated;
+            }
+            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0
+                || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0
+            {
+                return None;
+            }
+            if (flags & MF_SOURCE_READERF_STREAMTICK.0 as u32) != 0 {
+                continue;
+            }
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+            let (stride, y_bytes) = extract_nv12_into(&sample, &self.info, &mut self.nv12_scratch)?;
+            let surface = crate::media::video_pipeline::VideoFrameSurface::SoftwarePlanes {
+                plane0: &self.nv12_scratch[..y_bytes],
+                stride0: stride,
+                plane1: Some(&self.nv12_scratch[y_bytes..]),
+                stride1: stride,
+                plane2: None,
+                stride2: 0,
+                width: self.info.width,
+                height: self.info.height,
+                format: PixelFormat::Nv12,
+            };
+            let actual_pts_us = if timestamp_100ns >= 0 {
+                timestamp_100ns / 10
+            } else {
+                pts_us.max(0)
+            };
+            return crate::media::thumbnail_worker::downscale_surface_to_thumbnail(
+                &surface,
+                self.info.color,
+                actual_pts_us,
+                max_w,
+                max_h,
+            );
+        }
+        None
+    }
+}
+
+/// Temporary compatibility shim delegating to [`MfThumbnailReader`] until `ThumbnailWorker`
+/// switches to holding a persistent reader directly.
 pub(crate) fn decode_mf_thumbnail_bgra(
     path: &Path,
     pts_us: i64,
     max_w: u32,
     max_h: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if !path.is_file() {
-        return None;
-    }
-    let _com = ComMtaGuard::init();
-    let _mf = MfSessionGuard::startup().ok()?;
-    let reader = open_source_reader(path).ok()?;
-    let info = configure_video_stream(&reader)?;
-    let ticks = pts_us.max(0).saturating_mul(10);
-    let pos_var = PROPVARIANT::from(ticks);
-    // SAFETY: Seeks temporary reader to requested thumbnail timestamp.
-    let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_var) };
-
-    let mut flags = 0u32;
-    let mut sample_opt: Option<IMFSample> = None;
-    // SAFETY: Reads one NV12 video frame for thumbnail generation.
-    unsafe {
-        reader.ReadSample(
-            STREAM_VIDEO,
-            0,
-            None,
-            Some(&raw mut flags),
-            None,
-            Some(&raw mut sample_opt),
-        )
-    }
-    .ok()?;
-    let sample = sample_opt?;
-    let frame = extract_nv12_frame(&sample, &info, pts_us, None, SeekGeneration::INITIAL)?;
-    let surface = frame.as_surface()?;
-    let crate::media::video_pipeline::VideoFrameSurface::SoftwarePlanes {
-        plane0,
-        stride0,
-        plane1: Some(plane1),
-        stride1,
-        width,
-        height,
-        ..
-    } = surface
-    else {
-        return None;
-    };
-    let (tw, th) = media_core::fit_thumbnail_dimensions(width, height, max_w, max_h);
-    let mut bgra = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for y in 0..th {
-        let sy = ((y as u64 * height as u64) / th.max(1) as u64)
-            .min(height.saturating_sub(1) as u64) as usize;
-        let uv_row = (sy / 2) * stride1 as usize;
-        let y_row = sy * stride0 as usize;
-        for x in 0..tw {
-            let sx = ((x as u64 * width as u64) / tw.max(1) as u64)
-                .min(width.saturating_sub(1) as u64) as usize;
-            let luma = plane0.get(y_row + sx).copied().unwrap_or(16) as f32;
-            let uv_idx = uv_row + (sx & !1);
-            let cb = plane1.get(uv_idx).copied().unwrap_or(128) as f32 - 128.0;
-            let cr = plane1.get(uv_idx + 1).copied().unwrap_or(128) as f32 - 128.0;
-            let y_norm = (luma - 16.0).max(0.0) * 1.164_383_6;
-            let r = (y_norm + 1.792_741_1 * cr).clamp(0.0, 255.0) as u8;
-            let g = (y_norm - 0.213_248_6 * cb - 0.532_909_3 * cr).clamp(0.0, 255.0) as u8;
-            let b = (y_norm + 2.112_401_8 * cb).clamp(0.0, 255.0) as u8;
-            let dst = ((y * tw + x) * 4) as usize;
-            bgra[dst] = b;
-            bgra[dst + 1] = g;
-            bgra[dst + 2] = r;
-            bgra[dst + 3] = 255;
-        }
-    }
-    Some((tw, th, bgra))
+    let mut reader = MfThumbnailReader::open(path)?;
+    let img = reader.decode_at(pts_us, max_w, max_h, || false)?;
+    Some((img.width, img.height, img.pixels_bgra))
 }
 
 #[cfg(test)]
@@ -1543,5 +1606,42 @@ mod tests {
             "expected decoded PCM frames from WAV, got {decoded_frames}"
         );
         assert!(eos, "Media Foundation backend must emit EndOfStream");
+    }
+
+    #[test]
+    fn mf_thumbnail_reader_returns_none_for_audio_only_and_missing_files() {
+        let missing =
+            std::env::temp_dir().join(format!("mako-mf-thumb-missing-{}.mp4", std::process::id()));
+        assert!(MfThumbnailReader::open(&missing).is_none());
+
+        let dir = std::env::temp_dir().join(format!("mako-mf-thumb-audio-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("audio_only.wav");
+        let sample_rate = 48_000u32;
+        let channels = 2u16;
+        let num_frames = 2_400usize;
+        let data_bytes = (num_frames * channels as usize * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).expect("write audio-only wav");
+
+        assert!(
+            MfThumbnailReader::open(&wav_path).is_none(),
+            "audio-only WAV must immediately return None without opening a video thumbnail reader"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
