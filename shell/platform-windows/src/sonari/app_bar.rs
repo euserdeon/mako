@@ -237,6 +237,7 @@ mod tests {
             favorites: None,
             sidebar: true,
             full_screen: false,
+            close_right: false,
             downloads: true,
             extensions: 2,
             home: true,

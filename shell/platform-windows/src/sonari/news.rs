@@ -13,8 +13,8 @@ use mako_ui::cupertino as cup;
 use mako_ui::geom::RectF;
 use mako_ui::icons::SymbolAtlas;
 use mako_ui::text::{FontFace, TextEngine};
-use mako_ui::tokens::ThemeTokens;
-use shell_core::i18n::sonari_strings_in;
+use mako_ui::tokens::{ThemeTokens, Typography};
+use shell_core::i18n::{fill, sonari_strings_in};
 use shell_core::sonari::update::Version;
 use shell_core::{GlassProfile, IconBitmap, Language, SonariStrings};
 use shell_ui::WebIcon;
@@ -26,11 +26,14 @@ use super::translate_card::{self, Card, Say};
 use super::translate_ui::Stage;
 
 /// The version the page tells of. One that has nothing to tell leaves it as it is.
-pub(super) const OF: Version = Version { major: 1, minor: 0, patch: 4 };
+pub(super) const OF: Version = Version { major: 1, minor: 0, patch: 5 };
 
 /// What has a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Art {
+    Darker,
+    Weight,
+    Tabs,
     Translation,
     Extensions,
     Inspector,
@@ -39,11 +42,16 @@ pub(super) enum Art {
 }
 
 impl Art {
-    pub(super) const ALL: [Self; 5] = [Self::Translation, Self::Extensions, Self::Inspector, Self::Letters, Self::Files];
+    /// Those of this version first, and then those of the one before.
+    pub(super) const ALL: [Self; 8] =
+        [Self::Darker, Self::Weight, Self::Tabs, Self::Translation, Self::Extensions, Self::Inspector, Self::Letters, Self::Files];
 
     /// What it is called, and what there is to know of it.
     pub(super) fn words(self, t: &SonariStrings) -> (&'static str, &'static str) {
         match self {
+            Self::Darker => (t.news_darker, t.news_darker_text),
+            Self::Weight => (t.news_weight, t.news_weight_text),
+            Self::Tabs => (t.news_tabs, t.news_tabs_text),
             Self::Translation => (t.news_translation, t.news_translation_text),
             Self::Extensions => (t.news_extensions, t.news_extensions_text),
             Self::Inspector => (t.news_inspector, t.news_inspector_text),
@@ -56,9 +64,14 @@ impl Art {
     /// larger or smaller.
     pub(super) const fn size(self) -> (f32, f32) {
         match self {
-            Self::Translation => (624.0, 280.0),
+            Self::Darker | Self::Translation => (624.0, 280.0),
             _ => (306.0, 176.0),
         }
+    }
+
+    /// Whether it takes all of the page's width. The others are two by two.
+    pub(super) const fn is_wide(self) -> bool {
+        self.size().0 > 400.0
     }
 }
 
@@ -68,8 +81,9 @@ pub(super) type Played = [f32; Art::ALL.len()];
 pub(super) const STILL: f32 = 1.9;
 
 /// The rest, each a line with a symbol before it.
-pub(super) fn rest(t: &SonariStrings) -> [(Sign, &'static str); 6] {
+pub(super) fn rest(t: &SonariStrings) -> [(Sign, &'static str); 7] {
     [
+        (Sign::Symbol(cup::VIEWFINDER), t.news_pointer),
         (Sign::Symbol(cup::SQUARE_GRID_2X2), t.news_apps),
         (Sign::Symbol(cup::RECTANGLE_STACK), t.news_glides),
         (Sign::Mark(WebIcon::SideBar), t.news_side),
@@ -98,6 +112,15 @@ impl Sign {
 /// A picture, or a piece of one that comes to its place by itself. Each has two pixels to a DIP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plate {
+    /// A window in the usual dark look over hills, and one in the darker look to come before it.
+    Dusk,
+    Night,
+    /// The tabs over a page, and the card of the one in the middle, with nothing where its number is.
+    Bar,
+    Card,
+    /// The end of the tabs, and the same with one more.
+    LastTab,
+    NewTab,
     /// A window over a wall, with room in its field for the button and in its page for a headline.
     Window,
     Toolbar,
@@ -117,7 +140,13 @@ enum Plate {
 }
 
 impl Plate {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 18] = [
+        Self::Dusk,
+        Self::Night,
+        Self::Bar,
+        Self::Card,
+        Self::LastTab,
+        Self::NewTab,
         Self::Window,
         Self::Toolbar,
         Self::Palette,
@@ -134,6 +163,12 @@ impl Plate {
 
     const fn bytes(self) -> &'static [u8] {
         match self {
+            Self::Dusk => include_bytes!("news/dusk.jpg"),
+            Self::Night => include_bytes!("news/night.jpg"),
+            Self::Bar => include_bytes!("news/bar.jpg"),
+            Self::Card => include_bytes!("news/card.jpg"),
+            Self::LastTab => include_bytes!("news/last-tab.jpg"),
+            Self::NewTab => include_bytes!("news/new-tab.jpg"),
             Self::Window => include_bytes!("news/window.jpg"),
             Self::Toolbar => include_bytes!("news/toolbar.jpg"),
             Self::Palette => include_bytes!("news/palette.jpg"),
@@ -244,6 +279,9 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, art: Art, stage
     // Under a picture that could not be read, a clear sky.
     canvas.fill_rect(stage, SKY);
     let whole = match art {
+        Art::Darker => Plate::Dusk,
+        Art::Weight => Plate::Bar,
+        Art::Tabs => Plate::LastTab,
         Art::Translation => Plate::Window,
         Art::Extensions => Plate::Toolbar,
         Art::Inspector => Plate::Page,
@@ -252,6 +290,9 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, art: Art, stage
     };
     set.put(canvas, whole, RectF::new(set.x.floor(), set.y.floor(), w.ceil(), h.ceil()), 0.0, 1.0);
     match art {
+        Art::Darker => darker(canvas, &set, at),
+        Art::Weight => weight(canvas, pens, &set, at),
+        Art::Tabs => tabs(canvas, &set, at),
         Art::Translation => translation(canvas, pens, &set, at),
         Art::Extensions => extensions(canvas, &set, at),
         Art::Inspector => inspector(canvas, &set, at),
@@ -324,6 +365,52 @@ fn mark(canvas: &mut Canvas<'_>, icon: WebIcon, (cx, cy): (f32, f32), size: f32,
     let side = menu_marks::room(s);
     let corner = |middle: f32| (middle - side as f32 * 0.5).round() as i32;
     canvas.blit_alpha_mask(&menu_marks::mask(icon, Weight::Menu, s), side, side, corner(cx), corner(cy), argb);
+}
+
+// ----- The darker look -----
+
+/// Where the window in the darker look is, how round its corners are, and how large it is drawn.
+const NIGHT: (f32, f32, f32, f32) = (162.0, 113.0, 430.0, 186.0);
+const NIGHT_ROUND: f32 = 17.0;
+const NIGHT_SIZE: f32 = 0.61;
+
+/// The window in the darker look comes up before the other.
+fn darker(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
+    let pose = Pose { seen: ease(along(at, 0.3, 0.3)), size: 1.0, from: (0.0, 0.0), off: (0.0, 60.0 * set.k * (1.0 - spring(along(at, 0.3, 0.8)))) };
+    lay(canvas, set, Plate::Night, set.rect((NIGHT.0, NIGHT.1), (NIGHT.2, NIGHT.3)), (NIGHT_ROUND, NIGHT_SIZE), &pose, false);
+}
+
+// ----- What a tab takes of the memory -----
+
+/// Where the card is, how large it is drawn, and in it the end and the middle of its number.
+const CARD: (f32, f32, f32, f32) = (28.3, 29.2, 249.4, 141.5);
+const CARD_SIZE: f32 = 306.0 / 346.0;
+const NUMBER: (f32, f32) = (235.3, 125.4);
+const MEGABYTES: f32 = 312.0;
+
+/// The tab's card opens, and its number goes up to what it is.
+fn weight(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
+    let rect = set.rect((CARD.0, CARD.1), (CARD.2, CARD.3));
+    let pose = Pose::opening(at, 0.3, (rect.center_x(), rect.y));
+    lay(canvas, set, Plate::Card, rect, (14.0 * CARD_SIZE, CARD_SIZE), &pose, false);
+    let seen = ease(along(at, 0.55, 0.2));
+    if seen > 0.0 {
+        let much = MEGABYTES * ease(along(at, 0.55, 1.1));
+        let words = fill(sonari_strings_in(pens.lang).tr_megabytes, &[&format!("{much:.0}")]);
+        let size = Typography::CAPTION * CARD_SIZE * set.k;
+        let wide = pens.text.measure_width(&words, FontFace::Semibold, size).ceil();
+        let (right, middle) = (rect.x + NUMBER.0 * set.k, rect.y + NUMBER.1 * set.k);
+        let line = RectF::new(right - wide, middle - size, wide + 2.0, size * 2.0);
+        pens.text.draw_text_in_rect(canvas, &words, line, FontFace::Semibold, size, with_alpha(ThemeTokens::light().blue, seen));
+    }
+}
+
+// ----- Tabs -----
+
+/// One more tab opens after the last, and its page with it.
+fn tabs(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
+    let (w, h) = Art::Tabs.size();
+    set.put(canvas, Plate::NewTab, RectF::new(set.x.floor(), set.y.floor(), (w * set.k).ceil(), (h * set.k).ceil()), 0.0, ease(along(at, 0.5, 0.45)));
 }
 
 // ----- Translation -----
@@ -406,13 +493,20 @@ fn extensions(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
 
 /// Draws `plate` at `rect` as one of the browser's floating panels, its corners as round as `round`
 /// and it drawn `size` times as large as the browser does.
-fn float(canvas: &mut Canvas<'_>, set: &Set<'_>, plate: Plate, rect: RectF, (round, size): (f32, f32), pose: &Pose) {
+fn float(canvas: &mut Canvas<'_>, set: &Set<'_>, plate: Plate, rect: RectF, look: (f32, f32), pose: &Pose) {
+    lay(canvas, set, plate, rect, look, pose, true);
+}
+
+/// The same, with a panel's `edge` or with the one it has in the picture.
+fn lay(canvas: &mut Canvas<'_>, set: &Set<'_>, plate: Plate, rect: RectF, (round, size): (f32, f32), pose: &Pose, edge: bool) {
     let (radius, s) = (round * set.k, size * set.k);
     let (layer, inner) = padded(rect, (SHADOW_PAD * s).ceil());
     piece(canvas, layer, pose, |canvas| {
         panel_shadow(canvas, inner, radius, false, s);
         set.put(canvas, plate, inner, radius, 1.0);
-        panel_edge(canvas, inner, radius, false, s);
+        if edge {
+            panel_edge(canvas, inner, radius, false, s);
+        }
     });
 }
 
@@ -603,9 +697,10 @@ mod tests {
         let plates = Plates::open();
         assert!(plates.at(Plate::Window, (1, 1)).is_some());
         let here = plates.here.get().expect("they came");
+        let new = [Art::Darker.size(), (NIGHT.2, NIGHT.3), Art::Weight.size(), (CARD.2, CARD.3), Art::Tabs.size(), Art::Tabs.size()];
         let sizes = [Art::Translation.size(), Art::Extensions.size(), (PALETTE.2, PALETTE.3), Art::Inspector.size(), MARKED, (TREE.2, TREE.3), Art::Letters.size(), Art::Letters.size(), Art::Files.size()];
         let sheets = SHEETS.map(|one| one.size);
-        for ((plate, picture), (w, h)) in Plate::ALL.into_iter().zip(here).zip(sizes.into_iter().chain(sheets)) {
+        for ((plate, picture), (w, h)) in Plate::ALL.into_iter().zip(here).zip(new.into_iter().chain(sizes).chain(sheets)) {
             let picture = picture.as_ref().unwrap_or_else(|| panic!("{plate:?} is not read"));
             assert!((picture.width as f32 - w * 2.0).abs() <= 17.0 && (picture.height as f32 - h * 2.0).abs() <= 17.0, "{plate:?} {} {}", picture.width, picture.height);
             assert!((picture.width as f32 / picture.height as f32 - w / h).abs() < 0.02, "{plate:?} is not drawn as it is");

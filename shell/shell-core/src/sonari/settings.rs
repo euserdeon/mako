@@ -624,6 +624,8 @@ pub struct SonariSettings {
     pub ctrl_number_switches_tabs: bool,
     pub website_icons_in_tabs: bool,
     pub always_show_titles: bool,
+    /// A tab's × is at its end, as in most browsers, and not at its start, as on the Mac.
+    pub close_at_end: bool,
     // AutoFill
     pub autofill_forms: bool,
     pub save_passwords: bool,
@@ -650,6 +652,8 @@ pub struct SonariSettings {
     pub https_first: bool,
     // Appearance
     pub theme: ThemeChoice,
+    /// The dark look is nearly black, whichever way it came to be dark.
+    pub deeper_dark: bool,
     pub window_buttons: WindowButtons,
     pub show_home_button: bool,
     // Performance
@@ -906,6 +910,7 @@ impl Default for SonariSettings {
             ctrl_number_switches_tabs: true,
             website_icons_in_tabs: true,
             always_show_titles: false,
+            close_at_end: false,
             autofill_forms: true,
             save_passwords: true,
             search_engine: SearchEngine::Google,
@@ -922,6 +927,7 @@ impl Default for SonariSettings {
             block_ads: true,
             https_first: false,
             theme: ThemeChoice::Device,
+            deeper_dark: false,
             window_buttons: WindowButtons::Marbles,
             show_home_button: false,
             memory_saver: MemorySaver::Balanced,
@@ -1201,6 +1207,15 @@ impl PermissionKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_close_button_and_the_darker_look_are_as_before_until_chosen_and_are_kept() {
+        let old: SonariSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.close_at_end && !old.deeper_dark, "a file of an older version");
+        let chosen = SonariSettings { close_at_end: true, deeper_dark: true, ..old };
+        let kept: SonariSettings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert!(kept.close_at_end && kept.deeper_dark);
+    }
+
     #[test]
     fn a_site_may_be_let_open_an_app_and_forgets_it_on_reset() {
         use super::*;

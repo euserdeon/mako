@@ -869,14 +869,17 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
     }
 }
 
-/// Places the scenes in the column `(x, y, w)`, each with its words under its picture: the first
-/// across all of it and the others two by two, or one under the other where there is no room.
+/// Places the scenes in the column `(x, y, w)`, each with its words under its picture: the wide
+/// ones across all of it and the others two by two, or one under the other where there is no room.
 /// Returns where they end.
 fn scenes(pen: &mut Pen<'_>, geom: &mut Geom, (x, mut y, w): (f32, f32, f32), gap: f32, t: &SonariStrings) -> f32 {
     let pad = pen.px(16.0);
     let two = w >= pen.px(520.0);
-    let (first, others) = Art::ALL.split_at(1);
-    for row in first.chunks(1).chain(others.chunks(if two { 2 } else { 1 })) {
+    let alone = |art: &Art| art.is_wide() || !two;
+    let mut left = &Art::ALL[..];
+    while let Some(first) = left.first() {
+        let (row, rest) = left.split_at(if alone(first) || left.get(1).is_none_or(alone) { 1 } else { 2 });
+        left = rest;
         let each = if row.len() > 1 { ((w - gap) / 2.0).floor() } else { w };
         let from = geom.scenes.len();
         let mut low = y;
@@ -1882,7 +1885,7 @@ mod tests {
         let plates = news::Plates::open();
         for s in [1.0f32, 1.5] {
             let at = |played| Page { path: Path::NEWS, played, ..page(Step::News, t) };
-            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.0]), at([0.8, 1.3, news::STILL, 0.2, 0.0]));
+            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.3, 0.6, 0.0, 0.0]), at([0.8, 1.3, news::STILL, 0.2, 0.9, 1.4, 0.0, 0.5]));
             let geom = geometry(&mut text, &now, t, WIDTH * s, HEIGHT * s, s).unrolled();
             let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::EnUs, app: None, icons: Vec::new(), plates: Some(&plates) };
             let (w, h) = (geom.width as usize, geom.foot as usize);

@@ -38,6 +38,8 @@ pub(super) struct CoverKey {
     /// The page it is put on, in its middle across and from its top.
     pub page: (u32, u32),
     pub dark: bool,
+    /// It is the darker dark look.
+    pub deeper: bool,
     /// How far out of focus it is and how much it is dimmed, in hundredths.
     pub blur: u8,
     pub dim: u8,
@@ -578,7 +580,7 @@ mod tests {
     use super::*;
 
     fn key(width: u32) -> BackdropKey {
-        let cover = CoverKey { source: SourceKey::default(), width, height: 4, page: (width, 4), dark: true, blur: 0, dim: 0 };
+        let cover = CoverKey { source: SourceKey::default(), width, height: 4, page: (width, 4), dark: true, deeper: false, blur: 0, dim: 0 };
         BackdropKey { cover, glass: Glass { scale: 1.0, ..Glass::default() } }
     }
 
@@ -589,7 +591,7 @@ mod tests {
             let (w, h) = ((600.0 * s) as u32, (320.0 * s) as u32);
             let pattern = Pattern { symbol: Symbol::Badge, dark: false, scale };
             let source = SourceKey { background: Some(StartBackground::Plain), colors: Some((0xED_709E, 0xED_709E)), pattern: Some(pattern), ..SourceKey::default() };
-            let cover = CoverKey { source, width: w, height: h, page: (w, h), dark: true, blur: 0, dim: 0 };
+            let cover = CoverKey { source, width: w, height: h, page: (w, h), dark: true, deeper: false, blur: 0, dim: 0 };
             let page = on_page(&IconBitmap::new(1, 1, vec![0]), &cover);
             let inked = |cx: f32, cy: f32| {
                 let near = |x: f32, y: f32| page.bgra_premul[(y * s) as usize * w as usize + (x * s) as usize];

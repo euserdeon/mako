@@ -282,7 +282,7 @@ pub(super) fn divider(canvas: &mut Canvas<'_>, x: f32, cy: f32, dark: bool, s: f
 
 /// A floating panel's own colour over its glass: what is behind shows through, blurred.
 pub(super) fn popover_fill(dark: bool) -> u32 {
-    if dark { 0xB8_26262A } else { 0xC4_FAFAFC }
+    if dark { super::night::dusk(0xB8_26262A) } else { 0xC4_FAFAFC }
 }
 
 /// A floating panel with no glass of the Dock's under it (`GlassLayer`), over the system's blur.

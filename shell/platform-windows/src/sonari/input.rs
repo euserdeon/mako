@@ -121,7 +121,7 @@ impl SonariApp {
                 };
                 let s = self.scale;
                 for (n, tile) in geom.tiles.iter().enumerate() {
-                    if overview_close(*tile, s).contains(x, y) {
+                    if overview_close(*tile, self.settings().close_at_end, s).contains(x, y) {
                         return (Some(PageHit::OverviewClose(n)), None);
                     }
                     if tile.contains(x, y) {

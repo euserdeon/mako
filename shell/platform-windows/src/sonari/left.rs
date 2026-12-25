@@ -216,12 +216,7 @@ impl SonariApp {
             let id = if first + n == front && !grouped || !before {
                 self.open_tab(window, url, true)
             } else {
-                // In the back, but the next goes after it all the same.
-                let id = self.open_tab_asleep(url);
-                if let Some(at) = self.tabs.index_of(id) {
-                    self.tabs.select(at);
-                }
-                id
+                self.open_tab_asleep(url)
             };
             self.tabs.set_stack(id, *stack);
             // One from before this was written down is as if looked at now.

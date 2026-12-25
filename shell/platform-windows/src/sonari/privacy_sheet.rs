@@ -14,6 +14,7 @@ use shell_core::i18n::format::format_percent;
 use shell_core::i18n::{active_language, fill};
 use shell_core::sonari::privacy::{Entry, Summary};
 
+use super::night::dusk;
 use super::privacy_panel::chevron;
 use crate::comp_backdrop::Edge;
 
@@ -434,16 +435,16 @@ struct Look {
 }
 
 impl Look {
-    const fn of(dark: bool) -> Self {
+    fn of(dark: bool) -> Self {
         if dark {
             Self {
-                sheet: 0xFF_1C1C1E,
-                card: 0xFF_2C2C2E,
+                sheet: dusk(0xFF_1C1C1E),
+                card: dusk(0xFF_2C2C2E),
                 ink: 0xFF_FFFFFF,
                 label: 0xFF_98989F,
                 days: 0xFF_98989F,
-                track: 0xFF_3A3A3D,
-                chosen: 0xFF_68686E,
+                track: dusk(0xFF_3A3A3D),
+                chosen: dusk(0xFF_68686E),
                 rule: 0x1F_FFFFFF,
                 green: 0xFF_30D158,
                 caption: 0xFF_8E8E95,

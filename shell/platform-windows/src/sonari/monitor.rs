@@ -213,6 +213,11 @@ fn born(pid: u32) -> Option<u64> {
     }
 }
 
+/// A process's private memory in RAM.
+pub(super) fn memory_of(pid: u32) -> Option<u64> {
+    of_process(pid).map(|(memory, _)| memory)
+}
+
 /// A process's private memory in RAM and its processor time so far (100 ns steps).
 fn of_process(pid: u32) -> Option<(u64, u64)> {
     // SAFETY: A handle opened for querying, read, then closed.

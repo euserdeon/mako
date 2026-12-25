@@ -166,7 +166,7 @@ impl Web {
         serve(&environment, &view, self.look.map_or_else(Language::default, |look| look.lang))?;
         put_behind(&controller, self.backdrop.get());
         let tell = line.teller();
-        let cursor_ask = CursorAsk::new(&view, move || tell(Note::CursorSaid { id: page_of(id), said: Said::Shown }));
+        let cursor_ask = CursorAsk::new(&view, move |by, said| tell(Note::CursorSaid { id: page_of(id), by, said }));
         // SAFETY: Hidden until its interface is there; then it goes to it.
         unsafe {
             controller.SetIsVisible(false)?;
@@ -241,7 +241,7 @@ impl Web {
                         let message = read(|out| args.WebMessageAsJson(out));
                         // The cursor's own script says when it shows again.
                         tell(match cursor::said(&message) {
-                            Some(said) => Note::CursorSaid { id: page_of(id), said },
+                            Some(said) => Note::CursorSaid { id: page_of(id), by: cursor::PAGE_ITSELF, said },
                             None => Note::InspectorSaid { id, message },
                         });
                     }

@@ -195,9 +195,9 @@ impl SonariApp {
         // Softly out of focus, as Safari's background picture behind the Start Page; sharp, it is
         // only veiled enough for what is over it to read.
         let (blur, dim) = match (set.start_soft, self.dark()) {
-            (true, true) => (SOFT, 50),
+            (true, true) => (SOFT, if self.settings().deeper_dark { 70 } else { 50 }),
             (true, false) => (SOFT, 40),
-            (false, true) => (0, 31),
+            (false, true) => (0, if self.settings().deeper_dark { 52 } else { 31 }),
             (false, false) => (0, 22),
         };
         Background {
@@ -286,7 +286,7 @@ impl SonariApp {
             Some((had, _)) if had.cover.source.is_of(&behind) && (had.cover.width, had.cover.height) == (width, height) => had.cover.source.clone(),
             _ => self.source_key(&behind, width, height, shown),
         };
-        let cover = CoverKey { source, width, height, page, dark, blur: behind.blur, dim: behind.dim };
+        let cover = CoverKey { source, width, height, page, dark, deeper: self.settings().deeper_dark, blur: behind.blur, dim: behind.dim };
         let key = BackdropKey { cover, glass };
         // What was asked for and came: the one with the glass, or on another picture.
         let came = self.start_wanted.as_ref() == Some(&key);
@@ -355,6 +355,7 @@ impl SonariApp {
             scale: self.scale,
             scroll: self.start_scroll,
             dark: self.dark(),
+            deeper: self.settings().deeper_dark,
             look: self.appearance,
             lang: self.lang,
             picture: self.start_pictures,

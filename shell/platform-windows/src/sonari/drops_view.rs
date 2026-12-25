@@ -12,7 +12,7 @@ use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use shell_core::sonari::Tab;
 
-use super::layout::{DropRect, DropTarget, Hit, Layout};
+use super::layout::{DropRect, DropTarget, Hit, Layout, PILL_NEXT};
 use super::scene::{IslandGlass, Scene, View, band_colours, mix};
 
 /// How much a drop under the pointer grows, and how far (in drops) the swell reaches.
@@ -156,27 +156,34 @@ impl Scene {
             // The tab in front: a raised face, as Safari's tab in front.
             let face = match view.tint {
                 Some(tint) if !view.private => mix(tint, 0xFF_FFFFFF, if dark { 0.16 } else { 0.55 }),
-                _ if view.private || dark => 0xFF_3A3A3E,
+                _ if view.private || dark => super::night::dusk(0xFF_3A3A3E),
                 _ => 0xFF_FFFFFF,
             };
             canvas.draw_rounded_shadow(r, radius, 3.0 * s, 0.5 * s, 0x26_000000);
             canvas.fill_rounded_rect(r, radius, face);
-            // Its icon where its × shows on hover, as in Safari: one gives way to the other.
+            // Its icon where its × shows on hover, as in Safari: one gives way to the other. With the ×
+            // at the end the icon stays.
             let over = matches!(view.hovered, Some(Hit::Tab(n) | Hit::TabClose(n) | Hit::TabAudio(n)) if n == d.tab);
             let shown = if over && !held { hover.max(0.35) } else if held { 0.0 } else { hover };
             // The icon (and the ×) in the round start, the speaker in the round end.
             // At its own size: a favicon stretched goes soft.
             let icon_side = 16.0 * s;
             let icon_x = r.x + r.height * 0.5;
-            if shown < 0.99 {
-                self.tab_icon_in(canvas, tab, view, palette, icon_x, r.center_y(), icon_side, 1.0 - shown);
+            let gone = if layout.close_right { 0.0 } else { shown };
+            if gone < 0.99 {
+                self.tab_icon_in(canvas, tab, view, palette, icon_x, r.center_y(), icon_side, 1.0 - gone);
             }
             let has_audio = super::tab_bar::has_speaker(tab, view.tabs.active_id(), layout.mode);
             let badge = d.count > 1;
             let size = (Typography::BODY * s).round();
             let small = (Typography::FOOTNOTE * s).round();
             let badge_w = if badge { self.text.measure_width(&d.count.to_string(), FontFace::Semibold, small) + 14.0 * s } else { 0.0 };
-            let right = r.right() - if has_audio { r.height } else { r.height * 0.4 };
+            let at_end = match (layout.close_right, has_audio) {
+                (true, true) => r.height + PILL_NEXT * s,
+                (true, false) | (false, true) => r.height,
+                (false, false) => r.height * 0.4,
+            };
+            let right = r.right() - at_end;
             let end = right - if badge { badge_w + 8.0 * s } else { 0.0 };
             let text_x = icon_x + icon_side * 0.5 + 9.0 * s;
             let label = tab.label(view.strings.new_tab);
@@ -408,6 +415,7 @@ impl Scene {
         previews: &std::collections::HashMap<u64, shell_core::IconBitmap>,
         view_icons: &std::collections::HashMap<u64, shell_core::IconBitmap>,
         asleep: &std::collections::HashSet<u64>,
+        weights: &[Option<String>],
         hover: Option<usize>,
         strings: &shell_core::SonariStrings,
         palette: &Palette,
@@ -435,7 +443,8 @@ impl Scene {
             let text = shift(geom.text);
             let title = tab.label(strings.new_tab);
             self.text.draw_text_in_rect(&mut canvas, &title, RectF::new(text.x, text.y, text.width, line), FontFace::Semibold, body, palette.primary);
-            self.text.draw_text_in_rect(&mut canvas, &host(tab), RectF::new(text.x, text.y + line, text.width, line), FontFace::Regular, small, palette.secondary);
+            let address = RectF::new(text.x, text.y + line, text.width, line);
+            self.address_and_weight(&mut canvas, &host(tab), weights.first(), address, small, palette.secondary, s);
             if asleep.contains(&tab.id) {
                 self.text.draw_text_in_rect(&mut canvas, strings.tab_asleep, RectF::new(text.x, text.y + line * 2.0, text.width, line), FontFace::Regular, small, palette.primary);
             }
@@ -466,8 +475,20 @@ impl Scene {
             let second = if asleep.contains(&tab.id) { strings.tab_asleep.to_string() } else { host(tab) };
             // Not blue: on glass that is lost over a colour.
             let ink = if asleep.contains(&tab.id) { palette.primary } else { palette.secondary };
-            self.text.draw_text_in_rect(&mut canvas, &second, RectF::new(x, row.center_y(), room, line), FontFace::Regular, small, ink);
+            self.address_and_weight(&mut canvas, &second, weights.get(n), RectF::new(x, row.center_y(), room, line), small, ink, s);
         }
+    }
+
+    /// `address` along `line`, and at its end what the tab takes of the memory.
+    #[allow(clippy::too_many_arguments)]
+    fn address_and_weight(&mut self, canvas: &mut Canvas<'_>, address: &str, weight: Option<&Option<String>>, line: RectF, size: f32, ink: u32, s: f32) {
+        let mut room = line.width;
+        if let Some(weight) = weight.and_then(Option::as_deref) {
+            let wide = self.text.measure_width(weight, FontFace::Regular, size).ceil();
+            self.text.draw_text_in_rect(canvas, weight, RectF { x: line.right() - wide, width: wide + 2.0, ..line }, FontFace::Regular, size, ink);
+            room = (room - wide - 10.0 * s).max(0.0);
+        }
+        self.text.draw_text_in_rect(canvas, address, RectF { width: room, ..line }, FontFace::Regular, size, ink);
     }
 }
 
@@ -513,6 +534,7 @@ mod tests {
         icons.insert(c, shell_core::IconBitmap::new(16, 16, vec![0xFF_24292F; 256]));
         let mut asleep = std::collections::HashSet::new();
         asleep.insert(c);
+        let weights = [Some("312 MB".to_string()), Some("1,2 GB".to_string()), None];
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for (look, dark) in [("dark", true), ("light", false)] {
             let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
@@ -522,7 +544,7 @@ mod tests {
                 let (w, h) = (geom.canvas.width as usize, geom.canvas.height as usize);
                 let mut px = vec![0u32; w * h];
                 let list: Vec<&Tab> = ids.iter().map(|id| tabs.get(*id).unwrap()).collect();
-                scene.draw_card(&mut px, &geom, &list, &previews, &icons, &asleep, hover, t, &palette, dark, s);
+                scene.draw_card(&mut px, &geom, &list, &previews, &icons, &asleep, &weights, hover, t, &palette, dark, s);
                 let glass = super::super::glass::panel_glass(geom.panel, geom.canvas, super::super::menu_look::radii(s).0);
                 let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, s);
                 std::fs::write(dir.join(format!("sonari-card-{kind}-{look}.png")), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();

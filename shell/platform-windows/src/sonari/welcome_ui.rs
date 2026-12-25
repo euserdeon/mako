@@ -1024,7 +1024,7 @@ mod tests {
         guide.play(ms(10_500));
         assert!(guide.playing() && guide.played[1] == news::STILL && (guide.played[2] - 0.5).abs() < 0.01);
         // With nothing to move it is where it stays at once.
-        guide.begin([3, 4].into_iter(), false, ms(10_500));
+        guide.begin(3..Art::ALL.len(), false, ms(10_500));
         guide.play(ms(20_000));
         assert!(!guide.playing() && guide.played == [news::STILL; Art::ALL.len()]);
     }

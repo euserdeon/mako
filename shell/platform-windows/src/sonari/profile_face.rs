@@ -37,7 +37,7 @@ impl Face {
         Some(match (front, self.over_itself()) {
             (true, _) => own,
             (false, Some(_)) => 0x24_000000,
-            (false, None) if palette.dark => 0xFF_474747,
+            (false, None) if palette.dark => super::night::dusk(0xFF_474747),
             (false, None) => 0xFF_D9D9D9,
         })
     }
@@ -69,7 +69,7 @@ pub(super) fn lighter(argb: u32, much: f32) -> u32 {
 
 /// The colour of a profile's Start Page. One with none has a grey, which follows the theme.
 pub(super) fn page_colour(tint: Tint, dark: bool) -> u32 {
-    tint.argb().unwrap_or(if dark { 0xFF_2B2B2D } else { 0xFF_DBDBDB })
+    tint.argb().unwrap_or(if dark { super::night::dusk(0xFF_2B2B2D) } else { 0xFF_DBDBDB })
 }
 
 /// The sidebar's glass over a page of `tint`: that colour, much darker or much lighter.

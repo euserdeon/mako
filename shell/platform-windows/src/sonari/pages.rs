@@ -151,9 +151,11 @@ pub(super) fn overview_thumb(tile: RectF, s: f32) -> RectF {
     RectF::new(tile.x, tile.y, tile.width, tile.height - 30.0 * s)
 }
 
-pub(super) fn overview_close(tile: RectF, s: f32) -> RectF {
+/// The × of an overview tile, in its first upper corner, or in the other (`right`).
+pub(super) fn overview_close(tile: RectF, right: bool, s: f32) -> RectF {
     let side = (22.0 * s).round();
-    RectF::new(tile.x + 8.0 * s, tile.y + 8.0 * s, side, side)
+    let x = if right { tile.right() - 8.0 * s - side } else { tile.x + 8.0 * s };
+    RectF::new(x, tile.y + 8.0 * s, side, side)
 }
 
 /// What a line of the sidebar is, as in Safari 26: the window's own tabs, the Tab Groups, and the
@@ -379,12 +381,13 @@ impl Scene {
         title: &str,
         icons: &HashMap<String, IconBitmap>,
         hovered: Option<PageHit>,
+        close_right: bool,
         palette: &Palette,
         dark: bool,
         s: f32,
     ) {
         let mut canvas = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(area));
-        canvas.fill_rect(area, if dark { 0xFF_1C1C1E } else { 0xFF_E9E9EE });
+        canvas.fill_rect(area, if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_E9E9EE });
         let head = RectF::new(area.x, area.y + 18.0 * s, area.width, 30.0 * s);
         self.text.draw_text_centered(
             &mut canvas,
@@ -431,7 +434,7 @@ impl Scene {
             );
             let over = matches!(hovered, Some(PageHit::OverviewTab(k) | PageHit::OverviewClose(k)) if k == n);
             if over {
-                let close = overview_close(tile, s);
+                let close = overview_close(tile, close_right, s);
                 canvas.fill_rounded_rect(close, close.height * 0.5, with_alpha(0xFF_000000, 0.55));
                 let mask = self.glyphs.mask(cup::XMARK, (10.0 * s).round() as u32);
                 canvas.blit_centered_mask(mask, close.center_x(), close.center_y(), 0xFF_FFFFFF);
@@ -461,7 +464,7 @@ impl Scene {
         let mut canvas = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(area));
         // Glass: what is behind the window shows through, blurred, as in Safari's sidebar.
         canvas.clear_rect(area);
-        canvas.fill_rect(area, look.tone.unwrap_or(if dark { 0xC0_1C1C1F } else { 0xB4_EDEDF0 }));
+        canvas.fill_rect(area, look.tone.unwrap_or(if dark { super::night::dusk(0xC0_1C1C1F) } else { 0xB4_EDEDF0 }));
         let line_w = s.round().max(1.0);
         canvas.fill_rect(RectF::new(area.right() - line_w, area.y, line_w, area.height), palette.separator);
         let mut inside = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(geom.list));

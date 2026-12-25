@@ -385,9 +385,9 @@ impl PrefsView<'_> {
 fn own_palette(palette: &Palette) -> Palette {
     let mut own = *palette;
     if palette.dark {
-        (own.background, own.card) = (0xFF_2B2B2D, 0xFF_353538);
+        (own.background, own.card) = (super::night::dusk(0xFF_2B2B2D), super::night::dusk(0xFF_353538));
         (own.card_rim, own.card_rim_low) = (0x14_FFFFFF, 0x0A_FFFFFF);
-        own.separator = 0xFF_404043;
+        own.separator = super::night::dusk(0xFF_404043);
         (own.search_top, own.search) = (0x12_FFFFFF, 0x12_FFFFFF);
         (own.search_rim, own.search_rim_low) = (0x12_FFFFFF, 0x12_FFFFFF);
     } else {
@@ -410,12 +410,12 @@ pub(super) fn written_palette(palette: &Palette) -> Palette {
 
 /// What a panel that is a little apart from the window is filled with.
 fn panel_fill(palette: &Palette) -> u32 {
-    if palette.dark { 0xFF_333336 } else { 0xFF_F5F5F6 }
+    if palette.dark { super::night::dusk(0xFF_333336) } else { 0xFF_F5F5F6 }
 }
 
 /// A panel that is only outlined.
 fn draw_frame(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, palette: &Palette) {
-    let rim = if palette.dark { 0xFF_505053 } else { 0xFF_D2D2D5 };
+    let rim = if palette.dark { super::night::dusk(0xFF_505053) } else { 0xFF_D2D2D5 };
     canvas.stroke_rounded_rect_specular(rect, radius, rim, rim);
 }
 
@@ -558,7 +558,7 @@ impl Scene {
         }
         let line = s.round().max(1.0);
         // Hardly seen, as Safari's.
-        let faint = if palette.dark { 0xFF_252527 } else { 0xFF_E7E7E9 };
+        let faint = if palette.dark { super::night::dusk(0xFF_252527) } else { 0xFF_E7E7E9 };
         canvas.fill_rect(RectF::new(area.x, (area.y + CHROME * s).round() - line, area.width, line), faint);
         let search = view.geom.search;
         if searching || view.search_focused {

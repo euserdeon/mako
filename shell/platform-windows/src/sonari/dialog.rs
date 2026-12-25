@@ -913,7 +913,7 @@ pub(super) fn draw(
     for (n, (field, rect)) in sheet.fields.iter().zip(&geom.fields).enumerate() {
         let radius = (8.0 * s).round();
         let focused = sheet.focus == Some(Part::Field(n));
-        canvas.fill_rounded_rect(*rect, radius, if dark { 0xFF_1C1C1E } else { 0xFF_FFFFFF });
+        canvas.fill_rounded_rect(*rect, radius, if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
         canvas.stroke_rounded_rect_specular(*rect, radius, with_alpha(palette.primary, 0.16), with_alpha(palette.primary, 0.16));
         if focused {
             canvas.focus_ring(*rect, radius, with_alpha(palette.blue, 0.75), s);
@@ -941,7 +941,7 @@ pub(super) fn draw(
             canvas.fill_rounded_rect(tick, radius, palette.blue);
             draw_tick(canvas, tick, 0xFF_FFFFFF, s);
         } else {
-            canvas.fill_rounded_rect(tick, radius, if dark { 0xFF_1C1C1E } else { 0xFF_FFFFFF });
+            canvas.fill_rounded_rect(tick, radius, if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
             let edge = with_alpha(palette.primary, if lit { 0.38 } else { 0.24 });
             canvas.stroke_rounded_rect_specular(tick, radius, edge, edge);
         }

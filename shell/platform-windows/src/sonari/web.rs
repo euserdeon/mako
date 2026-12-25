@@ -77,6 +77,7 @@ use super::media_menu::Subject;
 use super::prefs::Waiting;
 use super::picture::{self, Picture, Want};
 use super::site_data::{self, SiteAsk};
+use super::tab_weight;
 use super::work;
 use crate::app_window::{AppWakeHandle, WinModifiers};
 use crate::finder_fonts::Win32FontSource;
@@ -122,8 +123,8 @@ pub(super) enum Note {
     Key { vk: u16, mods: WinModifiers },
     /// The page asks for another mouse cursor.
     Cursor,
-    /// Page `id`, asked while it hid the mouse, says what is under it now.
-    CursorSaid { id: u64, said: Said },
+    /// Page `id`, or a frame of it (`by`), says something of the mouse's pointer.
+    CursorSaid { id: u64, by: u32, said: Said },
     Favicon { id: u64, icon: Option<IconBitmap> },
     Audio { id: u64, playing: bool },
     /// Page `id`, asked ([`Web::ask_work`]), is in a call, records or shares the screen, or not.
@@ -132,6 +133,8 @@ pub(super) enum Note {
     Zoom { id: u64, zoom: f64 },
     /// A picture of the page, for the tab overview.
     Preview { id: u64, image: Option<IconBitmap> },
+    /// What the page of each tab takes of the memory, in bytes.
+    Weighed(Vec<(u64, u64)>),
     /// A pop-up window the page asked for was blocked.
     PopupBlocked,
     /// An address for a new tab, which comes forward with `front`.
@@ -1459,6 +1462,7 @@ pub(super) struct Page {
     cursor: PageCursor,
     /// Whether it hides the cursor now (`cursor: none`).
     cursor_hidden: bool,
+    /// Asks it whether it shows one again, and knows whether it took the mouse for itself.
     cursor_ask: CursorAsk,
     /// What its log and its frames' are heard by.
     _log: Vec<ICoreWebView2DevToolsProtocolEventReceiver>,
@@ -1509,7 +1513,7 @@ impl Page {
     fn cursor_shape(&self) -> crate::app_window::WinCursor {
         use crate::app_window::WinCursor;
         match &self.cursor {
-            _ if self.cursor_hidden => WinCursor::Hidden,
+            _ if self.cursor_hidden || self.cursor_ask.is_taken() => WinCursor::Hidden,
             PageCursor::System(id) => WinCursor::System(*id),
             PageCursor::Own(own) => WinCursor::Handle(own.0),
         }
@@ -3404,9 +3408,15 @@ impl Web {
                     self.refresh_cursor();
                     out.push(Note::Cursor);
                 }
-                Note::CursorSaid { id, said } => {
-                    if let Some(page) = self.page_mut(id).filter(|page| page.cursor_hidden) {
+                Note::CursorSaid { id, by, said } => {
+                    if let Some(page) = self.page_mut(id) {
                         match said {
+                            Said::Taken | Said::Free => {
+                                if page.cursor_ask.hear(by, said) {
+                                    out.push(Note::Cursor);
+                                }
+                            }
+                            _ if !page.cursor_hidden => {}
                             Said::Shown => {
                                 page.cursor_hidden = false;
                                 self.inspector_cursors();
@@ -3508,7 +3518,7 @@ impl Web {
         let frames = if id == SERVICE_PAGE || id == OVERLAY { media::Frames::default() } else { media::Frames::hear(&view) };
         let (log, heard, giver) = self.hear_trackers(id, &view, &line);
         let tell = line.teller();
-        let cursor_ask = CursorAsk::new(&view, move || tell(Note::CursorSaid { id, said: Said::Shown }));
+        let cursor_ask = CursorAsk::new(&view, move |by, said| tell(Note::CursorSaid { id, by, said }));
         self.run_extension_queue(&view);
         self.run_guard(Some(&view));
         self.keep_rules(Some(&view));
@@ -3962,6 +3972,10 @@ impl Web {
                 &HSTRING::from(SELECT_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
             );
+            let _ = view.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(cursor::POINTER_SCRIPT),
+                &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
             if !self.private && id != OVERLAY {
                 let _ = view.AddScriptToExecuteOnDocumentCreated(
                     &HSTRING::from(QUICK_SCRIPT),
@@ -3995,7 +4009,7 @@ impl Web {
                         return Ok(());
                     }
                     if let Some(said) = cursor::said(&message) {
-                        tell(Note::CursorSaid { id, said });
+                        tell(Note::CursorSaid { id, by: cursor::PAGE_ITSELF, said });
                         return Ok(());
                     }
                     // AutoFill's and sign-in's script, from any web page.
@@ -4943,6 +4957,15 @@ impl Web {
         unsafe { self.view(id)?.cast::<ICoreWebView2_28>().and_then(|v| v.Find()).ok() }
     }
 
+    /// Asks how much of the memory each page takes; it comes as [`Note::Weighed`].
+    pub(super) fn weigh(&self) {
+        let pages = self.pages.iter().filter_map(|(&id, page)| Some((id, tab_weight::frame_of(&page.view)?))).collect();
+        if let Some(environment) = &self.environment {
+            let tell = self.teller();
+            tab_weight::ask(environment, pages, move |weights| tell(Note::Weighed(weights)));
+        }
+    }
+
     /// Asks page `id` for a picture of itself; it comes as [`Note::Preview`].
     pub(super) fn capture(&self, id: u64) {
         let Some(view) = self.view(id) else {
@@ -5563,7 +5586,7 @@ impl Web {
                 };
                 send(msg, wparam, data, x - b.x, y - b.y);
                 if msg == WM_MOUSEMOVE
-                    && let Some(page) = self.page_mut(target).filter(|page| page.cursor_hidden)
+                    && let Some(page) = self.page_mut(target).filter(|page| page.cursor_hidden && !page.cursor_ask.is_taken())
                 {
                     page.cursor_ask.ask(&page.view, std::time::Instant::now());
                 }

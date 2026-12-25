@@ -1140,7 +1140,7 @@ impl Scene {
     fn draw_edges(&mut self, canvas: &mut Canvas<'_>, geom: &StartGeom, data: &StartData, hovered: Option<PageHit>, look: &PageLook<'_>) {
         let (s, palette) = (look.scale, look.palette);
         let dark = palette.dark;
-        let face = if dark { 0xB8_26262A } else { 0xC8_FFFFFF };
+        let face = if dark { super::super::night::dusk(0xB8_26262A) } else { 0xC8_FFFFFF };
         for (hit, rect, glyph, label) in [
             (PageHit::StartSettings, geom.settings, cup::GEAR_ALT, None),
             (PageHit::StartCustomize, geom.customize, cup::SLIDER_HORIZONTAL_3, Some(look.strings.start_customize)),
@@ -1202,7 +1202,7 @@ pub(super) fn frosted(canvas: &mut Canvas<'_>, panel: &Panel, look: WidgetLook, 
         Material::Tinted => 0.82,
         Material::Solid | Material::Bare => 1.0,
     };
-    let own = if palette.dark { 0xFF_1C1C1F } else { 0xFF_FFFFFF };
+    let own = if palette.dark { super::super::night::dusk(0xFF_1C1C1F) } else { 0xFF_FFFFFF };
     let face = look.tint.map_or(own, |tint| mako_ui::color::blend_straight(own, 0xFF00_0000 | tint, if look.material() == Material::Glass { 0.35 } else { 0.8 }));
     canvas.fill_rounded_rect(rect, r, with_alpha(face, much));
     canvas.stroke_rounded_rect_specular(rect, r, palette.panel_rim, palette.panel_rim_low);

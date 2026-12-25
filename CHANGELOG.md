@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
+- **A darker dark mode in Sonari:** *Darker dark mode*, in *Settings → Appearance* under the theme, makes every dark surface nearly black: the bars, the sidebar, the menus, the panels, the Start Page and private windows. It is seen at once in every window.
+- **How much memory each tab takes, in Sonari:** the card under a tab says it beside the address, and goes on saying it while it is open. What the sites framed in a page take counts too, and a process that several tabs share is split among them.
+- **The close button of Sonari's tabs can be on the right:** *Close button on the right of tabs*, in *Settings → Tabs*, for every layout of the tabs.
 - **Sonari tells what is new after an update:** once, when it first opens in a new version, a page has the main changes with a picture of each: Sonari's own windows over photographs, in the person's language, which move a little as they are first seen. *What’s new in this version*, in *Settings → About*, opens it again, and *See All Changes* has the whole list.
 - **Each extension in Sonari has its button in the toolbar, as in Safari:** they stand before the address field, in one glass with the shield, in place of the puzzle piece that listed them. A click opens the extension's popup under its button, at the size the popup asks for, with the line and the shadow of Sonari's other panels; a second click closes it. An extension with no popup is told of the click, and does what it does; one that listens for none opens its options.
   - An icon of one colour is drawn as the toolbar's own are, blue where the extension may read the page. The others keep their colours, and are grey where it may not.
@@ -354,6 +357,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **A private window in Sonari opens on a face that knows:** a hat, round glasses and a crooked smile, in place of the Start Page. It lifts its hat to a new tab and follows the pointer with its eyes, and it says what private browsing does. No widgets and no picture behind are loaded there.
 
 ### Changed
+- **A new tab in Sonari opens after all the others**, a link's too, and not beside the one in front. A duplicate still opens beside its own.
 
 - **The toolbar's glass is macOS 27's when it is dark,** as measured on Safari 27: a plain dark pane with a soft light along its top and bottom, in place of a bright line round each group of buttons. In the light theme it stays as it was.
 - **The toolbar's buttons at the end of a group stand a little farther from its edge,** as Safari's do.
@@ -387,6 +391,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
 
 ### Fixed
+- **Sonari showed the pointer over games that take the mouse for themselves** (Pointer Lock), in the page or in a frame of it.
 - **What the Web Inspector marks on the page no longer blinks** with the mouse over an element: Sonari told it that the mouse had left each time a page said something.
 - **Sonari's sidebar opens and closes smoothly over big pages:** it answers the click at once. The long glass of the top bar costs less to draw, the page is told where it is only once the bar stops, and Sonari goes before a page that takes the whole processor.
 - **The Web Inspector opens at once on heavy pages, and lets them go on:** it had the engine go through all of a page's memory, once for each frame and kind of drawing, before it showed anything, and asked about every element each time one moved. Now it asks only about what is on its own screen, all of it together, for at most a small part of the page's time; what is costly to know (canvases, animations, what led to each call) is asked for when its tab is opened.

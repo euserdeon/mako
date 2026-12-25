@@ -482,21 +482,14 @@ impl Tabs {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
-    /// Opens a tab on `url` right after the one in front (at the end when there is none), but never
-    /// among the pinned ones, and brings it to the front if `activate`. Returns its id.
+    /// Opens a tab on `url` after all the others, and brings it to the front if `activate`. Returns
+    /// its id.
     pub fn open(&mut self, url: &str, activate: bool) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
-        let at = if self.tabs.is_empty() {
-            0
-        } else {
-            (self.active + 1).max(self.pinned_count())
-        };
-        self.tabs.insert(at, Tab::new(id, url));
+        self.tabs.push(Tab::new(id, url));
         if activate || self.tabs.len() == 1 {
-            self.active = at;
-        } else if at <= self.active {
-            self.active += 1;
+            self.active = self.tabs.len() - 1;
         }
         id
     }
@@ -779,7 +772,7 @@ mod tests {
         // As Sonari opens: the first pinned one in front.
         tabs.select(0);
         let behind = tabs.open("https://d.com/", false);
-        assert_eq!((tabs.pinned_count(), tabs.index_of(behind)), (2, Some(2)));
+        assert_eq!((tabs.pinned_count(), tabs.index_of(behind)), (2, Some(3)));
         assert_eq!(tabs.active().map(|t| t.url.as_str()), Some("https://a.com/"), "still in front");
         let front = tabs.open("https://e.com/", true);
         assert_eq!((tabs.pinned_count(), tabs.active_id()), (2, Some(front)));
@@ -972,18 +965,26 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_beside_the_front_one() {
+    fn new_tabs_open_after_all_the_others() {
         let mut tabs = Tabs::new();
         let a = tabs.open("https://a.com", true);
         let b = tabs.open("https://b.com", true);
         assert_eq!(tabs.active_id(), Some(b));
         tabs.select(0);
-        // Opened behind, after the front tab, which stays in front.
+        // Opened behind, at the end: the one in front stays there.
         let c = tabs.open("https://c.com", false);
-        let order: Vec<u64> = tabs.all().iter().map(|tab| tab.id).collect();
-        assert_eq!(order, [a, c, b]);
         assert_eq!(tabs.active_id(), Some(a));
-        assert!(a != b && b != c && a != c);
+        // And in front, from the first of them.
+        let d = tabs.open("https://d.com", true);
+        let order: Vec<u64> = tabs.all().iter().map(|tab| tab.id).collect();
+        assert_eq!(order, [a, b, c, d]);
+        assert_eq!(tabs.active_id(), Some(d));
+        // With only pinned ones, after them.
+        let mut pinned = Tabs::new();
+        let one = pinned.open("https://a.com", true);
+        pinned.set_pinned(one, true);
+        let two = pinned.open("https://b.com", false);
+        assert_eq!((pinned.index_of(one), pinned.index_of(two), pinned.active_id()), (Some(0), Some(1), Some(one)));
     }
 
     #[test]

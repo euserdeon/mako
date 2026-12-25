@@ -207,7 +207,7 @@ impl Scene {
         }
         if let Some((_, field)) = naming {
             let at = field_rect(rect);
-            canvas.fill_rounded_rect(at, (5.0 * s).round(), if dark { 0xFF_1C1C1E } else { 0xFF_FFFFFF });
+            canvas.fill_rounded_rect(at, (5.0 * s).round(), if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
             field.draw(&mut self.text, canvas, at, &name_style(palette, s), true, "");
             return true;
         }
@@ -1085,6 +1085,7 @@ mod tests {
                         favorites: None,
                         sidebar: side.is_some(),
                         full_screen: false,
+                        close_right: false,
                         downloads: false,
                         slide: None,
                         extensions: 0,

@@ -416,6 +416,16 @@ impl TabBar {
         std::mem::take(&mut self.lift_due) && self.out.is_some()
     }
 
+    /// The tab whose card is under the bar.
+    pub(super) fn cards_open(&self) -> Option<u64> {
+        self.cards.shown()
+    }
+
+    /// What the card says changed.
+    pub(super) fn card_changed(&mut self) {
+        self.cards.changed();
+    }
+
     /// The picture of tab `id`'s page came.
     pub(super) fn picture_came(&mut self, id: u64) {
         self.cards.picture_came(id);
@@ -472,20 +482,29 @@ impl Layout {
     pub(super) fn bar_close(&self, index: usize) -> Option<RectF> {
         let s = self.scale;
         let tab = self.tabs.get(index).filter(|r| index >= self.pinned && r.width >= TITLE_LEAST * s)?;
-        if self.mode == TabLayout::Compact {
+        let front = index == self.front;
+        // How far in from the tab's own end it is, that end being in the bar.
+        let (start, end, within, down) = if self.mode == TabLayout::Compact {
             // It stays in the bar while the tab in front comes from past its start.
-            let start = if index == self.front { tab.x.max(self.track.map_or(tab.x, |t| t.x)) + tab_compact::INSET * s } else { tab.x };
-            return Some(square(start + tab_compact::CROSS_IN * s, tab.center_y() + s, 16.0 * s));
-        }
-        let middle = tab.x + (14.0 + if index == self.front { INSET } else { 0.0 }) * s;
-        Some(square(middle, tab.center_y(), 16.0 * s))
+            let bar = self.track.filter(|_| front).unwrap_or(*tab);
+            let inset = if front { tab_compact::INSET } else { 0.0 };
+            (tab.x.max(bar.x), tab.right().min(bar.right()), tab_compact::CROSS_IN + inset, s)
+        } else {
+            (tab.x, tab.right(), 14.0 + if front { INSET } else { 0.0 }, 0.0)
+        };
+        let middle = if self.close_right { end - within * s } else { start + within * s };
+        Some(square(middle, tab.center_y() + down, 16.0 * s))
     }
 
     /// The speaker of tab `index`.
     pub(super) fn bar_audio(&self, index: usize) -> Option<RectF> {
         let s = self.scale;
         let tab = self.tabs.get(index).filter(|r| index >= self.pinned && r.width >= TITLE_LEAST * s)?;
-        let middle = if self.mode == TabLayout::Compact && index == self.front { self.field_speaker() } else { tab.right() - SPEAKER_IN * s };
+        let middle = match self.mode {
+            TabLayout::Compact if index == self.front => self.field_speaker(),
+            _ if self.close_right => tab.x + SPEAKER_IN * s,
+            _ => tab.right() - SPEAKER_IN * s,
+        };
         Some(square(middle, tab.center_y(), 16.0 * s))
     }
 }
@@ -834,8 +853,10 @@ impl Scene {
         let sounds = has_speaker(tab, view.tabs.active_id(), layout.mode);
         let label = name(tab, view.strings);
         let size = (Typography::BODY * s).round();
-        let left = rect.x + if narrow { END_ROOM * s } else { START_ROOM * s };
-        let right = rect.right() - if sounds { START_ROOM * s } else { END_ROOM * s };
+        // Room for the × at one end, and at the other for the speaker, when there is one.
+        let (cross, other) = (if narrow { END_ROOM } else { START_ROOM }, if sounds { START_ROOM } else { END_ROOM });
+        let (start, end) = if layout.close_right { (other, cross) } else { (cross, other) };
+        let (left, right) = (rect.x + start * s, rect.right() - end * s);
         // In Compact the words keep clear of the icon's plate.
         let (ahead, gap) = if look.compact { ((PLATE - ICON) * 0.5 * s, tab_compact::ICON_GAP + (PLATE - ICON) * 0.5) } else { (0.0, ICON_GAP) };
         let before = if view.show_icons { ahead + icon + gap * s } else { 0.0 };
@@ -1247,6 +1268,7 @@ mod tests {
             favorites: None,
             sidebar: false,
             full_screen: false,
+            close_right: false,
             downloads: false,
             extensions: 0,
             home: false,

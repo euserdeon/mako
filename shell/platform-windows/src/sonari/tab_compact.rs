@@ -40,6 +40,8 @@ const PINNED: f32 = 40.0;
 const MENU_IN: f32 = 16.5;
 const RELOAD_IN: f32 = 38.7;
 const SPEAKER_IN: f32 = 60.9;
+/// How much nearer to the start they all are with the × at the end.
+const PAST_CROSS: f32 = 22.2;
 const BUTTON: f32 = 22.0;
 /// From the capsule's start to what is typed in it.
 const TYPED_AT: f32 = 28.0;
@@ -181,15 +183,17 @@ impl Layout {
         };
         let field = front_shape(tab, s);
         let cy = field.center_y();
-        let at = |on: bool, from_end: f32| if on { square(field.right() - from_end * s, cy, BUTTON * s) } else { RectF::new(field.right(), cy, 0.0, 0.0) };
+        let past = self.past_cross();
+        let at = |on: bool, from_end: f32| if on { square(field.right() - (from_end + past) * s, cy, BUTTON * s) } else { RectF::new(field.right(), cy, 0.0, 0.0) };
         self.address = field;
         self.page_menu = at(self.has.menu, MENU_IN);
         self.reload = at(self.has.reload, RELOAD_IN);
         let x = field.x + TYPED_AT * s - FIELD_PAD;
         let end = match self.has {
-            Has { speaker: true, .. } => field.right() - (SPEAKER_IN + BUTTON * 0.5) * s,
+            Has { speaker: true, .. } => field.right() - (SPEAKER_IN + past + BUTTON * 0.5) * s,
             Has { reload: true, .. } => self.reload.x,
             Has { menu: true, .. } => self.page_menu.x,
+            _ if self.close_right => field.right() - (CROSS_IN + BUTTON * 0.5) * s,
             _ => field.right() - 8.0 * s,
         };
         self.address_text = RectF::new(x, field.y, (end - 2.0 * s - x).max(4.0), field.height);
@@ -211,7 +215,12 @@ impl Layout {
 
     /// Where the speaker of the tab in front goes, before Reload.
     pub(super) fn field_speaker(&self) -> f32 {
-        self.address.right() - SPEAKER_IN * self.scale
+        self.address.right() - (SPEAKER_IN + self.past_cross()) * self.scale
+    }
+
+    /// The room the × takes at the field's end, when it is there.
+    fn past_cross(&self) -> f32 {
+        if self.close_right { PAST_CROSS } else { 0.0 }
     }
 
     /// The tab `hit` is a part of: in Compact, the field's are the one in front's.
@@ -384,8 +393,8 @@ impl Scene {
         let mut room = layout.address_text;
         room.x += dx;
         if view.field_focused {
-            // The magnifier gives its place to the × while the pointer is on the tab.
-            let cross = view.bar.crosses.get(&tab.id).copied().unwrap_or(0.0);
+            // The magnifier gives its place to the ×, when it comes there, while the pointer is on the tab.
+            let cross = if layout.close_right { 0.0 } else { view.bar.crosses.get(&tab.id).copied().unwrap_or(0.0) };
             let from = shape.x.max(layout.track.map_or(shape.x, |t| t.x + INSET * s));
             blit_toolbar_icon(canvas, &mut self.icons, ToolbarIconKind::Search, (13.0 * s).round() as u32, from + CROSS_IN * s, cy, with_alpha(look.ink | 0xFF00_0000, 0.6 * (1.0 - cross)));
             // The field leaves 2 points over the band and 2 under it.

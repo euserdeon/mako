@@ -535,7 +535,9 @@ pub(super) fn theme(appearance: Appearance, dark: bool) -> DockTheme {
         (true, false) => DockThemeMode::DynamicLight,
         (true, true) => DockThemeMode::DynamicDark,
     };
-    DockTheme::from_mode(mode).with_appearance(appearance, dark).with_mode(mode)
+    let theme = DockTheme::from_mode(mode).with_appearance(appearance, dark).with_mode(mode);
+    let level = if dark { super::night::tone(theme.tint_level, mode.default_tint_level()) } else { theme.tint_level };
+    theme.with_tint_level(Some(level))
 }
 
 /// The page's context menu, as the engine offers it, in Sonari's glass.

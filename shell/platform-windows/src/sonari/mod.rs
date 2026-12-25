@@ -87,6 +87,7 @@ mod menus;
 mod middle;
 mod moving;
 mod news;
+mod night;
 mod opener;
 mod page_looks;
 mod page_rules;
@@ -144,6 +145,7 @@ mod tab_bar;
 mod tab_card;
 mod tab_compact;
 mod tab_groups;
+mod tab_weight;
 mod tells;
 mod together;
 mod toolbar_marks;
@@ -382,7 +384,7 @@ fn tokens(appearance: &Appearance, dark: bool) -> ThemeTokens {
     } else {
         shell_core::InterfaceTheme::Light
     };
-    ThemeTokens::from_appearance(&look, dark)
+    night::dressed(ThemeTokens::from_appearance(&look, dark))
 }
 
 /// Blurs opaque `pixels` with a box of `radius` across, then down (twice of it is close to a
@@ -954,6 +956,8 @@ struct SonariApp {
     lang: Language,
     os_dark: bool,
     host_dark: bool,
+    /// Whether it was the darker look, as last put on.
+    host_deeper: bool,
     active: bool,
     minimized: bool,
     maximized: bool,
@@ -1231,6 +1235,8 @@ struct SonariApp {
     /// What Sonari takes of the computer, while the Start Page shows it.
     monitor: monitor::Monitor,
     monitor_stats: Option<monitor::Stats>,
+    /// What the tabs take of the memory, for the card under one.
+    weights: tab_weight::Weights,
     /// Frames presented since the last measure, since when, and so how many a second.
     frames_drawn: u32,
     frames_since: Instant,
@@ -1444,6 +1450,7 @@ impl SonariApp {
             favorites: bar.then_some(self.favorite_widths.as_slice()),
             sidebar: settings.sidebar && !app,
             full_screen: self.full_screen.is_some() || self.is_bare(),
+            close_right: settings.close_at_end,
             downloads: !self.library.downloads.is_empty(),
             extensions: self.ext_buttons.count(),
             home: settings.show_home_button,
@@ -1730,8 +1737,10 @@ impl SonariApp {
         }
     }
 
-    /// Asks for a fresh picture of tab `id`'s page, when it has one in the engine.
+    /// Asks for a fresh picture of tab `id`'s page, when it has one in the engine, and for what the
+    /// tabs take.
     fn card_picture(&mut self, id: u64) {
+        self.weigh_tabs(true);
         if self.web.has_made_page(id) && self.tabs.get(id).is_some_and(|t| !is_own_page(&t.url)) {
             self.web.capture(id);
         }
@@ -1763,6 +1772,7 @@ impl SonariApp {
         let dark = self.dark();
         let palette = self.tokens_on(self.card_layer.as_ref());
         let tabs: Vec<&shell_core::sonari::Tab> = ids.iter().filter_map(|id| self.tabs.get(*id)).collect();
+        let weights: Vec<Option<String>> = ids.iter().map(|&id| self.weights.said(id, sonari_strings_in(self.lang))).collect();
         self.scene.draw_card(
             &mut self.card_pixels,
             &geom,
@@ -1770,6 +1780,7 @@ impl SonariApp {
             &self.previews,
             &self.icons,
             &self.asleep,
+            &weights,
             card.hover,
             sonari_strings_in(self.lang),
             &palette,
@@ -2323,8 +2334,7 @@ impl SonariApp {
             return;
         };
         self.open_tab(window, first, true);
-        // Each opens right after the one in front: the last one first.
-        for url in others.iter().rev() {
+        for url in others {
             self.open_tab(window, url, false);
         }
         self.after_switch(window);
@@ -3047,6 +3057,7 @@ impl SonariApp {
             self.host_dark = dark;
             window.set_dark_mode(dark);
         }
+        self.host_deeper = self.prefs.settings.deeper_dark;
         window.set_glass(self.appearance.glass, dark);
         self.sync_backdrop();
         self.sync_motion();
@@ -3069,7 +3080,7 @@ impl SonariApp {
     fn settings_changed(&mut self, window: &mut MakoAppWindow) {
         self.prefs.settings.sanitize();
         self.take_up_settings();
-        if self.dark() != self.host_dark {
+        if (self.dark(), self.prefs.settings.deeper_dark) != (self.host_dark, self.host_deeper) {
             self.wear_look(window);
         }
         self.speak(window);
@@ -3109,6 +3120,7 @@ impl SonariApp {
 
     fn take_up_settings(&mut self) {
         self.animate_next = true;
+        night::set(self.prefs.settings.deeper_dark);
         if self.editing.is_some() {
             // Its panel tells two of them.
             self.mark_editing();
@@ -3795,7 +3807,11 @@ impl SonariApp {
                     if self.is_behind(id) {
                         self.bring_tab(window, id, true);
                     }
-                    self.open_tab(window, &url, true);
+                    // Beside the one it is a copy of, as in Safari.
+                    match self.tabs.index_of(id) {
+                        Some(at) => self.open_tab_at(window, &url, at + 1, true),
+                        None => _ = self.open_tab(window, &url, true),
+                    }
                 }
             }
             Action::Pin(id, on) => {
@@ -3947,6 +3963,7 @@ impl SonariApp {
 
     fn take_notes(&mut self, window: &mut MakoAppWindow) {
         self.notices_heard();
+        self.weigh_tabs(false);
         self.sleep_idle_tabs();
         self.close_old_tabs(window);
         self.lock_answered(window);
@@ -4241,6 +4258,7 @@ impl SonariApp {
                         self.persist(window);
                     }
                 }
+                Note::Weighed(weights) => self.tabs_weighed(weights),
                 Note::Preview { id, image } => {
                     // The tab may have closed or left while it was decoded.
                     if let Some(image) = image.filter(|_| self.tabs.get(id).is_some()) {
@@ -5214,6 +5232,7 @@ impl SonariApp {
                 strings.overview_title,
                 &self.site_icons,
                 self.page_hover,
+                self.prefs.settings.close_at_end,
                 &palette,
                 dark,
                 s,
@@ -5251,7 +5270,7 @@ impl SonariApp {
         // The Reader's back goes on into the toolbar, whatever the page's own colour.
         let back = reading.filter(|_| !self.private);
         let own = tone.map(|(colour, _)| colour);
-        self.fade.aim(own.or(back).or(tint.map(|t| fade::toolbar_tint(base, t, dark))).unwrap_or(base));
+        self.fade.aim(own.or(back).or(tint.map(|t| night::under(fade::toolbar_tint(base, t, dark), dark))).unwrap_or(base));
         let shown = self.fade.now();
         let tint = (!self.private && shown != base).then_some(shown);
         let (chrome_palette, chrome_dark) = match tint {
@@ -5584,6 +5603,8 @@ fn open_window(
     set_active_language(lang);
     let os_dark = windows_apps_use_dark_theme();
     let dark = private || chosen_dark(prefs.settings.theme, appearance.interface.dark(os_dark));
+    let prefs_deeper = prefs.settings.deeper_dark;
+    night::set(prefs_deeper);
     let work_areas: Vec<ScreenRect> = all_monitors_metrics()
         .iter()
         .map(|monitor| monitor.metrics.work_area)
@@ -5676,6 +5697,7 @@ fn open_window(
         lang,
         os_dark,
         host_dark: dark,
+        host_deeper: prefs_deeper,
         active: true,
         minimized: false,
         maximized: window.is_maximized(),
@@ -5699,6 +5721,7 @@ fn open_window(
             favorites: None,
             sidebar: false,
             full_screen: false,
+            close_right: false,
             downloads: false,
             slide: None,
             extensions: 0,
@@ -5880,6 +5903,7 @@ fn open_window(
         space_picture: None,
         monitor: monitor::Monitor::new(window.wake_handle()),
         monitor_stats: None,
+        weights: tab_weight::Weights::default(),
         frames_drawn: 0,
         frames_since: Instant::now(),
         frame_rate: 0.0,

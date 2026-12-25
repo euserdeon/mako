@@ -23,6 +23,8 @@ pub(super) struct ShotKey {
     pub scale: f32,
     pub scroll: f32,
     pub dark: bool,
+    /// It is the darker dark look.
+    pub deeper: bool,
     pub look: Appearance,
     pub lang: Language,
     /// Counts the pictures behind it, and the sites' icons.
@@ -164,7 +166,7 @@ pub(super) fn copy(canvas: &mut Canvas<'_>, area: RectF, pixels: &[u32], width: 
 /// again for a bar; the theme's colours where there is none.
 pub(super) fn backdrop(canvas: &mut Canvas<'_>, area: RectF, picture: Option<&IconBitmap>, dark: bool) {
     if picture.is_none_or(|p| (p.width as f32) < area.width || (p.height as f32) < area.height) {
-        let (top, bottom) = if dark { (0xFF_1B2433, 0xFF_0F1016) } else { (0xFF_E6EDF8, 0xFF_F7F1FA) };
+        let (top, bottom) = if dark { (super::night::dusk(0xFF_1B2433), super::night::dusk(0xFF_0F1016)) } else { (0xFF_E6EDF8, 0xFF_F7F1FA) };
         canvas.fill_rounded_gradient(area, 0.0, top, bottom);
     }
     if let Some(p) = picture.filter(|p| p.width > 1) {
@@ -204,6 +206,7 @@ mod tests {
             scale,
             scroll: 0.0,
             dark,
+            deeper: false,
             look: Appearance::default(),
             lang: Language::default(),
             picture: 0,

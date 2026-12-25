@@ -151,6 +151,7 @@ pub(super) enum Key {
     DefaultBrowser,
     Welcome,
     Theme,
+    DeeperDark,
     /// Mako's Marbles, or the buttons Windows has.
     WindowButtons,
     ColorInTabBar,
@@ -161,6 +162,7 @@ pub(super) enum Key {
     FullAddress,
     TabLayout,
     AlwaysTitles,
+    CloseAtEnd,
     PagesInTabs,
     CtrlClick,
     NewTabActive,
@@ -790,6 +792,7 @@ pub(super) fn groups(
             let current = PAGE_LANGUAGES.iter().position(|(tag, _)| *tag == set.page_language).map_or(0, |n| n + 1);
             let mut first = vec![
                 choice(Key::Theme, t.theme_mode, &[t.theme_device, t.theme_light, t.theme_dark], index_of(&THEMES, set.theme)),
+                toggle(Key::DeeperDark, t.deeper_dark, set.deeper_dark).noted(t.deeper_dark_note),
                 named(Key::WindowButtons, t.caption_buttons, window_buttons(set, t)),
                 choice(Key::AppLanguage, t.app_language, &said, index_of(&spoken, set.language)),
             ];
@@ -842,6 +845,7 @@ pub(super) fn groups(
                         Row::new(Key::TabLayout, t.tab_layout, Control::Pictures([t.layout_separate, t.layout_compact, t.layout_vertical, t.layout_drops].map(str::to_string).into(), index_of(&LAYOUTS, set.tab_layout))),
                         toggle(Key::ColorInTabBar, t.color_in_tab_bar, set.color_in_tab_bar),
                         toggle(Key::AlwaysTitles, t.always_show_titles, set.always_show_titles),
+                        toggle(Key::CloseAtEnd, t.close_at_end, set.close_at_end),
                         toggle(Key::WebsiteIcons, t.website_icons, set.website_icons_in_tabs),
                     ],
                 ),
@@ -1091,6 +1095,8 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::DownloadPlace => set.downloads_ask = on,
         Key::FullAddress => set.show_full_address = on,
         Key::AlwaysTitles => set.always_show_titles = on,
+        Key::CloseAtEnd => set.close_at_end = on,
+        Key::DeeperDark => set.deeper_dark = on,
         Key::CtrlClick => set.ctrl_click_opens_tab = on,
         Key::NewTabActive => set.new_tab_comes_forward = on,
         Key::CtrlNumber => set.ctrl_number_switches_tabs = on,
@@ -1311,8 +1317,8 @@ pub(super) mod tests {
         // What Sonari had before its settings were as Safari's is all here still.
         for key in [
             Key::OpensWith, Key::TabsComeBack, Key::NewWindows, Key::NewTabs, Key::Homepage, Key::SetHomepage, Key::ShowHome, Key::HistoryKept, Key::DownloadPlace,
-            Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::WindowButtons, Key::ColorInTabBar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
-            Key::TabLayout, Key::AlwaysTitles, Key::PagesInTabs, Key::CtrlClick, Key::NewTabActive, Key::CtrlNumber, Key::WebsiteIcons, Key::SearchEngine,
+            Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::DeeperDark, Key::WindowButtons, Key::ColorInTabBar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
+            Key::TabLayout, Key::AlwaysTitles, Key::CloseAtEnd, Key::PagesInTabs, Key::CtrlClick, Key::NewTabActive, Key::CtrlNumber, Key::WebsiteIcons, Key::SearchEngine,
             Key::EngineSuggestions, Key::SonariSuggestions, Key::ShowStartPage, Key::SavePasswords, Key::AutofillForms, Key::ClearData, Key::Tracking, Key::ThirdPartyCookies,
             Key::BlockTrackers, Key::BlockAds, Key::PrivacyReport, Key::SafeBrowsing, Key::HttpsFirst, Key::JavaScript, Key::Certificates, Key::Import, Key::MemorySaver,
             Key::DownloadsShowDone, Key::DownloadsInParts, Key::DownloadsKept, Key::OpenSafe, Key::AppLanguage, Key::PageLanguage, Key::HardwareAcceleration, Key::Proxy,

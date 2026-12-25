@@ -226,7 +226,7 @@ pub(super) struct IslandGlass {
 pub(super) fn band_colours(view: &View<'_>, palette: &Palette) -> (u32, u32) {
     match view.tint {
         Some(tint) if !view.private => (tint, tint),
-        _ if view.private => (0xFF_242428, 0xFF_1E1E22),
+        _ if view.private => (super::night::dusk(0xFF_242428), super::night::dusk(0xFF_1E1E22)),
         // The Finder's toolbar: the window's own colour, flat, under its capsules.
         _ => (palette.background | 0xFF00_0000, palette.background | 0xFF00_0000),
     }
@@ -807,7 +807,7 @@ impl Scene {
         }
         let radius = (field.height * 0.5).round();
         let (top, bottom, text_ink) = if view.private {
-            (PRIVATE_FIELD.0, PRIVATE_FIELD.1, 0xFF_FFFFFF)
+            (super::night::dusk(PRIVATE_FIELD.0), super::night::dusk(PRIVATE_FIELD.1), 0xFF_FFFFFF)
         } else {
             (0, 0, palette.primary)
         };
@@ -1124,7 +1124,7 @@ impl Scene {
         }
     }
 
-    /// The × (at a tab's start, as on the Mac) and the speaker (at its end): round buttons, lit when
+    /// The × (at a tab's start, as on the Mac, or at its end) and the speaker: round buttons, lit when
     /// the pointer is on them. A tab shows its × while the pointer is on it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tab_extras(
@@ -1368,6 +1368,7 @@ mod bench {
                 favorites: None,
                 sidebar: false,
                 full_screen: false,
+                close_right: false,
                 downloads: false,
                 slide: None,
                 extensions: 0,
@@ -1566,6 +1567,7 @@ mod bench {
                 favorites: None,
                 sidebar: false,
                 full_screen: false,
+                close_right: false,
                 downloads: false,
                 slide: None,
                 extensions: 0,
@@ -1738,6 +1740,7 @@ mod bench {
             favorites: None,
             sidebar: false,
             full_screen: false,
+            close_right: false,
             downloads: true,
             slide: None,
             extensions: 1,
@@ -1816,6 +1819,7 @@ mod bench {
                     favorites: None,
                     sidebar: true,
                     full_screen: false,
+                    close_right: false,
                     downloads: false,
                     slide: Some(super::super::transitions::Slide { sidebar: open, strip: 1.0, favorites: 0.0 }),
                     extensions: 0,
@@ -1912,6 +1916,7 @@ mod bench {
                 favorites: None,
                 sidebar: false,
                 full_screen: false,
+                close_right: false,
                 downloads: false,
                 slide: None,
                 extensions: 0,

@@ -120,6 +120,9 @@ impl Hit {
     }
 }
 
+/// Drops: from the middle of the × at the pill's end to the speaker's, before it.
+pub(super) const PILL_NEXT: f32 = 22.0;
+
 #[derive(Clone, Debug)]
 pub(super) struct LayoutInput<'a> {
     pub width: u32,
@@ -135,6 +138,8 @@ pub(super) struct LayoutInput<'a> {
     pub sidebar: bool,
     /// A page shows something full screen: no chrome at all.
     pub full_screen: bool,
+    /// A tab's × is at its end, not at its start.
+    pub close_right: bool,
     /// The Downloads button shows (the list has files).
     pub downloads: bool,
     /// How many extensions have a button.
@@ -158,6 +163,8 @@ pub(super) struct Layout {
     pub width: f32,
     pub scale: f32,
     pub mode: TabLayout,
+    /// A tab's × is at its end, and its speaker, there otherwise, at its start.
+    pub close_right: bool,
     pub lights: TrafficLightsLayout,
     pub toolbar: RectF,
     pub sidebar_button: RectF,
@@ -438,6 +445,7 @@ impl Layout {
             width: w,
             scale: s,
             mode: input.mode,
+            close_right: input.close_right,
             lights,
             toolbar,
             sidebar_button,
@@ -514,7 +522,7 @@ impl Layout {
         self.mode == TabLayout::Drops && !self.drops.iter().any(|d| d.pill && d.tab == index)
     }
 
-    /// The × that closes tab `index`, at its leading end (none on pinned tabs).
+    /// The × that closes tab `index`, at its start, or its end (none on pinned tabs).
     pub(super) fn tab_close(&self, index: usize) -> Option<RectF> {
         if self.is_pinned(index) || self.drops_hide_extras(index) {
             return None;
@@ -522,13 +530,14 @@ impl Layout {
         if self.mode != TabLayout::Drops {
             return self.bar_close(index);
         }
-        // In the pill's round end, where its icon is.
+        // In one of the pill's round ends: where its icon is, or across from it.
         let tab = self.tabs.get(index)?;
         let side = (20.0 * self.scale).round();
-        Some(snap(RectF::new(tab.x + tab.height * 0.5 - side * 0.5, tab.y + ((tab.height - side) * 0.5).round(), side, side)))
+        let middle = if self.close_right { tab.right() - tab.height * 0.5 } else { tab.x + tab.height * 0.5 };
+        Some(snap(RectF::new(middle - side * 0.5, tab.y + ((tab.height - side) * 0.5).round(), side, side)))
     }
 
-    /// The speaker that mutes tab `index`, at its trailing end.
+    /// The speaker that mutes tab `index`, across from its ×.
     pub(super) fn tab_audio(&self, index: usize) -> Option<RectF> {
         if self.is_pinned(index) || self.drops_hide_extras(index) {
             return None;
@@ -536,10 +545,11 @@ impl Layout {
         if self.mode != TabLayout::Drops {
             return self.bar_audio(index);
         }
-        // In the pill's other round end.
+        // In the pill's round end, before its × when that is there: its start has the icon.
         let tab = self.tabs.get(index)?;
         let side = (20.0 * self.scale).round();
-        Some(snap(RectF::new(tab.right() - tab.height * 0.5 - side * 0.5, tab.y + ((tab.height - side) * 0.5).round(), side, side)))
+        let past = if self.close_right { PILL_NEXT * self.scale } else { 0.0 };
+        Some(snap(RectF::new(tab.right() - tab.height * 0.5 - past - side * 0.5, tab.y + ((tab.height - side) * 0.5).round(), side, side)))
     }
 
     /// Where the page menu answers: from the very start of the field, all its height.
@@ -844,6 +854,7 @@ mod tests {
             favorites: None,
             sidebar: false,
             full_screen: false,
+            close_right: false,
             downloads: false,
             slide: None,
             extensions: 0,
@@ -878,6 +889,7 @@ mod tests {
             favorites: None,
             sidebar: false,
             full_screen: false,
+            close_right: false,
             downloads: false,
             slide: None,
             extensions: 0,
@@ -1047,6 +1059,7 @@ mod tests {
                     favorites: None,
                     sidebar: false,
                     full_screen: false,
+                    close_right: false,
                     downloads,
                     slide: None,
                     extensions: 0,
@@ -1131,6 +1144,37 @@ mod tests {
     }
 
     #[test]
+    fn a_tabs_cross_is_at_its_end_when_asked_for_and_stands_clear_of_the_rest() {
+        let clear = |a: RectF, b: RectF| a.right() <= b.x || b.right() <= a.x;
+        for scale in [1.0, 1.5, 2.0] {
+            for mode in [TabLayout::Separate, TabLayout::Compact] {
+                let ask = input_of((1251.0 * scale) as u32, scale, mode, 4, 1);
+                let (start, end) = (Layout::compute(ask.clone()), Layout::compute(LayoutInput { close_right: true, ..ask }));
+                assert_eq!(start.tabs, end.tabs, "the tabs stay where they are");
+                for n in 1..4 {
+                    let (tab, was, now) = (end.tabs[n], start.tab_close(n).unwrap(), end.tab_close(n).unwrap());
+                    let (before, after) = (was.center_x() - tab.x, tab.right() - now.center_x());
+                    assert!((before - after).abs() <= 1.0, "{mode:?} {n}: {before} from the start, {after} from the end");
+                    let audio = end.tab_audio(n).unwrap();
+                    assert!(clear(now, audio), "{mode:?} {n}: {now:?} on {audio:?}");
+                    let hit = |r: RectF| end.hit_test(r.center_x(), r.center_y(), &[true; 4]);
+                    assert_eq!((hit(now), hit(audio)), (Some(Hit::TabClose(n)), Some(Hit::TabAudio(n))), "{mode:?}");
+                }
+                assert_eq!(end.tab_close(0), None, "a pinned tab has none");
+                if mode == TabLayout::Compact {
+                    let cross = end.tab_close(3).unwrap();
+                    assert!(end.page_menu.right() <= cross.x && end.reload.right() <= end.page_menu.x + 1.0 && end.address_text.right() <= end.reload.x);
+                }
+            }
+            let (mut drops, _) = drops_layout((1251.0 * scale) as u32, scale, &["https://a.com", "https://b.com"], 1, 0);
+            let was = drops.tab_close(1).unwrap();
+            drops.close_right = true;
+            let (now, audio) = (drops.tab_close(1).unwrap(), drops.tab_audio(1).unwrap());
+            assert!(was.right() < audio.x && audio.right() <= now.x + 1.0 && now.right() <= drops.tabs[1].right(), "{was:?} {audio:?} {now:?}");
+        }
+    }
+
+    #[test]
     fn compacts_arrows_are_there_only_with_somewhere_to_go() {
         let mut l = layout(1251, 1.0, TabLayout::Compact, 5, 0);
         let (row, sidebar) = (l.compact_row.unwrap(), l.sidebar_button);
@@ -1159,6 +1203,7 @@ mod tests {
                     favorites: None,
                     sidebar: false,
                     full_screen: false,
+                    close_right: false,
                     downloads: false,
                     slide: Some(Slide { sidebar: 0.0, strip, favorites: 0.0 }),
                     extensions: 0,
@@ -1194,6 +1239,7 @@ mod tests {
             favorites: Some(&widths),
             sidebar: true,
             full_screen: false,
+            close_right: false,
             downloads: true,
             slide: None,
             extensions: 0,
@@ -1224,6 +1270,7 @@ mod tests {
                 favorites: Some(&widths),
                 sidebar: false,
                 full_screen: false,
+                close_right: false,
                 downloads: true,
                 slide: None,
                 extensions: 1,
@@ -1289,6 +1336,7 @@ mod tests {
             favorites: None,
             sidebar: true,
             full_screen: true,
+            close_right: false,
             downloads: false,
             slide: None,
             extensions: 0,
@@ -1318,6 +1366,7 @@ mod tests {
                         favorites: None,
                         sidebar: false,
                         full_screen: false,
+                        close_right: false,
                         downloads: true,
                         extensions,
                         home: false,
@@ -1382,6 +1431,7 @@ mod tests {
                         favorites: None,
                         sidebar: false,
                         full_screen: false,
+                        close_right: false,
                         downloads: false,
                         extensions: 0,
                         home: false,

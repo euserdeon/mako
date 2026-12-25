@@ -429,7 +429,8 @@ impl SonariApp {
         self.damage.mark(Damage::Full);
     }
 
-    fn open_tab_at(&mut self, window: &mut MakoAppWindow, url: &str, n: usize, front: bool) {
+    /// Opens `url` in a new tab, the `n`th.
+    pub(super) fn open_tab_at(&mut self, window: &mut MakoAppWindow, url: &str, n: usize, front: bool) {
         let id = self.open_tab(window, url, front);
         if let Some(now) = self.tabs.all().iter().position(|t| t.id == id)
             && self.tabs.move_tab(now, n.min(self.tabs.len().saturating_sub(1)))

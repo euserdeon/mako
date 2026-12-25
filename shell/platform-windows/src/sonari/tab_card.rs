@@ -33,6 +33,8 @@ const TEXT_FOOT: f32 = 9.0;
 const TEXT_IN: f32 = 16.0;
 const TITLE_LINES: usize = 3;
 const CARD_RADIUS: f32 = 14.0;
+/// From the address to what the tab takes of the memory, at the least.
+const WEIGHT_GAP: f32 = 12.0;
 const UNDER_BAR: f32 = 3.0;
 const FROM_SIDE: f32 = 8.0;
 /// The room round the card for its shadow.
@@ -109,6 +111,16 @@ impl Cards {
         if self.open.is_some() {
             self.fade.aim(0.0);
         }
+    }
+
+    /// The tab whose card is there to stay.
+    pub(super) fn shown(&self) -> Option<u64> {
+        self.open.filter(|_| self.stays())
+    }
+
+    /// What the open card says changed.
+    pub(super) fn changed(&mut self) {
+        self.fresh |= self.open.is_some();
     }
 
     /// The picture of tab `id`'s page came.
@@ -258,7 +270,7 @@ fn lifted_look(tab_w: f32, page: (f32, f32), seconds: f32, s: f32) -> Lifted {
 impl Scene {
     /// The card into `pixels`, `geom.canvas` big.
     #[allow(clippy::too_many_arguments)]
-    fn draw_tab_card(&mut self, pixels: &mut [u32], geom: &Geom, title: &[String], site: &str, picture: Option<&IconBitmap>, palette: &Palette, dark: bool, s: f32) {
+    fn draw_tab_card(&mut self, pixels: &mut [u32], geom: &Geom, title: &[String], (site, weight): (&str, &str), picture: Option<&IconBitmap>, palette: &Palette, dark: bool, s: f32) {
         pixels.fill(0);
         let mut canvas = Canvas::new(pixels, geom.canvas.width as usize, geom.canvas.height as usize);
         let shift = |r: RectF| RectF::new(r.x - geom.canvas.x, r.y - geom.canvas.y, r.width, r.height);
@@ -273,9 +285,9 @@ impl Scene {
             canvas.fill_sdf(mako_ui::geom::inflate(r, 1.0), argb, |x, y| arcs(x, y, r, radius));
         };
         // The line round it lies over its shadow; the card itself is not clear.
-        round(&mut canvas, panel, radius, if dark { 0xFF_59595C } else { 0xFF_A4A4A4 });
+        round(&mut canvas, panel, radius, if dark { super::night::dusk(0xFF_59595C) } else { 0xFF_A4A4A4 });
         let inner = mako_ui::geom::inflate(panel, -edge);
-        round(&mut canvas, inner, radius - edge, if dark { 0xFF_2A2A2C } else { 0xFF_FFFFFF });
+        round(&mut canvas, inner, radius - edge, if dark { super::night::dusk(0xFF_2A2A2C) } else { 0xFF_FFFFFF });
         if let (Some(room), Some(picture)) = (geom.picture.map(shift), picture) {
             draw_page(&mut canvas, picture, room, inner, radius - edge, 1.0);
         }
@@ -286,7 +298,15 @@ impl Scene {
             self.text.draw_text_in_rect(&mut canvas, words, row(n), FontFace::Semibold, (Typography::BODY * s).round(), palette.primary);
         }
         let grey = with_alpha(if dark { 0xFF_FFFFFF } else { 0xFF_000000 }, 0.5);
-        self.text.draw_text_in_rect(&mut canvas, site, row(title.len()), FontFace::Regular, (Typography::CAPTION * s).round(), grey);
+        let small = (Typography::CAPTION * s).round();
+        let last = row(title.len());
+        // At the line's end, what the tab takes of the memory: the address leaves it room.
+        let taken = if weight.is_empty() { 0.0 } else { self.text.measure_width(weight, FontFace::Regular, small).ceil() };
+        if taken > 0.0 {
+            self.text.draw_text_in_rect(&mut canvas, weight, RectF::new(last.right() - taken, last.y, taken + 2.0, last.height), FontFace::Regular, small, grey);
+        }
+        let room = if taken > 0.0 { (last.width - taken - WEIGHT_GAP * s).max(0.0) } else { last.width };
+        self.text.draw_text_in_rect(&mut canvas, site, RectF { width: room, ..last }, FontFace::Regular, small, grey);
     }
 
     /// A tab off the bar into `pixels` (`w` by `h`), in the middle of `room`: its capsule with its icon and
@@ -298,7 +318,7 @@ impl Scene {
         let at = |all: f32, own: f32| ((all - own) * 0.5).round();
         let rect = RectF::new(room.x + at(room.width, look.width), room.y + at(room.height, look.height), look.width, look.height);
         canvas.draw_rounded_shadow(rect, look.radius, 5.0 * s, 0.0, with_alpha(0xFF_000000, 0.12 + 0.28 * look.t));
-        let face = if palette.dark { 0xFF_4D4D4D } else { 0xFF_F7F7F7 };
+        let face = if palette.dark { super::night::dusk(0xFF_4D4D4D) } else { 0xFF_F7F7F7 };
         let shape = |x: f32, y: f32| arcs(x, y, rect, look.radius);
         canvas.fill_sdf(mako_ui::geom::inflate(rect, 1.0), face, shape);
         let mut inner = canvas.with_clip(ClipRect::from_rect_f(rect));
@@ -385,10 +405,11 @@ impl SonariApp {
         let dark = self.dark();
         let palette = tokens(&self.appearance, dark);
         let site = if is_own_page(&tab.url) { String::new() } else { display_address(&tab.url) };
+        let weight = self.weights.said(id, self.strings()).filter(|_| !site.is_empty()).unwrap_or_default();
         let cards = &mut self.bar.cards;
         cards.pixels.resize((geom.canvas.width * geom.canvas.height) as usize, 0);
         cards.canvas = geom.canvas;
-        self.scene.draw_tab_card(&mut cards.pixels, &geom, &title, &site, picture, &palette, dark, s);
+        self.scene.draw_tab_card(&mut cards.pixels, &geom, &title, (&site, &weight), picture, &palette, dark, s);
     }
 }
 
@@ -482,7 +503,7 @@ mod tests {
                     let at = RectF::new((20.0 + 320.0 * n as f32) * s, 0.0, 282.0 * s, 0.0);
                     let geom = card_place(at, 0.0, w as f32, s, lines.len(), picture);
                     let mut px = vec![0u32; (geom.canvas.width * geom.canvas.height) as usize];
-                    scene.draw_tab_card(&mut px, &geom, &lines, "example.com", picture.then_some(&page), &palette, dark, s);
+                    scene.draw_tab_card(&mut px, &geom, &lines, ("example.com", "312 MB"), picture.then_some(&page), &palette, dark, s);
                     put(&px, geom.canvas);
                 }
                 for n in 0..4 {
