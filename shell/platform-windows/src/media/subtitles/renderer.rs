@@ -97,11 +97,41 @@ impl SubtitleCompositor {
         style: &SubtitleStyle,
         content: &SubtitleRenderContent<'_>,
     ) -> bool {
+        self.paint_clipped(
+            pixels,
+            buf_width,
+            buf_height,
+            viewport,
+            dpi_scale,
+            style,
+            content,
+            ClipRect::from_size(buf_width, buf_height),
+        )
+    }
+
+    /// Composites `content` into `pixels` clipped to `clip`, so partial dirty-rect repaints
+    /// never double-blend active subtitles outside the damaged region.
+    ///
+    /// Returns `true` if any visible subtitle pixels were drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_clipped(
+        &mut self,
+        pixels: &mut [u32],
+        buf_width: usize,
+        buf_height: usize,
+        viewport: VideoViewport,
+        dpi_scale: f32,
+        style: &SubtitleStyle,
+        content: &SubtitleRenderContent<'_>,
+        clip: ClipRect,
+    ) -> bool {
         let key = Self::paint_key(content, viewport, style);
         self.last_paint_key = Some(key);
 
+        let clip = clip.intersect(ClipRect::from_size(buf_width, buf_height));
         if buf_width == 0
             || buf_height == 0
+            || clip.is_empty()
             || pixels.len() < buf_width.saturating_mul(buf_height)
             || viewport.width < 16.0
             || viewport.height < 16.0
@@ -127,11 +157,12 @@ impl SubtitleCompositor {
                     scale,
                     &clean_style,
                     cues,
+                    clip,
                 );
                 true
             }
             SubtitleRenderContent::Bitmap(frame) => {
-                blit_bitmap_subtitle_frame(pixels, buf_width, buf_height, viewport, frame)
+                blit_bitmap_subtitle_frame(pixels, buf_width, buf_height, viewport, frame, clip)
             }
         }
     }
@@ -146,8 +177,13 @@ impl SubtitleCompositor {
         dpi_scale: f32,
         style: &SubtitleStyle,
         cues: &[&SubtitleCue],
+        clip: ClipRect,
     ) {
         let vp_rect = RectF::new(viewport.x, viewport.y, viewport.width, viewport.height);
+        let effective_clip = ClipRect::from_rect_f(vp_rect).intersect(clip);
+        if effective_clip.is_empty() {
+            return;
+        }
         let base_px = (viewport.height * 0.046 * style.font_scale)
             .clamp(14.0 * dpi_scale, 76.0 * dpi_scale)
             .round();
@@ -157,7 +193,7 @@ impl SubtitleCompositor {
         let vert_margin = (viewport.height * style.vertical_margin_ratio).round();
 
         let mut full = Canvas::new(&mut pixels[..buf_width * buf_height], buf_width, buf_height);
-        let mut canvas = full.with_clip(ClipRect::from_rect_f(vp_rect));
+        let mut canvas = full.with_clip(effective_clip);
         if canvas.clip.is_empty() {
             return;
         }
@@ -377,13 +413,16 @@ pub(crate) fn blit_bitmap_subtitle_frame(
     dst_height: usize,
     viewport: VideoViewport,
     frame: &BitmapSubtitleFrame,
+    clip: ClipRect,
 ) -> bool {
+    let clip = clip.intersect(ClipRect::from_size(dst_width, dst_height));
     if frame.canvas_width == 0
         || frame.canvas_height == 0
         || viewport.width <= 0.0
         || viewport.height <= 0.0
         || dst_width == 0
         || dst_height == 0
+        || clip.is_empty()
         || dst.len() < dst_width.saturating_mul(dst_height)
     {
         return false;
@@ -397,7 +436,7 @@ pub(crate) fn blit_bitmap_subtitle_frame(
         if !rect.is_valid() {
             continue;
         }
-        if blit_single_premul_rect(dst, dst_width, dst_height, viewport, scale_x, scale_y, rect) {
+        if blit_single_premul_rect(dst, dst_width, viewport, scale_x, scale_y, rect, clip) {
             drew_any = true;
         }
     }
@@ -407,11 +446,11 @@ pub(crate) fn blit_bitmap_subtitle_frame(
 fn blit_single_premul_rect(
     dst: &mut [u32],
     dst_width: usize,
-    dst_height: usize,
     viewport: VideoViewport,
     scale_x: f32,
     scale_y: f32,
     rect: &BitmapSubtitleRect,
+    clip: ClipRect,
 ) -> bool {
     let dx0_f = viewport.x + rect.x as f32 * scale_x;
     let dy0_f = viewport.y + rect.y as f32 * scale_y;
@@ -421,10 +460,10 @@ fn blit_single_premul_rect(
         return false;
     }
 
-    let clip_x0 = (dx0_f.floor() as i32).clamp(0, dst_width as i32);
-    let clip_y0 = (dy0_f.floor() as i32).clamp(0, dst_height as i32);
-    let clip_x1 = ((dx0_f + dw_f).ceil() as i32).clamp(0, dst_width as i32);
-    let clip_y1 = ((dy0_f + dh_f).ceil() as i32).clamp(0, dst_height as i32);
+    let clip_x0 = (dx0_f.floor() as i32).clamp(clip.x0, clip.x1);
+    let clip_y0 = (dy0_f.floor() as i32).clamp(clip.y0, clip.y1);
+    let clip_x1 = ((dx0_f + dw_f).ceil() as i32).clamp(clip.x0, clip.x1);
+    let clip_y1 = ((dy0_f + dh_f).ceil() as i32).clamp(clip.y0, clip.y1);
     if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
         return false;
     }
@@ -691,5 +730,50 @@ mod tests {
         assert_eq!(pixels[80 * 200 + 100], 0xFFFF_FFFF);
         // Corner (5, 5) outside rect stays transparent.
         assert_eq!(pixels[5 * 200 + 5], 0);
+    }
+
+    #[test]
+    fn compositor_paint_clipped_respects_clip_bounds() {
+        let mut comp = SubtitleCompositor::new();
+        let frame = BitmapSubtitleFrame {
+            canvas_width: 100,
+            canvas_height: 50,
+            start_us: 0,
+            end_us: 1_000_000,
+            rects: vec![BitmapSubtitleRect {
+                x: 40,
+                y: 35,
+                width: 20,
+                height: 10,
+                pixels_bgra: vec![255; 20 * 10 * 4],
+            }],
+        };
+        let vp = VideoViewport {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let clip = ClipRect {
+            x0: 95,
+            y0: 75,
+            x1: 110,
+            y1: 85,
+        };
+        let mut pixels = vec![0u32; 200 * 100];
+        assert!(comp.paint_clipped(
+            &mut pixels,
+            200,
+            100,
+            vp,
+            1.0,
+            &SubtitleStyle::default(),
+            &SubtitleRenderContent::Bitmap(&frame),
+            clip,
+        ));
+        assert_eq!(pixels[80 * 200 + 100], 0xFFFF_FFFF);
+        // Inside bitmap rect [80..120, 70..90] but outside clip [95..110, 75..85] stays untouched.
+        assert_eq!(pixels[72 * 200 + 85], 0);
+        assert_eq!(pixels[88 * 200 + 115], 0);
     }
 }

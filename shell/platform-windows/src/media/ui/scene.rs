@@ -14,6 +14,7 @@ use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use media_core::{
     Chapter, PlaybackSpeed, PlaybackState, RepeatMode, SubtitleStyle, ThumbnailImage, Volume,
 };
+use shell_core::ScreenRect;
 use shell_core::i18n::MediaStrings;
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -82,6 +83,7 @@ impl MediaScene {
     }
 
     /// Paints the complete Mako Media overlay into `pixels` (`width x height` premultiplied BGRA).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn paint(
         &mut self,
         pixels: &mut [u32],
@@ -90,87 +92,149 @@ impl MediaScene {
         layout: &Layout,
         view: &MediaView<'_>,
     ) {
-        if width == 0 || height == 0 || pixels.len() < width.saturating_mul(height) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let full = [ScreenRect::new(0, 0, width as i32, height as i32)];
+        self.paint_rects(pixels, width, height, layout, view, &full);
+    }
+
+    /// Paints only the requested `dirty_rects` into `pixels`, clipping every layer and skipping
+    /// sections outside each dirty rect while keeping pixel output identical to a full repaint.
+    pub(crate) fn paint_rects(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        height: usize,
+        layout: &Layout,
+        view: &MediaView<'_>,
+        dirty_rects: &[ScreenRect],
+    ) {
+        if dirty_rects.is_empty()
+            || width == 0
+            || height == 0
+            || pixels.len() < width.saturating_mul(height)
+        {
             return;
         }
         let s = layout.scale;
         let tokens = view.tokens;
-
-        // 1. Base background:
-        //    - Active video: transparent (0x0000_0000) so the hardware D3D11 SwapChainLayer below
-        //      shines through with zero overdraw.
-        //    - Empty / Audio-only: translucent Golden Gate tinted canvas over HostBackdrop glass.
-        pixels[..width * height].fill(0);
-        if !view.has_video || !view.has_media {
-            let mut full = Canvas::new(&mut pixels[..width * height], width, height);
-            let bg_top = if tokens.dark {
-                0xDA_18181B
-            } else {
-                0xDC_F5F5F7
-            };
-            let bg_bot = if tokens.dark {
-                0xE6_121215
-            } else {
-                0xE8_EAEAEE
-            };
-            full.fill_rounded_gradient(
-                RectF::new(0.0, 0.0, width as f32, height as f32),
-                0.0,
-                bg_top,
-                bg_bot,
-            );
-        }
-
-        // 2. Subtitles painted over the video stage BEFORE floating HUD chrome.
-        if view.has_video && view.has_media {
-            self.subtitles.paint(
-                pixels,
-                width,
-                height,
-                layout.subtitle_viewport(),
-                s,
-                view.subtitle_style,
-                view.subtitle_content,
-            );
-        }
-
-        let mut canvas = Canvas::new(&mut pixels[..width * height], width, height);
-
-        // 3. Stage hero (empty state or audio-only album stage).
-        if !view.has_media {
-            self.paint_empty_state(&mut canvas, layout, view);
-        } else if !view.has_video {
-            self.paint_audio_stage(&mut canvas, layout, view);
-        }
-
-        // 4. Collapsible playlist drawer.
-        if view.playlist_progress > 0.01 {
-            self.paint_playlist_drawer(&mut canvas, layout, view);
-        }
-
-        // 5. Auto-hiding top bar (always visible when empty or audio-only).
+        let full_clip = ClipRect::from_size(width, height);
+        let bg_rect = RectF::new(0.0, 0.0, width as f32, height as f32);
+        let sub_vp = layout.subtitle_viewport();
+        let sub_vp_clip =
+            ClipRect::from_rect_f(RectF::new(sub_vp.x, sub_vp.y, sub_vp.width, sub_vp.height));
         let hud_alpha = if !view.has_media || !view.has_video {
             1.0
         } else {
             view.hud_alpha.clamp(0.0, 1.0)
         };
-        if hud_alpha > 0.02 {
-            self.paint_top_bar(&mut canvas, layout, view, hud_alpha);
-        }
+        let empty_bounds = empty_card_bounds(layout);
+        let audio_bounds = audio_stage_bounds(layout);
+        let top_bounds = top_bar_bounds(layout);
+        let hud_bounds = hud_capsule_bounds(layout);
+        let banner_bounds = status_banner_band(layout);
+        let scrub_bounds = view.scrub_hover_fraction.map(|frac| {
+            let (tw, th) = view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height));
+            scrub_popover_bounds(layout, frac, tw, th, view.scrub_chapter_title.is_some())
+        });
 
-        // 6. Auto-hiding floating Liquid Glass transport HUD + hover scrub popover.
-        if view.has_media && hud_alpha > 0.02 {
-            self.paint_transport_hud(&mut canvas, layout, view, hud_alpha);
-            if let Some(frac) = view.scrub_hover_fraction {
-                self.paint_scrub_popover(&mut canvas, layout, view, frac, hud_alpha);
+        for dirty in dirty_rects {
+            let clip = ClipRect {
+                x0: dirty.x,
+                y0: dirty.y,
+                x1: dirty.x.saturating_add(dirty.width),
+                y1: dirty.y.saturating_add(dirty.height),
             }
-        }
+            .intersect(full_clip);
+            if clip.is_empty() {
+                continue;
+            }
 
-        // 7. Transient status / error banner (always visible when present).
-        if let Some(msg) = view.status_banner
-            && !msg.is_empty()
-        {
-            self.paint_status_banner(&mut canvas, layout, view, msg);
+            // 1. Base background inside the dirty rect:
+            //    - Active video: transparent (0x0000_0000) so the hardware D3D11 SwapChainLayer
+            //      below shines through with zero overdraw.
+            //    - Empty / Audio-only: translucent Golden Gate tinted canvas over HostBackdrop.
+            for y in clip.y0..clip.y1 {
+                let row = (y as usize) * width;
+                pixels[row + clip.x0 as usize..row + clip.x1 as usize].fill(0);
+            }
+            if !view.has_video || !view.has_media {
+                let mut full = Canvas::new(&mut pixels[..width * height], width, height);
+                let mut bg_canvas = full.with_clip(clip);
+                let bg_top = if tokens.dark {
+                    0xDA_18181B
+                } else {
+                    0xDC_F5F5F7
+                };
+                let bg_bot = if tokens.dark {
+                    0xE6_121215
+                } else {
+                    0xE8_EAEAEE
+                };
+                bg_canvas.fill_rounded_gradient(bg_rect, 0.0, bg_top, bg_bot);
+            }
+
+            // 2. Subtitles painted over the video stage BEFORE floating HUD chrome, clipped to the
+            //    dirty rect so untouched subtitle regions are never double-blended.
+            if view.has_video
+                && view.has_media
+                && !matches!(view.subtitle_content, SubtitleRenderContent::Empty)
+                && !sub_vp_clip.intersect(clip).is_empty()
+            {
+                self.subtitles.paint_clipped(
+                    pixels,
+                    width,
+                    height,
+                    sub_vp,
+                    s,
+                    view.subtitle_style,
+                    view.subtitle_content,
+                    clip,
+                );
+            }
+
+            let mut full = Canvas::new(&mut pixels[..width * height], width, height);
+            let mut canvas = full.with_clip(clip);
+
+            // 3. Stage hero (empty state or audio-only album stage).
+            if !view.has_media {
+                if canvas.is_visible(empty_bounds) {
+                    self.paint_empty_state(&mut canvas, layout, view);
+                }
+            } else if !view.has_video && canvas.is_visible(audio_bounds) {
+                self.paint_audio_stage(&mut canvas, layout, view);
+            }
+
+            // 4. Collapsible playlist drawer.
+            if view.playlist_progress > 0.01 && canvas.is_visible(layout.playlist_drawer) {
+                self.paint_playlist_drawer(&mut canvas, layout, view);
+            }
+
+            // 5. Auto-hiding top bar (always visible when empty or audio-only).
+            if hud_alpha > 0.02 && canvas.is_visible(top_bounds) {
+                self.paint_top_bar(&mut canvas, layout, view, hud_alpha);
+            }
+
+            // 6. Auto-hiding floating Liquid Glass transport HUD + hover scrub popover.
+            if view.has_media && hud_alpha > 0.02 {
+                if canvas.is_visible(hud_bounds) {
+                    self.paint_transport_hud(&mut canvas, layout, view, hud_alpha);
+                }
+                if let (Some(frac), Some(pop_bounds)) = (view.scrub_hover_fraction, scrub_bounds)
+                    && canvas.is_visible(pop_bounds)
+                {
+                    self.paint_scrub_popover(&mut canvas, layout, view, frac, hud_alpha);
+                }
+            }
+
+            // 7. Transient status / error banner (always visible when present).
+            if let Some(msg) = view.status_banner
+                && !msg.is_empty()
+                && canvas.is_visible(banner_bounds)
+            {
+                self.paint_status_banner(&mut canvas, layout, view, msg);
+            }
         }
     }
 
@@ -1074,6 +1138,76 @@ impl MediaScene {
     }
 }
 
+fn shadow_bounds(rect: RectF, spread: f32, drop: f32) -> RectF {
+    let pad_x = spread + 2.0;
+    let pad_top = spread + 2.0;
+    let pad_bottom = spread + drop.min(1.0) + 2.0;
+    RectF::new(
+        rect.x - pad_x,
+        rect.y - pad_top,
+        rect.width + pad_x * 2.0,
+        rect.height + pad_top + pad_bottom,
+    )
+}
+
+fn empty_card_bounds(layout: &Layout) -> RectF {
+    let s = layout.scale;
+    shadow_bounds(layout.empty_card, (18.0 * s).round(), (6.0 * s).round())
+}
+
+fn audio_stage_bounds(layout: &Layout) -> RectF {
+    let s = layout.scale;
+    let med = shadow_bounds(
+        layout.audio_medallion,
+        (22.0 * s).round(),
+        (8.0 * s).round(),
+    );
+    let meta = layout.audio_meta_rect;
+    let meta_bottom = meta.y + meta.height.max((72.0 * s).round());
+    let x0 = med.x.min(meta.x);
+    let y0 = med.y.min(meta.y);
+    let x1 = med.right().max(meta.right());
+    let y1 = med.bottom().max(meta_bottom);
+    RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+pub(crate) fn top_bar_bounds(layout: &Layout) -> RectF {
+    let pad = (4.0 * layout.scale).ceil();
+    RectF::new(
+        layout.top_bar.x,
+        layout.top_bar.y,
+        layout.top_bar.width,
+        layout.top_bar.height + pad,
+    )
+}
+
+pub(crate) fn hud_capsule_bounds(layout: &Layout) -> RectF {
+    let s = layout.scale;
+    shadow_bounds(layout.hud_capsule, (20.0 * s).round(), (6.0 * s).round())
+}
+
+pub(crate) fn scrub_popover_bounds(
+    layout: &Layout,
+    fraction: f64,
+    thumb_w: u32,
+    thumb_h: u32,
+    has_chapter: bool,
+) -> RectF {
+    let s = layout.scale;
+    let pop = layout.scrub_popover_rect(fraction, thumb_w, thumb_h, has_chapter);
+    shadow_bounds(pop, (16.0 * s).round(), (6.0 * s).round())
+}
+
+pub(crate) fn status_banner_band(layout: &Layout) -> RectF {
+    let s = layout.scale;
+    RectF::new(
+        0.0,
+        layout.top_bar.bottom() + (8.0 * s).round(),
+        layout.stage_rect.width,
+        (34.0 * s).round(),
+    )
+}
+
 fn blit_thumbnail_into_canvas(
     canvas: &mut Canvas<'_>,
     thumb: &ThumbnailImage,
@@ -1567,6 +1701,111 @@ mod tests {
             let hy = video_layout.hud_capsule.center_y() as usize;
             let hx = video_layout.hud_capsule.center_x() as usize;
             assert!((pixels[hy * 800 + hx] >> 24) > 150);
+        }
+    }
+
+    #[test]
+    fn paint_rects_matches_full_paint_and_preserves_outside_pixels() {
+        let fonts = Win32FontSource.load_ui_fonts();
+        let mut scene = MediaScene::new(&fonts);
+        let strings = media_strings_in(Language::EnUs);
+        let lights = Lights::default();
+        let tokens = ThemeTokens::new(true);
+        let sub_style = SubtitleStyle::default();
+        let tl = parse_srt("1\n00:00:01,000 --> 00:00:05,000\nHello Mako Media\n");
+        let sub_content = SubtitleRenderContent::Text(tl.active_cues_at(2_000_000, 0));
+        let w = 800usize;
+        let h = 500usize;
+        let sentinel = 0xDE_AD_BE_EFu32;
+
+        // Verify both audio-only (opaque gradient + drop shadow) and video+subtitle modes.
+        for has_video in [false, true] {
+            let layout = Layout::compute(LayoutInput {
+                width: w as u32,
+                height: h as u32,
+                dpi_scale: 1.0,
+                full_screen: false,
+                has_media: true,
+                has_video,
+                hud_alpha: 1.0,
+                playlist_progress: 0.0,
+                playlist_len: 0,
+                playlist_scroll_px: 0.0,
+            });
+            let view = MediaView {
+                strings,
+                tokens: &tokens,
+                lights: &lights,
+                title: "Track 01",
+                subtitle_caption: None,
+                state: &PlaybackState::Playing,
+                has_media: true,
+                has_video,
+                position_us: 30_000_000,
+                duration_us: Some(120_000_000),
+                volume: Volume::new(0.75),
+                muted: false,
+                speed: PlaybackSpeed::NORMAL,
+                full_screen: false,
+                subtitles_active: has_video,
+                repeat: RepeatMode::Off,
+                shuffle: false,
+                hud_alpha: 1.0,
+                seek_knob_scale: 0.0,
+                vol_knob_scale: 0.0,
+                playlist_progress: 0.0,
+                playlist_titles: &[],
+                playlist_current: None,
+                chapters: &[],
+                hovered: None,
+                pressed: None,
+                focused: None,
+                scrub_hover_fraction: None,
+                scrub_hover_pts_us: 0,
+                scrub_chapter_title: None,
+                scrub_thumbnail: None,
+                status_banner: None,
+                audio_artist_album: Some("Artist — Album"),
+                audio_codec_badge: Some("AAC 48 kHz"),
+                subtitle_style: &sub_style,
+                subtitle_content: if has_video {
+                    &sub_content
+                } else {
+                    &SubtitleRenderContent::Empty
+                },
+            };
+
+            let mut expected = vec![0u32; w * h];
+            scene.paint(&mut expected, w, h, &layout, &view);
+
+            let dirty_f = hud_capsule_bounds(&layout);
+            let x0 = (dirty_f.x.floor() as i32).clamp(0, w as i32);
+            let y0 = (dirty_f.y.floor() as i32).clamp(0, h as i32);
+            let x1 = (dirty_f.right().ceil() as i32).clamp(0, w as i32);
+            let y1 = (dirty_f.bottom().ceil() as i32).clamp(0, h as i32);
+            let dirty = ScreenRect::new(x0, y0, x1 - x0, y1 - y0);
+
+            let mut partial = vec![sentinel; w * h];
+            scene.paint_rects(&mut partial, w, h, &layout, &view, &[dirty]);
+
+            for y in 0..h {
+                for x in 0..w {
+                    let inside =
+                        (x as i32) >= x0 && (x as i32) < x1 && (y as i32) >= y0 && (y as i32) < y1;
+                    let idx = y * w + x;
+                    if inside {
+                        assert_eq!(
+                            partial[idx], expected[idx],
+                            "pixel mismatch inside dirty rect at ({x}, {y}) has_video={has_video}"
+                        );
+                    } else {
+                        assert_eq!(
+                            partial[idx], sentinel,
+                            "outside pixel modified at ({x}, {y}) has_video={has_video}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
