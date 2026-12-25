@@ -1670,7 +1670,9 @@ mod tests {
         backend.set_audio_producer(prod, fmt);
         backend.open(&wav_path, SeekGeneration::new(1), &DecodeLimits::default());
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // It ends with the sound. The limit is for a computer that takes seconds to load Media
+        // Foundation for the first time.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut opened = false;
         let mut eos = false;
         let mut decoded_frames = 0usize;
