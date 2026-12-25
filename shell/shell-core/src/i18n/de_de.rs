@@ -966,9 +966,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_finder_win_e: "Finder mit Win+E öffnen",
     defaults_finder_win_e_hint: "Win+E öffnet den Finder von Mako statt des Explorers",
     defaults_finder_mako_folders: "Mako-Ordner im Finder öffnen",
-    defaults_finder_mako_folders_hint: "Schreibtisch, Stapel und Spotlight öffnen Ordner im Finder statt im Explorer",
+    defaults_finder_mako_folders_hint: "Schreibtisch, Stapel, Spotlight und Mako-Dateidialoge nutzen Finder",
     defaults_finder_system: "Standard für Ordner in Windows",
-    defaults_finder_system_hint: "Andere Apps öffnen Ordner im Finder (nur dein Konto, sonst Explorer)",
+    defaults_finder_system_hint: "Andere Apps öffnen Ordner im Finder; Windows behält deren Dateidialoge",
     defaults_activity_section: "Aktivitätsanzeige",
     defaults_activity_shortcut: "Ctrl+Shift+Esc ersetzen",
     defaults_activity_shortcut_hint: "Öffnet die Aktivitätsanzeige von Mako statt des Task-Managers von Windows",
@@ -1368,6 +1368,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     picture_failed: "„{0}“ blieb unverändert: {1}",
     add_to_dock: "Zum Dock hinzufügen",
     dock_closed: "Das Dock ist nicht geöffnet.",
+    picker_open_title: "Öffnen",
+    picker_save_title: "Sichern",
+    picker_choose_folder_title: "Ordner wählen",
+    picker_save_btn: "Sichern",
+    picker_choose_btn: "Wählen",
+    picker_save_as_label: "Sichern unter:",
+    picker_all_files: "Alle Dateien",
+    picker_invalid_name: "Ungültiger Dateiname",
+    picker_empty_name: "Dateinamen eingeben",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

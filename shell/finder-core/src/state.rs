@@ -15,6 +15,7 @@ use crate::model::{
     FileEntry, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
     ViewMode,
 };
+use crate::picker::{PickerRule, PickerState};
 use crate::search::name_has;
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
@@ -691,6 +692,8 @@ pub struct FinderTab {
     pub entries: Vec<FileEntry>,
     /// Indices into `entries` matching the active quick filter (empty filter = all indices).
     pub visible_indices: Vec<usize>,
+    /// Which of them a picker lets show; every one without it.
+    pub picks: Option<PickerRule>,
     /// What the files that show are grouped by.
     pub grouping: Grouping,
     /// The groups they are in, in order; none when they are not grouped.
@@ -723,6 +726,7 @@ impl FinderTab {
             forward_scrolls: Vec::new(),
             entries: Vec::new(),
             visible_indices: Vec::new(),
+            picks: None,
             grouping: Grouping::default(),
             groups: Vec::new(),
             selection: SelectionState::default(),
@@ -994,11 +998,12 @@ impl FinderTab {
         self.visible_indices.clear();
         let query = self.search_query.text().trim();
         let filter_inline = !query.is_empty() && !matches!(self.location, FinderLocation::Search { .. });
-        if !filter_inline {
+        if !filter_inline && self.picks.is_none() {
             self.visible_indices.extend(0..self.entries.len());
         } else {
             for (idx, entry) in self.entries.iter().enumerate() {
-                if name_has(&entry.name, query) {
+                let picked = self.picks.as_ref().is_none_or(|rule| rule.shows(entry));
+                if picked && (!filter_inline || name_has(&entry.name, query)) {
                     self.visible_indices.push(idx);
                 }
             }
@@ -1100,6 +1105,8 @@ pub struct FinderModel {
     pub gallery: Option<QuickLookState>,
     pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
+    /// Present when Finder runs as a modal Open/Save/Folder picker for another Mako app.
+    pub picker: Option<PickerState>,
     pub window_focused: bool,
     pub utc_offset_secs: i32,
     /// What is in the folders that were looked into.
@@ -1150,6 +1157,7 @@ impl FinderModel {
             gallery: None,
             go_to_folder: None,
             drag: None,
+            picker: None,
             window_focused: true,
             utc_offset_secs,
             measured: HashMap::new(),
@@ -1171,6 +1179,15 @@ impl FinderModel {
         };
         self.theme = FinderTheme::from_appearance(&appearance, os_dark);
         was_dark != dark
+    }
+
+    /// Shows in every tab only what the picker lets through, or everything without one.
+    pub fn refresh_active_visible(&mut self) {
+        let rule = self.picker.as_ref().map(PickerState::rule);
+        for tab in &mut self.tabs {
+            tab.picks.clone_from(&rule);
+            tab.rebuild_visible_indices();
+        }
     }
 
     pub fn active_tab(&self) -> &FinderTab {
@@ -1206,7 +1223,9 @@ impl FinderModel {
     pub fn open_new_tab(&mut self, location: FinderLocation) -> usize {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(FinderTab::new(id, location));
+        let mut tab = FinderTab::new(id, location);
+        tab.picks = self.picker.as_ref().map(PickerState::rule);
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.active_tab
     }

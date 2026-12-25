@@ -565,6 +565,7 @@ dependencies = [
  "mako-chrome",
  "platform-linux",
  "platform-windows",
+ "serde_json",
  "shell-core",
  "shell-ipc",
  "shell-ports",

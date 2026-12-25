@@ -967,9 +967,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_finder_win_e: "Replace Win+E with Finder",
     defaults_finder_win_e_hint: "Open Mako Finder instead of File Explorer when pressing Win+E",
     defaults_finder_mako_folders: "Open Mako folders in Finder",
-    defaults_finder_mako_folders_hint: "Desktop, Stacks and Spotlight open folders in Finder instead of Explorer",
+    defaults_finder_mako_folders_hint: "Desktop, Stacks, Spotlight and Mako file dialogs use Finder",
     defaults_finder_system: "Default Windows folder handler",
-    defaults_finder_system_hint: "Other apps open folders in Finder (per-user, falls back to Explorer)",
+    defaults_finder_system_hint: "Other apps open folders in Finder; Windows keeps their Open/Save dialogs",
     defaults_activity_section: "Activity Monitor",
     defaults_activity_shortcut: "Replace Ctrl+Shift+Esc",
     defaults_activity_shortcut_hint: "Open Mako Activity Monitor instead of Windows Task Manager",
@@ -1369,6 +1369,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     picture_failed: "“{0}” was left as it is: {1}",
     add_to_dock: "Add to Dock",
     dock_closed: "The Dock is not open.",
+    picker_open_title: "Open",
+    picker_save_title: "Save",
+    picker_choose_folder_title: "Choose Folder",
+    picker_save_btn: "Save",
+    picker_choose_btn: "Choose",
+    picker_save_as_label: "Save As:",
+    picker_all_files: "All Files",
+    picker_invalid_name: "Invalid file name",
+    picker_empty_name: "Enter a file name",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

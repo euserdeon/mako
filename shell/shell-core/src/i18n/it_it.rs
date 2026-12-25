@@ -966,9 +966,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_finder_win_e: "Usa il Finder per Win+E",
     defaults_finder_win_e_hint: "Apre il Finder di Mako al posto di Esplora file quando premi Win+E",
     defaults_finder_mako_folders: "Apri le cartelle di Mako nel Finder",
-    defaults_finder_mako_folders_hint: "Scrivania, pile e Spotlight aprono le cartelle nel Finder anziché in Esplora file",
+    defaults_finder_mako_folders_hint: "Scrivania, pile, Spotlight e finestre file di Mako usano il Finder",
     defaults_finder_system: "Usa il Finder per le cartelle di Windows",
-    defaults_finder_system_hint: "Le altre app aprono le cartelle nel Finder (solo per il tuo utente)",
+    defaults_finder_system_hint: "Altre app aprono cartelle nel Finder; Windows gestisce Apri/Salva",
     defaults_activity_section: "Monitoraggio Attività",
     defaults_activity_shortcut: "Sostituisci Ctrl+Maiusc+Esc",
     defaults_activity_shortcut_hint: "Apre Monitoraggio Attività di Mako al posto di Gestione attività di Windows",
@@ -1368,6 +1368,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     picture_failed: "“{0}” è rimasto com’era: {1}",
     add_to_dock: "Aggiungi al Dock",
     dock_closed: "Il Dock non è aperto.",
+    picker_open_title: "Apri",
+    picker_save_title: "Salva",
+    picker_choose_folder_title: "Scegli cartella",
+    picker_save_btn: "Salva",
+    picker_choose_btn: "Scegli",
+    picker_save_as_label: "Salva col nome:",
+    picker_all_files: "Tutti i file",
+    picker_invalid_name: "Nome file non valido",
+    picker_empty_name: "Inserisci un nome file",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

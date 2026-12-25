@@ -973,9 +973,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_finder_win_e: "Ouvrir le Finder avec Win+E",
     defaults_finder_win_e_hint: "Win+E ouvre le Finder de Mako au lieu de l’Explorateur de fichiers",
     defaults_finder_mako_folders: "Ouvrir les dossiers de Mako dans le Finder",
-    defaults_finder_mako_folders_hint: "Le bureau, les piles et Spotlight ouvrent les dossiers dans le Finder",
+    defaults_finder_mako_folders_hint: "Bureau, piles, Spotlight et dialogues de Mako utilisent le Finder",
     defaults_finder_system: "Ouvrir tous les dossiers dans le Finder",
-    defaults_finder_system_hint: "Pour les autres apps aussi (par utilisateur, avec retour à l’Explorateur si besoin)",
+    defaults_finder_system_hint: "Les autres apps ouvrent les dossiers dans Finder ; Windows garde leurs dialogues",
     defaults_activity_section: "Moniteur d’activité",
     defaults_activity_shortcut: "Remplacer Ctrl+Maj+Échap",
     defaults_activity_shortcut_hint: "Ouvre Moniteur d’activité au lieu du Gestionnaire des tâches de Windows",
@@ -1375,6 +1375,15 @@ pub const FINDER: FinderStrings = FinderStrings {
     picture_failed: "« {0} » est resté tel quel : {1}",
     add_to_dock: "Ajouter au Dock",
     dock_closed: "Le Dock n’est pas ouvert.",
+    picker_open_title: "Ouvrir",
+    picker_save_title: "Enregistrer",
+    picker_choose_folder_title: "Choisir un dossier",
+    picker_save_btn: "Enregistrer",
+    picker_choose_btn: "Choisir",
+    picker_save_as_label: "Enregistrer sous :",
+    picker_all_files: "Tous les fichiers",
+    picker_invalid_name: "Nom de fichier invalide",
+    picker_empty_name: "Saisissez un nom de fichier",
 };
 
 /// The desktop: its menus, its stacks and what goes wrong there.

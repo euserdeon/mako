@@ -282,8 +282,8 @@ pub use finder_ipc::{
 pub use finder_shell_window::FinderShellWindow;
 #[cfg(windows)]
 pub use finder_window::{
-    FinderBarMenu, FinderMenuSpec, FinderQuestion, FinderWakeHandle, FinderWindow, FinderWindowCtx,
-    FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
+    FinderBarMenu, FinderMenuFrom, FinderMenuSpec, FinderQuestion, FinderWakeHandle, FinderWindow,
+    FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
 };
 #[cfg(windows)]
 pub use glass_menu::{

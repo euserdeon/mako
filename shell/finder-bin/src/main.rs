@@ -31,7 +31,8 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, SearchTerms, TagStore, UndoAction,
+        FinderThemeMode, LocalDateTime, PickerMode, PickerRequest, PickerResult, PickerState,
+        QuickLookContent, SearchTerms, TagStore, UndoAction,
         TRASH_NAME, compute_duplicate_name, expand_folder_input, is_in_the_trash,
         unix_secs_to_local_datetime,
     };
@@ -47,7 +48,8 @@ mod windows_finder {
     use platform_windows::transfer::{self, Outcome, Transfer};
     use platform_windows::{Answer, disks, file_info, quick_actions, shell_files, trash};
     use platform_windows::{
-        FinderBarMenu, FinderIpcServer, FinderMenuSpec, FinderQuestion, FinderShellWindow, FinderWakeHandle,
+        FinderBarMenu, FinderIpcServer, FinderMenuFrom, FinderMenuSpec, FinderQuestion, FinderShellWindow,
+        FinderWakeHandle,
         FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
         allow_foreground_handoff, chosen_dock_config,
@@ -90,6 +92,9 @@ mod windows_finder {
         new_window: bool,
         perf_trace: bool,
         perf_trace_file: Option<PathBuf>,
+        /// What another program of Mako's asks to have picked, and where the answer goes.
+        picker_request: Option<PathBuf>,
+        picker_result: Option<PathBuf>,
     }
 
     fn is_virtual_shell_target(raw: &str) -> bool {
@@ -178,6 +183,8 @@ mod windows_finder {
                             out.smoke_test_ms = Some(ms.clamp(50, 30_000));
                         }
                     }
+                    "--picker-request" => out.picker_request = it.next().map(PathBuf::from),
+                    "--picker-result" => out.picker_result = it.next().map(PathBuf::from),
                     "--select" => {
                         if let Some(next) = it.next() {
                             fallback_args.push(format!("/select,{next}"));
@@ -280,7 +287,22 @@ mod windows_finder {
             .resolve(system_ui_language())
     }
 
+    fn read_picker_request(path: &Path) -> anyhow::Result<PickerRequest> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read picker request {}", path.display()))?;
+        serde_json::from_str(&raw).with_context(|| format!("failed to parse picker request {}", path.display()))
+    }
+
     fn window_title(model: &FinderModel) -> String {
+        if let Some(ref picker) = model.picker {
+            let t = finder_strings();
+            let prefix = picker.title.as_deref().unwrap_or(match picker.mode {
+                PickerMode::OpenFile => t.picker_open_title,
+                PickerMode::SaveFile => t.picker_save_title,
+                PickerMode::PickFolder => t.picker_choose_folder_title,
+            });
+            return format!("{prefix} — {}", model.active_tab().title());
+        }
         fill(finder_strings().window_title, &[&model.active_tab().title()])
     }
 
@@ -1598,9 +1620,25 @@ mod windows_finder {
         animating: bool,
         system_reduce_motion: bool,
         wallpaper: WallpaperProbe,
+        /// Where the answer of a picker goes, until it is there.
+        picker_result: Option<PathBuf>,
+    }
+
+    impl Drop for FinderApp {
+        fn drop(&mut self) {
+            self.write_picker_result(None);
+        }
     }
 
     impl FinderApp {
+        /// Tells who asked what was picked, once: nothing, when it was given up.
+        fn write_picker_result(&mut self, chosen: Option<PathBuf>) {
+            let Some(dest) = self.picker_result.take() else { return };
+            if let Ok(json) = serde_json::to_string(&PickerResult { chosen }) {
+                let _ = std::fs::write(dest, json);
+            }
+        }
+
         fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
             let frame = window.window_rect();
             let sb_w = (self.controller.layout.sidebar_rect.right().round() as i32)
@@ -1634,6 +1672,10 @@ mod windows_finder {
             self.controller.mark_dirty(DirtyRegion::FULL);
         }
         fn save_config(&mut self, window: &MakoAppWindow) {
+            // Its size and its view are its own, and not the Finder's.
+            if self.controller.model.picker.is_some() {
+                return;
+            }
             if !window.is_maximized() && !self.is_alone {
                 self.controller.model.config.window_rect = Some(window.window_rect());
             }
@@ -2499,6 +2541,14 @@ mod windows_finder {
                         self.save_as_it_goes(window);
                         window.request_close();
                     }
+                    FinderEffect::PickerConfirm(path) => {
+                        self.write_picker_result(Some(path));
+                        window.request_close();
+                    }
+                    FinderEffect::PickerCancel => {
+                        self.write_picker_result(None);
+                        window.request_close();
+                    }
                     FinderEffect::SaveConfig => {
                         self.save_config(window);
                     }
@@ -2526,20 +2576,22 @@ mod windows_finder {
                 | ContextMenuKind::ToolbarMore
                 | ContextMenuKind::SidebarTrash
                 | ContextMenuKind::SearchFilter
+                | ContextMenuKind::PickerFilters
                 | ContextMenuKind::SavedSearch { .. } => Vec::new(),
             };
             let is_file = matches!(&kind, ContextMenuKind::Item { is_single_dir: false, .. });
             let facts = self.facts_for(&paths, is_file);
             let (entries, commands) = self.controller.context_menu(&kind, &paths, &facts);
-            let below = matches!(
-                &kind,
+            let from = match &kind {
                 ContextMenuKind::ToolbarTags { .. }
-                    | ContextMenuKind::ToolbarMore
-                    | ContextMenuKind::SearchFilter
-            );
+                | ContextMenuKind::ToolbarMore
+                | ContextMenuKind::SearchFilter => FinderMenuFrom::Toolbar,
+                ContextMenuKind::PickerFilters => FinderMenuFrom::Foot,
+                _ => FinderMenuFrom::Pointer,
+            };
             let glass_appearance = self.menu_appearance();
             let glass_dark_mode = self.glass_dark_mode;
-            let spec = FinderMenuSpec { entries, below, glass_dark_mode, glass_appearance };
+            let spec = FinderMenuSpec { entries, from, glass_dark_mode, glass_appearance };
             if window.queue_context_menu(wx, wy, spec) {
                 self.pending_menu = Some(PendingMenu { commands, paths, facts });
             }
@@ -3662,10 +3714,17 @@ mod windows_finder {
             return Ok(());
         }
 
+        let picker_request = cli.picker_request.as_deref().map(read_picker_request).transpose()?;
+        let is_picker = picker_request.is_some();
+
         let fallback_home = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let (target_dir, initial_reveal) = match cli.target {
+        let target = match &picker_request {
+            Some(request) => request.initial_dir.clone().filter(|dir| dir.is_dir()).map(LaunchTarget::OpenDir),
+            None => cli.target,
+        };
+        let (target_dir, initial_reveal) = match target {
             Some(LaunchTarget::Reveal(path)) => {
                 let parent = path
                     .parent()
@@ -3691,8 +3750,9 @@ mod windows_finder {
         // A test's window is an instance of its own, which hears nobody: it never drives the Finder
         // the user has open, and is never driven by "Show in folder".
         let is_test = cli.smoke_test_ms.is_some();
-        // So is one more window: "Show in folder" and Win+E stay with the first one.
-        let is_alone = is_test || cli.new_window;
+        // So is one more window: "Show in folder" and Win+E stay with the first one. And so is one
+        // where a file is picked for another program.
+        let is_alone = is_test || cli.new_window || is_picker;
         let instance = if is_alone {
             let kind = if is_test { "Test" } else { "Window" };
             format!("Local\\MakoFinder_{kind}_{}", std::process::id())
@@ -3761,9 +3821,9 @@ mod windows_finder {
         let initial_location = FinderLocation::of_path(start_dir.clone());
 
         let monitor = primary_monitor_metrics();
-        let default_w = 1140;
-        let default_h = 700;
-        let mut win_rect = config.window_rect.filter(|r| r.width >= 680 && r.height >= 420).unwrap_or_else(|| {
+        let (default_w, default_h) = if is_picker { (940, 620) } else { (1140, 700) };
+        let last_rect = config.window_rect.filter(|r| !is_picker && r.width >= 680 && r.height >= 420);
+        let mut win_rect = last_rect.unwrap_or_else(|| {
             ScreenRect::new(
                 monitor.work_area.x + (monitor.work_area.width - default_w) / 2,
                 monitor.work_area.y + (monitor.work_area.height - default_h) / 2,
@@ -3784,6 +3844,10 @@ mod windows_finder {
             initial_location.clone(),
             local_utc_offset_secs(),
         );
+        if let Some(request) = picker_request {
+            model.picker = Some(PickerState::from_request(request));
+            model.refresh_active_visible();
+        }
         let mut glass = GlassProfile::default();
         if let Some((appearance, os_dark)) = load_global_dock_glass(&base_dir) {
             model.apply_appearance(appearance, os_dark);
@@ -3907,6 +3971,7 @@ mod windows_finder {
             animating: false,
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
+            picker_result: cli.picker_result,
         };
         {
             let wake_handle = coalesced_wake;
@@ -3957,6 +4022,15 @@ mod windows_finder {
                     r"C:\Users\Daniel\My Docs\notes.txt"
                 )))
             );
+
+            let picker = CliArgs::parse_from([
+                "--picker-request",
+                r"C:\Temp\req.json",
+                "--picker-result",
+                r"C:\Temp\res.json",
+            ]);
+            assert_eq!(picker.picker_request, Some(PathBuf::from(r"C:\Temp\req.json")));
+            assert_eq!(picker.picker_result, Some(PathBuf::from(r"C:\Temp\res.json")));
 
             let long_select = CliArgs::parse_from(["--select", r"C:\temp\archive.zip"]);
             assert_eq!(

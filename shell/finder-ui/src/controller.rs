@@ -11,8 +11,9 @@ use std::time::Instant;
 use finder_core::{
     PictureFormat,
     BatchRenameField, BatchRenameState, DragState, DriveConnectionState, DropTarget, FileEntry,
-    FinderLocation, FinderModel, GoToFolderState, QuickLookContent, QuickLookState, RenameState,
-    SavedSearch, SearchFilter, TagColor, UndoAction, ViewMode, is_in_the_trash, path_breadcrumbs,
+    FinderLocation, FinderModel, GoToFolderState, PickerMode, QuickLookContent, QuickLookState,
+    RenameState, SavedSearch, SearchFilter, TagColor, UndoAction, ViewMode, is_in_the_trash,
+    path_breadcrumbs,
 };
 use shell_ports::{DiskKind, DiskState};
 use mako_chrome::{
@@ -198,6 +199,8 @@ pub enum ContextMenuKind {
     SidebarTrash,
     /// What the files of a search are.
     SearchFilter,
+    /// The kinds of file a picker lets one choose from.
+    PickerFilters,
 }
 
 /// Asynchronous OS/worker effects emitted by `FinderController`.
@@ -322,6 +325,10 @@ pub enum FinderEffect {
     MinimizeWindow,
     ToggleMaximizeWindow,
     CloseWindow,
+    /// User confirmed a file or folder path in modal Picker mode.
+    PickerConfirm(PathBuf),
+    /// User cancelled modal Picker mode.
+    PickerCancel,
     SaveConfig,
     SaveTags,
 }
@@ -461,6 +468,10 @@ fn is_release_activated(hit: FinderHitTarget) -> bool {
             | FinderHitTarget::TabClose(_)
             | FinderHitTarget::StripButton(_)
             | FinderHitTarget::NewTabButton
+            | FinderHitTarget::PickerNewFolder
+            | FinderHitTarget::PickerFilter
+            | FinderHitTarget::PickerCancel
+            | FinderHitTarget::PickerConfirm
             | FinderHitTarget::ListColumnHeader(_)
             | FinderHitTarget::StatusActionButton
     )
@@ -1646,7 +1657,8 @@ impl FinderController {
             FinderHitTarget::ToolbarSearch
             | FinderHitTarget::GoToFolderInput
             | FinderHitTarget::BatchRenamePrimaryInput
-            | FinderHitTarget::BatchRenameSecondaryInput => CursorShape::Text,
+            | FinderHitTarget::BatchRenameSecondaryInput
+            | FinderHitTarget::PickerNameInput => CursorShape::Text,
             _ => CursorShape::Arrow,
         };
 
@@ -1740,6 +1752,24 @@ impl FinderController {
             self.model.active_tab_mut().search_active = false;
             self.recompute_layout();
             self.mark_dirty(DirtyRegion::TOOLBAR);
+        }
+
+        // Manage Save filename field focus in modal Picker mode
+        if let Some(ref mut picker) = self.model.picker {
+            if hit == FinderHitTarget::PickerNameInput && button == MouseButton::Left {
+                picker.name_focused = true;
+                picker.validation_error = None;
+                self.mark_dirty(DirtyRegion::STATUS);
+                return;
+            }
+            if !matches!(
+                hit,
+                FinderHitTarget::PickerNameInput | FinderHitTarget::PickerConfirm
+            ) && picker.name_focused
+            {
+                picker.name_focused = false;
+                self.mark_dirty(DirtyRegion::STATUS);
+            }
         }
 
         if button == MouseButton::Right {
@@ -1871,31 +1901,38 @@ impl FinderController {
                         self.model.active_tab_mut().selection.select_only(vis_idx);
                     }
                     // Arm Drag & Drop payload (activates once pointer moves >= 5px)
-                    let paths = self.selected_paths_for_active_view();
-                    if !paths.is_empty() {
-                        let label = self
-                            .model
-                            .active_tab()
-                            .visible_entry(vis_idx)
-                            .map(|e| e.name.clone())
-                            .unwrap_or_default();
-                        let source_dir = self
-                            .model
-                            .active_tab()
-                            .location
-                            .as_dir_path()
-                            .map(PathBuf::from);
-                        self.model.drag = Some(DragState {
-                            origin: (x, y),
-                            cursor: (x, y),
-                            active: false,
-                            paths,
-                            source_dir,
-                            label,
-                            copy_mode: mods.ctrl,
-                            drop_target: None,
-                            from_outside: false,
-                        });
+                    if self.model.picker.is_some() {
+                        let sel = self.model.active_tab().visible_entry(vis_idx).cloned();
+                        if let Some(ref mut picker) = self.model.picker {
+                            picker.sync_selection_to_name(sel.as_ref());
+                        }
+                    } else {
+                        let paths = self.selected_paths_for_active_view();
+                        if !paths.is_empty() {
+                            let label = self
+                                .model
+                                .active_tab()
+                                .visible_entry(vis_idx)
+                                .map(|e| e.name.clone())
+                                .unwrap_or_default();
+                            let source_dir = self
+                                .model
+                                .active_tab()
+                                .location
+                                .as_dir_path()
+                                .map(PathBuf::from);
+                            self.model.drag = Some(DragState {
+                                origin: (x, y),
+                                cursor: (x, y),
+                                active: false,
+                                paths,
+                                source_dir,
+                                label,
+                                copy_mode: mods.ctrl,
+                                drop_target: None,
+                                from_outside: false,
+                            });
+                        }
                     }
                     self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
                 }
@@ -2031,7 +2068,11 @@ impl FinderController {
             }
             FinderHitTarget::QuickLookOpen => {
                 if let Some(ql) = self.model.quick_look.take() {
-                    effects.push(FinderEffect::OpenPath(ql.entry.path));
+                    if self.model.picker.is_some() {
+                        self.activate_entry(&ql.entry, effects);
+                    } else {
+                        effects.push(FinderEffect::OpenPath(ql.entry.path));
+                    }
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::FULL);
                 }
@@ -2180,6 +2221,32 @@ impl FinderController {
             }
             FinderHitTarget::StatusActionButton => {
                 self.activate_status_action(effects);
+            }
+            FinderHitTarget::PickerCancel => {
+                effects.push(FinderEffect::PickerCancel);
+            }
+            FinderHitTarget::PickerConfirm => {
+                self.confirm_picker(effects);
+            }
+            FinderHitTarget::PickerNewFolder => {
+                if let Some(dir) = self
+                    .model
+                    .active_tab()
+                    .location
+                    .as_dir_path()
+                    .map(PathBuf::from)
+                {
+                    effects.push(FinderEffect::CreateFolder { parent: dir });
+                }
+            }
+            FinderHitTarget::PickerFilter => {
+                if let Some(btn) = self.layout.picker_footer.and_then(|footer| footer.filter_btn) {
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::PickerFilters,
+                        window_x: btn.x,
+                        window_y: btn.y,
+                    });
+                }
             }
             _ => {}
         }
@@ -2350,6 +2417,8 @@ impl FinderController {
                 {
                     if entry.is_dir {
                         self.navigate_to(FinderLocation::Directory(entry.path), effects);
+                    } else if self.model.picker.is_some() {
+                        self.activate_entry(&entry, effects);
                     } else {
                         effects.push(FinderEffect::OpenPath(entry.path));
                     }
@@ -2795,6 +2864,68 @@ impl FinderController {
             return;
         }
 
+        // 3b. Modal Picker Save filename field owns typing & Enter/Escape/Tab when focused.
+        if self
+            .model
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.mode == PickerMode::SaveFile && p.name_focused)
+        {
+            match key {
+                KeyCode::Escape => {
+                    effects.push(FinderEffect::PickerCancel);
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.confirm_picker(effects);
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(ref mut p) = self.model.picker {
+                        p.name_focused = false;
+                    }
+                    self.mark_dirty(DirtyRegion::STATUS);
+                    return;
+                }
+                _ => {
+                    let mut copied = None;
+                    let mut paste = false;
+                    let mut handled = false;
+                    if let Some(ref mut p) = self.model.picker {
+                        match route_field_key(&mut p.name_field, key, mods) {
+                            FieldKeyOutcome::Copy(text) => {
+                                copied = Some(text);
+                                handled = true;
+                            }
+                            FieldKeyOutcome::Paste => {
+                                paste = true;
+                                handled = true;
+                            }
+                            FieldKeyOutcome::Edited => {
+                                p.validation_error = None;
+                                handled = true;
+                            }
+                            FieldKeyOutcome::Kept | FieldKeyOutcome::Moved => {
+                                handled = true;
+                            }
+                            FieldKeyOutcome::Ignored => {}
+                        }
+                    }
+                    if let Some(text) = copied {
+                        effects.push(FinderEffect::SetClipboardText(text));
+                    }
+                    if paste {
+                        effects.push(FinderEffect::PasteClipboardText);
+                    }
+                    if handled {
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::STATUS);
+                        return;
+                    }
+                }
+            }
+        }
+
         // 4. Global Finder shortcuts
         match key {
             KeyCode::BrowserBack => {
@@ -2982,6 +3113,16 @@ impl FinderController {
         // 4b. Tab order & keyboard focus across Toolbar and Sidebar (when no modal/search is active)
         if !mods.ctrl && !mods.alt {
             if key == KeyCode::Tab {
+                if !mods.shift
+                    && self.focus == FinderFocus::Content
+                    && let Some(ref mut p) = self.model.picker
+                    && p.mode == PickerMode::SaveFile
+                    && !p.name_focused
+                {
+                    p.name_focused = true;
+                    self.mark_dirty(DirtyRegion::STATUS);
+                    return;
+                }
                 self.step_focus(mods.shift);
                 return;
             }
@@ -3058,6 +3199,10 @@ impl FinderController {
         }
 
         // 5. Unmodified keys
+        if self.model.picker.is_some() && key == KeyCode::Escape {
+            effects.push(FinderEffect::PickerCancel);
+            return;
+        }
         match key {
             KeyCode::Space => {
                 // Authentic macOS Finder behavior: if the user is mid-typeahead ("my file"),
@@ -3118,6 +3263,8 @@ impl FinderController {
                     .cloned()
                 {
                     self.activate_entry(&entry, effects);
+                } else if self.model.picker.is_some() {
+                    self.confirm_picker(effects);
                 }
             }
             KeyCode::Up => {
@@ -3367,6 +3514,16 @@ impl FinderController {
             }
             return;
         }
+        if let Some(ref mut picker) = self.model.picker
+            && picker.mode == PickerMode::SaveFile
+            && picker.name_focused
+        {
+            picker.name_field.char(ch);
+            picker.validation_error = None;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::STATUS);
+            return;
+        }
         if self.model.active_tab().search_active {
             let tab = self.model.active_tab_mut();
             tab.search_query.char(ch);
@@ -3407,6 +3564,16 @@ impl FinderController {
         if let Some(rename) = self.model.rename.as_mut() {
             rename.insert_str(&single_line);
             self.mark_dirty(DirtyRegion::CONTENT);
+            return false;
+        }
+        if let Some(ref mut picker) = self.model.picker
+            && picker.mode == PickerMode::SaveFile
+            && picker.name_focused
+        {
+            picker.name_field.insert(&single_line);
+            picker.validation_error = None;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::STATUS);
             return false;
         }
         if self.model.active_tab().search_active {
@@ -4093,6 +4260,53 @@ impl FinderController {
         }
     }
 
+    /// Switches the active extension filter in modal Picker mode and refreshes visible items.
+    pub fn set_picker_filter(&mut self, idx: usize) {
+        let changed = self
+            .model
+            .picker
+            .as_mut()
+            .is_some_and(|p| p.set_active_filter(idx));
+        if changed {
+            self.model.refresh_active_visible();
+            self.content_scroll.jump_to(0.0);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+        }
+    }
+
+    /// Attempts to confirm the active modal Picker, emitting `PickerConfirm(path)` on success or
+    /// setting `validation_error` when the Save filename is invalid.
+    pub fn confirm_picker(&mut self, effects: &mut Vec<FinderEffect>) {
+        let loc = self.model.active_tab().location.clone();
+        let selected = self
+            .model
+            .active_tab()
+            .active_entry_for_view(self.model.config.view_mode)
+            .cloned();
+        let outcome = self
+            .model
+            .picker
+            .as_ref()
+            .map(|p| p.resolve_confirm(&loc, selected.as_ref()));
+        match outcome {
+            Some(Ok(path)) => {
+                if let Some(ref mut p) = self.model.picker {
+                    p.validation_error = None;
+                }
+                effects.push(FinderEffect::PickerConfirm(path));
+            }
+            Some(Err(err)) => {
+                if let Some(ref mut p) = self.model.picker {
+                    p.validation_error = Some(err);
+                }
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::STATUS);
+            }
+            None => {}
+        }
+    }
+
     fn activate_entry(&mut self, entry: &FileEntry, effects: &mut Vec<FinderEffect>) {
         // What is in the Recycle Bin is only looked at: a program would keep writing to it there.
         if is_in_the_trash(&entry.path) {
@@ -4101,6 +4315,19 @@ impl FinderController {
         }
         if entry.is_dir {
             self.navigate_to(FinderLocation::Directory(entry.path.clone()), effects);
+        } else if let Some(ref mut picker) = self.model.picker {
+            match picker.mode {
+                PickerMode::OpenFile => {
+                    if picker.entry_is_visible(entry) {
+                        effects.push(FinderEffect::PickerConfirm(entry.path.clone()));
+                    }
+                }
+                PickerMode::SaveFile => {
+                    picker.sync_selection_to_name(Some(entry));
+                    self.confirm_picker(effects);
+                }
+                PickerMode::PickFolder => {}
+            }
         } else {
             effects.push(FinderEffect::OpenPath(entry.path.clone()));
         }
@@ -4550,6 +4777,12 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         FinderHitTarget::PathBarSegment(_) | FinderHitTarget::PathBarBackground => {
             DirtyRegion::PATH_BAR
         }
+        FinderHitTarget::PickerNameInput
+        | FinderHitTarget::PickerNewFolder
+        | FinderHitTarget::PickerFilter
+        | FinderHitTarget::PickerCancel
+        | FinderHitTarget::PickerConfirm
+        | FinderHitTarget::PickerFooterBg => DirtyRegion::STATUS,
         _ => DirtyRegion::CONTENT,
     }
 }
@@ -6427,5 +6660,261 @@ mod tests {
             mods: Modifiers::default(),
         });
         assert_eq!(ctrl.model.active_tab().selection.primary_index(), Some(1));
+    }
+
+    #[test]
+    fn picker_open_and_folder_modes_handle_filter_double_click_cancel_and_idle() {
+        use finder_core::{PickerFilter, PickerMode, PickerRequest, PickerState};
+
+        let mut ctrl = sample_controller();
+        // Add a PNG file alongside Documents (dir) and readme.md
+        ctrl.model.active_tab_mut().entries.push(FileEntry::from_raw(
+            FsEntryRaw {
+                name: "cover.png".to_string(),
+                path: PathBuf::from(r"C:\Users\Deon\cover.png"),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 2048,
+                modified_unix_secs: 1_700_000_200,
+                created_unix_secs: 1_700_000_200,
+                extension: "png".to_string(),
+            },
+            Vec::new(),
+        ));
+        ctrl.model.picker = Some(PickerState::from_request(PickerRequest {
+            mode: PickerMode::OpenFile,
+            title: Some("Choose Markdown".to_string()),
+            filters: vec![
+                PickerFilter::new("Markdown", "*.md"),
+                PickerFilter::new("All Files", "*.*"),
+            ],
+            ..Default::default()
+        }));
+        ctrl.model.refresh_active_visible();
+        ctrl.recompute_layout();
+
+        // Filter 0 ("*.md") keeps Documents (dir) and readme.md, hiding cover.png.
+        assert_eq!(ctrl.model.active_tab().visible_len(), 2);
+        assert!(!ctrl.is_animating(), "modal picker must stay 0% GPU idle at rest");
+
+        // Footer controls are laid out and hit-testable.
+        let footer = ctrl.layout.picker_footer.expect("picker footer present");
+        let filter_rect = footer.filter_btn.expect("filter button present");
+        assert_eq!(
+            hit_test(&ctrl.layout, filter_rect.center_x(), filter_rect.center_y()),
+            FinderHitTarget::PickerFilter
+        );
+        assert_eq!(
+            hit_test(
+                &ctrl.layout,
+                footer.cancel_btn.center_x(),
+                footer.cancel_btn.center_y()
+            ),
+            FinderHitTarget::PickerCancel
+        );
+        assert_eq!(
+            hit_test(
+                &ctrl.layout,
+                footer.confirm_btn.center_x(),
+                footer.confirm_btn.center_y()
+            ),
+            FinderHitTarget::PickerConfirm
+        );
+
+        // Press-and-release elsewhere cancels click on filter button; release on target opens glass menu.
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: filter_rect.center_x(),
+            y: filter_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let cancelled = ctrl.handle_input(UiInput::PointerUp {
+            x: 10.0,
+            y: 10.0,
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(cancelled.is_empty());
+
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: filter_rect.center_x(),
+            y: filter_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let menu_eff = ctrl.handle_input(UiInput::PointerUp {
+            x: filter_rect.center_x(),
+            y: filter_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(menu_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::ShowContextMenu {
+                kind: ContextMenuKind::PickerFilters,
+                ..
+            }
+        )));
+
+        // Switching to All Files reveals cover.png too.
+        ctrl.set_picker_filter(1);
+        assert_eq!(ctrl.model.active_tab().visible_len(), 3);
+
+        // Double-clicking a file confirms PickerConfirm (never OpenPath).
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+        let expected_path = ctrl.model.active_tab().visible_entry(1).unwrap().path.clone();
+        let dbl = ctrl.handle_input(UiInput::DoubleClick {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            mods: Modifiers::default(),
+        });
+        assert!(dbl.contains(&FinderEffect::PickerConfirm(expected_path)));
+        assert!(!dbl.iter().any(|e| matches!(e, FinderEffect::OpenPath(_))));
+
+        // Double-clicking a folder navigates into it rather than confirming.
+        let row0 = ctrl.layout.list_rows[0].pill_rect;
+        let nav = ctrl.handle_input(UiInput::DoubleClick {
+            x: row0.center_x(),
+            y: row0.center_y(),
+            mods: Modifiers::default(),
+        });
+        assert!(nav.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+        assert!(!nav.iter().any(|e| matches!(e, FinderEffect::PickerConfirm(_))));
+
+        // Escape emits PickerCancel.
+        let esc = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Escape,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(esc, vec![FinderEffect::PickerCancel]);
+
+        // PickFolder mode hides files and confirms current directory when nothing is selected.
+        let mut folder_ctrl = sample_controller();
+        folder_ctrl.model.picker = Some(PickerState::from_request(PickerRequest {
+            mode: PickerMode::PickFolder,
+            ..Default::default()
+        }));
+        folder_ctrl.model.refresh_active_visible();
+        folder_ctrl.recompute_layout();
+        assert_eq!(folder_ctrl.model.active_tab().visible_len(), 1);
+        let mut confirm = Vec::new();
+        folder_ctrl.confirm_picker(&mut confirm);
+        assert_eq!(
+            confirm,
+            vec![FinderEffect::PickerConfirm(PathBuf::from(r"C:\Users\Deon"))]
+        );
+    }
+
+    #[test]
+    fn picker_save_mode_edits_name_validates_switches_filter_and_confirms() {
+        use finder_core::{PickerError, PickerFilter, PickerMode, PickerRequest, PickerState};
+
+        let mut ctrl = sample_controller();
+        ctrl.model.picker = Some(PickerState::from_request(PickerRequest {
+            mode: PickerMode::SaveFile,
+            title: Some("Export Note".to_string()),
+            filters: vec![
+                PickerFilter::new("Markdown", "*.md"),
+                PickerFilter::new("Plain Text", "*.txt"),
+            ],
+            default_ext: Some("md".to_string()),
+            default_name: Some("untitled.md".to_string()),
+            initial_dir: None,
+        }));
+        ctrl.model.refresh_active_visible();
+        ctrl.recompute_layout();
+
+        let picker = ctrl.model.picker.as_ref().unwrap();
+        assert!(picker.name_focused, "Save dialog focuses filename input initially");
+        assert_eq!(picker.name_field.text(), "untitled.md");
+
+        // Typing replaces pre-selected stem ("untitled") while preserving ".md".
+        for ch in ['r', 'e', 'p', 'o', 'r', 't'] {
+            let _ = ctrl.handle_input(UiInput::CharInput(ch));
+        }
+        assert_eq!(
+            ctrl.model.picker.as_ref().unwrap().name_field.text(),
+            "report.md"
+        );
+
+        // Tab toggles focus out of the Save filename field and back into it.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Tab,
+            mods: Modifiers::default(),
+        });
+        assert!(!ctrl.model.picker.as_ref().unwrap().name_focused);
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Tab,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.picker.as_ref().unwrap().name_focused);
+
+        // Invalid Windows filename sets validation_error and blocks confirmation.
+        let _ = ctrl.handle_input(UiInput::CharInput(':'));
+        let bad = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+        assert!(bad.is_empty());
+        assert_eq!(
+            ctrl.model.picker.as_ref().unwrap().validation_error,
+            Some(PickerError::InvalidFileName)
+        );
+
+        // Backspace removes ':' and clears validation_error; switching filter updates extension to .txt
+        // and filters visible files (hiding readme.md until Markdown filter is selected again).
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Backspace,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.picker.as_ref().unwrap().validation_error, None);
+        ctrl.set_picker_filter(1);
+        assert_eq!(
+            ctrl.model.picker.as_ref().unwrap().name_field.text(),
+            "report.txt"
+        );
+        assert_eq!(ctrl.model.active_tab().visible_len(), 1);
+
+        // Switching back to Markdown (*.md) restores readme.md; clicking it syncs its name into Save input.
+        ctrl.set_picker_filter(0);
+        assert_eq!(
+            ctrl.model.picker.as_ref().unwrap().name_field.text(),
+            "report.md"
+        );
+        assert_eq!(ctrl.model.active_tab().visible_len(), 2);
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(
+            ctrl.model.picker.as_ref().unwrap().name_field.text(),
+            "readme.md"
+        );
+
+        // Confirming via Confirm button emits PickerConfirm with directory + filename.
+        let confirm_rect = ctrl.layout.picker_footer.expect("footer").confirm_btn;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: confirm_rect.center_x(),
+            y: confirm_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let ok = ctrl.handle_input(UiInput::PointerUp {
+            x: confirm_rect.center_x(),
+            y: confirm_rect.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(
+            ok,
+            vec![FinderEffect::PickerConfirm(
+                PathBuf::from(r"C:\Users\Deon").join("readme.md")
+            )]
+        );
     }
 }

@@ -16,8 +16,8 @@ pub use layout::{
     StripButton, StripDeed, StripLayout,
     BatchRenameLayout, ColumnHeaderLayout, FinderLayout, GoToFolderLayout, IconCellLayout,
     ListRowLayout, MillerColumnLayout, MillerInspectorLayout, PathBarSegmentLayout,
-    PreviewInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout,
-    TabItemLayout, ToolbarLayout, TrafficLightsLayout, visible_index_range,
+    PickerFooterLayout, PreviewInspectorLayout, QuickLookLayout, SidebarItemLayout,
+    SidebarSectionLayout, TabItemLayout, ToolbarLayout, TrafficLightsLayout, visible_index_range,
 };
 pub use mako_chrome::{ChromeHitTarget, ChromeLayout, WindowChromeState};
 pub use scroll::SmoothScroller;

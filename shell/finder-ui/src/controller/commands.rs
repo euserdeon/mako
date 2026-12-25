@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use finder_core::{FinderLocation, FinderModel, GroupBy, PictureFormat, SearchFilter, SearchKind, SortColumn, TagColor, ViewMode, is_in_the_trash};
+use finder_core::{FinderLocation, FinderModel, GroupBy, PickerFilter, PictureFormat, SearchFilter, SearchKind, SortColumn, TagColor, ViewMode, is_in_the_trash};
 use shell_core::i18n::{
     active_language, app_menu_strings, desktop_strings, fill, finder_strings, ui_strings,
 };
@@ -63,6 +63,8 @@ pub enum FinderCommand {
     SearchKind(Option<SearchKind>),
     SearchDays(Option<u16>),
     SearchOver(Option<u16>),
+    /// One of the kinds of file that a picker lets one choose from.
+    PickerFilter(u8),
     ToggleTag(u8),
     OpenInTerminal,
     RevealInExplorer,
@@ -554,6 +556,13 @@ impl FinderController {
                 own = megabytes.map(SearchFilter::size_label);
                 (t.any_kind, Icon::None, None)
             }
+            C::PickerFilter(at) => {
+                let at = usize::from(at);
+                let picker = self.model.picker.as_ref();
+                checked = picker.is_some_and(|picker| picker.active_filter == at);
+                own = picker.and_then(|picker| picker.filters.get(at)).map(PickerFilter::display_label);
+                (t.picker_all_files, Icon::None, None)
+            }
             C::ToggleTag(at) => {
                 let color = TagColor::ALL[usize::from(at) % TagColor::ALL.len()];
                 enabled = some;
@@ -835,6 +844,10 @@ impl FinderController {
                     rows.line();
                     rows.all(SearchFilter::SIZES_MB.map(|megabytes| C::SearchOver(Some(megabytes))));
                 });
+            }
+            ContextMenuKind::PickerFilters => {
+                let filters = self.model.picker.as_ref().map_or(0, |picker| picker.filters.len());
+                rows.all((0..filters.min(usize::from(u8::MAX)) as u8).map(C::PickerFilter));
             }
             ContextMenuKind::PathBarSegment { .. } => {
                 rows.all([C::Open, C::OpenInNewTab, C::OpenInNewWindow]);
@@ -1244,6 +1257,7 @@ impl FinderController {
             C::SearchKind(kind) => self.search_instead(effects, |_, _, filter| filter.kind = kind),
             C::SearchDays(days) => self.search_instead(effects, |_, _, filter| filter.days = days),
             C::SearchOver(over) => self.search_instead(effects, |_, _, filter| filter.over_mb = over),
+            C::PickerFilter(at) => self.set_picker_filter(usize::from(at)),
             C::RemoveSavedSearch(at) => {
                 if usize::from(at) < self.model.config.saved_searches.len() {
                     self.model.config.saved_searches.remove(usize::from(at));
@@ -1434,6 +1448,16 @@ impl FinderController {
                 self.open_quick_look_for(entry, effects);
             }
             return;
+        }
+        // Where a file is picked, to open one is to choose it.
+        if self.model.picker.is_some()
+            && let [path] = paths.as_slice()
+        {
+            let entry = self.model.active_tab().entries.iter().find(|entry| entry.path == *path).cloned();
+            if let Some(entry) = entry {
+                self.activate_entry(&entry, effects);
+                return;
+            }
         }
         let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
         effects.extend(files.into_iter().map(FinderEffect::OpenPath));

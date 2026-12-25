@@ -1,8 +1,8 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
 use finder_core::{
-    BatchRenameMode, FinderLocation, FinderModel, FinderTab, QuickLookContent, SidebarIconKind, SortColumn,
-    ViewMode, path_breadcrumbs,
+    BatchRenameMode, FinderLocation, FinderModel, FinderTab, PickerMode, QuickLookContent, SidebarIconKind,
+    SortColumn, ViewMode, path_breadcrumbs,
 };
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
@@ -399,6 +399,19 @@ pub struct BatchRenameLayout {
     pub confirm_btn: RectF,
 }
 
+/// Bottom action footer bar shown when Finder runs as a modal Open/Save/Folder picker.
+#[derive(Debug, Clone, Copy)]
+pub struct PickerFooterLayout {
+    pub rect: RectF,
+    pub name_label_rect: Option<RectF>,
+    pub name_input_rect: Option<RectF>,
+    pub error_rect: Option<RectF>,
+    pub new_folder_btn: Option<RectF>,
+    pub filter_btn: Option<RectF>,
+    pub cancel_btn: RectF,
+    pub confirm_btn: RectF,
+}
+
 /// Complete frame layout computed from `FinderModel`, viewport size, DPI scale, and scroll offsets.
 #[derive(Debug, Clone)]
 pub struct FinderLayout {
@@ -439,6 +452,7 @@ pub struct FinderLayout {
     pub status_bar_rect: RectF,
     /// The track of the size of the icons, in the status bar.
     pub icon_size_track: Option<RectF>,
+    pub picker_footer: Option<PickerFooterLayout>,
 
     // Virtualized active view geometry
     pub row_height: f32,
@@ -726,10 +740,80 @@ impl FinderLayout {
             content_top = strip_rect.bottom();
         }
 
-        // 4. Bottom Status Bar & optional Breadcrumb Path Bar directly above it
-        let status_h = if model.config.show_status_bar { (24.0 * s).round() } else { 0.0 };
-        let status_bar_rect = RectF::new(main_x, h - status_h, main_w, status_h);
-        let has_track = model.config.show_status_bar
+        // 4. Bottom Status Bar (or modal Picker Footer) & optional Breadcrumb Path Bar above it
+        let (status_bar_rect, picker_footer, footer_top) = if let Some(ref picker) = model.picker {
+            let is_save = picker.mode == PickerMode::SaveFile;
+            let footer_h = if is_save {
+                (90.0 * s).round()
+            } else {
+                (52.0 * s).round()
+            };
+            let rect = RectF::new(main_x, h - footer_h, main_w, footer_h);
+            let pad_x = (14.0 * s).round();
+            let gap = (8.0 * s).round();
+            let btn_h = (28.0 * s).round();
+            let action_y = rect.bottom() - (12.0 * s).round() - btn_h;
+
+            let confirm_w = (96.0 * s).round();
+            let cancel_w = (88.0 * s).round();
+            let confirm_btn = RectF::new(rect.right() - pad_x - confirm_w, action_y, confirm_w, btn_h);
+            let cancel_btn = RectF::new(confirm_btn.x - gap - cancel_w, action_y, cancel_w, btn_h);
+
+            let mut left_x = rect.x + pad_x;
+            let new_folder_btn = matches!(picker.mode, PickerMode::SaveFile | PickerMode::PickFolder)
+                .then(|| {
+                    let nf_w = (108.0 * s).round();
+                    let r = RectF::new(left_x, action_y, nf_w, btn_h);
+                    left_x = r.right() + gap;
+                    r
+                });
+            let filter_btn = (picker.mode != PickerMode::PickFolder && !picker.filters.is_empty())
+                .then(|| {
+                    let avail = (cancel_btn.x - gap - left_x).max(0.0);
+                    let fw = (196.0 * s).min(avail).round();
+                    (fw >= 76.0 * s).then(|| {
+                        let r = RectF::new(left_x, action_y, fw, btn_h);
+                        left_x = r.right() + gap;
+                        r
+                    })
+                })
+                .flatten();
+
+            let (name_label_rect, name_input_rect) = if is_save {
+                let row_y = rect.y + (10.0 * s).round();
+                let input_h = (28.0 * s).round();
+                let lbl_w = (86.0 * s).round();
+                let lbl = RectF::new(rect.x + pad_x, row_y, lbl_w, input_h);
+                let inp_x = lbl.right() + gap;
+                let inp_w = (rect.right() - pad_x - inp_x).max(100.0 * s);
+                (Some(lbl), Some(RectF::new(inp_x, row_y, inp_w, input_h)))
+            } else {
+                (None, None)
+            };
+
+            let error_rect = picker.validation_error.and_then(|_| {
+                let avail = (cancel_btn.x - gap - left_x).max(0.0);
+                (avail >= 60.0 * s).then_some(RectF::new(left_x, action_y, avail, btn_h))
+            });
+
+            let footer = PickerFooterLayout {
+                rect,
+                name_label_rect,
+                name_input_rect,
+                error_rect,
+                new_folder_btn,
+                filter_btn,
+                cancel_btn,
+                confirm_btn,
+            };
+            (RectF::new(main_x, h, main_w, 0.0), Some(footer), rect.y)
+        } else {
+            let status_h = if model.config.show_status_bar { (24.0 * s).round() } else { 0.0 };
+            let sb = RectF::new(main_x, h - status_h, main_w, status_h);
+            (sb, None, sb.y)
+        };
+        let has_track = picker_footer.is_none()
+            && model.config.show_status_bar
             && model.config.view_mode == ViewMode::Icons
             && main_w >= 380.0 * s;
         let icon_size_track = has_track.then(|| {
@@ -740,7 +824,7 @@ impl FinderLayout {
         let (path_bar_rect, path_segments, path_bar_truncated, content_bottom) =
             if model.config.show_path_bar {
                 let pb_h = (26.0 * s).round();
-                let pb_rect = RectF::new(main_x, status_bar_rect.y - pb_h, main_w, pb_h);
+                let pb_rect = RectF::new(main_x, footer_top - pb_h, main_w, pb_h);
                 let raw_segs = path_breadcrumbs(&active_tab.location, &model.drives);
                 let pad_x = (12.0 * s).round();
                 let chev_w = (14.0 * s).round();
@@ -791,7 +875,7 @@ impl FinderLayout {
                 }
                 (Some(pb_rect), layouts, truncated, pb_rect.y)
             } else {
-                (None, Vec::new(), false, status_bar_rect.y)
+                (None, Vec::new(), false, footer_top)
             };
         let main_rect = RectF::new(main_x, content_top, main_w, (content_bottom - content_top).max(40.0));
 
@@ -1232,6 +1316,7 @@ impl FinderLayout {
             path_bar_truncated,
             status_bar_rect,
             icon_size_track,
+            picker_footer,
             row_height,
             miller_row_height,
             list_rows: Vec::new(),

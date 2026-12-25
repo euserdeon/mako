@@ -126,13 +126,23 @@ impl FinderWindowEvent {
     }
 }
 
+/// What a menu of the Finder's opens from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderMenuFrom {
+    Pointer,
+    /// It hangs from a button of the toolbar.
+    Toolbar,
+    /// It stands on a button at the foot of the window.
+    Foot,
+}
+
 /// A menu of the Finder's, on the Dock's glass.
 #[derive(Debug, Clone)]
 pub struct FinderMenuSpec {
     /// Its rows; the number of the one that is chosen comes back.
     pub entries: Vec<GlassMenuEntry>,
-    /// It hangs from a button of the toolbar, and does not open at the pointer.
-    pub below: bool,
+    /// Where it opens from the point it is given.
+    pub from: FinderMenuFrom,
     pub glass_dark_mode: bool,
     /// The Dock's whole glass settings and whether Windows is dark, read as the menu opens, so
     /// Finder's menus wear the same glass as the Dock's; `None` keeps `glass_dark_mode` alone.
@@ -301,10 +311,10 @@ impl FinderWindowCtx<'_> {
         }
         let anchor = self.app.client_to_screen(local_x, local_y);
         let glass = self.menu_glass();
-        let placement = if spec.below {
-            AnchorPlacement::Below
-        } else {
-            AnchorPlacement::Cursor
+        let placement = match spec.from {
+            FinderMenuFrom::Pointer => AnchorPlacement::Cursor,
+            FinderMenuFrom::Toolbar => AnchorPlacement::Below,
+            FinderMenuFrom::Foot => AnchorPlacement::Above,
         };
         self.ops.borrow_mut().pending_context_menu =
             Some(PendingFinderMenu { anchor, placement, spec, glass });
