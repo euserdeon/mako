@@ -11,6 +11,12 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Mako Media plays films and music.** It opens what Windows itself can play, and more kinds of file when FFmpeg 8 is beside it.
+  - The controls go over the film and hide by themselves: a bar with a picture of the moment under the pointer, the volume, the speed, one frame at a time and full screen.
+  - Subtitles come from the film or from an `.srt`, `.vtt` or `.ass` file with the same name, and stay above the controls while these show. Tracks of sound and of subtitles are picked in the menu.
+  - A list of what plays next, with repeat and shuffle. The keyboard's media keys and Windows' own media panel work with it.
+  - Paused, it draws nothing. *Settings → Default Apps* puts it in *Open With* and in Windows' default apps.
+- **Mako's programs open and save files in the Finder**, over the window that asks: its sidebar, its views and its search, a field for the name, a button for a new folder and the kinds of file to show. Saving over a file asks first. If the Finder cannot open, Windows' own dialog does. Other programs keep theirs.
 - **A site installed as an app in Sonari is an app of its own in the Dock:** it has its name, its icon and a number for what is new in it, beside Sonari and not under it, in the Dock, the window switcher, Mission Control and Spotlight. A right click has the site's own shortcuts. One that is removed leaves the Dock.
 - **Quick Actions in the Finder**: turn pictures a quarter (a photo loses nothing), put them in a PDF and make a JPEG or a PNG of them. The *File* menu also adds a folder to the Dock, and *Edit* shows what was copied. A picture that changed no longer keeps its old thumbnail.
 - **Copying and moving in the Finder shows how far it is**: a small window with what goes where, how much is done, how long is left and a button to stop. It goes on when the Finder is closed, and several run side by side. A name that is taken is asked about: *Keep Both*, *Stop* or *Replace*. A copy can now be undone.
@@ -263,6 +269,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **Emojis in Notes are in colour, and whole:** one made of several signs, such as a family or a flag, is a single letter to the caret, to Backspace and to the selection.
 - **The clipboard history names the app a page is in:** a picture or a text copied from a page in Sonari, or in any app that shows its pages with WebView2, WhatsApp among them, was said to be from *Microsoft Edge WebView2*. It now has the name and the icon of the app.
 - **Long rows of a menu are whole at 125% and more:** they were cut short with an ellipsis.
 - **Lists scroll evenly while the PC is busy:** the thread of a window that moves something now has the priority the Dock has, only while it moves. The Finder, Settings, Calendar, Notes and the Activity Monitor all have it.
