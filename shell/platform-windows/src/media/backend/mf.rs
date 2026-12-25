@@ -1472,19 +1472,6 @@ impl MfThumbnailReader {
     }
 }
 
-/// Temporary compatibility shim delegating to [`MfThumbnailReader`] until `ThumbnailWorker`
-/// switches to holding a persistent reader directly.
-pub(crate) fn decode_mf_thumbnail_bgra(
-    path: &Path,
-    pts_us: i64,
-    max_w: u32,
-    max_h: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let mut reader = MfThumbnailReader::open(path)?;
-    let img = reader.decode_at(pts_us, max_w, max_h, || false)?;
-    Some((img.width, img.height, img.pixels_bgra))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

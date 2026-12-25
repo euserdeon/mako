@@ -25,6 +25,7 @@ use super::backend::ffmpeg::ffi::{AVRational, FfmpegApi};
 use super::backend::ffmpeg::session::WakeCallback;
 use super::backend::ffmpeg::video_decoder::{DecodedVideoFrame, VideoDecoder, VideoStreamConfig};
 use super::backend::ffmpeg::wrappers::AvPacket;
+use super::backend::mf::MfThumbnailReader;
 use super::video_pipeline::VideoFrameSurface;
 
 /// Cap on compressed packets scanned per scrub keyframe seek so broken files never stall.
@@ -310,6 +311,11 @@ impl LazyThumbDecoder {
     }
 }
 
+enum ThumbDecoder {
+    Ffmpeg(Box<LazyThumbDecoder>),
+    Mf(MfThumbnailReader),
+}
+
 fn worker_main(
     path: PathBuf,
     limits: DecodeLimits,
@@ -317,8 +323,7 @@ fn worker_main(
     max_h: u32,
     shared: Arc<WorkerShared>,
 ) {
-    let mut lazy_decoder: Option<LazyThumbDecoder> = None;
-    let mut use_mf_fallback = false;
+    let mut decoder: Option<ThumbDecoder> = None;
     let mut open_failed = false;
 
     loop {
@@ -346,42 +351,40 @@ fn worker_main(
         if open_failed {
             continue;
         }
-        if lazy_decoder.is_none() && !use_mf_fallback {
-            lazy_decoder = LazyThumbDecoder::open(&path, &limits);
-            if lazy_decoder.is_none() {
-                if FfmpegApi::load().is_err() && path.is_file() {
-                    use_mf_fallback = true;
-                } else {
-                    open_failed = true;
-                    continue;
-                }
+        if decoder.is_none() {
+            if let Some(ffmpeg) = LazyThumbDecoder::open(&path, &limits) {
+                decoder = Some(ThumbDecoder::Ffmpeg(Box::new(ffmpeg)));
+            } else if FfmpegApi::load().is_err()
+                && let Some(mf) = MfThumbnailReader::open(&path)
+            {
+                decoder = Some(ThumbDecoder::Mf(mf));
+            } else {
+                // Permanently stop retrying for audio-only or unreadable files.
+                open_failed = true;
+                continue;
             }
         }
 
-        let thumb = if use_mf_fallback {
-            crate::media::backend::mf::decode_mf_thumbnail_bgra(
-                &path,
+        let should_cancel = || {
+            shared.shutdown.load(Ordering::Acquire)
+                || shared
+                    .pending_request
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+        };
+        let thumb = match decoder.as_mut() {
+            Some(ThumbDecoder::Ffmpeg(dec)) => dec.decode_keyframe_at(
                 req.target_pts_us,
+                req.generation,
                 max_w,
                 max_h,
-            )
-            .map(|(width, height, pixels_bgra)| ThumbnailImage {
-                width,
-                height,
-                pts_us: req.target_pts_us,
-                pixels_bgra,
-            })
-        } else if let Some(dec) = lazy_decoder.as_mut() {
-            dec.decode_keyframe_at(req.target_pts_us, req.generation, max_w, max_h, || {
-                shared.shutdown.load(Ordering::Acquire)
-                    || shared
-                        .pending_request
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .is_some()
-            })
-        } else {
-            None
+                should_cancel,
+            ),
+            Some(ThumbDecoder::Mf(mf)) => {
+                mf.decode_at(req.target_pts_us, max_w, max_h, should_cancel)
+            }
+            None => None,
         };
 
         if let Some(image) = thumb {
@@ -395,8 +398,8 @@ fn worker_main(
         }
     }
 
-    // Explicit drop order: decoder & packet drop inside `LazyThumbDecoder` before thread exits.
-    drop(lazy_decoder);
+    // Explicit drop order: release FFmpeg/MF handles cleanly before the worker thread exits.
+    drop(decoder);
 }
 
 /// Converts and downscales a software [`VideoFrameSurface`] into a premultiplied BGRA8
@@ -696,5 +699,43 @@ mod tests {
         worker.close();
         assert!(!worker.is_open());
         assert_eq!(worker.with_cache(ThumbnailCache::len), 0);
+    }
+
+    #[test]
+    fn thumbnail_worker_stops_retrying_audio_only_files_cleanly() {
+        let dir = std::env::temp_dir().join(format!("mako-thumb-audio-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("silent.wav");
+        let data_bytes = 9_600u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).expect("write temp audio wav");
+
+        let mut worker = ThumbnailWorker::new(None);
+        worker.open(&wav_path, DecodeLimits::default());
+        for pts in [1_000_000, 5_000_000] {
+            worker.request(ScrubThumbnailRequest {
+                bucket: ScrubBucket::from_pts(pts, 60_000_000),
+                target_pts_us: pts,
+                generation: SeekGeneration::new(1),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(worker.with_cache(ThumbnailCache::len), 0);
+        worker.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
