@@ -530,7 +530,7 @@ impl<'a> ClipboardPanel<'a> {
             is_here,
         )];
         if clip.has_plain_text() {
-            let plain = keyed(MENU_PLAIN, t.clips_paste_plain, GlassMenuIcon::None, "Shift+Enter");
+            let plain = keyed(MENU_PLAIN, t.clips_paste_plain, GlassMenuIcon::Clipboard, "Shift+Enter");
             entries.push(plain);
         }
         let copy = keyed(MENU_COPY, t.clips_copy, GlassMenuIcon::Copy, "Ctrl+C");

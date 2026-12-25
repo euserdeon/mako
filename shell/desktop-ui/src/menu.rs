@@ -196,7 +196,7 @@ impl DesktopMenu {
                 .into_iter()
                 .map(|by| self.ticked(MenuAction::StackBy(by), by.label(t), by == prefs.stack_by))
                 .collect();
-            self.submenu(t.group_stacks_by, GlassMenuIcon::ViewList, by);
+            self.submenu(t.group_stacks_by, GlassMenuIcon::Group, by);
         } else {
             let mut by = Vec::new();
             for sort in DesktopSort::ALL {
@@ -209,7 +209,7 @@ impl DesktopMenu {
                     sort == prefs.sort_by,
                 ));
             }
-            self.submenu(t.sort_by, GlassMenuIcon::ViewList, by);
+            self.submenu(t.sort_by, GlassMenuIcon::Sort, by);
             // In an order there is nothing to clean up: macOS takes both away.
             if prefs.sort_by.is_free() {
                 self.add(MenuAction::CleanUp, t.clean_up, GlassMenuIcon::ViewIcons);
@@ -223,7 +223,7 @@ impl DesktopMenu {
                         )
                     })
                     .collect();
-                self.submenu(t.clean_up_by, GlassMenuIcon::None, by);
+                self.submenu(t.clean_up_by, GlassMenuIcon::ViewList, by);
             }
         }
         self.add(
@@ -261,12 +261,12 @@ impl DesktopMenu {
             Some(name) => self.add(
                 MenuAction::Compress,
                 &fill(t.compress_one, &[&short(name)]),
-                GlassMenuIcon::File,
+                GlassMenuIcon::Compress,
             ),
-            None => self.add(MenuAction::Compress, t.compress, GlassMenuIcon::File),
+            None => self.add(MenuAction::Compress, t.compress, GlassMenuIcon::Compress),
         }
-        self.add(MenuAction::Duplicate, f.duplicate, GlassMenuIcon::NewTab);
-        self.add(MenuAction::MakeAlias, t.make_alias, GlassMenuIcon::Reveal);
+        self.add(MenuAction::Duplicate, f.duplicate, GlassMenuIcon::Duplicate);
+        self.add(MenuAction::MakeAlias, t.make_alias, GlassMenuIcon::Alias);
         self.add(
             MenuAction::QuickLook,
             f.quick_look,
@@ -294,13 +294,13 @@ impl DesktopMenu {
     fn several(&mut self, files: usize, tags: &[TagColor], facts: &MenuFacts, t: &DesktopStrings) {
         if files == 0 {
             self.add(MenuAction::Open, finder_strings().open, GlassMenuIcon::Open);
-            self.add(MenuAction::Eject, t.eject, GlassMenuIcon::Close);
+            self.add(MenuAction::Eject, t.eject, GlassMenuIcon::Eject);
             return;
         }
         self.add(
             MenuAction::NewFolderWith,
             &fill(t.new_folder_with, &[&files]),
-            GlassMenuIcon::NewFolder,
+            GlassMenuIcon::FolderOfChosen,
         );
         self.file(None, false, tags, facts, t);
     }
@@ -313,7 +313,7 @@ impl DesktopMenu {
             self.add(
                 MenuAction::Eject,
                 &fill(t.eject_one, &[&short(name)]),
-                GlassMenuIcon::Close,
+                GlassMenuIcon::Eject,
             );
         }
         self.line();
@@ -339,7 +339,7 @@ impl DesktopMenu {
             items.push(GlassMenuEntry::Separator);
         }
         items.push(self.item(MenuAction::OpenWithOther, t.other_program, GlassMenuIcon::None));
-        self.submenu(t.open_with, GlassMenuIcon::None, items);
+        self.submenu(t.open_with, GlassMenuIcon::OpenWith, items);
     }
 
     /// The last group: what Windows has and macOS puts among the services.
@@ -352,7 +352,7 @@ impl DesktopMenu {
         self.add(
             MenuAction::MoreOptions,
             t.more_options,
-            GlassMenuIcon::None,
+            GlassMenuIcon::More,
         );
     }
 }
@@ -568,6 +568,7 @@ mod tests {
                 for kind in &kinds {
                     let menu = DesktopMenu::new(kind, &facts);
                     check(&menu, &menu.entries);
+                    assert_eq!(GlassMenuEntry::same_icon_twice(&menu.entries), None);
                     assert_eq!(menu.action(0), None);
                 }
             });

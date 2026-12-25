@@ -2536,13 +2536,13 @@ impl GlassPanelController for LauncherPanel {
                 entries.push(menu_item(
                     LAUNCHER_CTX_COPY_PATH,
                     f.copy_path,
-                    GlassMenuIcon::Copy,
+                    GlassMenuIcon::CopyPath,
                     false,
                 ));
                 entries.push(menu_item(
                     LAUNCHER_CTX_REVEAL_EXPLORER,
                     f.reveal_in_explorer,
-                    GlassMenuIcon::Reveal,
+                    GlassMenuIcon::Explorer,
                     false,
                 ));
             } else {
@@ -2550,7 +2550,7 @@ impl GlassPanelController for LauncherPanel {
                 entries.push(menu_item(
                     LAUNCHER_CTX_COPY_PATH,
                     f.copy_path,
-                    GlassMenuIcon::Copy,
+                    GlassMenuIcon::CopyPath,
                     false,
                 ));
             }

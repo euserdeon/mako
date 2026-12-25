@@ -1229,11 +1229,11 @@ impl GlassPanelController for StackPanel<'_> {
                         false,
                     ),
                     GlassMenuEntry::Separator,
-                    menu_item(CTX_COPY_PATH, f.copy_path, GlassMenuIcon::Copy, false),
+                    menu_item(CTX_COPY_PATH, f.copy_path, GlassMenuIcon::CopyPath, false),
                     menu_item(
                         CTX_REVEAL_EXPLORER,
                         f.reveal_in_explorer,
-                        GlassMenuIcon::Reveal,
+                        GlassMenuIcon::Explorer,
                         false,
                     ),
                 ],

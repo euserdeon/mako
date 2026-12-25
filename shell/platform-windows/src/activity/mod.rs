@@ -1003,7 +1003,7 @@ impl ActivityApp {
             b.item(
                 s.menu_copy_path,
                 MenuAction::CopyPath,
-                GlassMenuIcon::Copy,
+                GlassMenuIcon::CopyPath,
                 None,
                 false,
                 has_path,
@@ -1026,14 +1026,14 @@ impl ActivityApp {
             },
             GlassMenuEntry::Submenu {
                 label: s.menu_refresh_section.to_string(),
-                icon: GlassMenuIcon::Refresh,
+                icon: GlassMenuIcon::Pace,
                 items: refresh_items,
             },
             GlassMenuEntry::Separator,
             b.item(
                 s.menu_reset_columns,
                 MenuAction::ResetColumnWidths,
-                GlassMenuIcon::Refresh,
+                GlassMenuIcon::ViewColumns,
                 None,
                 false,
                 !self.prefs.column_widths.is_empty() || !self.prefs.hidden_columns.is_empty(),
@@ -1092,7 +1092,7 @@ impl ActivityApp {
             b.item(
                 s.menu_copy_path,
                 MenuAction::CopyPath,
-                GlassMenuIcon::Copy,
+                GlassMenuIcon::CopyPath,
                 None,
                 false,
                 has_path,

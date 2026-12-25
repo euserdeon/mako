@@ -231,6 +231,76 @@ pub enum GlassMenuIcon {
     ViewGallery,
     /// A smiling face.
     Emoji,
+    // What is done to files
+    Compress,
+    Extract,
+    Print,
+    Duplicate,
+    Alias,
+    CopyPath,
+    MoveHere,
+    OpenWith,
+    QuickActions,
+    TurnLeft,
+    TurnRight,
+    Pdf,
+    /// Several files' information, added up.
+    Summary,
+    /// A new folder with the chosen files in it.
+    FolderOfChosen,
+    EmptyTrash,
+    Eject,
+    Erase,
+    Clipboard,
+    DeselectAll,
+    // Windows and tabs
+    NewWindow,
+    OpenInWindow,
+    CloseWindow,
+    OpenInTab,
+    CloseTab,
+    CloseOthers,
+    NextTab,
+    PreviousTab,
+    HideOthers,
+    // How a window shows them
+    Sort,
+    Group,
+    FoldersFirst,
+    HiddenFiles,
+    TabBar,
+    Sidebar,
+    SidebarAdd,
+    SidebarRemove,
+    PreviewPane,
+    PathBar,
+    StatusBar,
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    // Places
+    Back,
+    Forward,
+    ParentFolder,
+    GoToFolder,
+    /// Windows' own file manager.
+    Explorer,
+    Recents,
+    Pictures,
+    Music,
+    Videos,
+    Applications,
+    Server,
+    /// A folder that is a search.
+    SmartFolder,
+    // Themes
+    Light,
+    Dark,
+    GlassLight,
+    GlassDark,
+    /// How often something is done.
+    Pace,
+    More,
 }
 
 /// Single entry inside a shared Tidal Glass popup menu (supports shortcuts, disabled items,
@@ -286,6 +356,32 @@ impl GlassMenuEntry {
             | Self::Section { label } => Some(label.as_str()),
             Self::Separator => None,
         }
+    }
+
+    /// Two rows of one menu that show the same icon, in `entries` or in a submenu: each command has
+    /// its own. The tags' colours are one thing in several.
+    pub fn same_icon_twice(entries: &[Self]) -> Option<(&str, &str)> {
+        let mut seen: Vec<(GlassMenuIcon, &str)> = Vec::new();
+        for entry in entries {
+            let (icon, label) = match entry {
+                Self::Item { icon, label, .. } => (*icon, label.as_str()),
+                Self::Submenu { icon, label, items } => {
+                    if let Some(twice) = Self::same_icon_twice(items) {
+                        return Some(twice);
+                    }
+                    (*icon, label.as_str())
+                }
+                Self::Section { .. } | Self::Separator => continue,
+            };
+            if matches!(icon, GlassMenuIcon::None | GlassMenuIcon::Tag) {
+                continue;
+            }
+            if let Some(&(_, other)) = seen.iter().find(|&&(there, _)| there == icon) {
+                return Some((other, label));
+            }
+            seen.push((icon, label));
+        }
+        None
     }
 }
 

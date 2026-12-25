@@ -1530,7 +1530,7 @@ impl LeftMenu {
                         item(
                             CMD_MAKO_THEME_LIGHT,
                             s.theme_light,
-                            GlassMenuIcon::Appearance,
+                            GlassMenuIcon::Light,
                             None,
                             ctx.theme.mode == DockThemeMode::Light,
                             false,
@@ -1538,7 +1538,7 @@ impl LeftMenu {
                         item(
                             CMD_MAKO_THEME_DARK,
                             s.theme_dark,
-                            GlassMenuIcon::Appearance,
+                            GlassMenuIcon::Dark,
                             None,
                             ctx.theme.mode == DockThemeMode::Dark,
                             false,
@@ -1546,7 +1546,7 @@ impl LeftMenu {
                         item(
                             CMD_MAKO_THEME_DYN_LIGHT,
                             s.theme_dynamic_light,
-                            GlassMenuIcon::Appearance,
+                            GlassMenuIcon::GlassLight,
                             None,
                             ctx.theme.mode == DockThemeMode::DynamicLight,
                             false,
@@ -1554,7 +1554,7 @@ impl LeftMenu {
                         item(
                             CMD_MAKO_THEME_DYN_DARK,
                             s.theme_dynamic_dark,
-                            GlassMenuIcon::Appearance,
+                            GlassMenuIcon::GlassDark,
                             None,
                             ctx.theme.mode == DockThemeMode::DynamicDark,
                             false,
@@ -1590,7 +1590,7 @@ impl LeftMenu {
                     false,
                     false,
                 ),
-                item(CMD_APP_HIDE_OTHERS, s.hide_others, GlassMenuIcon::Hide, None, false, false),
+                item(CMD_APP_HIDE_OTHERS, s.hide_others, GlassMenuIcon::HideOthers, None, false, false),
                 item(CMD_APP_SHOW_ALL, s.show_all, GlassMenuIcon::ShowAll, None, false, false),
                 GlassMenuEntry::Separator,
                 item(
@@ -1603,15 +1603,15 @@ impl LeftMenu {
                 ),
             ],
             TopBarMenuKind::File => vec![
-                item(CMD_FILE_NEW_WINDOW, s.new_finder_window, GlassMenuIcon::NewTab, None, false, false),
+                item(CMD_FILE_NEW_WINDOW, s.new_finder_window, GlassMenuIcon::NewWindow, None, false, false),
                 self.finder(f.new_tab, GlassMenuIcon::NewTab, "Ctrl+T", open),
                 item_if(open, item(CMD_FILE_NEW_FOLDER, s.new_folder, GlassMenuIcon::NewFolder, Some("Ctrl+Shift+N"), false, false)),
                 GlassMenuEntry::Separator,
-                self.finder(f.duplicate, GlassMenuIcon::Copy, "Ctrl+D", open),
+                self.finder(f.duplicate, GlassMenuIcon::Duplicate, "Ctrl+D", open),
                 self.finder(f.rename, GlassMenuIcon::Rename, "F2", open),
                 self.finder(f.move_to_trash, GlassMenuIcon::Trash, "Del", open),
                 GlassMenuEntry::Separator,
-                item_if(open, item(CMD_FILE_CLOSE, s.close_window, GlassMenuIcon::Close, None, false, false)),
+                item_if(open, item(CMD_FILE_CLOSE, s.close_window, GlassMenuIcon::CloseWindow, None, false, false)),
             ],
             TopBarMenuKind::Edit => vec![
                 self.finder(s.undo, GlassMenuIcon::Undo, "Ctrl+Z", open),
@@ -1629,33 +1629,33 @@ impl LeftMenu {
                 item_if(open, item(CMD_VIEW_LIST, s.as_list, GlassMenuIcon::ViewList, Some("Ctrl+2"), false, false)),
                 item_if(open, item(CMD_VIEW_COLUMNS, s.as_columns, GlassMenuIcon::ViewColumns, Some("Ctrl+3"), false, false)),
                 GlassMenuEntry::Separator,
-                item_if(open, item(CMD_VIEW_HIDDEN, s.show_hidden_files, GlassMenuIcon::Reveal, Some("Ctrl+H"), false, false)),
-                self.finder(f.show_path_bar, GlassMenuIcon::None, "Ctrl+Shift+P", open),
-                self.finder(f.show_preview, GlassMenuIcon::None, "Ctrl+Shift+I", open),
+                item_if(open, item(CMD_VIEW_HIDDEN, s.show_hidden_files, GlassMenuIcon::HiddenFiles, Some("Ctrl+H"), false, false)),
+                self.finder(f.show_path_bar, GlassMenuIcon::PathBar, "Ctrl+Shift+P", open),
+                self.finder(f.show_preview, GlassMenuIcon::PreviewPane, "Ctrl+Shift+I", open),
                 GlassMenuEntry::Separator,
-                self.finder(s.actual_size, GlassMenuIcon::Center, "Ctrl+0", open),
-                self.finder(s.zoom_in, GlassMenuIcon::None, "Ctrl++", open),
-                self.finder(s.zoom_out, GlassMenuIcon::None, "Ctrl+-", open),
+                self.finder(s.actual_size, GlassMenuIcon::ActualSize, "Ctrl+0", open),
+                self.finder(s.zoom_in, GlassMenuIcon::ZoomIn, "Ctrl++", open),
+                self.finder(s.zoom_out, GlassMenuIcon::ZoomOut, "Ctrl+-", open),
                 GlassMenuEntry::Separator,
                 item_if(open, item(CMD_VIEW_REFRESH, s.refresh, GlassMenuIcon::Refresh, Some("F5"), false, false)),
             ],
             TopBarMenuKind::Go => vec![
-                self.finder(t.back, GlassMenuIcon::None, "Alt+Left", open),
-                self.finder(t.forward, GlassMenuIcon::None, "Alt+Right", open),
-                self.finder(t.enclosing_folder, GlassMenuIcon::None, "Alt+Up", open),
+                self.finder(t.back, GlassMenuIcon::Back, "Alt+Left", open),
+                self.finder(t.forward, GlassMenuIcon::Forward, "Alt+Right", open),
+                self.finder(t.enclosing_folder, GlassMenuIcon::ParentFolder, "Alt+Up", open),
                 GlassMenuEntry::Separator,
-                item(CMD_GO_RECENTS, s.go_recents, GlassMenuIcon::File, None, false, false),
+                item(CMD_GO_RECENTS, s.go_recents, GlassMenuIcon::Recents, None, false, false),
                 item(CMD_GO_HOME, s.go_home, GlassMenuIcon::Home, None, false, false),
                 item(CMD_GO_DESKTOP, s.go_desktop, GlassMenuIcon::Desktop, None, false, false),
-                item(CMD_GO_DOCUMENTS, s.go_documents, GlassMenuIcon::Folder, None, false, false),
+                item(CMD_GO_DOCUMENTS, s.go_documents, GlassMenuIcon::File, None, false, false),
                 item(CMD_GO_DOWNLOADS, s.go_downloads, GlassMenuIcon::Downloads, None, false, false),
-                item(CMD_GO_PICTURES, s.go_pictures, GlassMenuIcon::Folder, None, false, false),
-                item(CMD_GO_MUSIC, s.go_music, GlassMenuIcon::Folder, None, false, false),
+                item(CMD_GO_PICTURES, s.go_pictures, GlassMenuIcon::Pictures, None, false, false),
+                item(CMD_GO_MUSIC, s.go_music, GlassMenuIcon::Music, None, false, false),
                 GlassMenuEntry::Separator,
                 item(CMD_GO_THIS_PC, s.go_this_pc, GlassMenuIcon::Computer, None, false, false),
                 item(CMD_GO_TERMINAL, s.go_terminal, GlassMenuIcon::Terminal, None, false, false),
                 GlassMenuEntry::Separator,
-                self.finder(f.go_to_folder, GlassMenuIcon::None, "Ctrl+Shift+G", open),
+                self.finder(f.go_to_folder, GlassMenuIcon::GoToFolder, "Ctrl+Shift+G", open),
             ],
             TopBarMenuKind::Window => {
                 let mut entries = vec![
@@ -1704,7 +1704,7 @@ impl LeftMenu {
                         false,
                     ),
                     item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
-                    item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
+                    item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Emoji, None, false, false),
                     GlassMenuEntry::Separator,
                     item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
                 ]
@@ -1737,8 +1737,8 @@ fn icon_for(label: &str, ui: &UiStrings) -> GlassMenuIcon {
         (ui.paste, GlassMenuIcon::Paste),
         (ui.select_all, GlassMenuIcon::SelectAll),
         (ui.find, GlassMenuIcon::Search),
-        (ui.close_window, GlassMenuIcon::Close),
-        (ui.new_window, GlassMenuIcon::NewTab),
+        (ui.close_window, GlassMenuIcon::CloseWindow),
+        (ui.new_window, GlassMenuIcon::NewWindow),
     ];
     let of = |&(name, icon): &(&str, GlassMenuIcon)| {
         (name.trim_end_matches('…') == label).then_some(icon)
@@ -2142,6 +2142,16 @@ mod tests {
             _ => None,
         };
         entries.iter().filter_map(row).collect()
+    }
+
+    #[test]
+    fn no_two_rows_of_a_menu_show_the_same_icon() {
+        for app in [ActiveAppInfo::finder_desktop(), an_app(AppMenus::None)] {
+            for kind in TopBarMenuKind::FIXED {
+                let menu = rows_for(kind, &app, &[]);
+                assert_eq!(GlassMenuEntry::same_icon_twice(&menu.entries), None, "{kind:?}");
+            }
+        }
     }
 
     fn an_app(menus: AppMenus) -> ActiveAppInfo {

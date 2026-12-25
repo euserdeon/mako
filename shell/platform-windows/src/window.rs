@@ -2131,7 +2131,7 @@ impl PendingContextMenu {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_EMPTY_TRASH,
                     label: s.dock_menu_empty_trash.to_string(),
-                    icon: GlassMenuIcon::Trash,
+                    icon: GlassMenuIcon::EmptyTrash,
                     shortcut_text: None,
                     checked: false,
                     destructive: true,
@@ -2242,7 +2242,7 @@ impl PendingContextMenu {
                     entries.push(GlassMenuEntry::Item {
                         id: CMD_SHOW_ALL_WINDOWS,
                         label: s.dock_menu_show_all_windows.to_string(),
-                        icon: GlassMenuIcon::Open,
+                        icon: GlassMenuIcon::ShowAll,
                         shortcut_text: None,
                         checked: false,
                         destructive: false,
@@ -2251,7 +2251,7 @@ impl PendingContextMenu {
                     entries.push(GlassMenuEntry::Item {
                         id: CMD_MINIMIZE_ALL_WINDOWS,
                         label: s.dock_menu_minimize_all.to_string(),
-                        icon: GlassMenuIcon::None,
+                        icon: GlassMenuIcon::Minimize,
                         shortcut_text: None,
                         checked: false,
                         destructive: false,
@@ -2282,7 +2282,7 @@ impl PendingContextMenu {
                             entries.push(GlassMenuEntry::Item {
                                 id: CMD_MINIMIZE_SINGLE,
                                 label: s.minimize.to_string(),
-                                icon: GlassMenuIcon::None,
+                                icon: GlassMenuIcon::Minimize,
                                 shortcut_text: None,
                                 checked: false,
                                 destructive: false,

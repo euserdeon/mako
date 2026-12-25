@@ -293,7 +293,7 @@ impl Rows<'_> {
             return;
         }
         let programs = self.facts.programs.len().min(24) as u8;
-        self.submenu(desktop_strings().open_with, GlassMenuIcon::Open, |rows| {
+        self.submenu(desktop_strings().open_with, GlassMenuIcon::OpenWith, |rows| {
             rows.all((0..programs).map(FinderCommand::OpenWith));
             rows.line();
             rows.add(FinderCommand::OpenWithOther);
@@ -306,11 +306,11 @@ impl Rows<'_> {
             return;
         }
         let t = finder_strings();
-        self.submenu(t.quick_actions, GlassMenuIcon::Appearance, |rows| {
+        self.submenu(t.quick_actions, GlassMenuIcon::QuickActions, |rows| {
             rows.all([false, true].map(|right| FinderCommand::Turn { right }));
             rows.line();
             rows.add(FinderCommand::MakePdf);
-            rows.submenu(t.convert_image, GlassMenuIcon::None, |rows| {
+            rows.submenu(t.convert_image, GlassMenuIcon::Pictures, |rows| {
                 rows.all(PictureFormat::ALL.map(FinderCommand::ConvertTo));
             });
         });
@@ -324,13 +324,13 @@ impl Rows<'_> {
 
     fn arrangement(&mut self) {
         let t = finder_strings();
-        self.submenu(t.sort_by, GlassMenuIcon::None, |rows| {
+        self.submenu(t.sort_by, GlassMenuIcon::Sort, |rows| {
             rows.all(SortColumn::ALL.map(FinderCommand::SortBy));
             rows.line();
             rows.add(FinderCommand::ToggleFoldersFirst);
         });
         if self.ctrl.model.config.view_mode != ViewMode::Columns {
-            self.submenu(t.group_by, GlassMenuIcon::None, |rows| {
+            self.submenu(t.group_by, GlassMenuIcon::Group, |rows| {
                 rows.all(GroupBy::ALL.map(FinderCommand::GroupBy));
             });
         }
@@ -407,7 +407,7 @@ impl FinderController {
         let (mut checked, mut enabled, mut destructive) = (false, true, false);
         let mut own = None;
         let (label, icon, keys): (&str, Icon, Option<&'static str>) = match command {
-            C::NewWindow => (u.new_finder_window, Icon::NewTab, Some("Ctrl+N")),
+            C::NewWindow => (u.new_finder_window, Icon::NewWindow, Some("Ctrl+N")),
             C::NewFolder => {
                 enabled = writable;
                 (t.new_folder, Icon::NewFolder, Some("Ctrl+Shift+N"))
@@ -415,7 +415,7 @@ impl FinderController {
             C::NewFolderWithSelection => {
                 enabled = loose && writable;
                 own = Some(fill(d.new_folder_with, &[&chosen.paths.len()]));
-                ("", Icon::NewFolder, Some("Ctrl+Alt+N"))
+                ("", Icon::FolderOfChosen, Some("Ctrl+Alt+N"))
             }
             C::NewTab => (t.new_tab, Icon::NewTab, Some("Ctrl+T")),
             C::Open => {
@@ -424,11 +424,11 @@ impl FinderController {
             }
             C::OpenInNewTab => {
                 enabled = one && chosen.is_dir;
-                (t.open_in_new_tab, Icon::NewTab, None)
+                (t.open_in_new_tab, Icon::OpenInTab, None)
             }
             C::OpenInNewWindow => {
                 enabled = one && chosen.is_dir;
-                (t.open_in_new_window, Icon::NewTab, None)
+                (t.open_in_new_window, Icon::OpenInWindow, None)
             }
             C::OpenWith(at) => {
                 let name = facts.programs.get(usize::from(at)).map_or("", String::as_str);
@@ -436,19 +436,19 @@ impl FinderController {
                 ("", Icon::None, None)
             }
             C::OpenWithOther => (d.other_program, Icon::None, None),
-            C::CloseTab => (a.close_tab, Icon::Close, Some("Ctrl+W")),
+            C::CloseTab => (a.close_tab, Icon::CloseTab, Some("Ctrl+W")),
             C::CloseOtherTabs => {
                 enabled = self.model.tabs.len() > 1;
-                (t.close_other_tabs, Icon::Close, None)
+                (t.close_other_tabs, Icon::CloseOthers, None)
             }
-            C::CloseWindow => (u.close_window, Icon::Close, Some("Alt+F4")),
+            C::CloseWindow => (u.close_window, Icon::CloseWindow, Some("Alt+F4")),
             C::GetInfo => {
                 enabled = some || writable;
                 (d.get_info, Icon::Info, Some("Ctrl+I"))
             }
             C::SummaryInfo => {
                 enabled = some && !one;
-                (t.summary_info, Icon::Info, Some("Ctrl+Alt+I"))
+                (t.summary_info, Icon::Summary, Some("Ctrl+Alt+I"))
             }
             C::Rename => {
                 let disk = chosen.one().and_then(|path| self.model.disk_at(path));
@@ -463,19 +463,19 @@ impl FinderController {
                 if let Some(name) = chosen.one().and_then(Path::file_name) {
                     own = Some(fill(d.compress_one, &[&name.to_string_lossy()]));
                 }
-                (d.compress, Icon::File, None)
+                (d.compress, Icon::Compress, None)
             }
             C::Extract => {
                 enabled = is_archive(chosen);
-                (t.extract, Icon::File, None)
+                (t.extract, Icon::Extract, None)
             }
             C::Duplicate => {
                 enabled = loose;
-                (t.duplicate, Icon::Copy, Some("Ctrl+D"))
+                (t.duplicate, Icon::Duplicate, Some("Ctrl+D"))
             }
             C::MakeAlias => {
                 enabled = loose;
-                (d.make_alias, Icon::Reveal, None)
+                (d.make_alias, Icon::Alias, None)
             }
             C::QuickLook => {
                 enabled = one;
@@ -483,7 +483,7 @@ impl FinderController {
             }
             C::Print => {
                 enabled = some && !chosen.is_dir;
-                (u.print, Icon::File, Some("Ctrl+P"))
+                (u.print, Icon::Print, Some("Ctrl+P"))
             }
             C::ShowOriginal => {
                 enabled = chosen.has_extension(&["lnk"]);
@@ -491,7 +491,7 @@ impl FinderController {
             }
             C::AddToSidebar => {
                 enabled = one && loose && chosen.is_dir;
-                (t.add_to_sidebar, Icon::Folder, None)
+                (t.add_to_sidebar, Icon::SidebarAdd, None)
             }
             C::AddToDock => {
                 enabled = one && loose && chosen.is_dir;
@@ -499,13 +499,13 @@ impl FinderController {
             }
             C::Turn { right } => {
                 enabled = chosen.are_all(&TURNED);
-                (if right { t.turn_right } else { t.turn_left }, Icon::None, None)
+                (if right { t.turn_right } else { t.turn_left }, if right { Icon::TurnRight } else { Icon::TurnLeft }, None)
             }
-            C::MakePdf => (t.create_pdf, Icon::None, None),
+            C::MakePdf => (t.create_pdf, Icon::Pdf, None),
             C::ConvertTo(PictureFormat::Jpeg) => (t.format_jpeg, Icon::None, None),
             C::ConvertTo(PictureFormat::Png) => (t.format_png, Icon::None, None),
-            C::ShowClipboard => (t.show_clipboard, Icon::Paste, None),
-            C::RemoveFromSidebar | C::RemoveSavedSearch(_) => (t.remove_from_sidebar, Icon::Unpin, None),
+            C::ShowClipboard => (t.show_clipboard, Icon::Clipboard, None),
+            C::RemoveFromSidebar | C::RemoveSavedSearch(_) => (t.remove_from_sidebar, Icon::SidebarRemove, None),
             C::Trash => {
                 (enabled, destructive) = (loose, true);
                 (t.move_to_trash, Icon::Trash, Some("Del"))
@@ -521,7 +521,7 @@ impl FinderController {
             C::EmptyTrash => {
                 destructive = true;
                 enabled = !self.is_the_trash_on_show() || tab.is_loading || tab.visible_len() > 0;
-                (t.empty_bin, Icon::Trash, Some("Ctrl+Shift+Backspace"))
+                (t.empty_bin, Icon::EmptyTrash, Some("Ctrl+Shift+Backspace"))
             }
             C::Eject => {
                 let disk = self.disk_to_eject(chosen.paths);
@@ -530,18 +530,18 @@ impl FinderController {
                     let name = if disk.label.is_empty() { &disk.display_name } else { &disk.label };
                     fill(d.eject_one, &[name])
                 });
-                (d.eject, Icon::None, Some("Ctrl+E"))
+                (d.eject, Icon::Eject, Some("Ctrl+E"))
             }
             C::EraseDisk => {
                 let disk = chosen.one().and_then(|path| self.model.disk_at(path));
                 enabled = disk.is_some_and(can_be_erased);
                 destructive = true;
-                (t.erase_disk, Icon::Delete, None)
+                (t.erase_disk, Icon::Erase, None)
             }
             C::Find => (u.find, Icon::Search, Some("Ctrl+F")),
             C::SaveSearch => {
                 enabled = matches!(tab.location, FinderLocation::Search { .. });
-                (t.save_search, Icon::Search, None)
+                (t.save_search, Icon::SmartFolder, None)
             }
             C::SearchKind(kind) => {
                 checked = self.search_filter().kind == kind;
@@ -578,7 +578,7 @@ impl FinderController {
             }
             C::RevealInExplorer => {
                 enabled = some || writable;
-                (t.reveal_in_explorer, Icon::Reveal, None)
+                (t.reveal_in_explorer, Icon::Explorer, None)
             }
             C::Undo => {
                 own = self.model.undo_stack.peek_undo_label().map(str::to_string);
@@ -600,7 +600,7 @@ impl FinderController {
             }
             C::CopyPath => {
                 enabled = some;
-                (t.copy_path, Icon::Copy, Some("Ctrl+Alt+C"))
+                (t.copy_path, Icon::CopyPath, Some("Ctrl+Alt+C"))
             }
             C::Paste => {
                 enabled = facts.can_paste && writable;
@@ -608,7 +608,7 @@ impl FinderController {
             }
             C::MoveHere => {
                 enabled = facts.can_paste && writable;
-                (t.move_here, Icon::Paste, Some("Ctrl+Alt+V"))
+                (t.move_here, Icon::MoveHere, Some("Ctrl+Alt+V"))
             }
             C::SelectAll => {
                 enabled = tab.visible_len() > 0 && config.view_mode != ViewMode::Columns;
@@ -616,7 +616,7 @@ impl FinderController {
             }
             C::DeselectAll => {
                 enabled = !tab.selection.is_empty();
-                (t.deselect_all, Icon::None, Some("Ctrl+Alt+A"))
+                (t.deselect_all, Icon::DeselectAll, Some("Ctrl+Alt+A"))
             }
             C::ShowAs(view) => {
                 checked = config.view_mode == view;
@@ -655,32 +655,32 @@ impl FinderController {
             }
             C::ToggleFoldersFirst => {
                 checked = config.folders_first;
-                (t.folders_on_top, Icon::Folder, None)
+                (t.folders_on_top, Icon::FoldersFirst, None)
             }
             C::ToggleHidden => {
                 checked = config.show_hidden;
-                (t.show_hidden, Icon::QuickLook, Some("Ctrl+H"))
+                (t.show_hidden, Icon::HiddenFiles, Some("Ctrl+H"))
             }
             C::ToggleSidebar => {
                 checked = config.show_sidebar;
-                (t.show_sidebar, Icon::None, Some("Ctrl+Alt+S"))
+                (t.show_sidebar, Icon::Sidebar, Some("Ctrl+Alt+S"))
             }
             C::TogglePreviewPane => {
                 checked = config.show_preview_pane;
-                (t.show_preview, Icon::QuickLook, Some("Ctrl+Shift+I"))
+                (t.show_preview, Icon::PreviewPane, Some("Ctrl+Shift+I"))
             }
             C::TogglePathBar => {
                 checked = config.show_path_bar;
-                (t.show_path_bar, Icon::Folder, Some("Ctrl+Shift+P"))
+                (t.show_path_bar, Icon::PathBar, Some("Ctrl+Shift+P"))
             }
             C::ToggleStatusBar => {
                 checked = config.show_status_bar;
-                (t.show_status_bar, Icon::None, Some("Ctrl+/"))
+                (t.show_status_bar, Icon::StatusBar, Some("Ctrl+/"))
             }
             C::ToggleTabBar => {
                 checked = config.show_tab_bar || self.model.tabs.len() > 1;
                 enabled = self.model.tabs.len() < 2;
-                (t.show_tab_bar, Icon::None, Some("Ctrl+Shift+T"))
+                (t.show_tab_bar, Icon::TabBar, Some("Ctrl+Shift+T"))
             }
             C::TextSize(points) => {
                 checked = config.text_size == points;
@@ -710,46 +710,46 @@ impl FinderController {
             }
             C::ZoomIn => {
                 enabled = config.user_zoom_scale < 2.0;
-                (u.zoom_in, Icon::None, Some("Ctrl++"))
+                (u.zoom_in, Icon::ZoomIn, Some("Ctrl++"))
             }
             C::ZoomOut => {
                 enabled = config.user_zoom_scale > 0.75;
-                (u.zoom_out, Icon::None, Some("Ctrl+-"))
+                (u.zoom_out, Icon::ZoomOut, Some("Ctrl+-"))
             }
             C::ActualSize => {
                 enabled = (config.user_zoom_scale - 1.0).abs() > 0.001;
-                (u.actual_size, Icon::None, Some("Ctrl+0"))
+                (u.actual_size, Icon::ActualSize, Some("Ctrl+0"))
             }
             C::Refresh => (u.refresh, Icon::Refresh, Some("Ctrl+R")),
             C::Back => {
                 enabled = tab.can_go_back();
-                (a.back, Icon::Undo, Some("Ctrl+["))
+                (a.back, Icon::Back, Some("Ctrl+["))
             }
             C::Forward => {
                 enabled = tab.can_go_forward();
-                (a.forward, Icon::Redo, Some("Ctrl+]"))
+                (a.forward, Icon::Forward, Some("Ctrl+]"))
             }
             C::EnclosingFolder => {
                 enabled = self.enclosing_folder().is_some();
-                (a.enclosing_folder, Icon::Folder, Some("Alt+Up"))
+                (a.enclosing_folder, Icon::ParentFolder, Some("Alt+Up"))
             }
             C::EnclosingFolderInNewWindow => {
                 enabled = self.enclosing_folder().is_some();
-                (t.open_in_new_window, Icon::Folder, Some("Ctrl+Alt+Up"))
+                (t.open_in_new_window, Icon::OpenInWindow, Some("Ctrl+Alt+Up"))
             }
             C::GoTo(place) => {
                 enabled = place.location(&self.model).is_some();
                 match place {
-                    Place::Recents => (t.recents, Icon::Refresh, Some("Ctrl+Shift+F")),
-                    Place::Documents => (t.documents, Icon::Folder, Some("Ctrl+Shift+O")),
+                    Place::Recents => (t.recents, Icon::Recents, Some("Ctrl+Shift+F")),
+                    Place::Documents => (t.documents, Icon::File, Some("Ctrl+Shift+O")),
                     Place::Desktop => (t.desktop, Icon::Desktop, Some("Ctrl+Shift+D")),
                     Place::Downloads => (t.downloads, Icon::Downloads, Some("Ctrl+Alt+L")),
                     Place::Home => (t.home, Icon::Home, Some("Ctrl+Shift+H")),
-                    Place::Pictures => (t.pictures, Icon::Folder, None),
-                    Place::Music => (t.music, Icon::Folder, None),
-                    Place::Videos => (t.videos, Icon::Folder, None),
+                    Place::Pictures => (t.pictures, Icon::Pictures, None),
+                    Place::Music => (t.music, Icon::Music, None),
+                    Place::Videos => (t.videos, Icon::Videos, None),
                     Place::ThisPc => (t.this_pc, Icon::Computer, Some("Ctrl+Shift+C")),
-                    Place::Applications => (t.applications, Icon::Folder, Some("Ctrl+Shift+A")),
+                    Place::Applications => (t.applications, Icon::Applications, Some("Ctrl+Shift+A")),
                     Place::Trash => (t.recycle_bin, Icon::Trash, None),
                 }
             }
@@ -764,15 +764,15 @@ impl FinderController {
                 enabled = !config.recent_folders.is_empty();
                 (t.clear_menu, Icon::None, None)
             }
-            C::GoToFolder => (t.go_to_folder, Icon::Open, Some("Ctrl+Shift+G")),
-            C::ConnectToServer => (t.connect_to_server, Icon::Computer, Some("Ctrl+K")),
+            C::GoToFolder => (t.go_to_folder, Icon::GoToFolder, Some("Ctrl+Shift+G")),
+            C::ConnectToServer => (t.connect_to_server, Icon::Server, Some("Ctrl+K")),
             C::NextTab => {
                 enabled = self.model.tabs.len() > 1;
-                (a.next_tab, Icon::None, Some("Ctrl+Tab"))
+                (a.next_tab, Icon::NextTab, Some("Ctrl+Tab"))
             }
             C::PreviousTab => {
                 enabled = self.model.tabs.len() > 1;
-                (a.previous_tab, Icon::None, Some("Ctrl+Shift+Tab"))
+                (a.previous_tab, Icon::PreviousTab, Some("Ctrl+Shift+Tab"))
             }
         };
         enabled &= !in_the_trash || !is_for_files_in_use(command);
@@ -2031,6 +2031,7 @@ mod tests {
                     ((entries, commands), ctrl.selected_paths_for_active_view())
                 }));
                 for ((entries, commands), paths) in menus {
+                    assert_eq!(GlassMenuEntry::same_icon_twice(&entries), None);
                     for (id, label, enabled) in rows(&entries) {
                         assert!(!label.trim().is_empty());
                         let command = commands[id as usize - 1];

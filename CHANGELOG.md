@@ -40,6 +40,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Finder: search reaches everything.** *Enter* looks in the folder on show and all that is in it, and a button takes the same search to the whole PC, all its disks.
   - *Filter* keeps it to a kind of file, to what changed lately or to what is large, and *Save* puts the search in the sidebar as it is.
   - Files show as they are found, the nearest first. Accents do not matter, and neither does the order of the words. It used to stop six folders down, and to look only in the first disk.
+- **Each command of a menu has an icon of its own.** Compress and Extract no longer share the sheet of paper of Print, Copy Path and Duplicate are not a copy, and the places of the *Go* menu show what they are. The same goes for the desktop, the bar, the Dock's stacks, the launcher and the Activity Monitor. The new ones are drawn for Mako, and each tag shows the dot of its colour.
 - **Finder: smaller things.** A second click on a name writes it, the sections of the sidebar fold, and the size of the icons is on the status bar.
 - **Finder: a new sidebar.** Larger rows and a new set of icons, drawn for Mako, white in dark mode and black in light mode. The folder on screen is in the accent colour, on a pale pill. The sizes were measured on macOS.
   - Recents stands alone at the top, and a folder kept in Favorites has the icon of a folder.

@@ -3859,7 +3859,7 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
         GlassMenuIcon::Unpin => set::PIN_SLASH,
         GlassMenuIcon::Close | GlassMenuIcon::Quit => set::XMARK_CIRCLE,
         GlassMenuIcon::Taskbar => set::RECTANGLE_DOCK,
-        GlassMenuIcon::Autostart => set::BOLT,
+        GlassMenuIcon::Autostart | GlassMenuIcon::QuickActions => set::BOLT,
         GlassMenuIcon::Appearance => set::CIRCLE_LEFTHALF_FILL,
         GlassMenuIcon::Open => set::ARROW_UP_RIGHT_SQUARE,
         GlassMenuIcon::QuickLook => set::EYE,
@@ -3870,20 +3870,19 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
         GlassMenuIcon::Rename => set::PENCIL,
         GlassMenuIcon::Trash => set::TRASH,
         GlassMenuIcon::Delete => set::TRASH_SLASH,
-        GlassMenuIcon::Terminal => set::CHEVRON_LEFT_SLASH_CHEVRON_RIGHT,
         GlassMenuIcon::Reveal => set::VIEWFINDER,
         GlassMenuIcon::Info => set::INFO_CIRCLE,
         GlassMenuIcon::Tag => set::TAG,
-        GlassMenuIcon::NewTab => set::PLUS_SQUARE_ON_SQUARE,
+        GlassMenuIcon::Duplicate => set::PLUS_SQUARE_ON_SQUARE,
         GlassMenuIcon::Folder => set::FOLDER,
         GlassMenuIcon::File => set::DOC,
         GlassMenuIcon::Settings => set::GEAR_ALT,
         GlassMenuIcon::ForceQuit => set::XMARK_OCTAGON,
-        GlassMenuIcon::Sleep => set::MOON,
+        GlassMenuIcon::Sleep | GlassMenuIcon::Dark => set::MOON,
         GlassMenuIcon::Restart | GlassMenuIcon::Refresh => set::ARROW_CLOCKWISE,
         GlassMenuIcon::Shutdown => set::POWER,
         GlassMenuIcon::Lock => set::LOCK,
-        GlassMenuIcon::Hide => set::EYE_SLASH,
+        GlassMenuIcon::Hide | GlassMenuIcon::HiddenFiles => set::EYE_SLASH,
         GlassMenuIcon::ShowAll => set::MACWINDOW,
         GlassMenuIcon::Undo => set::ARROW_UTURN_LEFT,
         GlassMenuIcon::Redo => set::ARROW_UTURN_RIGHT,
@@ -3902,9 +3901,22 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
         GlassMenuIcon::Help => set::QUESTION_CIRCLE,
         GlassMenuIcon::ViewIcons => set::SQUARE_GRID_2X2,
         GlassMenuIcon::ViewList => set::LIST_BULLET,
+        GlassMenuIcon::Back => set::CHEVRON_LEFT,
+        GlassMenuIcon::Forward => set::CHEVRON_RIGHT,
+        GlassMenuIcon::Recents => set::CLOCK,
+        GlassMenuIcon::Pictures => set::PHOTO,
+        GlassMenuIcon::Music => set::MUSIC_NOTE,
+        GlassMenuIcon::Videos => set::FILM,
+        GlassMenuIcon::Pace => set::STOPWATCH,
+        GlassMenuIcon::More => set::ELLIPSIS_CIRCLE,
         GlassMenuIcon::ViewColumns => set::RECTANGLE_SPLIT_3X1,
         GlassMenuIcon::ViewGallery => {
             let alpha = mako_ui::icons::gallery_mask(side as u32, r * 2.0);
+            return RenderedLabel { width: side, height: side, alpha };
+        }
+        own => {
+            let alpha = mako_ui::menu_icons::mask(own, side as u32, r * 2.2);
+            let alpha = alpha.unwrap_or_else(|| vec![0; side * side]);
             return RenderedLabel { width: side, height: side, alpha };
         }
     };
@@ -4187,7 +4199,7 @@ mod tests {
         (size, crate::launcher::snapshots::over(&desktop, &glass))
     }
 
-    const EVERY_ICON: [GlassMenuIcon; 47] = {
+    const EVERY_ICON: [GlassMenuIcon; 103] = {
         use GlassMenuIcon as I;
         [
             I::Pin, I::Unpin, I::Close, I::Taskbar, I::Autostart, I::Appearance, I::Open, I::QuickLook, I::NewFolder,
@@ -4196,6 +4208,14 @@ mod tests {
             I::Hide, I::ShowAll, I::Undo, I::Redo, I::SelectAll, I::Search, I::Home, I::Downloads, I::Computer,
             I::Minimize, I::Maximize, I::TileLeft, I::TileRight, I::Center, I::Help, I::ViewIcons, I::ViewList,
             I::ViewColumns, I::ViewGallery,
+            I::Compress, I::Extract, I::Print, I::Duplicate, I::Alias, I::CopyPath, I::MoveHere,
+            I::TurnLeft, I::TurnRight, I::Pdf, I::Summary, I::FolderOfChosen, I::EmptyTrash,
+            I::Eject, I::Erase, I::Clipboard, I::DeselectAll, I::NewWindow, I::OpenInWindow, I::CloseWindow,
+            I::OpenInTab, I::CloseTab, I::CloseOthers, I::NextTab, I::PreviousTab, I::HideOthers, I::Sort, I::Group,
+            I::FoldersFirst, I::TabBar, I::Sidebar, I::SidebarAdd, I::SidebarRemove, I::PreviewPane,
+            I::PathBar, I::StatusBar, I::ZoomIn, I::ZoomOut, I::ActualSize, I::Back, I::Forward, I::ParentFolder,
+            I::GoToFolder, I::Explorer, I::Recents, I::Pictures, I::Music, I::Videos, I::Applications, I::Server,
+            I::SmartFolder, I::Light, I::GlassLight, I::GlassDark, I::Pace, I::More,
         ]
     };
 
@@ -4205,12 +4225,12 @@ mod tests {
     #[ignore = "writes a PNG snapshot for manual review"]
     fn menu_icons_snapshot() {
         let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
-        let (w, h) = (48 * 12, 48 * 12);
+        let (w, h) = (48 * 12, 48 * 20);
         let mut rgb = vec![255u8; w * h * 3];
         for (half, scale) in [1.0f32, 2.0].into_iter().enumerate() {
             for (i, icon) in EVERY_ICON.into_iter().enumerate() {
                 let mask = rasterize_icon_mask(icon, 6.1 * scale);
-                let (x0, y0) = (i % 12 * 48 + 24 - mask.width / 2, (i / 12 + half * 6) * 48 + 24 - mask.height / 2);
+                let (x0, y0) = (i % 12 * 48 + 24 - mask.width / 2, (i / 12 + half * 10) * 48 + 24 - mask.height / 2);
                 for (at, &a) in mask.alpha.iter().enumerate() {
                     let px = (y0 + at / mask.width) * w + x0 + at % mask.width;
                     rgb[px * 3..][..3].fill(255 - a);

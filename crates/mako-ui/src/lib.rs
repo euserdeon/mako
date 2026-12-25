@@ -20,6 +20,8 @@ pub mod cupertino;
 pub mod geom;
 pub mod glass_surface;
 pub mod icons;
+pub mod line_icons;
+pub mod menu_icons;
 pub mod motion;
 pub mod sdf;
 pub mod text;
