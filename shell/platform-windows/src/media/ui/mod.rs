@@ -1643,7 +1643,12 @@ impl MediaApp {
         self.sleep_guard
             .set_inhibit(!self.minimized && self.session.should_inhibit_display_sleep());
 
-        window.set_animating(decision.should_animate);
+        // The targets above may have just moved: at the end of a film, or paused from the keyboard,
+        // nothing else asks for the frames that bring the controls back. A notice goes by itself.
+        let settling = !self.minimized
+            && !modal_open
+            && (self.motion.is_moving() || self.status_notice.is_some());
+        window.set_animating(decision.should_animate || settling);
 
         let want_hidden = !self.minimized
             && !modal_open
