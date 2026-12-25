@@ -838,6 +838,53 @@ impl TextEngine {
         self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
     }
 
+    /// Draws `text` in `rect` with each digit in a cell as wide as the widest digit, so a
+    /// running readout does not shift sideways as its digits change. `align` places it: 0 at
+    /// the left, 0.5 in the middle, 1 at the right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tabular(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size: f32,
+        argb: u32,
+        align: f32,
+    ) {
+        let cell = ('0'..='9')
+            .map(|digit| self.measure_width(digit.encode_utf8(&mut [0; 4]), face, size))
+            .fold(0.0_f32, f32::max);
+        // Measured twice rather than kept: a running stopwatch draws this every frame, and
+        // a frame allocates nothing.
+        let mut total = 0.0;
+        for ch in text.chars() {
+            total += if ch.is_ascii_digit() {
+                cell
+            } else {
+                self.measure_width(ch.encode_utf8(&mut [0; 4]), face, size)
+            };
+        }
+        let mut x = (rect.x + (rect.width - total) * align).max(rect.x).round();
+        let mut clipped = canvas.with_clip(ClipRect::from_rect_f(rect));
+        for ch in text.chars() {
+            let own = self.measure_width(ch.encode_utf8(&mut [0; 4]), face, size);
+            let width = if ch.is_ascii_digit() { cell } else { own };
+            let at = (x + (width - own) * 0.5).round();
+            // Room past the glyph's advance for its edge.
+            let slot = RectF::new(at, rect.y, own + size * 0.25, rect.height);
+            self.draw_text_in_rect(
+                &mut clipped,
+                ch.encode_utf8(&mut [0; 4]),
+                slot,
+                face,
+                size,
+                argb,
+            );
+            x += width;
+        }
+    }
+
     /// Draws up to 2 centered lines of text (used for Icon/Grid View labels).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_two_lines_centered(

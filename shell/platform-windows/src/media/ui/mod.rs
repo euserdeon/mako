@@ -54,7 +54,7 @@ use crate::app_window::{
     WinCursor, WinModifiers, standard_chrome_hit_test, vk, windows_apps_use_dark_theme,
 };
 use crate::display_clock::display_period;
-use crate::dpi::pointer_monitor_metrics;
+use crate::dpi::{displays, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::MediaIpcServer;
 use crate::finder_window::{
@@ -72,6 +72,8 @@ use crate::system_ui_language;
 
 const DEFAULT_SIZE: (f32, f32) = (1040.0, 640.0);
 const PREFS_FILE: &str = "media.json";
+/// Where the pointer is when it is not over the window: over none of the controls, which can hide.
+const POINTER_AWAY: (f32, f32) = (-1.0, -1.0);
 const HUD_IDLE_HIDE_DELAY: Duration = Duration::from_millis(2_600);
 const RESIZE_COALESCE_IDLE: Duration = Duration::from_millis(120);
 const PRESENT_ATTEMPTS: u8 = 3;
@@ -155,9 +157,9 @@ fn unix_secs_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn centered_rect(primary: MonitorMetrics) -> ScreenRect {
-    let wa = primary.work_area;
-    let s = primary.dpi_scale.clamp(1.0, 2.5);
+fn centered_rect(monitor: MonitorMetrics) -> ScreenRect {
+    let wa = monitor.work_area;
+    let s = monitor.dpi_scale.clamp(1.0, 2.5);
     let w = (DEFAULT_SIZE.0 * s).round().min(wa.width as f32 - 40.0) as i32;
     let h = (DEFAULT_SIZE.1 * s).round().min(wa.height as f32 - 40.0) as i32;
     ScreenRect::new(
@@ -465,8 +467,19 @@ fn control_damage_rect(layout: &Layout, ctrl: Control) -> RectF {
     }
 }
 
+/// Where the window of a test opens: off the main display, where somebody may be working.
+fn test_monitor() -> MonitorMetrics {
+    displays()
+        .into_iter()
+        .find(|display| !display.primary)
+        .map_or_else(pointer_monitor_metrics, |display| display.metrics)
+}
+
 /// Runs the native Mako Media application (`mako-media.exe`).
-pub fn run_media_app(initial_paths: Vec<PathBuf>) -> Result<(), PortError> {
+///
+/// With `test_ms` it is a test's, which ends by itself after that long: it takes no focus, hears no
+/// other program and is not told to Windows as what plays now.
+pub fn run_media_app(initial_paths: Vec<PathBuf>, test_ms: Option<u32>) -> Result<(), PortError> {
     let appearance = load_shell_appearance();
     let os_dark = windows_apps_use_dark_theme();
     let host_dark = appearance.interface.dark(os_dark);
@@ -476,15 +489,21 @@ pub fn run_media_app(initial_paths: Vec<PathBuf>) -> Result<(), PortError> {
 
     let prefs_path = default_media_prefs_path();
     let prefs = load_media_prefs(&prefs_path);
-    let primary = pointer_monitor_metrics();
-    let rect = centered_rect(primary);
+    let monitor = if test_ms.is_some() { test_monitor() } else { pointer_monitor_metrics() };
+    let rect = centered_rect(monitor);
     let fonts: SystemFonts = Win32FontSource.load_ui_fonts();
 
     let mut window = MakoAppWindow::create(&AppWindowConfig::media(rect, host_dark, true))?;
     window.set_title(media_strings_in(resolved_lang).app_title);
 
     let (ipc_tx, ipc_rx) = mpsc::channel();
-    let _ipc_server = MediaIpcServer::start(ipc_tx, window.wake_handle());
+    let _ipc_server = match test_ms {
+        Some(ms) => {
+            window.start_smoke_timer(ms);
+            None
+        }
+        None => MediaIpcServer::start(ipc_tx, window.wake_handle()),
+    };
 
     let mut app = MediaApp::new(
         &fonts,
@@ -495,6 +514,7 @@ pub fn run_media_app(initial_paths: Vec<PathBuf>) -> Result<(), PortError> {
         prefs,
         prefs_path,
         ipc_rx,
+        test_ms.is_some(),
     );
 
     if !initial_paths.is_empty() {
@@ -563,6 +583,8 @@ struct MediaApp {
     hovered: Option<Control>,
     pressed: Option<Control>,
     focused: Option<Control>,
+    /// The focus came with Tab, so its ring shows; a click needs none.
+    focus_ring: bool,
     dragging: Option<DragTarget>,
     last_pointer: (f32, f32),
     last_pointer_activity: Instant,
@@ -599,16 +621,17 @@ impl MediaApp {
         prefs: MediaPreferences,
         prefs_path: PathBuf,
         ipc_rx: Receiver<MediaMessage>,
+        is_test: bool,
     ) -> Self {
         let (width, height, dpi_scale) = window.client_size_and_dpi();
         let lang = appearance.menu_bar.language.resolve(system_lang);
         let tokens = ThemeTokens::from_appearance(&appearance, os_dark);
         let wake_handle = window.wake_handle();
         let menu_capture = window.ensure_dcomp_ctx().as_deref().map(start_menu_capture);
-        let (smtc, smtc_rx) = match MediaSmtcPublisher::new(window.hwnd(), wake_handle) {
-            Some((publisher, rx)) => (Some(publisher), Some(rx)),
-            None => (None, None),
-        };
+        let (smtc, smtc_rx) = (!is_test)
+            .then(|| MediaSmtcPublisher::new(window.hwnd(), wake_handle))
+            .flatten()
+            .unzip();
 
         let mut presenter = VideoPresenter::new(width.max(1), height.max(1), false).ok();
         let d3d11_device = presenter.as_ref().map(|p| p.device().clone());
@@ -712,8 +735,9 @@ impl MediaApp {
             hovered: None,
             pressed: None,
             focused: None,
+            focus_ring: false,
             dragging: None,
-            last_pointer: (0.0, 0.0),
+            last_pointer: POINTER_AWAY,
             last_pointer_activity: now,
             start_instant: now,
             last_tick: now,
@@ -1348,6 +1372,8 @@ impl MediaApp {
             }
             BackendEvent::Error { generation, error } => {
                 if self.session.on_error(generation, error) {
+                    // Nothing more is asked of the file, so its threads can sleep.
+                    self.backend.pause();
                     self.audio_sink.pause();
                     self.clock.set_paused(true, now_us);
                     self.damage.mark(hud_capsule_bounds(&self.layout));
@@ -1372,8 +1398,6 @@ impl MediaApp {
         if matches!(self.session.state(), PlaybackState::Playing) {
             self.session
                 .on_progress(cur_gen, self.clock.raw_pts_us(now_us));
-                    // Nothing more is asked of the file, so its threads can sleep.
-                    self.backend.pause();
         }
 
         for _ in 0..8 {
@@ -1663,7 +1687,7 @@ impl MediaApp {
             );
             Some(SubtitleCompositor::paint_key(
                 &sub_content,
-                sub_vp,
+                self.layout.subtitle_place(&sub_content),
                 &self.subtitle_style,
             ))
         } else {
@@ -1816,7 +1840,7 @@ impl MediaApp {
         self.visual.subtitle_key = if has_video && has_media {
             Some(SubtitleCompositor::paint_key(
                 &sub_content,
-                sub_vp,
+                self.layout.subtitle_place(&sub_content),
                 &self.subtitle_style,
             ))
         } else {
@@ -1868,7 +1892,7 @@ impl MediaApp {
             chapters: &self.metadata.chapters,
             hovered: self.hovered,
             pressed: self.pressed,
-            focused: self.focused,
+            focused: self.focused.filter(|_| self.focus_ring),
             scrub_hover_fraction: self.scrub.hover_fraction(),
             scrub_hover_pts_us: self.scrub.hover_pts_us(),
             scrub_chapter_title: scrub_chapter,
@@ -2496,6 +2520,7 @@ impl MediaApp {
                         }
                     };
                     self.focused = Some(next);
+                    self.focus_ring = true;
                 }
                 if let Some(c) = prev_focused {
                     self.damage.mark(control_damage_rect(&self.layout, c));
@@ -2736,6 +2761,7 @@ impl AppWindowHandler for MediaApp {
                 }
             }
             AppWindowEvent::MouseLeave => {
+                self.last_pointer = POINTER_AWAY;
                 if self.lights.state.on_pointer_leave() {
                     self.chrome_anim.sync_targets(&self.lights.state);
                     self.damage.mark(top_bar_bounds(&self.layout));
@@ -2779,6 +2805,7 @@ impl AppWindowHandler for MediaApp {
                         }
                         self.pressed = Some(ctrl);
                         self.focused = Some(ctrl);
+                        self.focus_ring = false;
                         self.damage.mark(control_damage_rect(&self.layout, ctrl));
                         match ctrl {
                             Control::SeekBar => {
@@ -3033,7 +3060,7 @@ impl AppWindowHandler for MediaApp {
                     }
                 }
             }
-            AppWindowEvent::CloseRequested => {
+            AppWindowEvent::CloseRequested | AppWindowEvent::SmokeTimeout => {
                 self.closing = true;
                 self.persist_prefs();
                 window.request_close();
@@ -3067,13 +3094,8 @@ impl AppWindowHandler for MediaApp {
         let monitor_rect = window.monitor_rect();
         let dpi_scale = self.dpi_scale;
         let entries = self.build_menu_entries(kind, window.is_full_screen());
-        let theme = if self.tokens.dark
-            || (self.metadata.has_video && self.session.state().has_loaded_media())
-        {
-            DockTheme::dark()
-        } else {
-            DockTheme::light()
-        };
+        let theme = DockTheme::from_mode(self.appearance.glass_mode(self.os_dark))
+            .with_appearance(self.appearance, self.os_dark);
         let dcomp_ctx = window.ensure_dcomp_ctx();
         let capture = self.menu_capture.as_ref().and_then(wait_for_menu_capture);
         let out_slot = Rc::clone(&self.pending_modal_cmd);

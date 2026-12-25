@@ -563,58 +563,6 @@ impl Scene {
         }
     }
 
-    /// Draws `text` in `rect` with each digit in a cell as wide as the widest digit, so a
-    /// running readout does not shift sideways as its digits change. `align` places it: 0 at
-    /// the left, 0.5 in the middle, 1 at the right.
-    fn draw_tabular(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        text: &str,
-        rect: RectF,
-        size: f32,
-        argb: u32,
-        align: f32,
-    ) {
-        let face = FontFace::Regular;
-        let cell = ('0'..='9')
-            .map(|digit| {
-                self.text
-                    .measure_width(digit.encode_utf8(&mut [0; 4]), face, size)
-            })
-            .fold(0.0_f32, f32::max);
-        // Measured twice rather than kept: a running stopwatch draws this every frame, and
-        // a frame allocates nothing.
-        let mut total = 0.0;
-        for ch in text.chars() {
-            total += if ch.is_ascii_digit() {
-                cell
-            } else {
-                self.text
-                    .measure_width(ch.encode_utf8(&mut [0; 4]), face, size)
-            };
-        }
-        let mut x = (rect.x + (rect.width - total) * align).max(rect.x).round();
-        let mut clipped = canvas.with_clip(RenderClip::from_rect_f(rect));
-        for ch in text.chars() {
-            let own = self
-                .text
-                .measure_width(ch.encode_utf8(&mut [0; 4]), face, size);
-            let width = if ch.is_ascii_digit() { cell } else { own };
-            let at = (x + (width - own) * 0.5).round();
-            // Room past the glyph's advance for its edge.
-            let slot = RectF::new(at, rect.y, own + size * 0.25, rect.height);
-            self.text.draw_text_in_rect(
-                &mut clipped,
-                ch.encode_utf8(&mut [0; 4]),
-                slot,
-                face,
-                size,
-                argb,
-            );
-            x += width;
-        }
-    }
-
     pub(super) fn draw_stopwatch(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -630,10 +578,11 @@ impl Scene {
         let stopwatch = &view.data.stopwatch;
         let now = view.clocks.now_ms;
         let elapsed = stopwatch.elapsed_ms(now);
-        self.draw_tabular(
+        self.text.draw_tabular(
             canvas,
             &format_stopwatch(elapsed, strings.lang),
             page.readout,
+            FontFace::Regular,
             (64.0 * s).round(),
             palette.primary,
             0.5,
@@ -724,10 +673,11 @@ impl Scene {
                 size,
                 color,
             );
-            self.draw_tabular(
+            self.text.draw_tabular(
                 &mut list,
                 &format_stopwatch(ms, strings.lang),
                 text,
+                FontFace::Regular,
                 size,
                 color,
                 1.0,

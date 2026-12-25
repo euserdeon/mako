@@ -5,6 +5,8 @@
 //! Single-instance native media player: a second launch forwards any CLI media/subtitle file paths
 //! (or focuses the running window) over `\\.\pipe\mako-media-<user>` and exits. All OS, GPU,
 //! audio, and decoder interop lives inside `platform-windows`.
+//!
+//! `--smoke-test-ms <ms>` is for tests: an instance of its own, which hears nobody and ends by itself.
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
@@ -24,19 +26,26 @@ fn main() -> anyhow::Result<()> {
     enable_per_monitor_v2();
 
     let mut enqueue = false;
+    let mut test_ms = None;
     let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--enqueue" || arg == "-e" {
             enqueue = true;
-            continue;
-        }
-        let p = PathBuf::from(arg);
-        if !p.as_os_str().is_empty() {
-            paths.push(p);
+        } else if arg == "--smoke-test-ms" {
+            let ms = args.next().and_then(|ms| ms.to_str()?.parse::<u32>().ok());
+            test_ms = Some(ms.unwrap_or(1_000).clamp(50, 120_000));
+        } else if !arg.is_empty() {
+            // Whole, as the one that runs may have been started in another folder.
+            paths.push(std::path::absolute(&arg).unwrap_or_else(|_| PathBuf::from(&arg)));
         }
     }
 
-    let _instance = match SingleInstanceGuard::acquire_named(r"Local\MakoMedia_SingleInstance_v1") {
+    let instance = match test_ms {
+        Some(_) => format!(r"Local\MakoMedia_Test_{}", std::process::id()),
+        None => r"Local\MakoMedia_SingleInstance_v1".to_string(),
+    };
+    let _instance = match SingleInstanceGuard::acquire_named(&instance) {
         Ok(guard) => guard,
         Err(PortError::AlreadyRunning) => {
             let pipe = default_media_pipe_name();
@@ -51,5 +60,5 @@ fn main() -> anyhow::Result<()> {
         Err(err) => return Err(err).context("acquiring the Mako Media instance lock"),
     };
 
-    run_media_app(paths).context("running Mako Media")
+    run_media_app(paths, test_ms).context("running Mako Media")
 }

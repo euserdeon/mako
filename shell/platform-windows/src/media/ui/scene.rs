@@ -197,7 +197,7 @@ impl MediaScene {
                     pixels,
                     width,
                     height,
-                    sub_vp,
+                    layout.subtitle_place(view.subtitle_content),
                     s,
                     view.subtitle_style,
                     view.subtitle_content,
@@ -458,7 +458,7 @@ impl MediaScene {
                 canvas,
                 badge,
                 badge_r,
-                FontFace::Mono,
+                FontFace::Regular,
                 (Typography::FOOTNOTE * s).round(),
                 tokens.muted,
             );
@@ -689,21 +689,23 @@ impl MediaScene {
         };
         let elapsed_str = format_time_us(view.position_us);
         let total_str = format_time_us(view.duration_us.unwrap_or(0));
-        self.text.draw_text_in_rect(
+        self.text.draw_tabular(
             canvas,
             &elapsed_str,
             layout.time_elapsed_rect,
-            FontFace::Mono,
+            FontFace::Regular,
             (Typography::FOOTNOTE * s).round(),
             time_col,
+            0.0,
         );
-        self.text.draw_text_right(
+        self.text.draw_tabular(
             canvas,
             &total_str,
             layout.time_total_rect,
-            FontFace::Mono,
+            FontFace::Regular,
             (Typography::FOOTNOTE * s).round(),
             time_col,
+            1.0,
         );
 
         // 2. Volume slider.
@@ -1008,13 +1010,14 @@ impl MediaScene {
                 pop.width - pad * 2.0,
                 (16.0 * s).round(),
             );
-            self.text.draw_text_centered(
+            self.text.draw_tabular(
                 canvas,
                 &ts,
                 ts_rect,
-                FontFace::Mono,
+                FontFace::Regular,
                 (Typography::FOOTNOTE * s).round(),
                 ts_color,
+                0.5,
             );
             if let Some(ch) = view.scrub_chapter_title {
                 let ch_rect = RectF::new(
@@ -1040,13 +1043,14 @@ impl MediaScene {
                 let ts_rect = RectF::new(pop.x + pad_x, pop.y + pad_y, inner_w, (16.0 * s).round());
                 let ch_rect =
                     RectF::new(pop.x + pad_x, ts_rect.bottom(), inner_w, (15.0 * s).round());
-                self.text.draw_text_centered(
+                self.text.draw_tabular(
                     canvas,
                     &ts,
                     ts_rect,
-                    FontFace::Mono,
+                    FontFace::Regular,
                     (Typography::FOOTNOTE * s).round(),
                     ts_color,
+                    0.5,
                 );
                 self.text.draw_text_centered(
                     canvas,
@@ -1058,13 +1062,14 @@ impl MediaScene {
                 );
             } else {
                 let ts_rect = RectF::new(pop.x + pad_x, pop.y, inner_w, pop.height);
-                self.text.draw_text_centered(
+                self.text.draw_tabular(
                     canvas,
                     &ts,
                     ts_rect,
-                    FontFace::Mono,
+                    FontFace::Regular,
                     (Typography::FOOTNOTE * s).round(),
                     ts_color,
+                    0.5,
                 );
             }
         }

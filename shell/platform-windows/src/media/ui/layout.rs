@@ -9,6 +9,8 @@ use mako_chrome::{
 use media_core::{PlaybackSpeed, VideoViewport};
 use shell_ui::RectF;
 
+use crate::media::SubtitleRenderContent;
+
 /// Standard title bar height in DIPs.
 pub(crate) const TOP_BAR_H_DIP: f32 = 44.0;
 /// Floating bottom transport HUD capsule width cap in DIPs.
@@ -81,6 +83,8 @@ pub(crate) struct Layout {
     pub title_rect: RectF,
     pub stage_rect: RectF,
     pub hud_capsule: RectF,
+    /// The controls show on top of a film, and hide what is behind them.
+    pub hud_over_film: bool,
     pub seek_track: RectF,
     pub seek_hit: RectF,
     pub time_elapsed_rect: RectF,
@@ -173,7 +177,7 @@ impl Layout {
         }
 
         // Empty state centered drop/open card.
-        let card_w = snap(360.0).min((stage_w - snap(32.0)).max(200.0));
+        let card_w = snap(400.0).min((stage_w - snap(32.0)).max(200.0));
         let card_h = snap(220.0).min((h - top_h - snap(32.0)).max(150.0));
         let empty_card = RectF::new(
             ((stage_w - card_w) * 0.5).round(),
@@ -456,6 +460,7 @@ impl Layout {
             title_rect,
             stage_rect,
             hud_capsule,
+            hud_over_film: hud_interactive && input.has_video && input.has_media,
             seek_track,
             seek_hit,
             time_elapsed_rect,
@@ -587,6 +592,16 @@ impl Layout {
             height: self.stage_rect.height,
         }
     }
+
+    /// Where `content` is painted. Plain words move above the controls while these show; pictures
+    /// and styled subtitles have a place of their own on the film.
+    pub(crate) fn subtitle_place(&self, content: &SubtitleRenderContent<'_>) -> VideoViewport {
+        let mut place = self.subtitle_viewport();
+        if self.hud_over_film && matches!(content, SubtitleRenderContent::Text(_)) {
+            place.height = (self.hud_capsule.y - place.y).clamp(0.0, place.height);
+        }
+        place
+    }
 }
 
 /// Formats microseconds into compact `MM:SS` or `H:MM:SS` playback timestamps.
@@ -617,6 +632,32 @@ pub(crate) fn format_speed(speed: PlaybackSpeed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_go_above_the_controls_while_these_show_and_come_back() {
+        let shown = |hud_alpha| {
+            Layout::compute(LayoutInput {
+                width: 1040,
+                height: 640,
+                dpi_scale: 1.0,
+                full_screen: false,
+                has_media: true,
+                has_video: true,
+                hud_alpha,
+                playlist_progress: 0.0,
+                playlist_len: 1,
+                playlist_scroll_px: 0.0,
+            })
+        };
+        let words = SubtitleRenderContent::Text(Vec::new());
+        let (with, without) = (shown(1.0), shown(0.0));
+        let place = with.subtitle_place(&words);
+        assert_eq!(place.y + place.height, with.hud_capsule.y);
+        assert_eq!(without.subtitle_place(&words), without.subtitle_viewport());
+        // What has a place of its own on the film stays there.
+        let own = with.subtitle_place(&SubtitleRenderContent::Empty);
+        assert_eq!(own, with.subtitle_viewport());
+    }
 
     #[test]
     fn layout_builds_pixel_snapped_controls_and_tab_order_across_dpis() {
