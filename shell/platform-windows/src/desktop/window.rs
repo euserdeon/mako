@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_F4,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F4, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
@@ -220,7 +221,18 @@ unsafe extern "system" fn desktop_proc(
     let input = match message {
         WM_LBUTTONDOWN => Input::Down(place, pointer(lparam), held(), 1),
         WM_LBUTTONDBLCLK => Input::Down(place, pointer(lparam), held(), 2),
-        WM_MOUSEMOVE => Input::Move(place, pointer(lparam)),
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: Asks to be told when the pointer leaves this thread's own window.
+            let _ = unsafe { TrackMouseEvent(&raw mut track) };
+            Input::Move(place, pointer(lparam))
+        }
+        WM_MOUSELEAVE => Input::Leave(place),
         WM_LBUTTONUP => Input::Up,
         WM_CAPTURECHANGED | WM_CANCELMODE => Input::CaptureLost,
         WM_RBUTTONDOWN => Input::Menu(place, pointer(lparam)),

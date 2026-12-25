@@ -48,7 +48,9 @@ impl DirtyRegion {
     pub const STATUS: Self = Self(1 << 3);
     pub const TRAFFIC_LIGHTS: Self = Self(1 << 4);
     pub const PATH_BAR: Self = Self(1 << 5);
-    pub const FULL: Self = Self(0x3F);
+    /// The film that Quick Look plays is at another frame.
+    pub const FILM: Self = Self(1 << 6);
+    pub const FULL: Self = Self(0x7F);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -69,6 +71,15 @@ impl DirtyRegion {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+}
+
+/// A film to play, and where its picture is.
+#[derive(Debug, Clone, Copy)]
+pub struct FilmPlace<'a> {
+    pub entry: &'a FileEntry,
+    pub rect: RectF,
+    /// It fills `rect` as it is, rather than be the picture of a file.
+    pub is_large: bool,
 }
 
 /// Modifier key state attached to pointer and keyboard events.
@@ -879,6 +890,68 @@ impl FinderController {
         }
     }
 
+    /// The film that plays now, if one does: the one under the pointer, where its picture is large
+    /// enough to be watched, or the one Quick Look shows.
+    pub fn film_to_play(&self) -> Option<FilmPlace<'_>> {
+        /// Points: the pictures of a list are smaller, and stay still.
+        const LEAST: f32 = 32.0;
+        let (model, layout) = (&self.model, &self.layout);
+        if self.reduced_motion || !model.window_focused {
+            return None;
+        }
+        let place = |entry, rect, is_large| Some(FilmPlace { entry, rect, is_large });
+        let shows = |shown: &QuickLookState| matches!(shown.content, QuickLookContent::Image { .. });
+        let found = if let Some(looked_at) = model.quick_look.as_ref() {
+            let body = layout.quick_look.as_ref().filter(|_| shows(looked_at))?.body_rect;
+            place(&looked_at.entry, body, true)
+        } else {
+            let is_busy = model.go_to_folder.is_some()
+                || model.batch_rename.is_some()
+                || model.rename.is_some()
+                || model.drag.is_some()
+                || self.marquee_drag.is_some()
+                || self.resize_drag.is_some();
+            if is_busy {
+                return None;
+            }
+            let tab = model.active_tab();
+            match self.hovered {
+                FinderHitTarget::IconCell(idx) => {
+                    let cell = layout.icon_cells.iter().find(|cell| cell.visible_idx == idx)?;
+                    place(tab.visible_entry(idx)?, cell.icon_rect, false)
+                }
+                FinderHitTarget::GalleryStage => {
+                    let shown = model.gallery.as_ref().filter(|shown| shows(shown))?;
+                    place(&shown.entry, layout.gallery?.stage, true)
+                }
+                FinderHitTarget::InspectorPreview => match (layout.miller_inspector, layout.preview_inspector.as_ref()) {
+                    (Some(column), _) => place(tab.active_entry_for_view(ViewMode::Columns)?, column.preview_rect, false),
+                    (None, Some(panel)) => match tab.selected_entries().as_slice() {
+                        [entry] => place(entry, panel.preview_rect, false),
+                        _ => None,
+                    },
+                    (None, None) => None,
+                },
+                _ => None,
+            }
+        };
+        found.filter(|film| {
+            !film.entry.is_dir
+                && finder_core::FileKind::is_previewable_film(&film.entry.extension)
+                && film.rect.width >= LEAST * layout.scale
+                && !model.is_network_path(&film.entry.path)
+        })
+    }
+
+    /// What is at `rect`, where a film plays or just did, shows something else.
+    pub fn mark_film(&mut self, rect: RectF) {
+        if self.model.quick_look.is_some() {
+            self.mark_dirty(DirtyRegion::FILM);
+        } else {
+            self.mark_content_part(rect);
+        }
+    }
+
     /// Another thing is under the pointer: only the two of them look different.
     fn mark_hover(&mut self, before: FinderHitTarget, now: FinderHitTarget) {
         for hit in [before, now] {
@@ -890,6 +963,7 @@ impl FinderController {
                 | FinderHitTarget::MillerColumnDivider(_)
                 | FinderHitTarget::ScrollbarTrack
                 | FinderHitTarget::ContentEmpty
+                | FinderHitTarget::InspectorPreview
                 | FinderHitTarget::InspectorBackground
                 | FinderHitTarget::PathBarBackground => {}
                 _ => match self.hover_part(hit) {
@@ -1825,7 +1899,7 @@ impl FinderController {
             }
             FinderHitTarget::BatchRenameSheet => {}
             FinderHitTarget::GoToFolderInput | FinderHitTarget::GoToFolderSheet => {}
-            FinderHitTarget::InspectorBackground => {}
+            FinderHitTarget::InspectorPreview | FinderHitTarget::InspectorBackground => {}
             FinderHitTarget::TrafficLight(_)
                 if self.chrome.on_pointer_down(&self.layout.traffic_lights, x, y) =>
             {
@@ -5117,6 +5191,98 @@ mod tests {
         press(&mut ctrl, KeyCode::Char('2'), Modifiers { ctrl: true, ..Default::default() });
         assert!(ctrl.follow_gallery().is_none());
         assert!(ctrl.model.gallery.is_none());
+    }
+
+    /// Files of these names, seen as icons.
+    fn controller_with_files(names: &[(&str, bool)]) -> FinderController {
+        let mut ctrl = sample_controller();
+        ctrl.model.window_focused = true;
+        let entries = names
+            .iter()
+            .map(|&(name, is_dir)| {
+                let raw = FsEntryRaw {
+                    name: name.to_string(),
+                    path: PathBuf::from(r"C:\Users\Deon").join(name),
+                    is_dir,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 10,
+                    modified_unix_secs: 1_700_000_000,
+                    created_unix_secs: 1_700_000_000,
+                    accessed_unix_secs: 0,
+                    extension: name.rsplit('.').next().unwrap_or_default().to_string(),
+                };
+                FileEntry::from_raw(raw, Vec::new())
+            })
+            .collect();
+        ctrl.model.active_tab_mut().set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+        press(&mut ctrl, KeyCode::Char('1'), Modifiers { ctrl: true, ..Default::default() });
+        ctrl.recompute_layout();
+        ctrl
+    }
+
+    #[test]
+    fn a_film_plays_under_the_pointer_and_nowhere_else() {
+        let mut ctrl = controller_with_files(&[("a.mp4", false), ("b.png", false), ("c.mov", false), ("films.mkv", true)]);
+        assert_eq!(ctrl.model.config.view_mode, ViewMode::Icons);
+        let mut over = Vec::new();
+        for idx in 0..4 {
+            let cell = *ctrl.layout.icon_cells.iter().find(|cell| cell.visible_idx == idx).expect("a cell");
+            let (x, y) = (cell.icon_rect.center_x(), cell.icon_rect.center_y());
+            ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
+            if let Some(film) = ctrl.film_to_play() {
+                assert_eq!(film.rect, cell.icon_rect);
+                assert!(!film.is_large);
+                over.push(film.entry.name.clone());
+            }
+        }
+        assert_eq!(over, ["a.mp4", "c.mov"], "no photo, and no folder that is called as one");
+
+        let is_film = |cell: &&crate::layout::IconCellLayout| {
+            ctrl.model.active_tab().visible_entry(cell.visible_idx).is_some_and(|entry| entry.name == "a.mp4")
+        };
+        let film = *ctrl.layout.icon_cells.iter().find(is_film).expect("the film");
+        let (x, y) = (film.icon_rect.center_x(), film.icon_rect.center_y());
+        ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
+        assert!(ctrl.film_to_play().is_some());
+        ctrl.model.window_focused = false;
+        assert!(ctrl.film_to_play().is_none(), "the user is in another window");
+        ctrl.model.window_focused = true;
+        ctrl.set_reduced_motion(true);
+        assert!(ctrl.film_to_play().is_none());
+        ctrl.set_reduced_motion(false);
+        ctrl.handle_input(UiInput::PointerLeave);
+        assert!(ctrl.film_to_play().is_none());
+    }
+
+    #[test]
+    fn the_gallery_and_quick_look_play_the_film_they_show() {
+        let mut ctrl = controller_with_files(&[("a.mp4", false), ("b.png", false)]);
+        let still = || QuickLookContent::Image {
+            bitmap: shell_core::IconBitmap::new(2, 2, vec![0xFF_000000; 4]),
+            natural_width: 2,
+            natural_height: 2,
+        };
+        press(&mut ctrl, KeyCode::Char('4'), Modifiers { ctrl: true, ..Default::default() });
+        ctrl.follow_gallery().expect("the film is asked for");
+        let stage = ctrl.layout.gallery.expect("the gallery").stage;
+        let (x, y) = (stage.center_x(), stage.center_y());
+        ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
+        assert!(ctrl.film_to_play().is_none(), "not before its picture is there");
+        ctrl.model.gallery.as_mut().expect("the gallery").content = still();
+        let film = ctrl.film_to_play().expect("it plays");
+        assert!(film.is_large && film.rect == stage);
+
+        // Quick Look plays by itself: it was opened to look at that file.
+        press(&mut ctrl, KeyCode::Space, Modifiers::default());
+        ctrl.handle_input(UiInput::PointerLeave);
+        assert!(ctrl.film_to_play().is_none());
+        ctrl.model.quick_look.as_mut().expect("Quick Look").content = still();
+        let body = ctrl.layout.quick_look.as_ref().expect("its sheet").body_rect;
+        assert!(ctrl.film_to_play().is_some_and(|film| film.is_large && film.rect == body));
+        press(&mut ctrl, KeyCode::Escape, Modifiers::default());
+        assert!(ctrl.film_to_play().is_none());
     }
 
     #[test]

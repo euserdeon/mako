@@ -58,6 +58,23 @@ pub fn draw_media_preview(
     canvas.blit_bitmap(bitmap, dst, 1.0);
 }
 
+/// Paints `frame` of a film where its `still` picture is, and nothing else: a frame of the film has
+/// no holes, so it can go over the last one. Returns where that is.
+pub fn draw_film_frame(canvas: &mut Canvas<'_>, still: &IconBitmap, frame: &IconBitmap, room: RectF, pad_px: f32) -> RectF {
+    let dst = film_rect(still, room, pad_px);
+    canvas.blit_bitmap(frame, dst, 1.0);
+    dst
+}
+
+/// Where a film is shown in `room`: as large as its `still` picture fits there, in twos of pixels,
+/// as frames come.
+pub fn film_rect(still: &IconBitmap, room: RectF, pad_px: f32) -> RectF {
+    let fits = fit_bitmap_in_rect(still, inset_rect(room, pad_px));
+    let even = |side: f32| ((side * 0.5).floor() * 2.0).max(2.0);
+    let (w, h) = (even(fits.width), even(fits.height));
+    RectF::new((fits.center_x() - w * 0.5).round(), (fits.center_y() - h * 0.5).round(), w, h)
+}
+
 /// Paints a virtualized, syntax-highlighted text preview with line-number gutter, truncation
 /// banner, and unified `mako-ui` overlay scrollbar.
 #[allow(clippy::too_many_arguments)]

@@ -795,6 +795,12 @@ impl FilesystemPort for Win32Filesystem {
     ) -> Result<(IconBitmap, u32), PortError> {
         decode_pdf_page_scaled(path, page_index, max_w.max(24), max_h.max(24))
     }
+
+    fn load_film_still(&self, path: &Path, max_w: u32, max_h: u32) -> Result<(IconBitmap, u32, u32), PortError> {
+        crate::video_pictures::still(path, (max_w.max(24), max_h.max(24)))
+            .map(|still| (still.picture, still.natural.0, still.natural.1))
+            .ok_or(PortError::Unsupported("load_film_still"))
+    }
 }
 
 /// Converts a Win32 `HBITMAP` into a top-down premultiplied BGRA `IconBitmap`, releasing `hbm`.

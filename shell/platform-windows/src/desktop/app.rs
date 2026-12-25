@@ -13,11 +13,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desktop_ui::menu::MenuFacts;
+use desktop_ui::scene::PREVIEW_SIZE;
 use desktop_ui::stacks::Today;
 use desktop_ui::{
     DesktopMenu, DesktopUi, Display, DropPlan, Effect, ItemKey, Key, Look, MenuAction, MenuKind,
     Mods, Places, Scene,
 };
+use finder_render::frame_film_thumbnail;
 use mako_ui::{RectF, TextEngine};
 use shell_core::{
     Appearance, DesktopPreferences, DockConfig, DockTheme, ScreenRect, SettingsPage,
@@ -60,11 +62,14 @@ use crate::glass_menu::{AnchorPlacement, GlassBackdropContext, show_glass_menu};
 use crate::ole_drag::{OleInitGuard, dress, start_ole_drag_dressed};
 use crate::single_instance::SingleInstanceGuard;
 use crate::tracker::spawn_open_settings_page;
+use crate::video_pictures::{Film, FilmPlayer, Shown};
 
 /// What the windows hear.
 pub(super) enum Input {
     Down(usize, (i32, i32), Mods, u8),
     Move(usize, (i32, i32)),
+    /// The pointer is over a display's desktop no more.
+    Leave(usize),
     Up,
     CaptureLost,
     Menu(usize, (i32, i32)),
@@ -385,6 +390,12 @@ struct App {
     menu_capture: Option<MenuCapture>,
     /// The display the pointer was last over, and where.
     pointer_on: Option<(usize, (i32, i32))>,
+    /// Where the pointer is now, in points: nowhere once another window comes in front, until it
+    /// moves again.
+    over: Option<(usize, (f32, f32))>,
+    player: FilmPlayer,
+    /// The film that plays: the display it is on, and the name of its still picture.
+    film: Option<(usize, String)>,
     hidden: Option<ExplorerIconsHidden>,
     captured: bool,
     /// The display of the last press.
@@ -417,9 +428,18 @@ impl App {
                 self.ui.pointer_down(display, at, mods, clicks)
             }
             Input::Move(display, at) => {
+                let has_moved = self.pointer_on != Some((display, at));
                 self.expect_menu(display, at);
                 let at = self.points(display, at);
+                if has_moved {
+                    self.over = Some((display, at));
+                }
                 self.ui.pointer_move(display, at)
+            }
+            Input::Leave(display) => {
+                // It may be told of after the first move over another display.
+                self.over = self.over.filter(|over| over.0 != display);
+                Vec::new()
             }
             Input::Up => self.ui.pointer_up(),
             Input::CaptureLost => {
@@ -502,6 +522,7 @@ impl App {
                 Vec::new()
             }
             Input::Foreground => {
+                self.over = None;
                 self.foreground_changed();
                 Vec::new()
             }
@@ -611,6 +632,10 @@ impl App {
                 }
                 News::Heard(message) => {
                     self.heard(message);
+                    Vec::new()
+                }
+                News::Film => {
+                    self.take_frame();
                     Vec::new()
                 }
                 News::Error(message) => {
@@ -1081,8 +1106,48 @@ impl App {
         self.frames.follow(place);
     }
 
+    /// Has the film under the pointer play, if there is one, and the one that did stop.
+    fn follow_film(&mut self) {
+        let preview = self.ui.prefs.icon_preview;
+        let now = self.over.and_then(|(display, at)| {
+            let item = self.ui.at_rest_under(display, at)?;
+            let (key, path) = self.scene.film_of(item, preview)?;
+            Some((display, key, path))
+        });
+        let is_same = match (&self.film, &now) {
+            (Some((_, playing)), Some((_, key, _))) => playing == key,
+            (playing, now) => playing.is_none() && now.is_none(),
+        };
+        if is_same {
+            return;
+        }
+        if let Some((display, _)) = self.film.take()
+            && self.scene.show_frame(None)
+        {
+            self.ui.draw_one(display);
+        }
+        let most = (PREVIEW_SIZE * 2, PREVIEW_SIZE * 2);
+        self.player.show(now.as_ref().map(|(_, _, path)| Film { path: path.clone(), most }));
+        self.film = now.map(|(display, key, _)| (display, key));
+    }
+
+    /// Puts the frame that the player is at on the icon.
+    fn take_frame(&mut self) {
+        let (Some(shown), Some((display, key))) = (self.player.take(), &self.film) else {
+            return;
+        };
+        let frame = match shown {
+            Shown::Picture(frame) => Some((key.clone(), frame_film_thumbnail(&frame, PREVIEW_SIZE))),
+            Shown::Over => None,
+        };
+        if self.scene.show_frame(frame) {
+            self.ui.draw_one(*display);
+        }
+    }
+
     /// Draws what changed, and nothing when nothing did.
     fn draw(&mut self) {
+        self.follow_film();
         self.pace();
         if (0..self.windows.len()).all(|display| !self.ui.take_dirty(display)) {
             return;
@@ -1333,6 +1398,10 @@ pub fn run_desktop_app() -> Result<(), PortError> {
             )
         };
     });
+    let player = FilmPlayer::new({
+        let teller = teller.clone();
+        move || teller.tell(News::Film)
+    });
     let folders = match &options.test_folder {
         Some(folder) => vec![folder.clone()],
         None => desktop_folders(),
@@ -1381,6 +1450,9 @@ pub fn run_desktop_app() -> Result<(), PortError> {
         surfaces: Vec::new(),
         menu_capture: None,
         pointer_on: None,
+        over: None,
+        player,
+        film: None,
         gpu,
         hidden: None,
         captured: false,

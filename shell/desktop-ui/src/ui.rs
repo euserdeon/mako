@@ -483,6 +483,13 @@ impl DesktopUi {
         self.dirty = vec![true; self.displays.len()];
     }
 
+    /// Draw one of them again.
+    pub fn draw_one(&mut self, display: usize) {
+        if let Some(dirty) = self.dirty.get_mut(display) {
+            *dirty = true;
+        }
+    }
+
     /// Whether a display must be drawn again; it counts as drawn from here on.
     pub fn take_dirty(&mut self, display: usize) -> bool {
         self.dirty.get_mut(display).is_some_and(std::mem::take)
@@ -634,6 +641,21 @@ impl DesktopUi {
             }
         }
         Hit::Nothing
+    }
+
+    /// The item at a point whose picture may play there: none while something else is being done
+    /// with the pointer.
+    pub fn at_rest_under(&mut self, display: usize, at: (f32, f32)) -> Option<&DesktopItem> {
+        let is_busy = self.band.is_some() || self.renaming.is_some() || self.held;
+        if is_busy || self.motion.is_reduced() {
+            return None;
+        }
+        let hit = self.hit(display, at);
+        let node = self.nodes.iter().find(|node| Some(&node.key) == hit.key() && node.display == display)?;
+        match node.kind {
+            NodeKind::Item(item) => self.items.get(item),
+            NodeKind::Stack { .. } => None,
+        }
     }
 
     // Choosing.

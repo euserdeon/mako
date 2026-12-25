@@ -11,6 +11,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Videos show a frame of theirs in the Finder and on the desktop, and play under the pointer.** The frame is one from inside the film, so that a black start is not what it shows. Rest the pointer on it and it plays there, small and silent; in the Finder's gallery it plays large, and in Quick Look by itself. It stops when the pointer leaves, after a minute, and with *Reduce motion* on it stays still. Kinds that Windows cannot read keep their icon.
 - **Mako Media plays films and music.** It opens what Windows itself can play, and more kinds of file when FFmpeg 8 is beside it.
   - The controls go over the film and hide by themselves: a bar with a picture of the moment under the pointer, the volume, the speed, one frame at a time and full screen.
   - Subtitles come from the film or from an `.srt`, `.vtt` or `.ass` file with the same name, and stay above the controls while these show. Tracks of sound and of subtitles are picked in the menu.

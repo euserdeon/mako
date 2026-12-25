@@ -217,6 +217,7 @@ fn finder_sidebar_snapshot() {
                     os_icons: &HashMap::new(),
                     now_local,
                     glass_backdrop: false,
+                    film: None,
                 };
                 let mut frame = vec![0u32; w * h];
                 renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut frame);
@@ -433,6 +434,7 @@ fn write_snap(
         os_icons: icons,
         now_local,
         glass_backdrop: false,
+        film: None,
     };
     let mut frame = vec![0u32; w * h];
     renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut frame);

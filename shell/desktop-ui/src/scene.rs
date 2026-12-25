@@ -28,7 +28,7 @@ const PILL_RADIUS: f32 = 4.5;
 /// How far a name's shadow reaches.
 const SHADOW: f32 = 8.0;
 /// Previews are made once at this size, whatever the icons' size is.
-const PREVIEW_SIZE: u32 = 128;
+pub const PREVIEW_SIZE: u32 = 128;
 /// An item that was cut.
 const CUT_ALPHA: f32 = 0.45;
 
@@ -60,11 +60,33 @@ impl Look {
     }
 }
 
+/// The files whose icon is a picture of what is in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Previewed {
+    Picture,
+    /// Its first page.
+    Pdf,
+    /// One of its frames.
+    Film,
+}
+
+impl Previewed {
+    fn of(extension: &str) -> Option<Self> {
+        if FileKind::is_previewable_image(extension) {
+            Some(Self::Picture)
+        } else if FileKind::is_previewable_pdf(extension) {
+            Some(Self::Pdf)
+        } else {
+            FileKind::is_previewable_film(extension).then_some(Self::Film)
+        }
+    }
+}
+
 /// An icon only the system can give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IconNeed {
-    /// What is in a picture or on a PDF's first page.
-    Preview { path: PathBuf, pdf: bool },
+    /// What is in a file.
+    Preview { path: PathBuf, of: Previewed },
     /// The icon a file has of its own.
     Own { path: PathBuf },
     /// The icon of every file with this extension.
@@ -121,6 +143,8 @@ pub struct Scene {
     /// The icons asked for, and how large.
     asked: HashMap<String, u32>,
     stamps: HashMap<StampKey, Stamp>,
+    /// The frame that a film is at, under the name of the still picture it plays in place of.
+    film: Option<(String, Icon)>,
     /// The pictures of stacks, by what they are made of.
     piles: HashMap<u64, IconBitmap>,
     sheets: Vec<Sheet>,
@@ -143,6 +167,7 @@ impl Scene {
             icons: HashMap::new(),
             asked: HashMap::new(),
             stamps: HashMap::new(),
+            film: None,
             piles: HashMap::new(),
             sheets: Vec::new(),
             next_print: 1,
@@ -181,6 +206,8 @@ impl Scene {
             self.asked.insert(key.clone(), size);
             wants.push(IconWant { key, need, size });
         }
+        // Films take much longer than the rest, which does not wait for them.
+        wants.sort_by_key(|want| matches!(want.need, IconNeed::Preview { of: Previewed::Film, .. }));
         wants
     }
 
@@ -195,6 +222,32 @@ impl Scene {
             let print = self.next_print;
             self.icons.insert(key, Icon { bitmap, print });
         }
+    }
+
+    /// The film that an item is, and the name of its still picture. One that has none cannot be
+    /// read, and does not play.
+    pub fn film_of(&self, item: &DesktopItem, preview: bool) -> Option<(String, PathBuf)> {
+        match need_of(item, preview)? {
+            (key, IconNeed::Preview { path, of: Previewed::Film }) if self.icons.contains_key(&key) => Some((key, path)),
+            _ => None,
+        }
+    }
+
+    /// Shows the frame that a film is at in place of the still picture called `key`, or the still
+    /// one again. Returns whether anything looks different.
+    pub fn show_frame(&mut self, frame: Option<(String, IconBitmap)>) -> bool {
+        let had_one = self.film.is_some();
+        self.film = frame.filter(|(_, bitmap)| bitmap.is_valid()).map(|(key, bitmap)| {
+            self.next_print += 1;
+            (key, Icon { bitmap, print: self.next_print })
+        });
+        had_one || self.film.is_some()
+    }
+
+    /// The frame an item shows, when it is the film that plays.
+    fn frame_of(&self, item: &DesktopItem, preview: bool) -> Option<&Icon> {
+        let (playing, frame) = self.film.as_ref()?;
+        need_of(item, preview).is_some_and(|(key, _)| key == *playing).then_some(frame)
     }
 
     /// Which of the system's icons an item shows: 0 for one of Mako's own.
@@ -384,6 +437,7 @@ impl Scene {
                 let item = &ui.items[*at];
                 (
                     self.icon_print(item, ui.prefs.icon_preview),
+                    self.frame_of(item, ui.prefs.icon_preview).map(|frame| frame.print),
                     ui.cut.contains(&item.key),
                     &item.entry.extension,
                 )
@@ -437,7 +491,12 @@ impl Scene {
                     1.0
                 };
                 let place = (icon, drawn_size(icon, parts.moving), parts.moving);
-                self.paint_icon(canvas, item, place, ui.prefs.icon_preview, look, alpha);
+                // Not in a stack's pile, which would be made again for each frame.
+                if let Some(frame) = self.frame_of(item, ui.prefs.icon_preview) {
+                    blit(canvas, &frame.bitmap, icon, alpha, parts.moving);
+                } else {
+                    self.paint_icon(canvas, item, place, ui.prefs.icon_preview, look, alpha);
+                }
             }
             NodeKind::Stack { .. } => {
                 let pile = self.pile(ui, node, drawn_size(icon, parts.moving), look);
@@ -681,15 +740,17 @@ fn need_of(item: &DesktopItem, preview: bool) -> Option<(String, IconNeed)> {
     if entry.is_dir {
         return None;
     }
-    let picture = FileKind::is_previewable_image(&entry.extension);
-    let pdf = FileKind::is_previewable_pdf(&entry.extension);
-    if preview && (picture || pdf) && entry.size_bytes <= MOST_PREVIEW_BYTES {
+    if preview
+        && let Some(of) = Previewed::of(&entry.extension)
+        // Of a film only one place is read, however long it is.
+        && (entry.size_bytes <= MOST_PREVIEW_BYTES || of == Previewed::Film)
+    {
         // The date too: a picture saved again shows what it is now.
         return Some((
             format!("preview:{}:{}", item.key.0, entry.modified_unix_secs),
             IconNeed::Preview {
                 path: entry.path.clone(),
-                pdf,
+                of,
             },
         ));
     }

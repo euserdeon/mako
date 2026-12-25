@@ -9,12 +9,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use desktop_ui::scene::{IconNeed, IconWant, count_of_items};
+use desktop_ui::scene::{IconNeed, IconWant, Previewed, count_of_items};
 use desktop_ui::{DesktopItem, ItemKey, RawItem, merge};
 use finder_core::{
     FileEntry, FileKind, TagColor, TagStore, UndoAction, UndoStack, compute_duplicate_name,
 };
-use finder_render::{frame_image_thumbnail, frame_pdf_thumbnail};
+use finder_render::{frame_film_thumbnail, frame_image_thumbnail, frame_pdf_thumbnail};
 use shell_core::IconBitmap;
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
 use shell_ports::{DiskKind, DiskState, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
@@ -52,6 +52,8 @@ pub(super) enum News {
     Heard(shell_ipc::DesktopMessage),
     /// A file operation failed; the UI thread shows a Liquid Glass alert.
     Error(String),
+    /// The film under the pointer has something to show.
+    Film,
 }
 
 /// Hands `News` to the desktop's thread, from any other.
@@ -360,14 +362,19 @@ fn icon_loop(wanted: &Receiver<IconWant>, teller: &Teller) {
     let files = Win32Filesystem;
     while let Ok(IconWant { key, need, size }) = wanted.recv() {
         let found = match &need {
-            IconNeed::Preview { path, pdf: false } => files
+            IconNeed::Preview { path, of: Previewed::Picture } => files
                 .load_image_thumbnail(path, size)
                 .ok()
                 .map(|raw| frame_image_thumbnail(&raw, size)),
-            IconNeed::Preview { path, pdf: true } => files
+            IconNeed::Preview { path, of: Previewed::Pdf } => files
                 .load_pdf_preview(path, size, size)
                 .ok()
                 .map(|raw| frame_pdf_thumbnail(&raw, size)),
+            // Twice as large, to be made small well.
+            IconNeed::Preview { path, of: Previewed::Film } => files
+                .load_film_still(path, size * 2, size * 2)
+                .ok()
+                .map(|(raw, _, _)| frame_film_thumbnail(&raw, size)),
             IconNeed::Own { path } => icons.get_path_icon(path, size),
             IconNeed::Kind { extension } => icons.get_extension_icon(extension, size),
         };

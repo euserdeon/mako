@@ -17,7 +17,7 @@ use finder_core::{
 use finder_render::MacIconAtlas;
 use finder_render::quick_look::{
     MAX_PREVIEW_TEXT_BYTES, PREVIEW_LINE_HEIGHT_DIP, PREVIEW_MAX_LINES, PREVIEW_READ_LIMIT,
-    draw_media_preview, draw_text_preview, text_preview_content_height,
+    draw_film_frame, draw_media_preview, draw_text_preview, text_preview_content_height,
 };
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeClipRect, ChromeHitTarget, ChromeLayout, ChromeRect,
@@ -45,6 +45,7 @@ use crate::dpi::{pointer_monitor_metrics, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
 use crate::tracker::ComStaGuard;
+use crate::video_pictures::{Film, FilmPlayer, Shown};
 
 const ARG: &str = "--quick-look";
 /// The titlebar with standard traffic lights, the file name, and what opens the file.
@@ -105,6 +106,8 @@ pub(super) struct View {
     pub(super) entry: FileEntry,
     pub(super) program: Option<String>,
     pub(super) seen: Seen,
+    /// The frame a film is at, shown in place of its still picture.
+    frame: Option<IconBitmap>,
     pub(super) scroller: SmoothScroller,
     pub(super) hovered: Option<Button>,
     pub(super) pressed: Option<Button>,
@@ -118,6 +121,7 @@ impl View {
             entry,
             program: None,
             seen: Seen::Nothing,
+            frame: None,
             scroller,
             hovered: None,
             pressed: None,
@@ -255,6 +259,24 @@ impl Painter {
         canvas.fill_rect(line, self.tokens.separator);
     }
 
+    /// Where a picture fits, in a window of `size`.
+    fn picture_room(&self, size: (usize, usize)) -> RectF {
+        let (top, foot) = ((BAR * self.scale).round(), (FOOT * self.scale).round());
+        RectF::new(0.0, top, size.0 as f32, (size.1 as f32 - top - foot).max(1.0))
+    }
+
+    /// Draws the picture alone, over the one before: the frame its film is at, or the still one.
+    /// Returns where it is.
+    fn paint_frame(&self, pixels: &mut [u32], size: (usize, usize), view: &View) -> Option<ScreenRect> {
+        let Seen::Picture { bitmap: still, .. } = &view.seen else {
+            return None;
+        };
+        let mut canvas = Canvas::new(pixels, size.0, size.1);
+        let frame = view.frame.as_ref().unwrap_or(still);
+        let at = draw_film_frame(&mut canvas, still, frame, self.picture_room(size), PAD * self.scale);
+        Some(ScreenRect::new(at.x as i32, at.y as i32, at.width as i32, at.height as i32))
+    }
+
     fn paint_bar(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -338,9 +360,8 @@ impl Painter {
                 natural_height,
             } => {
                 let foot = (FOOT * s).round();
-                let media_room =
-                    RectF::new(space.x, space.y, space.width, (space.height - foot).max(1.0));
-                draw_media_preview(canvas, picture, media_room, false, PAD * s, s);
+                let frame = view.frame.as_ref().unwrap_or(picture);
+                draw_film_frame(canvas, picture, frame, self.picture_room(size), PAD * s);
                 let dims = format!("{natural_width} \u{d7} {natural_height}");
                 let under = RectF::new(space.x, space.bottom() - foot, space.width, foot);
                 self.text.draw_text_centered(
@@ -538,6 +559,15 @@ fn look(entry: &FileEntry, page: u32, most: (u32, u32)) -> Seen {
             natural_height,
         };
     }
+    if FileKind::is_previewable_film(&entry.extension)
+        && let Ok((bitmap, natural_width, natural_height)) = files.load_film_still(&entry.path, most.0, most.1)
+    {
+        return Seen::Picture {
+            bitmap,
+            natural_width,
+            natural_height,
+        };
+    }
     if FileKind::is_previewable_pdf(&entry.extension)
         && let Ok((picture, pages)) = files.load_pdf_page_preview(&entry.path, page, most.0, most.1)
     {
@@ -604,6 +634,7 @@ struct QuickLook {
     found: Receiver<Found>,
     tell: Sender<Found>,
     wake: AppWakeHandle,
+    player: FilmPlayer,
     /// The largest picture worth reading.
     most: (u32, u32),
     /// Whether directories open in Mako Finder or Windows File Explorer.
@@ -697,7 +728,21 @@ impl QuickLook {
         window.set_animating(active);
     }
 
+    /// A film plays for as long as its window is the one in front.
+    fn follow_film(&mut self) {
+        let plays = self.chrome_state.focused
+            && !self.appearance.reduce_motion
+            && !self.system_reduce_motion
+            && matches!(self.view.seen, Seen::Picture { .. })
+            && FileKind::is_previewable_film(&self.view.entry.extension);
+        if !plays {
+            self.view.frame = None;
+        }
+        self.player.show(plays.then(|| Film { path: self.view.entry.path.clone(), most: self.most }));
+    }
+
     fn draw(&mut self, window: &mut MakoAppWindow) {
+        self.follow_film();
         let (w, h) = self.size;
         if w == 0 || h == 0 {
             return;
@@ -716,6 +761,17 @@ impl QuickLook {
         let whole = [ScreenRect::new(0, 0, w as i32, h as i32)];
         let _ = window.present_rects(w as u32, h as u32, &self.frame, &whole);
         self.sync_animation(window);
+    }
+
+    /// Draws the picture alone: all else is as it was drawn last.
+    fn draw_frame(&mut self, window: &mut MakoAppWindow) {
+        let (w, h) = self.size;
+        if self.frame.len() != w * h {
+            return self.draw(window);
+        }
+        if let Some(part) = self.painter.paint_frame(&mut self.frame, self.size, &self.view) {
+            let _ = window.present_rects(w as u32, h as u32, &self.frame, &[part]);
+        }
     }
 
     fn scroll(&mut self, by: f32) {
@@ -872,7 +928,16 @@ impl AppWindowHandler for QuickLook {
                 }
             }
             AppWindowEvent::WorkerWake => {
+                if let Some(shown) = self.player.take() {
+                    self.view.frame = match shown {
+                        Shown::Picture(frame) => Some(frame),
+                        Shown::Over => None,
+                    };
+                    self.draw_frame(window);
+                }
+                let mut found_something = false;
                 while let Ok(Found(turn, seen, program)) = self.found.try_recv() {
+                    found_something = true;
                     if turn == self.turn {
                         if !matches!(seen, Seen::Nothing) {
                             self.view.seen = seen;
@@ -881,6 +946,9 @@ impl AppWindowHandler for QuickLook {
                         }
                         self.view.program = program;
                     }
+                }
+                if !found_something {
+                    return;
                 }
             }
             AppWindowEvent::Resized {
@@ -1003,6 +1071,10 @@ pub(super) fn run(args: &[OsString]) -> bool {
         found,
         tell,
         wake: window.wake_handle(),
+        player: FilmPlayer::new({
+            let wake = window.wake_handle();
+            move || wake.wake()
+        }),
         most,
         use_finder: appearance.defaults.finder_for_mako_folders,
         paths,
@@ -1067,6 +1139,34 @@ mod tests {
             natural_height: 10,
         };
         assert_eq!(window_size(&tiny, 1.0, most), (420, 260));
+    }
+
+    #[test]
+    fn a_film_shows_the_frame_it_is_at_and_then_its_still_picture_again() {
+        let picture = |colour: u32| IconBitmap::new(200, 100, vec![colour; 200 * 100]);
+        let mut view = View::new(entry_of(Path::new("demo.mp4")), false);
+        view.seen = Seen::Picture { bitmap: picture(0xFF_2040C0), natural_width: 200, natural_height: 100 };
+        let mut painter =
+            Painter::new(TextEngine::default(), ThemeTokens::new(false), GlassProfile::default(), 1.0);
+        let size = (420, 260);
+        let layout = compute_chrome_layout(420.0, 260.0, 1.0);
+        let state = WindowChromeState::new(QUICK_LOOK_CAPABILITIES);
+        let anim = ChromeAnimation::from_state(&state);
+        for (frame, shown) in [(None, 0xFF_2040C0), (Some(picture(0xFF_E08020)), 0xFF_E08020), (None, 0xFF_2040C0)] {
+            view.frame = frame;
+            let mut pixels = vec![0; size.0 * size.1];
+            painter.paint(&mut pixels, size, &view, &layout, &state, &anim);
+            assert_eq!(pixels[137 * size.0 + 210], shown);
+
+            // Drawn by itself over the last one, it looks the same.
+            let mut window = pixels.clone();
+            let mut other = View::new(entry_of(Path::new("demo.mp4")), false);
+            other.seen = Seen::Picture { bitmap: picture(0xFF_10A050), natural_width: 200, natural_height: 100 };
+            painter.paint(&mut window, size, &other, &layout, &state, &anim);
+            assert!(window != pixels);
+            assert_eq!(painter.paint_frame(&mut window, size, &view), Some(ScreenRect::new(110, 87, 200, 100)));
+            assert!(window == pixels);
+        }
     }
 
     #[test]

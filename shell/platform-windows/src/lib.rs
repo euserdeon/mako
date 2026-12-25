@@ -206,6 +206,8 @@ pub mod window_rules;
 #[cfg(windows)]
 mod window_shadows;
 #[cfg(windows)]
+pub mod video_pictures;
+#[cfg(windows)]
 mod web;
 #[cfg(windows)]
 mod z_order;

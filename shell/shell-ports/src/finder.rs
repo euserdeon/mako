@@ -288,6 +288,17 @@ pub trait FilesystemPort: Send + Sync {
         self.load_image_preview(path, max_side, max_side)
     }
 
+    /// The frame that tells best what a film is, scaled to fit `(max_w, max_h)`, and the film's own
+    /// `(width, height)`.
+    fn load_film_still(
+        &self,
+        _path: &Path,
+        _max_w: u32,
+        _max_h: u32,
+    ) -> Result<(IconBitmap, u32, u32), PortError> {
+        Err(PortError::Unsupported("load_film_still"))
+    }
+
     /// Reads a UTF-8 (or lossy UTF-8) text preview bounded by `max_bytes` and `max_lines`.
     fn load_text_preview(
         &self,

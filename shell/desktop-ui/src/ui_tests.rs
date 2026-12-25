@@ -1,8 +1,8 @@
 use super::*;
 use crate::grid::{Grid, GridMetrics};
 use crate::items::testing::{disk, item};
-use crate::scene::{Look, Scene};
-use shell_core::{Appearance, DesktopStackBy};
+use crate::scene::{IconNeed, Look, Previewed, Scene};
+use shell_core::{Appearance, DesktopStackBy, IconBitmap};
 
 const TODAY: Today = Today {
     unix_secs: 1_797_336_000,
@@ -562,6 +562,50 @@ fn each_icon_is_asked_for_once_and_dropped_with_its_file() {
     assert_eq!(scene.wants(&ui).len(), 2, "larger, but for the preview");
     ui.set_files(vec![item("pic.png", false, 2)]);
     assert_eq!(scene.wants(&ui).len(), 1, "saved again, it shows what it is now");
+}
+
+#[test]
+fn a_film_plays_where_the_pointer_rests_and_draws_only_itself() {
+    let picture = |colour: u32| IconBitmap::new(128, 128, vec![colour; 128 * 128]);
+    let mut ui = desktop();
+    ui.set_files(vec![item("film.mp4", false, 1), item("pic.png", false, 1), item("notes.txt", false, 1)]);
+    let look = Look::new(&Appearance::default(), false);
+    let mut scene = Scene::new();
+    let wants = scene.wants(&ui);
+    assert_eq!(wants.len(), 2);
+    let film = wants.last().expect("the film").clone();
+    assert!(matches!(film.need, IconNeed::Preview { of: Previewed::Film, .. }), "the last one asked for");
+
+    let at = icon(&mut ui, "film.mp4");
+    let under = |ui: &mut DesktopUi, at| ui.at_rest_under(0, at).map(|item| item.label.clone());
+    let item = ui.at_rest_under(0, at).expect("the film").clone();
+    assert_eq!(scene.film_of(&item, true), None, "one with no picture cannot be read");
+    scene.put_icon(film.key.clone(), picture(0xFF_202020));
+    let (key, path) = scene.film_of(&item, true).expect("it can play");
+    assert_eq!((&key, &path), (&film.key, &item.entry.path));
+    assert_eq!(scene.film_of(&item, false), None, "with no previews it is the icon of its kind");
+
+    ui.draw_all();
+    scene.draw(&mut ui, 0, &look);
+    for colour in [0xFF_FF0000, 0xFF_00FF00] {
+        assert!(scene.show_frame(Some((key.clone(), picture(colour)))));
+        let (pixels, (width, height), parts) = scene.draw(&mut ui, 0, &look);
+        assert_eq!(pixels[at.1 as usize * width + at.0 as usize], colour);
+        let drawn: i32 = parts.iter().map(|part| (part.x1 - part.x0) * (part.y1 - part.y0)).sum();
+        assert!(drawn > 0 && drawn < (width * height) as i32 / 40, "{drawn}");
+    }
+    assert!(scene.show_frame(None));
+    let (pixels, (width, _), _) = scene.draw(&mut ui, 0, &look);
+    assert_eq!(pixels[at.1 as usize * width + at.0 as usize], 0xFF_202020, "the still one again");
+    assert!(!scene.show_frame(None), "nothing more to draw");
+
+    assert_eq!(under(&mut ui, (300.0, 500.0)), None);
+    ui.hold(true);
+    assert_eq!(under(&mut ui, at), None, "under a menu or a drag");
+    ui.hold(false);
+    assert_eq!(under(&mut ui, at).as_deref(), Some("film.mp4"));
+    ui.set_reduced_motion(true);
+    assert_eq!(under(&mut ui, at), None);
 }
 
 #[test]

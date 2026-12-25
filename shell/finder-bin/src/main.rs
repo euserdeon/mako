@@ -36,9 +36,10 @@ mod windows_finder {
         TRASH_NAME, compute_duplicate_name, expand_folder_input, is_in_the_trash,
         unix_secs_to_local_datetime,
     };
+    use finder_render::quick_look::film_rect;
     use finder_render::{
-        FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, frame_image_thumbnail,
-        frame_pdf_thumbnail,
+        FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, PlayingFilm, frame_film_thumbnail,
+        frame_image_thumbnail, frame_pdf_thumbnail,
     };
     use finder_ui::{
         ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderCommand, FinderController,
@@ -46,6 +47,7 @@ mod windows_finder {
     };
     use platform_windows::finder_fs::KeepsPictureReader;
     use platform_windows::transfer::{self, Outcome, Transfer};
+    use platform_windows::video_pictures::{Film, FilmPlayer, Shown};
     use platform_windows::{Answer, disks, file_info, quick_actions, shell_files, trash};
     use platform_windows::{
         FinderBarMenu, FinderIpcServer, FinderMenuFrom, FinderMenuSpec, FinderQuestion, FinderShellWindow,
@@ -438,6 +440,12 @@ mod windows_finder {
             size: u32,
             generation: u64,
         },
+        FilmThumb {
+            key: String,
+            path: PathBuf,
+            size: u32,
+            generation: u64,
+        },
         QuickLook {
             entry: FileEntry,
             max_w: u32,
@@ -454,7 +462,7 @@ mod windows_finder {
     impl IconJob {
         fn into_thumb_key(self) -> Option<String> {
             match self {
-                Self::ImageThumb { key, .. } | Self::PdfThumb { key, .. } => Some(key),
+                Self::ImageThumb { key, .. } | Self::PdfThumb { key, .. } | Self::FilmThumb { key, .. } => Some(key),
                 _ => None,
             }
         }
@@ -787,6 +795,8 @@ mod windows_finder {
 
     const FS_WORKER_COUNT: usize = 3;
     const STREAM_CHUNK_SIZE: usize = 256;
+    /// The pixels across of the pictures of files, whatever the view: 128 stays crisp in all.
+    const THUMB_SIZE: u32 = 128;
 
     /// Coalesced thread-safe wake handle so bursts of 60+ completed icons/thumbnails post ONE
     /// `WM_APP_FINDER_WAKE` instead of flooding the Win32 message queue.
@@ -825,10 +835,13 @@ mod windows_finder {
     /// 1. Quick Look previews (instant, FIFO)
     /// 2. Viewport image/PDF thumbnails (LIFO so visible photos ALWAYS decode before scrolled-past ones!)
     /// 3. Shell extension/path icons (FIFO)
+    /// 4. Films' thumbnails (LIFO), one at a time: each takes much longer, and nothing waits for it
     struct IconQueueInner {
         quick_look: VecDeque<IconJob>,
         thumbs: Vec<IconJob>,
         icons: VecDeque<IconJob>,
+        films: Vec<IconJob>,
+        is_filming: bool,
     }
 
     #[derive(Clone)]
@@ -844,6 +857,8 @@ mod windows_finder {
                         quick_look: VecDeque::new(),
                         thumbs: Vec::with_capacity(128),
                         icons: VecDeque::with_capacity(64),
+                        films: Vec::new(),
+                        is_filming: false,
                     }),
                     Condvar::new(),
                 )),
@@ -863,12 +878,14 @@ mod windows_finder {
                         q.quick_look.push_back(job);
                     }
                     IconJob::QuickLookPdfPage { .. } => q.quick_look.push_back(job),
-                    IconJob::ImageThumb { .. } | IconJob::PdfThumb { .. } => {
+                    IconJob::ImageThumb { .. } | IconJob::PdfThumb { .. } | IconJob::FilmThumb { .. } => {
+                        let is_film = matches!(job, IconJob::FilmThumb { .. });
+                        let waiting = if is_film { &mut q.films } else { &mut q.thumbs };
                         // Cap queued thumbnails so fast scrolling through 10k photos never balloons RAM.
-                        if q.thumbs.len() >= 512 {
-                            dropped.extend(q.thumbs.drain(..256).filter_map(IconJob::into_thumb_key));
+                        if waiting.len() >= 512 {
+                            dropped.extend(waiting.drain(..256).filter_map(IconJob::into_thumb_key));
                         }
-                        q.thumbs.push(job);
+                        waiting.push(job);
                     }
                     IconJob::Extension { .. } | IconJob::Path { .. } => {
                         q.icons.push_back(job);
@@ -883,6 +900,16 @@ mod windows_finder {
             let (lock, _) = &*self.inner;
             if let Ok(mut q) = lock.lock() {
                 q.thumbs.clear();
+                q.films.clear();
+            }
+        }
+
+        /// The film that was taken from the queue is done with, and the next can be.
+        fn film_is_done(&self) {
+            let (lock, cv) = &*self.inner;
+            if let Ok(mut q) = lock.lock() {
+                q.is_filming = false;
+                cv.notify_one();
             }
         }
 
@@ -897,6 +924,12 @@ mod windows_finder {
                     return Some(j);
                 }
                 if let Some(j) = q.icons.pop_front() {
+                    return Some(j);
+                }
+                if !q.is_filming
+                    && let Some(j) = q.films.pop()
+                {
+                    q.is_filming = true;
                     return Some(j);
                 }
                 q = cv.wait(q).ok()?;
@@ -1467,6 +1500,24 @@ mod windows_finder {
                                     wake_worker.wake();
                                 }
                             }
+                            IconJob::FilmThumb { key, path, size, generation } => {
+                                if generation == thumb_gen.load(Ordering::Relaxed) {
+                                    let t0 = perf::is_enabled().then(Instant::now);
+                                    // Twice as large, to be made small well.
+                                    let still = fs.load_film_still(&path, size * 2, size * 2);
+                                    if let Some(start) = t0 {
+                                        perf::record("thumb_film", start.elapsed());
+                                    }
+                                    if generation == thumb_gen.load(Ordering::Relaxed)
+                                        && let Ok((raw, _, _)) = still
+                                    {
+                                        let bitmap = frame_film_thumbnail(&raw, size);
+                                        let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                        wake_worker.wake();
+                                    }
+                                }
+                                q_worker.film_is_done();
+                            }
                             IconJob::QuickLook {
                                 entry,
                                 max_w,
@@ -1479,6 +1530,17 @@ mod windows_finder {
                                 } else if FileKind::is_previewable_image(&entry.extension) {
                                     match fs.load_image_preview_with_size(&entry.path, max_w, max_h)
                                     {
+                                        Ok((bitmap, natural_width, natural_height)) => {
+                                            QuickLookContent::Image {
+                                                bitmap,
+                                                natural_width,
+                                                natural_height,
+                                            }
+                                        }
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else if FileKind::is_previewable_film(&entry.extension) {
+                                    match fs.load_film_still(&entry.path, max_w, max_h) {
                                         Ok((bitmap, natural_width, natural_height)) => {
                                             QuickLookContent::Image {
                                                 bitmap,
@@ -1623,6 +1685,9 @@ mod windows_finder {
         wallpaper: WallpaperProbe,
         /// Where the answer of a picker goes, until it is there.
         picker_result: Option<PathBuf>,
+        player: FilmPlayer,
+        /// The film that plays, and where.
+        film: Option<PlayingFilm>,
     }
 
     impl Drop for FinderApp {
@@ -1918,14 +1983,12 @@ mod windows_finder {
             if entry.is_dir {
                 return;
             }
-            // Lightweight async thumbnail previews for local images (<= 25 MB) and PDFs (<= 40 MB).
+            // Lightweight async thumbnail previews for local images (<= 25 MB), PDFs (<= 40 MB) and
+            // films, of which only one place is read, however long they are.
             if let Some(thumb_key) = entry.thumbnail_cache_key() {
                 const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
                 const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
                 if !is_network && !os_icons.contains_and_touch(&thumb_key) {
-                    // 128x128 stays crisp across List, Columns, zoomed Icon & Inspector views
-                    // without ever decoding the same file twice on view/zoom changes.
-                    const THUMB_SIZE: u32 = 128;
                     if FileKind::is_previewable_image(&entry.extension)
                         && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
                         && requested_icons.insert(thumb_key.clone())
@@ -1944,6 +2007,18 @@ mod windows_finder {
                         && requested_icons.insert(thumb_key.clone())
                     {
                         let dropped = icon_queue.push(IconJob::PdfThumb {
+                            key: thumb_key,
+                            path: entry.path.clone(),
+                            size: THUMB_SIZE,
+                            generation: active_thumb_gen,
+                        });
+                        for key in dropped {
+                            requested_icons.remove(&key);
+                        }
+                    } else if FileKind::is_previewable_film(&entry.extension)
+                        && requested_icons.insert(thumb_key.clone())
+                    {
+                        let dropped = icon_queue.push(IconJob::FilmThumb {
                             key: thumb_key,
                             path: entry.path.clone(),
                             size: THUMB_SIZE,
@@ -3375,7 +3450,65 @@ mod windows_finder {
             }
         }
 
+        /// Has the film under the pointer play, if there is one, and the one that did stop.
+        fn follow_film(&mut self) {
+            let place = self.controller.film_to_play();
+            // One that has no picture cannot be read.
+            let place = place.filter(|film| {
+                film.is_large || film.entry.thumbnail_cache_key().is_some_and(|key| self.os_icons.as_map().contains_key(&key))
+            });
+            let now = place.map(|film| {
+                // In Quick Look, of the size its still picture has there: the frames go over it.
+                let rect = match self.controller.model.quick_look.as_ref().map(|shown| &shown.content) {
+                    Some(QuickLookContent::Image { bitmap: still, .. }) => film_rect(still, film.rect, 0.0),
+                    _ => film.rect,
+                };
+                let (wide, high) = (rect.width.round() as u32, rect.height.round() as u32);
+                let most = if film.is_large { (wide, high) } else { (THUMB_SIZE * 2, THUMB_SIZE * 2) };
+                (Film { path: film.entry.path.clone(), most }, film.rect, film.is_large)
+            });
+            let is_same = match (&self.film, &now) {
+                (Some(before), Some((film, rect, _))) => before.path == film.path && before.rect == *rect,
+                (before, now) => before.is_none() && now.is_none(),
+            };
+            if is_same {
+                return;
+            }
+            let before = self.film.take();
+            if let Some(before) = before.as_ref().filter(|before| before.picture.is_some()) {
+                self.controller.mark_film(before.rect);
+            }
+            self.film = now.as_ref().map(|(film, rect, is_large)| PlayingFilm {
+                path: film.path.clone(),
+                rect: *rect,
+                is_large: *is_large,
+                // The same one somewhere else, as while the files scroll, goes on from where it is.
+                picture: before
+                    .filter(|before| before.path == film.path && before.is_large == *is_large)
+                    .and_then(|before| before.picture),
+            });
+            if let Some(film) = self.film.as_ref().filter(|film| film.picture.is_some()) {
+                self.controller.mark_film(film.rect);
+            }
+            self.player.show(now.map(|(film, ..)| film));
+        }
+
+        /// Puts the frame that the player is at where the film plays.
+        fn take_frame(&mut self) {
+            let (Some(shown), Some(film)) = (self.player.take(), &mut self.film) else {
+                return;
+            };
+            film.picture = match shown {
+                Shown::Picture(frame) if film.is_large => Some(frame),
+                Shown::Picture(frame) => Some(frame_film_thumbnail(&frame, THUMB_SIZE)),
+                Shown::Over => None,
+            };
+            let rect = film.rect;
+            self.controller.mark_film(rect);
+        }
+
         fn render_if_dirty(&mut self, window: &mut MakoAppWindow) {
+            self.follow_film();
             if let Some(entry) = self.controller.follow_gallery() {
                 self.load_preview(entry);
             }
@@ -3402,6 +3535,7 @@ mod windows_finder {
                 os_icons: self.os_icons.as_map(),
                 now_local,
                 glass_backdrop: window.has_glass_backdrop(),
+                film: self.film.as_ref(),
             };
             let t_render = perf::is_enabled().then(Instant::now);
             let rects = self
@@ -3446,6 +3580,7 @@ mod windows_finder {
                         self.sample_wallpaper(window);
                     }
                     let urgent = self.drain_worker_messages(window);
+                    self.take_frame();
                     // While a 120/144 Hz VSync animation (smooth scroll / pill glide) is active,
                     // let the next VSync `AnimationTick` paint newly arrived thumbnails once per
                     // refresh instead of interrupting mid-frame between VSyncs!
@@ -3990,6 +4125,11 @@ mod windows_finder {
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
             picker_result: cli.picker_result,
+            player: {
+                let wake = coalesced_wake.clone();
+                FilmPlayer::new(move || wake.wake())
+            },
+            film: None,
         };
         {
             let wake_handle = coalesced_wake;

@@ -30,6 +30,10 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    pub(crate) const fn is_reduced(&self) -> bool {
+        self.reduced_motion
+    }
+
     pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if reduced {

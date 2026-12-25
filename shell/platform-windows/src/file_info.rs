@@ -513,6 +513,10 @@ fn look(entries: &[FileEntry], is_disk: bool, most: u32, tell: &Sender<Found>, w
             && let Ok((picture, w, h)) = files.load_image_preview_with_size(&entry.path, most, most)
         {
             say(Found::Picture(picture, Some((w, h))));
+        } else if FileKind::is_previewable_film(&entry.extension)
+            && let Ok((picture, w, h)) = files.load_film_still(&entry.path, most, most)
+        {
+            say(Found::Picture(picture, Some((w, h))));
         } else if FileKind::is_previewable_pdf(&entry.extension)
             && let Ok((picture, pages)) = files.load_pdf_page_preview(&entry.path, 0, most, most)
         {

@@ -39,7 +39,7 @@ impl FileIconVariant {
                 return Self::Image;
             }
             "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" => return Self::Audio,
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => return Self::Video,
+            film if FileKind::is_previewable_film(film) => return Self::Video,
             "iso" | "img" | "dmg" | "vhd" | "vhdx" => return Self::DiskImage,
             "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => {
                 return Self::Archive;
@@ -541,6 +541,68 @@ pub fn frame_image_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
                 }
                 px[row_off + x] = out;
             }
+        }
+    }
+    IconBitmap::new(size, size, px)
+}
+
+/// Mounts a frame of a film on a strip of film, its holes to the left and right, so that it is not
+/// taken for a photo.
+pub fn frame_film_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
+    let size = target_size.clamp(16, 128);
+    let s = size as usize;
+    let sf = size as f32;
+    let mut px = vec![0u32; s * s];
+    if !raw.is_valid() {
+        return IconBitmap::new(size, size, px);
+    }
+
+    let room = sf - (sf * 0.085).clamp(1.5, 8.0) * 2.0;
+    let edge = (sf * 0.075).round().max(1.0);
+    let shape = (raw.width as f32 / raw.height as f32).clamp(0.35, 2.85);
+    let high = ((room - edge * 2.0) / shape).min(room);
+    let (wide, high) = ((high * shape).round().max(2.0), high.round().max(2.0));
+    let left = ((sf - wide) * 0.5).round();
+    let top = ((sf - high) * 0.485).round();
+    let picture = mako_ui::canvas::downscale_bitmap_exact(raw, wide as u32, high as u32);
+
+    let (hw, hh) = (wide * 0.5 + edge, high * 0.5);
+    let (cx, cy) = (left + wide * 0.5, top + high * 0.5);
+    let corner = (sf * 0.055).clamp(1.2, 5.0);
+    let (sh_dy, sh_spread) = (sf * 0.032, (sf * 0.095).max(2.5));
+    let film = ColorRgb::new(0.17, 0.17, 0.18);
+    let hole = ColorRgb::new(0.80, 0.81, 0.83);
+    // As many holes as fit, evenly from end to end.
+    let pitch = high / (high / (edge * 1.35)).round().max(1.0);
+    let half_hole = edge * 0.27;
+
+    for y in 0..s {
+        let ly = y as f32 + 0.5 - cy;
+        for x in 0..s {
+            let lx = x as f32 + 0.5 - cx;
+            // As dark under the strip as at its edge: a sliver of that shows below it.
+            let d_shadow = sdf_box(lx, ly - sh_dy, hw, hh, corner).max(f32::MIN_POSITIVE);
+            let shadow = soft_card_shadow_alpha(d_shadow, sh_spread, 0.24);
+            let under = if shadow > 1e-3 { pack_premul_argb(ColorRgb::BLACK, shadow) } else { 0 };
+            let d = sdf_box(lx, ly, hw, hh, corner);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 1e-3 {
+                px[y * s + x] = under;
+                continue;
+            }
+            let from_left = x as f32 - left;
+            let is_picture = from_left >= 0.0 && from_left < wide;
+            if is_picture && cov > 0.999 {
+                let row = (y as f32 - top).clamp(0.0, high - 1.0) as usize;
+                px[y * s + x] = 0xFF00_0000 | picture.bgra_premul[row * wide as usize + from_left as usize];
+                continue;
+            }
+            let across = lx.abs() - (wide + edge) * 0.5;
+            let along = (ly + hh).rem_euclid(pitch) - pitch * 0.5;
+            let d_hole = sdf_box(across, along, half_hole, half_hole, half_hole * 0.45);
+            // The edge is lit, or the strip would not be seen on a dark window.
+            let col = card_border_tint(film, d, ColorRgb::WHITE, 0.30).lerp(hole, (0.5 - d_hole).clamp(0.0, 1.0));
+            px[y * s + x] = blend_premul_over(under, pack_premul_argb(col, cov));
         }
     }
     IconBitmap::new(size, size, px)
@@ -1327,6 +1389,30 @@ mod tests {
         assert_eq!(framed_pdf.bgra_premul[32 * 64 + 32] >> 24, 255);
         // Top-right corner is clipped by the dog-ear diagonal
         assert_eq!(framed_pdf.bgra_premul[8 * 64 + 54] >> 24, 0);
+    }
+
+    #[test]
+    fn a_film_shows_its_frame_whole_between_two_rows_of_holes() {
+        let raw = IconBitmap::new(256, 144, vec![0xFF_30C060; 256 * 144]);
+        let mounted = frame_film_thumbnail(&raw, 128);
+        assert_eq!((mounted.width, mounted.height), (128, 128));
+        let at = |x: usize, y: usize| mounted.bgra_premul[y * 128 + x];
+        assert_eq!(at(0, 0) >> 24, 0);
+        let row: Vec<u32> = (0..128).map(|x| at(x, 62)).collect();
+        let shown = row.iter().filter(|&&px| px == 0xFF_30C060).count();
+        assert!((88..=96).contains(&shown), "{shown} pixels of the frame across");
+        let dark = |px: &&u32| **px >> 24 == 255 && **px & 0xFF < 0x40;
+        let column: Vec<u32> = (0..128).map(|y| at(13, y)).collect();
+        let holes = column.windows(2).filter(|two| two[0] & 0xFF < 0x80 && two[1] & 0xFF >= 0x80).count();
+        assert!(column.iter().filter(dark).count() > 8 && holes >= 3, "{holes} holes");
+
+        // Upright, tiny, and next to nothing: always as large as asked, and always something.
+        for (width, height, size) in [(144, 256, 128), (256, 144, 16), (2, 2, 48), (256, 2, 64)] {
+            let raw = IconBitmap::new(width, height, vec![0xFF_30C060; (width * height) as usize]);
+            let mounted = frame_film_thumbnail(&raw, size);
+            assert_eq!((mounted.width, mounted.height), (size, size));
+            assert!(mounted.bgra_premul.contains(&0xFF_30C060), "{width}x{height} at {size}");
+        }
     }
 
     #[test]

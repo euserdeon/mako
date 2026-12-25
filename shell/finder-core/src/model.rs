@@ -147,7 +147,7 @@ impl FileKind {
                 Self::Document
             }
             "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "wma" | "opus" => Self::Audio,
-            "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" => Self::Video,
+            _ if Self::is_previewable_film(ext) => Self::Video,
             "rs" | "toml" | "json" | "yaml" | "yml" | "ts" | "tsx" | "js" | "jsx" | "py" | "c"
             | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" | "html" | "css"
             | "scss" | "xml" | "sql" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "zig" => Self::Code,
@@ -174,6 +174,15 @@ impl FileKind {
     #[inline]
     pub fn is_previewable_pdf(ext: &str) -> bool {
         ext.eq_ignore_ascii_case("pdf")
+    }
+
+    /// Whether a file with this extension is a film, whose picture is one of its frames.
+    #[inline]
+    pub fn is_previewable_film(ext: &str) -> bool {
+        matches!(
+            ext,
+            "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" | "3gp"
+        )
     }
 
     /// Returns `true` if Quick Look can display this entry as UTF-8 text/code.
@@ -377,7 +386,7 @@ impl FileEntry {
         }
     }
 
-    /// Cache key for live per-file thumbnails (images & PDFs), or `None` for non-previewable items.
+    /// Cache key for live per-file thumbnails (images, PDFs & films), or `None` for non-previewable items.
     /// A file that changed gets another, so that its old picture is not shown for it.
     pub fn thumbnail_cache_key(&self) -> Option<String> {
         if self.is_dir {
@@ -385,6 +394,7 @@ impl FileEntry {
         }
         if FileKind::is_previewable_image(&self.extension)
             || FileKind::is_previewable_pdf(&self.extension)
+            || FileKind::is_previewable_film(&self.extension)
         {
             Some(format!(
                 "thumb:{}:{}",

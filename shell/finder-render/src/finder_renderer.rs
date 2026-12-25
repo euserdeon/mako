@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use finder_core::{
     BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
@@ -39,7 +40,7 @@ use shell_ui::RectF;
 use crate::chrome::draw_sidebar;
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
-use crate::quick_look::{draw_media_preview, draw_text_preview};
+use crate::quick_look::{draw_film_frame, draw_media_preview, draw_text_preview};
 use crate::text::{FontFace, TextEngine};
 
 /// What *Show Item Info* says of a file: how many items a folder has, how large a file is.
@@ -65,6 +66,27 @@ pub struct FinderRenderContext<'a> {
     /// When `true`, leaves the floating sidebar chrome and toolbar translucent (`alpha < 255`)
     /// so Windows DirectComposition Tidal Glass (`HostBackdrop`) blurs live content behind them.
     pub glass_backdrop: bool,
+    /// The film that plays, if one does.
+    pub film: Option<&'a PlayingFilm>,
+}
+
+/// A film that plays in the place of its still picture.
+#[derive(Debug)]
+pub struct PlayingFilm {
+    pub path: PathBuf,
+    /// Where: the same file may be on show elsewhere too, and there it is still.
+    pub rect: RectF,
+    /// It fills `rect` as it is, rather than be the picture of a file.
+    pub is_large: bool,
+    /// The frame it is at, once there is one.
+    pub picture: Option<IconBitmap>,
+}
+
+impl PlayingFilm {
+    /// The frame to show for `entry` at `rect`, when this is the film that plays there.
+    fn picture_at(&self, entry: &FileEntry, rect: RectF) -> Option<&IconBitmap> {
+        (self.rect == rect && self.path == entry.path).then_some(self.picture.as_ref()?)
+    }
 }
 
 /// The bytes of ready-made icons kept at most: what a full window shows, and some more.
@@ -194,11 +216,22 @@ impl FinderRenderer {
         let s = layout.scale;
         self.icons.ensure_scale(s);
 
+        // Nothing lies over Quick Look but these, so a frame of its film goes over the last one.
+        let is_covered = model.go_to_folder.is_some()
+            || model.batch_rename.is_some()
+            || model.drag.as_ref().is_some_and(|d| d.active);
+        if dirty == DirtyRegion::FILM && !is_covered {
+            let mut canvas = Canvas::new(&mut dst_bgra[..total], width, height);
+            if let Some(film) = Self::render_quick_look_film(&mut canvas, ctx) {
+                let mut present_rects = Vec::with_capacity(1);
+                push_clip_rect(&mut present_rects, ClipRect::from_rect_f(film).intersect(canvas.clip));
+                return present_rects;
+            }
+        }
+
         // Quick Look, Go to Folder, Batch Rename, or active Drag overlays require a clean full pass.
         let effective_dirty = if model.quick_look.is_some()
-            || model.go_to_folder.is_some()
-            || model.batch_rename.is_some()
-            || model.drag.as_ref().is_some_and(|d| d.active)
+            || is_covered
             || dirty == DirtyRegion::FULL
         {
             DirtyRegion::FULL
@@ -1120,7 +1153,7 @@ impl FinderRenderer {
                 icon_sz as f32,
                 icon_sz as f32,
             );
-            self.draw_entry_icon(&mut vp, entry, icon_rect, icon_sz, ctx.os_icons, theme);
+            self.draw_entry_icon(&mut vp, entry, icon_rect, icon_sz, ctx, theme);
 
             let tag_space = if entry.tags.is_empty() {
                 0.0
@@ -1278,7 +1311,7 @@ impl FinderRenderer {
                 vp.fill_rounded_rect(card_r, 10.0 * s, theme.row_hover_bg);
             }
 
-            self.draw_entry_icon(&mut vp, entry, cell.icon_rect, icon_sz, ctx.os_icons, theme);
+            self.draw_entry_icon(&mut vp, entry, cell.icon_rect, icon_sz, ctx, theme);
 
             let pill_bg = is_selected.then_some(if model.window_focused {
                 theme.row_selected_focused_bg
@@ -1374,7 +1407,7 @@ impl FinderRenderer {
                 vp.fill_rounded_rect(around, radius, theme.row_hover_bg);
             }
             let size = cell.icon_rect.width.round().max(14.0) as u32;
-            self.draw_entry_icon(&mut vp, entry, cell.icon_rect, size, ctx.os_icons, theme);
+            self.draw_entry_icon(&mut vp, entry, cell.icon_rect, size, ctx, theme);
         }
         draw_overlay_scrollbar_horizontal(
             &mut vp,
@@ -1411,7 +1444,8 @@ impl FinderRenderer {
         let shown = model.gallery.as_ref().filter(|shown| shown.entry.path == entry.path);
         match shown.map(|shown| (&shown.content, shown.scroll_y)) {
             Some((QuickLookContent::Image { bitmap, .. }, _)) => {
-                draw_media_preview(&mut stage, bitmap, gallery.stage, false, 0.0, s);
+                let playing = ctx.film.and_then(|film| film.picture_at(entry, gallery.stage));
+                draw_media_preview(&mut stage, playing.unwrap_or(bitmap), gallery.stage, false, 0.0, s);
             }
             Some((QuickLookContent::PdfPage { bitmap, .. }, _)) => {
                 draw_media_preview(&mut stage, bitmap, gallery.stage, true, 0.0, s);
@@ -1439,7 +1473,7 @@ impl FinderRenderer {
                     side,
                     side,
                 );
-                self.draw_entry_icon(&mut stage, entry, icon, side as u32, ctx.os_icons, theme);
+                self.draw_entry_icon(&mut stage, entry, icon, side as u32, ctx, theme);
             }
         }
     }
@@ -1567,7 +1601,7 @@ impl FinderRenderer {
                         icon_sz as f32,
                         icon_sz as f32,
                     );
-                    self.draw_entry_icon(&mut col_canvas, entry, icon_rect, icon_sz, ctx.os_icons, theme);
+                    self.draw_entry_icon(&mut col_canvas, entry, icon_rect, icon_sz, ctx, theme);
 
                     let right_pad = if entry.is_dir { 20.0 * s } else { 8.0 * s };
                     let text_rect = RectF::new(
@@ -1653,7 +1687,7 @@ impl FinderRenderer {
                 entry,
                 insp.preview_rect,
                 preview_sz,
-                ctx.os_icons,
+                ctx,
                 theme,
             );
 
@@ -1762,7 +1796,7 @@ impl FinderRenderer {
             let entry = selected[0];
             let raw_sz = insp.preview_rect.width.round().max(1.0) as u32;
             let preview_sz = (raw_sz.div_ceil(16) * 16).clamp(48, 256);
-            self.draw_entry_icon(&mut ic, entry, insp.preview_rect, preview_sz, ctx.os_icons, theme);
+            self.draw_entry_icon(&mut ic, entry, insp.preview_rect, preview_sz, ctx, theme);
 
             let mut y = insp.preview_rect.bottom() + (12.0 * s).round();
             self.text.draw_text_centered(
@@ -1895,9 +1929,9 @@ impl FinderRenderer {
                 preview_sz as f32,
             );
             if let Some(second) = selected.get(1) {
-                self.draw_entry_icon(&mut ic, second, back_r, preview_sz, ctx.os_icons, theme);
+                self.draw_entry_icon(&mut ic, second, back_r, preview_sz, ctx, theme);
             }
-            self.draw_entry_icon(&mut ic, first, front_r, preview_sz, ctx.os_icons, theme);
+            self.draw_entry_icon(&mut ic, first, front_r, preview_sz, ctx, theme);
 
             let total_bytes: u64 = selected
                 .iter()
@@ -2935,6 +2969,19 @@ impl FinderRenderer {
         }
     }
 
+    /// Draws the picture of Quick Look alone: the frame its film is at, or the still one. Returns
+    /// where it is, or `None` when a picture is not what it shows.
+    fn render_quick_look_film(canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) -> Option<RectF> {
+        let room = ctx.controller.layout.quick_look?.body_rect;
+        let shown = ctx.controller.model.quick_look.as_ref()?;
+        let QuickLookContent::Image { bitmap: still, .. } = &shown.content else {
+            return None;
+        };
+        let frame = ctx.film.and_then(|film| film.picture_at(&shown.entry, room)).unwrap_or(still);
+        let mut body = canvas.with_clip(ClipRect::from_rect_f(room));
+        Some(draw_film_frame(&mut body, still, frame, room, 0.0))
+    }
+
     fn render_quick_look(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
         let ctrl = ctx.controller;
         let Some(ql_layout) = ctrl.layout.quick_look else {
@@ -3035,8 +3082,8 @@ impl FinderRenderer {
             QuickLookContent::Loading => {
                 self.text.draw_text_centered(&mut body, finder_strings().loading_preview, ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             }
-            QuickLookContent::Image { bitmap, .. } => {
-                draw_media_preview(&mut body, bitmap, ql_layout.body_rect, false, 0.0, s);
+            QuickLookContent::Image { .. } => {
+                Self::render_quick_look_film(&mut body, ctx);
             }
             QuickLookContent::PdfPage { bitmap, .. } => {
                 draw_media_preview(&mut body, bitmap, ql_layout.body_rect, true, 0.0, s);
@@ -3063,7 +3110,7 @@ impl FinderRenderer {
                     sz as f32,
                     sz as f32,
                 );
-                self.draw_entry_icon(&mut body, &ql.entry, icon_r, sz, ctx.os_icons, theme);
+                self.draw_entry_icon(&mut body, &ql.entry, icon_r, sz, ctx, theme);
                 let summary = format!(
                     "{} - {}",
                     ql.entry.kind_label,
@@ -3098,7 +3145,7 @@ impl FinderRenderer {
                     sz as f32,
                     sz as f32,
                 );
-                self.draw_entry_icon(&mut body, &ql.entry, icon_r, sz, ctx.os_icons, theme);
+                self.draw_entry_icon(&mut body, &ql.entry, icon_r, sz, ctx, theme);
                 let info = format!(
                     "{} - {}",
                     ql.entry.kind_label,
@@ -3253,19 +3300,25 @@ impl FinderRenderer {
         entry: &FileEntry,
         rect: RectF,
         size: u32,
-        os_icons: &HashMap<String, IconBitmap>,
+        ctx: &FinderRenderContext<'_>,
         theme: &finder_core::FinderTheme,
     ) {
+        let os_icons = ctx.os_icons;
         if entry.is_dir && !entry.kind.is_drive() {
             let bmp = self.icons.folder_icon(entry.folder_glyph, size, theme);
             canvas.blit_bitmap(bmp, rect, 1.0);
             return;
         }
-        // 1. Live framed thumbnail preview for images & PDFs once ready in LRU cache.
+        // 1. Live framed thumbnail preview for images, PDFs & films once ready in LRU cache.
         if !entry.is_dir
             && (finder_core::FileKind::is_previewable_image(&entry.extension)
-                || finder_core::FileKind::is_previewable_pdf(&entry.extension))
+                || finder_core::FileKind::is_previewable_pdf(&entry.extension)
+                || finder_core::FileKind::is_previewable_film(&entry.extension))
         {
+            if let Some(picture) = ctx.film.and_then(|film| film.picture_at(entry, rect)) {
+                canvas.blit_bitmap(picture, rect, 1.0);
+                return;
+            }
             self.key_buf.clear();
             let _ = write!(self.key_buf, "thumb:{}:", entry.modified_unix_secs);
             push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
@@ -3321,9 +3374,8 @@ fn push_clip_rect(out: &mut Vec<ScreenRect>, clip: ClipRect) {
 mod tests {
     use super::*;
     use finder_core::FinderThemeMode;
-    use finder_core::{FinderConfig, FinderModel, SortOrder, TagStore};
+    use finder_core::{FinderConfig, FinderModel, QuickLookState, SortOrder, TagStore};
     use shell_ports::FsEntryRaw;
-    use std::path::PathBuf;
 
     #[test]
     fn renderer_draws_all_views_and_quick_look_without_panics() {
@@ -3397,10 +3449,112 @@ mod tests {
                 os_icons: &icons,
                 now_local: now,
                 glass_backdrop: false,
+                film: None,
             };
             let rects = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
             assert_eq!(rects.len(), 1);
             assert!(buf.iter().any(|&p| p != 0));
+        }
+    }
+
+    #[test]
+    fn the_film_that_plays_shows_its_frame_in_its_place_alone() {
+        use finder_ui::{KeyCode, Modifiers, UiInput};
+        let film = |name: &str| {
+            let raw = FsEntryRaw {
+                name: name.to_string(),
+                path: PathBuf::from("films").join(name),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 1,
+                modified_unix_secs: 1_700_000_000,
+                created_unix_secs: 1_700_000_000,
+                accessed_unix_secs: 0,
+                extension: "mp4".to_string(),
+            };
+            FileEntry::from_raw(raw, Vec::new())
+        };
+        let files = [film("a.mp4"), film("b.mp4")];
+        let mut model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from("films")),
+            0,
+        );
+        model.window_focused = true;
+        model.active_tab_mut().set_entries(files.to_vec(), SortColumn::Name, SortOrder::Asc, true, None);
+        let (w, h) = (1280usize, 800usize);
+        let mut ctrl = FinderController::new(model, w as f32, h as f32, 1.0);
+        let picture = |colour: u32| IconBitmap::new(128, 128, vec![colour; 128 * 128]);
+        let stills: HashMap<String, IconBitmap> =
+            files.iter().map(|file| (file.thumbnail_cache_key().expect("a film has one"), picture(0xFF_1040C0))).collect();
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 25, hour: 1, minute: 0, second: 0 };
+        let mut renderer = FinderRenderer::default();
+        // Icons, then the large picture of the gallery.
+        for mode in ['1', '4'] {
+            let mods = Modifiers { ctrl: true, ..Modifiers::default() };
+            ctrl.handle_input(UiInput::KeyDown { key: KeyCode::Char(mode), mods });
+            ctrl.follow_gallery();
+            if let Some(shown) = ctrl.model.gallery.as_mut() {
+                shown.content = QuickLookContent::Image { bitmap: picture(0xFF_1040C0), natural_width: 128, natural_height: 128 };
+            }
+            let rect = ctrl.layout.gallery.map_or_else(|| ctrl.layout.icon_cells[0].icon_rect, |gallery| gallery.stage);
+            ctrl.handle_input(UiInput::PointerMove { x: rect.center_x(), y: rect.center_y(), mods: Modifiers::default() });
+            let place = ctrl.film_to_play().expect("the film plays there");
+            let playing = PlayingFilm {
+                path: place.entry.path.clone(),
+                rect: place.rect,
+                is_large: place.is_large,
+                picture: Some(picture(0xFF_E02060)),
+            };
+            let mut draw = |film: Option<&PlayingFilm>| {
+                let mut buf = vec![0u32; w * h];
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &stills, now_local, glass_backdrop: false, film };
+                renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+                buf
+            };
+            let (still, plays) = (draw(None), draw(Some(&playing)));
+            let middle = rect.center_y() as usize * w + rect.center_x() as usize;
+            assert_eq!((still[middle], plays[middle]), (0xFF_1040C0, 0xFF_E02060), "view {mode}");
+            let is_outside = |at: usize| !rect.contains((at % w) as f32 + 0.5, (at / w) as f32 + 0.5);
+            assert!((0..w * h).filter(|&at| is_outside(at)).all(|at| still[at] == plays[at]), "view {mode}");
+            let ready = PlayingFilm { picture: None, ..playing };
+            assert!(draw(Some(&ready)) == still, "the still one until there is a frame");
+        }
+
+        // In Quick Look a frame is drawn by itself, over the last one, and the window looks as it
+        // does when all of it is drawn.
+        ctrl.model.quick_look = Some(QuickLookState {
+            entry: files[0].clone(),
+            content: QuickLookContent::Image { bitmap: picture(0xFF_1040C0), natural_width: 128, natural_height: 128 },
+            scroll_y: 0.0,
+        });
+        ctrl.recompute_layout();
+        let place = ctrl.film_to_play().expect("Quick Look plays it by itself");
+        let mut playing = PlayingFilm {
+            path: place.entry.path.clone(),
+            rect: place.rect,
+            is_large: place.is_large,
+            picture: None,
+        };
+        let mut window = vec![0u32; w * h];
+        for (dirty, colour) in [
+            (DirtyRegion::FULL, None),
+            (DirtyRegion::FILM, Some(0xFF_E02060)),
+            (DirtyRegion::FILM, Some(0xFF_20A040)),
+            (DirtyRegion::FILM, None),
+        ] {
+            playing.picture = colour.map(picture);
+            let ctx = FinderRenderContext { controller: &ctrl, os_icons: &stills, now_local, glass_backdrop: false, film: Some(&playing) };
+            let parts = renderer.render(&ctx, dirty, w, h, &mut window);
+            let mut whole = vec![0u32; w * h];
+            renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut whole);
+            assert!(window == whole, "{colour:?}");
+            if dirty == DirtyRegion::FILM {
+                assert_eq!(parts.iter().map(|part| (part.width, part.height)).collect::<Vec<_>>(), [(128, 128)]);
+            }
         }
     }
 
@@ -3430,6 +3584,7 @@ mod tests {
                 second: 0,
             },
             glass_backdrop: true,
+            film: None,
         };
         let _ = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
 
@@ -3539,6 +3694,7 @@ mod tests {
                 os_icons: &icons,
                 now_local: now,
                 glass_backdrop: false,
+                film: None,
             };
             let rects = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
             assert_eq!(rects.len(), 1);
@@ -3677,6 +3833,7 @@ mod tests {
                 os_icons: &os_icons,
                 now_local: now,
                 glass_backdrop: true,
+                film: None,
             };
             measure(&format!("fill_bg_only_{scale_lbl}"), 30, || {
                 let mut c = Canvas::new(&mut buf, w, h);
@@ -3713,6 +3870,7 @@ mod tests {
                 os_icons: &os_icons,
                 now_local: now,
                 glass_backdrop: true,
+                film: None,
             };
             measure(&format!("icons_content_photos_{scale_lbl}"), 30, || {
                 let _ = renderer.render(&ctx_ico, DirtyRegion::CONTENT, w, h, &mut buf);
@@ -3796,7 +3954,7 @@ mod tests {
                     column.scroll.jump_to(offset);
                 }
                 ctrl.layout.place_content(&ctrl.model, offset, 0.0);
-                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true, film: None };
                 renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
                 buf
             };
@@ -3881,7 +4039,7 @@ mod tests {
                     ctrl.step_animations(1.0 / 40.0);
                 }
                 let dirty = ctrl.take_dirty();
-                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true, film: None };
                 in_parts.render(&ctx, dirty, w, h, &mut kept);
                 if at % 4 != 0 && at > 16 {
                     continue;
@@ -3953,7 +4111,7 @@ mod tests {
                         ctrl.step_animations(1.0 / 120.0);
                         let dirty = ctrl.take_dirty();
                         if !dirty.is_empty() {
-                            let ctx = FinderRenderContext { controller: ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                            let ctx = FinderRenderContext { controller: ctrl, os_icons: &os_icons, now_local, glass_backdrop: true, film: None };
                             renderer.render(&ctx, dirty, w, h, &mut buf);
                         }
                         if is_input {
@@ -4002,6 +4160,7 @@ mod tests {
                     os_icons: &HashMap::new(),
                     now_local: LocalDateTime { year: 2026, month: 12, day: 4, hour: 18, minute: 0, second: 0 },
                     glass_backdrop: true,
+                    film: None,
                 };
                 let mut buf = vec![0u32; w * h];
                 FinderRenderer::default().render(&ctx, DirtyRegion::FULL, w, h, &mut buf);

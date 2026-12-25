@@ -68,6 +68,8 @@ pub enum FinderHitTarget {
     QuickLookScrim,
     InspectorTagDot(usize),
     InspectorAction(InspectorActionKind),
+    /// The picture of the file the inspector is about.
+    InspectorPreview,
     InspectorBackground,
     GoToFolderInput,
     GoToFolderGoButton,
@@ -91,6 +93,11 @@ pub enum FinderHitTarget {
     PickerCancel,
     PickerConfirm,
     PickerFooterBg,
+}
+
+/// What is under a point of an inspector where nothing can be pressed.
+fn preview_or_background(preview: RectF, x: f32, y: f32) -> FinderHitTarget {
+    if preview.contains(x, y) { FinderHitTarget::InspectorPreview } else { FinderHitTarget::InspectorBackground }
 }
 
 /// Hit-tests `(x, y)` against the computed `FinderLayout`.
@@ -388,7 +395,7 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if insp.action_reveal.contains(x, y) {
             return FinderHitTarget::InspectorAction(InspectorActionKind::Reveal);
         }
-        return FinderHitTarget::InspectorBackground;
+        return preview_or_background(insp.preview_rect, x, y);
     }
 
     // 9. Active Content Viewport
@@ -437,7 +444,7 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if let Some(insp) = layout.miller_inspector
             && insp.rect.contains(x, y)
         {
-            return FinderHitTarget::InspectorBackground;
+            return preview_or_background(insp.preview_rect, x, y);
         }
         return FinderHitTarget::ContentEmpty;
     }
