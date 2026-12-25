@@ -2188,6 +2188,10 @@ mod tests {
                 Page::Desktop,
                 Page::MenuBar,
                 Page::Island,
+                Page::Launcher,
+                Page::Spotlight,
+                Page::Defaults,
+                Page::Wallpaper,
             ] {
                 let mut layout =
                     Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
@@ -2240,7 +2244,9 @@ mod tests {
                 }
             }
         }
-        assert!(cut.is_empty(), "too long for their place: {cut:?}");
+        let mut told = Vec::new();
+        cut.into_iter().for_each(|one| if !told.contains(&one) { told.push(one) });
+        assert!(told.is_empty(), "too long for their place: {told:?}");
     }
 
     /// How long each part of Settings takes to draw, at 100% and 200%, and maximized:

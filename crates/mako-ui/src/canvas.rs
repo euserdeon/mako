@@ -30,14 +30,20 @@ fn blend_slice_constant(slice: &mut [u32], src: u32) {
     }
     let mut prev_dst = slice[0];
     let mut prev_out = blend_premul_over(prev_dst, src);
-    slice[0] = prev_out;
-    for px in &mut slice[1..] {
-        let d = *px;
-        if d != prev_dst {
-            prev_dst = d;
-            prev_out = blend_premul_over(d, src);
+    for run in slice.chunks_mut(16) {
+        // Sixteen of the same at once, as nearly all of a stripe is.
+        if run.iter().fold(0, |other, &d| other | (d ^ prev_dst)) == 0 {
+            run.fill(prev_out);
+            continue;
         }
-        *px = prev_out;
+        for px in run {
+            let d = *px;
+            if d != prev_dst {
+                prev_dst = d;
+                prev_out = blend_premul_over(d, src);
+            }
+            *px = prev_out;
+        }
     }
 }
 
@@ -396,16 +402,22 @@ impl<'a> Canvas<'a> {
                 continue;
             }
 
-            for x in bounds.x0..bounds.x1 {
-                if x >= fast_x0 && x < fast_x1 && dy <= half_y - 1.0 {
-                    let idx = row_off + x as usize;
-                    if is_opaque {
-                        self.pixels[idx] = full_premul;
-                    } else {
-                        self.pixels[idx] = blend_premul_over(self.pixels[idx], full_premul);
-                    }
-                    continue;
-                }
+            // Between its corners a line of the rectangle is as far from the edge at every pixel.
+            let straight_x0 = fast_x0.clamp(bounds.x0, bounds.x1);
+            let straight_x1 = fast_x1.clamp(straight_x0, bounds.x1);
+            if straight_x0 < straight_x1 {
+                let src = if dy <= half_y - 1.0 {
+                    full_premul
+                } else {
+                    let fx = straight_x0 as f32 + 0.5;
+                    let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 1e-3 { pack_premul_argb(col, base_a * cov) } else { 0 }
+                };
+                let line = row_off + straight_x0 as usize..row_off + straight_x1 as usize;
+                blend_slice_constant(&mut self.pixels[line], src);
+            }
+            for x in (bounds.x0..straight_x0).chain(straight_x1..bounds.x1) {
                 let fx = x as f32 + 0.5;
                 let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 let cov = (0.5 - d).clamp(0.0, 1.0);

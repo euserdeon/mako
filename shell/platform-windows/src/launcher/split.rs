@@ -44,7 +44,7 @@ pub(super) struct Drops {
 impl Drops {
     /// In the bar along the bottom, where everything has its name.
     pub(super) const NAMED: Self =
-        Self { apart: 62.0, drop_r: 23.0, cross_r: 24.0, blend: 8.5, icon: 22.0, named: true, over: 0.0 };
+        Self { apart: 64.0, drop_r: 23.0, cross_r: 24.0, blend: 8.5, icon: 22.0, named: true, over: 0.0 };
     /// In a row of controls as tall as a toolbar's.
     pub(super) const IN_BAR: Self =
         Self { apart: 45.0, drop_r: 18.0, cross_r: 17.5, blend: 6.4, icon: 17.0, named: false, over: 0.0 };

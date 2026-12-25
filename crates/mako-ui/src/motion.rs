@@ -198,10 +198,29 @@ impl DampedSpring {
     }
 }
 
+/// Two turns of the wheel closer than this, in seconds, are one movement.
+const SAME_TURN: f32 = 0.2;
+/// The slowest a scroll goes near its end, in pixels a second: one a frame at 120 Hz. Below it the
+/// last pixels come one by one, at uneven times.
+const END_SPEED: f32 = 120.0;
+/// How far from the end that holds, in pixels.
+const END_REACH: f32 = 8.0;
+
 /// Critically-damped smooth scroll controller with auto-fading overlay scrollbar alpha.
+///
+/// A wheel comes in notches. Each one, added to the spring's target at once, has the speed go up
+/// and down with it, and a slow turn all but stops between two. So the target goes to where the
+/// wheel sent it at the wheel's own pace, and the spring follows an even flow.
 #[derive(Debug, Clone)]
 pub struct SmoothScroller {
     spring: DampedSpring,
+    /// Where the scroll ends; the spring's target is on its way there.
+    goal: f32,
+    /// How fast the spring's target goes to `goal`, in pixels a second.
+    flow: f32,
+    /// The seconds since the last notch, and from one to the next on this turn of the wheel.
+    since_notch: f32,
+    pace: f32,
     pub max_offset: f32,
     pub scrollbar_alpha: f32,
     fade_hold_secs: f32,
@@ -218,6 +237,10 @@ impl SmoothScroller {
     pub fn new() -> Self {
         Self {
             spring: DampedSpring::new(0.0, SpringSpec::SMOOTH_SCROLL),
+            goal: 0.0,
+            flow: 0.0,
+            since_notch: SAME_TURN,
+            pace: 0.0,
             max_offset: 0.0,
             scrollbar_alpha: 0.0,
             fade_hold_secs: 0.0,
@@ -228,7 +251,7 @@ impl SmoothScroller {
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if reduced {
-            self.spring.snap(self.spring.target.clamp(0.0, self.max_offset));
+            self.go_to(self.goal.clamp(0.0, self.max_offset));
         }
     }
 
@@ -244,30 +267,54 @@ impl SmoothScroller {
 
     #[inline]
     pub fn target(&self) -> f32 {
-        self.spring.target
+        self.goal
+    }
+
+    /// Sends the spring all the way to `offset` at once, or is there already without motion.
+    fn go_to(&mut self, offset: f32) {
+        self.goal = offset;
+        self.flow = 0.0;
+        if self.reduced_motion {
+            self.spring.snap(offset);
+        } else {
+            self.spring.target = offset;
+        }
     }
 
     pub fn set_bounds(&mut self, content_size: f32, viewport_size: f32) {
         self.max_offset = (content_size - viewport_size).max(0.0);
-        let clamped_target = self.spring.target.clamp(0.0, self.max_offset);
-        self.spring.target = clamped_target;
+        self.goal = self.goal.clamp(0.0, self.max_offset);
+        self.spring.target = self.spring.target.clamp(0.0, self.max_offset);
         self.spring.value = self.spring.value.clamp(0.0, self.max_offset);
     }
 
     pub fn jump_to(&mut self, offset: f32) {
-        let clamped = offset.clamp(0.0, self.max_offset);
-        self.spring.snap(clamped);
+        self.goal = offset.clamp(0.0, self.max_offset);
+        self.flow = 0.0;
+        self.spring.snap(self.goal);
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
         if self.max_offset <= 0.5 {
             return;
         }
-        let next = (self.spring.target + delta).clamp(0.0, self.max_offset);
-        if self.reduced_motion {
-            self.spring.snap(next);
+        let next = (self.goal + delta).clamp(0.0, self.max_offset);
+        self.pace = if self.since_notch >= SAME_TURN {
+            0.0
+        } else if self.pace <= 0.0 {
+            self.since_notch
         } else {
-            self.spring.target = next;
+            // No hand turns a wheel evenly: the pace is what the last few notches had.
+            self.pace + (self.since_notch - self.pace) * 0.3
+        };
+        self.since_notch = 0.0;
+        let turns_back = (next - self.goal) * (self.goal - self.spring.value) < 0.0;
+        if self.reduced_motion || self.pace <= 0.0 || turns_back {
+            self.go_to(next);
+        } else {
+            self.goal = next;
+            // A little more than one notch lasts, so that the next one finds it still going.
+            self.flow = (next - self.spring.target).abs() / (self.pace * 1.15);
         }
         self.scrollbar_alpha = 1.0;
         self.fade_hold_secs = 0.85;
@@ -281,7 +328,7 @@ impl SmoothScroller {
         if viewport_size <= 1.0 {
             return;
         }
-        let cur = self.spring.target;
+        let cur = self.goal;
         let next = if item_start < cur {
             Some(item_start.clamp(0.0, self.max_offset))
         } else if item_end > cur + viewport_size {
@@ -290,28 +337,54 @@ impl SmoothScroller {
             None
         };
         if let Some(target) = next {
-            if self.reduced_motion {
-                self.spring.snap(target);
-            } else {
-                self.spring.target = target;
-            }
+            self.go_to(target);
             self.scrollbar_alpha = 1.0;
             self.fade_hold_secs = 0.65;
         }
     }
 
     pub fn is_animating(&self) -> bool {
-        self.spring.is_moving() || self.fade_hold_secs > 0.0 || self.scrollbar_alpha > 0.01
+        self.is_scrolling() || self.fade_hold_secs > 0.0 || self.scrollbar_alpha > 0.01
+    }
+
+    fn is_scrolling(&self) -> bool {
+        self.spring.is_moving() || self.spring.target != self.goal
+    }
+
+    /// Moves the content by one frame.
+    fn glide(&mut self, dt: f32) {
+        let to_goal = self.goal - self.spring.target;
+        if to_goal.abs() <= self.flow * dt || self.flow <= 0.0 {
+            self.spring.target = self.goal;
+        } else {
+            self.spring.target += to_goal.signum() * self.flow * dt;
+        }
+        let from = self.spring.value;
+        self.spring.step(dt);
+        let left = self.goal - from;
+        let least = END_SPEED * dt;
+        if self.spring.target == self.goal
+            && left.abs() <= END_REACH
+            && (self.spring.value - from) * left.signum() < least
+        {
+            if left.abs() <= least {
+                self.spring.snap(self.goal);
+            } else {
+                self.spring.value = from + left.signum() * least;
+                self.spring.velocity = left.signum() * END_SPEED;
+            }
+        }
     }
 
     /// Advances scroll & scrollbar fade by `dt` seconds. Returns `true` while still animating.
     pub fn step(&mut self, dt: f32) -> bool {
         let dt = dt.clamp(0.0, 0.05);
         let prev_val = self.spring.value;
-        let spring_moving = if self.spring.is_moving() {
-            self.spring.step(dt);
+        self.since_notch = (self.since_notch + dt).min(SAME_TURN);
+        let spring_moving = if self.is_scrolling() {
+            self.glide(dt);
             self.spring.value = self.spring.value.clamp(0.0, self.max_offset);
-            self.spring.is_moving() || (self.spring.value - prev_val).abs() > 0.05
+            self.is_scrolling() || (self.spring.value - prev_val).abs() > 0.05
         } else {
             false
         };
@@ -366,6 +439,86 @@ mod tests {
         assert!(!scroller.is_animating());
         assert!((scroller.offset() - 180.0).abs() < 0.01);
         assert_eq!(scroller.scrollbar_alpha, 0.0);
+    }
+
+    /// Turns the wheel once each `gap` seconds and returns how much the speed goes up and down on
+    /// the way, as a part of the speed.
+    fn unevenness(gap: f32) -> f32 {
+        let mut scroller = SmoothScroller::new();
+        scroller.set_bounds(100_000.0, 400.0);
+        let (dt, mut speeds) = (1.0 / 120.0, Vec::new());
+        let (mut now, mut next) = (0.0, 0.0);
+        while now < gap * 24.0 {
+            if now >= next {
+                scroller.scroll_by(68.0);
+                next += gap;
+            }
+            let before = scroller.offset();
+            scroller.step(dt);
+            now += dt;
+            if now > gap * 8.0 {
+                speeds.push(scroller.offset() - before);
+            }
+        }
+        let mean = speeds.iter().sum::<f32>() / speeds.len() as f32;
+        let spread = speeds.iter().map(|speed| (speed - mean).powi(2)).sum::<f32>() / speeds.len() as f32;
+        spread.sqrt() / mean
+    }
+
+    #[test]
+    fn a_wheel_that_turns_slowly_scrolls_without_stopping_at_each_notch() {
+        for gap in [0.03, 0.05, 0.08, 0.12, 0.16] {
+            let uneven = unevenness(gap);
+            assert!(uneven < 0.05, "{uneven} with a notch each {gap} s");
+        }
+    }
+
+    #[test]
+    fn a_scroll_ends_in_even_steps() {
+        for delta in [68.0f32, -68.0, 3.0] {
+            let mut scroller = SmoothScroller::new();
+            scroller.set_bounds(2000.0, 400.0);
+            scroller.jump_to(500.0);
+            scroller.scroll_by(delta);
+            let mut steps = Vec::new();
+            for _ in 0..120 {
+                let before = scroller.offset().round();
+                scroller.step(1.0 / 120.0);
+                steps.push((scroller.offset().round() - before) * delta.signum());
+            }
+            let last = steps.iter().rposition(|step| *step != 0.0).unwrap();
+            assert!(steps[..=last].iter().skip(1).all(|step| *step >= 1.0), "{delta}: {:?}", &steps[..=last]);
+            assert_eq!(scroller.offset(), 500.0 + delta);
+        }
+    }
+
+    #[test]
+    fn a_scroll_stays_within_the_content_and_turns_back_at_once() {
+        let mut scroller = SmoothScroller::new();
+        scroller.set_bounds(600.0, 400.0);
+        for _ in 0..20 {
+            scroller.scroll_by(68.0);
+            for _ in 0..6 {
+                scroller.step(1.0 / 120.0);
+                assert!((0.0..=200.0).contains(&scroller.offset()));
+            }
+        }
+        assert_eq!(scroller.target(), 200.0);
+        scroller.scroll_by(-68.0);
+        assert_eq!(scroller.target(), 132.0);
+        let before = scroller.offset();
+        for _ in 0..8 {
+            scroller.step(1.0 / 120.0);
+        }
+        assert!(scroller.offset() < before);
+        // The content got shorter on the way.
+        scroller.set_bounds(450.0, 400.0);
+        assert_eq!(scroller.target(), 50.0);
+        for _ in 0..240 {
+            scroller.step(1.0 / 120.0);
+        }
+        assert_eq!(scroller.offset(), 50.0);
+        assert!(!scroller.is_animating());
     }
 
     #[test]

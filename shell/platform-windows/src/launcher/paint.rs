@@ -1029,7 +1029,7 @@ impl LauncherPanel {
         let mut all: Vec<_> =
             tabs.map(|&(tab, r)| (tab.short_label(settings_strings(self.lang)), (r.w - 6.0) * s)).collect();
         if let Some(whole) = self.plan.power.map(|power| self.px(power)) {
-            all.push((ui_strings(self.lang).launcher_power, whole.w - 8.0 * s));
+            all.push((ui_strings(self.lang).launcher_power, whole.w - 6.0 * s));
             for drop in self.split.drops(whole, s) {
                 all.push((power_option(drop.action, self.lang).1, self.split.place(0, whole, s).w));
             }

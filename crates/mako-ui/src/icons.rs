@@ -11,6 +11,7 @@ pub enum ToolbarIconKind {
     ViewIcons,
     ViewList,
     ViewColumns,
+    ViewGallery,
     Share,
     Tag,
     More,
@@ -107,6 +108,9 @@ impl SymbolAtlas {
 
 /// The alpha mask of a toolbar or chrome icon, `size` pixels square.
 pub fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
+    if kind == ToolbarIconKind::ViewGallery {
+        return gallery_mask(size, size as f32 * 0.88);
+    }
     crate::cupertino::mask_at(toolbar_symbol(kind), size, size as f32)
 }
 
@@ -115,6 +119,9 @@ pub fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
 pub fn render_fitted_glyph(kind: ToolbarIconKind, side: u32) -> Vec<u8> {
     if kind == ToolbarIconKind::More {
         return ellipsis_mask(side);
+    }
+    if kind == ToolbarIconKind::ViewGallery {
+        return gallery_mask(side, side as f32 - 1.0);
     }
     // An em well past the square: `mask_at` shrinks it until the ink fills the room.
     crate::cupertino::mask_at(toolbar_symbol(kind), side, side as f32 * 4.0)
@@ -144,6 +151,36 @@ fn ellipsis_mask(side: u32) -> Vec<u8> {
     mask
 }
 
+/// A picture with a row of small ones under it, `ink` pixels across in the middle of a square of
+/// `side`: the set has none.
+pub fn gallery_mask(side: u32, ink: f32) -> Vec<u8> {
+    use crate::sdf::{rounded_box, rounded_box_outline};
+    let n = side as usize;
+    let ink = ink.round();
+    let stroke = (ink * 0.078).max(1.1);
+    let (width, picture, small) = (ink * 0.5, (ink * 0.6).round() * 0.5, ink * 0.115);
+    let left = ((side as f32 - ink) * 0.5).floor();
+    let top = ((side as f32 - ink * 0.9) * 0.5).floor();
+    let (middle, step) = (left + width, ink * 0.5 - small);
+    let below = top + picture * 2.0 + (ink * 0.1).round() + small;
+    let mut mask = vec![0u8; n * n];
+    for (row, line) in mask.chunks_exact_mut(n).enumerate() {
+        let y = row as f32 + 0.5;
+        for (col, px) in line.iter_mut().enumerate() {
+            let x = col as f32 + 0.5 - middle;
+            let half = stroke * 0.5;
+            let frame =
+                rounded_box_outline(x, y - top - picture, width - half, picture - half, ink * 0.1, half);
+            let d = [-step, 0.0, step]
+                .iter()
+                .map(|at| rounded_box(x - at, y - below, small, small, small * 0.45))
+                .fold(frame, f32::min);
+            *px = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+    mask
+}
+
 fn toolbar_symbol(kind: ToolbarIconKind) -> char {
     use crate::cupertino as icon;
     match kind {
@@ -153,7 +190,7 @@ fn toolbar_symbol(kind: ToolbarIconKind) -> char {
         ToolbarIconKind::ChevronDown => icon::CHEVRON_DOWN,
         ToolbarIconKind::ViewIcons => icon::SQUARE_GRID_2X2,
         ToolbarIconKind::ViewList => icon::LIST_BULLET,
-        ToolbarIconKind::ViewColumns => icon::RECTANGLE_SPLIT_3X1,
+        ToolbarIconKind::ViewColumns | ToolbarIconKind::ViewGallery => icon::RECTANGLE_SPLIT_3X1,
         ToolbarIconKind::Share => icon::SHARE,
         ToolbarIconKind::Tag => icon::TAG,
         ToolbarIconKind::More => icon::ELLIPSIS_CIRCLE,
@@ -177,6 +214,7 @@ mod tests {
             ToolbarIconKind::ViewIcons,
             ToolbarIconKind::ViewList,
             ToolbarIconKind::ViewColumns,
+            ToolbarIconKind::ViewGallery,
             ToolbarIconKind::Share,
             ToolbarIconKind::Tag,
             ToolbarIconKind::More,

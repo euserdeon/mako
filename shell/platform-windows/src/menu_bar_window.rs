@@ -66,6 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, Result, s, w};
 
+use mako_ui::letter_curve;
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
@@ -756,6 +757,9 @@ impl GpuMenuBarPresenter {
 struct BarFontSet {
     regular: TextStyle,
     semibold: TextStyle,
+    /// The letters are for `menu_bar_glass.hlsl`, which gives them their ink.
+    for_shader: bool,
+    line: Vec<u32>,
 }
 
 impl BarFontSet {
@@ -763,6 +767,8 @@ impl BarFontSet {
         Self {
             regular: TextStyle::new(false, 13.0, dpi_scale),
             semibold: TextStyle::new(true, 13.0, dpi_scale),
+            for_shader: false,
+            line: Vec::new(),
         }
     }
 
@@ -793,6 +799,22 @@ impl BarFontSet {
         }
         let style = self.style(bold);
         let width = ui_text::measure(text, style).ceil() + 4.0;
+        if self.for_shader {
+            let (w, h) = (width as usize, (style.size_px * 2.0).ceil() as usize);
+            self.line.clear();
+            self.line.resize(w * h, 0);
+            let whole = RectF::new(0.0, 0.0, width, style.size_px * 2.0);
+            let black = ui_text::argb((0, 0, 0), 1.0);
+            ui_text::draw_line(&mut self.line, (w, h), text, whole, style, Align::Left, black);
+            let top = (y_center as f32 - style.size_px).round() as i32;
+            in_both_inks(&self.line, w, alpha_scale, |column, row, pixel| {
+                let (x, y) = (x + column as i32, top + row as i32);
+                if (0..bw as i32).contains(&x) && (0..bh as i32).contains(&y) {
+                    buf[y as usize * bw + x as usize] = pixel;
+                }
+            });
+            return;
+        }
         let rect = |dy: f32| {
             RectF::new(
                 x as f32,
@@ -821,6 +843,18 @@ impl BarFontSet {
             Align::Left,
             ui_text::argb(rgb, alpha_scale),
         );
+    }
+}
+
+/// `line`, letters in black, as `menu_bar_glass.hlsl` wants them: the alpha is what dark ink covers
+/// of a pixel, and the colour, which is more, what white ink does. Says each pixel that has any.
+fn in_both_inks(line: &[u32], width: usize, strength: f32, mut put: impl FnMut(usize, usize, u32)) {
+    let white = letter_curve(0xFFFF_FFFF);
+    let part = |covered: u8| (f32::from(covered) * strength + 0.5) as u32;
+    for (at, &pixel) in line.iter().enumerate().filter(|&(_, &pixel)| pixel >> 24 > 0) {
+        let covered = (pixel >> 24) as u8;
+        let light = part(white.map_or(covered, |curve| curve[usize::from(covered)]));
+        put(at % width, at / width, part(covered) << 24 | light << 16 | light << 8 | light);
     }
 }
 
@@ -1444,8 +1478,9 @@ impl MonitorMenuBar {
         self.fg_buf.fill(0);
 
         let gpu_mode = self.gpu.is_some();
+        self.fonts.for_shader = gpu_mode;
         let dark_t = self.ui.ink_darkness.value.clamp(0.0, 1.0);
-        // On GPU path: always rasterize monochrome glyphs in pure white with NO CPU shadow —
+        // On GPU path: always rasterize monochrome icons in pure white with NO CPU shadow —
         // `menu_bar_glass.hlsl` applies adaptive ink tint + crisp white-ink micro-shadow on GPU!
         let (ink_rgb, shadow_alpha) = if gpu_mode {
             ((255u8, 255u8, 255u8), 0.0f32)
@@ -2390,6 +2425,23 @@ impl Default for TopMenuBarHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_letters_of_the_bar_are_stronger_in_white_ink_than_in_dark() {
+        let mut bar = vec![0u32; 200 * 28];
+        let mut fonts = BarFontSet::new(1.0);
+        fonts.for_shader = true;
+        fonts.draw_text(&mut bar, 200, 28, "Arquivo", false, 8, 14, (255, 255, 255), 1.0, 0.0);
+        let sum = |shift: u32| bar.iter().map(|&pixel| f64::from(pixel >> shift & 0xFF)).sum::<f64>();
+        let (dark, white) = (sum(24), sum(8));
+        assert!(dark > 0.0 && (1.15..1.4).contains(&(white / dark)), "{}", white / dark);
+        assert!(bar.iter().all(|&pixel| (pixel >> 8 & 0xFF) >= pixel >> 24));
+        // As the bar without a shader writes it in dark ink, pixel for pixel.
+        let mut plain = vec![0u32; 200 * 28];
+        fonts.for_shader = false;
+        fonts.draw_text(&mut plain, 200, 28, "Arquivo", false, 8, 14, (18, 22, 28), 1.0, 0.0);
+        assert!(bar.iter().zip(&plain).all(|(a, b)| (a >> 24).abs_diff(b >> 24) <= 1));
+    }
 
     #[test]
     fn only_a_frosted_bar_follows_the_desktop_live() {

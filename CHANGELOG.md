@@ -11,6 +11,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Mako has a typeface of its own, Mako iPanema.** Every program of Mako draws its text with it, whatever fonts the PC has. Its digits are as wide as each other in the interface, so clocks, timers and columns stand still. Letters it does not have, as those of Japanese or Arabic, are still drawn with Windows' fonts.
 - **Finder: a new sidebar.** Larger rows and a new set of icons, drawn for Mako, white in dark mode and black in light mode. The folder on screen is in the accent colour, on a pale pill. The sizes were measured on macOS.
   - Recents stands alone at the top, and a folder kept in Favorites has the icon of a folder.
 - **A clipboard history on `Win+V`:** in place of Windows' own, which macOS only has inside Spotlight. It opens by the text cursor, and pastes what is chosen in the app in front. *Edit → Clipboard* and Spotlight open it too.
@@ -213,6 +214,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **Light letters on dark are as strong as on macOS.** They were about 20% thinner. The curve was measured on a Mac; dark letters on light were equal already and stay as they were. It is in the menu bar, the menus and every window.
 - **The Finder is quicker, and looks the same.** In a folder with 5000 files each step of a list draws in about a quarter of the time, the arrow keys too, and search in a third. The first window comes sooner, and what fades or is under the pointer draws only itself.
 - **The menu bar has the menus of the app in front, the real ones:** every app used to get the same *File*, *Edit*, *View* and *Go*, most of which did nothing in it. Now they are read from the app as they open, with what is ticked, what is dimmed and the submenus, and a click runs the app's own command. Nothing goes into the app, and its own menus stay where they are.
   - *Mako's apps* (Finder, Settings, Calendar, Notes, Activity Monitor, Mako Space) say theirs, and so can any other: a menu left in the window's property `Mako.AppMenu` is read as well.

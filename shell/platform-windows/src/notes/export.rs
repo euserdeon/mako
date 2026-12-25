@@ -100,7 +100,7 @@ pub(super) fn export_html(note: &Note) -> String {
     }
     let title = escape_html(&note.title);
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#1d1d22}}table{{border-collapse:collapse;width:100%}}td{{border:1px solid #d8d6d0;padding:6px 10px}}pre{{background:#f3f3f5;padding:12px;border-radius:6px}}</style></head><body>\n{body}</body></html>\n"
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font-family:\"Mako iPanema\",system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#1d1d22}}table{{border-collapse:collapse;width:100%}}td{{border:1px solid #d8d6d0;padding:6px 10px}}pre{{background:#f3f3f5;padding:12px;border-radius:6px}}</style></head><body>\n{body}</body></html>\n"
     )
 }
 

@@ -1271,7 +1271,7 @@ impl Layout {
             sections.push((t.presets, RectF::new(inner_x, y, inner_w, 18.0)));
             y += 20.0;
             // A Tahoe segmented control for the presets, with Reset as its own push button.
-            let reset_w = 64.0;
+            let reset_w = 76.0;
             preset_track = RectF::new(inner_x, y, (inner_w - reset_w - 10.0).max(1.0), 24.0);
             let segments = [
                 GlassPreset::Tahoe,
@@ -2960,7 +2960,8 @@ fn tile_grid(
         choices.push(TileChoice {
             control,
             tile,
-            label: RectF::new(tile.x, tile.bottom() + 2.0, tile.width, label_h),
+            // A long name goes a little into the gap to each side.
+            label: RectF::new(tile.x - gap * 0.4, tile.bottom() + 2.0, tile.width + gap * 0.8, label_h),
         });
     }
     let rows = controls.len().div_ceil(columns) as f32;

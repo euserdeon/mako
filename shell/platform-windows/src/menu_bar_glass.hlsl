@@ -146,7 +146,9 @@ float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
         // green/amber/red) keep their true color!
         float3 ink_rgb = lerp(float3(1.0, 1.0, 1.0), float3(0.071, 0.086, 0.110), dark_ink);
         float3 final_rgb = lerp(ink_rgb, unpremul, smoothstep(0.04, 0.14, chroma));
-        float out_a = raw_fg.a * content_op;
+        // White letters are stronger than dark ones, as on macOS: the texture's colour says how much
+        // of the pixel white ink covers, and its alpha how much dark ink does.
+        float out_a = lerp(max(raw_fg.g, raw_fg.a), raw_fg.a, dark_ink) * content_op;
         fg = float4(final_rgb * out_a, out_a);
     }
 

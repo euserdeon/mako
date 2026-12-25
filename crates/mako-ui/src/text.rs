@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use fontdue::{Font, FontSettings, Metrics};
 use shell_ports::{FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts};
@@ -36,6 +36,9 @@ pub struct SpanDecoration {
 
 /// The largest text drawn, in pixels: the launcher's clock on a display at 300%.
 const MAX_TEXT_PX: f32 = 240.0;
+/// From the middle of a line down to where its letters stand, in sizes: nearly half the height of
+/// one of Mako iPanema's capital letters.
+const BASELINE: f32 = 0.354;
 const GLYPH_CACHE_INITIAL_CAP: usize = 128;
 const GLYPH_CACHE_MAX_ENTRIES: usize = 2048;
 const GLYPH_CACHE_SHRINK_CAP: usize = 256;
@@ -71,7 +74,7 @@ impl FontBytesKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FontSlotKey(usize, FontFaceSlot);
+struct FontSlotKey(usize, FontFaceSlot, bool);
 
 static BYTES_FONT_CACHE: Mutex<Vec<(FontBytesKey, Weak<Font>)>> = Mutex::new(Vec::new());
 static SLOT_FONT_CACHE: Mutex<Vec<(FontSlotKey, Weak<Font>)>> = Mutex::new(Vec::new());
@@ -80,7 +83,8 @@ fn font_settings() -> FontSettings {
     FontSettings {
         collection_index: 0,
         scale: 40.0,
-        ..FontSettings::default()
+        // Letters are asked for one by one: what only a substitution leads to is never drawn.
+        load_substitutions: false,
     }
 }
 
@@ -109,11 +113,56 @@ fn parse_shared_font(bytes: &[u8]) -> Option<Arc<Font>> {
     Some(parsed)
 }
 
+/// `font` with its usual letters alone, if it says which they are: `mkcm`, a table
+/// `assets/ipanema/interface.py` adds, takes the place of `cmap`. Reading every letter of a font
+/// takes most of the time a program needs to start, and Greek or Cyrillic may never be asked for.
+fn usual_letters(font: &[u8]) -> Option<Vec<u8>> {
+    let mut few = font.to_vec();
+    let tables = usize::from(u16::from_be_bytes([*font.get(4)?, *font.get(5)?]));
+    let (records, _) = few.get_mut(12..12 + 16 * tables)?.as_chunks_mut::<16>();
+    let (mut all, mut usual) = (None, None);
+    for record in records {
+        match &record[..4] {
+            b"cmap" => all = Some(record),
+            b"mkcm" => usual = Some(record),
+            _ => {}
+        }
+    }
+    let (all, usual) = (all?, usual?);
+    all[..4].copy_from_slice(b"mkcm");
+    usual[..4].copy_from_slice(b"cmap");
+    Some(few)
+}
+
+/// Whether `font` has a drawing of `ch`, from its list of letters (`cmap`, format 12).
+fn lists(font: &[u8], ch: char) -> bool {
+    fn number(font: &[u8], at: usize) -> Option<usize> {
+        let bytes = font.get(at..at + 4)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+    }
+    let look = || {
+        let tables = usize::from(u16::from_be_bytes([*font.get(4)?, *font.get(5)?]));
+        let record = (0..tables).map(|i| 12 + 16 * i).find(|&at| font.get(at..at + 4) == Some(b"cmap"))?;
+        let cmap = number(font, record + 8)?;
+        let parts = number(font, cmap)? & 0xFFFF;
+        let full = (0..parts)
+            .filter_map(|i| Some(cmap + number(font, cmap + 8 + 8 * i)?))
+            .find(|&at| font.get(at..at + 2) == Some(&[0, 12]))?;
+        let ch = ch as usize;
+        (0..number(font, full + 12)?)
+            .map(|i| full + 16 + 12 * i)
+            .find(|&at| number(font, at + 4).is_none_or(|last| last >= ch))
+            .and_then(|at| number(font, at))
+            .map(|first| first <= ch)
+    };
+    look().unwrap_or(false)
+}
+
 /// Resolves a lazy [`FontFaceSlot`] from the process-shared slot cache first so secondary
 /// [`TextEngine`] instances (e.g. `ui_text`, popups, alerts) reuse the already-parsed [`Arc<Font>`]
-/// with zero disk I/O and zero duplicate font RAM.
-fn load_shared_slot(loader: LoadFontFace, slot: FontFaceSlot) -> Option<Arc<Font>> {
-    let key = FontSlotKey(loader as usize, slot);
+/// with zero disk I/O and zero duplicate font RAM. `whole`: with the unusual letters too.
+fn load_shared_slot(loader: LoadFontFace, slot: FontFaceSlot, whole: bool) -> Option<Arc<Font>> {
+    let key = FontSlotKey(loader as usize, slot, whole);
     {
         let mut cache = SLOT_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         cache.retain(|(_, w)| w.strong_count() > 0);
@@ -123,7 +172,8 @@ fn load_shared_slot(loader: LoadFontFace, slot: FontFaceSlot) -> Option<Arc<Font
         }
     }
     let bytes = loader(slot);
-    let parsed = parse_shared_font(&bytes)?;
+    let usual = if whole { None } else { usual_letters(&bytes) };
+    let parsed = parse_shared_font(usual.as_deref().unwrap_or(&bytes))?;
     drop(bytes);
     let mut cache = SLOT_FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.retain(|(_, w)| w.strong_count() > 0);
@@ -184,6 +234,65 @@ impl AsciiGlyphTable {
     }
 }
 
+/// How much darker than its share of a pixel a letter is kept.
+const LETTER_GAMMA: f32 = 0.86;
+/// How much of a pixel macOS paints for what a light letter covers of it, by tenths, measured on a
+/// Mac: 43% more ink than the letter has, where a dark one gets 16%, about what `gamma_lut` gives.
+const LIGHT_LETTERS: [f32; 11] = [0.0, 0.35, 0.45, 0.55, 0.65, 0.76, 0.83, 0.92, 0.98, 0.99, 1.0];
+/// How strong that is by how light the letters are, as measured too. What is behind them and how
+/// clear they are do not count.
+const COLOURS: &[(f32, f32)] =
+    &[(0.32, 0.0), (0.4, 0.26), (0.6, 0.27), (0.7, 0.5), (0.8, 0.51), (0.88, 0.75), (1.0, 1.0)];
+/// The same for greys. Ours stand for what a Mac writes in clear black on a light window and in
+/// clear white on a dark one, which are as strong as black and white: the two sides of this.
+const GREYS: &[(f32, f32)] = &[(0.52, 0.0), (0.6, 1.0)];
+/// Ours are a little heavier than the Mac's letters to begin with.
+const OF_THE_MACS: f32 = 0.85;
+/// The curves there are between that of dark letters and that of white ones.
+const CURVES: usize = 16;
+
+/// What a cached letter's coverage becomes in the colour of `argb`; `None` when it stays as it is.
+/// For who keeps letters as a mask to paint later: `TextEngine` does it by itself.
+pub fn letter_curve(argb: u32) -> Option<&'static [u8; 256]> {
+    static ALL: LazyLock<[[u8; 256]; CURVES]> = LazyLock::new(|| {
+        std::array::from_fn(|n| {
+            let part = (n + 1) as f32 / CURVES as f32 * OF_THE_MACS;
+            std::array::from_fn(|kept| {
+                let kept = kept as f32 / 255.0;
+                let tenth = kept.powf(1.0 / LETTER_GAMMA) * 10.0;
+                let at = (tenth as usize).min(9);
+                let mac = LIGHT_LETTERS[at] + (LIGHT_LETTERS[at + 1] - LIGHT_LETTERS[at]) * (tenth - at as f32);
+                ((kept + (mac - kept) * part) * 255.0 + 0.5) as u8
+            })
+        })
+    });
+    let part = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
+    let light = part(16) * 0.2126 + part(8) * 0.7152 + part(0) * 0.0722;
+    let by = |steps: &[(f32, f32)]| {
+        steps.windows(2).find(|pair| light <= pair[1].0).map_or(1.0, |pair| {
+            let ((from, low), (to, high)) = (pair[0], pair[1]);
+            low + (high - low) * ((light - from) / (to - from)).max(0.0)
+        })
+    };
+    let (most, least) = [part(8), part(0)]
+        .iter()
+        .fold((part(16), part(16)), |(most, least), v| (v.max(most), v.min(least)));
+    let coloured = ((most - least - 0.08) / 0.12).clamp(0.0, 1.0);
+    let strength = by(GREYS) * (1.0 - coloured) + by(COLOURS) * coloured;
+    let n = (strength * CURVES as f32).round() as usize;
+    n.checked_sub(1).map(|n| &ALL[n])
+}
+
+/// `letter` as `curve` has it, left in `out`.
+fn through<'a>(curve: Option<&[u8; 256]>, letter: &'a [u8], out: &'a mut Vec<u8>) -> &'a [u8] {
+    let Some(curve) = curve else {
+        return letter;
+    };
+    out.clear();
+    out.extend(letter.iter().map(|&covered| curve[usize::from(covered)]));
+    out
+}
+
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
@@ -195,11 +304,15 @@ pub struct TextEngine {
     load_face: Option<LoadFontFace>,
     ascii_tables: HashMap<AsciiTableKey, AsciiGlyphTable>,
     cache: HashMap<GlyphKey, CachedGlyph>,
+    /// The faces with their unusual letters, by `FontFaceSlot`, once one of these is asked for.
+    whole: [OnceCell<Option<Arc<Font>>>; 6],
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
     fallback: OnceCell<Option<Box<dyn GlyphFallback>>>,
     /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light surfaces.
     gamma_lut: [u8; 256],
+    /// A light letter while it is drawn, kept for its room.
+    strong: Vec<u8>,
     /// The texts cut to fit, while a test watches them.
     cut: Option<Vec<String>>,
 }
@@ -215,7 +328,7 @@ impl TextEngine {
         let mut gamma_lut = [0u8; 256];
         for (i, slot) in gamma_lut.iter_mut().enumerate() {
             let v = i as f32 / 255.0;
-            *slot = (v.powf(0.86) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            *slot = (v.powf(LETTER_GAMMA) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
 
         Self {
@@ -226,11 +339,13 @@ impl TextEngine {
             bold_italic: eager_cell(&fonts.bold_italic),
             mono: eager_cell(&fonts.mono),
             load_face: fonts.load_face,
+            whole: Default::default(),
             cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
             ascii_tables: HashMap::with_capacity(16),
             gamma_lut,
+            strong: Vec::new(),
             cut: None,
         }
     }
@@ -244,7 +359,7 @@ impl TextEngine {
             FontFaceSlot::BoldItalic => &self.bold_italic,
             FontFaceSlot::Mono => &self.mono,
         };
-        cell.get_or_init(|| self.load_face.and_then(|loader| load_shared_slot(loader, slot)))
+        cell.get_or_init(|| self.load_face.and_then(|loader| load_shared_slot(loader, slot, false)))
             .as_ref()
     }
 
@@ -286,34 +401,41 @@ impl TextEngine {
     }
 
     fn font_for(&self, face: FontFace) -> Option<&Font> {
-        let resolved = match face {
-            FontFace::Regular => self.resolve_slot(FontFaceSlot::Regular),
-            FontFace::Semibold => self
-                .resolve_slot(FontFaceSlot::Semibold)
-                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
-            FontFace::Bold => self
-                .resolve_slot(FontFaceSlot::Bold)
-                .or_else(|| self.resolve_slot(FontFaceSlot::Semibold))
-                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
-            FontFace::Italic => self
-                .resolve_slot(FontFaceSlot::Italic)
-                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
-            FontFace::BoldItalic => self
-                .resolve_slot(FontFaceSlot::BoldItalic)
-                .or_else(|| self.resolve_slot(FontFaceSlot::Bold))
-                .or_else(|| self.resolve_slot(FontFaceSlot::Semibold))
-                .or_else(|| self.resolve_slot(FontFaceSlot::Italic))
-                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
-            FontFace::Mono => self
-                .resolve_slot(FontFaceSlot::Mono)
-                .or_else(|| self.resolve_slot(FontFaceSlot::Regular)),
+        self.slot_for(face).and_then(|slot| self.resolve_slot(slot)).map(Arc::as_ref)
+    }
+
+    /// The first of the faces that may stand for `face` that there is.
+    fn slot_for(&self, face: FontFace) -> Option<FontFaceSlot> {
+        use FontFaceSlot as Slot;
+        let slots: &[Slot] = match face {
+            FontFace::Regular => &[Slot::Regular],
+            FontFace::Semibold => &[Slot::Semibold, Slot::Regular],
+            FontFace::Bold => &[Slot::Bold, Slot::Semibold, Slot::Regular],
+            FontFace::Italic => &[Slot::Italic, Slot::Regular],
+            FontFace::BoldItalic => {
+                &[Slot::BoldItalic, Slot::Bold, Slot::Semibold, Slot::Italic, Slot::Regular]
+            }
+            FontFace::Mono => &[Slot::Mono, Slot::Regular],
         };
-        resolved.map(Arc::as_ref)
+        slots.iter().copied().find(|&slot| self.resolve_slot(slot).is_some())
+    }
+
+    /// The font that draws `ch` in `face`: with an unusual letter, the one that has them all.
+    fn font_with(&self, face: FontFace, ch: char) -> Option<&Font> {
+        let slot = self.slot_for(face)?;
+        let usual = self.resolve_slot(slot)?;
+        if usual.lookup_glyph_index(ch) != 0 {
+            return Some(usual);
+        }
+        let whole = self.load_face.filter(|loader| lists(&loader(slot), ch)).and_then(|loader| {
+            self.whole[slot as usize].get_or_init(|| load_shared_slot(loader, slot, true)).as_deref()
+        });
+        Some(whole.unwrap_or(usual))
     }
 
     /// Whether there is a drawing of `ch`.
     pub fn can_draw(&self, ch: char, face: FontFace) -> bool {
-        self.font_for(face).is_none_or(|font| font.lookup_glyph_index(ch) != 0)
+        self.font_with(face, ch).is_none_or(|font| font.lookup_glyph_index(ch) != 0)
             || self.fallback().is_some_and(|fallback| fallback.has(ch))
     }
 
@@ -332,7 +454,7 @@ impl TextEngine {
 
     /// Draws `ch`, with the fallback's drawing when the face has none.
     fn rasterize(&self, face: FontFace, ch: char, size_half_px: u16) -> Option<CachedGlyph> {
-        let font = self.font_for(face)?;
+        let font = self.font_with(face, ch)?;
         let actual_px = (size_half_px as f32) * 0.5;
         let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
             .then(|| {
@@ -437,12 +559,13 @@ impl TextEngine {
     /// Whether `text` is wider than `most` pixels, without drawing any of it: for what may never be
     /// seen. What another font has to draw (Japanese, a symbol) counts as wide as it is high.
     pub fn is_wider(&mut self, text: &str, face: FontFace, size_px: f32, most: f32) -> bool {
-        let Some(font) = self.font_for(face) else {
+        if self.font_for(face).is_none() {
             return self.measure_width(text, face, size_px) > most;
-        };
+        }
         let px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() * 0.5;
         let mut width = 0.0_f32;
         text.chars().any(|ch| {
+            let Some(font) = self.font_with(face, ch) else { return false };
             let is_missing = font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace();
             width += if is_missing { px } else { font.metrics(ch, px).advance_width };
             width > most
@@ -523,7 +646,7 @@ impl TextEngine {
             return;
         }
         let (display, _) = self.ellipsize_measured(text, face, size_px, rect.width);
-        let baseline_y = rect.center_y() + size_px * 0.34;
+        let baseline_y = rect.center_y() + size_px * BASELINE;
         self.draw_baseline(&mut sub, &display, rect.x, baseline_y, face, size_px, argb);
     }
 
@@ -546,7 +669,7 @@ impl TextEngine {
         }
         let (display, tw) = self.ellipsize_measured(text, face, size_px, rect.width);
         let x = (rect.right() - tw).max(rect.x);
-        let baseline_y = rect.center_y() + size_px * 0.34;
+        let baseline_y = rect.center_y() + size_px * BASELINE;
         self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
     }
 
@@ -569,7 +692,7 @@ impl TextEngine {
         }
         let (display, tw) = self.ellipsize_measured(text, face, size_px, rect.width);
         let x = rect.x + ((rect.width - tw) * 0.5).max(0.0);
-        let baseline_y = rect.center_y() + size_px * 0.34;
+        let baseline_y = rect.center_y() + size_px * BASELINE;
         self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
     }
 
@@ -705,7 +828,7 @@ impl TextEngine {
             }
         }
 
-        let baseline_y = rect.center_y() + size_px * 0.34;
+        let baseline_y = rect.center_y() + size_px * BASELINE;
         self.draw_baseline(&mut sub, text, draw_x, baseline_y, face, size_px, text_argb);
 
         let cx = (draw_x + caret_rel_x).round();
@@ -884,6 +1007,8 @@ impl TextEngine {
             return;
         }
 
+        let curve = letter_curve(argb);
+        let mut strong = std::mem::take(&mut self.strong);
         if has_a_table(text) {
             let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
             self.warm_ascii_table(face, size_half_px, text);
@@ -904,10 +1029,12 @@ impl TextEngine {
                     let gw = glyph.metrics.width;
                     let gh = glyph.metrics.height;
                     if gw > 0 && gh > 0 && gx + gw as i32 > clip_x0 {
-                        canvas.blit_alpha_mask(&glyph.bitmap, gw, gh, gx, gy, argb);
+                        let letter = through(curve, &glyph.bitmap, &mut strong);
+                        canvas.blit_alpha_mask(letter, gw, gh, gx, gy, argb);
                     }
                     pen_x += glyph.metrics.advance_width;
                 }
+                self.strong = strong;
                 return;
             }
         }
@@ -929,10 +1056,12 @@ impl TextEngine {
             let adv = glyph.metrics.advance_width;
 
             if gw > 0 && gh > 0 && gx + gw as i32 > canvas.clip.x0 {
-                canvas.blit_alpha_mask(&glyph.bitmap, gw, gh, gx, gy, argb);
+                let letter = through(curve, &glyph.bitmap, &mut strong);
+                canvas.blit_alpha_mask(letter, gw, gh, gx, gy, argb);
             }
             pen_x += adv;
         }
+        self.strong = strong;
     }
 }
 
@@ -994,7 +1123,7 @@ mod tests {
         static ITALIC_CALLS: AtomicUsize = AtomicUsize::new(0);
         static MONO_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-        fn count_loader(slot: FontFaceSlot) -> Vec<u8> {
+        fn count_loader(slot: FontFaceSlot) -> Cow<'static, [u8]> {
             match slot {
                 FontFaceSlot::Regular => {
                     REGULAR_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1007,7 +1136,7 @@ mod tests {
                 }
                 _ => {}
             }
-            Vec::new()
+            Cow::Borrowed(&[])
         }
 
         let fonts = SystemFonts {

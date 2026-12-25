@@ -24,6 +24,7 @@ pub mod motion;
 pub mod sdf;
 pub mod text;
 pub mod tokens;
+pub mod typeface;
 pub mod widgets;
 
 pub use canvas::{Canvas, ClipRect};
@@ -40,5 +41,6 @@ pub use motion::{
     DampedSpring, MotionPreference, SmoothScroller, SpringSpec, spring_step, spring_substep,
 };
 pub use sdf::GlyphCache;
-pub use text::{FontFace, TextEngine};
+pub use text::{FontFace, TextEngine, letter_curve};
 pub use tokens::{CornerRadius, ThemeTokens, ToolbarTokens, Typography};
+pub use typeface::ipanema;

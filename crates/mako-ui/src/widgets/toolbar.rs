@@ -7,12 +7,14 @@
 //! items 36 pt tall, cells 36 pt wide, 9 pt between groups, segments 39 pt with a selected pill
 //! of 35 x 28 pt, a divider 19.5 pt tall, the title 14 pt bold and glyph ink as in [`ink_dip`].
 
+use std::cell::RefCell;
+
 use shell_core::GlassProfile;
 
 use crate::canvas::{Canvas, ClipRect};
 use crate::color::{blend_premul_over, straight_to_premul, with_alpha};
-use crate::geom::RectF;
-use crate::glass_surface::{LensSource, glass_panel, liquid_lens};
+use crate::geom::{RectF, inflate};
+use crate::glass_surface::{LensSource, glass_margin, glass_panel, liquid_lens};
 use crate::icons::{ToolbarIconAtlas, ToolbarIconKind};
 use crate::sdf::rounded_rect_sdf;
 use crate::text::{FontFace, TextEngine};
@@ -67,6 +69,7 @@ pub fn ink_dip(kind: ToolbarIconKind) -> f32 {
         ToolbarIconKind::ViewIcons => 15.6,
         ToolbarIconKind::ViewList => 16.8,
         ToolbarIconKind::ViewColumns => 19.5,
+        ToolbarIconKind::ViewGallery => 18.0,
         ToolbarIconKind::Share | ToolbarIconKind::Tag => 18.8,
         ToolbarIconKind::More => 14.8,
         ToolbarIconKind::Search => 17.0,
@@ -104,8 +107,26 @@ pub fn draw_toolbar_glyph(
     canvas.blit_centered_mask(mask, cx, cy, ink);
 }
 
+/// The most pixels kept of the toolbars' glass, before and after it was drawn: 2 MB of them.
+const KEPT_PIXELS_MAX: usize = 512 * 1024;
+
+thread_local! {
+    static KEPT_GLASS: RefCell<Vec<KeptGlass>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The glass of a toolbar item as it was drawn, with what was under it then.
+struct KeptGlass {
+    key: (RectF, f32, GlassProfile, ToolbarTokens, f32),
+    region: ClipRect,
+    under: Vec<u32>,
+    drawn: Vec<u32>,
+}
+
 /// The glass of a toolbar item over `rect` (a capsule when `radius` is half its height): a soft
 /// shadow in light, the blurred toolbar behind it tinted, and its lines of light and shade.
+///
+/// A toolbar is drawn again whenever anything on it changes, and the glass seldom does: over the
+/// same pixels it is copied from the last time.
 pub fn draw_toolbar_glass(
     canvas: &mut Canvas<'_>,
     rect: RectF,
@@ -114,7 +135,55 @@ pub fn draw_toolbar_glass(
     tokens: &ThemeTokens,
     s: f32,
 ) {
-    let t = tokens.toolbar;
+    let key = (rect, radius, glass, tokens.toolbar, s);
+    let reach = (SHADOW_REACH * s + 2.0).max(glass_margin(radius, s, glass) as f32);
+    let region = ClipRect::from_rect_f(inflate(rect, reach))
+        .intersect(canvas.clip)
+        .intersect(ClipRect::from_size(canvas.width, canvas.height));
+    if region.is_empty() {
+        return;
+    }
+    let (wide, frame) = ((region.x1 - region.x0) as usize, canvas.width);
+    let lines = (region.y0..region.y1).map(|y| {
+        let start = y as usize * frame + region.x0 as usize;
+        start..start + wide
+    });
+    KEPT_GLASS.with_borrow_mut(|kept| {
+        let same = kept.iter().position(|pane| {
+            pane.key == key
+                && pane.region == region
+                && pane.under.chunks_exact(wide).zip(lines.clone()).all(|(line, at)| *line == canvas.pixels[at])
+        });
+        if let Some(at) = same {
+            let pane = kept.remove(at);
+            for (line, at) in pane.drawn.chunks_exact(wide).zip(lines) {
+                canvas.pixels[at].copy_from_slice(line);
+            }
+            kept.push(pane);
+            return;
+        }
+        let copied = |canvas: &Canvas<'_>| -> Vec<u32> {
+            lines.clone().flat_map(|at| &canvas.pixels[at]).copied().collect()
+        };
+        let under = copied(canvas);
+        draw_toolbar_glass_anew(canvas, rect, radius, glass, tokens.toolbar, s);
+        let drawn = copied(canvas);
+        kept.push(KeptGlass { key, region, under, drawn });
+        let mut pixels: usize = kept.iter().map(|pane| pane.under.len() * 2).sum();
+        while pixels > KEPT_PIXELS_MAX {
+            pixels -= kept.remove(0).under.len() * 2;
+        }
+    });
+}
+
+fn draw_toolbar_glass_anew(
+    canvas: &mut Canvas<'_>,
+    rect: RectF,
+    radius: f32,
+    glass: GlassProfile,
+    t: ToolbarTokens,
+    s: f32,
+) {
     // The body: what is behind, blurred and tinted, bent along the bevel but with none of the
     // broad bevel light other glass has: macOS 27 lights a toolbar item with fine lines only.
     let mut body = glass;
@@ -539,6 +608,28 @@ mod tests {
         (c(16) + c(8) + c(0)) / 3.0
     }
 
+    /// Copied from the last time or drawn anew, over a page that changes under it or not, whole or
+    /// in part, the glass is the same to the bit.
+    #[test]
+    fn kept_glass_is_the_glass_drawn_anew() {
+        let tokens = ThemeTokens::new(false);
+        let (w, h) = (220usize, 80usize);
+        let rect = RectF::new(30.5, 18.0, 120.0, 36.0);
+        let glass = GlassProfile::default();
+        let page = |seed: u32| -> Vec<u32> {
+            (0..w * h).map(|i| 0xFF00_0000 | (i as u32 / 40 * seed) & 0x00FF_FFFF).collect()
+        };
+        for (seed, clip_x1) in [(0, w), (0, w), (7919, w), (7919, 90), (7919, 90), (0, w)] {
+            let (mut kept, mut anew) = (page(seed), page(seed));
+            let clip = ClipRect::from_size(clip_x1, h);
+            let mut canvas = Canvas::new(&mut kept, w, h);
+            draw_toolbar_glass(&mut canvas.with_clip(clip), rect, 18.0, glass, &tokens, 1.0);
+            let mut canvas = Canvas::new(&mut anew, w, h);
+            draw_toolbar_glass_anew(&mut canvas.with_clip(clip), rect, 18.0, glass, tokens.toolbar, 1.0);
+            assert!(kept == anew, "page {seed}, up to {clip_x1}");
+        }
+    }
+
     fn capsule_on(tokens: &ThemeTokens, s: f32) -> (Vec<u32>, usize, RectF) {
         let w = (160.0 * s) as usize;
         let h = (60.0 * s) as usize;
@@ -626,6 +717,7 @@ mod tests {
             ToolbarIconKind::ViewIcons,
             ToolbarIconKind::ViewList,
             ToolbarIconKind::ViewColumns,
+            ToolbarIconKind::ViewGallery,
             ToolbarIconKind::Share,
             ToolbarIconKind::Tag,
             ToolbarIconKind::More,

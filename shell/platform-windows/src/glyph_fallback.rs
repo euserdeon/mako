@@ -16,7 +16,8 @@ use windows::core::{PCWSTR, w};
 
 /// Windows' fonts for what is not Latin, Greek or Cyrillic, the first that has it. Japanese comes
 /// before Chinese: where they share a character, what has kana beside it is Japanese.
-const FACES: [PCWSTR; 8] = [
+const FACES: [PCWSTR; 9] = [
+    w!("Segoe UI"),
     w!("Yu Gothic UI"),
     w!("Malgun Gothic"),
     w!("Microsoft YaHei UI"),
@@ -114,9 +115,16 @@ impl SystemGlyphs {
         if let Some(face) = self.faces.borrow().get(&ch) {
             return *face;
         }
-        let face = (!needs_shaping(ch) && !ch.is_control())
+        let asked = match ch {
+            // What only joins the letters beside it is not one.
+            '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' => 0,
+            // Of the scripts that need shaping, only the letters of Windows' own interface font.
+            _ if needs_shaping(ch) => 1,
+            _ => FACES.len(),
+        };
+        let face = (!ch.is_control())
             .then(|| {
-                (0..FACES.len())
+                (0..asked)
                     .find(|&face| self.select(face, false, ASKED_AT) && self.index(ch).is_some())
             })
             .flatten();
@@ -214,10 +222,13 @@ mod tests {
     use shell_ports::FontSourcePort;
 
     #[test]
-    fn what_changes_with_its_neighbours_is_left_alone() {
+    fn what_changes_with_its_neighbours_is_left_to_the_font_of_windows() {
         let glyphs = SystemGlyphs::new().expect("a device context");
-        for ch in ['ا', 'ש', 'क', '\u{200D}', '\u{FE0F}', '\u{1F600}', '\n'] {
+        for ch in ['क', '\u{200D}', '\u{FE0F}', '\u{1F600}', '\n'] {
             assert!(!glyphs.has(ch) && glyphs.glyph(ch, false, 16.0).is_none(), "{ch:?}");
+        }
+        for ch in ['ا', 'ש'] {
+            assert!(glyphs.face_of(ch).is_none_or(|face| face == 0), "{ch:?}");
         }
     }
 

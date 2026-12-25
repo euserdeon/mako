@@ -49,6 +49,12 @@ pub fn glass_capsule(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassP
     glass_panel(canvas, rect, rect.height * 0.5, s, glass, tint);
 }
 
+/// How far from a pane of glass the pixels it shows bent and blurred may be.
+pub(crate) fn glass_margin(radius: f32, s: f32, glass: GlassProfile) -> i32 {
+    let pull = bevel_of(radius, s, glass) * 0.85 * glass.refraction_strength.clamp(0.0, 2.0);
+    frost_radius(s, glass) * 2 + pull.ceil() as i32 + 1
+}
+
 /// The same glass on a rounded rectangle of any corner radius: a card or a popover.
 pub fn glass_panel(
     canvas: &mut Canvas<'_>,
@@ -59,9 +65,7 @@ pub fn glass_panel(
     tint: u32,
 ) {
     let blur = frost_radius(s, glass);
-    let bevel = bevel_of(radius, s, glass);
-    let pull = bevel * 0.85 * glass.refraction_strength.clamp(0.0, 2.0);
-    let margin = blur * 2 + pull.ceil() as i32 + 1;
+    let margin = glass_margin(radius, s, glass);
     let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
     if bounds.is_empty() {
         return;
