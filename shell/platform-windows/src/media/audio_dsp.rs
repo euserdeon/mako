@@ -92,6 +92,31 @@ impl AudioDspPipeline {
         self.drift_ratio
     }
 
+    /// Estimated media-time duration (in microseconds) currently buffered inside the DSP stages
+    /// (WSOLA unconsumed lookahead + resampler input queue) not yet emitted to the output ring.
+    pub fn buffered_input_duration_us(&self) -> i64 {
+        let in_rate = f64::from(self.input_rate.get());
+        let wsola_us = if !self.speed.is_normal()
+            && let Some(stretcher) = self.stretcher.as_ref()
+        {
+            // `wsola::Config::default()` retains ~12 ms of look-behind search history behind the
+            // synthesis cursor; only samples beyond that history represent un-emitted lookahead.
+            let history_frames = ((in_rate * 0.012).round() as usize).max(1);
+            let pending_frames = stretcher.buffered().saturating_sub(history_frames);
+            ((pending_frames as f64 / in_rate) * 1_000_000.0).round() as i64
+        } else {
+            0
+        };
+        let resample_frames = self.resample_queue.len() / self.channels.max(1);
+        let resample_us = if resample_frames > 0 {
+            ((resample_frames as f64 / in_rate) * 1_000_000.0 * f64::from(self.speed.as_f32()))
+                .round() as i64
+        } else {
+            0
+        };
+        wsola_us.saturating_add(resample_us)
+    }
+
     #[cfg(test)]
     pub const fn has_stretcher(&self) -> bool {
         self.stretcher.is_some()

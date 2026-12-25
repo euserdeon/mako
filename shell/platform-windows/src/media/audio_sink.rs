@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use media_core::{AudioFormat, AudioSink, MediaError, PlaybackSpeed, Volume};
+use media_core::{AudioFormat, AudioSink, MediaError, PlaybackSpeed, SeekGeneration, Volume};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -101,6 +101,7 @@ impl Drop for ComMtaGuard {
 struct RenderControl {
     paused: AtomicBool,
     rebind_requested: AtomicBool,
+    flush_endpoint: AtomicBool,
     shutdown: AtomicBool,
     control_event: OwnedEvent,
 }
@@ -199,6 +200,15 @@ impl ActiveEndpoint {
             unsafe { self.client.Stop() }?;
             self.started = false;
         }
+        Ok(())
+    }
+
+    /// Stops and resets the WASAPI endpoint buffer so stale pre-seek audio is discarded
+    /// immediately rather than draining for ~30 ms after a seek.
+    fn reset_buffer(&mut self) -> windows::core::Result<()> {
+        self.set_running(false)?;
+        // SAFETY: Stream is stopped; `Reset` clears all queued shared-mode WASAPI frames.
+        unsafe { self.client.Reset() }?;
         Ok(())
     }
 
@@ -305,6 +315,18 @@ impl WasapiAudioSink {
         self.format
     }
 
+    /// Advances the active seek generation on the shared audio clock and flushes queued +
+    /// endpoint audio so in-flight pre-seek decoder pushes can never overwrite the clock.
+    pub fn set_seek_generation(&mut self, generation: SeekGeneration) {
+        if let Some(shared) = &self.shared {
+            shared.set_seek_generation(generation);
+        }
+        if let Some(ctrl) = &self.control {
+            ctrl.flush_endpoint.store(true, Ordering::Release);
+            ctrl.wake();
+        }
+    }
+
     /// Stops and joins the render thread cleanly, releasing all WASAPI resources.
     pub fn shutdown(&mut self) {
         if let Some(ctrl) = self.control.take() {
@@ -341,6 +363,7 @@ impl AudioSink for WasapiAudioSink {
         let control = Arc::new(RenderControl {
             paused: AtomicBool::new(true),
             rebind_requested: AtomicBool::new(false),
+            flush_endpoint: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             control_event,
         });
@@ -398,6 +421,7 @@ impl AudioSink for WasapiAudioSink {
             shared.request_flush();
         }
         if let Some(ctrl) = &self.control {
+            ctrl.flush_endpoint.store(true, Ordering::Release);
             ctrl.wake();
         }
     }
@@ -435,6 +459,17 @@ fn render_thread_main(
     let mut endpoint: Option<ActiveEndpoint> = None;
 
     while !control.shutdown.load(Ordering::Acquire) {
+        if control.flush_endpoint.swap(false, Ordering::AcqRel) {
+            consumer.drain_if_flushed();
+            if let Some(ep) = endpoint.as_mut() {
+                if ep.reset_buffer().is_err() {
+                    endpoint = None;
+                } else {
+                    consumer.set_device_latency_us(ep.stream_latency_us);
+                }
+            }
+        }
+
         if control.paused.load(Ordering::Acquire) {
             if let Some(ep) = endpoint.as_mut() {
                 let _ = ep.set_running(false);
@@ -484,6 +519,15 @@ fn render_thread_main(
 
         if control.shutdown.load(Ordering::Acquire) {
             break;
+        }
+        if control.flush_endpoint.swap(false, Ordering::AcqRel) {
+            consumer.drain_if_flushed();
+            if ep.reset_buffer().is_err() {
+                endpoint = None;
+            } else {
+                consumer.set_device_latency_us(ep.stream_latency_us);
+            }
+            continue;
         }
         if control.paused.load(Ordering::Acquire) {
             let _ = ep.set_running(false);
