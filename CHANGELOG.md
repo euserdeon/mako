@@ -241,6 +241,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **The clipboard history names the app a page is in:** a picture or a text copied from a page in Sonari, or in any app that shows its pages with WebView2, WhatsApp among them, was said to be from *Microsoft Edge WebView2*. It now has the name and the icon of the app.
 - **Long rows of a menu are whole at 125% and more:** they were cut short with an ellipsis.
 - **Notes, and Mako's other apps, open from the launcher's search:** Windows was asked for `mako-notes.exe` by its name alone and answered that there was no such thing. It is now given the place where it is, beside Mako, and an app that is not there is not listed.
 - **The Dock comes back by itself after the graphics driver is updated or reset:** what it draws with goes with the driver, and nothing made it again. The main Dock still slid out and took clicks, but was not seen until Mako was started again, and `Alt+Tab` lost its glass. Mako now starts anew once the card has been back for some three seconds, and asks for administrator rights again if it had them. If the card is lost four times in a row, each within ten minutes, Mako closes and Windows' taskbar comes back.
