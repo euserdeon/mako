@@ -2,21 +2,22 @@
 //!
 //! # Architectural Acceptance Note (PR 5)
 //! `libass` is loaded dynamically at runtime (`ass-9.dll` / `libass-9.dll` next to
-//! `mako-media.exe`, via `MAKO_LIBASS_DIR`, or `PATH`). Zero C toolchain or import library is
-//! required at build time, and if the DLL is absent the subtitle engine transparently falls back
-//! to `media_core::parse_ass_fallback` rendered via DirectWrite.
+//! `mako-media.exe`, or in the absolute folder that `MAKO_LIBASS_DIR` or `MAKO_FFMPEG_DIR` names;
+//! never from `PATH` or the current folder). Zero C toolchain or import library is required at
+//! build time, and if the DLL is absent the subtitle engine transparently falls back to
+//! `media_core::parse_ass_fallback` rendered via DirectWrite.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
 use media_core::{BitmapSubtitleFrame, BitmapSubtitleRect};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::GetProcAddress;
+use windows::core::PCSTR;
 
-use crate::tracker::to_wide_null;
+use crate::media::runtime_dll::{self, RuntimeDll};
 
 /// Candidate Windows DLL filenames shipped by MSYS2/vcpkg/FFmpeg bundles for `libass` ABI 9.
 const LIBASS_DLL_NAMES: [&str; 3] = ["libass-9.dll", "ass-9.dll", "libass.dll"];
@@ -51,25 +52,9 @@ pub(crate) struct ASS_Image {
     pub image_type: c_int,
 }
 
-struct OwnedModule(HMODULE);
-
-// SAFETY: Process-global DLL module handle safe to share across threads.
-unsafe impl Send for OwnedModule {}
-// SAFETY: Process-global DLL module handle safe to share across threads.
-unsafe impl Sync for OwnedModule {}
-
-impl Drop for OwnedModule {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Loaded by `LoadLibraryW` and owned exclusively by `OwnedModule`.
-            let _ = unsafe { FreeLibrary(self.0) };
-        }
-    }
-}
-
 /// Dynamically resolved `libass` function table.
 pub(crate) struct LibassApi {
-    _module: OwnedModule,
+    _module: RuntimeDll,
     pub ass_library_init: unsafe extern "C" fn() -> *mut ASS_Library,
     pub ass_library_done: unsafe extern "C" fn(*mut ASS_Library),
     pub ass_renderer_init: unsafe extern "C" fn(*mut ASS_Library) -> *mut ASS_Renderer,
@@ -105,13 +90,13 @@ impl LibassApi {
     }
 
     fn load_uncached() -> Option<Self> {
-        let dirs = candidate_dll_dirs();
+        let dirs = runtime_dll::search_dirs(&["MAKO_LIBASS_DIR", "MAKO_FFMPEG_DIR"]);
         let module = load_any_libass_dll(&dirs)?;
 
         macro_rules! sym {
             ($name:literal) => {
                 // SAFETY: Caller supplies exact C ABI signature from `ass/ass.h`.
-                unsafe { load_symbol(module.0, concat!($name, "\0"))? }
+                unsafe { load_symbol(module.module(), concat!($name, "\0"))? }
             };
         }
 
@@ -470,52 +455,12 @@ fn init_library_and_renderer(
     Some((lib, renderer))
 }
 
-fn candidate_dll_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
-    }
-    if let Ok(custom) = std::env::var("MAKO_LIBASS_DIR") {
-        let p = PathBuf::from(custom.trim());
-        if !p.as_os_str().is_empty() {
-            dirs.push(p);
-        }
-    }
-    if let Ok(ffmpeg_dir) = std::env::var("MAKO_FFMPEG_DIR") {
-        let p = PathBuf::from(ffmpeg_dir.trim());
-        if !p.as_os_str().is_empty() {
-            dirs.push(p);
-        }
-    }
-    dirs
-}
-
-fn load_any_libass_dll(search_dirs: &[PathBuf]) -> Option<OwnedModule> {
-    for dir in search_dirs {
-        for name in LIBASS_DLL_NAMES {
-            let candidate = dir.join(name);
-            if candidate.is_file()
-                && let Some(m) = load_dll_path(&candidate)
-            {
-                return Some(m);
-            }
-        }
-    }
-    for name in LIBASS_DLL_NAMES {
-        if let Some(m) = load_dll_path(Path::new(name)) {
-            return Some(m);
-        }
-    }
-    None
-}
-
-fn load_dll_path(path: &Path) -> Option<OwnedModule> {
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: Valid NUL-terminated UTF-16 DLL path; handle is released in `OwnedModule::drop`.
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.ok()?;
-    Some(OwnedModule(module))
+fn load_any_libass_dll(search_dirs: &[PathBuf]) -> Option<RuntimeDll> {
+    search_dirs.iter().find_map(|dir| {
+        LIBASS_DLL_NAMES
+            .iter()
+            .find_map(|name| runtime_dll::load_from(std::slice::from_ref(dir), name))
+    })
 }
 
 /// # Safety

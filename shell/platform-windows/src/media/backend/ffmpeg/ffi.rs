@@ -12,15 +12,15 @@
 #![allow(non_camel_case_types, dead_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use media_core::MediaError;
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::GetProcAddress;
+use windows::core::PCSTR;
 
-use crate::tracker::to_wide_null;
+use crate::media::runtime_dll::{self, RuntimeDll};
 
 /// Expected FFmpeg 8.x library major ABI versions.
 pub(crate) const EXPECTED_AVUTIL_MAJOR: u32 = 60;
@@ -488,30 +488,13 @@ pub(crate) struct ResolvedPixelFormats {
     pub bgra: c_int,
 }
 
-/// Owned Windows DLL handle freed on drop.
-struct OwnedModule(HMODULE);
-
-// SAFETY: Windows `HMODULE` handles are process-global read-only module descriptors.
-unsafe impl Send for OwnedModule {}
-// SAFETY: Process-global DLL module handles are thread-safe for `GetProcAddress`.
-unsafe impl Sync for OwnedModule {}
-
-impl Drop for OwnedModule {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Module handle was loaded by `LoadLibraryW` and owned by `OwnedModule`.
-            let _ = unsafe { FreeLibrary(self.0) };
-        }
-    }
-}
-
 /// Dynamically loaded FFmpeg 8.x function-pointer table shared across decoder instances.
 pub(crate) struct FfmpegApi {
     // Drop order: unload dependent modules in reverse dependency order.
-    _avformat: OwnedModule,
-    _avcodec: OwnedModule,
-    _swresample: OwnedModule,
-    _avutil: OwnedModule,
+    _avformat: RuntimeDll,
+    _avcodec: RuntimeDll,
+    _swresample: RuntimeDll,
+    _avutil: RuntimeDll,
 
     pub pix_fmts: ResolvedPixelFormats,
     pub hw_type_d3d11va: c_int,
@@ -623,7 +606,7 @@ impl FfmpegApi {
     }
 
     fn load_uncached() -> Result<Self, String> {
-        let search_dirs = candidate_dll_dirs();
+        let search_dirs = runtime_dll::search_dirs(&["MAKO_FFMPEG_DIR"]);
         let avutil = load_dll(&search_dirs, AVUTIL_DLL)?;
         let swresample = load_dll(&search_dirs, SWRESAMPLE_DLL)?;
         let avcodec = load_dll(&search_dirs, AVCODEC_DLL)?;
@@ -632,7 +615,7 @@ impl FfmpegApi {
         macro_rules! sym {
             ($module:expr, $name:literal) => {
                 // SAFETY: Caller specifies the exact C ABI function signature matching FFmpeg n8.1.
-                unsafe { load_symbol($module.0, concat!($name, "\0"))? }
+                unsafe { load_symbol($module.module(), concat!($name, "\0"))? }
             };
         }
 
@@ -742,44 +725,12 @@ fn verify_major(name: &str, version_int: u32, expected: u32) -> Result<(), Strin
     Ok(())
 }
 
-fn candidate_dll_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
-    }
-    if let Ok(custom) = std::env::var("MAKO_FFMPEG_DIR") {
-        let p = PathBuf::from(custom.trim());
-        if !p.as_os_str().is_empty() {
-            dirs.push(p);
-        }
-    }
-    dirs
-}
-
-fn load_dll(search_dirs: &[PathBuf], file_name: &str) -> Result<OwnedModule, String> {
-    for dir in search_dirs {
-        let candidate = dir.join(file_name);
-        if candidate.is_file()
-            && let Ok(module) = load_dll_path(&candidate)
-        {
-            return Ok(module);
-        }
-    }
-    load_dll_path(Path::new(file_name)).map_err(|_| {
+fn load_dll(search_dirs: &[PathBuf], file_name: &str) -> Result<RuntimeDll, String> {
+    runtime_dll::load_from(search_dirs, file_name).ok_or_else(|| {
         format!(
             "FFmpeg runtime library `{file_name}` not found (place FFmpeg 8.x shared DLLs next to mako-media.exe or set MAKO_FFMPEG_DIR)"
         )
     })
-}
-
-fn load_dll_path(path: &Path) -> Result<OwnedModule, String> {
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL path; returned `HMODULE` is freed in Drop.
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-        .map_err(|err| format!("LoadLibraryW({}): {err}", path.display()))?;
-    Ok(OwnedModule(module))
 }
 
 /// Resolves an exported symbol from `module` and transmutes it to function pointer `T`.

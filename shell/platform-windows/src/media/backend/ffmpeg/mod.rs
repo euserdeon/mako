@@ -9,10 +9,11 @@
 //!
 //! # Windows Runtime Loading (Zero Build-Time SDK Friction)
 //! Shared DLLs (`avutil-60.dll`, `swresample-6.dll`, `avcodec-62.dll`, `avformat-62.dll`) are
-//! loaded dynamically via `LoadLibraryW` / `GetProcAddress` when playback opens media:
+//! loaded by their whole path (`media::runtime_dll`) when playback opens media:
 //! 1. Next to the running executable (`mako-media.exe`, bundled by `scripts/package-release.ps1`).
-//! 2. Directory pointed to by `MAKO_FFMPEG_DIR` (if set, for local development).
-//! 3. Standard Windows DLL search path (`PATH`).
+//! 2. Directory pointed to by `MAKO_FFMPEG_DIR` (if set, for local development; an absolute path).
+//!
+//! `PATH` and the current folder are never searched.
 //!
 //! Major ABI versions (`60 / 6 / 62 / 62`) are verified at load time before any struct access.
 
