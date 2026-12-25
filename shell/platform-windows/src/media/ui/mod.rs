@@ -79,6 +79,18 @@ const PRESENT_ATTEMPTS: u8 = 3;
 const MEDIA_FILE_PATTERN: &str = "*.mkv;*.mp4;*.m4v;*.mov;*.webm;*.avi;*.ts;*.m2ts;*.flv;*.wmv;*.mp3;*.flac;*.opus;*.ogg;*.m4a;*.aac;*.wav;*.wma";
 const SUBTITLE_FILE_PATTERN: &str = "*.srt;*.vtt;*.ass;*.ssa";
 
+/// Returns `true` for extensions that are exclusively audio containers so opening them never
+/// allocates a dedicated D3D11 video device or DXGI swapchain.
+pub(crate) fn is_known_audio_only_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "alac" | "aiff" | "aif"
+    )
+}
+
 // Win32 virtual key codes not already listed in `app_window::vk`.
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
@@ -511,6 +523,7 @@ struct MediaApp {
     // Platform & visual hosts
     scene: MediaScene,
     presenter: Option<VideoPresenter>,
+    presenter_attached: bool,
     backend: AdaptiveMediaBackend,
     audio_sink: WasapiAudioSink,
     subtitles: SubtitleEngine,
@@ -604,24 +617,14 @@ impl MediaApp {
         let lang = appearance.menu_bar.language.resolve(system_lang);
         let tokens = ThemeTokens::from_appearance(&appearance, os_dark);
         let wake_handle = window.wake_handle();
-        let menu_capture = window.ensure_dcomp_ctx().as_deref().map(start_menu_capture);
         let (smtc, smtc_rx) = match MediaSmtcPublisher::new(window.hwnd(), wake_handle) {
             Some((publisher, rx)) => (Some(publisher), Some(rx)),
             None => (None, None),
         };
 
-        let mut presenter = VideoPresenter::new(width.max(1), height.max(1), false).ok();
-        let d3d11_device = presenter.as_ref().map(|p| p.device().clone());
-        if let Some(p) = presenter.as_mut() {
-            let _ = p.attach_to_window(window);
-            p.set_aspect_mode(prefs.aspect_ratio);
-            let _ = p.set_layer_visible(false);
-        }
-
         let wake_for_backend = wake_handle;
         let wake_cb: crate::media::WakeCallback = Arc::new(move || wake_for_backend.wake());
-        let backend =
-            AdaptiveMediaBackend::new(d3d11_device).with_event_waker(Arc::clone(&wake_cb));
+        let backend = AdaptiveMediaBackend::new(None).with_event_waker(Arc::clone(&wake_cb));
         let thumb_worker = ThumbnailWorker::new(Some(wake_cb));
 
         let mut session = PlaybackSession::new();
@@ -665,12 +668,13 @@ impl MediaApp {
         window.set_glass_width(width as f32);
         Self {
             scene: MediaScene::new(fonts),
-            presenter,
+            presenter: None,
+            presenter_attached: false,
             backend,
             audio_sink,
             subtitles: SubtitleEngine::new(),
             thumb_worker,
-            menu_capture,
+            menu_capture: None,
             smtc,
             sleep_guard: DisplaySleepGuard::new(),
             wake_handle,
@@ -762,6 +766,43 @@ impl MediaApp {
             .iter()
             .map(|item| item.display_name.clone())
             .collect();
+    }
+
+    /// Lazily creates the video-capable D3D11 `VideoPresenter` (without attaching its DComp layer
+    /// yet) and hands its `ID3D11Device` to the backend so hardware decoding works on the first
+    /// video frame without paying GPU/RAM costs while idle or playing audio.
+    fn ensure_presenter_device(&mut self) {
+        if self.presenter.is_none()
+            && let Ok(mut p) = VideoPresenter::new(self.width.max(1), self.height.max(1), false)
+        {
+            p.set_aspect_mode(self.prefs.aspect_ratio);
+            self.backend.set_d3d11_device(Some(p.device().clone()));
+            self.presenter = Some(p);
+            self.presenter_attached = false;
+        }
+    }
+
+    /// Ensures the lazy `VideoPresenter` exists and its `SwapChainLayer` is attached to `window`.
+    fn ensure_presenter(&mut self, window: &MakoAppWindow) {
+        self.ensure_presenter_device();
+        if let Some(p) = self.presenter.as_mut()
+            && !self.presenter_attached
+        {
+            self.presenter_attached = p.attach_to_window(window);
+            let _ = p.set_layer_visible(false);
+        }
+    }
+
+    /// Detaches and drops `VideoPresenter` (freeing the dedicated D3D11 device + 3-buffer DXGI
+    /// swapchain) when idle, stopped, or playing audio-only media.
+    fn release_presenter(&mut self) {
+        self.backend.set_d3d11_device(None);
+        if let Some(mut p) = self.presenter.take() {
+            p.clear();
+            let _ = p.set_layer_visible(false);
+            p.detach_from_window();
+        }
+        self.presenter_attached = false;
     }
 
     fn sync_glass_backdrop_width(&mut self, window: &mut MakoAppWindow) {
@@ -913,6 +954,11 @@ impl MediaApp {
                 self.clock.set_paused(true, now_us);
                 let limits = self.decode_limits();
                 self.thumb_worker.close();
+                if is_known_audio_only_path(&path) {
+                    self.release_presenter();
+                } else {
+                    self.ensure_presenter_device();
+                }
                 self.backend.open(&path, generation, &limits);
                 self.damage.mark_full();
             }
@@ -939,10 +985,7 @@ impl MediaApp {
                 self.subtitles.clear();
                 self.scene.invalidate_subtitles();
                 self.visual = UiVisualState::default();
-                if let Some(p) = self.presenter.as_mut() {
-                    p.clear();
-                    let _ = p.set_layer_visible(false);
-                }
+                self.release_presenter();
                 self.metadata = MediaMetadata::default();
                 self.tracks = TrackInventory::default();
                 self.selection = TrackSelection::default();
@@ -1215,6 +1258,7 @@ impl MediaApp {
                 // Configure VideoPresenter, SwapChainLayer, and video-only ThumbnailWorker.
                 if self.metadata.has_video {
                     self.recompute_layout(window);
+                    self.ensure_presenter(window);
                     if let Some(p) = self.presenter.as_mut() {
                         if let Some(vt) = self.tracks.video.first() {
                             p.set_sample_aspect_ratio(vt.sar_num, vt.sar_den);
@@ -1230,10 +1274,7 @@ impl MediaApp {
                     }
                 } else {
                     self.thumb_worker.close();
-                    if let Some(p) = self.presenter.as_mut() {
-                        p.clear();
-                        let _ = p.set_layer_visible(false);
-                    }
+                    self.release_presenter();
                 }
                 self.sync_glass_backdrop_width(window);
 
@@ -3072,6 +3113,11 @@ impl AppWindowHandler for MediaApp {
             DockTheme::light()
         };
         let dcomp_ctx = window.ensure_dcomp_ctx();
+        if self.menu_capture.is_none()
+            && let Some(ctx) = dcomp_ctx.as_deref()
+        {
+            self.menu_capture = Some(start_menu_capture(ctx));
+        }
         let capture = self.menu_capture.as_ref().and_then(wait_for_menu_capture);
         let out_slot = Rc::clone(&self.pending_modal_cmd);
         let modal_open = Rc::clone(&self.modal_open);
@@ -3455,5 +3501,15 @@ mod tests {
         assert!(thumb_arrived.is_dirty());
         assert!(!thumb_arrived.full);
         assert_eq!(thumb_arrived.parts, vec![pop_b]);
+    }
+
+    #[test]
+    fn audio_only_extension_heuristic_avoids_eager_video_presenter() {
+        for audio in ["song.mp3", "track.FLAC", "clip.wav", "voice.opus", "a.m4a"] {
+            assert!(is_known_audio_only_path(Path::new(audio)), "{audio}");
+        }
+        for video in ["movie.mp4", "clip.mkv", "demo.webm", "stream.mov", "noext"] {
+            assert!(!is_known_audio_only_path(Path::new(video)), "{video}");
+        }
     }
 }

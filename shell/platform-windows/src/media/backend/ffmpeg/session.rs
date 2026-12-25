@@ -359,6 +359,12 @@ impl FfmpegMediaBackend {
         self
     }
 
+    /// Updates the D3D11 device shared with `D3D11VA` hardware decoding for subsequent [`Self::open`]
+    /// calls, allowing callers to allocate or release the video GPU device lazily.
+    pub fn set_d3d11_device(&mut self, d3d11_device: Option<ID3D11Device>) {
+        self.d3d11_device = d3d11_device.map(SendD3d11Device);
+    }
+
     /// Attaches (or hot-swaps) the lock-free [`AudioRingProducer`] that receives decoded PCM.
     ///
     /// Can be called either before [`MediaBackend::open`] or after receiving

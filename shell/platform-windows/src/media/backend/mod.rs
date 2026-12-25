@@ -58,6 +58,11 @@ impl AdaptiveMediaBackend {
         self
     }
 
+    /// Updates the video-capable D3D11 device shared with hardware decoders on the next `open()`.
+    pub fn set_d3d11_device(&mut self, device: Option<ID3D11Device>) {
+        self.ffmpeg.set_d3d11_device(device);
+    }
+
     pub fn set_audio_producer(&mut self, producer: crate::media::AudioRingProducer, format: AudioFormat) {
         match self.active {
             ActiveEngine::Ffmpeg => self.ffmpeg.set_audio_producer(producer, format),
