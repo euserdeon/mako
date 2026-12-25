@@ -387,6 +387,7 @@ mod tests {
             },
             Vec::new(),
         )
+                accessed_unix_secs: 0,
     }
 
     fn dir(name: &str) -> FileEntry {
@@ -405,6 +406,7 @@ mod tests {
             },
             Vec::new(),
         )
+                accessed_unix_secs: 0,
     }
 
     #[test]

@@ -3038,7 +3038,8 @@ impl AppWindowHandler for MediaApp {
             }
             AppWindowEvent::KeyUp { .. }
             | AppWindowEvent::Char(_)
-            | AppWindowEvent::SmokeTimeout => {}
+            | AppWindowEvent::DisksChanged
+            | AppWindowEvent::FilesOver(_) => {}
         }
 
         if !self.minimized {

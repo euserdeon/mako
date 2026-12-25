@@ -6679,6 +6679,7 @@ mod tests {
                 size_bytes: 2048,
                 modified_unix_secs: 1_700_000_200,
                 created_unix_secs: 1_700_000_200,
+                accessed_unix_secs: 1_700_000_200,
                 extension: "png".to_string(),
             },
             Vec::new(),

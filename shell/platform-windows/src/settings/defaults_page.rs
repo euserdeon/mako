@@ -165,7 +165,7 @@ pub(super) enum Row {
     },
 }
 
-pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 6] {
+pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 7] {
     let sw = |control, label, subtitle| Row::Switch {
         control,
         label,
