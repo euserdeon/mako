@@ -2025,7 +2025,8 @@ mod tests {
         use FinderCommand as C;
         let facts = MenuFacts::default();
         let mut ctrl = window();
-        let folder = PathBuf::from(r"C:\Users\Deon");
+        // One that is there on every computer: a tab is only opened of a folder that exists.
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         ctrl.model.active_tab_mut().location = FinderLocation::Directory(folder.clone());
         let more = ctrl.toolbar_more();
         let here = [folder.clone()];
