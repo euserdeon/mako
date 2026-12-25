@@ -246,7 +246,7 @@ impl AudioRingConsumer {
                 chunk.commit_all();
             }
             // Saturating subtract protects against a concurrent flush zeroing `queued_frames`.
-            let _ = self.shared.queued_frames.fetch_update(
+            let _ = self.shared.queued_frames.try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 |cur| Some(cur.saturating_sub(frames_to_read)),
