@@ -284,7 +284,13 @@ impl DesktopMenu {
         self.line();
         let dots = TagColor::ALL
             .into_iter()
-            .map(|tag| self.ticked(MenuAction::Tag(tag), tag.label(), tags.contains(&tag)))
+            .map(|tag| {
+                let mut row = self.ticked(MenuAction::Tag(tag), tag.label(), tags.contains(&tag));
+                if let GlassMenuEntry::Item { icon, .. } = &mut row {
+                    *icon = GlassMenuIcon::Dot(tag.rgb());
+                }
+                row
+            })
             .collect();
         self.submenu(t.tags, GlassMenuIcon::Tag, dots);
         self.line();

@@ -57,6 +57,11 @@ impl TagColor {
             Self::Gray => 0xFF_8E8E93,
         }
     }
+
+    /// The same colour with no alpha (`0xRRGGBB`), as a menu's dot takes it.
+    pub const fn rgb(self) -> u32 {
+        self.argb() & 0xFF_FFFF
+    }
 }
 
 /// Persistent mapping from normalized filesystem paths to assigned macOS `TagColor`s.

@@ -254,6 +254,8 @@ struct MenuRowLayout {
     label_mask: Option<RenderedLabel>,
     shortcut_mask: Option<RenderedLabel>,
     icon_mask: Option<RenderedLabel>,
+    /// What a coloured dot has round it while its row is chosen.
+    rim_mask: Option<RenderedLabel>,
 }
 
 /// The priority the Dock and its panels have while they move, for the thread that made this.
@@ -1790,6 +1792,7 @@ impl GlassMenuRuntime {
                         }
                     }
                     GlassMenuEntry::Item {
+                        icon,
                         checked,
                         destructive,
                         enabled,
@@ -1851,17 +1854,12 @@ impl GlassMenuRuntime {
                             let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
                                 .round()
                                 .max(0.0) as usize;
-                            blit_text_mask(
-                                dst,
-                                w,
-                                h,
-                                imask,
-                                ix,
-                                iy,
-                                fg_col,
-                                item_alpha,
-                                clip_to_glass,
-                            );
+                            if let Some(rim) = &row.rim_mask {
+                                let shown = item_alpha * white_t;
+                                blit_text_mask(dst, w, h, rim, ix, iy, ColorRgb::WHITE, shown, clip_to_glass);
+                            }
+                            let ink = icon_ink(*icon, fg_col);
+                            blit_text_mask(dst, w, h, imask, ix, iy, ink, item_alpha, clip_to_glass);
                         }
 
                         if let Some(ref mask) = row.label_mask {
@@ -2291,6 +2289,10 @@ fn build_menu_runtime(
                 } else {
                     None
                 };
+                let rim_mask = matches!(icon, GlassMenuIcon::Dot(_)).then(|| {
+                    let side = icon_side(icon_r);
+                    RenderedLabel { width: side, height: side, alpha: disc(side, icon_r * (DOT + DOT_RIM)) }
+                });
                 layouts.push(MenuRowLayout {
                     entry: entry.clone(),
                     y: cur_y,
@@ -2298,6 +2300,7 @@ fn build_menu_runtime(
                     label_mask: mask,
                     shortcut_mask,
                     icon_mask,
+                    rim_mask,
                 });
                 cur_y += item_h;
             }
@@ -2320,6 +2323,7 @@ fn build_menu_runtime(
                     label_mask: mask,
                     shortcut_mask: None,
                     icon_mask,
+                    rim_mask: None,
                 });
                 cur_y += item_h;
             }
@@ -2336,6 +2340,7 @@ fn build_menu_runtime(
                     label_mask: mask,
                     shortcut_mask: None,
                     icon_mask: None,
+                    rim_mask: None,
                 });
                 cur_y += section_h;
             }
@@ -2347,6 +2352,7 @@ fn build_menu_runtime(
                     label_mask: None,
                     shortcut_mask: None,
                     icon_mask: None,
+                    rim_mask: None,
                 });
                 cur_y += sep_h;
             }
@@ -3843,6 +3849,28 @@ fn cached_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
 /// Half as tall as a menu row's icon looks, in DIPs.
 const ICON_RADIUS: f32 = 6.1;
 
+/// The radius of a coloured dot, as a part of the icons', and how far past it its rim reaches.
+const DOT: f32 = 0.82;
+const DOT_RIM: f32 = 0.22;
+
+/// What a row's icon is drawn with: `text`, as its words, but for a dot, which is of its own colour.
+fn icon_ink(icon: GlassMenuIcon, text: ColorRgb) -> ColorRgb {
+    match icon {
+        GlassMenuIcon::Dot(rgb) => ColorRgb::from_xrgb(rgb),
+        _ => text,
+    }
+}
+
+/// The mask of a round patch in the middle of a square.
+fn disc(side: usize, radius: f32) -> Vec<u8> {
+    let middle = side as f32 * 0.5;
+    let of = |i: usize| {
+        let (x, y) = ((i % side) as f32 + 0.5 - middle, (i / side) as f32 + 0.5 - middle);
+        ((radius + 0.5 - x.hypot(y)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
+    (0..side * side).map(of).collect()
+}
+
 /// How many pixels a side the mask of a menu row's icon is.
 fn icon_side(r: f32) -> usize {
     ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize
@@ -3855,6 +3883,7 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
     let symbol = match icon {
         GlassMenuIcon::None => return RenderedLabel { width: side, height: side, alpha: vec![0; side * side] },
         GlassMenuIcon::Emoji => return RenderedLabel { width: side, height: side, alpha: smiling_face(side, r) },
+        GlassMenuIcon::Dot(_) => return RenderedLabel { width: side, height: side, alpha: disc(side, r * DOT) },
         GlassMenuIcon::Pin => set::PIN,
         GlassMenuIcon::Unpin => set::PIN_SLASH,
         GlassMenuIcon::Close | GlassMenuIcon::Quit => set::XMARK_CIRCLE,
@@ -4417,6 +4446,31 @@ mod tests {
         assert_eq!(above + below, side - 1);
         let ink = |mask: &RenderedLabel| mask.alpha.iter().map(|&alpha| u32::from(alpha)).sum::<u32>();
         assert_eq!((ink(&up), ink(&down)), (ink(&mark), ink(&mark)));
+    }
+
+    /// A tag's dot is of its colour in any row, and on the selection's blue the blue one still shows.
+    #[test]
+    fn a_dot_keeps_its_colour_and_has_a_rim_on_the_selection() {
+        let blue = 0x0A84FF;
+        let (dot, white) = (ColorRgb::from_xrgb(blue), ColorRgb::WHITE);
+        assert_eq!(icon_ink(GlassMenuIcon::Dot(blue), white), dot);
+        assert_eq!(icon_ink(GlassMenuIcon::Tag, white), white);
+        for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+            let r = ICON_RADIUS * scale;
+            let face = rasterize_icon_mask(GlassMenuIcon::Dot(blue), r);
+            let side = face.width;
+            let rim = RenderedLabel { width: side, height: side, alpha: disc(side, r * (DOT + DOT_RIM)) };
+            let edge = |at: usize| at < side || at >= side * (side - 1) || at.is_multiple_of(side) || at % side == side - 1;
+            assert!((0..side * side).all(|at| !edge(at) || rim.alpha[at] == 0), "cut at {scale}");
+            let mut px = vec![pack_premul_argb(dot, 1.0); side * side];
+            blit_text_mask(&mut px, side, side, &rim, 0, 0, white, 1.0, None);
+            blit_text_mask(&mut px, side, side, &face, 0, 0, dot, 1.0, None);
+            assert_eq!(px[side * (side / 2) + side / 2] & 0xFF_FFFF, blue, "at {scale}");
+            let row = &px[side * (side / 2)..][..side];
+            let light = |px: &&u32| **px >> 16 & 255 > 160;
+            assert!(row[..side / 2].iter().any(|px| light(&px)), "no rim at {scale}");
+            assert!(row[side / 2..].iter().any(|px| light(&px)), "no rim at {scale}");
+        }
     }
 
     /// Every menu icon has ink, is whole at every scale, and only those that mean the same look alike.

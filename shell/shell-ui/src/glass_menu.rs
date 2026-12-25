@@ -301,6 +301,8 @@ pub enum GlassMenuIcon {
     /// How often something is done.
     Pace,
     More,
+    /// A round patch of this colour (`0xRRGGBB`), as a tag's: not the ink of the menu's text.
+    Dot(u32),
 }
 
 /// Single entry inside a shared Tidal Glass popup menu (supports shortcuts, disabled items,
@@ -359,7 +361,7 @@ impl GlassMenuEntry {
     }
 
     /// Two rows of one menu that show the same icon, in `entries` or in a submenu: each command has
-    /// its own. The tags' colours are one thing in several.
+    /// its own.
     pub fn same_icon_twice(entries: &[Self]) -> Option<(&str, &str)> {
         let mut seen: Vec<(GlassMenuIcon, &str)> = Vec::new();
         for entry in entries {
@@ -373,7 +375,7 @@ impl GlassMenuEntry {
                 }
                 Self::Section { .. } | Self::Separator => continue,
             };
-            if matches!(icon, GlassMenuIcon::None | GlassMenuIcon::Tag) {
+            if icon == GlassMenuIcon::None {
                 continue;
             }
             if let Some(&(_, other)) = seen.iter().find(|&&(there, _)| there == icon) {

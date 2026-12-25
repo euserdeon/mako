@@ -570,7 +570,7 @@ impl FinderController {
                     .paths
                     .first()
                     .is_some_and(|path| self.model.tag_store.tags_for(path).contains(&color));
-                (color.label(), Icon::Tag, None)
+                (color.label(), Icon::Dot(color.rgb()), None)
             }
             C::OpenInTerminal => {
                 enabled = some || writable;
