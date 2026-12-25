@@ -1011,7 +1011,7 @@ impl FinderRenderer {
 
         // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified` / `Date Added`)
         let (active_sort_col, active_sort_order) = model.active_sort();
-        let hdr_font = (11.5 * s).round();
+        let hdr_font = (11.0 * s).round();
         for (idx, col_l) in layout.list_columns.iter().enumerate() {
             let col = &col_l.column;
             let label = col.label();
@@ -1025,17 +1025,15 @@ impl FinderRenderer {
                 (col_l.rect.width - pad * 2.0 - chev_pad).max(12.0),
                 col_l.rect.height,
             );
-            let txt_col = if is_sorted {
-                theme.text_primary
+            let (face, txt_col) = if is_sorted {
+                (FontFace::Semibold, theme.text_primary)
             } else {
-                theme.header_text
+                (FontFace::Regular, theme.header_text)
             };
             if right_align {
-                self.text
-                    .draw_text_right(canvas, label, text_r, FontFace::Semibold, hdr_font, txt_col);
+                self.text.draw_text_right(canvas, label, text_r, face, hdr_font, txt_col);
             } else {
-                self.text
-                    .draw_text_in_rect(canvas, label, text_r, FontFace::Semibold, hdr_font, txt_col);
+                self.text.draw_text_in_rect(canvas, label, text_r, face, hdr_font, txt_col);
             }
             if is_sorted {
                 let chev = if active_sort_order == SortOrder::Asc {
