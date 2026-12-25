@@ -48,7 +48,6 @@ impl SonariApp {
     /// Tooltips go by themselves (`tooltips_held`).
     pub(super) fn put_away(&mut self) {
         self.close_popovers();
-        self.web.close_overlay();
         // The field keeps the keyboard and its text.
         self.close_suggestions();
         self.forms.close_list();

@@ -62,6 +62,22 @@ pub struct Canvas<'a> {
     pub clip: ClipRect,
 }
 
+/// The pixels of a row, `dy` from the middle of a rounded rectangle, that are at least `deep` inside
+/// it, within `x0..x1`: there the distance to its edge needs no working out.
+///
+/// Its corners hold whole the circles of their own `span`, so what is within `span - deep` of the
+/// middle of one is that deep inside, be the corner round or continuous.
+fn deep_inside(cx: f32, half: Vec2, span: f32, dy: f32, deep: f32, (x0, x1): (i32, i32)) -> (i32, i32) {
+    let reach = span - deep - 1e-3;
+    let down = (dy - (half.y - span)).max(0.0);
+    if reach <= down {
+        return (x1, x1);
+    }
+    let across = half.x - span + (reach * reach - down * down).sqrt();
+    let from = ((cx - across - 0.5).ceil() as i32).clamp(x0, x1);
+    (from, ((cx + across - 0.5).floor() as i32 + 1).clamp(from, x1))
+}
+
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize) -> Self {
         Self {
@@ -188,8 +204,6 @@ impl<'a> Canvas<'a> {
         let half = Vec2::new(half_x, half_y);
         let span = continuous_corner_span(half, r);
 
-        let fast_x0 = (rect.x + span + 1.0).ceil() as i32;
-        let fast_x1 = (rect.right() - span - 1.0).floor() as i32;
         let fast_y0 = (rect.y + span + 1.0).ceil() as i32;
         let fast_y1 = (rect.bottom() - span - 1.0).floor() as i32;
 
@@ -242,16 +256,16 @@ impl<'a> Canvas<'a> {
                 continue;
             }
 
-            for x in bounds.x0..bounds.x1 {
-                if x >= fast_x0 && x < fast_x1 && dy <= half_y - 1.0 {
-                    let idx = row_off + x as usize;
-                    if is_opaque {
-                        self.pixels[idx] = full_premul;
-                    } else {
-                        self.pixels[idx] = blend_premul_over(self.pixels[idx], full_premul);
-                    }
-                    continue;
+            let (in_x0, in_x1) = deep_inside(cx, half, span, dy, 0.5, (bounds.x0, bounds.x1));
+            let slice = &mut self.pixels[row_off + in_x0 as usize..row_off + in_x1 as usize];
+            if is_opaque {
+                slice.fill(full_premul);
+            } else {
+                for px in slice {
+                    *px = blend_premul_over(*px, full_premul);
                 }
+            }
+            for x in (bounds.x0..in_x0).chain(in_x1..bounds.x1) {
                 let fx = x as f32 + 0.5;
                 let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -433,12 +447,9 @@ impl<'a> Canvas<'a> {
             let dy = (fy - cy).abs();
             let row_off = (y as usize) * self.width;
 
-            for x in bounds.x0..bounds.x1 {
+            let (in_x0, in_x1) = deep_inside(cx, half, span, dy, 1.6, (bounds.x0, bounds.x1));
+            for x in (bounds.x0..in_x0).chain(in_x1..bounds.x1) {
                 let fx = x as f32 + 0.5;
-                let dx = (fx - cx).abs();
-                if dx < half.x - span.max(3.0) && dy < half.y - 3.0 {
-                    continue;
-                }
                 let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.6 && d < 0.4 {
                     let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
@@ -830,6 +841,52 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two as they were, the distance to the edge worked out for every pixel.
+    fn plainly(px: &mut [u32], w: usize, rect: RectF, radius: f32, (top, foot): (u32, u32), rim: bool) {
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let r = radius.clamp(0.0, half.x.min(half.y));
+        for (n, px) in px.iter_mut().enumerate() {
+            let (x, y) = ((n % w) as f32 + 0.5, (n / w) as f32 + 0.5);
+            let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(x - rect.center_x(), y - rect.center_y()), half, r);
+            let down = ((y - rect.y) / rect.height).clamp(0.0, 1.0);
+            let alpha = |argb: u32| (argb >> 24) as f32 / 255.0;
+            let (cover, ink, a) = match rim {
+                true => {
+                    let ink = ColorRgb::from_xrgb(top & 0xFF_FFFF).lerp(ColorRgb::from_xrgb(foot & 0xFF_FFFF), down);
+                    (if d > -1.6 && d < 0.4 { (1.0 - (d + 0.55).abs() / 0.85).clamp(0.0, 1.0) } else { 0.0 }, ink, alpha(top) + (alpha(foot) - alpha(top)) * down)
+                }
+                false => ((0.5 - d).clamp(0.0, 1.0), ColorRgb::from_xrgb(top & 0xFF_FFFF), alpha(top)),
+            };
+            if cover > 1e-3 {
+                *px = blend_premul_over(*px, pack_premul_argb(ink, a * cover));
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_deep_inside_a_rounded_rectangle_is_drawn_as_the_rest() {
+        let (w, h) = (96usize, 72usize);
+        let near = |a: u32, b: u32| (0..4).all(|n| (a >> (n * 8) & 0xFF).abs_diff(b >> (n * 8) & 0xFF) <= 1);
+        for (rw, rh) in [(80.0, 60.0), (47.0, 47.0), (61.5, 24.0), (30.0, 58.5), (9.0, 7.0)] {
+            for (x, y) in [(6.0, 5.0), (7.5, 4.25), (-11.0, -9.0)] {
+                for radius in [1.0, 3.0, 9.0, 12.5, 20.0, 40.0] {
+                    let rect = RectF::new(x, y, rw, rh);
+                    for (rim, inks) in [(false, (0xFF_3366CC, 0)), (false, (0x80_FFFFFF, 0)), (true, (0x70_FFFFFF, 0x20_88AAFF))] {
+                        let (mut fast, mut plain) = (vec![0xFF_202428u32; w * h], vec![0xFF_202428u32; w * h]);
+                        let mut canvas = Canvas::new(&mut fast, w, h);
+                        match rim {
+                            true => canvas.stroke_rounded_rect_specular(rect, radius, inks.0, inks.1),
+                            false => canvas.fill_rounded_rect(rect, radius, inks.0),
+                        }
+                        plainly(&mut plain, w, rect, radius, inks, rim);
+                        let other = fast.iter().zip(&plain).position(|(&a, &b)| !near(a, b));
+                        assert_eq!(other.map(|n| (n % w, n / w, fast[n], plain[n])), None, "{rect:?} {radius} {rim}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn canvas_draws_rounded_rect_and_focus_ring_inside_clip() {

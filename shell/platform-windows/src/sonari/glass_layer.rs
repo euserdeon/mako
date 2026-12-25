@@ -70,6 +70,8 @@ pub(super) enum Rank {
     Find,
     /// A tab's card.
     Card,
+    /// The line and the shadow round an extension's popup.
+    Popup,
     /// The popovers and the questions.
     Top,
     /// The balloons of a profile's symbol and colour, which come out of a question too.

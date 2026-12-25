@@ -1,5 +1,6 @@
 //! Platform-agnostic port traits and transfer models for Mako Finder.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use shell_core::IconBitmap;
@@ -71,8 +72,8 @@ pub enum FontFaceSlot {
     Mono,
 }
 
-/// On-demand OS font loader returning raw TrueType/OpenType bytes for a single [`FontFaceSlot`].
-pub type LoadFontFace = fn(FontFaceSlot) -> Vec<u8>;
+/// On-demand font loader returning the raw TrueType/OpenType bytes of a single [`FontFaceSlot`].
+pub type LoadFontFace = fn(FontFaceSlot) -> Cow<'static, [u8]>;
 
 /// Raw TrueType/OpenType font bytes (or a lazy OS face loader) for crisp UI typography.
 #[derive(Debug, Clone, Default)]

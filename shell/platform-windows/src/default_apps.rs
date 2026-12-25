@@ -725,7 +725,7 @@ pub fn sonari_icon_ref(exe: &Path) -> String {
     format!("{},0", exe.display())
 }
 
-fn set_hkcu_str(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+pub(crate) fn set_hkcu_str(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
     let subkey_w = to_wide_null(subkey);
     let mut raw = HKEY::default();
     // SAFETY: Creates or opens a per-user `HKCU` subkey with `KEY_SET_VALUE`.
@@ -815,8 +815,22 @@ fn refresh_entry(entry: &str, exe: &Path, version: &str) {
     }
 }
 
+/// Deletes `subkey` of `HKCU` with what is below it. Only for keys Mako's own programs made.
+pub(crate) fn delete_hkcu_tree(subkey: &str) {
+    let key = to_wide_null(subkey);
+    // SAFETY: Deletes a per-user key; one that is not there is left so.
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+}
+
+/// Deletes the value `name` of `subkey` of `HKCU`.
+pub(crate) fn delete_hkcu_value(subkey: &str, name: &str) {
+    let (key, name) = (to_wide_null(subkey), to_wide_null(name));
+    // SAFETY: As above, of one value.
+    let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr())) };
+}
+
 /// A text below `HKCU`, `None` when there is none.
-fn hkcu_str(subkey: &str, name: Option<&str>) -> Option<String> {
+pub(crate) fn hkcu_str(subkey: &str, name: Option<&str>) -> Option<String> {
     let subkey = to_wide_null(subkey);
     let mut raw = HKEY::default();
     // SAFETY: Read-only open of a per-user key, closed when dropped.

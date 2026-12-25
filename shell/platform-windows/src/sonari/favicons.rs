@@ -43,6 +43,21 @@ impl Store {
         self.missing.remove(site);
     }
 
+    /// Where they are kept; nowhere in a private window.
+    pub(super) fn dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
+    /// Whether `site` has one kept.
+    pub(super) fn has(&self, site: &str) -> bool {
+        self.dir.as_ref().is_some_and(|dir| Self::path(dir, site).is_file())
+    }
+
+    /// Sites that had none are looked for again: another window, or an import, may have kept theirs.
+    pub(super) fn look_again(&mut self) {
+        self.missing.clear();
+    }
+
     /// `site`'s icon from disk, if one was kept.
     pub(super) fn load(&mut self, site: &str) -> Option<IconBitmap> {
         let dir = self.dir.as_ref()?;
@@ -98,6 +113,12 @@ mod tests {
         store.save("www.example.com", &icon);
         assert_eq!(store.load("www.example.com"), Some(icon));
         assert_eq!(store.load("nowhere.example"), None);
+        assert!(store.has("www.example.com") && !store.has("nowhere.example"));
+        // Another window keeps one for a site this one had looked for.
+        Store::new(Some(dir.clone())).save("nowhere.example", &IconBitmap::new(1, 1, vec![0xFF_010203]));
+        assert_eq!(store.load("nowhere.example"), None, "not read from disk at each letter typed");
+        store.look_again();
+        assert!(store.load("nowhere.example").is_some());
         assert!(decode(&[1, 0, 0, 0, 1, 0, 0, 0, 9]).is_none(), "a cut file");
         store.clear();
         assert_eq!(Store::new(Some(dir)).load("www.example.com"), None);

@@ -12,6 +12,7 @@ use shell_core::sonari::autofill::Entry as Typed;
 use shell_core::sonari::profiles::{Symbol, Tint};
 use shell_core::sonari::settings::{CustomEngine, Permission, PermissionKind, QuickSite};
 use shell_core::sonari::site_list::Topic;
+use shell_core::sonari::translate::pack;
 use shell_core::{IconBitmap, Language, SonariStrings};
 use shell_ports::FontSourcePort;
 
@@ -61,6 +62,7 @@ pub(super) fn at_rest<'a>(
 
 /// Settings with something in every list: `sites` of their own, and `more` of all else.
 pub(super) fn sample(sites: usize, more: usize) -> Sample {
+    use super::translate_packs::PackState::{Coming, Failed, Ready, Waiting};
     let mut sample = Sample::with_sites(sites).with_logins(more);
     sample.data = SiteData::Known { cookies: 12, bytes: 3_400_000 };
     let kinds = ["email", "tel", "name", "postal-code", "country", "field:cupom"];
@@ -75,6 +77,7 @@ pub(super) fn sample(sites: usize, more: usize) -> Sample {
             title: ["Leitor", "Tradutor", "Notas", "Bloco"][n % 4].to_string() + &if n < 4 { String::new() } else { format!(" {n}") },
             description: "Faz uma coisa em cada site".into(),
             enabled: n % 3 != 1,
+            shown: n % 5 != 2,
             page: n % 2 == 0,
             can: vec!["Ler os sites".into()],
         });
@@ -83,6 +86,13 @@ pub(super) fn sample(sites: usize, more: usize) -> Sample {
     }
     sample.set.custom_engine = (more > 0).then_some(0);
     if more > 0 {
+        sample.about.apps = super::app_prefs::sample();
+        sample.about.page_open = true;
+        // A language in each of the ways one can be, and one left from another choice.
+        sample.about.reader = shell_core::sonari::translate::Reader::new(Language::PtBr, "pt-BR");
+        let ways = [("en", "pt", Ready), ("es", "en", Ready), ("fr", "en", Coming(0.62)), ("de", "en", Waiting), ("it", "en", Failed), ("en", "fr", Ready)];
+        sample.about.packs = ways.into_iter().filter_map(|(from, into, state)| Some((pack(from, into)?, state))).collect();
+        sample.set.translate.leave("ja", true);
         sample.set.profiles.add("Trabalho", Symbol::Study, Tint::Orange, false);
         sample.set.profiles.add("Escola", Symbol::Badge, Tint::Slate, true);
         sample.about.first_folders = vec![(4, "Receitas".into()), (9, "\u{2003}Viagens".into())];
@@ -144,7 +154,7 @@ impl<'a> Shot<'a> {
     pub(super) fn draw(&self, scene: &mut Scene, t: &'static SonariStrings, (w, h): (usize, usize), s: f32, dark: bool) -> (Page, Vec<u32>) {
         let area = RectF::new(0.0, 0.0, w as f32, h as f32);
         let (page, geom) = self.placed(scene, t, area, s);
-        let (icons, search) = (HashMap::new(), TextField::new(self.query, 200));
+        let (icons, search) = (super::app_prefs::sample_icons(), TextField::new(self.query, 200));
         let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
         let mut px = vec![palette.background | 0xFF00_0000; w * h];
         let rest = at_rest(self.place.pane(), &page, &geom, &self.state, &search, &icons, t);
@@ -157,7 +167,8 @@ impl<'a> Shot<'a> {
 /// Every kind of page there is inside the sections.
 pub(super) fn places() -> Vec<Place> {
     let mut all = vec![Place::Sites, Place::Site("loja.example".into()), Place::Site("novo.example".into()), Place::Offers, Place::Extension("ext0".into())];
-    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Profile(String::new()), Place::Profile("p2".into())]);
+    all.extend(["a1", "a2"].map(|id| Place::App(id.into())));
+    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Translation, Place::Profile(String::new()), Place::Profile("p2".into())]);
     all.extend(["", "p1"].map(|id| Place::ProfileExtensions(id.into())));
     all.extend(Kept::ALL.map(Place::Kept));
     all.extend(Pane::ALL.map(Place::Pane));
@@ -247,6 +258,9 @@ fn sonari_prefs_snapshot() {
     let sites = |sample| Shot::of(sample, Place::Sites);
     let shots: Vec<(&str, Shot<'_>)> = vec![
         ("sites", Shot { hovered: line(3), ..sites(&full) }),
+        ("app", Shot::of(&full, Place::App("a1".into()))),
+        ("app-own", Shot { scroll: 300.0, ..Shot::of(&full, Place::App("a2".into())) }),
+        ("apps-none", Shot::of(&none, Place::Pane(Pane::Apps))),
         ("sites-focus", Shot { focus: line(4), pressed: line(3), hovered: line(3), ..sites(&full) }),
         ("sites-many", Shot { scroll: 9_000.0, ..sites(&many) }),
         ("sites-chosen", Shot { state: chosen.clone(), hovered: Some(PrefHit::List(ListHit::Remove)), ..sites(&full) }),
@@ -262,6 +276,9 @@ fn sonari_prefs_snapshot() {
         ("camera", Shot::of(&full, camera.clone())),
         ("camera-none", Shot::of(&none, camera)),
         ("trackers", Shot::of(&full, Place::Topic(Topic::Trackers))),
+        ("translation", Shot::of(&full, Place::Translation)),
+        ("translation-none", Shot::of(&none, Place::Translation)),
+        ("sites-translation", Shot::of(&full, Place::Topic(Topic::Translation))),
         ("passwords", Shot::of(&many, Place::Kept(Kept::Passwords))),
         ("passwords-none", Shot::of(&none, Place::Kept(Kept::Passwords))),
         ("entries", Shot::of(&full, Place::Kept(Kept::Entries))),

@@ -25,6 +25,7 @@ impl SonariApp {
         } else if let Some(bar) = self.find.as_mut() {
             bar.field.select_all();
         }
+        self.commit_side(window);
         self.find_focused = true;
         self.blur_address();
         window.take_keyboard_focus();
@@ -68,9 +69,15 @@ impl SonariApp {
         }
     }
 
+    /// Whether what is typed goes to the bar's field: over the page it was opened on, and never from
+    /// behind another tab, where the bar waits out of sight.
+    fn find_takes_keys(&self) -> bool {
+        self.find_focused && self.surface() == Surface::Web && self.find.as_ref().is_some_and(|b| Some(b.tab) == self.tabs.active_id())
+    }
+
     /// A key while the field has the keyboard. False for the ones that work anywhere.
     pub(super) fn find_key(&mut self, window: &mut MakoAppWindow, key: u16, mods: WinModifiers) -> bool {
-        if !self.find_focused || self.find.is_none() {
+        if !self.find_takes_keys() {
             return false;
         }
         match key {
@@ -98,7 +105,7 @@ impl SonariApp {
     }
 
     pub(super) fn find_char(&mut self, ch: char) -> bool {
-        if !self.find_focused {
+        if !self.find_takes_keys() {
             return false;
         }
         let edited = self.find.as_mut().is_some_and(|b| b.field.char(ch) == FieldEvent::Edited);

@@ -9,14 +9,17 @@ use super::{media, media_menu};
 use super::picture::Want;
 use super::tab_groups::{GroupAction, Places};
 use super::Command;
+use super::translate_ui::{TranslateAct, TranslateNow};
+use super::web_apps::AppAct;
 use super::web::{MenuTarget, PageMenuItem, TargetKind};
 use shell_core::i18n::fill;
 use shell_core::sonari::Tab;
 use shell_core::sonari::reader::{READER_ZOOM, ReaderFont, ReaderTheme};
 use shell_core::sonari::settings::ZOOM_STEPS;
 use shell_core::sonari::downloads::{Download, DownloadState};
-use shell_core::sonari::settings::{Permission, PermissionKind};
-use shell_core::{Appearance, DockTheme, DockThemeMode, SonariStrings, sonari::is_own_page};
+use shell_core::sonari::settings::{Permission, PermissionKind, UserAgent};
+use shell_core::sonari::web_apps::WebApp;
+use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect, SonariStrings, sonari::is_own_page};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, WebIcon};
 
 /// What a menu item does.
@@ -24,6 +27,8 @@ use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, WebIcon};
 pub(super) enum Action {
     /// Something about the Tab Groups.
     Groups(GroupAction),
+    /// Something about an extension.
+    Extension(super::extension_buttons::ExtAction),
     NewTab,
     NewWindow,
     NewPrivateWindow,
@@ -89,12 +94,26 @@ pub(super) enum Action {
     Pref(super::prefs::Key, usize),
     /// A folder of Favorites for the profile being made, by its place in the menu.
     SheetFolder(usize),
+    /// Whose login the app being made uses, by its place in the menu.
+    SheetLogin(usize),
     ShowFavorites,
     RemoveReading(usize),
     MarkRead(usize),
     RemoveVisit(String),
     /// An item of the page's own context menu.
     PageCommand(i32),
+    /// The Web Inspector, opened on what is at this point of the page, in pixels.
+    Inspect(i32, i32),
+    /// An item of a menu of the Web Inspector's, by its number there.
+    InspectorItem(i64),
+    /// What was kept of every page to load it faster goes.
+    EmptyCaches,
+    /// The engine's own developer tools, for what the Web Inspector does not show yet.
+    EngineTools,
+    /// The viewport of the page in front.
+    Viewport(super::responsive::Change),
+    /// What sites are told the browser is.
+    SayItIs(UserAgent),
     /// From a page's context menu: an address in a new tab (in the back, as Safari's), in a new
     /// window, kept for later, or copied; words searched; a page's source shown.
     OpenLinkInTab(String),
@@ -113,6 +132,10 @@ pub(super) enum Action {
     RestartToUpdate,
     /// Something done to a film or sound of a tab's page.
     Media(u64, media::Spot, media::Act),
+    /// Something of the sites that are apps.
+    App(AppAct),
+    /// Something about the language of the page in front.
+    Translate(TranslateAct),
 }
 
 /// A menu waiting to be shown once the window is free (outside the message being handled).
@@ -121,9 +144,26 @@ pub(super) struct PendingMenu {
     pub placement: AnchorPlacement,
     pub entries: Vec<GlassMenuEntry>,
     pub actions: Vec<(u32, Action)>,
+    /// Where it goes on the screen, when `anchor` is not in this window.
+    pub elsewhere: Option<Elsewhere>,
+}
+
+/// A point of the screen that a menu hangs from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Elsewhere {
+    pub anchor: (i32, i32),
+    /// The display it is on, and that one's scale.
+    pub display: ScreenRect,
+    pub scale: f32,
+    /// It is over another window of Sonari's.
+    pub apart: bool,
 }
 
 impl PendingMenu {
+    pub(super) fn at(self, elsewhere: Elsewhere) -> Self {
+        Self { elsewhere: Some(elsewhere), ..self }
+    }
+
     pub(super) fn resolve(&self, id: u32) -> Option<Action> {
         self.actions
             .iter()
@@ -205,6 +245,7 @@ impl Builder {
             placement,
             entries: self.entries,
             actions: self.actions,
+            elsewhere: None,
         }
     }
 }
@@ -225,9 +266,9 @@ pub(super) fn clear_history_menu(t: &SonariStrings, today: Today) -> Builder {
 }
 
 fn clear_history(b: &mut Builder, t: &SonariStrings, today: Today) {
-    b.item(t.history_clear_hour, GlassMenuIcon::None, None, Action::ClearHistorySince(today.now - 3600))
-        .item(t.history_today, GlassMenuIcon::None, None, Action::ClearHistorySince(today.began))
-        .item(t.history_clear_two_days, GlassMenuIcon::None, None, Action::ClearHistorySince(today.began - 86_400))
+    b.item(t.history_clear_hour, WebIcon::Clock, None, Action::ClearHistorySince(today.now - 3600))
+        .item(t.history_today, WebIcon::Clock, None, Action::ClearHistorySince(today.began))
+        .item(t.history_clear_two_days, WebIcon::Clock, None, Action::ClearHistorySince(today.began - 86_400))
         .separator()
         .item(t.history_clear_all, WebIcon::Trash, None, Action::ClearHistory);
 }
@@ -264,15 +305,25 @@ pub(super) struct PageNow {
     pub status_bar: bool,
     /// The tools for who makes pages are on.
     pub develop: bool,
+    /// The Web Inspector is on the page, and what sites are told the browser is.
+    pub inspected: bool,
+    /// Its Timelines are recording.
+    pub recorded: bool,
+    /// It is in Responsive Design Mode.
+    pub responsive: bool,
+    pub agent: UserAgent,
     /// A new version of Sonari is ready.
     pub update: bool,
     pub today: Today,
+    /// How it stands with being read in another language; none for one of Sonari's own.
+    pub translate: Option<TranslateNow>,
 }
 
-/// The menu of the button at the start of the Smart Search field: all that is done to the page,
-/// and to the window. One of Sonari's own pages has only what is the window's. `film` is the film or
+/// The menu of the button at the start of the Smart Search field. What most people do to a page is in
+/// it, as in Safari's; what is done now and then waits in its last submenu, with what is the window's.
+/// One of Sonari's own pages has only the window's. `film` is the film or
 /// sound the page is most about.
-pub(super) fn page_menu(t: &SonariStrings, now: &PageNow, film: Option<&media_menu::Subject>) -> Builder {
+pub(super) fn page_menu(t: &'static SonariStrings, now: &PageNow, film: Option<&media_menu::Subject>, apps: &Option<Vec<WebApp>>) -> Builder {
     let mut b = Builder::default();
     if now.update {
         b.item(t.update_menu, WebIcon::Reload, None, Action::RestartToUpdate).separator();
@@ -302,6 +353,7 @@ pub(super) fn page_menu(t: &SonariStrings, now: &PageNow, film: Option<&media_me
             });
             zooms(&mut b, t, now);
             b.separator().item(t.reader_find, WebIcon::Find, Some("Ctrl+F"), Action::Run(Command::Find));
+            translation(&mut b, t, now);
         }
         Page::Plain | Page::Can => {
             if now.page == Page::Can {
@@ -313,21 +365,26 @@ pub(super) fn page_menu(t: &SonariStrings, now: &PageNow, film: Option<&media_me
             }
             zooms(&mut b, t, now);
             let (star, words) = if now.favorite { (WebIcon::StarFull, t.menu_remove_favorite) } else { (WebIcon::Star, t.menu_add_favorite) };
-            b.item(t.reader_find, WebIcon::Find, Some("Ctrl+F"), Action::Run(Command::Find))
-                .item(t.menu_print, WebIcon::Print, Some("Ctrl+P"), Action::Run(Command::Print))
-                .item(t.menu_save_as, WebIcon::Save, Some("Ctrl+S"), Action::Run(Command::SaveAs))
-                .separator()
+            b.item(t.reader_find, WebIcon::Find, Some("Ctrl+F"), Action::Run(Command::Find));
+            translation(&mut b, t, now);
+            b.separator()
                 .item(words, star, Some("Ctrl+D"), Action::ToggleFavorite)
                 .item_with(t.menu_add_reading_list, WebIcon::Glasses, Some("Ctrl+Shift+D"), Action::AddToReadingList, false, !now.kept)
                 .separator();
             if let Some((words, on)) = now.block {
                 b.item_with(words, WebIcon::Shield, None, Action::TrackersHere, on, true);
             }
-            b.item(t.privacy_report_menu, WebIcon::Report, None, Action::PrivacyReport)
-                .item(t.reader_site, WebIcon::Gear, None, Action::SiteSettings)
-                .separator();
-            clear_history_line(&mut b, t, now);
-            b.submenu(t.reader_more, WebIcon::More, |b| window_lines(b, t, now));
+            b.item(t.reader_site, WebIcon::Gear, None, Action::SiteSettings).separator();
+            develop(&mut b, t, now);
+            b.submenu(t.reader_more, WebIcon::More, |b| {
+                b.item(t.menu_print, WebIcon::Print, Some("Ctrl+P"), Action::Run(Command::Print))
+                    .item(t.menu_save_as, WebIcon::Save, Some("Ctrl+S"), Action::Run(Command::SaveAs));
+                if let Some(apps) = apps {
+                    app_rows(b, t, apps);
+                }
+                b.separator();
+                window_lines(b, t, now);
+            });
         }
     }
     b
@@ -347,6 +404,13 @@ fn zooms(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
     });
 }
 
+/// The page in another language, or as it was.
+fn translation(b: &mut Builder, t: &'static SonariStrings, now: &PageNow) {
+    if let Some(translate) = &now.translate {
+        translate.first_line(b, t, true);
+    }
+}
+
 /// How much of the history goes, beside its line. The dots would say that it asks something more.
 fn clear_history_line(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
     let words = t.menu_clear_history.trim_end_matches(['…', '\u{a0}', ' ']);
@@ -355,22 +419,56 @@ fn clear_history_line(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
 
 /// What is the window's own.
 fn window_lines(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
-    let own = now.page == Page::Own;
     b.item(if now.sidebar { t.menu_hide_sidebar } else { t.menu_show_sidebar }, WebIcon::SideBar, Some("Ctrl+Shift+L"), Action::ToggleSidebar)
         .item(if now.favorites_bar { t.menu_hide_favorites_bar } else { t.menu_show_favorites_bar }, WebIcon::TopBar, Some("Ctrl+Shift+B"), Action::ToggleFavoritesBar)
         .item(if now.status_bar { t.menu_hide_status_bar } else { t.menu_show_status_bar }, WebIcon::FootBar, Some("Ctrl+/"), Action::ToggleStatusBar)
         .separator()
         .item(t.fav_show_all, WebIcon::Book, Some("Ctrl+Shift+O"), Action::ShowFavorites)
         .item(t.menu_show_downloads, WebIcon::Down, Some("Ctrl+J"), Action::Run(Command::ShowDownloads));
-    if own {
-        clear_history_line(b, t, now);
-        b.item(t.privacy_report_menu, WebIcon::Report, None, Action::PrivacyReport);
-    }
+    b.item(t.privacy_report_menu, WebIcon::Report, None, Action::PrivacyReport);
+    clear_history_line(b, t, now);
     b.separator();
-    if now.develop && !own {
-        b.item(t.menu_web_inspector, WebIcon::Code, Some("Ctrl+Shift+I"), Action::Run(Command::WebInspector));
+    if now.page == Page::Own {
+        develop(b, t, now);
     }
-    b.item(t.menu_settings, WebIcon::Gear, Some("Ctrl+,"), Action::Settings);
+    b.item(t.menu_settings, WebIcon::Gear, Some("Ctrl+,"), Action::Settings)
+        .item(t.menu_extensions, WebIcon::Puzzle, None, Action::Extension(super::extension_buttons::ExtAction::All));
+}
+
+/// Safari's Develop menu, once it is turned on in the settings: what is for who makes sites.
+fn develop(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
+    if now.develop {
+        b.submenu(t.menu_develop, WebIcon::Code, |b| develop_lines(b, t, now));
+    }
+}
+
+fn develop_lines(b: &mut Builder, t: &SonariStrings, now: &PageNow) {
+    b.submenu(t.user_agent, WebIcon::Windows, |b| {
+        for agent in UserAgent::ALL {
+            let name = agent.name().unwrap_or(if agent == UserAgent::Engine { t.ua_engine } else { t.ua_default });
+            b.item_with(name, GlassMenuIcon::None, None, Action::SayItIs(agent), agent == now.agent, true);
+        }
+    });
+    if now.page != Page::Own {
+        let words = if now.responsive { t.menu_responsive_exit } else { t.menu_responsive_enter };
+        b.item(words, WebIcon::Devices, Some("Ctrl+Shift+M"), Action::Run(Command::Responsive));
+    }
+    b.separator().item(t.menu_empty_caches, WebIcon::Layers, None, Action::EmptyCaches);
+    // There is nothing to look into in a page of Sonari's own.
+    if now.page != Page::Own {
+        let inspector = if now.inspected { t.menu_close_inspector } else { t.menu_web_inspector };
+        let record = if now.recorded { t.menu_record_stop } else { t.menu_record_start };
+        b.separator()
+            .item(inspector, WebIcon::Code, Some("Ctrl+Shift+I"), Action::Run(Command::WebInspector))
+            .item(t.menu_console, WebIcon::Console, Some("Ctrl+Shift+J"), Action::Run(Command::Console))
+            .item(t.ctx_view_source, WebIcon::Document, Some("Ctrl+U"), Action::Run(Command::PageSource))
+            .item(t.menu_page_resources, WebIcon::Folder, None, Action::Run(Command::PageResources))
+            .separator()
+            .item(record, WebIcon::Record, None, Action::Run(Command::RecordTimeline))
+            .item(t.menu_pick_element, WebIcon::Find, Some("Ctrl+Shift+C"), Action::Run(Command::PickElement))
+            .separator()
+            .item(t.menu_engine_tools, WebIcon::Sliders, None, Action::EngineTools);
+    }
 }
 
 /// What there is around a tab, for what its menu offers.
@@ -444,7 +542,7 @@ pub(super) fn theme(appearance: Appearance, dark: bool) -> DockTheme {
 /// The page's context menu, as Safari's: for a link, a picture, a sound or film, words chosen, a
 /// field, or the page itself. Sonari does what it can itself (new tabs, searching, copying an
 /// address); the rest is the engine's own command for it, when it offers one.
-pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &[PageMenuItem], engine: &str, develop: bool, history: (bool, bool)) -> Builder {
+pub(super) fn page_context_menu(t: &'static SonariStrings, target: &MenuTarget, items: &[PageMenuItem], engine: &str, develop: bool, history: (bool, bool)) -> Builder {
     let mut b = Builder::default();
     // The engine's item `name`, wherever it sits in its menu.
     fn find<'a>(items: &'a [PageMenuItem], name: &str) -> Option<&'a PageMenuItem> {
@@ -465,7 +563,6 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             "loop" => WebIcon::Repeat.into(),
             "showAllControls" => WebIcon::Sliders.into(),
             "print" => WebIcon::Print.into(),
-            "inspectElement" => WebIcon::Find.into(),
             _ => GlassMenuIcon::None,
         };
         if let Some(item) = find(items, name) {
@@ -570,6 +667,10 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
             .item_with(t.ctx_forward, WebIcon::Forward, Some("Alt+→"), Action::PageForward, false, history.1)
             .item(t.ctx_reload, WebIcon::Reload, Some("Ctrl+R"), Action::PageReload)
             .separator();
+        if let Some(now) = &target.translate {
+            now.first_line(&mut b, t, false);
+            b.separator();
+        }
         engine_item(&mut b, t.ctx_save_page, "saveAs");
         engine_item(&mut b, t.menu_print, "print");
         b.separator();
@@ -596,7 +697,7 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
     }
     if develop {
         b.separator();
-        engine_item(&mut b, t.ctx_inspect, "inspectElement");
+        b.item(t.ctx_inspect, WebIcon::Find, None, Action::Inspect(target.at.0, target.at.1));
     }
     // No doubled lines, none first or last.
     let mut tidy: Vec<GlassMenuEntry> = Vec::with_capacity(b.entries.len());
@@ -611,6 +712,35 @@ pub(super) fn page_context_menu(t: &SonariStrings, target: &MenuTarget, items: &
         tidy.pop();
     }
     b.entries = tidy;
+    b
+}
+
+/// The menu of a field of Sonari's own, or of what is selected in it: its editing, and no more.
+pub(super) fn own_field_menu(t: &SonariStrings, target: &MenuTarget, items: &[PageMenuItem]) -> Builder {
+    let mut b = Builder::default();
+    let rows: &[(&str, &str, WebIcon)] = if target.editable {
+        &[
+            (t.ctx_undo, "undo", WebIcon::Undo),
+            (t.ctx_redo, "redo", WebIcon::Redo),
+            ("", "", WebIcon::Undo),
+            (t.ctx_cut, "cut", WebIcon::Cut),
+            (t.ctx_copy, "copy", WebIcon::Copy),
+            (t.ctx_paste, "paste", WebIcon::Paste),
+            (t.ctx_select_all, "selectAll", WebIcon::SelectAll),
+        ]
+    } else if target.selection.is_some() {
+        &[(t.ctx_copy, "copy", WebIcon::Copy)]
+    } else {
+        &[]
+    };
+    for (label, name, icon) in rows {
+        if name.is_empty() {
+            b.separator();
+        } else if let Some(item) = items.iter().find(|item| item.name == *name) {
+            let keys = (!item.shortcut.is_empty()).then_some(item.shortcut.as_str());
+            b.item_with(label, *icon, keys, Action::PageCommand(item.command), false, item.enabled);
+        }
+    }
     b
 }
 
@@ -640,9 +770,65 @@ pub(super) fn select_menu(rows: &[SelectRow], chosen: i32) -> Builder {
     b
 }
 
-/// The Share button's menu.
-pub(super) fn share_menu(t: &SonariStrings, favorite: bool, in_reading_list: bool) -> Builder {
+/// The menu of an app, on its bar: what is done to its page, and to it.
+pub(super) fn app_menu(t: &'static SonariStrings, app: &WebApp, now: &PageNow, film: Option<&media_menu::Subject>) -> Builder {
     let mut b = Builder::default();
+    let act = Action::App;
+    b.item(t.menu_reload, WebIcon::Reload, Some("Ctrl+R"), Action::PageReload).item(t.app_home, WebIcon::Desktop, Some("Alt+Home"), act(AppAct::Home)).separator();
+    for shortcut in &app.shortcuts {
+        b.item(&shortcut.name, GlassMenuIcon::None, None, act(AppAct::At(shortcut.url.clone())));
+    }
+    b.separator();
+    if matches!(now.page, Page::Can | Page::Open) {
+        let words = if now.page == Page::Open { t.reader_hide } else { t.reader_show };
+        b.item(words, WebIcon::Reader, Some("Ctrl+Shift+R"), Action::Run(Command::Reader));
+    }
+    if let Some(film) = film {
+        media_menu::beside(&mut b, t, film);
+        b.separator();
+    }
+    zooms(&mut b, t, now);
+    b.item(t.reader_find, WebIcon::Find, Some("Ctrl+F"), Action::Run(Command::Find)).item(t.menu_print, WebIcon::Print, Some("Ctrl+P"), Action::Run(Command::Print));
+    translation(&mut b, t, now);
+    if let Some((words, on)) = now.block {
+        b.item_with(words, WebIcon::Shield, None, Action::TrackersHere, on, true);
+    }
+    b.item(t.reader_site, WebIcon::Sliders, None, Action::SiteSettings)
+        .separator()
+        .item(t.app_in_sonari, WebIcon::Open, None, act(AppAct::InSonari))
+        .item(t.app_to_tab, WebIcon::TabsAdd, None, act(AppAct::ToTab))
+        .separator()
+        .item_with(t.app_on_top, WebIcon::Pin, None, act(AppAct::OnTop(!app.on_top)), app.on_top, true)
+        .submenu(t.app_this, WebIcon::Gear, |b| {
+            b.item_with(t.app_goes_on, WebIcon::Play, None, act(AppAct::GoesOn(!app.goes_on)), app.goes_on, true)
+                .item_with(t.app_with_windows, WebIcon::Desktop, None, act(AppAct::WithWindows(!app.with_windows)), app.with_windows, true)
+                .item_with(t.app_hide_bar, WebIcon::TopBar, None, act(AppAct::HidesBar(!app.hides_bar)), app.hides_bar, true)
+                .separator()
+                .item(t.app_options, WebIcon::Gear, None, act(AppAct::Options))
+                .item(t.app_remove, WebIcon::Trash, None, act(AppAct::Remove));
+        });
+    if app.goes_on {
+        // Closing it only takes its window away.
+        b.separator().item(&fill(t.app_quit, &[&app.name]), WebIcon::Close, None, act(AppAct::Quit));
+    }
+    b
+}
+
+/// The rows of a page that may be an app: the ones there are of it, and one that makes another.
+pub(super) fn app_rows(b: &mut Builder, t: &SonariStrings, apps: &[WebApp]) {
+    for app in apps {
+        b.item(&fill(t.app_open_in, &[&app.name]), WebIcon::Open, None, Action::App(AppAct::Open(app.id.clone())));
+    }
+    b.item(t.app_add, WebIcon::Desktop, None, Action::App(AppAct::Add));
+}
+
+/// The Share button's menu, in the window of an app with only what is of its page.
+pub(super) fn share_menu(t: &SonariStrings, favorite: bool, in_reading_list: bool, apps: Option<&[WebApp]>) -> Builder {
+    let mut b = Builder::default();
+    if let Some(apps) = apps {
+        app_rows(&mut b, t, apps);
+        b.separator();
+    }
     let fav = if favorite { t.menu_remove_favorite } else { t.menu_add_favorite };
     b.item(fav, if favorite { WebIcon::Trash } else { WebIcon::BookAdd }, Some("Ctrl+D"), Action::ToggleFavorite)
         .item_with(t.menu_add_reading_list, WebIcon::Glasses, Some("Ctrl+Shift+D"), Action::AddToReadingList, false, !in_reading_list)
@@ -729,6 +915,7 @@ mod tests {
     use shell_core::Language;
     use shell_core::i18n::sonari_strings_in;
     use shell_core::sonari::Tabs;
+    use shell_core::sonari::web_apps::Shortcut;
 
     #[test]
     fn menus_are_as_dark_as_the_window_whatever_makos_glass_is_fixed_to() {
@@ -824,23 +1011,31 @@ mod tests {
     }
 
     fn tidy(b: &Builder) {
-        let lines: Vec<bool> = b.entries.iter().map(|e| matches!(e, GlassMenuEntry::Separator)).collect();
-        assert!(!lines.first().copied().unwrap_or(false) && !lines.last().copied().unwrap_or(false), "no line first or last");
-        assert!(!lines.windows(2).any(|w| w[0] && w[1]), "no doubled line");
+        fn check(entries: &[GlassMenuEntry]) {
+            let lines: Vec<bool> = entries.iter().map(|e| matches!(e, GlassMenuEntry::Separator)).collect();
+            assert!(!lines.first().copied().unwrap_or(false) && !lines.last().copied().unwrap_or(false), "no line first or last");
+            assert!(!lines.windows(2).any(|w| w[0] && w[1]), "no doubled line");
+            for entry in entries {
+                if let GlassMenuEntry::Submenu { items, .. } = entry {
+                    check(items);
+                }
+            }
+        }
+        check(&b.entries);
     }
 
     /// The rows of the submenu `label`, or of the menu itself.
     fn within<'a>(b: &'a Builder, label: Option<&str>) -> Vec<(&'a str, &'a Action, bool, bool)> {
+        fn find<'a>(entries: &'a [GlassMenuEntry], name: &str) -> Option<&'a Vec<GlassMenuEntry>> {
+            entries.iter().find_map(|e| match e {
+                GlassMenuEntry::Submenu { label, items, .. } if label == name => Some(items),
+                GlassMenuEntry::Submenu { items, .. } => find(items, name),
+                _ => None,
+            })
+        }
         let entries = match label {
             None => &b.entries,
-            Some(name) => b
-                .entries
-                .iter()
-                .find_map(|e| match e {
-                    GlassMenuEntry::Submenu { label, items, .. } if label == name => Some(items),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("no {name}")),
+            Some(name) => find(&b.entries, name).unwrap_or_else(|| panic!("no {name}")),
         };
         let action = |id: u32| &b.actions.iter().find(|(n, _)| *n == id).expect("an action").1;
         entries
@@ -858,39 +1053,97 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_of_an_app_ends_it_only_when_closing_it_does_not() {
+        let t = sonari_strings_in(Language::EnUs);
+        let mut app = super::super::app_prefs::sample().remove(1);
+        app.shortcuts = vec![Shortcut { name: "New chat".into(), url: "https://conversas.example/new".into() }];
+        let quits = |b: &Builder| b.actions.iter().any(|(_, action)| *action == Action::App(AppAct::Quit));
+        for goes_on in [false, true] {
+            app.goes_on = goes_on;
+            let b = app_menu(t, &app, &page_now(Page::Can), None);
+            tidy(&b);
+            assert_eq!(quits(&b), goes_on);
+            let said = labels(&b);
+            assert!(said.iter().any(|row| row == "New chat"), "the site's own shortcuts are in it");
+            assert_eq!(said.iter().any(|row| row == "Quit Conversas 2"), goes_on);
+            assert!(!said.iter().any(|row| [t.menu_add_favorite, t.menu_new_tab, t.app_add].contains(&row.as_str())), "an app has no tabs and no Favorites");
+        }
+    }
+
+    #[test]
+    fn only_a_page_of_a_site_can_be_an_app() {
+        let t = sonari_strings_in(Language::EnUs);
+        let adds = |b: &Builder| b.actions.iter().any(|(_, action)| *action == Action::App(AppAct::Add));
+        for (apps, can) in [(Some(Vec::new()), true), (Some(super::super::app_prefs::sample()), true), (None, false)] {
+            for menu in [page_menu(t, &page_now(Page::Plain), None, &apps), share_menu(t, false, false, apps.as_deref())] {
+                tidy(&menu);
+                assert_eq!(adds(&menu), can);
+            }
+        }
+    }
+
+    #[test]
     fn the_pages_menu_is_one_menu_with_the_windows_own_in_a_submenu() {
         let t = sonari_strings_in(Language::EnUs);
-        let b = page_menu(t, &page_now(Page::Plain), None);
+        let b = page_menu(t, &page_now(Page::Plain), None, &Some(Vec::new()));
         tidy(&b);
         assert_eq!(
             labels(&b),
             [
                 "Zoom: 115% >",
                 t.reader_find,
-                t.menu_print,
-                t.menu_save_as,
                 t.menu_add_favorite,
                 t.menu_add_reading_list,
                 "Block",
-                t.privacy_report_menu,
                 t.reader_site,
-                "Clear History >",
+                "Develop >",
                 "More Options >",
             ]
         );
+        // What is for who makes sites is there for them alone.
+        let common = page_menu(t, &PageNow { develop: false, ..page_now(Page::Plain) }, None, &Some(Vec::new()));
+        assert!(!labels(&common).contains(&"Develop >".to_string()));
         let more = within(&b, Some(t.reader_more));
         assert_eq!(
             more.iter().map(|row| row.1.clone()).collect::<Vec<_>>(),
             [
+                Action::Run(Command::Print),
+                Action::Run(Command::SaveAs),
+                Action::App(AppAct::Add),
                 Action::ToggleSidebar,
                 Action::ToggleFavoritesBar,
                 Action::ToggleStatusBar,
                 Action::ShowFavorites,
                 Action::Run(Command::ShowDownloads),
-                Action::Run(Command::WebInspector),
+                Action::PrivacyReport,
                 Action::Settings,
+                Action::Extension(super::super::extension_buttons::ExtAction::All),
             ]
         );
+        let develop = within(&b, Some(t.menu_develop));
+        assert_eq!(
+            develop.iter().map(|row| (row.0, row.1.clone())).collect::<Vec<_>>(),
+            [
+                ("Enter Responsive Design Mode", Action::Run(Command::Responsive)),
+                ("Empty Caches", Action::EmptyCaches),
+                ("Show Web Inspector", Action::Run(Command::WebInspector)),
+                ("Show JavaScript Console", Action::Run(Command::Console)),
+                ("Show Page Source", Action::Run(Command::PageSource)),
+                ("Show Page Resources", Action::Run(Command::PageResources)),
+                ("Start Timeline Recording", Action::Run(Command::RecordTimeline)),
+                ("Start Element Selection", Action::Run(Command::PickElement)),
+                ("Show Chromium Developer Tools", Action::EngineTools),
+            ]
+        );
+        let agents = within(&b, Some(t.user_agent));
+        assert_eq!(agents.iter().filter(|row| row.2).map(|row| row.1.clone()).collect::<Vec<_>>(), [Action::SayItIs(UserAgent::Default)]);
+        assert_eq!(agents.len(), UserAgent::ALL.len());
+        let open = page_menu(t, &PageNow { inspected: true, ..page_now(Page::Plain) }, None, &None);
+        assert_eq!(within(&open, Some(t.menu_develop))[2].0, "Close Web Inspector");
+        let recording = page_menu(t, &PageNow { recorded: true, ..page_now(Page::Plain) }, None, &None);
+        assert_eq!(within(&recording, Some(t.menu_develop))[6].0, "Stop Timeline Recording");
+        let small = page_menu(t, &PageNow { responsive: true, ..page_now(Page::Plain) }, None, &None);
+        assert_eq!(within(&small, Some(t.menu_develop))[0].0, "Exit Responsive Design Mode");
         // How much goes is chosen there and then, and all of it is the last.
         let history: Vec<Action> = within(&b, Some("Clear History")).iter().map(|row| row.1.clone()).collect();
         assert_eq!(history, [Action::ClearHistorySince(996_400), Action::ClearHistorySince(900_000), Action::ClearHistorySince(813_600), Action::ClearHistory]);
@@ -903,7 +1156,7 @@ mod tests {
     #[test]
     fn the_pages_menu_offers_what_there_is_to_do_now() {
         let t = sonari_strings_in(Language::PtBr);
-        let has = |now: &PageNow, action: Action| page_menu(t, now, None).actions.iter().any(|(_, a)| *a == action);
+        let has = |now: &PageNow, action: Action| page_menu(t, now, None, &Some(Vec::new())).actions.iter().any(|(_, a)| *a == action);
         let of_a_page = [Action::Run(Command::Find), Action::Run(Command::Print), Action::ToggleFavorite, Action::TrackersHere, Action::SiteSettings];
         for action in of_a_page {
             assert!(has(&page_now(Page::Plain), action.clone()) && has(&page_now(Page::Can), action.clone()) && !has(&page_now(Page::Own), action.clone()), "{action:?}");
@@ -918,16 +1171,16 @@ mod tests {
         }
         for page in [Page::Own, Page::Plain, Page::Can, Page::Open] {
             let now = page_now(page);
-            tidy(&page_menu(t, &now, None));
+            tidy(&page_menu(t, &now, None, &Some(Vec::new())));
             // A new version is offered first, and only once it is ready.
             assert!(!has(&now, Action::RestartToUpdate));
-            let ready = page_menu(t, &PageNow { update: true, ..now }, None);
+            let ready = page_menu(t, &PageNow { update: true, ..now }, None, &Some(Vec::new()));
             assert_eq!(ready.actions[0].1, Action::RestartToUpdate);
         }
         let less = PageNow { block: None, develop: false, kept: true, favorite: true, ..page_now(Page::Plain) };
         assert!(!has(&less, Action::TrackersHere) && !has(&less, Action::Run(Command::WebInspector)));
         // It is in the Reading List already, and can leave the favorites.
-        let rows = page_menu(t, &less, None);
+        let rows = page_menu(t, &less, None, &Some(Vec::new()));
         let rows = within(&rows, None);
         assert!(rows.iter().any(|row| *row.1 == Action::AddToReadingList && !row.3));
         assert!(rows.iter().any(|row| *row.1 == Action::ToggleFavorite && row.0 == t.menu_remove_favorite));
@@ -938,14 +1191,14 @@ mod tests {
         for lang in Language::ALL {
             let t = sonari_strings_in(lang);
             let now = PageNow { paper: ReaderTheme::Gray, letters: ReaderFont::Georgia, ..page_now(Page::Open) };
-            let b = page_menu(t, &now, None);
+            let b = page_menu(t, &now, None, &Some(Vec::new()));
             let ticked = |label: &str| within(&b, Some(label)).iter().filter(|row| row.2).map(|row| row.1.clone()).collect::<Vec<_>>();
             assert_eq!(ticked(t.reader_theme), [Action::ReadOn(ReaderTheme::Gray)]);
             assert_eq!(ticked(t.reader_font), [Action::ReadIn(ReaderFont::Georgia)]);
             assert_eq!(ticked(&fill(t.reader_zoom, &[&115])), [Action::ZoomTo(115)]);
             assert_eq!(within(&b, Some(t.reader_theme)).len(), 4);
             // A submenu does not say that it asks something more.
-            let page = page_menu(t, &page_now(Page::Plain), None);
+            let page = page_menu(t, &page_now(Page::Plain), None, &Some(Vec::new()));
             let submenus = page.entries.iter().filter(|e| matches!(e, GlassMenuEntry::Submenu { .. }));
             assert!(submenus.filter_map(GlassMenuEntry::label).all(|label| !label.ends_with(['…', ' ', '\u{a0}'])), "{lang:?}");
         }
@@ -1132,25 +1385,26 @@ mod tests {
         let edits = engine_menu(&[("emoji", 1), ("undo", 2), ("redo", 3), ("cut", 4), ("copy", 5), ("paste", 6), ("selectAll", 7)]);
         let now = |page: Page| PageNow { page, zoom: 100, block: Some((t.privacy_block_here, true)), update: true, develop: true, ..Default::default() };
         let menus = [
-            page_menu(t, &now(Page::Can), None),
-            page_menu(t, &now(Page::Open), None),
-            page_menu(t, &now(Page::Own), None),
+            page_menu(t, &now(Page::Can), None, &Some(Vec::new())),
+            page_menu(t, &now(Page::Open), None, &Some(Vec::new())),
+            page_menu(t, &now(Page::Own), None, &Some(Vec::new())),
             tab_menu(t, tabs.get(id).unwrap(), &around),
             new_menu(t, Some(Reopens::Window)),
-            share_menu(t, false, false),
+            share_menu(t, false, false, Some(&super::super::app_prefs::sample()[..2])),
             page_context_menu(t, &link, &engine_menu(&[("saveLinkAs", 1)]), "Google", false, (true, false)),
             page_context_menu(t, &picture, &engine_menu(&[("saveImageAs", 1), ("copyImage", 2)]), "Google", false, (true, false)),
             page_context_menu(t, &plain, &engine_menu(&[("saveAs", 1), ("print", 2), ("inspectElement", 3)]), "Google", true, (true, false)),
             page_context_menu(t, &words, &edits, "Google", false, (true, false)),
             download_menu(t, list.get(file).unwrap()),
             row_menu(t, "https://a.com/", RowKind::Reading(0)),
+            app_menu(t, &WebApp { shortcuts: vec![Shortcut { name: "Nova conversa".into(), url: page() }], ..super::super::app_prefs::sample().remove(0) }, &now(Page::Can), None),
         ];
         let fonts = shell_ports::FontSourcePort::load_ui_fonts(&crate::finder_fonts::Win32FontSource);
         let mut text = TextEngine::from_system_fonts(&fonts);
         for (name, dark, s) in [("light", false, 1.0f32), ("dark", true, 1.0), ("light2x", false, 2.0)] {
             let (ink, paper, behind) = if dark { (0xFF_EDEDEDu32, 0xFF_2A2A2Eu32, 0xFF_18181Au32) } else { (0xFF_252525, 0xFF_F6F6F6, 0xFF_C9D5D3) };
             let (across, down) = (318.0 * s, 470.0 * s);
-            let (w, h) = ((across * 3.0) as usize, (down * 4.0) as usize);
+            let (w, h) = ((across * 3.0) as usize, (down * 5.0) as usize);
             let mut px = vec![behind; w * h];
             let mut canvas = Canvas::new(&mut px, w, h);
             for (n, menu) in menus.iter().enumerate() {

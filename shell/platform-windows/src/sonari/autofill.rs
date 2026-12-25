@@ -377,6 +377,9 @@ impl super::SonariApp {
         if m.get("sonari").and_then(Value::as_str) == Some("quick") {
             return self.learn_quick(window, source, m.get("address").and_then(Value::as_str).unwrap_or_default());
         }
+        if m.get("sonari").and_then(Value::as_str) == Some("badge") {
+            return self.app_counts(window, source, &m);
+        }
         if m.get("sonari").and_then(Value::as_str) != Some("af") {
             return;
         }
@@ -425,13 +428,14 @@ impl super::SonariApp {
         self.paint(window);
     }
 
-    /// A field's rectangle in the page (CSS pixels at `dpr`), in the window's pixels.
+    /// A field's rectangle in the page in front (CSS pixels at `dpr`), in the window's pixels.
     fn field_rect(&self, m: &Value) -> Option<RectF> {
         let r = m.get("r")?.as_array()?;
         let n = |i: usize| r.get(i).and_then(Value::as_f64).map(|v| v as f32);
-        let dpr = m.get("dpr").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-        let page = self.layout.page;
-        Some(RectF::new(page.x + n(0)? * dpr, page.y + n(1)? * dpr, n(2)? * dpr, n(3)? * dpr))
+        let dpr = m.get("dpr").and_then(Value::as_f64).unwrap_or(1.0) as f32 * self.web.front_dot();
+        // The page's part, which is not all there is with the Web Inspector beside it.
+        let page = self.web.front_part().map_or((self.layout.page.x, self.layout.page.y), |part| (part.x as f32, part.y as f32));
+        Some(RectF::new(page.0 + n(0)? * dpr, page.1 + n(1)? * dpr, n(2)? * dpr, n(3)? * dpr))
     }
 
     /// A page's `<select>` was opened: Sonari's menu shows its list just below it.
@@ -439,11 +443,7 @@ impl super::SonariApp {
         if m.get("k").and_then(Value::as_str) != Some("open") {
             return;
         }
-        let rows: Vec<super::menus::SelectRow> = m
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(select_row).collect())
-            .unwrap_or_default();
+        let rows = select_rows(m);
         let chosen = m.get("at").and_then(Value::as_i64).unwrap_or(-1) as i32;
         let rect = self.field_rect(m);
         if let Some(older) = self.select_menu.take() {
@@ -901,6 +901,11 @@ impl Scene {
         let room = RectF::new(settings.x + 36.0 * s, settings.y, settings.width - 46.0 * s, settings.height);
         self.text.draw_text_in_rect(&mut canvas, strings.autofill_settings, room, FontFace::Regular, body, pill.ink(settings, palette.secondary));
     }
+}
+
+/// The rows of a `<select>` list as the page's script sends it.
+pub(super) fn select_rows(m: &Value) -> Vec<super::menus::SelectRow> {
+    m["items"].as_array().map(|items| items.iter().filter_map(select_row).collect()).unwrap_or_default()
 }
 
 /// One row of a `<select>` list as the page's script sends it.

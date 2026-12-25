@@ -371,6 +371,20 @@ impl SonariApp {
         }
     }
 
+    /// Reads the icons of the sites in the list under the address field.
+    pub(super) fn seek_line_icons(&mut self) {
+        let sites: Vec<String> = self.lines.iter().map(|line| line.target.clone()).collect();
+        for url in &sites {
+            self.seek_icon(url);
+        }
+    }
+
+    /// Sites with no icon are looked for again: another window, or an import, may have kept theirs.
+    pub(super) fn look_again_for_icons(&mut self) {
+        self.icons_sought.clear();
+        self.favicons.look_again();
+    }
+
     /// Something of the Favorites changed here: kept at once, and shown everywhere they are.
     pub(super) fn favorites_changed(&mut self) {
         self.fav_page.status = None;
@@ -613,7 +627,7 @@ impl SonariApp {
         };
         match asked {
             FavoriteAsk::Add { folder } => {
-                if let Some(url) = self.settings().resolve_input(address).filter(|_| !address.is_empty()) {
+                if let Some(url) = self.settings().resolve_typed(address).filter(|_| !address.is_empty()) {
                     self.add_page(&url, name, *folder);
                 }
             }
@@ -622,7 +636,7 @@ impl SonariApp {
                 let url = if address == before.as_str() || address.is_empty() {
                     before.clone()
                 } else {
-                    self.settings().resolve_input(address).unwrap_or_else(|| before.clone())
+                    self.settings().resolve_typed(address).unwrap_or_else(|| before.clone())
                 };
                 if self.library.edit_favorite(*id, name, &url) {
                     self.favorites_changed();

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use webview2_com::GetCookiesCompletedHandler;
+use webview2_com::{ClearBrowsingDataCompletedHandler, GetCookiesCompletedHandler};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_13, ICoreWebView2Cookie, ICoreWebView2CookieManager, ICoreWebView2Profile2,
 };
@@ -105,6 +105,24 @@ fn clear(view: &ICoreWebView2, since: Option<i64>) {
                 None => profile.ClearBrowsingDataAll(None),
             };
         }
+    }
+}
+
+/// Clears all that the engine keeps in the profile of `view`; `done` hears of the end.
+pub(super) fn clear_all(view: &ICoreWebView2, done: impl Fn() + 'static) {
+    let done = Rc::new(done);
+    let heard = done.clone();
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+        heard();
+        Ok(())
+    }));
+    // SAFETY: Clears this thread's page's profile data.
+    let asked = unsafe {
+        let profile = view.cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>());
+        profile.and_then(|profile| profile.ClearBrowsingDataAll(&handler))
+    };
+    if asked.is_err() {
+        done();
     }
 }
 

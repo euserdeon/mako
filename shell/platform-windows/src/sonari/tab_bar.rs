@@ -22,6 +22,7 @@ use shell_core::sonari::settings::TabLayout;
 use shell_core::sonari::{OwnPage, Tab, display_address, is_own_page, own_page};
 use shell_core::{IconBitmap, SonariStrings};
 
+use super::glide::Scrolls;
 use super::layout::{Hit, Layout};
 use super::scene::{Scene, View, band_colours};
 use super::tab_card::Cards;
@@ -366,6 +367,16 @@ impl TabBar {
         if let Some(id) = over {
             self.crosses.entry(id).or_insert(Fade::gone(CROSS_FADE)).aim(1.0);
         }
+    }
+
+    /// Where the tabs are, and how far they go.
+    pub(super) const fn scrolled(&self) -> (f32, f32) {
+        (self.scroll, self.most)
+    }
+
+    pub(super) fn scroll_to(&mut self, to: f32) {
+        self.scroll = to;
+        self.cards.hide();
     }
 
     pub(super) fn is_out(&self) -> bool {
@@ -1059,14 +1070,7 @@ impl SonariApp {
         if !on || self.bar.most <= 0.0 || delta == 0.0 {
             return on;
         }
-        let to = (self.bar.scroll + delta * WHEEL * self.scale).clamp(0.0, self.bar.most);
-        if to != self.bar.scroll {
-            self.bar.scroll = to;
-            self.bar.cards.hide();
-            self.lay_out(false);
-            self.follow_pointer();
-            self.mark_chrome();
-        }
+        self.glide_by(Scrolls::Tabs, delta * WHEEL * self.scale);
         true
     }
 
@@ -1244,7 +1248,7 @@ mod tests {
             sidebar: false,
             full_screen: false,
             downloads: false,
-            extensions: false,
+            extensions: 0,
             home: false,
             favorites_button: false,
             privacy_button: false,

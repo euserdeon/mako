@@ -163,6 +163,19 @@ impl Stage {
 #[serde(default)]
 pub struct Reopen {
     pub windows: Vec<ReopenWindow>,
+    /// The apps made of sites that were running.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<ReopenApp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReopenApp {
+    pub id: String,
+    /// The page it was at.
+    pub url: String,
+    /// It ran with no window.
+    pub unseen: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -286,6 +299,7 @@ mod tests {
                 },
                 ReopenWindow::default(),
             ],
+            apps: vec![ReopenApp { id: "a1".into(), url: "https://chat.example/inbox".into(), unseen: true }],
         };
         assert_eq!(Reopen::from_json(&reopen.to_json().unwrap()), Some(reopen));
         // A newer Sonari may write more, an older one less.

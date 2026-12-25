@@ -131,7 +131,7 @@ impl SonariApp {
 
     /// The shortcut asked for goes into Favorites, which the Start Page shows first.
     pub(super) fn add_shortcut(&mut self, name: &str, address: &str) {
-        let Some(url) = self.settings().resolve_input(address.trim()) else {
+        let Some(url) = self.settings().resolve_typed(address.trim()) else {
             return;
         };
         let title = match name.trim() {

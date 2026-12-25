@@ -1,0 +1,11 @@
+
+/* What WebKit's rules count on Apple's engine for. Written for Mako. */
+
+/* A list of choices is 11 points there when asked for 13, so WebKit asks for 16. */
+.content-view.tab.settings > .settings-view > .settings-group > .editor-group > .setting-editor select { font-size: 13px; }
+
+/* One pixel under where a box stands by itself. */
+.content-view.tab.settings > .settings-view > .settings-group > .editor-group > .setting-editor input[type="checkbox"] { vertical-align: -6px; }
+
+/* The longest of what a Mac can turn off is not offered here, and it is what leaves room for the link. */
+.popover .settings-content.device-settings-content { padding-inline-end: 26px; }

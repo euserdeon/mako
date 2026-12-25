@@ -18,7 +18,7 @@ impl SonariApp {
         let web = self.surface() == Surface::Web;
         self.sheets
             .iter()
-            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. })))
+            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. })))
     }
 
     pub(super) fn ask(&mut self, window: &mut MakoAppWindow, ask: Ask) {
@@ -62,6 +62,8 @@ impl SonariApp {
             self.remove_answered(window, what, &answer);
         } else if let AskKind::Profile(new) = &sheet.ask.kind {
             self.profile_answered(window, new, &answer);
+        } else if let AskKind::App(new) = &sheet.ask.kind {
+            self.app_answered(window, sheet.ask.tab, new, &answer);
         } else if sheet.ask.kind == AskKind::Help {
             // It was only to be read; the window had made room for it.
             self.damage.mark(Damage::Full);
@@ -135,7 +137,7 @@ impl SonariApp {
     pub(super) fn drop_sheets(&mut self, tab: u64) {
         let mut n = 0;
         while n < self.sheets.len() {
-            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Password(_)) {
+            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Password(_)) {
                 if let Some(sheet) = self.sheets.remove(n) {
                     self.web.answer(sheet.ask.request, Answer::Cancel);
                 }
@@ -166,6 +168,7 @@ impl SonariApp {
         let words = dialog::words(strings, &sheet.ask);
         let geom = match &sheet.ask.kind {
             AskKind::Profile(new) => super::profile_sheet::geometry(&mut self.scene.text, &words, new, strings, (w as f32, h as f32), s),
+            AskKind::App(new) => super::app_sheet::geometry(&mut self.scene.text, &words, new, strings, (w as f32, h as f32), s),
             _ => dialog::geometry(&mut self.scene.text, &words, sheet, w as f32, h as f32, s),
         };
         // An app's own icon, for the question about opening it.
@@ -194,6 +197,8 @@ impl SonariApp {
             let mut canvas = Canvas::new(&mut self.list_pixels, w, h);
             if matches!(sheet.ask.kind, AskKind::Profile(_)) {
                 self.scene.draw_new_profile(&mut canvas, &words, sheet, &geom, strings, &palette, s);
+            } else if matches!(sheet.ask.kind, AskKind::App(_)) {
+                self.scene.draw_new_app(&mut canvas, &words, sheet, &geom, strings, &palette, s);
             } else {
                 dialog::draw(&mut canvas, &mut self.scene.text, &words, sheet, &geom, icon, pending, &palette, glass, s);
             }
@@ -237,9 +242,9 @@ impl SonariApp {
                 sheet.pressed = None;
             }
             // A pop-up opens as the button goes down.
-            Some(Part::Folder) => {
+            Some(part @ (Part::Folder | Part::Login)) => {
                 sheet.pressed = None;
-                self.use_sheet_part(n, Part::Folder, false);
+                self.use_sheet_part(n, part, false);
             }
             _ => {
                 sheet.pressed = part;
@@ -266,7 +271,7 @@ impl SonariApp {
             }
             return true;
         }
-        if matches!(pressed, Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_)) {
+        if pressed.is_choice() {
             if part == Some(pressed) {
                 self.use_sheet_part(n, pressed, false);
             }

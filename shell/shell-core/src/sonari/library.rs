@@ -1,5 +1,7 @@
 //! What Sonari remembers of the web for its user: Favorites, the Reading List and History.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{BLANK_URL, display_address};
@@ -105,12 +107,17 @@ pub fn is_remembered(url: &str) -> bool {
 
 /// What two addresses of the same page share, whatever their trailing slash or fragment.
 pub fn page_key(url: &str) -> String {
-    let url = url.split('#').next().unwrap_or(url);
-    url.trim_end_matches('/').to_ascii_lowercase()
+    page_part(url).to_ascii_lowercase()
 }
 
+/// An address without its fragment and trailing slashes.
+fn page_part(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url).trim_end_matches('/')
+}
+
+/// Whether two addresses have the same [`page_key`].
 fn same_page(a: &str, b: &str) -> bool {
-    page_key(a) == page_key(b)
+    page_part(a).eq_ignore_ascii_case(page_part(b))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -171,8 +178,15 @@ impl Library {
     /// larger count.
     pub fn merge_history(&mut self, visits: Vec<Visit>) {
         let offset = self.utc_offset;
+        // Where each page is: looked for among all the others, thousands of them took seconds.
+        let mut places: HashMap<String, usize> = HashMap::with_capacity(self.history.len());
+        for (at, visit) in self.history.iter().enumerate() {
+            places.entry(page_key(&visit.url)).or_insert(at);
+        }
         for visit in visits {
-            match self.history.iter_mut().find(|h| same_page(&h.url, &visit.url)) {
+            let next = self.history.len();
+            let at = *places.entry(page_key(&visit.url)).or_insert(next);
+            match self.history.get_mut(at) {
                 Some(kept) => {
                     let theirs = visit.seen(offset);
                     if visit.last > kept.last {
@@ -454,6 +468,42 @@ mod tests {
         let b = lib.favorites[1].id;
         assert!(lib.move_favorite(b, Place { folder: TOP, at: 0 }));
         assert_eq!(lib.favorites[0].title, "B");
+    }
+
+    /// `pages` visits of invented pages, the newest first; every third written in another way.
+    fn full(pages: usize, newest: i64) -> Vec<Visit> {
+        let url = |n: usize| match n % 3 {
+            0 => format!("https://Site{}.example/Page/{n}/", n % 400),
+            1 => format!("https://site{}.example/page/{n}#part", n % 400),
+            _ => format!("https://site{}.example/page/{n}", n % 400),
+        };
+        (0..pages)
+            .map(|n| Visit { url: url(n), title: format!("Page {n}"), last: newest - n as i64, count: 1, ..Visit::default() })
+            .collect()
+    }
+
+    #[test]
+    fn two_full_histories_are_joined_at_once() {
+        // Every window does it when it comes to the front: looked for one by one, each page among
+        // all the others, they held Sonari for almost two seconds.
+        let mut library = Library { history: full(MOST_VISITS, 1_000_000), ..Library::default() };
+        let theirs = full(MOST_VISITS, 1_000_007);
+        let start = std::time::Instant::now();
+        library.merge_history(theirs);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert_eq!(library.history.len(), MOST_VISITS);
+        assert!(library.history.iter().enumerate().all(|(n, v)| v.last == 1_000_007 - n as i64 && v.title == format!("Page {n}")));
+    }
+
+    #[test]
+    fn a_page_written_in_two_ways_is_one_in_the_joined_history() {
+        let visit = |url: &str, last, count| Visit { url: url.into(), last, count, ..Visit::default() };
+        let mut library = Library { history: vec![visit("https://a.com/x", 10, 2)], ..Library::default() };
+        let theirs = vec![visit("https://A.com/X/", 20, 1), visit("https://b.com", 15, 1), visit("https://b.com/#top", 16, 4), visit("https://a.com/x#end", 5, 9)];
+        library.merge_history(theirs);
+        let got: Vec<_> = library.history.iter().map(|v| (v.url.as_str(), v.last, v.count)).collect();
+        assert_eq!(got, [("https://a.com/x", 20, 9), ("https://b.com", 16, 4)]);
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub(super) enum Pick {
     /// A page of widgets to write, and one to read.
     SavePage,
     OpenPage,
+    /// The icon of an app made of a site.
+    AppIcon,
 }
 
 /// What the confirmation says an extension may do, one line each.
@@ -149,6 +151,7 @@ impl SonariApp {
                     },
                     description: manifest.as_ref().map(|m| m.description.clone()).unwrap_or_default(),
                     enabled: e.enabled,
+                    shown: self.prefs.settings.extension_bar.shows(&e.id),
                     can: manifest.as_ref().map(|m| permission_lines(self.strings(), m)).unwrap_or_default(),
                     page: manifest.is_some_and(|m| m.popup.is_some() || m.options.is_some()),
                 }
@@ -157,15 +160,13 @@ impl SonariApp {
         if !self.private {
             self.web.set_proxied(proxied);
         }
-        let had = !self.engine_extensions.is_empty();
         self.engine_extensions = list;
         self.load_extension_icons();
+        self.read_extension_buttons();
         // One added from another browser shows as added there.
         self.offer_elsewhere();
-        if had == self.engine_extensions.is_empty() {
-            // The corner's button comes or goes.
-            self.relayout();
-        }
+        // A button comes or goes.
+        self.follow_extensions();
         self.list_dirty = true;
         self.damage.mark(super::Damage::Full);
     }
@@ -177,6 +178,23 @@ impl SonariApp {
             // Shown at once; the engine says how it is when it is done.
             if let Some(row) = self.about.extensions.get_mut(n) {
                 row.enabled = on;
+            }
+        }
+    }
+
+    /// The extensions' own icons for the settings, read from their folders once.
+    fn load_extension_icons(&mut self) {
+        for ext in &self.engine_extensions {
+            if self.ext_icons.contains_key(&ext.id) {
+                continue;
+            }
+            let icon = extensions::folder_of(&ext.id).and_then(|folder| {
+                let path = extensions::read_manifest(&folder)?.icon?;
+                let bytes = std::fs::read(folder.join(path)).ok()?;
+                super::image::decode_bytes(&bytes, (32.0 * self.scale).round() as u32)
+            });
+            if let Some(icon) = icon {
+                self.ext_icons.insert(ext.id.clone(), icon);
             }
         }
     }
@@ -200,6 +218,8 @@ impl SonariApp {
             self.web.extensions(ExtensionOp::Remove(id.clone()));
             self.extensions_changed = true;
             extensions::forget(&id, &self.profile);
+            self.prefs.settings.extension_bar.forget(&id);
+            self.forget_extension_button(&id);
         }
     }
 
@@ -301,6 +321,7 @@ impl SonariApp {
 
     pub(super) fn extension_added(&mut self, id: &str, folder: &std::path::Path) {
         extensions::remember_id(folder, id, &self.profile);
+        self.forget_extension_button(id);
         let name = extensions::read_manifest(folder).map(|m| m.name).unwrap_or_default();
         let t = self.strings();
         self.about.extension_status = fill(t.ext_added, &[&name]);

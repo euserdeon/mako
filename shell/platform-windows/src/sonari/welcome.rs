@@ -1,6 +1,8 @@
-//! The welcome screen's five pages, in the manner of a Mac's setup: what each one has, where its
+//! The welcome screen's pages, in the manner of a Mac's setup: what each one has, where its
 //! parts are, how it is drawn and how the keyboard goes through it. What the parts do is in
 //! `welcome_ui.rs`.
+
+use std::cell::RefCell;
 
 use mako_ui::canvas::{Canvas, ClipRect};
 use mako_ui::color::with_alpha;
@@ -12,11 +14,17 @@ use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::switch::{SwitchLook, SwitchMotion, TRACK_HEIGHT, TRACK_WIDTH, draw_switch};
+use shell_core::i18n::fill;
 use shell_core::sonari::settings::{SearchEngine, TabLayout};
-use shell_core::{GlassProfile, IconBitmap, SonariStrings};
+use shell_core::sonari::translate::megabytes;
+use shell_core::{GlassProfile, IconBitmap, Language, SonariStrings};
+use shell_ui::WebIcon;
 
+use super::soft_edges::SoftEdges;
 use super::dialog::wrap;
 use super::import::Browser;
+use super::menu_marks::{self, Weight};
+use super::news::{self, Art, Played};
 use super::prefs::Key;
 
 /// The panel, its foot and what it keeps from the window's edge, in DIPs.
@@ -31,8 +39,15 @@ const PICTURE: f32 = 56.0;
 const TITLE: f32 = 24.0;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
+/// What a scene of the news is called.
+const SCENE: f32 = 15.0;
+/// What a language's tile says under its name.
+const TINY: f32 = 11.0;
+/// What says more than there is room for gives way this far before it is cut.
+const LEAST: f32 = 10.0;
 const BUTTON_H: f32 = 32.0;
 const CARD_RADIUS: f32 = 12.0;
+const SCENE_RADIUS: f32 = 16.0;
 /// How far the keyboard's focus ring keeps from the panel's edge.
 const EDGE: f32 = 6.0;
 
@@ -46,23 +61,51 @@ pub(super) enum Step {
     Look,
     Import,
     Basics,
+    /// The languages pages are translated from, to bring to this computer.
+    Tongues,
     Done,
+    /// What is new in this version, for who knows Sonari already.
+    News,
+}
+
+/// The pages gone through, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Path(&'static [Step]);
+
+impl Path {
+    pub(super) const WHOLE: Self = Self(&Step::ALL);
+    pub(super) const TONGUES: Self = Self(&[Step::Tongues]);
+    pub(super) const NEWS: Self = Self(&[Step::News]);
+    pub(super) const NEWS_AND_TONGUES: Self = Self(&[Step::News, Step::Tongues]);
+
+    pub(super) fn first(self) -> Step {
+        self.0[0]
+    }
+
+    pub(super) fn has(self, step: Step) -> bool {
+        self.0.contains(&step)
+    }
+
+    /// Whether it is a page or two for who knows Sonari already.
+    pub(super) fn is_short(self) -> bool {
+        self != Self::WHOLE
+    }
+
+    pub(super) fn index(self, step: Step) -> usize {
+        self.0.iter().position(|&one| one == step).unwrap_or(0)
+    }
+
+    pub(super) fn next(self, step: Step) -> Option<Step> {
+        self.0.get(self.index(step) + 1).copied()
+    }
+
+    pub(super) fn back(self, step: Step) -> Option<Step> {
+        self.index(step).checked_sub(1).map(|n| self.0[n])
+    }
 }
 
 impl Step {
-    pub(super) const ALL: [Self; 5] = [Self::Language, Self::Look, Self::Import, Self::Basics, Self::Done];
-
-    pub(super) fn index(self) -> usize {
-        self as usize
-    }
-
-    pub(super) fn next(self) -> Option<Self> {
-        Self::ALL.get(self.index() + 1).copied()
-    }
-
-    pub(super) fn back(self) -> Option<Self> {
-        self.index().checked_sub(1).map(|n| Self::ALL[n])
-    }
+    pub(super) const ALL: [Self; 6] = [Self::Language, Self::Look, Self::Import, Self::Basics, Self::Tongues, Self::Done];
 
     fn title(self, t: &SonariStrings) -> &'static str {
         match self {
@@ -70,24 +113,30 @@ impl Step {
             Self::Look => t.welcome_look,
             Self::Import => t.welcome_import,
             Self::Basics => t.welcome_basics,
+            Self::Tongues => t.tr_welcome,
             Self::Done => t.welcome_done,
+            Self::News => t.news_title,
         }
     }
 
-    fn detail(self, t: &SonariStrings) -> &'static str {
-        match self {
+    fn detail(self, t: &SonariStrings) -> String {
+        let said = match self {
+            Self::News => return fill(t.news_version, &[&news::OF]),
             Self::Language => t.welcome_detail,
             Self::Look => t.welcome_look_detail,
             Self::Import => t.welcome_import_detail,
             Self::Basics => t.welcome_basics_detail,
+            Self::Tongues => t.tr_welcome_detail,
             Self::Done => t.welcome_done_detail,
-        }
+        };
+        said.to_string()
     }
 
-    /// The symbol over the title; the first page has Sonari's own icon there.
+    /// The symbol over the title; the first page and the news have Sonari's own icon there, and the
+    /// languages the sign of the translation.
     fn symbol(self) -> char {
         match self {
-            Self::Language => cup::GLOBE,
+            Self::Language | Self::Tongues | Self::News => cup::GLOBE,
             Self::Look => cup::CIRCLE_LEFTHALF_FILL,
             Self::Import => cup::ARROW_DOWN_CIRCLE,
             Self::Basics => cup::SLIDER_HORIZONTAL_3,
@@ -109,8 +158,12 @@ pub(super) enum Part {
     Switch(Key),
     DownloadFolder,
     DefaultBrowser,
+    /// A language, by its place among those of the page.
+    Tongue(usize),
     Back,
     Later,
+    /// All the changes, on the web.
+    Changes,
     Next,
 }
 
@@ -128,11 +181,11 @@ impl Part {
 
     /// Whether Return presses it: the choices and switches leave it to the way on.
     pub(super) fn is_button(self) -> bool {
-        self.group().is_none() && !matches!(self, Self::Switch(_))
+        self.group().is_none() && !matches!(self, Self::Switch(_) | Self::Tongue(_))
     }
 
     fn in_foot(self) -> bool {
-        matches!(self, Self::Back | Self::Later | Self::Next)
+        matches!(self, Self::Back | Self::Later | Self::Changes | Self::Next)
     }
 }
 
@@ -144,6 +197,52 @@ pub(super) enum Bringing {
     Waiting,
     Busy,
     Brought,
+}
+
+/// How a language is, from what is on this computer and what was chosen here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Getting {
+    Offered,
+    /// Chosen, to be brought with the others.
+    Wanted,
+    Waiting,
+    Coming(f32),
+    Failed,
+    Ready,
+}
+
+/// A language to translate from, and how much of it there is still to download.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Tongue {
+    pub code: &'static str,
+    pub name: String,
+    pub bytes: u64,
+    pub state: Getting,
+}
+
+impl Tongue {
+    /// What its tile says under its name.
+    fn said(&self, t: &SonariStrings) -> String {
+        let mb = |bytes: u64| fill(t.tr_megabytes, &[&megabytes(bytes)]);
+        match self.state {
+            Getting::Offered | Getting::Wanted => mb(self.bytes),
+            Getting::Waiting => t.tr_waiting.to_string(),
+            Getting::Coming(here) => fill(t.download_progress_open, &[&mb((self.bytes as f64 * f64::from(here)) as u64), &mb(self.bytes)]),
+            Getting::Failed => t.tr_did_not.to_string(),
+            Getting::Ready => t.tr_here.to_string(),
+        }
+    }
+}
+
+/// What the foot shows.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Foot {
+    step: Step,
+    parts: [Option<Part>; 3],
+    /// The words of the way on, whether it can be left for later, and how the downloads go.
+    on: String,
+    later: bool,
+    news: String,
 }
 
 /// Everything a page shows: drawn again only when any of it changes.
@@ -170,6 +269,16 @@ pub(super) struct Page {
     /// Where downloads go, as it is called, and whether each is asked about.
     pub download_folder: String,
     pub downloads_ask: bool,
+    /// The languages to translate from: first the `popular` ones, then the others by name.
+    pub tongues: Vec<Tongue>,
+    pub popular: usize,
+    /// How much the languages chosen here take to download, together.
+    pub picked: u64,
+    /// The pages it is one of.
+    pub path: Path,
+    /// Something was asked for there, and how that goes.
+    pub asked: bool,
+    pub news: String,
     /// How many of the browsers' icons are here.
     pub icons: usize,
     pub hover: Option<Part>,
@@ -177,6 +286,8 @@ pub(super) struct Page {
     pub focus: Option<Part>,
     pub scroll: f32,
     pub motion: Option<SwitchMotion<Key>>,
+    /// How long the pictures of the news have been on their way.
+    pub played: Played,
 }
 
 impl Page {
@@ -192,6 +303,35 @@ impl Page {
         }
     }
 
+    /// The pages after this one and before it.
+    pub(super) fn next(&self) -> Option<Step> {
+        self.path.next(self.step)
+    }
+
+    pub(super) fn back(&self) -> Option<Step> {
+        self.path.back(self.step)
+    }
+
+    /// Whether there is a button that leaves it all for later: once something is on its way there is
+    /// nothing left to.
+    fn has_later(&self) -> bool {
+        match self.step {
+            Step::News => false,
+            _ if self.path.is_short() => !self.asked,
+            _ => self.next().is_some(),
+        }
+    }
+
+    /// What the way on says.
+    fn way_on(&self, t: &SonariStrings) -> String {
+        match (self.picked, self.path.is_short(), self.next()) {
+            (1.., ..) if self.step == Step::Tongues => fill(t.tr_welcome_get, &[&megabytes(self.picked)]),
+            (_, true, None) if self.asked => t.find_done.to_string(),
+            (_, false, None) => t.welcome_start.to_string(),
+            _ => t.welcome_continue.to_string(),
+        }
+    }
+
     /// The folder downloads go to, as its button says it: a long name does not push the words away.
     fn folder(&self) -> String {
         const MOST: usize = 24;
@@ -201,15 +341,29 @@ impl Page {
         }
     }
 
+    /// Whether `other` has everything where this one has it: only what is over it, held or
+    /// scrolled to is another.
+    pub(super) fn laid_as(&self, other: &Self) -> bool {
+        let still = |page: &Self| Self { hover: None, pressed: None, focus: None, scroll: 0.0, motion: None, played: Played::default(), ..page.clone() };
+        still(self) == still(other)
+    }
+
     /// The page without what is only its foot's.
     pub(super) fn above(&self) -> Self {
         let own = |part: Option<Part>| part.filter(|part| !part.in_foot());
-        Self { hover: own(self.hover), pressed: own(self.pressed), focus: own(self.focus), ..self.clone() }
+        let page = Self { hover: own(self.hover), pressed: own(self.pressed), focus: own(self.focus), ..self.clone() };
+        Self { picked: 0, asked: false, news: String::new(), ..page }
     }
 
     /// What its foot shows.
-    pub(super) fn below(&self) -> (Step, [Option<Part>; 3]) {
-        (self.step, [self.hover, self.pressed, self.focus].map(|part| part.filter(|part| part.in_foot())))
+    pub(super) fn below(&self, t: &SonariStrings) -> Foot {
+        Foot {
+            step: self.step,
+            parts: [self.hover, self.pressed, self.focus].map(|part| part.filter(|part| part.in_foot())),
+            on: self.way_on(t),
+            later: self.has_later(),
+            news: self.news.clone(),
+        }
     }
 
     /// The parts of the page itself, in order.
@@ -235,14 +389,16 @@ impl Page {
                 parts.extend([Part::DownloadFolder, Part::Switch(Key::DownloadPlace), Part::DefaultBrowser]);
                 parts
             }
-            Step::Done => Vec::new(),
+            Step::Tongues => (0..self.tongues.len()).map(Part::Tongue).collect(),
+            Step::Done | Step::News => Vec::new(),
         }
     }
 
     fn foot_parts(&self) -> Vec<Part> {
         let mut parts = Vec::new();
-        parts.extend(self.step.back().map(|_| Part::Back));
-        parts.extend(self.step.next().map(|_| Part::Later));
+        parts.extend(self.back().map(|_| Part::Back));
+        parts.extend((self.step == Step::News).then_some(Part::Changes));
+        parts.extend(self.has_later().then_some(Part::Later));
         parts.push(Part::Next);
         parts
     }
@@ -258,15 +414,17 @@ impl Page {
         }
     }
 
-    /// Where Tab stops: a group once, at what is chosen in it, as a Mac's radio buttons.
+    /// Where Tab stops: a group once, at what is chosen in it, as a Mac's radio buttons, and the
+    /// languages once too, at the one it was on.
     fn stops(&self) -> Vec<Part> {
         let parts = self.parts();
+        let tongue = self.focus.filter(|part| matches!(part, Part::Tongue(_))).unwrap_or(Part::Tongue(0));
         let same = |a: Part, b: Part| std::mem::discriminant(&a) == std::mem::discriminant(&b);
         let mut stops: Vec<Part> = parts
             .iter()
             .copied()
             .filter(|&part| match part.group() {
-                None => true,
+                None => !matches!(part, Part::Tongue(_)) || part == tongue,
                 Some(of) => self.chosen(part) || (part == of(0) && !parts.iter().any(|&p| same(p, part) && self.chosen(p))),
             })
             .collect();
@@ -336,6 +494,16 @@ struct Row {
     control: RectF,
 }
 
+/// Something new: its picture, and what is said of it.
+#[derive(Clone, Debug, PartialEq)]
+struct Scene {
+    art: Art,
+    rect: RectF,
+    stage: RectF,
+    head: Words,
+    text: Words,
+}
+
 /// Where a page's parts are, in the panel's pixels and not scrolled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Geom {
@@ -355,15 +523,27 @@ pub(super) struct Geom {
     /// Pictures of a choice with its name under them, and names in a box.
     tiles: Vec<(Part, RectF, Words)>,
     note: Words,
+    scenes: Vec<Scene>,
     back: Option<RectF>,
     later: Option<RectF>,
+    changes: Option<RectF>,
     next: RectF,
     dots: RectF,
+    /// Where it is told how the downloads go.
+    news: RectF,
 }
 
 impl Geom {
     pub(super) fn most_scroll(&self) -> f32 {
         (self.content - self.view.height).max(0.0)
+    }
+
+    /// The same with all that scrolls in view, for it to be drawn once and only moved from there.
+    pub(super) fn unrolled(&self) -> Self {
+        let mut all = self.clone();
+        all.view.height = self.content;
+        all.foot = all.view.bottom();
+        all
     }
 
     /// Moves what scrolls down by `by`.
@@ -372,6 +552,7 @@ impl Geom {
         let rects = rects.chain(self.heads.iter_mut().map(|words| &mut words.rect));
         let rects = rects.chain(self.rows.iter_mut().flat_map(|row| [&mut row.rect, &mut row.label.rect, &mut row.control]));
         let rects = rects.chain(self.tiles.iter_mut().flat_map(|(_, tile, name)| [tile, &mut name.rect]));
+        let rects = rects.chain(self.scenes.iter_mut().flat_map(|scene| [&mut scene.rect, &mut scene.stage, &mut scene.head.rect, &mut scene.text.rect]));
         for rect in rects.chain([&mut self.note.rect]) {
             rect.y += by;
         }
@@ -379,7 +560,7 @@ impl Geom {
 
     /// The part of `page` under `(x, y)` of the panel.
     pub(super) fn part_at(&self, page: &Page, x: f32, y: f32) -> Option<Part> {
-        let foot = [(self.back, Part::Back), (self.later, Part::Later), (Some(self.next), Part::Next)];
+        let foot = [(self.back, Part::Back), (self.later, Part::Later), (self.changes, Part::Changes), (Some(self.next), Part::Next)];
         if let Some((_, part)) = foot.into_iter().find(|(rect, _)| rect.is_some_and(|r| r.contains(x, y))) {
             return Some(part);
         }
@@ -393,7 +574,7 @@ impl Geom {
     /// Where `part` takes the pointer.
     pub(super) fn target(&self, part: Part) -> Option<RectF> {
         let tile = self.tiles.iter().find(|(p, ..)| *p == part).map(|(_, rect, name)| match part {
-            Part::Engine(_) => *rect,
+            Part::Engine(_) | Part::Tongue(_) => *rect,
             _ => RectF::new(rect.x, rect.y, rect.width, name.rect.bottom() - rect.y),
         });
         tile.or_else(|| {
@@ -406,9 +587,26 @@ impl Geom {
         .or(match part {
             Part::Back => self.back,
             Part::Later => self.later,
+            Part::Changes => self.changes,
             Part::Next => Some(self.next),
             _ => None,
         })
+    }
+
+    /// The language an arrow goes to from language `n`: the one beside it, or the nearest in the row
+    /// over it or under it.
+    pub(super) fn beside(&self, n: usize, (right, down): (i32, i32)) -> Option<Part> {
+        let all: Vec<RectF> = self.tiles.iter().filter(|(part, ..)| matches!(part, Part::Tongue(_))).map(|(_, rect, _)| *rect).collect();
+        let from = all.get(n)?;
+        if down == 0 {
+            return n.checked_add_signed(right as isize).filter(|to| *to < all.len()).map(Part::Tongue);
+        }
+        let away = |rect: &RectF| (rect.y - from.y) * down as f32;
+        let row = all.iter().map(away).filter(|by| *by > 0.0).min_by(f32::total_cmp)?;
+        let mut there = all.iter().enumerate().filter(|(_, rect)| away(rect) == row);
+        let first = there.next()?;
+        let aside = |rect: &RectF| (rect.x - from.x).abs();
+        Some(Part::Tongue(there.fold(first, |best, one| if aside(one.1) < aside(best.1) { one } else { best }).0))
     }
 
     /// The scroll nearest `scroll` that shows `part` whole.
@@ -503,7 +701,7 @@ pub(super) fn geometry(text: &mut TextEngine, page: &Page, t: &SonariStrings, wi
     }
     geom.title = pen.words(page.step.title(t), FontFace::Semibold, title_size(low), (side, y, across), 2);
     y = geom.title.rect.bottom() + pen.px(4.0);
-    geom.detail = pen.words(page.step.detail(t), FontFace::Regular, TEXT, (side, y, across), 3);
+    geom.detail = pen.words(&page.step.detail(t), FontFace::Regular, TEXT, (side, y, across), 3);
     y = geom.detail.rect.bottom() + pen.px(if low { 8.0 } else { 14.0 });
     geom.view = RectF::new(0.0, y, width, (foot - y).max(1.0));
 
@@ -624,13 +822,93 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
             ];
             pen.card(geom, y, (x, w), &rows)
         }
+        Step::Tongues => {
+            let (x, w) = column(pen.px(TONGUES_W));
+            let (gap, tile_h) = (pen.px(8.0), pen.px(46.0));
+            let across = ((w + gap) / (pen.px(188.0) + gap)).floor().clamp(1.0, 3.0);
+            let tile_w = ((w - gap * (across - 1.0)) / across).floor();
+            let (popular, rest) = page.tongues.split_at(page.popular.min(page.tongues.len()));
+            for (head, first, some) in [(t.tr_popular, 0, popular), (t.tr_more, popular.len(), rest)] {
+                if some.is_empty() {
+                    continue;
+                }
+                let said = pen.words(head, FontFace::Semibold, SMALL, (x, y, w), 1);
+                y = said.rect.bottom() + pen.px(8.0);
+                geom.heads.push(said);
+                for (n, tongue) in some.iter().enumerate() {
+                    let (row, at) = (n / across as usize, n % across as usize);
+                    let tile = RectF::new(x + (tile_w + gap) * at as f32, y + (tile_h + gap) * row as f32, tile_w, tile_h);
+                    let room = tile_w - pen.px(TONGUE_PAD + TONGUE_END);
+                    let size = tongue_size(pen.text, &tongue.name, room, pen.s);
+                    let mut name = pen.words(&tongue.name, FontFace::Regular, size, (tile.x + pen.px(TONGUE_PAD), tile.y + pen.px(6.0), room), 1);
+                    // The line is as tall whatever the size, for what is under it to stay in its row.
+                    name.line_h = (pen.px(TEXT) * 1.38).round();
+                    name.rect.height = name.line_h;
+                    geom.tiles.push((Part::Tongue(first + n), tile, name));
+                }
+                y += (tile_h + gap) * some.len().div_ceil(across as usize) as f32 + pen.px(8.0);
+            }
+            y
+        }
         Step::Done => {
             let tip = |label| RowPlan { part: None, label, lead: 50.0, height: 62.0, control: (0.0, 0.0) };
             let tips = [t.welcome_tip_search, t.welcome_tip_favorites, t.welcome_tip_settings].map(tip);
             let place = column(pen.px(470.0));
             pen.card(geom, y, place, &tips)
         }
+        Step::News => {
+            let (x, w) = column(pen.px(TONGUES_W));
+            let gap = pen.px(12.0);
+            y = scenes(pen, geom, (x, y, w), gap, t) + pen.px(8.0);
+            let said = pen.words(t.news_more, FontFace::Semibold, SMALL, (x, y, w), 1);
+            y = said.rect.bottom() + pen.px(8.0);
+            geom.heads.push(said);
+            let line = |(_, label)| RowPlan { part: None, label, lead: 34.0, height: 42.0, control: (0.0, 0.0) };
+            pen.card(geom, y, (x, w), &news::rest(t).map(line)) + pen.px(6.0)
+        }
     }
+}
+
+/// Places the scenes in the column `(x, y, w)`, each with its words under its picture: the first
+/// across all of it and the others two by two, or one under the other where there is no room.
+/// Returns where they end.
+fn scenes(pen: &mut Pen<'_>, geom: &mut Geom, (x, mut y, w): (f32, f32, f32), gap: f32, t: &SonariStrings) -> f32 {
+    let pad = pen.px(16.0);
+    let two = w >= pen.px(520.0);
+    let (first, others) = Art::ALL.split_at(1);
+    for row in first.chunks(1).chain(others.chunks(if two { 2 } else { 1 })) {
+        let each = if row.len() > 1 { ((w - gap) / 2.0).floor() } else { w };
+        let from = geom.scenes.len();
+        let mut low = y;
+        for (n, &art) in row.iter().enumerate() {
+            let x = x + (each + gap) * n as f32;
+            let (wide, tall) = art.size();
+            let stage = RectF::new(x, y, each, (each * tall / wide).round());
+            let (head, text) = art.words(t);
+            let head = pen.words(head, FontFace::Semibold, SCENE, (x + pad, stage.bottom() + pen.px(12.0), each - pad * 2.0), 2);
+            let text = pen.words(text, FontFace::Regular, SMALL, (x + pad, head.rect.bottom() + pen.px(3.0), each - pad * 2.0), 6);
+            low = low.max(text.rect.bottom() + pen.px(14.0));
+            geom.scenes.push(Scene { art, rect: RectF::new(x, y, each, 0.0), stage, head, text });
+        }
+        // Beside one another they are as tall.
+        geom.scenes[from..].iter_mut().for_each(|scene| scene.rect.height = low - y);
+        y = low + gap;
+    }
+    y
+}
+
+/// What a language's tile keeps before its words, for its plate, and for its mark after them.
+const TONGUE_PAD: f32 = 39.0;
+/// How far in the plate with a language's letters is, how wide and how tall.
+const PLATE: (f32, f32, f32) = (8.0, 24.0, 18.0);
+const TONGUE_END: f32 = 28.0;
+/// What the languages take of the panel's width.
+const TONGUES_W: f32 = 624.0;
+
+/// The largest size, in DIPs, at which `name` is whole in `room` pixels: some are three languages'.
+fn tongue_size(text: &mut TextEngine, name: &str, room: f32, s: f32) -> f32 {
+    let mut fits = |size: &f32| text.measure_width(name, FontFace::Regular, (size * s).round()) <= room;
+    [TEXT, SMALL, TINY, LEAST].into_iter().find(|size| fits(size)).unwrap_or(LEAST)
 }
 
 /// What stands where a row's Import button is, once it was pressed.
@@ -647,19 +925,31 @@ fn footer(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings) {
     let side = pen.px(22.0);
     let (_, h) = pen.button("", BUTTON_H);
     let y = (geom.foot + (geom.height - geom.foot - h) * 0.5 - pen.px(2.0)).round();
-    let next_w = pen.button(page.step.next().map_or(t.welcome_start, |_| t.welcome_continue), BUTTON_H).0.max(pen.px(100.0));
+    let next_w = pen.button(&page.way_on(t), BUTTON_H).0.max(pen.px(100.0));
     geom.next = RectF::new(geom.width - side - next_w, y, next_w, h);
     let mut right = geom.next.x;
-    if page.step.next().is_some() {
+    if page.has_later() {
         let w = pen.button(t.welcome_skip, BUTTON_H).0;
         geom.later = Some(RectF::new(right - pen.px(8.0) - w, y, w, h));
         right -= pen.px(8.0) + w;
     }
     let mut left = side;
-    if page.step.back().is_some() {
+    if page.back().is_some() {
         let w = pen.button(t.ctx_back, BUTTON_H).0;
         geom.back = Some(RectF::new(left, y, w, h));
-        left += w;
+        left += w + pen.px(12.0);
+    }
+    if page.step == Step::News {
+        let w = pen.button(t.news_all, BUTTON_H).0;
+        geom.changes = Some(RectF::new(left, y, w, h));
+        return;
+    }
+    if page.path.is_short() {
+        // There is nowhere to be in: what is told of the downloads has the place of the dots, and
+        // begins where the languages do.
+        let left = left.max(((geom.width - pen.px(TONGUES_W)) / 2.0).round());
+        geom.news = RectF::new(left, y, (right - pen.px(16.0) - left).max(0.0), h);
+        return;
     }
     // In the panel's middle where they fit there, else in what is left between the buttons.
     let w = pen.px(DOT * 2.0 + DOT_STEP * (Step::ALL.len() - 1) as f32);
@@ -680,9 +970,12 @@ pub(super) struct Look<'a> {
     pub palette: ThemeTokens,
     pub glass: GlassProfile,
     pub s: f32,
+    pub lang: Language,
     /// Sonari's own icon, and the other browsers', when they are here.
     pub app: Option<&'a IconBitmap>,
     pub icons: Vec<Option<&'a IconBitmap>>,
+    /// The pictures of the news, while they are told.
+    pub plates: Option<&'a news::Plates>,
 }
 
 /// Draws the panel itself at `rect`: its shadow, its colour over the glass and its rim.
@@ -692,6 +985,30 @@ pub(super) fn draw_body(canvas: &mut Canvas<'_>, rect: RectF, palette: &ThemeTok
     canvas.clear_rounded_rect(rect, radius);
     canvas.fill_rounded_rect(rect, radius, super::glass::popover_fill(palette.dark));
     super::glass::panel_edge(canvas, rect, radius, palette.dark, s);
+}
+
+/// Draws a page `scroll` pixels down on a canvas as large as the panel without its foot. `all` is it
+/// drawn [unrolled](Geom::unrolled), as wide as the canvas.
+pub(super) fn draw_rolled(canvas: &mut Canvas<'_>, all: &[u32], geom: &Geom, scroll: f32, palette: &ThemeTokens, s: f32) {
+    let edges = SoftEdges::keep(canvas, geom.view, (scroll, geom.most_scroll() - scroll), s);
+    let (width, view) = (canvas.width, ClipRect::from_rect_f(geom.view).intersect(canvas.clip));
+    let down = scroll.round().max(0.0) as usize;
+    for (y, row) in canvas.pixels.chunks_exact_mut(width).enumerate().take(view.y1.max(0) as usize) {
+        let from = (if y < view.y0 as usize { y } else { y + down }) * width;
+        if let Some(there) = all.get(from..from + width) {
+            row.copy_from_slice(there);
+        }
+    }
+    edges.soften(canvas);
+    draw_scrollbar(canvas, geom, scroll, palette, s);
+}
+
+fn draw_scrollbar(canvas: &mut Canvas<'_>, geom: &Geom, scroll: f32, palette: &ThemeTokens, s: f32) {
+    if geom.most_scroll() > 0.0 {
+        let edge = EDGE * s;
+        let view = RectF::new(geom.view.x, geom.view.y, geom.view.width - edge, geom.view.height);
+        draw_overlay_scrollbar(canvas, view, scroll, geom.most_scroll(), 1.0, false, palette, s);
+    }
 }
 
 /// Draws `page` on a canvas as large as the panel without its foot.
@@ -707,8 +1024,9 @@ pub(super) fn draw_page(
     let (palette, s) = (&look.palette, look.s);
     let low = geom.picture.is_none();
     if let Some(rect) = geom.picture {
-        match look.app.filter(|_| page.step == Step::Language) {
+        match look.app.filter(|_| matches!(page.step, Step::Language | Step::News)) {
             Some(icon) => canvas.blit_bitmap(icon, rect, 1.0),
+            None if page.step == Step::Tongues => draw_sign(canvas, rect, palette.blue, s),
             None => draw_symbol(canvas, glyphs, page.step, rect, palette, s),
         }
     }
@@ -720,6 +1038,7 @@ pub(super) fn draw_page(
     put(canvas, text, &geom.title, FontFace::Semibold, title_size(low), palette.primary);
     put(canvas, text, &geom.detail, FontFace::Regular, TEXT, palette.secondary);
 
+    let edges = SoftEdges::keep(canvas, geom.view, (page.scroll, geom.most_scroll() - page.scroll), s);
     let mut inside = canvas.with_clip(ClipRect::from_rect_f(geom.view));
     let canvas = &mut inside;
     let up = |r: RectF| RectF::new(r.x, r.y - page.scroll, r.width, r.height);
@@ -727,6 +1046,9 @@ pub(super) fn draw_page(
         for (n, line) in head.lines.iter().enumerate() {
             text.draw_text_in_rect(canvas, line, up(head.line(n)), FontFace::Semibold, (SMALL * s).round(), palette.primary);
         }
+    }
+    for n in 0..geom.scenes.len() {
+        draw_scene(canvas, text, (page, n), geom, page.scroll, look);
     }
     let accent = palette.blue;
     let ring = |canvas: &mut Canvas<'_>, part: Part, rect: RectF, radius: f32| {
@@ -737,6 +1059,14 @@ pub(super) fn draw_page(
     for (part, tile, name) in &geom.tiles {
         let (tile, chosen) = (up(*tile), page.chosen(*part));
         let radius = (9.0 * s).round();
+        if let Part::Tongue(n) = *part {
+            // Those scrolled away cost nothing.
+            if tile.bottom() > geom.view.y && tile.y < geom.view.bottom() {
+                draw_tongue(canvas, text, glyphs, (page, n), (tile, up(name.rect)), name, t, look);
+                ring(canvas, *part, tile, radius);
+            }
+            continue;
+        }
         if chosen {
             let (out, gap) = ((4.0 * s).round(), (2.0 * s).round());
             canvas.fill_rounded_rect(inflate(tile, out), radius + out, accent);
@@ -854,16 +1184,75 @@ pub(super) fn draw_page(
                 canvas.fill_rounded_rect(tile, (9.0 * s).round(), with_alpha(accent, if palette.dark { 0.24 } else { 0.14 }));
                 draw_glyph(canvas, glyphs, symbol, 18.0, tile, accent, s);
             }
+            None if page.step == Step::News => {
+                if let Some((sign, _)) = news::rest(t).get(n) {
+                    sign.draw(canvas, glyphs, (rect.x + 24.0 * s, rect.center_y()), accent, s);
+                }
+            }
             _ => {}
         }
     }
     for (n, line) in geom.note.lines.iter().enumerate() {
         text.draw_text_in_rect(canvas, line, up(geom.note.line(n)), FontFace::Regular, (SMALL * s).round(), palette.secondary);
     }
-    if geom.most_scroll() > 0.0 {
-        let edge = EDGE * s;
-        let view = RectF::new(geom.view.x, geom.view.y, geom.view.width - edge, geom.view.height);
-        draw_overlay_scrollbar(canvas, view, page.scroll, geom.most_scroll(), 1.0, false, palette, s);
+    edges.soften(canvas);
+    draw_scrollbar(canvas, geom, page.scroll, palette, s);
+}
+
+/// The scenes that are seen well enough to begin, in the order of [`Art::ALL`].
+pub(super) fn begun(geom: &Geom, scroll: f32) -> impl Iterator<Item = usize> + '_ {
+    let (from, to) = (geom.view.y + scroll, geom.view.bottom() + scroll);
+    let seen = move |stage: RectF| stage.y + stage.height * 0.55 < to && stage.bottom() - stage.height * 0.55 > from;
+    geom.scenes.iter().filter(move |scene| seen(scene.stage)).filter_map(|scene| Art::ALL.iter().position(|&art| art == scene.art))
+}
+
+/// Draws the scenes that moved since `before` again on `all`, the page [unrolled](Geom::unrolled).
+pub(super) fn draw_moved(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    page: &Page,
+    before: &Played,
+    geom: &Geom,
+    look: &Look<'_>,
+) {
+    for (n, scene) in geom.scenes.iter().enumerate() {
+        let at = Art::ALL.iter().position(|&art| art == scene.art).unwrap_or(0);
+        if page.played[at] != before[at] {
+            canvas.clear_rect(scene.rect);
+            draw_scene(canvas, text, (page, n), geom, 0.0, look);
+        }
+    }
+}
+
+/// Draws scene `n`, `scroll` pixels up.
+fn draw_scene(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    (page, n): (&Page, usize),
+    geom: &Geom,
+    scroll: f32,
+    look: &Look<'_>,
+) {
+    let (palette, s, scene) = (&look.palette, look.s, &geom.scenes[n]);
+    let up = |r: RectF| RectF::new(r.x, r.y - scroll, r.width, r.height);
+    let (rect, radius) = (up(scene.rect), (SCENE_RADIUS * s).round());
+    if !canvas.is_visible(rect) {
+        return;
+    }
+    canvas.fill_rounded_rect(rect, radius, palette.card);
+    let at = Art::ALL.iter().position(|&art| art == scene.art).unwrap_or(0);
+    {
+        // The picture goes to the edges, and the corners are cut from it.
+        let mut whole = canvas.with_clip(ClipRect::from_rect_f(rect));
+        let mut pens = news::Pens { text: &mut *text, palette, glass: look.glass, lang: look.lang, plates: look.plates };
+        news::draw(&mut whole, &mut pens, scene.art, up(scene.stage), page.played[at]);
+        whole.round_corners(rect, radius, 0);
+    }
+    canvas.stroke_rounded_rect_specular(rect, radius, palette.card_rim, palette.card_rim_low);
+    for (words, face, size, ink) in [(&scene.head, FontFace::Semibold, SCENE, palette.primary), (&scene.text, FontFace::Regular, SMALL, palette.secondary)] {
+        for (n, line) in words.lines.iter().enumerate() {
+            text.draw_text_in_rect(canvas, line, up(words.line(n)), face, (size * s).round(), ink);
+        }
     }
 }
 
@@ -880,21 +1269,25 @@ fn pressable(page: &Page, part: Part) -> ButtonLook {
 pub(super) fn draw_foot(canvas: &mut Canvas<'_>, text: &mut TextEngine, page: &Page, geom: &Geom, t: &SonariStrings, look: &Look<'_>) {
     let (palette, s) = (&look.palette, look.s);
     let up = |r: RectF| RectF::new(r.x, r.y - geom.foot, r.width, r.height);
-    let next = page.step.next().map_or(t.welcome_start, |_| t.welcome_continue);
+    let next = page.way_on(t);
     for (rect, part, caption, variant) in [
         (geom.back, Part::Back, t.ctx_back, ButtonVariant::Secondary),
         (geom.later, Part::Later, t.welcome_skip, ButtonVariant::Secondary),
-        (Some(geom.next), Part::Next, next, ButtonVariant::Primary),
+        (geom.changes, Part::Changes, t.news_all, ButtonVariant::Secondary),
+        (Some(geom.next), Part::Next, next.as_str(), ButtonVariant::Primary),
     ] {
         if let Some(rect) = rect {
             draw_button(canvas, text, up(rect), caption, variant, pressable(page, part), look.glass, palette, s);
         }
     }
+    if geom.news.width > 0.0 && !page.news.is_empty() {
+        text.draw_text_in_rect(canvas, &page.news, up(geom.news), FontFace::Regular, (SMALL * s).round(), palette.secondary);
+    }
     if geom.dots.width > 0.0 {
         let dots = up(geom.dots);
         for step in Step::ALL {
             let ink = with_alpha(palette.primary, if step == page.step { 0.75 } else { 0.22 });
-            canvas.fill_circle(dots.x + (DOT + DOT_STEP * step.index() as f32) * s, dots.center_y(), DOT * s, ink);
+            canvas.fill_circle(dots.x + (DOT + DOT_STEP * page.path.index(step) as f32) * s, dots.center_y(), DOT * s, ink);
         }
     }
 }
@@ -918,6 +1311,90 @@ fn draw_symbol(canvas: &mut Canvas<'_>, glyphs: &mut SymbolAtlas, step: Step, re
         return;
     }
     draw_glyph(canvas, glyphs, step.symbol(), 48.0, rect, palette.blue, s);
+}
+
+/// The sign of the translation over the page of the languages.
+fn draw_sign(canvas: &mut Canvas<'_>, rect: RectF, ink: u32, s: f32) {
+    // Kept as it was drawn last: as large as this it takes milliseconds, and the pointer over a
+    // language has the page drawn again.
+    thread_local!(static DRAWN: RefCell<(f32, Vec<u8>)> = const { RefCell::new((0.0, Vec::new())) });
+    let s = s * PICTURE * 1.25 / menu_marks::ROOM;
+    let side = menu_marks::room(s);
+    let corner = |middle: f32| (middle - side as f32 * 0.5).round() as i32;
+    DRAWN.with_borrow_mut(|(at, mask)| {
+        if *at != s {
+            (*at, *mask) = (s, menu_marks::mask(WebIcon::Translate, Weight::Menu, s));
+        }
+        canvas.blit_alpha_mask(mask, side, side, corner(rect.center_x()), corner(rect.center_y()), ink);
+    });
+}
+
+/// Language `n` of the page: its name, how it is under that, and a mark at the end for whether it is
+/// chosen, how much of it came, or that it is here.
+#[allow(clippy::too_many_arguments)]
+fn draw_tongue(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    glyphs: &mut SymbolAtlas,
+    (page, n): (&Page, usize),
+    (tile, name): (RectF, RectF),
+    words: &Words,
+    t: &SonariStrings,
+    look: &Look<'_>,
+) {
+    let Some(tongue) = page.tongues.get(n) else { return };
+    let (palette, s, part) = (&look.palette, look.s, Part::Tongue(n));
+    let (accent, radius) = (palette.blue, (9.0 * s).round());
+    let ready = tongue.state == Getting::Ready;
+    let over = page.hover == Some(part) && !ready;
+    let fill_of = match (over && page.pressed == Some(part), over) {
+        (true, _) => palette.control_pressed,
+        (_, true) => palette.control_hover,
+        _ => palette.control,
+    };
+    canvas.fill_rounded_rect(tile, radius, fill_of);
+    if tongue.state == Getting::Wanted {
+        canvas.fill_rounded_rect(tile, radius, with_alpha(accent, if palette.dark { 0.24 } else { 0.14 }));
+    }
+    canvas.stroke_rounded_rect_specular(tile, radius, palette.card_rim, palette.card_rim_low);
+    let plate = RectF::new((tile.x + PLATE.0 * s).round(), (tile.center_y() - PLATE.2 * s * 0.5).round(), (PLATE.1 * s).round(), (PLATE.2 * s).round());
+    let lit = matches!(tongue.state, Getting::Wanted | Getting::Ready);
+    canvas.fill_rounded_rect(plate, 5.0 * s, if lit { accent } else { with_alpha(palette.primary, if palette.dark { 0.16 } else { 0.10 }) });
+    let letters: String = tongue.code.chars().take(2).flat_map(char::to_uppercase).collect();
+    let ink = if lit { 0xFF_FFFFFF } else { with_alpha(palette.primary, 0.75) };
+    text.draw_text_centered(canvas, &letters, plate, FontFace::Semibold, (10.0 * s).round(), ink);
+    let size = tongue_size(text, &tongue.name, name.width, s);
+    for line in &words.lines {
+        text.draw_text_in_rect(canvas, line, name, FontFace::Regular, (size * s).round(), palette.primary);
+    }
+    let under = RectF::new(name.x, name.bottom() - s.round(), name.width, tile.bottom() - (5.0 * s).round() - name.bottom());
+    let ink = if tongue.state == Getting::Failed { palette.destructive } else { palette.secondary };
+    let said = tongue.said(t);
+    let size = tongue_size(text, &said, under.width, s).min(TINY);
+    text.draw_text_in_rect(canvas, &said, under, FontFace::Regular, (size * s).round(), ink);
+
+    let (cx, cy, r) = ((tile.right() - 17.0 * s).round(), tile.center_y(), 8.5 * s);
+    let ring = |canvas: &mut Canvas<'_>, to: f32, ink: u32| super::marks::ring(canvas, cx, cy, r - 0.75 * s, 1.5 * s, 0.0, to, ink);
+    let glyph = |canvas: &mut Canvas<'_>, glyphs: &mut SymbolAtlas, symbol: char, size: f32, ink: u32| {
+        canvas.blit_centered_mask(glyphs.mask(symbol, (size * s).round() as u32), cx, cy, ink);
+    };
+    match tongue.state {
+        Getting::Offered => ring(canvas, 1.0, with_alpha(palette.primary, if over { 0.5 } else { 0.28 })),
+        Getting::Wanted => {
+            canvas.fill_circle(cx, cy, r, accent);
+            glyph(canvas, glyphs, cup::CHECKMARK, 11.0, 0xFF_FFFFFF);
+        }
+        Getting::Waiting | Getting::Coming(_) => {
+            let here = if let Getting::Coming(here) = tongue.state { here.clamp(0.04, 1.0) } else { 0.0 };
+            ring(canvas, 1.0, with_alpha(palette.primary, 0.18));
+            ring(canvas, here, accent);
+            // A press stops it.
+            let half = (2.75 * s).round();
+            canvas.fill_rounded_rect(RectF::new(cx - half, cy - half, half * 2.0, half * 2.0), 1.5 * s, accent);
+        }
+        Getting::Failed => glyph(canvas, glyphs, cup::ARROW_CLOCKWISE, 15.0, palette.destructive),
+        Getting::Ready => glyph(canvas, glyphs, cup::CHECKMARK, 14.0, accent),
+    }
 }
 
 /// A small Sonari window in the theme `n`: the automatic one is half of each.
@@ -1025,7 +1502,16 @@ mod tests {
     use shell_core::Language;
     use shell_core::i18n::sonari_strings_in;
     use shell_core::sonari::settings::SonariSettings;
+    use shell_core::sonari::translate;
     use shell_ports::FontSourcePort;
+
+    /// Every language there is, in each of the ways one can be.
+    fn tongues(t: &SonariStrings) -> Vec<Tongue> {
+        let ways = [Getting::Ready, Getting::Coming(0.62), Getting::Waiting, Getting::Wanted, Getting::Offered, Getting::Failed, Getting::Offered, Getting::Offered];
+        let all = translate::by_name(t.tongues, &translate::sources("pt"));
+        let tongue = |(n, code): (usize, &&'static str)| Tongue { code, name: translate::name_alone(t.tongues, code), bytes: 104_800_000, state: ways[n % ways.len()] };
+        all.iter().enumerate().map(tongue).collect()
+    }
 
     fn page(step: Step, t: &SonariStrings) -> Page {
         let own = [Bringing::Offered, Bringing::Brought, Bringing::Busy, Bringing::Waiting, Bringing::Offered, Bringing::Offered];
@@ -1053,12 +1539,19 @@ mod tests {
             windows_buttons: false,
             download_folder: t.downloads_folder.to_string(),
             downloads_ask: false,
+            tongues: tongues(t),
+            popular: 11,
+            picked: if step == Step::Tongues { 84_000_000 } else { 0 },
+            path: Path::WHOLE,
+            asked: false,
+            news: String::new(),
             icons: 0,
             hover: None,
             pressed: None,
             focus: None,
             scroll: 0.0,
             motion: None,
+            played: [news::STILL; Art::ALL.len()],
         }
     }
 
@@ -1068,13 +1561,14 @@ mod tests {
 
     #[test]
     fn the_steps_go_on_to_the_end_and_back_to_the_first() {
-        let mut on = vec![Step::default()];
-        while let Some(next) = on.last().and_then(|step| step.next()) {
+        let path = Path::WHOLE;
+        let mut on = vec![path.first()];
+        while let Some(next) = on.last().and_then(|&step| path.next(step)) {
             on.push(next);
         }
         assert_eq!(on, Step::ALL);
         let mut back = vec![Step::Done];
-        while let Some(before) = back.last().and_then(|step| step.back()) {
+        while let Some(before) = back.last().and_then(|&step| path.back(step)) {
             back.push(before);
         }
         back.reverse();
@@ -1145,9 +1639,12 @@ mod tests {
         let t = sonari_strings_in(Language::EnUs);
         let still = page(Step::Look, t);
         let foot = Page { hover: Some(Part::Next), ..still.clone() };
-        assert!(foot.above() == still.above() && foot.below() != still.below());
+        assert!(foot.above() == still.above() && foot.below(t) != still.below(t));
         let theme = Page { hover: Some(Part::Theme(1)), ..still.clone() };
-        assert!(theme.above() != still.above() && theme.below() == still.below());
+        assert!(theme.above() != still.above() && theme.below(t) == still.below(t));
+        // What is told of the downloads is the foot's alone.
+        let told = Page { news: "1".into(), picked: 9, asked: true, ..still.clone() };
+        assert!(told.above() == still.above() && told.below(t) != still.below(t));
     }
 
     /// In every language, at 100 % and 200 %: all of it is said whole, in its place, and takes the
@@ -1166,6 +1663,12 @@ mod tests {
                     assert_eq!((panel.width, panel.height), (WIDTH * s, HEIGHT * s));
                     let geom = geometry(&mut text, &page, t, panel.width, panel.height, s);
                     let what = format!("{lang:?} {step:?} {s}");
+                    // The languages are many: they scroll, with the commonest seen at once.
+                    if step == Step::Tongues {
+                        let (_, last, _) = &geom.tiles[page.popular - 1];
+                        assert!(last.bottom() < geom.view.bottom(), "{what}: {last:?} {:?}", geom.view);
+                        continue;
+                    }
                     assert_eq!(geom.most_scroll(), 0.0, "{what}: it fits without scrolling");
                     assert!(geom.detail.lines.len() <= 2, "{what}");
                     assert!(geom.dots.width > 0.0, "{what}: the dots have room");
@@ -1182,7 +1685,7 @@ mod tests {
                     }
                     let (w, h) = (panel.width as usize, panel.height as usize);
                     let mut px = vec![0u32; w * h];
-                    let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, app: None, icons: Vec::new() };
+                    let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::PtBr, app: None, icons: Vec::new(), plates: None };
                     text.watch_cut();
                     let mut glyphs = SymbolAtlas::default();
                     draw_page(&mut Canvas::new(&mut px, w, h), &mut text, &mut glyphs, &page, &geom, t, &look);
@@ -1197,17 +1700,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_page_drawn_once_and_moved_is_the_page_drawn_there() {
+        let (mut text, mut glyphs, t) = (texts(), SymbolAtlas::default(), sonari_strings_in(Language::EnUs));
+        for s in [1.0f32, 1.5] {
+            let still = page(Step::Tongues, t);
+            let geom = geometry(&mut text, &still, t, WIDTH * s, HEIGHT * s, s);
+            let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::PtBr, app: None, icons: Vec::new(), plates: None };
+            let (w, h, all) = (geom.width as usize, geom.foot as usize, geom.unrolled());
+            let mut rolled = vec![0u32; w * all.foot as usize];
+            draw_page(&mut Canvas::new(&mut rolled, w, all.foot as usize), &mut text, &mut glyphs, &still, &all, t, &look);
+            assert!(geom.most_scroll() > 200.0);
+            for scroll in [0.0, 9.0, 120.0, geom.most_scroll().floor()] {
+                let (mut moved, mut there) = (vec![0u32; w * h], vec![0u32; w * h]);
+                draw_rolled(&mut Canvas::new(&mut moved, w, h), &rolled, &geom, scroll, &look.palette, s);
+                draw_page(&mut Canvas::new(&mut there, w, h), &mut text, &mut glyphs, &Page { scroll, ..still.clone() }, &geom, t, &look);
+                let far = |a: u32, b: u32| (0..4).any(|n| (a >> (n * 8) & 0xFF).abs_diff(b >> (n * 8) & 0xFF) > 3);
+                let other = moved.iter().zip(&there).position(|(&a, &b)| far(a, b));
+                assert_eq!(other.map(|n| (n % w, n / w)), None, "{s} {scroll}");
+            }
+        }
+    }
+
+    /// The page of the languages, alone and among the others: every language is said whole, in
+    /// whatever way it is, and is reached with the pointer and with the arrows.
+    #[test]
+    fn every_language_is_said_whole_and_can_be_reached() {
+        let mut text = texts();
+        for lang in Language::ALL {
+            let t = sonari_strings_in(lang);
+            for (alone, s) in [(false, 1.0f32), (true, 1.0), (true, 1.5), (false, 2.0)] {
+                let news = fill(t.download_progress_open, &[&fill(t.tr_megabytes, &[&"1045"]), &fill(t.tr_megabytes, &[&"1048"])]);
+                let mut page = Page { path: if alone { Path::TONGUES } else { Path::WHOLE }, asked: alone && s == 1.5, news: if alone { news } else { String::new() }, ..page(Step::Tongues, t) };
+                let geom = geometry(&mut text, &page, t, WIDTH * s, HEIGHT * s, s);
+                assert_eq!((geom.dots.width > 0.0, geom.back.is_some(), geom.later.is_some()), (!alone, !alone, !page.asked), "{lang:?} {s}");
+                let (w, h) = (geom.width as usize, geom.height as usize);
+                let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::PtBr, app: None, icons: Vec::new(), plates: None };
+                let mut glyphs = SymbolAtlas::default();
+                for (n, part) in page.parts().into_iter().enumerate() {
+                    page.scroll = geom.reveal(part, page.scroll, s);
+                    let rect = geom.target(part).expect("every part has its place");
+                    assert_eq!(geom.part_at(&page, rect.center_x(), rect.center_y() - page.scroll), Some(part), "{lang:?}");
+                    if n % 9 == 0 || n + 1 == page.tongues.len() {
+                        let mut px = vec![0u32; w * h];
+                        text.watch_cut();
+                        draw_page(&mut Canvas::new(&mut px, w, h), &mut text, &mut glyphs, &page, &geom, t, &look);
+                        draw_foot(&mut Canvas::new(&mut px, w, h), &mut text, &page, &geom, t, &look);
+                        assert_eq!(text.take_cut(), Vec::<String>::new(), "{lang:?} {s}");
+                    }
+                }
+                let cut: Vec<&String> = geom.tiles.iter().flat_map(|(.., name)| &name.lines).filter(|line| line.ends_with('…')).collect();
+                assert!(cut.is_empty(), "{lang:?} {s}: {cut:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrows_go_from_a_language_to_the_ones_beside_it() {
+        let mut text = texts();
+        let t = sonari_strings_in(Language::EnUs);
+        let page = page(Step::Tongues, t);
+        let geom = geometry(&mut text, &page, t, WIDTH, HEIGHT, 1.0);
+        let to = |from: usize, way| geom.beside(from, way);
+        let tongue = |n: usize| Some(Part::Tongue(n));
+        assert_eq!([to(0, (1, 0)), to(1, (0, 1)), to(4, (0, -1)), to(4, (-1, 0))], [tongue(1), tongue(4), tongue(1), tongue(3)]);
+        // The most common are eleven here, in rows of three: the last row has two.
+        assert_eq!([to(8, (0, 1)), to(10, (0, 1)), to(13, (0, -1))], [tongue(10), tongue(12), tongue(10)], "from one part to the next");
+        let last = page.tongues.len() - 1;
+        assert_eq!([to(0, (-1, 0)), to(1, (0, -1)), to(last, (1, 0)), to(last, (0, 1))], [None; 4], "and no further");
+        // Tab stops at them once, where they were left.
+        let on = Page { focus: tongue(20), ..page.clone() };
+        assert_eq!(on.stops(), [Part::Tongue(20), Part::Back, Part::Later, Part::Next]);
+        assert_eq!((on.cycle(on.focus, false), on.cycle(on.focus, true)), (Some(Part::Back), Some(Part::Next)));
+        assert!(!Part::Tongue(0).is_button(), "Return goes on");
+    }
+
+    #[test]
+    fn the_way_on_says_what_it_does() {
+        let t = sonari_strings_in(Language::EnUs);
+        let of = |alone| if alone { Path::TONGUES } else { Path::WHOLE };
+        let with = |alone, asked, picked| Page { path: of(alone), asked, picked, ..page(Step::Tongues, t) };
+        assert_eq!(with(false, false, 0).way_on(t), t.welcome_continue);
+        assert_eq!(with(false, false, 84_000_000).way_on(t), "Download 84 MB");
+        assert_eq!((with(true, false, 0).way_on(t), with(true, true, 0).way_on(t)), (t.welcome_continue.into(), t.find_done.into()));
+        assert_eq!(with(true, true, 0).foot_parts(), [Part::Next], "what is on its way is not left for later");
+        assert_eq!(with(true, false, 0).foot_parts(), [Part::Later, Part::Next]);
+        assert_eq!((with(true, false, 0).next(), with(true, false, 0).back()), (None, None));
+        // Another page says its own whatever was chosen there.
+        assert_eq!(Page { picked: 5, ..page(Step::Done, t) }.way_on(t), t.welcome_start);
+    }
+
     /// The smallest window there can be: the page scrolls, and the keyboard's focus is always seen.
     #[test]
     fn in_a_small_window_everything_is_reached_by_scrolling() {
         let mut text = texts();
         for lang in Language::ALL {
             let t = sonari_strings_in(lang);
-            for (step, s) in Step::ALL.into_iter().flat_map(|step| [(step, 1.0), (step, 2.0)]) {
+            for (step, s) in Step::ALL.into_iter().chain([Step::News]).flat_map(|step| [(step, 1.0), (step, 2.0)]) {
                 let (w, h) = (super::super::MIN_SIZE.0 as f32 * s, super::super::MIN_SIZE.1 as f32 * s);
                 let panel = panel(w, h, s);
                 assert!(panel.x >= 0.0 && panel.y >= 0.0 && panel.right() <= w && panel.bottom() <= h);
                 let mut page = page(step, t);
+                if step == Step::News {
+                    page.path = Path::NEWS;
+                }
                 let geom = geometry(&mut text, &page, t, panel.width, panel.height, s);
                 for part in page.stops() {
                     page.scroll = geom.reveal(part, page.scroll, s);
@@ -1221,6 +1817,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_news_come_alone_or_with_the_languages_after_them() {
+        let t = sonari_strings_in(Language::EnUs);
+        let of = |path, step| Page { path, ..page(step, t) };
+        let alone = of(Path::NEWS, Step::News);
+        assert_eq!((alone.next(), alone.back(), alone.stops()), (None, None, vec![Part::Changes, Part::Next]));
+        assert_eq!(alone.way_on(t), t.welcome_continue);
+        let first = of(Path::NEWS_AND_TONGUES, Step::News);
+        assert_eq!((first.next(), first.back(), first.way_on(t)), (Some(Step::Tongues), None, t.welcome_continue.to_string()));
+        let then = Page { picked: 0, ..of(Path::NEWS_AND_TONGUES, Step::Tongues) };
+        assert_eq!((then.next(), then.back()), (None, Some(Step::News)));
+        assert_eq!(then.foot_parts(), [Part::Back, Part::Later, Part::Next]);
+        assert_eq!(Page { asked: true, ..then }.way_on(t), t.find_done);
+    }
+
+    /// In every language and at every size: all that is told is told whole, each thing in its own
+    /// place, and what leads on is seen without scrolling.
+    #[test]
+    fn the_news_are_said_whole_in_every_language() {
+        let mut text = texts();
+        for lang in Language::ALL {
+            let t = sonari_strings_in(lang);
+            for (s, width, height) in [(1.0f32, WIDTH, HEIGHT), (1.5, WIDTH, HEIGHT), (2.0, WIDTH, HEIGHT), (1.0, 396.0, 400.0), (2.0, 396.0, 400.0)] {
+                let what = format!("{lang:?} {s} {width}");
+                let page = Page { path: Path::NEWS, ..page(Step::News, t) };
+                let geom = geometry(&mut text, &page, t, width * s, height * s, s);
+                assert_eq!(geom.scenes.iter().map(|scene| scene.art).collect::<Vec<_>>(), Art::ALL, "{what}");
+                for (n, scene) in geom.scenes.iter().enumerate() {
+                    for inner in [scene.stage, scene.head.rect, scene.text.rect] {
+                        let r = scene.rect;
+                        assert!(inner.x >= r.x && inner.y >= r.y && inner.right() <= r.right() && inner.bottom() <= r.bottom(), "{what} {:?}", scene.art);
+                    }
+                    assert!(scene.rect.x >= 0.0 && scene.rect.right() <= geom.width, "{what}");
+                    for other in &geom.scenes[n + 1..] {
+                        let (a, b) = (scene.rect, other.rect);
+                        assert!(a.right() < b.x || b.right() < a.x || a.bottom() < b.y || b.bottom() < a.y, "{what}: {:?} {:?}", scene.art, other.art);
+                    }
+                }
+                let words = geom.scenes.iter().flat_map(|scene| [&scene.head, &scene.text]).chain(geom.heads.iter()).chain(geom.rows.iter().map(|row| &row.label)).chain([&geom.title, &geom.detail]);
+                let cut: Vec<&String> = words.flat_map(|w| &w.lines).filter(|line| line.ends_with('…')).collect();
+                assert!(cut.is_empty(), "{what}: {cut:?}");
+                let changes = geom.changes.expect("all the changes");
+                assert!(changes.right() < geom.next.x && changes.y > geom.foot, "{what}: {changes:?} {:?}", geom.next);
+                assert_eq!(geom.part_at(&page, changes.center_x(), changes.center_y()), Some(Part::Changes));
+                assert!(geom.most_scroll() > 0.0, "{what}");
+                let first: Vec<usize> = begun(&geom, 0.0).collect();
+                assert!(!first.is_empty() && !first.contains(&4), "{what}: those below wait to be seen, {first:?}");
+                assert!(begun(&geom, geom.most_scroll()).all(|n| n >= 1), "{what}");
+                let (w, h) = (geom.width as usize, geom.foot as usize);
+                let look = Look { palette: ThemeTokens::light(), glass: GlassProfile::default(), s, lang, app: None, icons: Vec::new(), plates: None };
+                let mut px = vec![0u32; w * h];
+                text.watch_cut();
+                draw_page(&mut Canvas::new(&mut px, w, h), &mut text, &mut SymbolAtlas::default(), &page, &geom, t, &look);
+                assert_eq!(text.take_cut(), Vec::<String>::new(), "{what}");
+            }
+        }
+    }
+
+    /// Only the pictures on their way are drawn again: the page is the one drawn whole.
+    #[test]
+    fn a_picture_drawn_again_is_the_page_drawn_whole() {
+        let (mut text, mut glyphs, t) = (texts(), SymbolAtlas::default(), sonari_strings_in(Language::EnUs));
+        let plates = news::Plates::open();
+        for s in [1.0f32, 1.5] {
+            let at = |played| Page { path: Path::NEWS, played, ..page(Step::News, t) };
+            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.0]), at([0.8, 1.3, news::STILL, 0.2, 0.0]));
+            let geom = geometry(&mut text, &now, t, WIDTH * s, HEIGHT * s, s).unrolled();
+            let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::EnUs, app: None, icons: Vec::new(), plates: Some(&plates) };
+            let (w, h) = (geom.width as usize, geom.foot as usize);
+            let (mut moved, mut whole) = (vec![0u32; w * h], vec![0u32; w * h]);
+            draw_page(&mut Canvas::new(&mut moved, w, h), &mut text, &mut glyphs, &before, &geom, t, &look);
+            draw_moved(&mut Canvas::new(&mut moved, w, h), &mut text, &now, &before.played, &geom, &look);
+            draw_page(&mut Canvas::new(&mut whole, w, h), &mut text, &mut glyphs, &now, &geom, t, &look);
+            let other = moved.iter().zip(&whole).position(|(a, b)| a != b);
+            assert_eq!(other.map(|n| (n % w, n / w)), None, "{s}");
+        }
+    }
+
+    /// The news whole, unrolled, as they come and once still:
+    /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows sonari_news_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNGs to look at"]
+    fn sonari_news_snapshot() {
+        let dir = std::env::var_os("MAKO_SETTINGS_SNAPSHOT_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let (mut text, mut glyphs) = (texts(), SymbolAtlas::default());
+        let plates = news::Plates::open();
+        for (lang, dark, s, ats) in [
+            (Language::PtBr, true, 1.0f32, &[0.3f32, 0.7, 1.0, 1.3, news::STILL][..]),
+            (Language::PtBr, false, 1.0, &[news::STILL]),
+            (Language::DeDe, true, 2.0, &[news::STILL]),
+            (Language::FrFr, false, 1.5, &[news::STILL]),
+        ] {
+            let t = sonari_strings_in(lang);
+            let palette = if dark { ThemeTokens::dark() } else { ThemeTokens::light() };
+            let look = Look { palette, glass: GlassProfile::default(), s, lang, app: None, icons: Vec::new(), plates: Some(&plates) };
+            let behind = if dark { 0xFF_24262D } else { 0xFF_EEF1F6 };
+            let mut page = Page { path: Path::NEWS, ..page(Step::News, t) };
+            let geom = geometry(&mut text, &page, t, WIDTH * s, HEIGHT * s, s).unrolled();
+            let (w, h) = (geom.width as usize, geom.foot as usize);
+            let mut px = vec![behind; w * ats.len() * h];
+            for (n, &at) in ats.iter().enumerate() {
+                page.played = [at; Art::ALL.len()];
+                let mut one = vec![0u32; w * h];
+                let took = std::time::Instant::now();
+                draw_page(&mut Canvas::new(&mut one, w, h), &mut text, &mut glyphs, &page, &geom, t, &look);
+                eprintln!("{} {s} {at}: {:?}", lang.code(), took.elapsed());
+                for (at, &over) in one.iter().enumerate() {
+                    let to = &mut px[(at / w) * w * ats.len() + n * w + at % w];
+                    let kept = 255 - (over >> 24);
+                    let mix = |shift: u32| (((over >> shift) & 0xFF) + ((behind >> shift) & 0xFF) * kept / 255).min(255) << shift;
+                    *to = 0xFF00_0000 | mix(16) | mix(8) | mix(0);
+                }
+            }
+            let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+            let name = format!("sonari-news-{}-{}-{s}.png", lang.code(), if dark { "dark" } else { "light" });
+            std::fs::write(dir.join(name), crate::test_png::encode_png((w * ats.len()) as u32, h as u32, &rgb)).expect("a picture");
+        }
+    }
+
     /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows sonari_welcome_snapshot -- --ignored`
     #[test]
     #[ignore = "writes PNGs to look at"]
@@ -1231,7 +1946,7 @@ mod tests {
         for (lang, dark, s) in [(Language::PtBr, false, 1.0f32), (Language::PtBr, true, 1.0), (Language::DeDe, true, 2.0), (Language::FrFr, false, 2.0)] {
             let t = sonari_strings_in(lang);
             let palette = if dark { ThemeTokens::dark() } else { ThemeTokens::light() };
-            // The five beside one another, over a colour like a blurred page's.
+            // The pages beside one another, over a colour like a blurred page's.
             let (w, h) = ((WIDTH + 40.0) * s, (HEIGHT + 40.0) * s);
             let whole = (w as usize * Step::ALL.len(), h as usize);
             let mut px = vec![if dark { 0xFF_1B2230 } else { 0xFF_B9CDE6 }; whole.0 * whole.1];
@@ -1239,9 +1954,9 @@ mod tests {
                 let mut page = page(step, t);
                 page.focus = Some(if step == Step::Look { Part::Layout(0) } else { Part::Next });
                 page.hover = Some(if step == Step::Language { Part::Language(4) } else { Part::Later });
-                page.layout = step.index() % 3;
+                page.layout = Path::WHOLE.index(step) % 3;
                 let geom = geometry(&mut text, &page, t, WIDTH * s, HEIGHT * s, s);
-                let look = Look { palette, glass: GlassProfile::default(), s, app: None, icons: Vec::new() };
+                let look = Look { palette, glass: GlassProfile::default(), s, lang: Language::PtBr, app: None, icons: Vec::new(), plates: None };
                 let mut lay = |x: f32, y: f32, (lw, lh): (f32, f32), draw: &mut dyn FnMut(&mut Canvas<'_>)| {
                     let (lw, lh) = (lw as usize, lh as usize);
                     let mut layer = vec![0u32; lw * lh];
@@ -1253,7 +1968,7 @@ mod tests {
                         px[at] = 0xFF00_0000 | mix(16) | mix(8) | mix(0);
                     }
                 };
-                let left = w * step.index() as f32;
+                let left = w * Path::WHOLE.index(step) as f32;
                 let pad = 20.0 * s;
                 let body = RectF::new(pad, pad, WIDTH * s, HEIGHT * s);
                 lay(left, 0.0, (w, h), &mut |canvas| draw_body(canvas, body, &palette, s));

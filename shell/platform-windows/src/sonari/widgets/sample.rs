@@ -250,6 +250,30 @@ mod tests {
         }
     }
 
+    /// The clocks of the world and what is measured are whole at every size there is to choose, in
+    /// every language.
+    #[test]
+    fn what_is_measured_is_told_whole() {
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        let (icons, pictures) = (HashMap::new(), HashMap::new());
+        let palette = Palette::from_appearance(&Appearance::default(), true);
+        let mut cut = Vec::new();
+        for lang in Language::ALL {
+            for s in [1.0f32, 1.25, 1.5, 2.0] {
+                let data = gallery(lang, WidgetLook::default(), &[Kind::Monitor, Kind::World, Kind::Computer], 1880.0);
+                let tall = data.items.iter().map(|i| i.place.bottom()).fold(0.0, f32::max) + 16.0;
+                let (w, h) = ((1880.0 * s) as usize, (tall * s) as usize);
+                let area = RectF::new(0.0, 0.0, w as f32, h as f32);
+                let geom = start_geometry(area, s, &data, 0.0);
+                let look = PageLook { strings: sonari_strings_in(lang), palette: &palette, scale: s, icons: &icons, pictures: &pictures, cover: None, credit: None, glassy: false, inks: None };
+                scene.text.watch_cut();
+                scene.draw_start(&mut Canvas::new(&mut vec![0u32; w * h], w, h), area, &geom, &data, None, &look, StartLayer::Middle);
+                cut.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} at {s}: {words}")));
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
     #[test]
     fn every_kind_has_a_preview_in_both_languages() {
         for lang in [Language::EnUs, Language::PtBr] {

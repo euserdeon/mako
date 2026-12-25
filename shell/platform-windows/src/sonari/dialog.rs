@@ -15,6 +15,7 @@ use shell_core::SonariStrings;
 use shell_core::i18n::fill;
 use shell_core::sonari::settings::PermissionKind;
 
+use super::app_sheet::NewApp;
 use super::favorites::FavoriteAsk;
 use super::prefs_work::{Gone, RemoveAsk};
 use super::profile_sheet::NewProfile;
@@ -87,6 +88,8 @@ pub(super) enum AskKind {
     Password(Login),
     /// Sonari's own: what a profile to be made is like.
     Profile(NewProfile),
+    /// Sonari's own: what the app to be made of a site is like.
+    App(Box<NewApp>),
     /// Sonari's own, and only to be read: what a section of the settings is, `origin` its name and
     /// `message` what there is to know.
     Help,
@@ -159,12 +162,17 @@ pub(super) enum Part {
     Tint(usize),
     Share(bool),
     Folder,
+    /// Of the app to be made: whose login it uses, a picture for its icon, and the site's own again.
+    Login,
+    Picture,
+    SitePicture,
 }
 
 impl Part {
-    /// Whether it is one of those a profile is chosen by: the arrows go from one to another.
-    pub(super) fn is_of_profile(self) -> bool {
-        matches!(self, Self::Mark(_) | Self::MoreMarks | Self::Colour | Self::Tint(_) | Self::Share(_) | Self::Folder)
+    /// Whether it is one of those a profile or an app is chosen by: the space bar uses it, and the
+    /// arrows go from one to another.
+    pub(super) fn is_choice(self) -> bool {
+        matches!(self, Self::Mark(_) | Self::MoreMarks | Self::Colour | Self::Tint(_) | Self::Share(_) | Self::Folder | Self::Login | Self::Picture | Self::SitePicture)
     }
 }
 
@@ -191,6 +199,7 @@ impl Sheet {
             AskKind::Engine(Some(was)) => vec![TextField::new(&was.address, FIELD_MOST), TextField::new(&was.name, 200)],
             AskKind::Shortcut | AskKind::Engine(None) => vec![TextField::new("", FIELD_MOST), TextField::new("", 200)],
             AskKind::Profile(_) => vec![TextField::new("", shell_core::sonari::profiles::LONGEST)],
+            AskKind::App(new) => vec![TextField::new(&new.name, shell_core::sonari::web_apps::LONGEST), TextField::new(&new.start, FIELD_MOST)],
             AskKind::Favorite(what) => what.fields().iter().map(|text| TextField::new(text, FIELD_MOST)).collect(),
             _ => Vec::new(),
         };
@@ -217,7 +226,7 @@ impl Sheet {
 
     /// Saying yes does away with a profile and all that is in it.
     fn is_for_good(&self) -> bool {
-        matches!(&self.ask.kind, AskKind::Remove(asked) if matches!(asked.what, Gone::Profile | Gone::LastProfile))
+        matches!(&self.ask.kind, AskKind::Remove(asked) if matches!(asked.what, Gone::Profile | Gone::LastProfile | Gone::App { own: true } | Gone::AppData { .. }))
     }
 
     /// Saying yes gives something away: a permission, an extension's reach, a program run.
@@ -233,7 +242,7 @@ impl Sheet {
     /// Whether it is an alert with its words on the left; the others have them on one axis with the
     /// icon. Both have three answers, one under the other.
     fn is_aside(&self) -> bool {
-        self.ask.kind == AskKind::Files
+        matches!(self.ask.kind, AskKind::Files)
     }
 
     /// Whether the sheet has a box to tick.
@@ -249,6 +258,7 @@ impl Sheet {
     /// yes to: its main button stays off until then.
     pub(super) fn missing(&self) -> Option<usize> {
         let needed = match &self.ask.kind {
+            AskKind::App(_) => return super::app_sheet::missing(&self.text(0), &self.text(1)),
             AskKind::Shortcut | AskKind::Engine(_) => 0,
             AskKind::Favorite(FavoriteAsk::Add { .. } | FavoriteAsk::Edit { .. }) => 1,
             AskKind::Favorite(FavoriteAsk::Rename { .. }) | AskKind::Profile(_) => 0,
@@ -277,7 +287,7 @@ impl Sheet {
                     name: self.text(0),
                     address: String::new(),
                 },
-                AskKind::Favorite(_) => Answer::Named {
+                AskKind::Favorite(_) | AskKind::App(_) => Answer::Named {
                     name: self.text(0),
                     address: self.text(1),
                 },
@@ -293,7 +303,7 @@ impl Sheet {
                 AskKind::Password(_) => Some(Answer::Block),
                 _ => None,
             },
-            Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder => None,
+            Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder | Part::Login | Part::Picture | Part::SitePicture => None,
         }
     }
 
@@ -327,6 +337,9 @@ impl Sheet {
     pub(super) fn cycle(&mut self, back: bool) {
         let mut order: Vec<Part> = (0..self.fields.len()).map(Part::Field).collect();
         if let AskKind::Profile(new) = &self.ask.kind {
+            order.extend(new.stops());
+        }
+        if let AskKind::App(new) = &self.ask.kind {
             order.extend(new.stops());
         }
         let stacked = self.is_alert();
@@ -445,6 +458,7 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
             t.ask_cancel,
         ),
         AskKind::Profile(_) => (String::new(), String::new(), Vec::new(), t.profile_create, t.ask_cancel),
+        AskKind::App(_) => (t.app_sheet_title.to_string(), t.app_sheet_text.to_string(), Vec::new(), t.app_add_button, t.ask_cancel),
         AskKind::Help => (ask.origin.clone(), ask.message.clone(), Vec::new(), t.ask_ok, t.ask_cancel),
         AskKind::Favorite(what) => {
             let (title, message, primary) = what.words(t);
@@ -516,7 +530,10 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
         labels,
         primary,
         secondary,
-        third: if ask.kind == AskKind::Files { t.ask_allow_once } else { t.password_never },
+        third: match ask.kind {
+            AskKind::Files => t.ask_allow_once,
+            _ => t.password_never,
+        },
         check,
     }
 }
@@ -655,7 +672,7 @@ fn alert_geometry(text: &mut TextEngine, words: &Words, page_w: f32, page_h: f32
 
 /// Lays an alert out as macOS 26 does one with three answers: its icon, its title and its message
 /// down the left, and the answers one under the other below them, the main one first.
-fn aside_geometry(text: &mut TextEngine, words: &Words, page_w: f32, page_h: f32, s: f32) -> Geom {
+fn aside_geometry(text: &mut TextEngine, words: &Words, icon: f32, page_w: f32, page_h: f32, s: f32) -> Geom {
     let px = |v: f32| (v * s).round();
     let edge = px(12.0);
     let (title_px, title_h) = (px(ASIDE_TITLE.0), px(ASIDE_TITLE.1));
@@ -678,7 +695,7 @@ fn aside_geometry(text: &mut TextEngine, words: &Words, page_w: f32, page_h: f32
     }
     let (width, inner, title, message, rest, [top, under, over, between, foot]) = laid;
     // The icon gives way before anything the person has to read or press.
-    let icon = px(ASIDE_ICON).min((page_h - edge * 2.0 - rest - px(16.0)).max(0.0));
+    let icon = px(icon).min((page_h - edge * 2.0 - rest - px(16.0)).max(0.0));
     let icon = if icon < 32.0 * s { 0.0 } else { icon };
     let height = rest + if icon > 0.0 { icon + px(16.0) } else { 0.0 };
     let x = ((page_w - width) * 0.5).round();
@@ -718,7 +735,9 @@ pub(super) fn geometry(
     s: f32,
 ) -> Geom {
     if sheet.is_aside() {
-        return aside_geometry(text, words, page_w, page_h, s);
+        // A site is asked about beside the browser's icon; a language with its words alone, as on a Mac.
+        let icon = if sheet.ask.kind == AskKind::Files { ASIDE_ICON } else { 0.0 };
+        return aside_geometry(text, words, icon, page_w, page_h, s);
     }
     if sheet.is_alert() {
         return alert_geometry(text, words, page_w, page_h, s);
@@ -819,7 +838,7 @@ pub(super) fn geometry(
 pub(super) fn panel_radius(sheet: &Sheet, s: f32) -> f32 {
     let dips = if sheet.is_alert() {
         26.0
-    } else if matches!(sheet.ask.kind, AskKind::Profile(_)) {
+    } else if matches!(sheet.ask.kind, AskKind::Profile(_) | AskKind::App(_)) {
         22.0
     } else {
         20.0

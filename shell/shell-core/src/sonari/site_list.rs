@@ -20,18 +20,21 @@ pub enum Topic {
     Profile,
     /// It may load ads and trackers.
     Trackers,
+    /// Its pages are never translated.
+    Translation,
     /// The apps it opens without asking.
     Apps,
     Permission(PermissionKind),
 }
 
 impl Topic {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Reader,
         Self::Trackers,
         Self::AutoPlay,
         Self::Zoom,
         Self::Darken,
+        Self::Translation,
         Self::Permission(PermissionKind::Camera),
         Self::Permission(PermissionKind::Microphone),
         Self::Permission(PermissionKind::Screen),
@@ -59,6 +62,7 @@ impl Topic {
             Self::AutoPlay => "autoplay",
             Self::PopUps => "popups",
             Self::Trackers => "trackers",
+            Self::Translation => "translation",
             Self::Profile => "openinprofile",
             Self::Apps => "handlers",
             Self::Permission(kind) => match kind {
@@ -93,6 +97,7 @@ impl SiteSettings {
             Topic::AutoPlay => self.auto_play.is_some(),
             Topic::PopUps => self.pop_ups.is_some(),
             Topic::Trackers => self.allow_trackers,
+            Topic::Translation => self.keep_language,
             Topic::Profile => self.opens_in.is_some(),
             Topic::Apps => !self.apps.is_empty(),
             Topic::Permission(kind) => self.permission(kind).is_some(),
@@ -108,6 +113,7 @@ impl SiteSettings {
             Topic::AutoPlay => self.auto_play = None,
             Topic::PopUps => self.pop_ups = None,
             Topic::Trackers => self.allow_trackers = false,
+            Topic::Translation => self.keep_language = false,
             Topic::Profile => self.opens_in = None,
             Topic::Apps => self.apps.clear(),
             Topic::Permission(kind) => self.set_permission(kind, None),
@@ -177,6 +183,7 @@ mod tests {
             auto_play: Some(AutoPlay::AllowAll),
             pop_ups: Some(PopUps::Allow),
             allow_trackers: true,
+            keep_language: true,
             apps: vec!["mailto".into()],
             opens_in: Some("p1".into()),
             ..SiteSettings::default()

@@ -1,12 +1,16 @@
+use std::sync::OnceLock;
+
 use shell_core::{Language, MonitorMetrics, ScreenRect, WindowId};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Globalization::{GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_SSHORTTIME};
+use windows::Win32::Globalization::{
+    GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserPreferredUILanguages, LOCALE_SSHORTTIME, MUI_LANGUAGE_NAME,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     MonitorFromRect, MonitorFromWindow,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::SystemServices::{
     HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
@@ -287,6 +291,21 @@ pub fn system_ui_language() -> Language {
     } else {
         Language::EnUs
     }
+}
+
+/// The language Windows shows itself in (`ja-JP`), whether Mako speaks it or not; empty when it does
+/// not say. Asked once: a change to it takes signing in again.
+pub fn windows_display_language() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let mut buf = [0u16; 512];
+        let (mut count, mut len) = (0, buf.len() as u32);
+        // SAFETY: `buf` holds `len` characters and outlives the call, as the two counts do.
+        let said = unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, Some(PWSTR(buf.as_mut_ptr())), &mut len) };
+        // The names follow each other, each with a zero at its end, the first the one in use.
+        let first = buf.split(|&c| c == 0).next().unwrap_or_default();
+        if said.is_ok() { String::from_utf16_lossy(first) } else { String::new() }
+    })
 }
 
 /// Detects whether Windows regional preferences use 24-hour clock format (`H` in short time format).

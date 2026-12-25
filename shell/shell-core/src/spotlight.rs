@@ -15,7 +15,7 @@ use crate::converter::evaluate_conversion;
 use crate::i18n::{Language, fill, settings_strings, ui_strings};
 use crate::menu_bar::{SpotlightItem, SpotlightItemKind, evaluate_calculator_expr, fuzzy_score};
 use crate::policy::should_show_in_dock;
-use crate::window::{WindowId, WindowInfo, display_name_from_exe};
+use crate::window::{WindowId, WindowInfo};
 
 /// Structured executable action returned by Spotlight items and quick commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,7 +549,7 @@ pub fn build_open_window_spotlight_items(
         if title.is_empty() {
             continue;
         }
-        let app_name = display_name_from_exe(&w.exe_path, title);
+        let app_name = w.app_name();
         let subtitle = if w.is_minimized {
             format!(
                 "{app_name} · {} · {}",

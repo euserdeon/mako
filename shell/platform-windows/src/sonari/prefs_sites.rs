@@ -150,6 +150,10 @@ pub(super) fn place(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, shape
         // Long words leave the button the short ones.
         if remove + px(8.0) + long + wanted <= column { (add, long) } else { (t.ext_add, caption_w(text, t.ext_add)) }
     });
+    // Where even that is too much for the line, the buttons are closer to their words.
+    let over = remove + add.map_or(0.0, |(_, w)| px(8.0) + w) + wanted > column;
+    let closer = if over { px(8.0) } else { 0.0 };
+    let (remove, add) = (remove - closer, add.map(|(caption, w)| (caption, w - closer)));
     let mut x = button(ListHit::Remove, left, remove, t.menu_remove, state.going(list).is_empty());
     if let Some((caption, w)) = add {
         x = button(ListHit::Add, x, w, caption, false);

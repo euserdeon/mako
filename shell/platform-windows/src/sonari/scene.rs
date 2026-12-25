@@ -22,13 +22,19 @@ use shell_core::sonari::{
     OwnPage, Tab, Tabs, display_address, is_own_page, is_secure, own_page,
 };
 use shell_core::{IconBitmap, SonariStrings};
+use shell_ui::WebIcon;
 use shell_ports::SystemFonts;
 
 use super::glass::{Weight, field_ink};
 use super::layout::{Hit, Layout};
 use super::pages::Entry;
 use super::reader_ui::Mark;
+use super::tells::Telling;
 use super::toolbar_marks::{DOWNLOADS_RING, Icon, RELOAD, ROOM, STOP, ToolbarMarks};
+use super::translate_ui;
+
+/// How much larger the translation's sign is in the field than in a menu.
+pub(super) const TRANSLATE: f32 = 1.16;
 
 /// What the chrome shows now.
 pub(super) struct View<'a> {
@@ -55,6 +61,8 @@ pub(super) struct View<'a> {
     pub add_extension: bool,
     /// The site panel is open (its lock stays lit).
     pub site_panel_open: bool,
+    /// So is the card of the translation, and its button.
+    pub translate_open: bool,
     /// What the page in front asked for and what it was told, shown before Reload.
     pub permits: Vec<(PermissionKind, Permission)>,
     /// The star: whether the page in front is a favorite, or nothing for one that cannot be.
@@ -69,8 +77,8 @@ pub(super) struct View<'a> {
     pub fav_drop: Option<super::favorites::Drop>,
     /// Where on the tabs, or on the address, what is dragged from outside would land.
     pub landing: Option<super::favorites::Drop>,
-    /// The extensions' corner is open.
-    pub extensions_open: bool,
+    /// The extensions' buttons.
+    pub extensions: super::extension_buttons::Shown<'a>,
     /// The Privacy Report's popover is open, and whether trackers are kept off this page.
     pub privacy: (bool, bool),
     /// A tab being dragged: its place and how far from it.
@@ -81,12 +89,15 @@ pub(super) struct View<'a> {
     pub notice: Option<&'a str>,
     /// The page can be read, or is being.
     pub reader: super::reader_ui::Mark,
+    pub translate: translate_ui::Mark,
     /// The "+" that keeps the page.
     pub adder: super::adder::Shown,
     pub overview: bool,
     /// The Downloads button: whether files are coming, and how far they are together.
     /// Whether a download is coming, how far all of them are, and the bytes they have.
     pub downloads: Option<(bool, Option<f32>, u64)>,
+    /// What an app's bar says: its page's title.
+    pub app: Option<&'a str>,
     /// The page's own colour, which the toolbar and the tab bar take.
     pub tint: Option<u32>,
     /// The toolbar buttons' springs: hover, press and the swell of the glass.
@@ -159,6 +170,8 @@ pub(super) struct Scene {
     pub(super) fitted: super::glass::Fitted,
     /// The symbols of the panels that open over the page.
     pub(super) symbols: super::menu_marks::PanelMarks,
+    /// The same a little larger, to be as strong as the star beside them in the field.
+    pub(super) signs: super::menu_marks::PanelMarks,
     /// The sections of the settings.
     pub(super) pane_marks: super::pane_marks::PaneMarks,
     /// The symbols of the profiles.
@@ -173,6 +186,8 @@ pub(super) struct Scene {
     pub(super) star_hover: bool,
     /// The speaker of the page in front, as last drawn.
     pub(super) sound_chip: Option<RectF>,
+    /// The button of the page's translation, while there is something to say of it.
+    pub(super) translate_chip: Option<RectF>,
     /// The permissions shown before Reload, as last drawn, and the one under the pointer.
     pub(super) permit_chips: Vec<RectF>,
     pub(super) permit_hover: Option<usize>,
@@ -223,7 +238,7 @@ struct BaseKey {
     width: f32,
     height: f32,
     toolbar_x: f32,
-    capsules: [RectF; 7],
+    capsules: [RectF; 8],
     colours: (u32, u32),
     /// What its capsules are full of in the place of glass, over a profile's Start Page.
     full: Option<u32>,
@@ -259,7 +274,10 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
     let band = RectF::new(key.toolbar_x, 0.0, key.width - key.toolbar_x, key.height);
     c.fill_rounded_gradient(band, 0.0, key.colours.0, key.colours.1);
     let mut shells = vec![layout.actions_group];
-    shells.extend(layout.privacy);
+    if layout.app.is_none() {
+        shells.push(layout.lead);
+        shells.extend(layout.extensions_more);
+    }
     if key.nav {
         shells.push(layout.nav_group);
     }
@@ -270,12 +288,12 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
         shells.push(layout.sidebar_button);
         shells.extend(layout.start.group.filter(|_| key.capsules[1].width > 0.0));
     }
-    if !key.private && layout.compact_row.is_none() {
+    if !key.private && layout.compact_row.is_none() && layout.app.is_none() {
         // The Smart Search field is the Finder's search field: a quiet fill and a hairline, no
         // lens of its own across the toolbar.
         shells.push(layout.address);
     }
-    for rect in shells {
+    for rect in shells.into_iter().filter(|rect| rect.width > 0.0) {
         shell(&mut c, rect, palette, (key.glass, key.full), s);
     }
     pixels
@@ -322,6 +340,7 @@ impl Scene {
             marks: ToolbarMarks::default(),
             fitted: super::glass::Fitted::default(),
             symbols: Default::default(),
+            signs: Default::default(),
             pane_marks: Default::default(),
             profile_marks: Default::default(),
             icons: ToolbarIconAtlas::default(),
@@ -330,6 +349,7 @@ impl Scene {
             star_chip: None,
             star_hover: false,
             sound_chip: None,
+            translate_chip: None,
             permit_chips: Vec::new(),
             permit_hover: None,
             base: None,
@@ -383,7 +403,26 @@ impl Scene {
         }
     }
 
-    /// The chrome above the page (toolbar, Favorites bar, tab bar).
+    /// The colour of an app's bar and the glass of its two capsules, from the copy that is kept.
+    pub(super) fn draw_app_base(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &View<'_>, palette: &Palette, dark: bool) {
+        let none = RectF::default();
+        let key = BaseKey {
+            width: layout.width,
+            height: layout.toolbar.height,
+            toolbar_x: 0.0,
+            capsules: [none, none, layout.nav_group, none, none, none, layout.actions_group, none],
+            colours: band_colours(view, palette),
+            full: None,
+            glass: view.glass,
+            dark,
+            private: view.private,
+            sidebar_button: false,
+            nav: true,
+            sliding: false,
+        };
+        self.draw_base(canvas, layout, key, palette, 0.0);
+    }
+
     /// The window's own buttons, where there is no toolbar round them.
     pub(super) fn draw_lights(&mut self, canvas: &mut Canvas<'_>, at: &TrafficLightsLayout, lights: &Lights, palette: &Palette) {
         if super::win_buttons::are_windows(at) {
@@ -393,6 +432,7 @@ impl Scene {
         }
     }
 
+    /// The chrome above the page (toolbar, Favorites bar, tab bar), or an app's bar.
     pub(super) fn draw_chrome(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -403,6 +443,9 @@ impl Scene {
     ) {
         if !layout.has_chrome() || !canvas.is_visible(layout.chrome) {
             return;
+        }
+        if let Some(bar) = layout.app {
+            return self.draw_app_bar(canvas, layout, &bar, view, palette, dark);
         }
         let s = layout.scale;
         let (top, bottom) = band_colours(view, palette);
@@ -420,7 +463,7 @@ impl Scene {
         // While the sidebar slides the capsules at the start move every frame: the kept part holds
         // only what stays (the field, the buttons at the end), and those two are drawn live, so
         // the toolbar's glass is not drawn whole again each frame.
-        let shield = layout.privacy.unwrap_or_default();
+        let more = layout.extensions_more.unwrap_or_default();
         // Compact's field is a tab, drawn with the others; its arrows may not be there.
         let field = if layout.compact_row.is_some() { RectF::default() } else { layout.address };
         let arrows = layout.nav_group.width > 0.0;
@@ -430,9 +473,9 @@ impl Scene {
             height: layout.toolbar.height,
             toolbar_x: if view.sliding { 0.0 } else { layout.toolbar.x },
             capsules: if view.sliding {
-                [RectF::default(), RectF::default(), RectF::default(), RectF::default(), shield, field, layout.actions_group]
+                [RectF::default(), RectF::default(), RectF::default(), RectF::default(), layout.lead, field, layout.actions_group, more]
             } else {
-                [layout.sidebar_button, group.unwrap_or_default(), layout.nav_group, home, shield, field, layout.actions_group]
+                [layout.sidebar_button, group.unwrap_or_default(), layout.nav_group, home, layout.lead, field, layout.actions_group, more]
             },
             colours: (top, bottom),
             full,
@@ -513,10 +556,6 @@ impl Scene {
             if let Some((rect, _)) = downloads {
                 items.push((rect, Icon::Downloads, Hit::Downloads, ink(Weight::Full, true), true));
             }
-            if let Some(rect) = layout.extensions {
-                let color = if view.extensions_open { palette.blue } else { ink(Weight::Full, true) };
-                items.insert(0, (rect, Icon::Extensions, Hit::Extensions, color, true));
-            }
             let overview_ink = if view.overview { palette.blue } else { ink(Weight::Full, true) };
             items.extend([
                 (layout.share, Icon::Share, Hit::Share, ink(Weight::Full, real), real),
@@ -541,6 +580,7 @@ impl Scene {
                 let cx = (rect.center_x() - wide * 0.5).round() + wide * 0.5;
                 super::marks::shield(canvas, cx, rect.center_y() + 0.73 * s, wide, 16.5 * s, 1.39 * s, ink(Weight::Full, on));
             }
+            self.draw_extensions(canvas, layout, view, palette, layout.lead, 1.0);
             if let Some((rect, (true, done, got))) = downloads {
                 // The progress runs round the symbol's own circle, so it can never be cut by the
                 // capsule as a bar under it was.
@@ -634,6 +674,42 @@ impl Scene {
     }
 
     /// The buttons inside a glass capsule, each with a pill that lights on its own springs.
+    /// The extensions' buttons, each on its way to its place `inside` its capsule, and the "»".
+    /// `by` is how large they are beside the toolbar's.
+    pub(super) fn draw_extensions(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &View<'_>, palette: &Palette, inside: RectF, by: f32) {
+        let s = layout.scale * by;
+        let shown = &view.extensions;
+        let ink = super::glass::ink(palette.dark, Weight::Full, true, !shown.behind);
+        // One on its way from outside the capsule comes in from under its edge.
+        let mut within = canvas.with_clip(ClipRect::from_rect_f(inside));
+        for (n, (&rect, button)) in layout.extensions.iter().zip(&shown.buttons).enumerate() {
+            if button.away {
+                continue;
+            }
+            let rect = RectF::new(rect.x + button.off, rect.y, rect.width, rect.height);
+            let motion = view.buttons.motion(Hit::Extension(n));
+            let held = if button.open { motion.hover.max(1.0) } else { motion.hover };
+            super::glass::well(&mut within, rect, held, motion.press, palette.dark, s);
+            match button.face {
+                Some(face) => super::extension_buttons::draw_face(&mut within, rect, by, face, (ink, palette.blue), button.reads, shown.behind, button.seen),
+                None => self.draw_extension_sign(&mut within, rect, with_alpha(ink, button.seen), s),
+            }
+        }
+        if let Some(rect) = layout.extensions_more {
+            let motion = view.buttons.motion(Hit::MoreExtensions);
+            let held = if shown.more { motion.hover.max(1.0) } else { motion.hover };
+            super::glass::well(canvas, rect, held, motion.press, palette.dark, s);
+            for by in [-2.8, 2.8] {
+                self.sign(canvas, cup::CHEVRON_RIGHT, 12.0 * s, rect.center_x() + by * s, rect.center_y(), ink);
+            }
+        }
+    }
+
+    /// The sign of an extension with no picture of its own, in the button at `rect`.
+    pub(super) fn draw_extension_sign(&mut self, canvas: &mut Canvas<'_>, rect: RectF, color: u32, s: f32) {
+        self.marks.draw(canvas, Icon::Extensions, rect.x, rect.y, color, s);
+    }
+
     /// The capsule's glass is in the cached part: only the pills and the symbols are drawn.
     #[allow(clippy::type_complexity)]
     fn glass_group(
@@ -725,7 +801,7 @@ impl Scene {
     ) {
         let field = layout.address;
         let s = layout.scale;
-        self.sound_chip = None;
+        (self.sound_chip, self.translate_chip) = (None, None);
         if field.width < 40.0 * s {
             return;
         }
@@ -748,11 +824,12 @@ impl Scene {
         // The page menu.
         let menu = layout.page_menu;
         let over = matches!(view.hovered, Some(Hit::PageMenu));
-        // How far the words saying that the page can be read are over its address.
-        let told = match view.reader {
-            Mark::Told(over) => over,
-            _ => 0.0,
+        // How far what is said of the page is over its address.
+        let telling = match view.reader {
+            Mark::Told(telling) => telling,
+            _ => Telling::default(),
         };
+        let told = telling.over();
         let reading = view.reader == Mark::Open && !view.field_focused;
         if reading {
             self.draw_reading(canvas, field, radius, over, dark, s);
@@ -765,7 +842,10 @@ impl Scene {
             self.marks.draw(canvas, Icon::Search, field.x, field.y, sign_ink, s);
         } else {
             self.marks.draw(canvas, Icon::Page, field.x, field.y, with_alpha(sign_ink, 1.0 - told), s);
-            self.marks.draw(canvas, Icon::Sheet, field.x, field.y, with_alpha(sign_ink, told), s);
+            self.marks.draw(canvas, Icon::Sheet, field.x, field.y, with_alpha(sign_ink, telling.reader), s);
+            if telling.translation > 0.0 {
+                self.signs.draw(canvas, WebIcon::Translate, (menu.center_x(), menu.center_y()), with_alpha(sign_ink, telling.translation), s * TRANSLATE);
+            }
         }
 
         let adder = view.adder;
@@ -826,6 +906,10 @@ impl Scene {
                 self.star_chip = Some(chip);
                 room.width = (x - 4.0 * s - room.x).max(0.0);
             }
+            if view.notice.is_none() && !view.add_extension && view.translate != translate_ui::Mark::None {
+                x = self.draw_translate(canvas, view, (x - (2.0 * s).round(), field.center_y()), (text_ink, sign_ink, palette.blue), 1.0 - telling.held, s);
+                room.width = (x - 4.0 * s - room.x).max(0.0);
+            }
             // What the page in front says or plays: a click silences it, and the next lets it on.
             if let Some(tab) = tab.filter(|tab| super::tab_bar::sounds(tab)) {
                 if view.add_extension {
@@ -845,9 +929,11 @@ impl Scene {
                 room.width = (x - 4.0 * s - room.x).max(0.0);
             }
             let color = with_alpha(color, 1.0 - told);
-            if told > 0.0 {
-                let ink = with_alpha(text_ink, told);
-                let words = view.strings.reader_available;
+            for (words, there) in [(view.strings.reader_available, telling.reader), (view.strings.tr_available, telling.translation)] {
+                if there <= 0.0 {
+                    continue;
+                }
+                let ink = with_alpha(text_ink, there);
                 let wide = self.text.measure_width(words, style.face, style.size_px);
                 let x = (field.center_x() - wide * 0.5).round().max(room.x);
                 let line = RectF::new(x - 4.0 * s, room.y, room.right() - x + 4.0 * s, room.height);
@@ -917,6 +1003,40 @@ impl Scene {
             canvas.fill_rounded_rect(bar, thick * 0.5, palette.blue);
         }
         let _ = dark;
+    }
+
+    /// The button of the page's translation, ending at `end`: whether the page can be translated, how
+    /// much of its language came, and that it was. Returns where it starts. The inks are those of
+    /// the words, of the field's signs and of what is on; `there` is how far the button came.
+    pub(super) fn draw_translate(&mut self, canvas: &mut Canvas<'_>, view: &View<'_>, (end, cy): (f32, f32), (words, sign, on): (u32, u32, u32), there: f32, s: f32) -> f32 {
+        let (wide, tall) = ((24.0 * s).round(), (20.0 * s).round());
+        let chip = RectF::new(end - wide, cy - tall * 0.5, wide, tall);
+        let motion = view.buttons.motion(Hit::Translate);
+        let press = motion.press.clamp(0.0, 1.0);
+        let lit = if view.translate_open { 1.0 } else { motion.hover.clamp(0.0, 1.0) };
+        let glow = lit * 0.12 + press * 0.06;
+        if glow > 0.002 {
+            canvas.fill_rounded_rect(chip, tall * 0.5, with_alpha(words, glow));
+        }
+        let (cx, cy) = (chip.center_x(), chip.center_y());
+        match view.translate {
+            translate_ui::Mark::Fetching(here) => {
+                let (r, thick) = (5.6 * s, 1.5 * s);
+                super::marks::ring(canvas, cx, cy, r, thick, 0.0, 1.0, with_alpha(sign, 0.22));
+                super::marks::ring(canvas, cx, cy, r, thick, 0.0, here.clamp(0.04, 1.0), on);
+            }
+            mark => {
+                let ink = match mark {
+                    translate_ui::Mark::Shown => on,
+                    translate_ui::Mark::Working => with_alpha(on, 0.5),
+                    _ => with_alpha(sign, there),
+                };
+                self.signs.draw(canvas, WebIcon::Translate, (cx, cy), ink, s * TRANSLATE);
+            }
+        }
+        // Its room is kept while the field says so in words.
+        self.translate_chip = (there > 0.5 || view.translate_open || view.translate != translate_ui::Mark::Offer).then_some(chip);
+        chip.x
     }
 
     /// What is typed in the field, in `room` around `cy`.
@@ -1162,7 +1282,7 @@ fn shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, (glass, full):
 }
 
 fn glass_shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, glass: GlassProfile, s: f32) {
-    super::glass::draw(canvas, rect, rect.height * 0.5, glass, palette.dark, s);
+    super::glass::capsule(canvas, rect, glass, palette.dark, s);
 }
 
 pub(super) fn placeholder<'a>(view: &View<'a>) -> &'a str {
@@ -1250,7 +1370,7 @@ mod bench {
                 full_screen: false,
                 downloads: false,
                 slide: None,
-                extensions: false,
+                extensions: 0,
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
@@ -1281,6 +1401,7 @@ mod bench {
                         completion: None,
                         hovered: None,
                         progress: None,
+                        app: None,
                         spin: 0.0,
                         reload_turn: 0.0,
                         private,
@@ -1290,6 +1411,7 @@ mod bench {
                         full_address: false,
                         add_extension: false,
                         site_panel_open: false,
+                        translate_open: false,
                         permits: Vec::new(),
                         star: Some(false),
                         star_pop: 0.0,
@@ -1297,13 +1419,14 @@ mod bench {
                         favorites_menu: None,
                         fav_drop: None,
                         landing: None,
-                        extensions_open: false,
+                        extensions: Default::default(),
                         privacy: (false, true),
                         drag: None,
                         favorites: &[],
                         site_icons: &site_icons,
                         notice: None,
                         reader: Default::default(),
+                        translate: Default::default(),
                         adder: Default::default(),
                         overview: false,
                         downloads: None,
@@ -1445,7 +1568,7 @@ mod bench {
                 full_screen: false,
                 downloads: false,
                 slide: None,
-                extensions: false,
+                extensions: 0,
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
@@ -1513,6 +1636,7 @@ mod bench {
                         completion: None,
                         hovered: *hovered,
                         progress: None,
+                        app: None,
                         spin: 0.0,
                         reload_turn: 0.0,
                         private,
@@ -1522,6 +1646,7 @@ mod bench {
                         full_address: false,
                         add_extension: false,
                         site_panel_open: false,
+                        translate_open: false,
                         permits: Vec::new(),
                         star: Some(false),
                         star_pop: 0.0,
@@ -1529,13 +1654,14 @@ mod bench {
                         favorites_menu: None,
                         fav_drop: None,
                         landing: None,
-                        extensions_open: false,
+                        extensions: Default::default(),
                         privacy: (false, true),
                         drag: *drag,
                         favorites: &[],
                         site_icons: &site_icons,
                         notice: None,
                         reader: Default::default(),
+                        translate: Default::default(),
                         adder: Default::default(),
                         overview: false,
                         downloads: None,
@@ -1614,7 +1740,7 @@ mod bench {
             full_screen: false,
             downloads: true,
             slide: None,
-            extensions: true,
+            extensions: 1,
             home: false,
             favorites_button: false,
             privacy_button: false,
@@ -1630,7 +1756,7 @@ mod bench {
                 width: layout.width,
                 height: layout.toolbar.height,
                 toolbar_x: 0.0,
-                capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), RectF::default(), layout.address, layout.actions_group],
+                capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), RectF::default(), layout.address, layout.actions_group, RectF::default()],
                 colours: (colour, colour),
                 glass: GlassProfile::default(),
                 full: None,
@@ -1692,7 +1818,7 @@ mod bench {
                     full_screen: false,
                     downloads: false,
                     slide: Some(super::super::transitions::Slide { sidebar: open, strip: 1.0, favorites: 0.0 }),
-                    extensions: false,
+                    extensions: 0,
                     home: false,
                     favorites_button: false,
                     privacy_button: false,
@@ -1708,6 +1834,7 @@ mod bench {
                     completion: None,
                     hovered: None,
                     progress: None,
+                    app: None,
                     spin: 0.0,
                     reload_turn: 0.0,
                     private: false,
@@ -1717,6 +1844,7 @@ mod bench {
                     full_address: false,
                     add_extension: false,
                     site_panel_open: false,
+                    translate_open: false,
                     permits: Vec::new(),
                     star: Some(false),
                     star_pop: 0.0,
@@ -1724,13 +1852,14 @@ mod bench {
                     favorites_menu: None,
                     fav_drop: None,
                     landing: None,
-                    extensions_open: false,
+                    extensions: Default::default(),
                     privacy: (false, true),
                     drag: None,
                     favorites: &[],
                     site_icons: &site_icons,
                     notice: None,
                     reader: Default::default(),
+                    translate: Default::default(),
                     adder: Default::default(),
                     overview: false,
                     downloads: None,
@@ -1785,7 +1914,7 @@ mod bench {
                 full_screen: false,
                 downloads: false,
                 slide: None,
-                extensions: false,
+                extensions: 0,
                 home: false,
                 favorites_button: false,
                 privacy_button: false,
@@ -1802,6 +1931,7 @@ mod bench {
                 completion: None,
                 hovered: Some(Hit::Back),
                 progress: Some(0.4),
+                app: None,
                 spin: 0.0,
                 reload_turn: 0.0,
                 private: false,
@@ -1811,6 +1941,7 @@ mod bench {
                 full_address: false,
                 add_extension: false,
                 site_panel_open: false,
+                translate_open: false,
                 permits: Vec::new(),
                 star: Some(false),
                 star_pop: 0.0,
@@ -1818,13 +1949,14 @@ mod bench {
                 favorites_menu: None,
                 fav_drop: None,
                 landing: None,
-                extensions_open: false,
+                extensions: Default::default(),
                 privacy: (false, true),
                 drag: None,
                 favorites: &[],
                 site_icons: &site_icons,
                 notice: None,
                 reader: Default::default(),
+                translate: Default::default(),
                 adder: Default::default(),
                 overview: false,
                 downloads: None,

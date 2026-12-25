@@ -1122,7 +1122,7 @@ fn run_probe_inner(log: &mut impl FnMut(String), at: (i32, i32)) -> Result<(), S
         .CreateCaptureSession(&item)
         .map_err(|e| format!("Step 3 (CreateCaptureSession): {e}"))?;
 
-    let border_res = session.SetIsBorderRequired(false);
+    let border_res = crate::windows_ten::without_border(&session);
     let border_ok = match &border_res {
         Ok(()) => {
             log("Step 3a OK: GraphicsCaptureSession::SetIsBorderRequired(false) succeeded".into());

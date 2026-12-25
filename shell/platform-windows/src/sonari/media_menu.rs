@@ -234,11 +234,14 @@ impl SonariApp {
     }
 
     /// The page was right-clicked: its menu, with what there is for the film where it was.
-    pub(super) fn page_menu_asked(&mut self, window: &mut MakoAppWindow, request: u64, tab: u64, items: Vec<PageMenuItem>, target: MenuTarget) {
+    pub(super) fn page_menu_asked(&mut self, window: &mut MakoAppWindow, request: u64, tab: u64, items: Vec<PageMenuItem>, mut target: Box<MenuTarget>) {
+        // As the page counts, which in a viewport is not as the window does.
+        let dot = self.web.dot(tab);
+        target.at = ((target.at.0 as f32 / dot).round() as i32, (target.at.1 as f32 / dot).round() as i32);
         let ask = self.next_ask();
         // Words and fields have menus of their own, whatever they lie over.
         let asked = !target.editable && target.selection.is_none() && self.web.media_at(tab, ask, target.at);
-        let wait = Wait { ask, since: Instant::now(), tab, at: self.page_pointer, menu: Menu::Page { request, items, target: Box::new(target) }, found: None };
+        let wait = Wait { ask, since: Instant::now(), tab, at: self.page_pointer, menu: Menu::Page { request, items, target }, found: None };
         self.wait_for_film(window, wait, asked);
     }
 
@@ -427,7 +430,7 @@ mod tests {
             .collect()
     }
 
-    fn clicked(t: &SonariStrings, it: &Subject) -> Builder {
+    fn clicked(t: &'static SonariStrings, it: &Subject) -> Builder {
         let target = MenuTarget { film: Some(it.clone()), kind: TargetKind::Media, ..Default::default() };
         menus::page_context_menu(t, &target, &[], "Google", false, (true, true))
     }
@@ -537,7 +540,7 @@ mod tests {
         assert!(acts(&menus::tab_menu(t, tab, &with)).contains(&Act::Pip(true)));
         assert!(acts(&menus::tab_menu(t, tab, &menus::Around::default())).is_empty());
         let now = menus::PageNow { page: menus::Page::Plain, zoom: 100, ..Default::default() };
-        assert!(acts(&menus::page_menu(t, &now, Some(&about(film())))).contains(&Act::Pip(true)));
+        assert!(acts(&menus::page_menu(t, &now, Some(&about(film())), &Some(Vec::new()))).contains(&Act::Pip(true)));
     }
 
     #[test]

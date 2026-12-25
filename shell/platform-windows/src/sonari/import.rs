@@ -3,6 +3,7 @@
 //! each browser locks to itself: passwords come in the file the user has it export, cookies do not.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rusqlite::{Connection, OpenFlags};
@@ -13,6 +14,7 @@ use shell_core::sonari::autofill::Login;
 use shell_core::sonari::open_tabs::{OpenTab, chromium_open_tabs, firefox_open_tabs};
 use shell_core::sonari::library::{Bookmark, MOST_DEPTH, Visit};
 
+use super::import_icons;
 use crate::app_window::AppWakeHandle;
 
 /// How many pages of another browser's history come over, the most recent first.
@@ -163,10 +165,10 @@ impl Importer {
         self.wake = wake;
     }
 
-    /// Reads `found`'s bookmarks and history.
+    /// Reads `found`'s bookmarks and history, and keeps its sites' icons in `icons`.
     /// `other` names the folder for what was outside its bookmarks bar.
-    pub(super) fn start_browser(&mut self, found: Found, other: &'static str) {
-        self.run(move || read_browser(&found, other));
+    pub(super) fn start_browser(&mut self, found: Found, other: &'static str, icons: Option<PathBuf>) {
+        self.run(move || read_browser(&found, other, icons.as_deref()));
     }
 
     /// Reads a file another browser exported.
@@ -211,7 +213,7 @@ impl Importer {
     }
 }
 
-fn read_browser(found: &Found, other: &str) -> Outcome {
+fn read_browser(found: &Found, other: &str, icons: Option<&Path>) -> Outcome {
     let from = Some(found.browser);
     let read = if found.browser == Browser::Firefox {
         read_firefox(&found.profile, other)
@@ -225,6 +227,9 @@ fn read_browser(found: &Found, other: &str) -> Outcome {
                 _ => chromium_tabs(&found.profile),
             };
             name_tabs(tabs.as_deref_mut().unwrap_or_default(), &imported.history);
+            if let Some(dir) = icons {
+                import_icons::bring(found, &imported, tabs.as_deref().unwrap_or_default(), dir);
+            }
             Outcome::Read { from, imported, history_locked, tabs }
         }
         None => Outcome::Failed(from),
@@ -403,11 +408,13 @@ fn firefox_favorites(db: &Connection, other: &str) -> Option<Vec<Bookmark>> {
 
 /// Runs `read` on a copy of the database at `path` (and of its journal), so a browser that has
 /// it open is never disturbed and never locks Sonari out.
-fn with_copy<T>(path: &Path, read: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
+pub(super) fn with_copy<T>(path: &Path, read: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
+    static COPIES: AtomicU32 = AtomicU32::new(0);
     if !path.is_file() {
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("sonari-import-{}", std::process::id()));
+    let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sonari-import-{}-{copy}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let copy = dir.join("db.sqlite");
     let result = (|| {

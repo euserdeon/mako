@@ -181,7 +181,7 @@ impl SonariApp {
 
     /// Makes the next copy that is wanted, or deletes those that no longer are, once either changed.
     pub(super) fn keep_articles(&mut self) {
-        if !self.articles_due || self.private || self.is_settings() {
+        if !self.articles_due || self.private || self.is_settings() || self.is_app() {
             return;
         }
         let home = self.articles_home();

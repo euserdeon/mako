@@ -211,6 +211,14 @@ fn tell_listeners() {
     }
 }
 
+/// The icons of `apps` are to be read again: they are drawn another way now.
+pub(crate) fn changed(apps: Vec<String>) {
+    if !apps.is_empty() {
+        record(apps);
+        tell_listeners();
+    }
+}
+
 /// Another process changed the list (Settings restored icons): it is read again, and whoever
 /// keeps icons is told.
 pub fn reload() {

@@ -15,23 +15,23 @@ use shell_core::sonari::update::{Stage, Trouble, Version};
 use shell_core::{GlassProfile, Language};
 use shell_ports::FontSourcePort;
 
-use super::corner;
 use super::dialog::{self, Ask, AskKind, Login, Sheet};
 use super::errors::{self, PageError};
 use super::favorites::{FavoriteAsk, Takes};
 use super::tab_groups::GroupAsk;
 use super::find::{self, FindBar};
-use super::menu_look::Pill;
-use super::prefs::{self, About, Pane};
+use super::prefs::{self, About, KeysAsk, Pane};
 use super::prefs_form::{self, PrefsView, Shape, WIDTH};
 use super::prefs_work::{Gone, RemoveAsk};
 use super::prefs_list::ListState;
 use super::prefs_lists::Page;
 use super::prefs_page_tests::{self, Shot, at_rest};
+use super::prefs_places::Place;
 use super::privacy_panel::{self, PanelState, Standing};
 use super::privacy_sheet::{self, SheetState};
 use super::scene::Scene;
 use super::site_panel::{self, SitePanel};
+use super::translate_card;
 use crate::finder_fonts::Win32FontSource;
 
 const SITE: &str = "https://example.com/";
@@ -94,32 +94,89 @@ fn the_settings() {
     none(&all);
 }
 
-#[test]
-fn the_lists_and_pages_of_the_settings() {
-    let mut all = Vec::new();
+/// What is cut in the lists and on the pages, in `lang` and at two scales.
+fn cut_of_the_lists(lang: Language) -> Vec<String> {
+    let (t, mut all) = (sonari_strings_in(lang), Vec::new());
     let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
     let (full, none) = (prefs_page_tests::sample(12, 12), super::prefs_lists::tests::Sample::default());
-    for lang in Language::ALL {
-        let t = sonari_strings_in(lang);
-        for place in prefs_page_tests::places() {
-            for (sample, undo) in [(&full, true), (&none, false)] {
-                let mut shot = Shot { undo, said: undo.then_some(t.list_removed), ..Shot::of(sample, place.clone()) };
-                if undo {
-                    shot.state.adding = Some(TextField::new("x", 200));
-                    shot.state.wrong = true;
+    for place in prefs_page_tests::places() {
+        for (sample, undo) in [(&full, true), (&none, false)] {
+            let mut shot = Shot { undo, said: undo.then_some(t.list_removed), ..Shot::of(sample, place.clone()) };
+            if undo {
+                shot.state.adding = Some(TextField::new("x", 200));
+                shot.state.wrong = true;
+            }
+            for choosing in [false, true] {
+                if choosing {
+                    shot.state.choose(true, true);
                 }
-                for choosing in [false, true] {
-                    if choosing {
-                        shot.state.choose(true, true);
-                    }
+                // At 150% the letters are rounded up to a whole pixel, and what is around them is not.
+                for s in [1.0f32, 1.5] {
                     scene.text.watch_cut();
-                    shot.draw(&mut scene, t, (WIDTH as usize, 1500), 1.0, false);
-                    all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {place:?}: {words}")));
+                    shot.draw(&mut scene, t, ((WIDTH * s) as usize, (1500.0 * s) as usize), s, false);
+                    all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {place:?} at {s}: {words}")));
                 }
             }
         }
     }
-    none_but(&all, &["https://wiki"]);
+    all
+}
+
+#[test]
+fn the_lists_and_pages_of_the_settings() {
+    let all: Vec<String> = std::thread::scope(|scope| {
+        let each: Vec<_> = Language::ALL.into_iter().map(|lang| scope.spawn(move || cut_of_the_lists(lang))).collect();
+        each.into_iter().flat_map(|one| one.join().unwrap()).collect()
+    });
+    // What is set for a site is told in as many words as were set.
+    none_but(&all, &["https://wiki", ", +1"]);
+}
+
+/// What is cut on the pages of the apps, and in what is asked about one, in `lang` and at two scales.
+fn cut_of_the_apps(lang: Language) -> Vec<String> {
+    let (t, mut all) = (sonari_strings_in(lang), Vec::new());
+    let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+    let (mut full, bare) = (prefs_page_tests::sample(2, 2), super::prefs_lists::tests::Sample::default());
+    let mut look = |sample: &super::prefs_lists::tests::Sample, place: Place| {
+        for s in [1.0, 1.5] {
+            let shot = Shot::of(sample, place.clone());
+            let size = shot.window(&mut scene, t, s);
+            scene.text.watch_cut();
+            shot.draw(&mut scene, t, size, s, false);
+            all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {s} {place:?}: {words}")));
+        }
+    };
+    look(&bare, Place::Pane(Pane::Apps));
+    look(&full, Place::App("a2".into()));
+    // The button of the keys and what is under it, as each choosing of them leaves it.
+    for (ask, taken) in [(KeysAsk::No, true), (KeysAsk::Asking, false), (KeysAsk::Unfit, false), (KeysAsk::Others("example.com".into()), false)] {
+        (full.about.app_keys, full.about.app_keys_taken) = (ask, taken);
+        look(&full, Place::App("a1".into()));
+    }
+    let gone = [true, false].into_iter().flat_map(|own| [Gone::App { own }, Gone::AppData { own }]);
+    for (what, s) in gone.flat_map(|what| [1.0, 1.5].map(|s| (what, s))) {
+        let kind = AskKind::Remove(RemoveAsk { what, ids: vec!["a1".into()], name: "example.com".into() });
+        let ask = Ask { request: 1, tab: 1, url: SITE.into(), origin: "example.com".into(), kind, message: String::new() };
+        let sheet = Sheet::new(ask, Instant::now());
+        let words = with_language(lang, || dialog::words(t, &sheet.ask));
+        let (w, h) = (700.0 * s, 460.0 * s);
+        let geom = dialog::geometry(&mut scene.text, &words, &sheet, w, h, s);
+        let found = cut(&mut scene.text, w, h, |canvas, text| {
+            dialog::draw(canvas, text, &words, &sheet, &geom, None, false, &ThemeTokens::light(), GlassProfile::default(), s);
+        });
+        let lines = geom.title.iter().chain(&geom.message).filter(|(line, _)| line.ends_with('…')).map(|(line, _)| line.clone());
+        all.extend(found.into_iter().chain(lines).map(|words| format!("{lang:?} {s} {:?}: {words}", sheet.ask.kind)));
+    }
+    all
+}
+
+#[test]
+fn the_pages_and_questions_of_the_apps() {
+    let all: Vec<String> = std::thread::scope(|scope| {
+        let each: Vec<_> = Language::ALL.into_iter().map(|lang| scope.spawn(move || cut_of_the_apps(lang))).collect();
+        each.into_iter().flat_map(|one| one.join().unwrap()).collect()
+    });
+    none(&all);
 }
 
 /// Everything cut but for what is as long as a person's own choices make it.
@@ -152,6 +209,10 @@ fn the_questions() {
         AskKind::Remove(RemoveAsk { what: Gone::Data, ids: vec![name(); 12], name: name() }),
         AskKind::Remove(RemoveAsk { what: Gone::Profile, ids: vec![name()], name: name() }),
         AskKind::Remove(RemoveAsk { what: Gone::LastProfile, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::App { own: true }, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::App { own: false }, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::AppData { own: true }, ids: vec![name()], name: name() }),
+        AskKind::Remove(RemoveAsk { what: Gone::AppData { own: false }, ids: vec![name()], name: name() }),
         AskKind::OpenApp { app: "spotify".into(), site: SITE.into() },
         favorite(FavoriteAsk::Add { folder: 0 }),
         favorite(FavoriteAsk::Edit { id: 1, name: name(), address: SITE.into() }),
@@ -293,12 +354,7 @@ fn the_small_panels_and_a_page_that_did_not_open() {
     let light = ThemeTokens::light();
     for lang in Language::ALL {
         let t = sonari_strings_in(lang);
-        let geom = corner::geometry(0, RectF::new(900.0, 8.0, 36.0, 36.0), 1000.0, 1.0);
-        let mut px = vec![0u32; geom.layer.width as usize * geom.layer.height as usize];
-        let mut canvas = Canvas::new(&mut px, geom.layer.width as usize, geom.layer.height as usize);
-        scene.text.watch_cut();
-        corner::draw(&mut canvas, &mut scene, t, &geom, &[], &std::collections::HashMap::new(), &Pill::default(), &light, 1.0);
-        let mut found = scene.text.take_cut();
+        let mut found = Vec::new();
         let text = &mut scene.text;
         let mut bar = FindBar::new(1);
         bar.field = TextField::new("mako", 512);
@@ -307,13 +363,45 @@ fn the_small_panels_and_a_page_that_did_not_open() {
             let geom = find::geometry(text, t, page, 1.0);
             found.extend(cut(text, geom.layer.width, geom.layer.height, |canvas, text| find::draw(canvas, text, t, &bar, &geom, &light, 1.0)));
         }
-        for error in [PageError::NotFound, PageError::Unreachable, PageError::Timeout, PageError::Offline] {
-            let geom = errors::geometry(text, t, error, "www.example.com", page, 1.0);
+        const FILE: &str = r"C:\Users\Maria Fernanda\Documents\Trabalhos da faculdade\2026\Relatorio-final-da-disciplina-de-geografia-versao-3.html";
+        for (error, what) in [
+            (PageError::NotFound, "www.example.com"),
+            (PageError::Unreachable, "www.example.com"),
+            (PageError::Timeout, "www.example.com"),
+            (PageError::Offline, "www.example.com"),
+            (PageError::File, FILE),
+            (PageError::Answer(500), "www.example.com"),
+            (PageError::Other, "www.example.com"),
+        ] {
+            let geom = errors::geometry(text, t, error, what, page, 1.0);
             found.extend(cut(text, page.width, page.height, |canvas, text| {
                 errors::draw(canvas, text, t, &geom, page, false, &light, GlassProfile::default(), 1.0);
             }));
         }
         all.extend(found.into_iter().map(|words| format!("{lang:?}: {words}")));
+    }
+    none(&all);
+}
+
+#[test]
+fn the_card_of_the_translation() {
+    let mut text = texts();
+    let mut all = Vec::new();
+    for lang in Language::ALL {
+        let t = sonari_strings_in(lang);
+        for (from, into) in [("en", "pt"), ("nb", "zh_hant"), ("uk", "id")] {
+            for say in translate_card::every_say(from, into) {
+                let geom = translate_card::geometry(&mut text, t, lang == Language::PtBr, &say, RectF::new(900.0, 10.0, 24.0, 20.0), 40.0, 1400.0, 1.0);
+                let card = translate_card::Card::new(1, &say);
+                let found = with_language(lang, || {
+                    cut(&mut text, geom.layer.width, geom.layer.height, |canvas, text| {
+                        let mut pens = translate_card::Pens { text, symbols: &mut Default::default(), palette: &ThemeTokens::light(), glass: Default::default() };
+                        translate_card::draw(canvas, &mut pens, t, &say, &card, &geom, 1.0);
+                    })
+                });
+                all.extend(found.into_iter().map(|words| format!("{lang:?} {from} {into}: {words}")));
+            }
+        }
     }
     none(&all);
 }

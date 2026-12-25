@@ -19,6 +19,7 @@ use super::weather::Search;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinCursor, WinModifiers, vk};
+use crate::sonari::glide::Scrolls;
 use crate::sonari::menus::Action;
 use crate::sonari::scene::field_style;
 use crate::sonari::{Damage, SonariApp, Surface};
@@ -523,7 +524,7 @@ impl SonariApp {
         let lang = self.lang;
         if typing.field == Field::Address {
             // As in the address field: what is not an address is looked for.
-            let address = Some(typing.text.text().trim()).filter(|t| !t.is_empty()).map(|t| self.settings().resolve_input(t).unwrap_or_else(|| t.to_string()));
+            let address = Some(typing.text.text().trim()).filter(|t| !t.is_empty()).map(|t| self.settings().resolve_typed(t).unwrap_or_else(|| t.to_string()));
             if let Some(editing) = &mut self.editing {
                 rows::put(&mut editing.edit, Field::Address, &Value::Said(address.as_deref().unwrap_or_default()), lang, today());
             }
@@ -720,21 +721,14 @@ impl SonariApp {
         let Some(id) = self.widget_at(x, y) else {
             return false;
         };
-        let listed = self.surfaces.start.as_ref().and_then(|(_, geom)| geom.panels.iter().find(|p| p.id == id)).map_or(0.0, |p| p.over / s);
-        let most = if listed > 0.5 { listed } else { self.note_over(id) };
-        if most < 0.5 {
-            return false;
-        }
-        let now = self.live.scroll.get(&id).copied().unwrap_or(0.0).min(most);
-        let to = (now + by / s).clamp(0.0, most);
         // At its end the page goes on.
-        if (to - now).abs() < 0.5 {
-            return false;
-        }
-        self.live.scroll.insert(id, to);
-        self.page_hover = None;
-        self.mark_widgets();
-        true
+        self.glide_by(Scrolls::Widget(id), by / s)
+    }
+
+    /// How much more widget `id` has than is seen, in DIPs.
+    pub(in crate::sonari) fn widget_most(&mut self, id: WidgetId) -> f32 {
+        let listed = self.surfaces.start.as_ref().and_then(|(_, geom)| geom.panels.iter().find(|p| p.id == id)).map_or(0.0, |p| p.over / self.scale);
+        if listed > 0.5 { listed } else { self.note_over(id) }
     }
 
     /// The widget under a point of the page, arranged or not.

@@ -76,6 +76,11 @@ pub(super) fn arrived() -> Vec<Vec<String>> {
     ARRIVED.with_borrow_mut(std::mem::take)
 }
 
+/// Asks for what a launch with `args` would.
+pub(super) fn ask(args: Vec<String>) {
+    ARRIVED.with_borrow_mut(|arrived| arrived.push(args));
+}
+
 /// This launch's turn to look for a running Sonari, or to become it.
 struct Turn(windows::Win32::Foundation::HANDLE);
 
@@ -116,8 +121,7 @@ fn hand_over(name: &str, args: &[String]) -> bool {
     let Ok(desk) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CLASS, &title) }) else {
         return false;
     };
-    let args: Vec<String> = args.iter().map(|arg| from_anywhere(arg)).collect();
-    let Ok(mut text) = serde_json::to_vec(&args) else {
+    let Ok(mut text) = serde_json::to_vec(args) else {
         return false;
     };
     let data = COPYDATASTRUCT { dwData: ARGUMENTS, cbData: text.len() as u32, lpData: text.as_mut_ptr().cast() };
@@ -134,7 +138,7 @@ fn hand_over(name: &str, args: &[String]) -> bool {
 }
 
 /// A file named from the folder this launch started in, named in full.
-fn from_anywhere(arg: &str) -> String {
+pub(super) fn from_anywhere(arg: &str) -> String {
     let path = Path::new(arg);
     if path.is_relative()
         && path.exists()

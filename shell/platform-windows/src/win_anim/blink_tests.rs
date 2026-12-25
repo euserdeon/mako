@@ -529,3 +529,339 @@ fn a_window_chosen_before_comes_forward_sooner_live() {
     }
     assert!(medians[2] < medians[0] / 2.0, "{medians:?}");
 }
+
+/// How much of a small version of a window's picture is there at all, and how much is drawn on it.
+fn drawn(pixels: &[[u8; 4]], width: u32) -> (f32, f32) {
+    let there = pixels.iter().filter(|px| px[3] > 0x20).count();
+    (there as f32 / pixels.len().max(1) as f32, super::capture::detail_of(pixels, width as usize))
+}
+
+/// What the window in `MAKO_CLOSING_HWND` shows until it is gone, frame by frame, and the picture a
+/// close would fade out. It only watches: whoever runs it closes the window. With
+/// `MAKO_CLOSING_DIR`, every frame is left there too. `MAKO_CLOSING_PLAY` has it play the close as
+/// the window goes: drawn `ahead`, as Ctrl+W has it, or only `then`. Drawn ahead, it answers a Mako
+/// app that asks for its picture too, if its overlay is the one on top.
+#[test]
+#[ignore = "live: watches the window in MAKO_CLOSING_HWND"]
+fn what_a_window_shows_as_it_closes_live() {
+    use super::capture::{LiveWindowCapture, PendingWgcSession, copy_window_frame_to_gpu, rects_on_screen, small_version};
+    use super::hooks::{AnimWinEventHooks, HookEvent, drain_hook_events};
+    use super::opening;
+    use super::renderer::{Hold, HoldWatch};
+    let Some(raw) = std::env::var("MAKO_CLOSING_HWND").ok().and_then(|v| v.parse::<isize>().ok()) else {
+        return;
+    };
+    let dir = std::env::var_os("MAKO_CLOSING_DIR").map(std::path::PathBuf::from);
+    let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+    let _dq = crate::dwm_capture::DispatcherGuard::new().unwrap();
+    let hwnd = HWND(raw as *mut _);
+    let mut r = OverlayRenderer::new().expect("renderer");
+    let (device, context) = (r.dcomp().device().clone(), r.dcomp().immediate_context().clone());
+    let winrt = create_winrt_d3d_device(&r.dcomp().dxgi_device().unwrap()).unwrap();
+    let wake = Arc::new(WakeEvent::new().unwrap());
+    let (win_rc, ext_rc) = rects_on_screen(hwnd).expect("on screen");
+    let mut cache = SnapshotCache::default();
+    let _hooks = AnimWinEventHooks::install();
+    let live = LiveWindowCapture::start(&winrt, hwnd, &wake, None).expect("live");
+    let every = PendingWgcSession::start_for_settling_window(&winrt, hwnd, &wake).expect("every frame");
+    let keep = |name: String, picture: &GpuTexture| {
+        let (px, w, h) = small_version(&device, &context, picture, 700).unwrap();
+        if let Some(dir) = &dir {
+            let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}.bgra")), px.as_flattened());
+        }
+        let (px, w, _) = small_version(&device, &context, picture, 64).unwrap();
+        drawn(&px, w)
+    };
+    let from = Instant::now();
+    let plays = std::env::var("MAKO_CLOSING_PLAY").ok();
+    if plays.as_deref() == Some("ahead") {
+        let (_, _, display) = second_display().expect("display");
+        assert!(ext_rc.x >= display.x && ext_rc.right() <= display.right(), "not on the second display");
+        while !live.has_look() && from.elapsed() < Duration::from_secs(1) {
+            pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        live.save_look(&device, &context, &mut cache);
+        let mut close = anim(AnimKind::ScaleClose, raw, cache.get(raw).expect("a look").texture, display, ext_rc);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        close.hold = Some(Hold { watch: HoldWatch::Close, bounds: ext_rc, deadline, enabled: true });
+        assert!(r.arm_close(close));
+    }
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    eprintln!("watching {raw:#x} at {ext_rc:?} from {} ms", clock.as_millis());
+    let (mut n, mut gone, mut events) = (0u32, None, Vec::new());
+    while from.elapsed() < Duration::from_secs(25)
+        && gone.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(400))
+    {
+        pump();
+        let ms = from.elapsed().as_secs_f64() * 1e3;
+        if r.armed().is_some() && r.armed_window_went(Instant::now()) {
+            eprintln!("{ms:9.1} went by itself");
+            assert!(r.reveal_close(None, Duration::from_millis(40)));
+        }
+        for (asker, ask) in opening::drain_requests() {
+            let armed = ask == opening::Ask::Closing && r.armed() == Some(asker);
+            let shown = r.has_active_for(asker)
+                || armed && {
+                    let deadline = Instant::now() + Duration::from_millis(350);
+                    let hold = Hold { watch: HoldWatch::Close, bounds: ext_rc, deadline, enabled: true };
+                    let shown = r.reveal_close(Some(hold), Duration::from_millis(40));
+                    // SAFETY: Waits for the next composed frame.
+                    let _ = unsafe { DwmFlush() };
+                    shown
+                };
+            opening::reply(asker, shown);
+            eprintln!("{ms:9.1} asked by {asker:#x} ({ask:?}), answered {shown} in {:.1} ms", from.elapsed().as_secs_f64() * 1e3 - ms);
+        }
+        play(&mut r, Duration::from_millis(1));
+        drain_hook_events(&mut events);
+        for ev in events.drain(..) {
+            if let HookEvent::Hide(h) | HookEvent::Destroy(h) | HookEvent::Cloaked(h) | HookEvent::Show(h) = ev
+                && h == raw
+            {
+                eprintln!("{ms:9.1} event {ev:?}");
+            }
+        }
+        while let Some(frame) = every.try_take_frame() {
+            let copied = copy_window_frame_to_gpu(&device, &context, raw, &frame, win_rc, ext_rc);
+            let _ = frame.Close();
+            if let Ok(picture) = copied {
+                let (there, detail) = keep(format!("{n:03}_{ms:.0}"), &picture);
+                eprintln!("{ms:9.1} frame {n} there {there:.2} detail {detail:.3}");
+                n += 1;
+            }
+        }
+        // SAFETY: Read-only query of a window that may be gone.
+        if gone.is_none() && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            gone = Some(Instant::now());
+            live.save_look(&device, &context, &mut cache);
+            if plays.as_deref() == Some("then") {
+                let (_, _, display) = second_display().expect("display");
+                let look = cache.get(raw).expect("a look").texture;
+                r.push_animation(anim(AnimKind::ScaleClose, raw, look, display, ext_rc));
+                play(&mut r, Duration::from_secs(1));
+            }
+            let faded = cache.peek(raw).map(|snap| keep("closing".into(), &snap.texture));
+            eprintln!("{ms:9.1} gone; the picture to fade out: {faded:.3?}");
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    assert!(gone.is_some(), "it did not close");
+}
+
+/// A window of another process, as an app's: `s` on its input shows it, `h` hides it, and the end
+/// of that input ends it.
+#[test]
+#[ignore = "the other process of the tests below"]
+fn window_of_another_process() {
+    use std::io::BufRead;
+    let Some(place) = std::env::var("MAKO_CLOSING_PLACE").ok() else { return };
+    let at: Vec<i32> = place.split(',').map(|v| v.parse().unwrap()).collect();
+    let window = colour_window(w!("MakoBlinkCloses"), MAGENTA, ScreenRect::new(at[0], at[1], at[2], at[3]));
+    println!("\nwindow {}", window.0 as isize);
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        match line.as_str() {
+            "s" => {
+                show(window, true);
+                // SAFETY: The test's own window.
+                let _ = unsafe { windows::Win32::Graphics::Gdi::RedrawWindow(Some(window), None, None, windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_ERASE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW) };
+            }
+            "h" => show(window, false),
+            _ => {}
+        }
+        pump();
+    }
+}
+
+/// Closes the window of another process `times` times, without the shell being told before, and
+/// counts the frames in which it was gone from the screen and its close had not begun: with its
+/// close drawn ahead (as Ctrl+W has it) or not. Returns those, and the closes that had any.
+fn closes_by_itself(ahead: bool, times: usize) -> Option<(usize, usize)> {
+    use super::capture::LiveWindowCapture;
+    use super::renderer::{Hold, HoldWatch};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    assert!(std::env::var_os("MAKO_CLOSING_PLACE").is_none(), "started by itself");
+    let (_, _, display) = second_display()?;
+    let src = ScreenRect::new(display.x + 160, display.y + 80, 640, 400);
+    let behind = colour_window(w!("MakoBlinkBehind"), GREEN, ScreenRect::new(src.x - 20, src.y - 20, 680, 440));
+    show(behind, true);
+    let mut app = Command::new(std::env::current_exe().unwrap())
+        // By its whole name: this very test has it in its own, and would start itself again.
+        .args(["--exact", "win_anim::blink_tests::window_of_another_process", "--ignored", "--nocapture"])
+        .env("MAKO_CLOSING_PLACE", format!("{},{},{},{}", src.x, src.y, src.width, src.height))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let raw: isize = BufReader::new(app.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("window ")?.parse().ok())
+        .expect("its window");
+    let mut to_app = app.stdin.take().unwrap();
+    let hwnd = HWND(raw as *mut _);
+    let mut r = OverlayRenderer::new().expect("renderer");
+    let (device, context) = (r.dcomp().device().clone(), r.dcomp().immediate_context().clone());
+    let winrt = create_winrt_d3d_device(&r.dcomp().dxgi_device().unwrap()).unwrap();
+    let wake = Arc::new(WakeEvent::new().unwrap());
+    let mut cache = SnapshotCache::default();
+    r.prewarm_surface(display);
+
+    let (stop, ready) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let screen = std::thread::spawn({
+        let (stop, ready) = (Arc::clone(&stop), Arc::clone(&ready));
+        move || record(vec![(src.x + 320, src.y + 200)], stop, ready)
+    });
+    while !ready.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut rounds = Vec::new();
+    for round in 0..times {
+        to_app.write_all(b"s\n").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let live = LiveWindowCapture::start(&winrt, hwnd, &wake, None).expect("live");
+        let until = Instant::now() + Duration::from_secs(1);
+        while !live.has_look() && Instant::now() < until {
+            pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let closing = |cache: &mut SnapshotCache| {
+            live.save_look(&device, &context, cache);
+            let mut close = anim(AnimKind::ScaleClose, raw, cache.get(raw).expect("a look").texture, display, src);
+            close.needs_close_cleanup = true;
+            close
+        };
+        if ahead {
+            let mut close = closing(&mut cache);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            close.hold = Some(Hold { watch: HoldWatch::Close, bounds: src, deadline, enabled: false });
+            assert!(r.arm_close(close));
+        }
+        // At another moment of the frame each time.
+        std::thread::sleep(Duration::from_micros(60_000 + 2_300 * round as u64));
+        let asked = Instant::now();
+        to_app.write_all(b"h\n").unwrap();
+        // SAFETY: Read-only query of the other process's window.
+        while unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        if ahead {
+            assert!(r.armed_window_went(Instant::now()));
+            assert!(r.reveal_close(None, Duration::from_millis(40)));
+        } else {
+            let close = closing(&mut cache);
+            r.push_animation(close);
+        }
+        play(&mut r, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(60));
+        // Before the next one shows the window again.
+        rounds.push((asked, Instant::now()));
+    }
+    stop.store(true, Ordering::Release);
+    let seen = screen.join().unwrap();
+    r.cancel_all();
+    drop(to_app);
+    let _ = app.wait();
+    // SAFETY: Test-owned window.
+    let _ = unsafe { DestroyWindow(behind) };
+    // The point is magenta with the window or its picture there, and green without either.
+    let (mut missing, mut closes, mut longest) = (0, 0, Duration::ZERO);
+    for (from, to) in rounds {
+        let red: Vec<(Instant, u32)> =
+            seen.iter().filter(|(t, _)| *t > from && *t < to).map(|(t, c)| (*t, c[0] >> 16 & 0xFF)).collect();
+        let back = red.iter().rposition(|(_, red)| *red > 0x30).unwrap_or(0);
+        let gone: Vec<Instant> = red[..back].iter().filter(|(_, red)| *red < 0x10).map(|(t, _)| *t).collect();
+        if let Some(first) = gone.first() {
+            closes += 1;
+            missing += gone.len();
+            let there = red.iter().find(|(t, red)| t > first && *red > 0x30).map_or(*first, |(t, _)| *t);
+            longest = longest.max(there - *first);
+        }
+    }
+    eprintln!(
+        "drawn ahead {ahead}: {times} closes, {closes} with frames without the window, {missing} frames in all, {longest:.1?} the longest"
+    );
+    Some((missing, closes))
+}
+
+/// A window that closes by itself used to be gone for some frames before its close began, which was
+/// seen as a blink: Ctrl+W on the last tab of a browser.
+#[test]
+#[ignore = "draws on the second display"]
+fn a_window_that_closes_by_itself_does_not_blink() {
+    let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+    let _dq = crate::dwm_capture::DispatcherGuard::new().unwrap();
+    let Some((before, _)) = closes_by_itself(false, 20) else { return };
+    let (after, _) = closes_by_itself(true, 20).unwrap();
+    assert!(before > 0, "nothing to see the difference by");
+    assert_eq!(after, 0, "{before} without it drawn ahead");
+}
+
+/// A Mako app lets go of what it draws while its window is still there: asked first, the shell has
+/// its picture over it by then.
+#[test]
+#[ignore = "draws on the second display"]
+fn an_app_that_asks_is_not_seen_empty_as_it_closes() {
+    use super::opening;
+    use super::renderer::{Hold, HoldWatch};
+    let Some((_, _, display)) = second_display() else { return };
+    let src = ScreenRect::new(display.x + 160, display.y + 80, 640, 400);
+    let behind = colour_window(w!("MakoBlinkBehind"), GREEN, ScreenRect::new(src.x - 20, src.y - 20, 680, 440));
+    show(behind, true);
+    let mut r = OverlayRenderer::new().expect("renderer");
+    let picture = picture(&r, MAGENTA);
+    opening::TEST_OVERLAY.store(r.overlay_hwnd().0 as isize, Ordering::Release);
+    let mut empty = [0usize; 2];
+    for (asks, empty) in [false, true].into_iter().zip(&mut empty) {
+        let (stop, ready) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let screen = std::thread::spawn({
+            let (stop, ready) = (Arc::clone(&stop), Arc::clone(&ready));
+            move || record(vec![(src.x + 320, src.y + 200)], stop, ready)
+        });
+        while !ready.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let app = std::thread::spawn(move || {
+            let window = colour_window(w!("MakoBlinkEmpties"), MAGENTA, src);
+            show(window, true);
+            std::thread::sleep(Duration::from_millis(200));
+            let covered = asks && opening::request_close_cover(window);
+            // SAFETY: Empties the thread's own window, as an app that lets go of its drawing.
+            unsafe {
+                let dc = windows::Win32::Graphics::Gdi::GetDC(Some(window));
+                let whole = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 640, bottom: 400 };
+                windows::Win32::Graphics::Gdi::FillRect(dc, &raw const whole, CreateSolidBrush(COLORREF(0)));
+                windows::Win32::Graphics::Gdi::ReleaseDC(Some(window), dc);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            // SAFETY: As above.
+            let _ = unsafe { DestroyWindow(window) };
+            covered
+        });
+        let until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < until {
+            pump();
+            for (raw, ask) in opening::drain_requests() {
+                assert_eq!(ask, opening::Ask::Closing);
+                let mut close = anim(AnimKind::ScaleClose, raw, picture.clone(), display, src);
+                let deadline = Instant::now() + Duration::from_millis(350);
+                close.hold = Some(Hold { watch: HoldWatch::Close, bounds: src, deadline, enabled: false });
+                opening::reply(raw, r.present_frame_zero_and_flush(close).is_some());
+            }
+            play(&mut r, Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.join().unwrap(), asks);
+        std::thread::sleep(Duration::from_millis(60));
+        stop.store(true, Ordering::Release);
+        *empty = screen.join().unwrap().iter().filter(|(_, c)| c[0] & 0xFF_FFFF == 0).count();
+        eprintln!("asks {asks}: {empty} frames with the window empty");
+    }
+    opening::TEST_OVERLAY.store(0, Ordering::Release);
+    r.cancel_all();
+    // SAFETY: Test-owned window.
+    let _ = unsafe { DestroyWindow(behind) };
+    assert!(empty[0] > 0, "nothing to see the difference by");
+    assert_eq!(empty[1], 0);
+}

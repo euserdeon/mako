@@ -154,6 +154,25 @@ impl Drawing {
             .path(&[(x - reach, y + reach), (x + reach, y - reach)], half)
     }
 
+    /// Something said: its outline, and its tail from `x` along its foot.
+    fn bubble(&mut self, frame: Frame, x: f32, half: f32) -> &mut Self {
+        let foot = frame.y + frame.h;
+        self.frame(frame, half)
+            // The outline is open where the tail leaves it.
+            .clear(Shape::Line((x + 0.4, foot), (x + 1.7, foot)), half)
+            .path(&[(x, foot), (x, foot + 1.9), (x + 2.1, foot)], half)
+    }
+
+    fn globe(&mut self) -> &mut Self {
+        let middle = (12.0, 12.2);
+        self.ring(middle, 5.4, HALF).lay(Shape::Oval(middle, 2.35, 5.4), 0.48).path(&[(6.6, 12.2), (17.4, 12.2)], 0.48)
+    }
+
+    /// What is under it is not to be: a stroke right across.
+    fn struck(&mut self) -> &mut Self {
+        self.clear(Shape::Line((6.2, 6.9), (17.8, 17.7)), 1.45).path(&[(6.5, 7.1), (17.5, 17.4)], HALF)
+    }
+
     /// An upright arrow from `from` to `to`, the ends of its head `(across, back)` from its tip.
     fn arrow(&mut self, x: f32, from: f32, to: f32, (across, back): Point, half: f32) -> &mut Self {
         let ends = to - back * (to - from).signum();
@@ -657,6 +676,59 @@ fn drawing(icon: WebIcon) -> Drawing {
             .path(&[(8.4, 14.3), (12.9, 14.3)], 0.50)
             .path(&[(14.7, 14.3), (15.6, 14.3)], 0.50),
         WebIcon::Film => d.frame(SCREEN, HALF).path(&[(10.8, 10.4), (13.9, 12.25), (10.8, 14.1), (10.8, 10.4)], 0.50),
+        WebIcon::Translate => {
+            // Ours in outline, and before it another, full, with another writing in it.
+            d.bubble(Frame { x: 5.25, y: 7.04, w: 8.1, h: 6.1, r: 2.0 }, 6.9, 0.52)
+                .path(&[(6.95, 11.55), (8.3, 8.6), (9.65, 11.55)], 0.44)
+                .path(&[(7.45, 10.6), (9.15, 10.6)], 0.38);
+            let front = Frame { x: 10.77, y: 9.1, w: 8.62, h: 6.9, r: 2.0 };
+            d.clear(Shape::Full(Frame { x: front.x - 0.85, y: front.y - 0.85, w: front.w + 1.7, h: front.h + 1.7, r: front.r + 0.85 }), 0.0)
+                .lay(Shape::Full(front), 0.0)
+                .path(&[(15.2, 15.6), (17.0, 17.2), (17.1, 15.5), (16.0, 15.8)], 0.45)
+                .clear(Shape::Line((15.1, 10.35), (15.1, 11.1)), 0.42)
+                .clear(Shape::Line((13.0, 11.35), (17.2, 11.35)), 0.42)
+                .clear(Shape::Line((16.4, 11.6), (13.4, 14.7)), 0.42)
+                .clear(Shape::Line((13.9, 11.6), (16.9, 14.7)), 0.42)
+        }
+        WebIcon::Original => d
+            .bubble(Frame { x: 6.3, y: 7.0, w: 11.4, h: 8.4, r: 2.4 }, 8.8, HALF)
+            .path(&[(9.75, 13.4), (12.0, 8.95), (14.25, 13.4)], 0.52)
+            .path(&[(10.6, 11.95), (13.4, 11.95)], 0.46),
+        WebIcon::LeaveTongue => d.bubble(Frame { x: 6.3, y: 7.0, w: 11.4, h: 8.4, r: 2.4 }, 8.8, HALF).struck(),
+        WebIcon::Globe => d.globe(),
+        WebIcon::LeaveSite => d.globe().struck(),
+        WebIcon::PageTongue => d
+            .frame(Frame { x: 7.56, y: 6.60, w: 8.88, h: 11.2, r: 1.4 }, 0.56)
+            .path(&[(9.85, 14.3), (12.0, 9.9), (14.15, 14.3)], 0.48)
+            .path(&[(10.65, 12.9), (13.35, 12.9)], 0.42),
+        WebIcon::Clock => d.ring(ROUND, 5.4, HALF).path(&[(12.0, 8.9), (12.0, 12.2), (14.3, 13.6)], 0.55),
+        WebIcon::Console => d.frame(WINDOW, HALF).path(&[(8.9, 10.3), (10.9, 12.2), (8.9, 14.1)], 0.52).path(&[(12.0, 14.2), (14.9, 14.2)], 0.50),
+        WebIcon::Devices => {
+            let phone = Frame { x: 12.60, y: 10.10, w: 4.80, h: 7.30, r: CORNER };
+            d.frame(Frame { x: 6.60, y: 7.10, w: 8.10, h: 10.30, r: CORNER }, HALF).clear(Shape::Full(Frame { x: 11.45, y: 8.95, w: 7.10, h: 9.60, r: 2.20 }), 0.0).frame(phone, HALF)
+        }
+        WebIcon::Record => d.ring(ROUND, 5.4, HALF).dot(ROUND, 2.9),
+        WebIcon::Puzzle => {
+            // Open on its left side and out on its right one, as the toolbar's.
+            let piece = Frame { x: 6.60, y: 7.90, w: 8.60, h: 9.10, r: CORNER };
+            let (y, neck, radius, out) = (12.45, 0.98, 1.50, 1.64);
+            d.frame(piece, HALF);
+            for edge in [piece.x, piece.x + piece.w] {
+                d.clear(Shape::Full(Frame { x: edge - 0.9, y: y - neck, w: 1.8, h: neck * 2.0, r: 0.0 }), 0.0);
+            }
+            let from = (neck / radius).asin();
+            for edge in [piece.x, piece.x + piece.w] {
+                let round: Vec<Point> = std::iter::once((edge, y - neck))
+                    .chain((0..=14).map(|n| {
+                        let turn = from + (std::f32::consts::TAU - from * 2.0) * n as f32 / 14.0;
+                        (edge + out - radius * turn.cos(), y - radius * turn.sin())
+                    }))
+                    .chain(std::iter::once((edge, y + neck)))
+                    .collect();
+                d.path(&round, HALF);
+            }
+            &mut d
+        }
     };
     d
 }
@@ -675,12 +747,14 @@ fn edges(icon: WebIcon) -> (Option<f32>, Option<f32>) {
         | WebIcon::FootBar
         | WebIcon::Keys => (6.0, 17.0),
         WebIcon::NewTab | WebIcon::Open => (7.0, 17.0),
-        WebIcon::Duplicate | WebIcon::Overview | WebIcon::Print | WebIcon::Desktop | WebIcon::SelectAll => (6.0, 18.0),
+        WebIcon::Duplicate | WebIcon::Overview | WebIcon::Print | WebIcon::Desktop | WebIcon::Devices | WebIcon::SelectAll => (6.0, 18.0),
         WebIcon::Lock | WebIcon::Unlock => (8.0, 18.0),
         WebIcon::Paste | WebIcon::Reader => (7.0, 18.0),
         WebIcon::Copy => (9.0, 18.0),
         WebIcon::Camera => (5.0, 16.0),
         WebIcon::Trash => return (None, Some(18.0)),
+        // The outline of one bubble and the foot of the other.
+        WebIcon::Translate => (4.73, 16.0),
         WebIcon::Save | WebIcon::Book | WebIcon::Windows => return (Some(6.0), None),
         WebIcon::BookAdd | WebIcon::Folder | WebIcon::FolderAdd => return (Some(5.0), None),
         WebIcon::Share => return (Some(7.0), None),

@@ -94,6 +94,32 @@ pub fn file_address(path: &str) -> String {
     address
 }
 
+/// The reverse of [`file_address`], for a person to read. `None` for any other address.
+pub fn file_named(address: &str) -> Option<String> {
+    let rest = address.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("file://")).map(|_| &address[7..])?;
+    let rest = rest.split(['?', '#']).next()?;
+    let path = super::settings::decode_query(&rest.replace('+', "%2B")).replace('/', "\\");
+    Some(path.strip_prefix('\\').map_or_else(|| format!(r"\\{path}"), str::to_string))
+}
+
+/// The address of the file or folder that `text` names in full as Windows writes it: from its drive,
+/// with either slash, or from the computer it is on (`\\nas\share`). In quotes too, as Explorer
+/// copies a path. Only for what a person typed or another program asks for: a page's own links and
+/// words go through [`super::resolve_input`], which takes no path, or a site could lead to a file.
+pub fn path_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    let path = text.strip_prefix('"').map_or(text, |rest| rest.strip_suffix('"').unwrap_or(rest));
+    let from_drive = |path: &str| matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    let from_computer = |path: &str| path.starts_with(|c: char| c.is_alphanumeric());
+    let whole = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        from_drive(rest) || rest.strip_prefix(r"UNC\").is_some_and(from_computer)
+    } else {
+        from_drive(path) || path.strip_prefix(r"\\").is_some_and(from_computer)
+    };
+    // No path has these: it is several of them, or words with one inside.
+    (whole && !path.chars().any(|c| c == '"' || c.is_control())).then(|| file_address(path))
+}
+
 /// The link as the HTML other programs paste: its title, leading there.
 pub fn link_html(link: &Link) -> String {
     let safe = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
@@ -163,6 +189,41 @@ mod tests {
         assert_eq!(file_address(r"C:\ação.txt"), "file:///C:/a%C3%A7%C3%A3o.txt");
         assert!(is_shown("A.PDF") && is_shown("a.b.html"));
         assert!(!is_shown("setup.exe") && !is_shown("a.zip") && !is_shown("html"));
+    }
+
+    #[test]
+    fn a_files_address_is_read_as_its_path() {
+        for path in [r"C:\Área de Trabalho\100% a+b #1.html", r"\\nas\fotos\a b.png", r"D:\"] {
+            assert_eq!(file_named(&file_address(path)).as_deref(), Some(path));
+        }
+        assert_eq!(file_named("FILE:///C:/a.html?b#c").as_deref(), Some(r"C:\a.html"));
+        for no in ["https://a.com/", "file:", "", "fíle:///a"] {
+            assert_eq!(file_named(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_told_from_words_however_it_is_written() {
+        for path in [
+            r"C:\Users\Ana\Downloads\conta.pdf",
+            "C:/Users/Ana/Downloads/conta.pdf",
+            r#""C:\Users\Ana\Downloads\conta.pdf""#,
+            " \"C:\\Users\\Ana\\Downloads\\conta.pdf\"\r\n",
+            // The closing quote is not typed yet.
+            r#""C:\Users\Ana\Downloads\conta.pdf"#,
+            r"\\?\C:\Users\Ana\Downloads\conta.pdf",
+        ] {
+            assert_eq!(path_address(path).as_deref(), Some("file:///C:/Users/Ana/Downloads/conta.pdf"), "{path}");
+        }
+        assert_eq!(path_address(r"c:\Área de Trabalho\100% ação #1.html").as_deref(), Some("file:///c:/%C3%81rea%20de%20Trabalho/100%25%20a%C3%A7%C3%A3o%20%231.html"));
+        assert_eq!(path_address(r"D:\").as_deref(), Some("file:///D:/"));
+        assert_eq!(path_address(r"\\nas\fotos\a b.png").as_deref(), Some("file://nas/fotos/a%20b.png"));
+        for no in [
+            "", "\"", "C:", "C:a.html", "index.html", "file:///C:/a.html", "https://a.com/", "//a.com/b", r"a\b", r"1:\a", r"é:\a", "what is C:\\Windows",
+            r#""C:\a.html" "C:\b.html""#, "C:\\a.html\nC:\\b.html", r"\\", r"\\.\PhysicalDrive0", r"\\?\GLOBALROOT\a", "rust book",
+        ] {
+            assert_eq!(path_address(no), None, "{no}");
+        }
     }
 
     #[test]

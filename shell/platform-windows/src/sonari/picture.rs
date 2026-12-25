@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use shell_core::sonari::encode_query;
 
+use super::together::Order;
 use super::web::Post;
 use super::{SonariApp, data_dir};
 use crate::app_window::MakoAppWindow;
@@ -39,7 +40,7 @@ pub(super) enum Want {
     Background,
 }
 
-fn unbase64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn unbase64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut held, mut bits) = (0u32, 0u32);
     for b in text.bytes() {
@@ -233,6 +234,10 @@ impl SonariApp {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
                 let post = lens_upload(&picture, now);
+                if self.is_app() {
+                    self.shared.order(Order::Show { profile: self.profile.clone(), url: post.url.clone(), post: Some(Box::new(post)) });
+                    return;
+                }
                 let id = self.open_tab(window, &post.url.clone(), true);
                 self.web.send_first(id, post);
                 self.after_switch(window);

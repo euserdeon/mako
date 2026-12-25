@@ -18,6 +18,7 @@ pub mod lyrics;
 pub mod menu_bar;
 pub mod mission_control;
 pub mod policy;
+pub mod site_app;
 pub mod spaces;
 pub mod spotlight;
 pub mod started_app;
@@ -107,6 +108,10 @@ pub use mission_control::{
     tab_selection,
 };
 pub use policy::should_show_in_dock;
+pub use site_app::{
+    SiteAppState, is_site_app, is_users_site_app, set_site_app_names, site_app_args, site_app_args_at, site_app_key,
+    site_app_name,
+};
 pub use spaces::{
     SpaceId, SpaceStep, Spaces, StripHit, StripLayout, StripMotion, add_steps, hit_strip, layout_strip,
     remove_button, remove_steps, space_key_name, steps_to, strip_band_holds,

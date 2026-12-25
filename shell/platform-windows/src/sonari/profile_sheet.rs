@@ -279,6 +279,10 @@ impl SonariApp {
         let Some(sheet) = self.sheets.get_mut(n) else {
             return;
         };
+        if matches!(sheet.ask.kind, AskKind::App(_)) {
+            sheet.focus = Some(part);
+            return self.use_app_part(n, part);
+        }
         let AskKind::Profile(new) = &mut sheet.ask.kind else {
             return;
         };
@@ -300,7 +304,7 @@ impl SonariApp {
     }
 
     /// Where `part` of the sheet in front is in the window.
-    fn sheet_rect(&self, part: Part) -> Option<RectF> {
+    pub(super) fn sheet_rect(&self, part: Part) -> Option<RectF> {
         let (_, rect) = self.sheet_geom.as_ref()?.parts.iter().find(|(p, _)| *p == part)?;
         Some(RectF::new(rect.x + self.layout.page.x, rect.y + self.layout.page.y, rect.width, rect.height))
     }

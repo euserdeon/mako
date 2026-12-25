@@ -17,8 +17,9 @@ use mako_ui::widgets::text_field::{SearchFieldLook, TextField, TextInputLook, dr
 use shell_core::SonariStrings;
 use shell_core::sonari::profiles::{Symbol, Tint};
 use shell_core::sonari::site_list::Topic;
+use shell_ui::WebIcon;
 
-use super::prefs::{Control, Key, Pane, PrefHit, Row, control_text, index_of};
+use super::prefs::{AppKey, Control, Key, Pane, PrefHit, Row, control_text, index_of};
 use super::prefs_list::{List, ListGeom, ListHit, ListState, ListView, Mark, button_ink};
 use super::prefs_lists::{Page, Side, SideMark, Style};
 use super::prefs_place::{GLYPH_ROOM, is_of_profiles, open_caption, side_measures};
@@ -269,7 +270,7 @@ impl PrefsGeom {
         let low = |r: RectF| (r, (6.0 * s).round());
         Some(match at {
             PrefHit::List(ListHit::Search | ListHit::AddField) => return None,
-            PrefHit::Control(Key::Homepage | Key::ProfileName) => return None,
+            PrefHit::Control(Key::Homepage | Key::ProfileName | Key::App(AppKey::Name)) => return None,
             // The field it opens has a ring of its own.
             PrefHit::Search if self.search.width > self.search.height * 2.0 => return None,
             PrefHit::Search => pill(self.search),
@@ -430,7 +431,7 @@ fn topic_color(topic: Topic, dark: bool) -> u32 {
         Topic::Permission(P::Camera | P::Microphone | P::WindowManagement | P::Clipboard) => [0xFF_8E8E93, 0xFF_98989D],
         Topic::Permission(P::Downloads) | Topic::Profile => [0xFF_AF52DE, 0xFF_BF5AF2],
         Topic::Permission(P::Notifications) => [0xFF_FF3B30, 0xFF_FF453A],
-        Topic::PopUps | Topic::Permission(P::Location | P::LocalFonts) => BLUE,
+        Topic::PopUps | Topic::Translation | Topic::Permission(P::Location | P::LocalFonts) => BLUE,
     };
     if dark { darker } else { light }
 }
@@ -612,7 +613,7 @@ impl Scene {
             self.draw_side_mark(&mut inside, &item.mark, mark, on, view, palette, s);
             let x = mark.right() + after * s;
             let ink = if on { 0xFF_FFFFFF } else { palette.primary };
-            self.text.draw_text_in_rect(&mut inside, &item.label, RectF::new(x, rect.y, rect.right() - 6.0 * s - x, rect.height), FontFace::Regular, body, ink);
+            self.text.draw_text_in_rect(&mut inside, &item.label, RectF::new(x, rect.y, rect.right() - 2.0 * s - x, rect.height), FontFace::Regular, body, ink);
         }
         draw_overlay_scrollbar(&mut inside, inner, at.scrolled, view.geom.side_most(), 1.0, false, palette, s);
         let (Some(add), Some(remove)) = (at.add, at.remove) else {
@@ -672,6 +673,7 @@ impl Scene {
                 Topic::AutoPlay => cup::PLAY_FILL,
                 Topic::Zoom => cup::SEARCH,
                 Topic::Darken => cup::CIRCLE_LEFTHALF_FILL,
+                Topic::Translation => return self.symbols.draw(canvas, WebIcon::Translate, (rect.center_x(), rect.center_y()), 0xFF_FFFFFF, s),
                 Topic::PopUps => cup::RECTANGLE_ON_RECTANGLE,
                 Topic::Apps => cup::SQUARE_GRID_2X2_FILL,
                 Topic::Profile => return self.profile_marks.draw(canvas, Symbol::Person, (rect.center_x(), rect.center_y()), rect.width * 0.54, 0xFF_FFFFFF),
@@ -726,7 +728,7 @@ impl Scene {
         }
         for (rect, symbol) in g.marks.iter().zip([Symbol::Person, Symbol::Badge, Symbol::Study]) {
             if view.page.style == Style::Notice {
-                self.draw_key_tile(canvas, *rect, palette, s);
+                self.draw_key_tile(canvas, view.pane, *rect, palette, s);
             } else {
                 self.profile_marks.draw(canvas, symbol, (rect.center_x(), rect.center_y()), rect.width * 0.84, with_alpha(palette.primary, 0.30));
             }
@@ -797,11 +799,11 @@ impl Scene {
         }
     }
 
-    /// The mark of the passwords: a key on a tile, as an app's icon.
-    fn draw_key_tile(&mut self, canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, s: f32) {
+    /// The mark of the passwords, or of another section, on a tile as an app's icon.
+    fn draw_key_tile(&mut self, canvas: &mut Canvas<'_>, pane: Pane, rect: RectF, palette: &Palette, s: f32) {
         let radius = (rect.width * 0.24).round();
         canvas.fill_rounded_gradient(rect, radius, mix(palette.blue, 0xFF_FFFFFF, 0.22), palette.blue);
-        self.pane_marks.draw(canvas, Pane::Passwords, (rect.center_x(), rect.center_y()), 0xFF_FFFFFF, s * 0.8);
+        self.pane_marks.draw(canvas, pane, (rect.center_x(), rect.center_y()), 0xFF_FFFFFF, s * 0.8);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1097,7 +1099,7 @@ mod tests {
             let (page, geom) = shot.placed(&mut scene, t, RectF::new(0.0, 0.0, w as f32, h as f32), s);
             assert_eq!(geom.panes.len(), Pane::ALL.len());
             assert!(geom.panes.windows(2).all(|p| p[0].1.right() <= p[1].1.x), "{lang:?}: one beside the other");
-            assert!(geom.panes[0].1.x >= 0.0 && geom.panes[12].1.right() <= w as f32, "{lang:?} at {s}: {:?}", geom.panes[12]);
+            assert!(geom.panes[0].1.x >= 0.0 && geom.panes.last().unwrap().1.right() <= w as f32, "{lang:?} at {s}: {:?}", geom.panes.last());
             for &(pane, rect) in &geom.panes {
                 assert_eq!(geom.hit_on(&page, false, rect.center_x(), rect.center_y()), Some(PrefHit::Pane(pane)));
             }

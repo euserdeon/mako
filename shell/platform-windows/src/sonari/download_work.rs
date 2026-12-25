@@ -558,9 +558,11 @@ impl SonariApp {
     /// Closing Sonari's last window would stop the files still coming: it asks first. True while it
     /// waits for the answer.
     pub(super) fn stays_for_files(&mut self, window: &mut MakoAppWindow) -> bool {
-        if self.is_settings() {
-            return false;
-        }
+        !self.is_settings() && !self.only_hides() && self.asks_for_files(window)
+    }
+
+    /// As [`Self::stays_for_files`], in a window that ends whatever it does when it is closed.
+    pub(super) fn asks_for_files(&mut self, window: &mut MakoAppWindow) -> bool {
         let coming = || self.library.downloads.items.iter().filter(|d| d.live && d.is_active());
         let (files, kept) = (coming().count(), coming().all(|d| d.kept));
         if files == 0 || self.leaves_anyway || self.closing || self.shared.has_others(window.hwnd(), &self.kin()) {

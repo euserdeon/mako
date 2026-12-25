@@ -51,6 +51,8 @@ enum Spot {
     Permit(usize),
     Star,
     Keep,
+    /// Around a page in Responsive Design Mode.
+    Viewport(super::responsive::Part),
 }
 
 /// What the mouse is over.
@@ -379,6 +381,7 @@ impl SonariApp {
             || self.page_pressed.is_some()
             || self.drag.is_some()
             || self.fav_held.is_some()
+            || self.ext_buttons.holds()
             || self.groups.held.is_some()
             || self.carry.holds()
             || self.adder.is_held()
@@ -386,7 +389,7 @@ impl SonariApp {
         let hangs = self.popover_panel.is_some()
             || self.downloads_open
             || self.site_panel.is_some()
-            || self.corner.is_some()
+            || self.web.overlay().is_some()
             || self.fav_menu.is_some()
             || self.privacy.panel_open()
             || self.privacy.report_open()
@@ -415,6 +418,8 @@ impl SonariApp {
             Some(Spot::Permit(n))
         } else if self.scene.site_chip_hover {
             Some(Spot::Site)
+        } else if let Some(part) = self.responsive_over() {
+            Some(Spot::Viewport(part))
         } else {
             self.hovered.filter(|hit| *hit != Hit::Address).map(Spot::Control)
         }
@@ -429,6 +434,7 @@ impl SonariApp {
             Spot::Star => t.tip_star_add,
             Spot::Keep if self.adder_shown().kept => t.sidebar_reading_list,
             Spot::Keep => t.menu_add_reading_list,
+            Spot::Viewport(part) => self.responsive_words(part),
             Spot::Control(hit) => match hit {
                 Hit::Address => return None,
                 // In the other layouts a card comes by the tab, with the page's picture and its name.
@@ -445,11 +451,13 @@ impl SonariApp {
                 Hit::Forward => t.tip_forward,
                 Hit::Home => t.tip_home,
                 Hit::PageMenu => t.tip_page_menu,
+                Hit::AppMenu => t.tip_app_menu,
                 Hit::Reload if self.tabs.active().is_some_and(|tab| tab.loading) => t.tip_stop,
                 Hit::Reload => t.tip_reload,
                 Hit::Share => t.tip_share,
                 Hit::Downloads => t.tip_downloads,
-                Hit::Extensions => t.tip_extensions,
+                Hit::Extension(n) => return self.extension_tip(n),
+                Hit::MoreExtensions => t.tip_extensions,
                 Hit::NewTab => t.tip_new_tab,
                 Hit::Overview | Hit::MoreTabs => t.tip_overview,
                 Hit::Favorites => t.tip_favorites,
@@ -459,6 +467,7 @@ impl SonariApp {
                 Hit::TabAudio(n) if self.tabs.all().get(n)?.muted => t.tip_unmute,
                 Hit::Sound if self.tabs.active()?.muted => t.tip_unmute,
                 Hit::TabAudio(_) | Hit::Sound => t.tip_mute,
+                Hit::Translate => return self.translate_tip(),
                 Hit::Tab(n) => return Some(self.tabs.all().get(n)?.label(t.new_tab).into_owned()),
                 Hit::Favorite(n) => {
                     let favorite = self.library.favorites.get(n)?;

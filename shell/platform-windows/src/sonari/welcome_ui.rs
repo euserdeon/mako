@@ -7,17 +7,22 @@ use std::time::{Duration, Instant};
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use mako_ui::widgets::switch::{SwitchMotion, SwitchPhysics, TRAVEL};
-use shell_core::Language;
-use shell_core::i18n::{LanguagePreference, sonari_strings_in};
+use shell_core::{Language, SonariStrings};
+use shell_core::i18n::{LanguagePreference, fill, sonari_strings_in};
 use shell_core::sonari::groups::GroupId;
 use shell_core::sonari::settings::{OpensWith, SearchEngine, SonariSettings, ThemeChoice, WindowButtons};
+use shell_core::sonari::translate::{self as tongues, Pack, megabytes};
 use shell_core::sonari::{OwnPage, START_URL};
 
 use super::glass_layer::GlassLayer;
+use super::glide::Scrolls;
 use super::import::{Browser, File, Outcome};
 use super::language::language_name;
 use super::prefs::{self, Key};
-use super::welcome::{self, Bringing, Geom, Look, Page, Part, Step};
+use super::prefs_translate::standing;
+use super::translate_packs::{PackState, together};
+use super::news::{self, Art, Played};
+use super::welcome::{self, Bringing, Geom, Getting, Look, Page, Part, Path, Step, Tongue};
 use super::{Damage, SonariApp, apps, browser_name, tokens};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 use crate::comp_backdrop::{Slide, WelcomeLayer, WelcomePanel};
@@ -26,6 +31,10 @@ use crate::comp_backdrop::{Slide, WelcomeLayer, WelcomePanel};
 const SHADE: f32 = 0.22;
 /// Its layer is let go once it has faded away.
 const GONE: Duration = Duration::from_millis(260);
+/// The panel is in its place before what is on it begins to move.
+const SETTLES: Duration = Duration::from_millis(320);
+/// How far an arrow goes through the news, in DIPs.
+const LINE: f32 = 56.0;
 /// The sides of the browsers' icons and of Sonari's own, in DIPs.
 const BROWSER_ICON: f32 = 24.0;
 const APP_ICON: f32 = 56.0;
@@ -41,10 +50,28 @@ struct Ground {
     icon: bool,
 }
 
+/// Why the screen opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Greet {
+    /// The profile is new.
+    New,
+    /// Asked for from the settings: the end goes to the Start Page.
+    Again,
+    /// Sonari learned to translate after this profile was made: only the page of the languages.
+    Tongues,
+    /// This version has news to tell, and then the languages where they were not offered yet.
+    News,
+    /// The news again, asked for from the settings.
+    NewsAgain,
+}
+
 struct Guide {
     step: Step,
-    /// Asked for from the settings: the end goes to the Start Page.
-    again: bool,
+    greet: Greet,
+    path: Path,
+    /// The languages chosen, to be brought once the way on is taken, and the packs asked for here.
+    wanted: Vec<&'static str>,
+    asked: Vec<&'static Pack>,
     languages: Vec<Option<LanguagePreference>>,
     /// The other browsers' programs, for their icons.
     programs: Vec<(Browser, String)>,
@@ -57,6 +84,15 @@ struct Guide {
     motion: Option<SwitchMotion<Key>>,
     /// What is on the layer now, and where its parts are.
     shown: Option<(Ground, Page, Geom)>,
+    /// All of a page that scrolls, and what it was drawn with: scrolling only moves it.
+    all: Option<(Page, Vec<u32>)>,
+    /// Since when each picture of the news is on its way, and how far it is.
+    begun: [Option<Instant>; Art::ALL.len()],
+    played: Played,
+    /// What they are made of, where this path tells the news.
+    plates: Option<news::Plates>,
+    /// When the screen opened.
+    since: Instant,
 }
 
 /// Where something is brought over from.
@@ -64,6 +100,66 @@ struct Guide {
 enum Source {
     Browser(Browser),
     File(File),
+}
+
+impl Guide {
+    /// Whether it is only what someone who knows Sonari already has not seen.
+    fn alone(&self) -> bool {
+        self.path.is_short()
+    }
+
+    /// Whether a picture of the news is on its way.
+    fn playing(&self) -> bool {
+        self.begun.iter().zip(self.played).any(|(begun, at)| begun.is_some() && at < news::STILL)
+    }
+
+    /// Begins the pictures that are seen now; at once where they are, when nothing is to `move`.
+    fn begin(&mut self, seen: impl Iterator<Item = usize>, moves: bool, now: Instant) {
+        for n in seen {
+            if self.begun[n].is_none() {
+                self.begun[n] = Some(now.max(self.since + SETTLES));
+                if !moves {
+                    self.played[n] = news::STILL;
+                }
+            }
+        }
+    }
+
+    /// The pictures as they are at `now`. Whether any moved.
+    fn play(&mut self, now: Instant) -> bool {
+        let before = self.played;
+        for (begun, at) in self.begun.iter().zip(&mut self.played) {
+            if let Some(begun) = begun.filter(|_| *at < news::STILL) {
+                *at = now.saturating_duration_since(begun).as_secs_f32().min(news::STILL);
+            }
+        }
+        self.played != before
+    }
+
+    /// How what was asked for on the page of the languages goes: nothing with nothing asked for, or
+    /// all of it stopped.
+    fn news(&self, state: impl Fn(&Pack) -> PackState, t: &SonariStrings) -> String {
+        let asked: Vec<(&Pack, PackState)> = self.asked.iter().map(|&pack| (pack, state(pack))).filter(|(_, state)| *state != PackState::Missing).collect();
+        if !self.alone() || asked.is_empty() {
+            return String::new();
+        }
+        let all: u64 = asked.iter().map(|(pack, _)| pack.packed()).sum();
+        let mb = |bytes: u64| fill(t.tr_megabytes, &[&megabytes(bytes)]);
+        match together(&asked) {
+            PackState::Ready => t.tr_ready.to_string(),
+            PackState::Failed => t.tr_did_not.to_string(),
+            PackState::Coming(here) => fill(t.download_progress_open, &[&mb((all as f64 * f64::from(here)) as u64), &mb(all)]),
+            PackState::Waiting | PackState::Missing => t.tr_waiting.to_string(),
+        }
+    }
+}
+
+/// `all` the languages to translate from, the most common first, and how many those are.
+fn offered(tongues: &'static str, all: &[&'static str]) -> (Vec<&'static str>, usize) {
+    let mut codes: Vec<&'static str> = tongues::POPULAR.into_iter().filter(|code| all.contains(code)).collect();
+    let popular = codes.len();
+    codes.extend(tongues::by_name(tongues, all).into_iter().filter(|code| !tongues::POPULAR.contains(code)));
+    (codes, popular)
 }
 
 #[derive(Default)]
@@ -103,8 +199,20 @@ impl Welcome {
         geom.part_at(page, x, y)
     }
 
+    /// Where the page shown is, and how far it goes; while a switch is held it stays.
+    pub(super) fn scroll(&self) -> Option<(f32, f32)> {
+        let guide = self.guide.as_ref().filter(|guide| !guide.switches.pressed)?;
+        guide.shown.as_ref().map(|(_, _, geom)| (guide.scroll, geom.most_scroll()))
+    }
+
+    pub(super) fn scroll_to(&mut self, to: f32) {
+        if let Some(guide) = self.guide.as_mut() {
+            guide.scroll = to;
+        }
+    }
+
     pub(super) fn moving(&self) -> bool {
-        self.going.is_some() || self.guide.as_ref().is_some_and(|guide| guide.switches.is_moving())
+        self.going.is_some() || self.guide.as_ref().is_some_and(|guide| guide.switches.is_moving() || guide.playing())
     }
 
     /// The pointer was taken away: nothing stays held.
@@ -173,9 +281,22 @@ fn paint(pixels: &mut Vec<u32>, (w, h): (f32, f32), draw: impl FnOnce(&mut Canva
 }
 
 impl SonariApp {
-    /// Opens the welcome screen: `again` from the settings, else because the profile is new. A
-    /// window without a compositor has no place for it, and leaves it for another time.
-    pub(super) fn open_welcome(&mut self, window: &mut MakoAppWindow, again: bool) {
+    /// Tells who has Sonari already what is new in it, once, and offers the languages it translates.
+    pub(super) fn tell_news(&mut self, window: &mut MakoAppWindow) {
+        let set = self.settings();
+        if self.private {
+            return;
+        }
+        if set.has_news(news::OF) {
+            self.open_welcome(window, Greet::News);
+        } else if set.welcomed && !set.translate.offered {
+            self.open_welcome(window, Greet::Tongues);
+        }
+    }
+
+    /// Opens the welcome screen for what `greet` says. A window without a compositor has no place for
+    /// it, and leaves it for another time.
+    pub(super) fn open_welcome(&mut self, window: &mut MakoAppWindow, greet: Greet) {
         if self.welcome.open() {
             return;
         }
@@ -201,9 +322,18 @@ impl SonariApp {
         self.welcome.layer = Some(layer);
         self.welcome.going = None;
         self.welcome.tabs = None;
+        let path = match greet {
+            Greet::New | Greet::Again => Path::WHOLE,
+            Greet::Tongues => Path::TONGUES,
+            Greet::News if !self.settings().translate.offered => Path::NEWS_AND_TONGUES,
+            Greet::News | Greet::NewsAgain => Path::NEWS,
+        };
         self.welcome.guide = Some(Guide {
-            step: Step::default(),
-            again,
+            step: path.first(),
+            greet,
+            path,
+            wanted: Vec::new(),
+            asked: Vec::new(),
             languages,
             programs,
             hover: None,
@@ -214,6 +344,11 @@ impl SonariApp {
             switches: SwitchPhysics::default(),
             motion: None,
             shown: None,
+            all: None,
+            begun: Default::default(),
+            played: Played::default(),
+            plates: path.has(Step::News).then(news::Plates::open),
+            since: Instant::now(),
         });
         self.take_keyboard(window);
         self.leave_controls();
@@ -223,6 +358,10 @@ impl SonariApp {
 
     /// Puts the screen away for good: gone through (`done`), or left for later.
     fn end_welcome(&mut self, window: &mut MakoAppWindow, done: bool) {
+        if done {
+            // Chosen, and gone past without the button.
+            self.fetch_wanted();
+        }
         let Some(guide) = self.welcome.guide.take() else {
             return;
         };
@@ -234,14 +373,16 @@ impl SonariApp {
         self.popover_panel = None;
         self.list_dirty = true;
         self.mark_chrome();
-        if !self.settings().welcomed {
-            self.prefs.settings.welcomed = true;
+        let set = &mut self.prefs.settings;
+        if !set.welcomed || !set.translate.offered || set.has_news(news::OF) {
+            // Who has just met Sonari has no news to be told.
+            (set.welcomed, set.translate.offered, set.news_told) = (true, true, news::OF.to_string());
             self.settings_changed(window);
         }
         let tabs = self.welcome.tabs.take().filter(|_| done);
         if tabs.is_some() {
             self.show_set(window, tabs, true);
-        } else if done && guide.again {
+        } else if done && guide.greet == Greet::Again {
             self.open_own(window, START_URL, |page| matches!(page, OwnPage::NewTab));
         } else {
             self.focus_page(window);
@@ -264,8 +405,15 @@ impl SonariApp {
             true => [ThemeChoice::Device, ThemeChoice::Light, ThemeChoice::Dark].iter().position(|&c| c == set.theme),
             false => welcome::LAYOUTS.iter().position(|&l| l == set.tab_layout),
         };
+        let (tongues, popular, picked) = if guide.step == Step::Tongues { self.tongues_offered(guide) } else { Default::default() };
         Page {
             step: guide.step,
+            tongues,
+            popular,
+            picked,
+            path: guide.path,
+            asked: !guide.asked.is_empty(),
+            news: guide.news(|pack| self.web.packs().state(pack), t),
             languages: guide.languages.iter().map(|&choice| language_name(choice, t)).collect(),
             language: guide.languages.iter().position(|&choice| choice == set.language).unwrap_or(0),
             theme: place(true).unwrap_or(0),
@@ -299,6 +447,69 @@ impl SonariApp {
             focus: guide.focus,
             scroll: guide.scroll,
             motion: guide.motion,
+            played: guide.played,
+        }
+    }
+
+    /// The languages of their page, how many are the most common, and how much those chosen take to
+    /// download.
+    fn tongues_offered(&self, guide: &Guide) -> (Vec<Tongue>, usize, u64) {
+        let (names, into) = (self.strings().tongues, self.reads_in());
+        let known = self.web.packs().known();
+        let (codes, popular) = offered(names, &self.settings().translate.sources(self.reader()));
+        let tongue = |&code: &&'static str| {
+            let (state, bytes) = standing(&known, code, into);
+            let state = match state {
+                PackState::Ready => Getting::Ready,
+                PackState::Coming(here) => Getting::Coming(here),
+                PackState::Waiting => Getting::Waiting,
+                _ if guide.wanted.contains(&code) => Getting::Wanted,
+                PackState::Failed => Getting::Failed,
+                PackState::Missing => Getting::Offered,
+            };
+            Tongue { code, name: tongues::name_alone(names, code), bytes, state }
+        };
+        let picked = self.wanted_packs(guide).iter().map(|pack| pack.packed()).sum();
+        (codes.iter().map(tongue).collect(), popular, picked)
+    }
+
+    /// What the languages chosen take that is neither here nor on its way.
+    fn wanted_packs(&self, guide: &Guide) -> Vec<&'static Pack> {
+        let (packs, into) = (self.web.packs(), self.reads_in());
+        // The language pages are read in may be another since they were chosen.
+        let from: Vec<&'static str> = tongues::sources(into).into_iter().filter(|code| guide.wanted.contains(code)).collect();
+        tongues::needed(&from, into).into_iter().filter(|pack| matches!(packs.state(pack), PackState::Missing | PackState::Failed)).collect()
+    }
+
+    /// Brings what was chosen. False when that is nothing.
+    fn fetch_wanted(&mut self) -> bool {
+        let wanted = self.welcome.guide.as_ref().map(|guide| self.wanted_packs(guide)).unwrap_or_default();
+        let Some(guide) = self.welcome.guide.as_mut().filter(|_| !wanted.is_empty()) else {
+            return false;
+        };
+        guide.wanted.clear();
+        guide.asked.extend(wanted.iter().filter(|pack| !guide.asked.contains(pack)).copied().collect::<Vec<_>>());
+        self.web.packs().get(&wanted);
+        true
+    }
+
+    /// Language `n` of the page: chosen or not, or brought no more.
+    fn press_tongue(&mut self, n: usize) {
+        let into = self.reads_in();
+        let Some(&code) = offered(self.strings().tongues, &self.settings().translate.sources(self.reader())).0.get(n) else {
+            return;
+        };
+        match standing(&self.web.packs().known(), code, into).0 {
+            PackState::Ready => {}
+            PackState::Coming(_) | PackState::Waiting => self.stop_language(code),
+            PackState::Missing | PackState::Failed => {
+                if let Some(guide) = self.welcome.guide.as_mut() {
+                    match guide.wanted.iter().position(|one| *one == code) {
+                        Some(at) => drop(guide.wanted.remove(at)),
+                        None => guide.wanted.push(code),
+                    }
+                }
+            }
         }
     }
 
@@ -340,9 +551,16 @@ impl SonariApp {
             return;
         }
         let rect = ground.panel.rect;
-        let geom = welcome::geometry(&mut self.scene.text, &page, t, rect.width, rect.height, s);
+        // Scrolling moves what is there: to measure every name again took most of each frame.
+        let laid = guide.shown.as_ref().filter(|(_, before, _)| !fresh && before.laid_as(&page));
+        let geom = match laid {
+            Some((.., geom)) => geom.clone(),
+            None => welcome::geometry(&mut self.scene.text, &page, t, rect.width, rect.height, s),
+        };
         page.scroll = page.scroll.clamp(0.0, geom.most_scroll());
         guide.scroll = page.scroll;
+        guide.begin(welcome::begun(&geom, page.scroll), !self.reduced_motion(), Instant::now());
+        page.played = guide.played;
         let icon_of = |browser: Browser| {
             let exe = guide.programs.iter().find(|(b, _)| *b == browser).map(|(_, exe)| exe)?;
             self.file_icons.get(exe)
@@ -351,8 +569,10 @@ impl SonariApp {
             palette,
             glass: self.appearance.glass,
             s,
+            lang: self.lang,
             app,
             icons: page.browsers.iter().map(|(browser, ..)| icon_of(*browser)).collect(),
+            plates: guide.plates.as_ref(),
         };
         let Some(layer) = self.welcome.layer.as_mut() else {
             return;
@@ -366,12 +586,35 @@ impl SonariApp {
         let before = guide.shown.as_ref().map(|(_, page, _)| page).filter(|_| !fresh);
         if before.is_none_or(|before| before.above() != page.above()) {
             let scene = &mut self.scene;
-            let size = paint(pixels, (rect.width, geom.foot), |canvas| {
-                welcome::draw_page(canvas, &mut scene.text, &mut scene.glyphs, &page, &geom, t, &look);
-            });
+            let mut draw = |canvas: &mut Canvas<'_>, page: &Page, geom: &Geom| welcome::draw_page(canvas, &mut scene.text, &mut scene.glyphs, page, geom, t, &look);
+            let size = if geom.most_scroll() > 0.0 {
+                let still = Page { scroll: 0.0, ..page.above() };
+                let of = |page: &Page| Page { played: Played::default(), ..page.clone() };
+                let kept = guide.all.take().filter(|(before, _)| !fresh && of(before) == of(&still));
+                let whole = geom.unrolled();
+                let kept = match kept {
+                    Some((before, mut all)) if before.played != still.played => {
+                        // Only the pictures on their way are drawn again.
+                        let (w, h) = (rect.width as usize, whole.foot as usize);
+                        welcome::draw_moved(&mut Canvas::new(&mut all, w, h), &mut scene.text, &still, &before.played, &whole, &look);
+                        (still, all)
+                    }
+                    Some(kept) => kept,
+                    None => {
+                        let mut all = Vec::new();
+                        paint(&mut all, (rect.width, whole.foot), |canvas| draw(canvas, &still, &whole));
+                        (still, all)
+                    }
+                };
+                let (_, all) = guide.all.insert(kept);
+                paint(pixels, (rect.width, geom.foot), |canvas| welcome::draw_rolled(canvas, all, &geom, page.scroll, &palette, s))
+            } else {
+                guide.all = None;
+                paint(pixels, (rect.width, geom.foot), |canvas| draw(canvas, &page, &geom))
+            };
             let _ = layer.page(size, pixels, std::mem::replace(&mut guide.slide, Slide::Stay));
         }
-        if before.is_none_or(|before| before.below() != page.below()) {
+        if before.is_none_or(|before| before.below(t) != page.below(t)) {
             let text = &mut self.scene.text;
             let size = paint(pixels, (rect.width, geom.height - geom.foot), |canvas| welcome::draw_foot(canvas, text, &page, &geom, t, &look));
             let _ = layer.foot((0.0, geom.foot), size, pixels);
@@ -460,18 +703,8 @@ impl SonariApp {
         if !self.welcome_answers() {
             return false;
         }
-        self.welcome_scroll(by);
+        self.glide_by(Scrolls::Welcome, by);
         true
-    }
-
-    fn welcome_scroll(&mut self, by: f32) {
-        if let Some(guide) = self.welcome.guide.as_mut()
-            && !guide.switches.pressed
-            && let Some((_, _, geom)) = guide.shown.as_ref()
-        {
-            let to = (guide.scroll + by).clamp(0.0, geom.most_scroll());
-            self.list_dirty |= std::mem::replace(&mut guide.scroll, to) != to;
-        }
     }
 
     /// The switch `part` is, and whether it is on.
@@ -494,22 +727,48 @@ impl SonariApp {
         };
         let (page, focus) = (self.welcome_page(guide), guide.focus);
         let room = guide.shown.as_ref().map_or(0.0, |(_, _, geom)| geom.view.height * 0.8);
+        let most = guide.shown.as_ref().map_or(0.0, |(_, _, geom)| geom.most_scroll());
+        let tongue = focus.and_then(|part| if let Part::Tongue(n) = part { Some(n) } else { None });
         match key {
             vk::TAB if !mods.ctrl && !mods.alt => self.welcome_focus(page.cycle(focus, mods.shift)),
-            vk::LEFT if mods.alt => self.welcome_go(page.step.back()),
-            vk::RIGHT if mods.alt => self.welcome_go(page.step.next()),
-            vk::OEM_OPEN_BRACKET if mods.ctrl => self.welcome_go(page.step.back()),
-            vk::OEM_CLOSE_BRACKET if mods.ctrl => self.welcome_go(page.step.next()),
-            vk::BROWSER_BACK => self.welcome_go(page.step.back()),
-            vk::BROWSER_FORWARD => self.welcome_go(page.step.next()),
+            vk::LEFT if mods.alt => self.welcome_go(page.back()),
+            vk::RIGHT if mods.alt => self.welcome_go(page.next()),
+            vk::OEM_OPEN_BRACKET if mods.ctrl => self.welcome_go(page.back()),
+            vk::OEM_CLOSE_BRACKET if mods.ctrl => self.welcome_go(page.next()),
+            vk::BROWSER_BACK => self.welcome_go(page.back()),
+            vk::BROWSER_FORWARD => self.welcome_go(page.next()),
+            // Among the languages they only go: Space is what chooses.
+            vk::LEFT | vk::UP | vk::RIGHT | vk::DOWN if tongue.is_some() && !mods.ctrl && !mods.alt => {
+                let way = match key {
+                    vk::LEFT => (-1, 0),
+                    vk::RIGHT => (1, 0),
+                    vk::UP => (0, -1),
+                    _ => (0, 1),
+                };
+                let geom = guide.shown.as_ref().map(|(_, _, geom)| geom);
+                if let Some(part) = tongue.zip(geom).and_then(|(n, geom)| geom.beside(n, way)) {
+                    self.welcome_focus(Some(part));
+                }
+            }
             vk::LEFT | vk::UP | vk::RIGHT | vk::DOWN if !mods.ctrl && !mods.alt => {
                 if let Some(part) = page.arrow(focus, matches!(key, vk::LEFT | vk::UP)) {
                     self.welcome_focus(Some(part));
                     self.welcome_act(window, part);
                 }
             }
-            vk::PAGE_UP => self.welcome_scroll(-room),
-            vk::PAGE_DOWN => self.welcome_scroll(room),
+            // Nothing on the page of the news takes them: they go through it.
+            vk::UP | vk::DOWN | vk::SPACE if page.step == Step::News && focus.is_none() && !mods.ctrl && !mods.alt => {
+                let by = if key == vk::SPACE { room } else { LINE * self.scale };
+                let back = key == vk::UP || (key == vk::SPACE && mods.shift);
+                self.glide_by(Scrolls::Welcome, if back { -by } else { by });
+            }
+            vk::HOME | vk::END => {
+                let to = if key == vk::HOME { 0.0 } else { most };
+                self.glide_to(Scrolls::Welcome, to);
+            }
+            vk::PAGE_UP | vk::PAGE_DOWN => {
+                self.glide_by(Scrolls::Welcome, if key == vk::PAGE_UP { -room } else { room });
+            }
             vk::SPACE => {
                 if let Some(part) = focus {
                     if let Some((key, on)) = self.welcome_switch(focus) {
@@ -537,21 +796,20 @@ impl SonariApp {
         let s = self.scale;
         if let Some(guide) = self.welcome.guide.as_mut() {
             guide.focus = part;
-            if let Some(part) = part
-                && let Some((_, _, geom)) = guide.shown.as_ref()
-            {
-                guide.scroll = geom.reveal(part, guide.scroll, s);
-            }
+            let shown = part.zip(guide.shown.as_ref()).map(|(part, (_, _, geom))| geom.reveal(part, guide.scroll, s));
             self.list_dirty = true;
+            if let Some(to) = shown {
+                self.glide_to(Scrolls::Welcome, to);
+            }
         }
     }
 
     /// The mouse's own buttons for back and forward.
     pub(super) fn welcome_side(&mut self, forward: bool) {
         if self.welcome_answers()
-            && let Some(step) = self.welcome.guide.as_ref().map(|guide| guide.step)
+            && let Some((path, step)) = self.welcome.guide.as_ref().map(|guide| (guide.path, guide.step))
         {
-            self.welcome_go(if forward { step.next() } else { step.back() });
+            self.welcome_go(if forward { path.next(step) } else { path.back(step) });
         }
     }
 
@@ -559,11 +817,13 @@ impl SonariApp {
         let Some((guide, to)) = self.welcome.guide.as_mut().zip(to) else {
             return;
         };
-        guide.slide = if to.index() > guide.step.index() { Slide::Forward } else { Slide::Back };
+        let path = guide.path;
+        guide.slide = if path.index(to) > path.index(guide.step) { Slide::Forward } else { Slide::Back };
         guide.step = to;
         guide.scroll = 0.0;
+        self.glide.stop();
         // The keyboard stays on the button it pressed, where the next page has it too.
-        guide.focus = guide.focus.filter(|&part| part == Part::Next || (part == Part::Back && to.back().is_some()) || (part == Part::Later && to.next().is_some()));
+        guide.focus = guide.focus.filter(|&part| part == Part::Next || (part == Part::Back && path.back(to).is_some()) || (part == Part::Later && path.next(to).is_some()));
         guide.hover = None;
         self.list_dirty = true;
     }
@@ -573,7 +833,7 @@ impl SonariApp {
         let Some(guide) = self.welcome.guide.as_ref() else {
             return;
         };
-        let step = guide.step;
+        let (step, path, alone) = (guide.step, guide.path, guide.alone());
         match part {
             Part::Language(n) => {
                 let Some(&choice) = guide.languages.get(n) else {
@@ -614,9 +874,17 @@ impl SonariApp {
             }
             Part::DownloadFolder => self.pending_folder = true,
             Part::DefaultBrowser => super::input::make_default_browser(),
-            Part::Back => self.welcome_go(step.back()),
+            Part::Tongue(n) => self.press_tongue(n),
+            Part::Back => self.welcome_go(path.back(step)),
+            Part::Changes => {
+                self.end_welcome(window, false);
+                self.open_tab(window, &super::update::page_of(news::OF), true);
+                self.after_switch(window);
+            }
             Part::Later => self.end_welcome(window, false),
-            Part::Next => match step.next() {
+            // Alone, the page stays to show them come.
+            Part::Next if step == Step::Tongues && self.fetch_wanted() && alone => {}
+            Part::Next => match path.next(step) {
                 Some(next) => self.welcome_go(Some(next)),
                 None => self.end_welcome(window, true),
             },
@@ -628,6 +896,9 @@ impl SonariApp {
     pub(super) fn step_welcome(&mut self, now: Instant) {
         if self.welcome.going.is_some_and(|since| since.elapsed() >= GONE) {
             (self.welcome.layer, self.welcome.going) = (None, None);
+        }
+        if let Some(guide) = self.welcome.guide.as_mut().filter(|guide| guide.playing()) {
+            self.list_dirty |= guide.play(now);
         }
         let Some(key) = self.welcome.guide.as_ref().and_then(|guide| guide.switches.control) else {
             return;
@@ -651,7 +922,10 @@ mod tests {
     fn guide() -> Guide {
         Guide {
             step: Step::default(),
-            again: false,
+            greet: Greet::New,
+            path: Path::WHOLE,
+            wanted: Vec::new(),
+            asked: Vec::new(),
             languages: Vec::new(),
             programs: Vec::new(),
             hover: None,
@@ -662,7 +936,51 @@ mod tests {
             switches: SwitchPhysics::default(),
             motion: None,
             shown: None,
+            all: None,
+            begun: Default::default(),
+            played: Played::default(),
+            plates: None,
+            since: Instant::now(),
         }
+    }
+
+    #[test]
+    fn the_commonest_languages_come_first_and_each_is_there_once() {
+        for lang in Language::ALL {
+            let names = sonari_strings_in(lang).tongues;
+            for into in ["pt", "en", "sq"] {
+                let (codes, popular) = offered(names, &tongues::sources(into));
+                assert_eq!(popular, if into == "sq" { 12 } else { 11 }, "the one read in is not among them");
+                assert!(!codes.contains(&into) && codes.len() == tongues::sources(into).len(), "{lang:?} {into}");
+                let mut once = codes.clone();
+                once.sort_unstable();
+                once.dedup();
+                assert_eq!(once.len(), codes.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_foot_tells_how_what_was_asked_for_goes() {
+        let t = sonari_strings_in(Language::EnUs);
+        let pack = |from, into| tongues::pack(from, into).expect("listed");
+        let (es, en) = (pack("es", "en"), pack("en", "pt"));
+        let of = |greet, asked: &[&'static Pack], states: [PackState; 2]| {
+            let path = if greet == Greet::Tongues { Path::TONGUES } else { Path::WHOLE };
+            let guide = Guide { greet, path, asked: asked.to_vec(), ..guide() };
+            guide.news(|one| states[usize::from(one != es)], t)
+        };
+        use PackState::{Coming, Failed, Missing, Ready, Waiting};
+        assert_eq!(of(Greet::Tongues, &[], [Ready; 2]), "", "nothing was asked for");
+        assert_eq!(of(Greet::New, &[es, en], [Ready; 2]), "", "the dots are there");
+        assert_eq!(of(Greet::Tongues, &[es, en], [Ready; 2]), t.tr_ready);
+        assert_eq!(of(Greet::Tongues, &[es, en], [Ready, Failed]), t.tr_did_not);
+        assert_eq!(of(Greet::Tongues, &[es, en], [Missing; 2]), "", "all of it was stopped");
+        assert_eq!(of(Greet::Tongues, &[es, en], [Ready, Missing]), t.tr_ready, "what was stopped is not waited for");
+        let half = of(Greet::Tongues, &[es, en], [Ready, Waiting]);
+        let all = megabytes(es.packed() + en.packed());
+        assert!(half.ends_with(&format!("of {all} MB")) || half == t.tr_waiting, "{half}");
+        assert!(of(Greet::Tongues, &[es, en], [Ready, Coming(0.5)]).ends_with(&format!("of {all} MB")));
     }
 
     #[test]
@@ -687,6 +1005,28 @@ mod tests {
         assert!(welcome.moving() && !welcome.open(), "until its layer is gone");
         welcome.lose_layer();
         assert!(!welcome.moving());
+    }
+
+    #[test]
+    fn the_pictures_of_the_news_move_once_when_they_are_seen() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut guide = Guide { path: Path::NEWS, step: Step::News, since: start, ..guide() };
+        assert!(!guide.playing() && !guide.play(ms(50)), "nothing is seen yet");
+        guide.begin([0, 1].into_iter(), true, start);
+        assert!(guide.playing() && !guide.play(ms(300)), "the panel is still coming");
+        assert!(guide.play(ms(700)) && guide.played[0] > 0.3 && guide.played[2] == 0.0);
+        guide.play(ms(10_000));
+        assert_eq!(guide.played[..3], [news::STILL, news::STILL, 0.0]);
+        assert!(!guide.playing(), "it settles");
+        // One further down begins once it is there, and those before stay as they are.
+        guide.begin([1, 2].into_iter(), true, ms(10_000));
+        guide.play(ms(10_500));
+        assert!(guide.playing() && guide.played[1] == news::STILL && (guide.played[2] - 0.5).abs() < 0.01);
+        // With nothing to move it is where it stays at once.
+        guide.begin([3, 4].into_iter(), false, ms(10_500));
+        guide.play(ms(20_000));
+        assert!(!guide.playing() && guide.played == [news::STILL; Art::ALL.len()]);
     }
 
     #[test]

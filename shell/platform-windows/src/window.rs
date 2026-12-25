@@ -311,6 +311,8 @@ pub enum ContextMenuAction {
     StackOpenInFinder,
     StackRemove,
     AddFolderToDock,
+    /// Opens the app of a site at one of the site's own shortcuts.
+    SiteShortcut(usize),
     /// Gives the app another icon, chosen with Windows' file picker.
     ChangeIcon,
     /// Gives the app its own icon back.
@@ -336,6 +338,8 @@ pub struct ContextMenuState {
     pub stack_state: Option<PinnedStack>,
     /// `Some(window)` when right-clicked on a minimized window's tile.
     pub minimized_window: Option<WindowId>,
+    /// The shortcuts of the site the right-clicked app was made of (`site_apps`).
+    pub item_shortcuts: Vec<String>,
     /// Whether the right-clicked app has an icon given to it (`custom_icons`).
     pub item_has_custom_icon: bool,
     pub replace_taskbar: bool,
@@ -1946,6 +1950,7 @@ impl PendingContextMenu {
         const CMD_REMOVE_RECENT: u32 = 1065;
         const CMD_CHANGE_ICON: u32 = 1066;
         const CMD_RESTORE_ICON: u32 = 1067;
+        const CMD_SHORTCUT_BASE: u32 = 1100;
         const CMD_WINDOW_BASE: u32 = 2000;
         let s = ui_strings(state.lang);
         let state_minimized = state.minimized_window;
@@ -2146,6 +2151,20 @@ impl PendingContextMenu {
                         enabled: true,
                     });
                 }
+                entries.push(GlassMenuEntry::Separator);
+            }
+            for (idx, name) in state.item_shortcuts.iter().enumerate() {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_SHORTCUT_BASE + idx as u32,
+                    label: name.clone(),
+                    icon: GlassMenuIcon::None,
+                    shortcut_text: None,
+                    checked: false,
+                    destructive: false,
+                    enabled: true,
+                });
+            }
+            if !state.item_shortcuts.is_empty() {
                 entries.push(GlassMenuEntry::Separator);
             }
             if state.item_is_recent && !is_running && !is_pinned {
@@ -2362,6 +2381,9 @@ impl PendingContextMenu {
                 listed_windows
                     .get(idx)
                     .map(|w| ContextMenuAction::FocusWindow(w.id))
+            }
+            id if (CMD_SHORTCUT_BASE..CMD_WINDOW_BASE).contains(&id) => {
+                Some(ContextMenuAction::SiteShortcut((id - CMD_SHORTCUT_BASE) as usize))
             }
             CMD_MINIMIZE_SINGLE => listed_windows
                 .first()

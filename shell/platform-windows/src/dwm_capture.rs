@@ -2185,7 +2185,7 @@ pub(crate) fn dwm_capture_loop(
                         item_size,
                     )
                     && let Ok(session) = pool.CreateCaptureSession(&item)
-                    && session.SetIsBorderRequired(false).is_ok()
+                    && crate::windows_ten::without_border(&session).is_ok()
                 {
                     let _ = session.SetIsCursorCaptureEnabled(false);
                     let ready_cb = Arc::clone(&frame_ready);

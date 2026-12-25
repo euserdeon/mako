@@ -32,6 +32,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # Unpacks Chrome extension packages for Sonari, and tells which key signed one.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 sha2 = "0.11"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json.workspace = true
 windows-wv = { package = "windows", version = "0.62", features = [
     "Win32_Foundation",
@@ -42,6 +43,7 @@ windows-core-wv = { package = "windows-core", version = "0.62" }
 windows = { version = "0.101", features = [
     "ApplicationModel",
     "Data_Pdf",
+    "Data_Xml_Dom",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",

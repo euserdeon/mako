@@ -275,6 +275,15 @@ impl Scene {
         put(self, rect, argb);
     }
 
+    /// `say`, in letters a little smaller where that is what it takes for the words to be whole.
+    #[allow(clippy::too_many_arguments)]
+    fn say_whole(&mut self, canvas: &mut Canvas<'_>, ink: &Ink, text: &str, rect: RectF, along: Along, face: FontFace, size: f32, argb: u32) {
+        let px = (size * ink.s).round();
+        let wide = self.text.measure_width(text, face, px).ceil();
+        let px = if wide > rect.width { (px * (rect.width / wide).max(0.8)).floor() } else { px };
+        self.say(canvas, ink, text, rect, along, face, px / ink.s, argb);
+    }
+
     /// How large digits are in `rect`, up to `most` pixels, and how wide that makes them.
     fn digits_fit(&mut self, text: &str, rect: RectF, face: FontFace, most: f32) -> (f32, f32) {
         let mut wide = |c: char| self.text.measure_width(c.encode_utf8(&mut [0; 4]), face, DIGITS_AT);
@@ -419,12 +428,36 @@ impl Scene {
             self.say(canvas, ink, title, line, Along::Left, FontFace::Semibold, Typography::FOOTNOTE, ink.soft());
             top = rect.y + 30.0 * s + ((rect.height - 80.0 * s) * 0.5).max(0.0);
         }
-        let wide = (rect.width - PAD * s * 2.0) / 4.0;
-        for (n, (name, value)) in cells.iter().enumerate() {
-            let x = rect.x + PAD * s + wide * n as f32;
-            let at = |y: f32, h: f32| RectF::new(x, top + y * s, wide - 8.0 * s, h * s);
-            self.say(canvas, ink, value, at(0.0, 22.0), Along::Left, FontFace::Semibold, 17.0, ink.main());
-            self.say(canvas, ink, name, at(22.0, 16.0), Along::Left, FontFace::Regular, Typography::CAPTION, ink.soft());
+        let (size, columns) = self.monitor_columns(rect.width - PAD * s * 2.0, s, cells);
+        let mut x = rect.x + PAD * s;
+        for ((name, value), (column, wide)) in cells.iter().zip(columns) {
+            let at = |y: f32, h: f32| RectF::new(x, top + y * s, wide, h * s);
+            self.say_whole(canvas, ink, value, at(0.0, 22.0), Along::Left, FontFace::Semibold, 17.0, ink.main());
+            self.say(canvas, ink, name, at(22.0, 16.0), Along::Left, FontFace::Regular, size, ink.soft());
+            x += column;
+        }
+    }
+
+    /// How large the names of the monitor are, and in `inside` pixels how far each of its columns
+    /// goes and how wide its words may be: all the same where that is enough, or else as each name
+    /// needs. The figures do not count, for the columns to stay where they are as they run.
+    fn monitor_columns(&mut self, inside: f32, s: f32, cells: &[(String, String); 4]) -> (f32, [(f32, f32); 4]) {
+        let (even, least) = (inside / 4.0, 5.0 * s);
+        let mut size = Typography::CAPTION;
+        loop {
+            let needs: [f32; 4] = std::array::from_fn(|n| {
+                let name = self.text.measure_width(&cells[n].0, FontFace::Regular, (size * s).round()).ceil() + s;
+                // And what their longest figures need: "1,24 GB", "12,4%".
+                name.max([66.0, 44.0, 53.0, 47.0][n] * s)
+            });
+            if needs.iter().all(|need| need + 8.0 * s <= even) {
+                return (size, [(even, even - 8.0 * s); 4]);
+            }
+            let gap = (inside - needs.iter().sum::<f32>()) / 3.0;
+            if gap >= least || size <= 10.0 {
+                return (size, needs.map(|need| (need + gap.max(least), need)));
+            }
+            size -= 1.0;
         }
     }
 
@@ -665,12 +698,14 @@ impl Scene {
         let top = inside.y + ((inside.height - tall * shown as f32) * 0.5).max(0.0);
         for (n, city) in cities.iter().take(shown).enumerate() {
             let line = RectF::new(inside.x, top + tall * n as f32, inside.width, tall);
-            let clock = 62.0 * s * k;
+            let most = RectF::new(line.right() - 62.0 * s * k, line.y, 62.0 * s * k, tall * 0.95);
+            // The name has all that the time leaves.
+            let clock = self.digits_fit(&city.text, most, FontFace::Regular, 23.0 * k * s).1.ceil() + 6.0 * s;
             let words = |y: f32, h: f32| RectF::new(line.x, line.y + y * s * k, line.width - clock, h * s * k);
-            self.say(canvas, ink, &city.name, words(3.0, 18.0), Along::Left, FontFace::Semibold, Typography::BODY * k.min(1.3), ink.main());
+            self.say_whole(canvas, ink, &city.name, words(3.0, 18.0), Along::Left, FontFace::Semibold, Typography::BODY * k.min(1.3), ink.main());
             let far = self.city_detail(&city.detail, line.width - clock, Typography::CAPTION * k.min(1.25) * s);
-            self.say(canvas, ink, far, words(20.0, 15.0), Along::Left, FontFace::Regular, Typography::CAPTION * k.min(1.25), ink.soft());
-            self.digits(canvas, ink, &city.text, RectF::new(line.right() - clock, line.y, clock, tall * 0.95), Along::Right, FontFace::Regular, 23.0 * k, ink.main());
+            self.say_whole(canvas, ink, far, words(20.0, 15.0), Along::Left, FontFace::Regular, Typography::CAPTION * k.min(1.25), ink.soft());
+            self.digits(canvas, ink, &city.text, most, Along::Right, FontFace::Regular, 23.0 * k, ink.main());
         }
     }
 
@@ -999,7 +1034,7 @@ impl Scene {
             } else {
                 RectF::new(cell.x, cell.bottom() - 16.0 * s, cell.width, 16.0 * s)
             };
-            self.say(canvas, ink, name, words, if low { Along::Left } else { Along::Middle }, FontFace::Semibold, Typography::FOOTNOTE, ink.soft());
+            self.say_whole(canvas, ink, name, words, if low { Along::Left } else { Along::Middle }, FontFace::Semibold, Typography::FOOTNOTE, ink.soft());
         }
     }
 

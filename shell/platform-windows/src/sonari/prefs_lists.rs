@@ -185,6 +185,7 @@ pub(super) fn topic_label(t: &SonariStrings, topic: Topic) -> &'static str {
         Topic::AutoPlay => t.site_auto_play,
         Topic::PopUps => t.site_pop_ups,
         Topic::Trackers => t.privacy_trackers,
+        Topic::Translation => t.translation,
         Topic::Apps => t.site_apps,
         Topic::Profile => t.topic_profile,
         Topic::Permission(kind) => kind_label(t, kind),
@@ -200,6 +201,7 @@ fn choices(t: &SonariStrings, topic: Topic, all: &Profiles) -> Vec<String> {
         Topic::PopUps => [t.block_and_notify, t.block, t.allow].map(str::to_string).into(),
         Topic::Permission(_) => Permission::ALL.map(|p| choice_label(t, p).to_string()).into(),
         Topic::Profile => std::iter::once(t.profile_recent).chain(all.all().map(|profile| profile_name(profile, t))).map(str::to_string).collect(),
+        Topic::Translation => [t.tr_site_offer, t.tr_site_never].map(str::to_string).into(),
         Topic::Trackers | Topic::Apps => Vec::new(),
     }
 }
@@ -219,6 +221,7 @@ fn chosen(own: &SiteSettings, topic: Topic, all: &Profiles) -> Option<usize> {
         Topic::PopUps => own.pop_ups.map(|v| index_of(&PopUps::ALL, v)),
         Topic::Permission(kind) => own.permission(kind).map(|v| index_of(&Permission::ALL, v)),
         Topic::Profile => own.opens_in.as_ref().and_then(|id| all.all().position(|profile| profile.id == *id)).map(|n| n + 1),
+        Topic::Translation => own.keep_language.then_some(1),
         Topic::Trackers | Topic::Apps => None,
     }
 }
@@ -232,7 +235,7 @@ fn default_choice(set: &SonariSettings, topic: Topic) -> usize {
         Topic::AutoPlay => index_of(&AutoPlay::ALL, set.auto_play),
         Topic::PopUps => index_of(&PopUps::ALL, set.pop_ups),
         Topic::Permission(kind) => index_of(&Permission::ALL, set.default_permission(kind)),
-        Topic::Trackers | Topic::Apps | Topic::Profile => 0,
+        Topic::Trackers | Topic::Apps | Topic::Profile | Topic::Translation => 0,
     }
 }
 
@@ -249,6 +252,7 @@ pub(super) fn choose(site: &mut SiteSettings, topic: Topic, index: Option<usize>
         Topic::PopUps => site.pop_ups = PopUps::ALL.get(index).copied(),
         Topic::Permission(kind) => site.set_permission(kind, Permission::ALL.get(index).copied()),
         Topic::Trackers => site.allow_trackers = index == 0,
+        Topic::Translation => site.keep_language = index == 1,
         Topic::Profile => site.opens_in = index.checked_sub(1).and_then(|n| all.all().nth(n)).map(|profile| profile.id.clone()),
         Topic::Apps => {}
     }
@@ -266,7 +270,7 @@ pub(super) fn first_choice(set: &SonariSettings, topic: Topic) -> usize {
         Topic::AutoPlay => other(0, 2),
         Topic::PopUps => other(2, 1),
         Topic::Permission(_) => other(index_of(&Permission::ALL, Permission::Allow), index_of(&Permission::ALL, Permission::Deny)),
-        Topic::Profile => 1,
+        Topic::Profile | Topic::Translation => 1,
         Topic::Trackers | Topic::Apps => 0,
     }
 }
@@ -280,6 +284,8 @@ fn summary(t: &SonariStrings, own: &SiteSettings, profiles: &Profiles) -> String
         .map(|&topic| {
             let label = topic_label(t, topic);
             match chosen(own, topic, profiles).and_then(|n| choices(t, topic, profiles).into_iter().nth(n)) {
+                // "Never Translate" says by itself what it is about.
+                Some(value) if topic == Topic::Translation => value,
                 Some(value) => fill(t.list_pair, &[&label, &value]),
                 None => label.to_string(),
             }
@@ -422,6 +428,7 @@ fn topic_words(t: &SonariStrings, topic: Topic) -> String {
         Topic::AutoPlay => t.sites_auto_play,
         Topic::PopUps => t.sites_pop_ups,
         Topic::Trackers => t.topic_trackers_note,
+        Topic::Translation => t.sites_translation,
         Topic::Apps => t.topic_apps_note,
         Topic::Profile => t.sites_profile,
         Topic::Permission(kind) => return fill(t.sites_may, &[&permission_words(t, kind)]),
@@ -452,6 +459,7 @@ fn help_of(t: &SonariStrings, pane: Pane) -> String {
         Pane::Privacy => t.help_privacy,
         Pane::Websites => t.help_websites,
         Pane::Extensions => t.help_extensions,
+        Pane::Apps => t.help_apps,
         Pane::Advanced => t.help_advanced,
         // These say on the page itself what they are.
         Pane::Passwords | Pane::Profiles | Pane::About => "",
@@ -471,6 +479,9 @@ fn site_page(site: &str, facts: &Facts<'_>) -> Page {
         Row::new(Key::Own(topic), topic_label(t, topic), Control::Choice(list, chosen(own, topic, &set.profiles).map_or(0, |n| n + 1)))
     };
     let mut look = group("", vec![pick(Topic::Zoom), pick(Topic::Reader), pick(Topic::Darken), pick(Topic::AutoPlay), pick(Topic::PopUps)]);
+    // Offered is what every other site is.
+    let at = chosen(own, Topic::Translation, &set.profiles).unwrap_or(0);
+    look.rows.push(Row::new(Key::Own(Topic::Translation), t.translation, Control::Choice(choices(t, Topic::Translation, &set.profiles), at)));
     if set.profiles.several() {
         // As every other is one of these already.
         let list = choices(t, Topic::Profile, &set.profiles);
@@ -807,7 +818,10 @@ fn extension_page(id: &str, facts: &Facts<'_>) -> Page {
     let Some((n, ext)) = facts.about.extensions.iter().enumerate().find(|(_, ext)| ext.id == id) else {
         return Page { title: t.pane_extensions.to_string(), groups: vec![group("", vec![info(t.ext_none, "")])], ..Page::default() };
     };
-    let mut first = group("", vec![toggle(Key::ExtEnabled(n), t.ext_enabled, ext.enabled)]);
+    let mut first = group("", vec![
+        toggle(Key::ExtEnabled(n), t.ext_enabled, ext.enabled),
+        Row { off: !ext.enabled, ..toggle(Key::ExtShown(n), t.ext_on_bar, ext.shown) },
+    ]);
     if ext.page {
         first.rows.push(button(Key::ExtOpen(n), t.ext_page, t.ext_open));
     }
@@ -823,7 +837,7 @@ fn section(pane: Pane, facts: &Facts<'_>) -> Page {
     let style = match pane {
         Pane::About | Pane::Websites => Style::Cards,
         Pane::Extensions => Style::Explore,
-        Pane::Passwords => Style::Notice,
+        Pane::Passwords | Pane::Apps => Style::Notice,
         Pane::Profiles => Style::Intro,
         _ => Style::Form,
     };
@@ -864,6 +878,7 @@ fn section(pane: Pane, facts: &Facts<'_>) -> Page {
             page.groups = vec![group("", vec![button(Key::PasswordsOpen, "", t.passwords_open)])];
         }
         Pane::Profiles => page.about = t.profiles_intro.to_string(),
+        Pane::Apps => (page.title, page.about) = (t.apps_none.to_string(), t.apps_none_text.to_string()),
         _ => {}
     }
     page
@@ -884,9 +899,11 @@ pub(super) fn page(place: &Place, facts: &Facts<'_>) -> Page {
         Place::Quick => quick(facts),
         Place::Data => every_data(facts),
         Place::Offers => offers(facts),
+        Place::Translation => super::prefs_translate::page(facts),
         Place::Extension(id) => extension_page(id, facts),
         Place::Profile(id) => profile_page(id, false, facts),
         Place::ProfileExtensions(id) => profile_page(id, true, facts),
+        Place::App(id) => super::app_prefs::page(id, facts).unwrap_or_else(|| section(Pane::Apps, facts)),
     };
     let whose = matches!(place, Place::Pane(Pane::Extensions) | Place::Extension(_) | Place::Data | Place::Offers) && !facts.whose.is_empty();
     let about = match (whose, page.about.is_empty()) {
@@ -899,11 +916,12 @@ pub(super) fn page(place: &Place, facts: &Facts<'_>) -> Page {
         _ => match place.pane() {
             Pane::Websites => Some(websites_side(place, facts.t, facts.set.profiles.several())),
             Pane::Extensions => Some(extensions_side(place, facts)),
+            Pane::Apps => super::app_prefs::side(place, facts),
             _ => None,
         },
     };
     // What is inside a section says on the page itself what it is of.
-    let told = !page.help.is_empty() || !matches!(place, Place::Pane(_) | Place::Sites | Place::Topic(_) | Place::Site(_) | Place::Extension(_) | Place::Offers);
+    let told = !page.help.is_empty() || !matches!(place, Place::Pane(_) | Place::Sites | Place::Topic(_) | Place::Site(_) | Place::Extension(_) | Place::Offers | Place::App(_));
     let help = if told { page.help.clone() } else { help_of(facts.t, place.pane()) };
     Page { side, about, help, ..page }
 }
@@ -941,6 +959,7 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
     };
     let sites = facts.set.sites.iter().map(|(site, own)| (Place::Site(site.clone()), site.clone(), summary(t, own, &facts.set.profiles)));
     add(t.configured_websites, Some(Place::Sites), &mut sites.into_iter());
+    add(t.translation, Some(Place::Translation), &mut super::prefs_translate::found(facts));
     let engines = facts.set.custom_engines.iter().map(|e| (Place::Engines, e.name.clone(), e.address.clone()));
     add(t.engines_custom_title, Some(Place::Engines), &mut engines.into_iter());
     for kept in Kept::ALL {
@@ -949,6 +968,8 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
     }
     let extensions = facts.about.extensions.iter().map(|e| (Place::Extension(e.id.clone()), e.title.clone(), e.description.clone()));
     add(t.pane_extensions, None, &mut extensions.into_iter());
+    let apps = facts.about.apps.iter().map(|app| (Place::App(app.id.clone()), app.name.clone(), shell_core::sonari::display_address(&app.url)));
+    add(t.pane_apps, None, &mut apps.into_iter());
     let profiles = facts.set.profiles.others.iter().map(|p| (Place::Profile(p.id.clone()), p.name.clone(), String::new()));
     add(t.pane_profiles, None, &mut profiles.into_iter());
     page
@@ -1033,8 +1054,8 @@ pub(super) mod tests {
         let profiles = &set.profiles;
         for topic in Topic::ALL {
             let all = choices(t(), topic, profiles);
-            // The profile used last is what a site with none of its own has.
-            for index in usize::from(topic == Topic::Profile)..all.len() {
+            // The profile used last is what a site with none of its own has, and so is being offered.
+            for index in usize::from(matches!(topic, Topic::Profile | Topic::Translation))..all.len() {
                 let mut own = SiteSettings::default();
                 choose(&mut own, topic, Some(index), profiles);
                 assert_eq!(chosen(&own, topic, profiles), Some(index), "{topic:?}");

@@ -40,7 +40,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
 };
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -412,16 +411,7 @@ impl HostBackdrop {
         solid: bool,
         material: impl FnOnce(bool) -> Material,
     ) -> Result<Self> {
-        let enabled = 1i32;
-        // SAFETY: HWND belongs to this thread. The attribute is opt-in on supported Windows builds.
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&raw const enabled).cast(),
-                std::mem::size_of_val(&enabled) as u32,
-            )
-        }?;
+        crate::windows_ten::let_behind_through(hwnd)?;
 
         let apartment = RoInitGuard::new()?;
         let queue = DispatcherGuard::new()?;
@@ -1036,16 +1026,7 @@ pub(crate) struct Frost {
 impl Frost {
     /// In `hwnd`, a window of this process that shows nothing of its own. Not seen until it comes.
     pub(crate) fn new(of: &Rc<Frosts>, hwnd: HWND) -> Result<Self> {
-        let enabled = 1i32;
-        // SAFETY: Sets one number about a window of ours.
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&raw const enabled).cast(),
-                std::mem::size_of_val(&enabled) as u32,
-            )
-        }?;
+        crate::windows_ten::let_behind_through(hwnd)?;
         let compositor = &of.compositor;
         let root = compositor.CreateContainerVisual()?;
         root.SetOpacity(0.0)?;

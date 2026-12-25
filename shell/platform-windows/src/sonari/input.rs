@@ -12,11 +12,12 @@ use shell_ui::AnchorPlacement;
 
 use super::favorites::{favorite_menu, folder_menu};
 use super::favorites_menu::Hung;
+use super::glide::Scrolls;
 use super::import::File;
 use super::layout::Hit;
 use super::menus::{self, Action, RowKind};
 use super::pages::{PageHit, Section, SideRow, SidebarList, overview_close, overview_thumb};
-use super::prefs::{Key, PrefHit};
+use super::prefs::{AppKey, Key, PrefHit};
 use super::scene::field_style;
 use super::suggestions;
 use super::dialog::{Answer, AskKind, Part};
@@ -42,18 +43,21 @@ fn is_button(hit: Hit) -> bool {
         Hit::Sidebar
             | Hit::Reload
             | Hit::Sound
+            | Hit::Translate
             | Hit::Back
             | Hit::Forward
             | Hit::Home
             | Hit::Share
             | Hit::Downloads
-            | Hit::Extensions
+            | Hit::Extension(_)
+            | Hit::MoreExtensions
             | Hit::Favorites
             | Hit::Privacy
             | Hit::NewTab
             | Hit::Overview
             | Hit::TabGroups
             | Hit::AddGroup
+            | Hit::AppMenu
     )
 }
 
@@ -79,9 +83,12 @@ pub(super) fn ctrl_held() -> bool {
 impl SonariApp {
     /// What of the chrome is at `(x, y)`.
     pub(super) fn chrome_at(&self, x: f32, y: f32) -> Option<Hit> {
-        let on_sound = !self.field_focused && self.scene.sound_chip.is_some_and(|r| r.contains(x, y));
-        if on_sound && self.layout.has_chrome() {
-            return Some(Hit::Sound);
+        if !self.field_focused && self.layout.has_chrome() {
+            for (chip, hit) in [(self.scene.sound_chip, Hit::Sound), (self.scene.translate_chip, Hit::Translate)] {
+                if chip.is_some_and(|r| r.contains(x, y)) {
+                    return Some(hit);
+                }
+            }
         }
         let front = self.tabs.active_id();
         let speakers: Vec<bool> = self.tabs.all().iter().map(|t| has_speaker(t, front, self.layout.mode)).collect();
@@ -166,9 +173,10 @@ impl SonariApp {
         self.private_look(Some((x, y)));
         self.lens_at(Some((x, y)));
         self.find_hover(x, y);
+        self.responsive_hover(x, y, WinModifiers::default());
         self.adder_hover(x, y);
         self.site_hover(x, y);
-        self.corner_hover(x, y);
+        self.translate_hover(x, y);
         // AutoFill's list, the password question and the sign-in list lie over the page.
         if self.forms_hover(x, y) {
             return;
@@ -310,7 +318,7 @@ impl SonariApp {
             self.mark_chrome();
             return;
         }
-        if self.site_press(window, x, y) || self.corner_press(window, x, y) {
+        if self.site_press(window, x, y) || self.translate_press(window, x, y) || self.popup_press(window, x, y) {
             return;
         }
         if self.fav_menu.is_some() && self.favorites_menu_press(x, y) {
@@ -332,7 +340,7 @@ impl SonariApp {
             self.toggle_site_panel(window);
             return;
         }
-        if self.find_press(window, x, y) {
+        if self.find_press(window, x, y) || self.responsive_press(window, x, y, double) {
             return;
         }
         if self.choice_press(x, y) {
@@ -416,7 +424,7 @@ impl SonariApp {
             } else if let Some(hit) = page {
                 self.lift_from_page(window, hit, x, y);
             }
-            if let Some(PrefHit::Control(key @ (Key::Homepage | Key::ProfileName))) = pref {
+            if let Some(PrefHit::Control(key @ (Key::Homepage | Key::ProfileName | Key::App(AppKey::Name)))) = pref {
                 self.edit_field(key);
             }
             self.damage.mark(Damage::Full);
@@ -479,6 +487,18 @@ impl SonariApp {
                 self.press_page_button(window);
                 self.mark_chrome();
             }
+            Hit::AppMenu => {
+                self.buttons.kick(hit);
+                self.open_page_options(window);
+                self.mark_chrome();
+            }
+            // As on the Mac with its Command: it is to be moved, not opened.
+            Hit::Extension(n) if mods.ctrl => {
+                self.hold_extension(n, x, y);
+                self.buttons.set_pressed(Some(hit));
+                window.capture_pointer();
+                self.mark_chrome();
+            }
             hit => {
                 self.pressed = Some(hit);
                 if let Hit::Favorite(n) = hit
@@ -496,7 +516,11 @@ impl SonariApp {
                 if hit.opens_menu() {
                     // Menus open on the press, as on the Mac.
                     self.pressed = None;
-                    self.open_button_menu(hit);
+                    if hit == Hit::Translate {
+                        self.toggle_translate_card(window);
+                    } else {
+                        self.open_button_menu(hit);
+                    }
                 } else {
                     window.capture_pointer();
                 }
@@ -541,11 +565,21 @@ impl SonariApp {
         if matches!(hit, Hit::TabGroups | Hit::AddGroup) {
             return self.open_groups_menu(hit);
         }
+        if hit == Hit::Translate {
+            if let Some(chip) = self.scene.translate_chip {
+                self.open_translate_more(chip);
+            }
+            return;
+        }
+        if hit == Hit::MoreExtensions {
+            return self.open_more_extensions();
+        }
         let url = self.tabs.active().map(|t| t.url.clone()).unwrap_or_default();
         if hit != Hit::Share || is_own_page(&url) || url.is_empty() {
             return;
         }
-        let builder = menus::share_menu(self.strings(), self.library.is_favorite(&url), self.library.in_reading_list(&url));
+        let apps = if self.is_app() { None } else { self.apps_here() };
+        let builder = menus::share_menu(self.strings(), self.library.is_favorite(&url), self.library.in_reading_list(&url), apps.as_deref());
         self.menu_below(self.layout.share, builder);
     }
 
@@ -574,14 +608,14 @@ impl SonariApp {
     }
 
     fn release(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) {
-        if self.picks_release(window, x, y) || self.welcome_release(window, x, y) || self.privacy_release(window, x, y) {
+        if self.picks_release(window, x, y) || self.welcome_release(window, x, y) || self.privacy_release(window, x, y) || self.translate_release(window, x, y) {
             return;
         }
         if self.arrange_release(window, x, y) || self.write_release() || self.adder_release(x, y) {
             window.release_pointer();
             return;
         }
-        if self.forms_release(window, x, y) {
+        if self.forms_release(window, x, y) || self.responsive_release(window, x, y) {
             return;
         }
         if self.sheet_release(window, x, y) {
@@ -619,7 +653,7 @@ impl SonariApp {
             }
             return;
         }
-        if self.let_go_group(window, x, y) {
+        if self.let_go_group(window, x, y) || self.let_go_extension(window) {
             return;
         }
         if self.let_go_favorite() {
@@ -689,7 +723,7 @@ impl SonariApp {
             }
             Hit::NewTab => self.new_tab(window),
             Hit::Downloads => self.toggle_downloads(window),
-            Hit::Extensions => self.toggle_corner(),
+            Hit::Extension(n) => self.press_extension(window, n),
             Hit::Overview | Hit::MoreTabs => self.toggle_overview(window),
             Hit::Tab(index) => self.select_tab(window, index),
             Hit::TabClose(index) => {
@@ -722,7 +756,7 @@ impl SonariApp {
             Hit::FavoritesMore => self.toggle_favorites_menu(window, Hung::More),
             Hit::Favorites => self.toggle_favorites_menu(window, Hung::Button),
             Hit::Privacy => self.toggle_privacy(window),
-            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup => {}
+            Hit::PageMenu | Hit::Share | Hit::Address | Hit::TabGroups | Hit::AddGroup | Hit::AppMenu | Hit::Translate | Hit::MoreExtensions => {}
         }
     }
 
@@ -771,10 +805,7 @@ impl SonariApp {
             PageHit::StartPage(n) => self.show_start_page(window, n),
             PageHit::Retry => {
                 if let Some(id) = self.tabs.active_id() {
-                    self.errors.remove(&id);
                     self.reload_tab(id);
-                    self.sync_front();
-                    self.damage.mark(Damage::Full);
                 }
             }
             PageHit::Unlock => self.ask_to_unlock(window),
@@ -842,6 +873,11 @@ impl SonariApp {
             return self.ask_where_to_keep();
         }
         self.end_naming(true);
+        // The bar of an app has its menu, wherever it is pressed.
+        if let Some(here) = self.web_app.as_mut().filter(|_| self.layout.chrome.contains(x, y)) {
+            here.menu_at = Some((x, y));
+            return self.open_page_options(window);
+        }
         if hit.is_none()
             && let Some(line) = self.page_hit_at(x, y).0
             && self.group_line_menu(window, line, x, y)
@@ -872,7 +908,10 @@ impl SonariApp {
                 self.open_groups_menu(hit);
                 None
             }
+            Some(Hit::Extension(n)) => self.extension_menu(n),
+            Some(hit @ Hit::MoreExtensions) => return self.open_button_menu(hit),
             Some(Hit::PageMenu) => return self.open_page_options(window),
+            Some(hit @ Hit::Translate) => return self.open_button_menu(hit),
             _ => match self.page_hit_at(x, y).0 {
                 Some(PageHit::Start(section, n)) => {
                     let data = self.start_data();
@@ -924,16 +963,21 @@ impl SonariApp {
 
     /// The search field of Sonari's own page that has the keyboard.
     fn page_search(&mut self) -> Option<&mut TextField> {
-        if self.prefs_search_focused {
-            Some(&mut self.prefs_search)
-        } else if self.downloads_search_focused {
-            Some(&mut self.downloads_search)
-        } else if self.history_search_focused {
-            Some(&mut self.history_search)
-        } else if self.fav_page.search_focused {
-            Some(&mut self.fav_page.search)
-        } else {
-            self.prefs_nav.state.field()
+        match searched_page(self.surface(), self.field_focused)? {
+            Surface::Settings if self.prefs_search_focused => Some(&mut self.prefs_search),
+            Surface::Settings => self.prefs_nav.state.field(),
+            Surface::Downloads => self.downloads_search_focused.then_some(&mut self.downloads_search),
+            Surface::History => self.history_search_focused.then_some(&mut self.history_search),
+            Surface::Favorites => self.fav_page.search_focused.then_some(&mut self.fav_page.search),
+            _ => None,
+        }
+    }
+
+    /// The searches of Sonari's own pages let go of the keyboard: the address field has it.
+    pub(super) fn searches_leave_keyboard(&mut self) {
+        let searches = [&mut self.prefs_search_focused, &mut self.downloads_search_focused, &mut self.history_search_focused, &mut self.fav_page.search_focused];
+        if searches.map(std::mem::take).contains(&true) {
+            self.damage.mark(Damage::Full);
         }
     }
 
@@ -941,6 +985,7 @@ impl SonariApp {
     fn searched(&mut self) {
         // What was wrong with the address typed is said only until it changes.
         self.prefs_nav.state.wrong = false;
+        self.glide.stop();
         // A list of the settings is under its search, which stays where it is.
         if !self.prefs_nav.state.typing() {
             self.prefs_scroll = 0.0;
@@ -957,55 +1002,25 @@ impl SonariApp {
         if self.picks.is_open() || self.welcome_wheel(by) || self.privacy_wheel(x, y, by) || self.site_wheel(x, y, by) || self.favorites_menu_scroll(x, y, by) {
             return;
         }
-        let clamp = |now: f32, height: f32, room: f32| (now + by).clamp(0.0, (height - room).max(0.0));
-        if let Some(area) = self.layout.sidebar.filter(|r| r.contains(x, y)) {
-            if let Some((geom, _)) = self.sidebar_geom() {
-                self.sidebar_scroll = clamp(self.sidebar_scroll, geom.height, geom.list.height.min(area.height));
-                self.damage.mark(Damage::Full);
-            }
+        if self.layout.sidebar.is_some_and(|r| r.contains(x, y)) {
+            self.glide_by(Scrolls::Sidebar, by);
             return;
         }
-        let room = self.layout.page.height;
-        match self.surface() {
-            Surface::Start => {
-                if self.widget_wheel(x, y, by) {
-                    return;
-                }
-                let height = self.surfaces.start.as_ref().map_or(0.0, |(_, geom)| geom.height);
-                self.start_scroll = clamp(self.start_scroll, height, room);
-            }
-            Surface::Overview => {
-                let height = self.overview_geom().height;
-                self.overview_scroll = clamp(self.overview_scroll, height, room);
-            }
+        let what = match self.surface() {
+            Surface::Start if self.widget_wheel(x, y, by) => return,
+            Surface::Start => Scrolls::Start,
+            Surface::Overview => Scrolls::Overview,
+            // What is under the pointer: the pages beside the one shown, or it.
             Surface::Settings => {
-                let Some((_, geom)) = self.surfaces.prefs.as_ref().filter(|_| !self.prefs_was().1) else {
-                    return;
-                };
-                // What is under the pointer: the pages beside the one shown, or it.
-                let beside = geom.side.as_ref().is_some_and(|side| side.rect.contains(x, y));
-                let (now, most) = if beside { (&mut self.prefs_side_scroll, geom.side_most()) } else { (&mut self.prefs_scroll, geom.most()) };
-                let to = (*now + by).clamp(0.0, most);
-                if to == *now {
-                    return;
-                }
-                *now = to;
+                let beside = self.surfaces.prefs.as_ref().and_then(|(_, geom)| geom.side.as_ref()).is_some_and(|side| side.rect.contains(x, y));
+                if beside { Scrolls::Beside } else { Scrolls::Settings }
             }
-            Surface::Downloads => {
-                let height = self.surfaces.downloads.as_ref().map_or(0.0, |g| g.height);
-                self.downloads_scroll = clamp(self.downloads_scroll, height, room);
-            }
-            Surface::History => {
-                let height = self.surfaces.history.as_ref().map_or(0.0, |g| g.height);
-                self.history_scroll = clamp(self.history_scroll, height, room);
-            }
-            Surface::Favorites => {
-                let height = self.surfaces.favorites.as_ref().map_or(0.0, |g| g.height);
-                self.fav_page.scroll = clamp(self.fav_page.scroll, height, room);
-            }
+            Surface::Downloads => Scrolls::Downloads,
+            Surface::History => Scrolls::History,
+            Surface::Favorites => Scrolls::Favorites,
             Surface::Web | Surface::Error | Surface::Private => return,
-        }
-        self.damage.mark(Damage::Full);
+        };
+        self.glide_by(what, by);
     }
 
     /// A key while a page's question is on screen. False for a command that works over it
@@ -1017,12 +1032,12 @@ impl SonariApp {
                 self.sheets[n].checked = !self.sheets[n].checked;
                 self.list_dirty = true;
             }
-            vk::SPACE if self.sheets[n].focus.is_some_and(Part::is_of_profile) => {
+            vk::SPACE if self.sheets[n].focus.is_some_and(Part::is_choice) => {
                 if let Some(part) = self.sheets[n].focus {
                     self.use_sheet_part(n, part, true);
                 }
             }
-            vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN if self.sheets[n].focus.is_some_and(Part::is_of_profile) => {
+            vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN if self.sheets[n].focus.is_some_and(Part::is_choice) => {
                 let way = match key {
                     vk::LEFT => (-1, 0),
                     vk::RIGHT => (1, 0),
@@ -1035,8 +1050,10 @@ impl SonariApp {
                 };
                 if let Some(part) = to {
                     self.use_sheet_part(n, part, true);
-                } else if key == vk::DOWN && self.sheets[n].focus == Some(Part::Folder) {
-                    self.use_sheet_part(n, Part::Folder, true);
+                } else if key == vk::DOWN
+                    && let Some(part @ (Part::Folder | Part::Login)) = self.sheets[n].focus
+                {
+                    self.use_sheet_part(n, part, true);
                 }
             }
             // The space bar presses the button chosen, as Enter does.
@@ -1076,7 +1093,7 @@ impl SonariApp {
         if key == vk::ESCAPE && (self.drop_nothing() || self.drop_group() || self.hold_nothing(window)) {
             return;
         }
-        if self.picks_key(window, key, mods) || self.welcome_key(window, key, mods) || self.privacy_key(window, key, mods) || self.site_key(window, key, mods) {
+        if self.calls_key(key, mods) || self.picks_key(window, key, mods) || self.welcome_key(window, key, mods) || self.privacy_key(window, key, mods) || self.site_key(window, key, mods) || self.translate_key(window, key, mods) {
             return;
         }
         if !self.field_focused
@@ -1088,8 +1105,7 @@ impl SonariApp {
         if self.groups_key(window, key, mods) {
             return;
         }
-        if key == vk::ESCAPE && self.corner.is_some() {
-            self.close_corner();
+        if key == vk::ESCAPE && (self.drop_extension() || self.close_popup()) {
             return;
         }
         if self.fav_menu.is_none() && (self.arrange_key(window, key, mods) || self.write_key(window, key, mods)) {
@@ -1099,7 +1115,7 @@ impl SonariApp {
         if plain && self.fav_menu.is_some() && self.favorites_menu_key(window, u32::from(key), mods) {
             return;
         }
-        if !self.field_focused && self.find_key(window, key, mods) {
+        if !self.field_focused && (self.find_key(window, key, mods) || self.responsive_key(window, key, mods)) {
             return;
         }
         if plain && self.surface() == Surface::Favorites && self.favorites_page_key(window, u32::from(key), mods) {
@@ -1255,6 +1271,13 @@ impl SonariApp {
     }
 }
 
+/// The page whose search may have the keyboard: the one in front, unless the address field has it.
+/// A search left with the keyboard has it again once its page is back, and never from behind another.
+fn searched_page(front: Surface, in_address: bool) -> Option<Surface> {
+    let searched = matches!(front, Surface::Settings | Surface::Downloads | Surface::History | Surface::Favorites);
+    (searched && !in_address).then_some(front)
+}
+
 /// Tells Windows about Sonari and opens its page for choosing the default browser.
 pub(super) fn make_default_browser() {
     if let Ok(exe) = std::env::current_exe() {
@@ -1292,6 +1315,11 @@ impl AppWindowHandler for SonariApp {
         {
             return cursor;
         }
+        if self.surface() == Surface::Web
+            && let Some(cursor) = self.responsive_cursor()
+        {
+            return cursor;
+        }
         if self.hovered.is_none()
             && let Some(cursor) = self.arrange_cursor()
         {
@@ -1302,7 +1330,7 @@ impl AppWindowHandler for SonariApp {
         }
         let over_field = self.hovered == Some(Hit::Address) && self.field_focused;
         use super::prefs_list::ListHit;
-        let over_pref = matches!(self.pref_hover, Some(PrefHit::Control(Key::Homepage | Key::ProfileName) | PrefHit::Search | PrefHit::List(ListHit::Search | ListHit::AddField)));
+        let over_pref = matches!(self.pref_hover, Some(PrefHit::Control(Key::Homepage | Key::ProfileName | Key::App(AppKey::Name)) | PrefHit::Search | PrefHit::List(ListHit::Search | ListHit::AddField)));
         if over_field || over_pref {
             WinCursor::Text
         } else {
@@ -1327,6 +1355,12 @@ impl AppWindowHandler for SonariApp {
             return Some(0);
         }
         let mods = current_modifiers();
+        if let Some(key) = self.alt_call(msg, wparam) {
+            if let Some(key) = key {
+                self.on_event(window, AppWindowEvent::KeyDown { vk: key, mods });
+            }
+            return Some(0);
+        }
         if let Some(key) = super::tab_groups::alt_key(msg, wparam, lparam, mods) {
             if let Some(key) = key {
                 self.on_event(window, AppWindowEvent::KeyDown { vk: key, mods });
@@ -1337,12 +1371,15 @@ impl AppWindowHandler for SonariApp {
         if self.chrome_state.is_capturing()
             || self.pressed.is_some()
             || self.adder.is_held()
+            || self.responsive.holds()
             || self.drag.is_some()
             || self.fav_held.is_some()
+            || self.ext_buttons.holds()
             || self.groups.held.is_some()
             || self.carry.holds()
             || self.privacy.report_open()
             || self.welcome.open()
+            || self.translation.card.as_ref().is_some_and(|card| card.pressed.is_some())
             || self.surface() != Surface::Web
         {
             return None;
@@ -1398,7 +1435,7 @@ impl AppWindowHandler for SonariApp {
             if self.is_covered(x, y) {
                 return None;
             }
-            let hanging = self.downloads_open || self.site_panel.is_some() || self.corner.is_some() || self.fav_menu.is_some() || self.privacy.panel_open();
+            let hanging = self.downloads_open || self.site_panel.is_some() || self.translation.card.is_some() || self.fav_menu.is_some() || self.privacy.panel_open();
             if hanging && press_closes_popover(msg, self.on_popover_button(x, y)) {
                 self.close_popovers();
                 self.list_dirty = true;
@@ -1418,7 +1455,8 @@ impl AppWindowHandler for SonariApp {
             && self.layout.page.contains(self.page_pointer.0, self.page_pointer.1)
             && self.web.overlay().is_some_and(|popup| !popup.contains(self.page_pointer.0 as i32, self.page_pointer.1 as i32))
         {
-            self.web.close_overlay();
+            self.close_popup();
+            self.paint(window);
         }
         // Ctrl and the wheel are the Reader's own zoom over a page being read.
         if msg == 0x020A && wparam & 0x0008 != 0 && self.reader_turned(window, (wparam >> 16) as u16 as i16) {
@@ -1429,6 +1467,7 @@ impl AppWindowHandler for SonariApp {
         self.over_list = false;
         self.favorites_menu_hover(-1.0, -1.0);
         self.leave_field();
+        self.responsive_left();
         self.bar_left();
         if self.hovered.is_some() || self.page_hover.is_some() {
             self.hovered = None;
@@ -1487,7 +1526,11 @@ impl AppWindowHandler for SonariApp {
                 if width > 0 && height > 0 {
                     self.width = width;
                     self.height = height;
-                    self.scale = dpi_scale;
+                    if self.scale != dpi_scale {
+                        self.scale = dpi_scale;
+                        // Their pictures are as sharp as the display.
+                        self.read_extension_buttons();
+                    }
                     self.relayout();
                 }
             }
@@ -1507,6 +1550,7 @@ impl AppWindowHandler for SonariApp {
                     self.drop_group();
                     if self.front.lost() {
                         self.put_away();
+                        self.stop_calls();
                     }
                 }
                 // With its own menu open the window looks as it did, for it is not left.
@@ -1524,7 +1568,7 @@ impl AppWindowHandler for SonariApp {
                 if active && !self.private {
                     self.group_list.used(window.hwnd());
                 }
-                let elsewhere = self.groups.focused || self.groups.ring.is_some() || self.privacy.report_open();
+                let elsewhere = self.groups.focused || self.groups.ring.is_some() || self.privacy.report_open() || self.translation.card.is_some();
                 if active && !elsewhere && !self.field_focused && self.pref_field.is_none() && !self.downloads_open {
                     // The page had the keyboard when the window went to the back, or what is asked
                     // over it.
@@ -1535,6 +1579,7 @@ impl AppWindowHandler for SonariApp {
                     self.pressed = None;
                     self.drag = None;
                     self.drop_nothing();
+                    self.drop_extension();
                     self.carry.let_go();
                     self.lights_leave();
                     self.save_library();
@@ -1548,8 +1593,10 @@ impl AppWindowHandler for SonariApp {
                 self.os_dark = os_dark;
                 self.wear_look(window);
             }
-            AppWindowEvent::MouseMove { x, y, .. } => {
-                if self.arrange_holds() {
+            AppWindowEvent::MouseMove { x, y, mods } => {
+                if self.responsive.holds() {
+                    self.responsive_hover(x, y, mods);
+                } else if self.arrange_holds() {
                     self.arrange_hover(x, y);
                 } else if self.write_choosing() {
                     self.write_at(x, y, true);
@@ -1557,6 +1604,8 @@ impl AppWindowHandler for SonariApp {
                     // Where it would go shows.
                 } else if self.carry_moved(window, x, y) {
                     // It goes on as a drag of Windows' own.
+                } else if self.drag_extension(window, x, y) {
+                    // A button goes with the pointer.
                 } else if self.drag.is_some() {
                     self.drag_to(window, x, y);
                 } else if !self.drag_favorite(x, y) {
@@ -1570,7 +1619,9 @@ impl AppWindowHandler for SonariApp {
             AppWindowEvent::MouseLeave => {
                 self.picks_hover(-1.0, -1.0);
                 self.privacy_hover(-1.0, -1.0);
+                self.translate_hover(-1.0, -1.0);
                 self.leave_field();
+                self.responsive_left();
                 self.welcome_hover(-1.0, -1.0);
                 self.private_look(None);
                 self.lens_at(None);
@@ -1595,8 +1646,11 @@ impl AppWindowHandler for SonariApp {
                     self.relayout();
                 }
                 self.adder.let_go();
+                self.translate_let_go();
+                self.responsive_lost(window);
                 self.drop_group();
                 self.drop_nothing();
+                self.drop_extension();
                 self.carry.let_go();
                 self.arrange_lost();
                 self.write_release();
@@ -1629,19 +1683,23 @@ impl AppWindowHandler for SonariApp {
             AppWindowEvent::MouseUp { .. } => {}
             AppWindowEvent::DoubleClick { x, y, mods } => self.press(window, x, y, mods, true),
             // Sideways, or with Shift as on the Mac, over tabs that do not all fit.
-            AppWindowEvent::Wheel { x, y, delta_x, delta_y, mods } if self.scroll_bar(x, y, if mods.shift { -delta_y } else { delta_x }) => {}
-            AppWindowEvent::Wheel { x, y, delta_y, .. } => self.scroll(x, y, delta_y),
+            AppWindowEvent::Wheel { x, y, delta_x, delta_y, mods } => {
+                let along = if mods.shift { -delta_y } else { delta_x };
+                if !self.wheeled((x, y), along, |app| app.scroll_bar(x, y, along)) {
+                    self.wheeled((x, y), delta_y, |app| app.scroll(x, y, delta_y));
+                }
+            }
             AppWindowEvent::KeyDown { vk: key, mods } => self.key(window, key, mods),
             AppWindowEvent::Char(_) if self.picks.is_open() => {}
-            AppWindowEvent::Char(_) if self.privacy.report_open() || self.privacy.panel_open() => {}
+            AppWindowEvent::Char(_) if self.privacy.report_open() || self.privacy.panel_open() || self.translation.card.is_some() => {}
             AppWindowEvent::Char(_) if self.welcome.open() && self.front_sheet().is_none() => {}
             AppWindowEvent::Char(ch) => {
                 if self.naming_char(ch) {
                     // Written in the group's name.
                 } else if self.front_sheet().is_none() && (self.arrange_char(ch) || self.write_char(window, ch)) {
                     // Written on the panel, or on a widget.
-                } else if !self.field_focused && self.front_sheet().is_none() && self.find_char(ch) {
-                    // Typed into the search.
+                } else if !self.field_focused && self.front_sheet().is_none() && (self.find_char(ch) || self.responsive_char(ch)) {
+                    // Typed into the search, or as a side of the viewport.
                 } else if !self.field_focused
                     && let Some(n) = self.front_sheet()
                 {
@@ -1707,6 +1765,7 @@ impl AppWindowHandler for SonariApp {
             self.paint(window);
         }
         self.ask_export(window);
+        self.inspector_saves(window);
         if let Some(file) = self.pending_import.take() {
             let chosen = self.import_chosen.clone();
             let name = match file {
@@ -1723,6 +1782,7 @@ impl AppWindowHandler for SonariApp {
                     super::extensions_ui::Pick::Package => self.add_extension(super::extensions::Job::Package(path.into())),
                     super::extensions_ui::Pick::Folder => self.add_extension(super::extensions::Job::Folder(path.into())),
                     super::extensions_ui::Pick::StartPicture => self.start_picture_chosen(window, &path),
+                    super::extensions_ui::Pick::AppIcon => self.app_icon_chosen(&path),
                     super::extensions_ui::Pick::StyleSheet => {
                         self.prefs.settings.style_sheet = path;
                         self.settings_changed(window);
@@ -1736,7 +1796,7 @@ impl AppWindowHandler for SonariApp {
             let picked = self.picked.clone();
             let name = self.strings().ext_package;
             let t = self.strings();
-            let (picture, page, sheet) = (t.start_bg_picture, t.page_import, t.style_sheet);
+            let (picture, page, sheet, icon) = (t.start_bg_picture, t.page_import, t.style_sheet, t.app_choose_icon);
             let folder = self.settings().download_folder.clone();
             let folder = if folder.is_empty() { std::env::var("USERPROFILE").unwrap_or_default() } else { folder };
             let suggested = std::path::Path::new(&folder).join(t.page_export_name).to_string_lossy().into_owned();
@@ -1748,6 +1808,7 @@ impl AppWindowHandler for SonariApp {
                     super::extensions_ui::Pick::SavePage => super::dialogs::save_file(owner, &suggested),
                     super::extensions_ui::Pick::OpenPage => super::dialogs::open_file(owner, page, "*.json"),
                     super::extensions_ui::Pick::StyleSheet => super::dialogs::open_file(owner, sheet, "*.css"),
+                    super::extensions_ui::Pick::AppIcon => super::dialogs::open_file(owner, icon.trim_end_matches(['…', '\u{a0}', ' ']), "*.png;*.ico;*.icns;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.heic;*.tif;*.tiff"),
                     super::extensions_ui::Pick::StartPicture | super::extensions_ui::Pick::PagePicture | super::extensions_ui::Pick::Photo => {
                         super::dialogs::open_file(owner, picture, "*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff")
                     }
@@ -1776,9 +1837,10 @@ impl AppWindowHandler for SonariApp {
                 };
                 self.web.post_json(tab, &serde_json::json!({"sonari": "sel", "k": "pick", "i": picked}).to_string());
                 if !left {
-                    self.focus_page(window);
+                    self.focus_asker(window, tab);
                 }
             }
+            self.inspector_menu_ends(outcome.as_ref());
             if let Some(request) = self.page_menu.take() {
                 let savable = std::mem::take(&mut self.savable);
                 let answer = match &outcome {
@@ -1792,9 +1854,10 @@ impl AppWindowHandler for SonariApp {
                     }
                     _ => Answer::Cancel,
                 };
+                let asker = self.web.asking(request);
                 self.web.answer(request, answer);
                 if !left {
-                    self.focus_page(window);
+                    self.focus_asker(window, asker.unwrap_or_default());
                 }
             }
             if let Some(action) = outcome {
@@ -1808,13 +1871,17 @@ impl AppWindowHandler for SonariApp {
             self.paint(window);
         }
         let menu = self.pending_menu.take()?;
-        self.front.menu_opens();
+        // One over another window takes nothing from this one.
+        if !menu.elsewhere.is_some_and(|elsewhere| elsewhere.apart) {
+            self.front.menu_opens();
+        }
         window.release_pointer();
-        let anchor = window.client_to_screen(menu.anchor.0, menu.anchor.1);
-        let monitor_rect = window.monitor_rect();
+        let (anchor, monitor_rect, scale) = match menu.elsewhere {
+            Some(elsewhere) => (elsewhere.anchor, elsewhere.display, elsewhere.scale),
+            None => (window.client_to_screen(menu.anchor.0, menu.anchor.1), window.monitor_rect(), self.scale),
+        };
         let dark = self.dark();
         let theme = menus::theme(self.appearance, dark);
-        let scale = self.scale;
         let dcomp = window.ensure_dcomp_ctx();
         let glass = self.shared.menu_glass(dcomp.as_deref());
         let chosen = Rc::clone(&self.chosen);
@@ -1868,5 +1935,19 @@ mod tests {
         assert!([RIGHT, MIDDLE].into_iter().all(|msg| press_closes_popover(msg, true)));
         // Moving, letting go and the wheel leave it.
         assert!([0x0200, 0x0202, 0x0205, 0x020A].into_iter().all(|msg| !press_closes_popover(msg, false)));
+    }
+
+    /// Once the History's search had been typed in, the address field of every tab was dead: what
+    /// was typed, chosen and copied in it went to that search, out of sight.
+    #[test]
+    fn the_search_of_a_page_never_takes_the_keys_of_the_address_field_or_of_another_page() {
+        let searched = [Surface::Settings, Surface::Downloads, Surface::History, Surface::Favorites];
+        for page in searched {
+            assert_eq!(searched_page(page, false), Some(page));
+            assert_eq!(searched_page(page, true), None, "the address field has the keyboard");
+        }
+        for front in [Surface::Web, Surface::Start, Surface::Private, Surface::Overview, Surface::Error] {
+            assert!(searched_page(front, false).is_none() && searched_page(front, true).is_none());
+        }
     }
 }

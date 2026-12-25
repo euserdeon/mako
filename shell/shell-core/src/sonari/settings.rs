@@ -5,7 +5,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::update::Version;
+
+use super::inspector::InspectorPlace;
+use super::responsive::Viewport;
 use super::reader::ReaderSettings;
+use super::translate::TranslateSettings;
 use super::{BLANK_URL, START_URL, encode_query};
 use crate::i18n::{Language, LanguagePreference};
 
@@ -555,6 +560,9 @@ pub struct SiteSettings {
     /// The profile its links from other programs open in, by its id; the last one used without.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opens_in: Option<String>,
+    /// Its pages are never translated, nor is it offered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_language: bool,
 }
 
 impl SiteSettings {
@@ -685,12 +693,18 @@ pub struct SonariSettings {
     /// The toolbar and the tab bar take the page's colour.
     pub color_in_tab_bar: bool,
     pub show_develop: bool,
+    /// Where the Web Inspector goes, and how large it is there.
+    pub inspector: InspectorPlace,
+    /// The viewport of Responsive Design Mode, as it was left.
+    pub viewport: Viewport,
     // View
     pub favorites_bar: bool,
     /// The toolbar has a button with the Favorites under it.
     pub favorites_button: bool,
     /// The Privacy Report's shield shows before the address field.
     pub privacy_button: bool,
+    /// Which extensions have their button in the toolbar, and in what order.
+    pub extension_bar: super::extension_bar::ExtensionBar,
     pub status_bar: bool,
     pub sidebar: bool,
     // Start Page
@@ -711,6 +725,8 @@ pub struct SonariSettings {
     /// to come ([`SonariSettings::first_run`]).
     pub welcomed: bool,
     // Updates
+    /// The last version whose news were told; empty is none.
+    pub news_told: String,
     /// Sonari looks for new versions of itself and gets them ready.
     pub auto_update: bool,
     // What Safari's settings have besides.
@@ -736,6 +752,8 @@ pub struct SonariSettings {
     pub darken: bool,
     pub screen: Permission,
     pub profiles: super::profiles::Profiles,
+    // Translation
+    pub translate: TranslateSettings,
 }
 
 impl SonariSettings {
@@ -752,6 +770,12 @@ impl SonariSettings {
         if let Some(page) = self.start_pages.page_mut() {
             page.show_monitor(id, on);
         }
+    }
+
+    /// Whether the news of `version` are still to be told: not to who has just met Sonari, to whom
+    /// all of it is new.
+    pub fn has_news(&self, version: Version) -> bool {
+        self.welcomed && Version::parse(&self.news_told).is_none_or(|told| told < version)
     }
 
     /// What a profile that has nothing yet starts with: the welcome screen to come and, where
@@ -776,7 +800,11 @@ impl SonariSettings {
     pub fn reset(&mut self) {
         let start_pages = std::mem::take(&mut self.start_pages);
         let profiles = std::mem::take(&mut self.profiles);
-        *self = Self { language: self.language, start_pages, profiles, ..Self::default() };
+        // The packs downloaded are there still: their page has nothing new to say.
+        let translate = TranslateSettings { offered: self.translate.offered, ..Default::default() };
+        // Nor have the news, told once.
+        let news_told = std::mem::take(&mut self.news_told);
+        *self = Self { language: self.language, start_pages, profiles, translate, news_told, ..Self::default() };
     }
 
     /// The language Sonari speaks, where Mako speaks `mako` and Windows is in `windows`.
@@ -837,6 +865,11 @@ impl SonariSettings {
     /// What the address field takes `input` to mean, searching with the engine chosen.
     pub fn resolve_input(&self, input: &str) -> Option<String> {
         super::resolve_input_by(input, |words| self.search_url(words))
+    }
+
+    /// The same for what a person typed, which may be the path of a file.
+    pub fn resolve_typed(&self, input: &str) -> Option<String> {
+        super::resolve_typed_by(input, |words| self.search_url(words))
     }
 
     /// Takes away the engine added `n`th; the one chosen stays chosen.
@@ -920,9 +953,12 @@ impl Default for SonariSettings {
             show_full_address: false,
             color_in_tab_bar: true,
             show_develop: false,
+            inspector: InspectorPlace::default(),
+            viewport: Viewport::default(),
             favorites_bar: false,
             favorites_button: true,
             privacy_button: true,
+            extension_bar: Default::default(),
             status_bar: false,
             sidebar: false,
             start_background: StartBackground::Wallpaper,
@@ -932,6 +968,7 @@ impl Default for SonariSettings {
             start_pages: super::start::StartPages::default(),
             reduce_motion: false,
             welcomed: true,
+            news_told: String::new(),
             auto_update: true,
             close_tabs: CloseTabs::Manually,
             private_engine: None,
@@ -946,6 +983,7 @@ impl Default for SonariSettings {
             darken: false,
             screen: Permission::Ask,
             profiles: super::profiles::Profiles::default(),
+            translate: TranslateSettings::default(),
         }
     }
 }
@@ -989,6 +1027,18 @@ impl SonariSettings {
         self.quick_sites.retain(|quick| !quick.site.is_empty() && quick.address.contains("%s"));
         self.quick_sites.truncate(MOST_QUICK);
         self.profiles.sanitize();
+        self.translate.sanitize();
+        self.extension_bar.sanitize();
+    }
+
+    /// Whether the pages of `url`'s site may be translated.
+    pub fn translates(&self, url: &str) -> bool {
+        site_key(url).is_some() && !self.site(url).is_some_and(|site| site.keep_language)
+    }
+
+    /// Leaves the pages of `url`'s site in their own language, or not any more.
+    pub fn keep_language(&mut self, url: &str, on: bool) {
+        self.edit_site(url, |site| site.keep_language = on);
     }
 
     /// The profile links to `url` open in, when its site has one of its own that is still there.
@@ -1352,6 +1402,21 @@ mod tests {
         // It is kept from one run to the next.
         let again: SonariSettings = serde_json::from_str(&serde_json::to_string(&alone).unwrap()).unwrap();
         assert_eq!(again, alone);
+    }
+
+    #[test]
+    fn the_news_are_told_once_to_who_knew_sonari_before_them() {
+        let of = |text: &str| Version::parse(text).expect("a version");
+        let mut old: SonariSettings = serde_json::from_str("{}").expect("a file of before");
+        assert!(old.has_news(of("1.0.4")));
+        old.news_told = "1.0.4".into();
+        assert!(!old.has_news(of("1.0.4")) && !old.has_news(of("1.0.3")), "neither again nor of one before");
+        assert!(old.has_news(of("1.0.10")), "as numbers");
+        old.reset();
+        assert!(!old.has_news(of("1.0.4")), "a reset does not bring them back");
+        old.news_told = "what".into();
+        assert!(old.has_news(of("1.0.4")));
+        assert!(!SonariSettings::first_run(true).has_news(of("1.0.4")), "all of it is new to them");
     }
 
     #[test]

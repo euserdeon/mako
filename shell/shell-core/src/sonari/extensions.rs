@@ -18,6 +18,11 @@ pub struct Manifest {
     pub options: Option<String>,
     /// The largest icon's file.
     pub icon: Option<String>,
+    /// What its toolbar button is called, and that button's own icon, when they are others.
+    pub title: Option<String>,
+    pub button_icon: Option<String>,
+    /// It has a worker, which may listen for clicks on the button.
+    pub worker: bool,
     /// It may choose the browser's way out to the network, as a VPN's does.
     pub proxies: bool,
 }
@@ -57,13 +62,23 @@ pub fn parse_manifest(json: &str, messages: Option<&str>) -> Option<Manifest> {
     let action = root.get("action").or_else(|| root.get("browser_action"));
     let options = page(root.get("options_page"))
         .or_else(|| page(root.get("options_ui").and_then(|o| o.get("page"))));
-    let icon = root.get("icons").and_then(Value::as_object).and_then(|icons| {
-        icons
-            .iter()
-            .filter_map(|(size, path)| Some((size.parse::<u32>().ok()?, page(Some(path))?)))
-            .max_by_key(|(size, _)| *size)
-            .map(|(_, path)| path)
-    });
+    let largest = |icons: Option<&Value>| {
+        icons.and_then(Value::as_object).and_then(|icons| {
+            icons
+                .iter()
+                .filter_map(|(size, path)| Some((size.parse::<u32>().ok()?, page(Some(path))?)))
+                .max_by_key(|(size, _)| *size)
+                .map(|(_, path)| path)
+        })
+    };
+    let icon = largest(root.get("icons"));
+    // One file for every size, or one for each.
+    let button_icon = action.and_then(|a| a.get("default_icon")).and_then(|i| page(Some(i)).or_else(|| largest(Some(i))));
+    let title = action
+        .and_then(|a| a.get("default_title"))
+        .and_then(Value::as_str)
+        .map(|title| localized(title, messages.as_ref()))
+        .filter(|title| !title.is_empty());
     let proxies = permissions.iter().chain(&strings("optional_permissions")).any(|p| p == "proxy");
     let name = said("name");
     (!name.is_empty()).then(|| Manifest {
@@ -75,6 +90,9 @@ pub fn parse_manifest(json: &str, messages: Option<&str>) -> Option<Manifest> {
         popup: page(action.and_then(|a| a.get("default_popup"))),
         options,
         icon,
+        title,
+        button_icon,
+        worker: root.pointer("/background/service_worker").is_some(),
         proxies,
     })
 }
@@ -314,9 +332,22 @@ mod tests {
         assert_eq!(m.options.as_deref(), Some("options.html"));
         assert_eq!(m.icon.as_deref(), Some("img/i128.png"));
         assert_eq!(default_locale(json).as_deref(), Some("en"));
+        assert_eq!((m.title, m.button_icon), (None, None), "its button has the extension's own");
         assert!(parse_manifest(r#"{"manifest_version":1,"name":"x"}"#, None).is_none());
         assert!(parse_manifest("not json", None).is_none());
         assert_eq!(default_locale(r#"{"default_locale":"../x"}"#), None);
+    }
+
+    #[test]
+    fn a_button_may_have_a_name_and_an_icon_of_its_own() {
+        let read = |action: &str| {
+            let json = format!(r#"{{"manifest_version":3,"name":"x","action":{action}}}"#);
+            let m = parse_manifest(&json, Some(r#"{"go":{"message":"Go"}}"#)).unwrap();
+            (m.title, m.button_icon)
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(read(r#"{"default_title":"__MSG_go__","default_icon":"/a.png"}"#), (some("Go"), some("a.png")));
+        assert_eq!(read(r#"{"default_title":"","default_icon":{"16":"s.png","32":"l.png"}}"#), (None, some("l.png")));
     }
 
     #[test]

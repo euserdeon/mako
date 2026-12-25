@@ -22,6 +22,7 @@ use shell_core::sonari::{OwnPage, START_URL, own_page};
 use shell_ui::AnchorPlacement;
 
 use super::glass;
+use super::glide::Scrolls;
 use super::layout::Hit;
 use super::prefs_lists::profile_name;
 use super::pages::{Entry, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, Sign, LINE_CHEVRON};
@@ -349,7 +350,8 @@ impl SonariApp {
             (a, b) => a == b,
         };
         if let Some(rect) = lines.iter().position(|l| same(l.row)).and_then(|n| geom.rows.get(n)) {
-            self.sidebar_scroll = scrolled_to(self.sidebar_scroll, *rect, &geom);
+            let to = scrolled_to(self.sidebar_scroll, *rect, &geom);
+            self.glide_in(Scrolls::Sidebar, to, (self.sidebar_scroll, (geom.height - geom.list.height).max(0.0)));
         }
         self.damage.mark(Damage::Full);
     }
@@ -1085,7 +1087,7 @@ mod tests {
                         full_screen: false,
                         downloads: false,
                         slide: None,
-                        extensions: false,
+                        extensions: 0,
                         home: false,
                         favorites_button: false,
                         privacy_button: false,
@@ -1122,6 +1124,7 @@ mod tests {
                         full_address: false,
                         add_extension: false,
                         site_panel_open: false,
+                        translate_open: false,
                         permits: Vec::new(),
                         star: None,
                         star_pop: 0.0,
@@ -1129,13 +1132,14 @@ mod tests {
                         favorites_menu: None,
                         fav_drop: None,
                         landing: None,
-                        extensions_open: false,
+                        extensions: Default::default(),
                         privacy: (false, true),
                         drag: None,
                         favorites: &[],
                         site_icons: &site_icons,
                         notice: None,
                         reader: Default::default(),
+                        translate: Default::default(),
                         adder: Default::default(),
                         overview: false,
                         downloads: None,
@@ -1149,6 +1153,7 @@ mod tests {
                         drag_torn: false,
                         sliding: false,
                         bar: Default::default(),
+                        app: None,
                         start: StartView { name: word, disabled: false, open: *open, focus: *focus, face, side_dark: Some(dark) },
                     };
                     scene.draw_chrome(&mut canvas, &layout, &view, &palette, chrome_dark);

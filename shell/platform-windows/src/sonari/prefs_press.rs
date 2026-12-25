@@ -3,7 +3,7 @@
 
 use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::fill;
-use shell_core::sonari::profiles;
+use shell_core::sonari::{profiles, web_apps};
 use shell_ui::{AnchorPlacement, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS, WebIcon};
 
 use super::extensions_ui::Pick;
@@ -11,7 +11,7 @@ use super::import::File;
 use super::input::{make_default_browser, open_external_url};
 use super::menus::{Action, Builder};
 use super::dialog::{Ask, AskKind};
-use super::prefs::{self, Control, Key, Pane, PrefHit};
+use super::prefs::{self, AppKey, Control, Key, Pane, PrefHit};
 use super::prefs_lists;
 use super::profile_picks::Of;
 use super::prefs_place::GLYPH_ROOM;
@@ -52,6 +52,9 @@ impl SonariApp {
     /// Opens the menu of the pop-up `key` over it, its choice of now ticked and where it was. False
     /// when it is no pop-up.
     pub(super) fn open_choice(&mut self, key: Key) -> bool {
+        if key == Key::TranslateInto {
+            return self.open_targets();
+        }
         let page = self.prefs_page();
         let Some(row) = page.row(key, self.strings()).filter(|row| !row.off) else {
             return false;
@@ -145,6 +148,8 @@ impl SonariApp {
                     self.prefs_changed();
                 }
             }
+            PrefHit::SideAdd if self.pane() == Pane::Apps => self.send(Errand::NewApp),
+            PrefHit::SideRemove if self.pane() == Pane::Apps => self.press_app(window, AppKey::Remove),
             PrefHit::SideAdd => self.add_profile(window),
             PrefHit::SideRemove => self.ask_delete_profile(window),
             PrefHit::Control(key) => self.use_pref(window, key),
@@ -189,7 +194,7 @@ impl SonariApp {
             Key::DefaultBrowser => make_default_browser(),
             Key::Welcome => self.send(Errand::Welcome),
             Key::PrivacyReport => self.send(Errand::PrivacyReport),
-            Key::UpdateNotes => self.send(Errand::Page(super::update::PAGE.to_string())),
+            Key::UpdateNotes => self.send(Errand::News),
             Key::ExtStore => self.send(Errand::Page(STORE.to_string())),
             Key::Relaunch => self.ask_restart(window),
             Key::Proxy => open_external_url("ms-settings:network-proxy"),
@@ -223,8 +228,10 @@ impl SonariApp {
                 }
             }
             Key::MorePrivacy => self.set_pane(Pane::Advanced),
+            Key::App(which) => self.press_app(window, which),
             Key::PasswordsOpen => self.go_to(Place::Kept(Kept::Passwords)),
             Key::ProfileStart => self.add_profile(window),
+            Key::TranslateAgain(n) => self.translate_again(window, n),
             _ => {}
         }
     }
@@ -287,6 +294,7 @@ impl SonariApp {
         }
         let mut field = match key {
             Key::ProfileName => TextField::new(&self.name_shown(), profiles::LONGEST),
+            Key::App(_) => TextField::new(&self.app_of_page().map(|app| app.name).unwrap_or_default(), web_apps::LONGEST),
             _ => TextField::new(&self.prefs.settings.homepage, 2048),
         };
         field.select_all();
@@ -306,6 +314,9 @@ impl SonariApp {
             return;
         };
         self.damage.mark(Damage::Full);
+        if key == Key::App(AppKey::Name) {
+            return self.call_app(field.text());
+        }
         if key == Key::ProfileName {
             // One left blank keeps the name it had, and the first one's own follows the language.
             let name = profiles::tidy_name(field.text()).filter(|name| *name != self.name_shown());

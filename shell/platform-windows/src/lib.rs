@@ -115,6 +115,8 @@ pub mod menu_bar_icons;
 #[cfg(windows)]
 pub mod menu_bar_window;
 #[cfg(windows)]
+mod menu_scroll;
+#[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
 mod mission_control;
@@ -138,6 +140,8 @@ mod settings;
 mod settings_shadow;
 #[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod site_apps;
 #[cfg(windows)]
 pub mod stack_fs;
 #[cfg(windows)]
@@ -183,6 +187,8 @@ mod window_query;
 pub mod window_rules;
 #[cfg(windows)]
 mod window_shadows;
+#[cfg(windows)]
+mod windows_ten;
 #[cfg(windows)]
 mod web;
 #[cfg(windows)]
@@ -236,6 +242,7 @@ pub use dpi::{
     DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
     displays, displays_changed, enable_per_monitor_v2, pointer_monitor, primary_monitor_metrics,
     system_prefers_24h_clock, system_ui_language, trim_process_working_set,
+    windows_display_language,
 };
 #[cfg(windows)]
 pub use ecosystem::{

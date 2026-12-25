@@ -813,6 +813,27 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         view.dialog.classList.toggle('plain', plain);
         view.dialog.classList.toggle('broad', plain && room > 640 * view.undo);
     };
+    /// Mako's own letters, which no computer has: handed over with the script, as a page may
+    /// refuse those that come from an address. They are the page's only while it is being read.
+    let given = [];
+    /// An engine from before `fromBase64` goes through it a letter at a time, in a loop: `from` takes
+    /// a tenth of a second over it, with the page held.
+    const unpacked = file => {
+        if (Uint8Array.fromBase64) return Uint8Array.fromBase64(file);
+        const text = atob(file), bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+        return bytes;
+    };
+    const letters = ({ name, faces }) => {
+        if (given.length) return;
+        given = faces.map(([weight, style, file]) => new FontFace(name, unpacked(file), { weight, style }));
+        for (const face of given) document.fonts.add(face);
+    };
+    const takeBack = () => {
+        for (const face of given) document.fonts.delete(face);
+        given = [];
+    };
+
     /// Dresses it as `look` says: the theme, the letters and their size.
     const dress = look => {
         const { dialog, scroll, sheet, probe } = view;
@@ -834,6 +855,16 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
 
     const open = look => {
         if (view) return style(look);
+        // A page being translated gives its own words, and what is made of them is translated here.
+        const again = globalThis.sonariTranslate?.pause();
+        try {
+            return lift(look);
+        } finally {
+            again?.();
+        }
+    };
+
+    const lift = look => {
         const article = find();
         if (!article) return state(false);
         const top = over(article);
@@ -946,6 +977,7 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         const end = () => {
             dialog.close();
             host.remove();
+            if (!view) takeBack();
         };
         if (still) {
             end();
@@ -974,5 +1006,5 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         return state(!!view || !!find());
     };
 
-    globalThis.sonariReader = { look, open, close, style };
+    globalThis.sonariReader = { look, open, close, style, letters, sheet: () => view && view.sheet };
 })();

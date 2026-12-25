@@ -1446,6 +1446,8 @@ impl MakoAppWindow {
 
 impl Drop for MakoAppWindow {
     fn drop(&mut self) {
+        // Its picture stays over it while what it draws goes before it does.
+        crate::win_anim::opening::request_close_cover(self.hwnd);
         self.set_animating(false);
         self.drops = None;
         self.gone = None;

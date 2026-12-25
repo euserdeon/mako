@@ -12,12 +12,15 @@ use std::rc::Rc;
 use shell_core::ScreenRect;
 use shell_core::sonari::SonariPreferences;
 use shell_core::sonari::left::LeftWindow;
+use shell_core::sonari::links::path_address;
 use shell_core::sonari::settings::{OpensWith, SonariSettings};
 use shell_core::sonari::update::Reopen;
+use shell_core::sonari::web_apps::is_id;
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SendMessageW, WM_APP, WindowFromPoint};
 
+use super::app_identity::{APP_ARG, AT_ARG, REMOVE_ARG, UNSEEN_ARG};
 use super::desk::{self, Desk};
 use super::download_work::FileNews;
 use super::group_side::SideLanding;
@@ -25,7 +28,7 @@ use super::moving::{Kept, Moving};
 use super::prefs_places::Place;
 use super::prefs_window::{opening_place, settings_asked};
 use super::update::{self, Launch, Updater};
-use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, tab_groups, web};
+use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, tab_groups, web, web_apps};
 use crate::app_window::hosted::{Hosted, run_hosted};
 use crate::dcomp::DCompContext;
 use crate::dpi::all_monitors_metrics;
@@ -78,17 +81,52 @@ pub(super) struct Opening {
     pub(super) profile: String,
     /// It is the window of the settings, at this place in them.
     pub(super) settings: Option<Place>,
+    /// It is the window of an app made of a site.
+    pub(super) app: Option<AppAsked>,
+}
+
+/// An app that is asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AppAsked {
+    pub(super) id: String,
+    /// The page to show, where it is not its first one or the one it is at.
+    pub(super) url: Option<String>,
+    /// It is only to run, with no window until it is called.
+    pub(super) unseen: bool,
+}
+
+impl AppAsked {
+    pub(super) fn new(id: &str) -> Self {
+        Self { id: id.to_string(), ..Self::default() }
+    }
+
+    /// The app Sonari was started for, if it was for one.
+    fn launch(args: &[String]) -> Option<Self> {
+        let of = |name: &str| args.iter().find_map(|arg| arg.strip_prefix(name));
+        let id = of(APP_ARG).filter(|id| is_id(id))?;
+        Some(Self { url: of(AT_ARG).map(str::to_string), unseen: args.iter().any(|arg| arg == UNSEEN_ARG), ..Self::new(id) })
+    }
 }
 
 impl Opening {
-    /// What Sonari was started with: addresses or files, and `--private`.
+    /// What Sonari was started with: addresses or files, `--private`, or an app.
     fn launch(args: &[String]) -> Self {
+        // One that is no more leaves nothing of what it was asked with.
+        if args.iter().any(|arg| arg.starts_with(APP_ARG)) {
+            return Self { app: AppAsked::launch(args), launched: true, ..Self::default() };
+        }
         Self {
             private: args.iter().any(|arg| arg == PRIVATE_ARG),
-            urls: args.iter().filter(|arg| *arg != PRIVATE_ARG).cloned().collect(),
+            // Windows, Finder and Explorer name a file by its path; from here on it has an address.
+            urls: args.iter().filter(|arg| *arg != PRIVATE_ARG).map(|arg| path_address(arg).unwrap_or_else(|| arg.clone())).collect(),
             launched: true,
             ..Self::default()
         }
+    }
+
+    /// Whether Sonari was started for itself, and not for a page, an app or a private window.
+    fn is_plain(&self) -> bool {
+        self.launched && !self.private && self.app.is_none() && self.urls.is_empty()
     }
 
     /// Whether it is only addresses from another program: they go to a window that is open, each
@@ -122,6 +160,18 @@ pub(super) enum Order {
     Settings { place: Option<Place>, near: Option<ScreenRect>, profile: Option<String> },
     /// What the window of the settings has one that browses do.
     Elsewhere(Errand),
+    /// This address in a tab of a window that browses in `profile`, sent `post` when there is one.
+    Show { profile: String, url: String, post: Option<Box<web::Post>> },
+    /// This app was made or changed: its windows and Windows hear of it. `was` is the name it had.
+    AppChanged { id: String, was: Option<String> },
+    /// This app goes, with what it kept.
+    AppGone(String),
+    /// All that app keeps on this PC goes, or what its site keeps in the profile it is signed in with.
+    AppEmpty(String),
+    /// It went: that app starts again.
+    AppEmptied(String),
+    /// These tabs of a window with none of its own go on in one of Sonari's, of that profile.
+    Receive { profile: String, tabs: Vec<Moving> },
     /// The extensions changed: every window reads them again.
     Extensions,
     /// What this site kept in `profile` is gone: its pages start again without it.
@@ -149,12 +199,18 @@ pub(super) enum Errand {
     Group(shell_core::sonari::groups::GroupId),
     PrivacyReport,
     Welcome,
+    /// What is new in this version.
+    News,
+    /// Makes an app of the page in front.
+    NewApp,
 }
 
 #[derive(Clone)]
 struct Peer {
     hwnd: HWND,
     kin: Kin,
+    /// It is an app's: it shares the files that come, and has no tabs to give or take.
+    app: bool,
 }
 
 /// What the windows have together.
@@ -223,9 +279,9 @@ impl Shared {
         *self.menu_glass.borrow_mut() = None;
     }
 
-    /// Whether no window was there yet.
+    /// Whether no window that browses was there yet.
     pub(super) fn is_empty(&self) -> bool {
-        self.peers.borrow().is_empty()
+        self.peers.borrow().iter().all(|p| p.app)
     }
 
     /// The Tab Groups of `profile`, read the first time.
@@ -260,19 +316,19 @@ impl Shared {
 
     /// Whether there is more than one window like `kin`.
     pub(super) fn several(&self, kin: &Kin) -> bool {
-        self.peers.borrow().iter().filter(|p| p.kin == *kin).count() > 1
+        self.peers.borrow().iter().filter(|p| !p.app && p.kin == *kin).count() > 1
     }
 
     /// Whether window `hwnd` is like `kin`.
     pub(super) fn is_like(&self, hwnd: HWND, kin: &Kin) -> bool {
-        self.peers.borrow().iter().any(|p| p.hwnd == hwnd && p.kin == *kin)
+        self.peers.borrow().iter().any(|p| p.hwnd == hwnd && !p.app && p.kin == *kin)
     }
 
     /// The other window like `hwnd` that is under `at` of the screen, with nothing over it there.
     pub(super) fn window_at(&self, at: (i32, i32), hwnd: HWND, kin: &Kin) -> Option<HWND> {
         // SAFETY: Reads which window is there.
         let top = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) };
-        self.peers.borrow().iter().find(|p| p.hwnd == top && p.hwnd != hwnd && p.kin == *kin).map(|p| p.hwnd)
+        self.peers.borrow().iter().find(|p| p.hwnd == top && p.hwnd != hwnd && !p.app && p.kin == *kin).map(|p| p.hwnd)
     }
 }
 
@@ -330,7 +386,9 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     if launch.wait() {
         super::engine_wait::for_end(&web::data_folder());
     }
-    let args = launch.args.as_slice();
+    // From another folder, or in another Sonari, a name alone would be of no file.
+    let args: Vec<String> = launch.args.iter().map(|arg| desk::from_anywhere(arg)).collect();
+    let args = args.as_slice();
     // The folders are what two Sonaris cannot both have.
     let name = format!("{}|{}", super::default_sonari_prefs_path().display(), web::data_folder().display());
     let Some(mut desk) = Desk::take(&name, args) else {
@@ -343,9 +401,27 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     shared.left.load(super::default_library_path().with_file_name(left::FILE), &kept);
     shared.left.keep_profiles(&kept.settings.profiles);
     profile_work::sweep(&kept.settings.profiles);
-    let deleted = profile_work::sweep_engine(&kept.settings.profiles);
+    let mut deleted = profile_work::sweep_engine(&kept.settings.profiles);
+    let apps = &shared.common.apps;
+    apps.load(super::default_library_path().with_file_name(web_apps::FILE));
+    if let Some(id) = removed(args) {
+        // Asked for by Windows, with no Sonari running: nothing opens.
+        let name = apps.remove(id).map(|app| app.name).unwrap_or_default();
+        super::app_identity::unregister_and_end(id, &name);
+        apps.sweep();
+        return Ok(());
+    }
+    deleted.extend(apps.sweep());
+    apps.skip_used();
+    apps.look_after();
     let mut windows = Vec::new();
-    for again in shared.left.started_again(launch.windows().windows) {
+    let before = launch.windows();
+    // The apps first: what was in front stays there.
+    for app in before.apps {
+        let url = Some(app.url).filter(|url| !url.is_empty());
+        let _ = open_app(&shared, AppAsked { id: app.id, url, unseen: app.unseen }, &mut windows);
+    }
+    for again in shared.left.started_again(before.windows) {
         let opening = Opening { again: Some(Box::new(again)), ..Opening::default() };
         windows.extend(open(&shared, opening, &windows));
         shared.count(&windows);
@@ -355,7 +431,11 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         start(&shared, Opening::launch(args), &mut windows)?;
     }
     try_glass_ahead();
-    if let Some(window) = last_used(&windows) {
+    if Opening::launch(args).is_plain() {
+        tell_news(&windows);
+    }
+    let _ten = super::on_ten::begin(version, &windows);
+    if let Some(window) = windows.first() {
         window.with(|_, app| deleted.into_iter().for_each(|name| app.web.delete_profile(name)));
     }
     loop {
@@ -374,8 +454,19 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         }
         desk = Desk::open(&name);
         for args in late {
-            start(&shared, Opening::launch(&args), &mut windows)?;
+            match removed(&args) {
+                Some(id) => carry_out(&shared, Order::AppGone(id.to_string()), &mut windows),
+                None => start(&shared, Opening::launch(&args), &mut windows)?,
+            }
         }
+    }
+}
+
+/// The app Windows was asked to uninstall, when that is what Sonari was started for.
+fn removed(args: &[String]) -> Option<&str> {
+    match args {
+        [only] => only.strip_prefix(REMOVE_ARG).filter(|id| is_id(id)),
+        _ => None,
     }
 }
 
@@ -411,13 +502,17 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
         other.with(|_, app| app.save_library());
     }
     let maximized = opening.maximized || opening.again.as_ref().is_some_and(|again| again.window.maximized);
-    let taken: Vec<ScreenRect> = others.iter().filter(|w| !is_settings(w)).filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
+    let unseen = opening.app.as_ref().is_some_and(|app| app.unseen);
+    let taken: Vec<ScreenRect> = others.iter().filter(|w| !is_settings(w) && !is_app(w)).filter_map(|w| w.with(|window, _| window.placed_rect()).flatten()).collect();
     let (window, mut app) = open_window(shared, opening, &taken)?;
     // What is still coming is not read from the disk: each of the others knows of all of it.
     let kin = app.kin();
     let coming = others.iter().find_map(|w| browses(w, &kin).then(|| w.with(|_, other| other.coming_files())).flatten());
     app.hear_files(&coming.unwrap_or_default());
     let window = Hosted::new(window, app);
+    if unseen {
+        return Ok(window);
+    }
     window.open();
     if maximized {
         window.with(|window, _| window.toggle_maximize());
@@ -457,8 +552,69 @@ fn show_settings(shared: &Rc<Shared>, place: Option<Place>, near: Option<ScreenR
     Ok(())
 }
 
+/// The app asked for in front, at the page asked for: the window it has, or one opened now. With no
+/// such app any more there is none, and what was left of it in Windows goes.
+fn open_app(shared: &Rc<Shared>, asked: AppAsked, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    let Some(app) = shared.common.apps.get(&asked.id) else {
+        super::app_identity::unregister(&asked.id, "");
+        return Ok(());
+    };
+    let own = windows.iter().find(|w| !w.is_leaving() && w.with(|_, window| window.is_app_itself(&asked.id)) == Some(true));
+    if let Some(window) = own {
+        window.with(|window, app| {
+            if let Some(url) = &asked.url {
+                app.app_goes_to(window, url);
+                app.paint(window);
+            }
+            if !asked.unseen {
+                app.app_shown(window);
+            }
+        });
+        if !asked.unseen {
+            window.open();
+        }
+        return Ok(());
+    }
+    let opening = Opening { profile: app.profile().to_string(), maximized: app.maximized && !asked.unseen, app: Some(asked), ..Opening::default() };
+    windows.push(open(shared, opening, windows)?);
+    shared.count(windows);
+    Ok(())
+}
+
+/// `urls` in tabs of the window last used of `profile`, or of a new one of it.
+fn show_in(shared: &Rc<Shared>, profile: &str, urls: Vec<String>, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    match last_used_of(windows, Some(profile)) {
+        Some(window) => show_links(window, &urls),
+        None => {
+            windows.push(open(shared, Opening { profile: profile.to_string(), urls, ..Opening::default() }, windows)?);
+            shared.count(windows);
+        }
+    }
+    Ok(())
+}
+
 /// Opens what is asked for, after the windows of the last session when Sonari opens with them.
 fn start(shared: &Rc<Shared>, mut opening: Opening, windows: &mut Vec<Window>) -> Result<(), PortError> {
+    // What an app's page opens is a window of its own, beside the app's.
+    if let Some(asked) = opening.app.take_if(|_| opening.popup.is_none()) {
+        let known = shared.common.apps.get(&asked.id).is_some();
+        open_app(shared, asked, windows)?;
+        if known || !windows.is_empty() {
+            return Ok(());
+        }
+    }
+    if opening.is_links() {
+        let apps = &shared.common.apps;
+        let (own, others): (Vec<_>, Vec<_>) = std::mem::take(&mut opening.urls).into_iter().map(|url| (apps.for_link(&url, None), url)).partition(|(app, _)| app.is_some());
+        opening.urls = others.into_iter().map(|(_, url)| url).collect();
+        for (app, url) in own {
+            let asked = AppAsked { url: Some(url), ..AppAsked::new(&app.unwrap_or_default()) };
+            open_app(shared, asked, windows)?;
+        }
+        if opening.urls.is_empty() {
+            return Ok(());
+        }
+    }
     // The settings are no page of a window that browses.
     let asked = opening.urls.iter().rev().find_map(|url| settings_asked(url));
     if let Some(place) = asked {
@@ -482,13 +638,7 @@ fn start(shared: &Rc<Shared>, mut opening: Opening, windows: &mut Vec<Window>) -
     if opening.is_links() {
         // Those of sites that open in a profile of their own, there.
         for (profile, urls) in apart(&mut opening.urls, &kept_preferences().settings) {
-            match last_used_of(windows, Some(&profile)) {
-                Some(window) => show_links(window, &urls),
-                None => {
-                    windows.push(open(shared, Opening { profile, urls, ..Opening::default() }, windows)?);
-                    shared.count(windows);
-                }
-            }
+            show_in(shared, &profile, urls, windows)?;
         }
         if opening.urls.is_empty() {
             return Ok(());
@@ -530,7 +680,10 @@ fn show_links(window: &Window, urls: &[String]) {
 /// With no window busy: does what they asked for, and lets go of those that are leaving.
 fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
     for args in desk::arrived() {
-        shared.order(Order::Open(Opening::launch(&args)));
+        shared.order(match removed(&args) {
+            Some(id) => Order::AppGone(id.to_string()),
+            None => Order::Open(Opening::launch(&args)),
+        });
     }
     loop {
         let next = shared.orders.borrow_mut().pop_front();
@@ -542,7 +695,7 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
         shared.all_groups().iter().for_each(|store| store.wake());
     }
     for store in shared.all_groups() {
-        let of = |app: &SonariApp| !app.is_settings() && Rc::ptr_eq(&app.group_list, &store);
+        let of = |app: &SonariApp| !app.is_settings() && !app.is_app() && Rc::ptr_eq(&app.group_list, &store);
         let mine: Vec<&Window> = windows.iter().filter(|w| !w.is_leaving() && w.with(|_, app| of(app)) == Some(true)).collect();
         tab_groups::sync(&store, &mine);
     }
@@ -596,9 +749,13 @@ fn browses(window: &Window, kin: &Kin) -> bool {
     !window.is_leaving() && window.with(|_, app| !app.is_settings() && app.kin() == *kin) == Some(true)
 }
 
-/// Whether it is one with pages, of any profile, and not private.
+/// Whether it is one with tabs, of any profile, and not private.
 fn browses_openly(window: &Window) -> bool {
-    !window.is_leaving() && window.with(|_, app| !app.is_settings() && !app.private) == Some(true)
+    !window.is_leaving() && window.with(|_, app| !app.is_settings() && !app.is_app() && !app.private) == Some(true)
+}
+
+fn is_app(window: &Window) -> bool {
+    window.with(|_, app| app.is_app()) == Some(true)
 }
 
 fn is_settings(window: &Window) -> bool {
@@ -613,7 +770,7 @@ impl Shared {
     /// The windows that browse are each other's peers; the one of the settings is no window of pages.
     fn count(&self, windows: &[Window]) {
         let peers = windows.iter().filter(|w| !w.is_leaving() && !is_settings(w));
-        *self.peers.borrow_mut() = peers.filter_map(|w| w.with(|_, app| Peer { hwnd: w.hwnd(), kin: app.kin() })).collect();
+        *self.peers.borrow_mut() = peers.filter_map(|w| w.with(|_, app| Peer { hwnd: w.hwnd(), kin: app.kin(), app: app.is_app() })).collect();
         self.updates.rings(windows.iter().filter_map(|w| w.with(|window, _| window.wake_handle())).collect());
     }
 }
@@ -625,6 +782,13 @@ fn staying(windows: &[Window], hwnd: HWND) -> Option<&Window> {
 /// The window last used that is not private: of all of them, the one nearest the front.
 fn last_used(windows: &[Window]) -> Option<&Window> {
     last_used_of(windows, None)
+}
+
+/// Tells what is new, over the window used last, to who was not told yet.
+fn tell_news(windows: &[Window]) {
+    if let Some(window) = last_used(windows) {
+        window.with(|window, app| app.tell_news(window));
+    }
 }
 
 /// The same of those of `profile`.
@@ -655,11 +819,20 @@ fn last_used_of<'a>(windows: &'a [Window], profile: Option<&str>) -> Option<&'a 
 fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
     match order {
         // One that cannot be made leaves the others as they are.
-        Order::Open(opening) => drop(start(shared, opening, windows)),
+        Order::Open(opening) => {
+            let plain = opening.is_plain();
+            if start(shared, opening, windows).is_ok() && plain {
+                tell_news(windows);
+            }
+        }
         Order::Join { tabs, window, kin, at } => match staying(windows, window) {
             Some(window) => join(window, tabs, at),
             // It closed meanwhile: they get one of their own.
             None => shared.order(Order::Open(Opening { private: kin.private, profile: kin.profile, tabs, ..Opening::default() })),
+        },
+        Order::Receive { profile, tabs } => match last_used_of(windows, Some(&profile)) {
+            Some(window) => join(window, tabs, usize::MAX),
+            None => shared.order(Order::Open(Opening { profile, tabs, ..Opening::default() })),
         },
         Order::Fetch { from, tab, window, at, side } => {
             if let (Some(from), Some(window)) = (staying(windows, from), staying(windows, window)) {
@@ -683,7 +856,7 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
                 return;
             };
             let kin = window.with(|_, app| app.kin()).unwrap_or_default();
-            for other in windows.iter().filter(|w| w.hwnd() != into && browses(w, &kin)) {
+            for other in windows.iter().filter(|w| w.hwnd() != into && browses(w, &kin) && !is_app(w)) {
                 let tabs = other.with(|window, app| app.lift_own(window));
                 // After its own there, with the tab in front of them staying so.
                 window.with(|window, app| {
@@ -733,6 +906,57 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
         // One that cannot be made leaves the others as they are.
         Order::Settings { place, near, profile } => drop(show_settings(shared, place, near, profile, windows)),
         Order::Elsewhere(errand) => run_errand(shared, errand, windows),
+        Order::Show { profile, url, post } => {
+            let shown = show_in(shared, &profile, vec![url], windows);
+            if let (Ok(()), Some(post)) = (shown, post)
+                && let Some(window) = last_used_of(windows, Some(&profile))
+            {
+                window.with(|_, own| {
+                    if let Some(id) = own.tabs.active_id() {
+                        own.web.send_first(id, *post);
+                    }
+                });
+            }
+        }
+        Order::AppChanged { id, was } => {
+            let Some(app) = shared.common.apps.get(&id) else {
+                return;
+            };
+            super::app_identity::register(&app, was.as_deref());
+            shared.common.apps.look_after();
+            for window in windows.iter().filter(|w| !w.is_leaving()) {
+                window.with(|window, own| own.app_changed(window, &app));
+            }
+        }
+        Order::AppGone(id) => {
+            let app = shared.common.apps.remove(&id);
+            super::app_identity::unregister(&id, app.as_ref().map_or("", |app| &app.name));
+            let Some(app) = app else {
+                return;
+            };
+            shared.common.apps.look_after();
+            for window in windows.iter().filter(|w| !w.is_leaving()) {
+                window.with(|window, own| own.app_is_gone(window, &app));
+            }
+            // What it kept goes with the last of its pages.
+            if let Some(name) = app.engine_name()
+                && let Some(window) = windows.iter().find(|w| !w.is_leaving())
+            {
+                window.with(|_, own| own.web.delete_profile(name));
+            }
+        }
+        Order::AppEmpty(id) => {
+            // One with the engine running does it now; another, once it runs.
+            let runs = windows.iter().filter(|w| !w.is_leaving()).max_by_key(|w| w.with(|_, own| own.web.is_running()) == Some(true));
+            if let (Some(app), Some(window)) = (shared.common.apps.get(&id), runs) {
+                window.with(|_, own| own.web.empty_app(&app));
+            }
+        }
+        Order::AppEmptied(id) => {
+            for window in windows.iter().filter(|w| !w.is_leaving()) {
+                window.with(|window, own| own.app_starts_again(window, &id));
+            }
+        }
         Order::Extensions => {
             for window in windows.iter().filter(|w| !w.is_leaving()) {
                 window.with(|_, app| app.web.extensions(web::ExtensionOp::List));
@@ -746,6 +970,8 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
         }
         Order::Gone(profile) => {
             let kin = Kin::new(false, &profile);
+            // The apps that were signed in there go on in the first one.
+            shared.common.apps.profile_gone(&profile);
             for window in windows.iter().filter(|w| browses(w, &kin)) {
                 window.with(|window, app| {
                     app.leaves_anyway = true;
@@ -782,7 +1008,8 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
             let mut open: Vec<&Window> = normal.collect();
             open.sort_by_key(|w| Some(w.hwnd()) == front);
             let again = open.iter().filter_map(|w| w.with(|window, app| app.as_it_is(window))).collect();
-            if shared.updates.start_again(&Reopen { windows: again }) {
+            let apps = windows.iter().filter(|w| !w.is_leaving()).filter_map(|w| w.with(|window, app| app.app_as_it_is(window))).flatten().collect();
+            if shared.updates.start_again(&Reopen { windows: again, apps }) {
                 for window in windows.iter().filter(|w| !w.is_leaving()) {
                     window.with(|window, app| {
                         app.leaves_anyway = true;
@@ -838,8 +1065,11 @@ fn finish(shared: &Rc<Shared>, window: Window, others: &mut Vec<Window>) {
         return;
     }
     if let Ok(window) = rebuild_window(shared, *window, &mut app) {
+        let unseen = app.is_unseen();
         let window = Hosted::new(window, *app);
-        window.open();
+        if !unseen {
+            window.open();
+        }
         others.push(window);
     }
 }
@@ -955,8 +1185,17 @@ mod tests {
         assert!(link.is_links(), "a tab of the window that is open");
         assert!(!Opening::launch(&[]).is_links(), "a new window was asked for");
         assert!(!Opening { urls: link.urls, ..Opening::default() }.is_links(), "Open in New Window is one");
-        assert_eq!(opening.urls, ["https://a.com/", "C:\\b.html"]);
+        assert_eq!(opening.urls, ["https://a.com/", "file:///C:/b.html"]);
+        // As Windows asks for a file on a double click.
+        let file = Opening::launch(&[r"C:\Users\Ana\Área de Trabalho\nota 1.html".to_string()]);
+        assert_eq!(file.urls, ["file:///C:/Users/Ana/%C3%81rea%20de%20Trabalho/nota%201.html"]);
+        assert!(file.is_links());
         assert!(!Opening::launch(&[]).private);
+        // The languages are offered over what was asked for with nothing else in mind.
+        assert!(Opening::launch(&[]).is_plain() && !Opening::default().is_plain());
+        assert!(!opening.is_plain() && !Opening::launch(&["C:\\b.html".to_string()]).is_plain());
+        assert!(!Opening::launch(&["--private".to_string()]).is_plain());
+        assert!(!Opening { app: Some(AppAsked::new("a")), ..Opening::launch(&[]) }.is_plain());
     }
 
     #[test]

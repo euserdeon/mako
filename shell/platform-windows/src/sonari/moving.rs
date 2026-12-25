@@ -10,7 +10,7 @@ use shell_core::sonari::settings::{Permission, PermissionKind};
 use shell_core::sonari::{Tab, is_own_page};
 
 use super::dialog::{AskKind, Sheet};
-use super::errors::PageError;
+use super::errors::Failed;
 use super::privacy_ui::Met;
 use super::together::Order;
 use super::{Damage, SonariApp, Surface, web};
@@ -25,7 +25,7 @@ pub(super) struct Moving {
     icon: Option<IconBitmap>,
     preview: Option<IconBitmap>,
     tint: Option<u32>,
-    error: Option<PageError>,
+    error: Option<Failed>,
     asked: Option<Vec<PermissionKind>>,
     told: Option<Vec<(PermissionKind, Permission)>>,
     https_try: Option<String>,
@@ -34,6 +34,8 @@ pub(super) struct Moving {
     trackers: Option<Met>,
     /// How its page stands with the Reader.
     reader: Option<super::reader_ui::Met>,
+    /// The same with the translator.
+    translation: super::translate_ui::Along,
     /// Who was signing in, for the password to be saved once in.
     user: Option<(String, String, i64)>,
     sheets: Vec<Sheet>,
@@ -109,10 +111,10 @@ impl SonariApp {
         }
         // What hangs over the page is about it here.
         if self.tabs.active_id() == Some(id) {
-            self.close_corner();
             self.close_site_panel();
+            self.close_translate_card();
             self.close_privacy();
-            self.web.close_overlay();
+            self.close_popup();
         }
         // Confirming an extension is this window's to finish.
         if self.sheets.iter().any(|s| s.ask.tab == id && s.ask.kind == AskKind::Install) {
@@ -139,10 +141,12 @@ impl SonariApp {
         self.rest.forget(id);
         let trackers = self.lift_trackers(id);
         let reader = self.reader.lift(id);
+        let translation = self.translation.lift(id);
         let tab = self.tabs.take(id)?;
         Some(Moving {
             trackers,
             reader,
+            translation,
             tab,
             page,
             asleep: self.asleep.remove(&id),
@@ -262,6 +266,7 @@ impl SonariApp {
         if let Some(met) = moving.reader {
             self.reader.take_in(id, met);
         }
+        self.translation.take_in(id, moving.translation);
         if !moving.sheets.is_empty() {
             self.sheets.extend(moving.sheets);
             self.list_dirty = true;
@@ -272,6 +277,10 @@ impl SonariApp {
     /// This window closes: what it has is written, its pages end, and the files still coming go on
     /// in another window.
     pub(super) fn leave(&mut self, window: &mut MakoAppWindow) {
+        // An app may go on without its window.
+        if self.app_goes_on(window) {
+            return;
+        }
         if !std::mem::replace(&mut self.closing, true) {
             // What is being written on a widget, or typed on the panel or in the settings, is kept.
             self.commit_field(window);
@@ -279,8 +288,14 @@ impl SonariApp {
             self.commit_typing(window);
             self.retries_end(window);
             self.end_naming(true);
-            self.tell_last(window.hwnd());
+            if !self.is_app() {
+                self.tell_last(window.hwnd());
+            }
             self.persist(window);
+            // Its picture is over it before the pages go. Those that went to another window are there.
+            if !self.moved_out {
+                crate::win_anim::opening::request_close_cover(window.hwnd());
+            }
             if self.shared.has_others(window.hwnd(), &self.kin()) {
                 let kept: Vec<Kept> = self
                     .web

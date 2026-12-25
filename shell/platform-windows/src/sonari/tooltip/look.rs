@@ -6,7 +6,7 @@
 use mako_ui::canvas::Canvas;
 use mako_ui::color::with_alpha;
 use mako_ui::geom::RectF;
-use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::text::{FontFace, TextEngine, letter_curve};
 use mako_ui::tokens::ThemeTokens;
 
 use super::shaped::{self, Block};
@@ -130,9 +130,11 @@ pub(super) fn draw(
         }
         Set::Shaped(block) => {
             let (left, top) = ((own.x + pad_x) as i32, (own.y + pad_y) as i32);
+            let curve = letter_curve(ink);
             for (at, cover) in block.cover.iter().enumerate().filter(|(_, c)| **c > 0) {
                 let (x, y) = ((at % block.width) as i32, (at / block.width) as i32);
-                let much = f32::from(*cover) / 255.0 * (ink >> 24) as f32 / 255.0;
+                let cover = curve.map_or(*cover, |curve| curve[usize::from(*cover)]);
+                let much = f32::from(cover) / 255.0 * (ink >> 24) as f32 / 255.0;
                 canvas.blend_pixel(left + x, top + y, mako_ui::color::straight_to_premul(with_alpha(ink, much)));
             }
         }

@@ -104,7 +104,7 @@ pub(super) fn side_measures(side: &Side) -> (f32, f32, f32) {
     if side.items.iter().any(|item| matches!(item.mark, SideMark::Topic(_))) {
         (257.0, 39.0, 28.0)
     } else if is_of_profiles(side) {
-        (205.0, 32.0, 14.0)
+        (210.0, 32.0, 14.0)
     } else {
         (205.0, 40.0, 28.0)
     }

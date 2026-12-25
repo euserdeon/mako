@@ -31,6 +31,11 @@ use crate::web::{Server, Streamed, stream};
 
 /// Where the releases are, for people.
 pub(super) const PAGE: &str = "https://github.com/trymakos/sonari/releases";
+/// Where the changes of `version` are told, for people.
+pub(super) fn page_of(version: Version) -> String {
+    format!("{PAGE}/tag/v{version}")
+}
+
 const HOST: &str = "github.com";
 const RELEASES: &str = "/trymakos/sonari/releases";
 /// The public half of the key releases are signed with. `scripts/sonari-update-key.ps1` makes both;
@@ -479,6 +484,8 @@ pub(super) fn errand(args: &[String]) -> bool {
             if let Ok(exe) = std::env::current_exe() {
                 crate::default_apps::unregister_sonari_browser(&exe);
             }
+            // The sites that were apps have no Sonari to open them.
+            super::app_identity::unregister_all();
             true
         }
         _ => false,
@@ -932,11 +939,12 @@ mod tests {
         assert_eq!(swap(&about.program, &release).unwrap_err(), Trouble::Untrusted);
         assert_eq!(files_in(&folder), ["mako-sonari.exe"]);
         assert_eq!(std::fs::read(&about.program.path).unwrap(), OLD);
-        // An installer put its own there meanwhile: that one stays.
+        // An installer put its own there meanwhile: that one stays. Of another size, for a test is
+        // so quick that both may have the same time.
         std::fs::write(about.program.waiting(), NEW).unwrap();
-        std::fs::write(&about.program.path, b"from an installer").unwrap();
+        std::fs::write(&about.program.path, b"brought by an installer").unwrap();
         assert!(swap(&about.program, &release).unwrap().old.is_none());
-        assert_eq!(std::fs::read(&about.program.path).unwrap(), b"from an installer");
+        assert_eq!(std::fs::read(&about.program.path).unwrap(), b"brought by an installer");
         assert_eq!(files_in(&folder), ["mako-sonari.exe"]);
         let _ = std::fs::remove_dir_all(folder);
     }

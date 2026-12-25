@@ -44,6 +44,7 @@ mod windows_app {
     use platform_windows::dock_name::{DockNameService, NameStage};
     use platform_windows::logs::{self, Log};
     use platform_windows::custom_icons;
+    use platform_windows::site_apps;
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
@@ -508,6 +509,8 @@ mod windows_app {
         /// The tiles of windows still going into the Dock (or whose pictures are on their way):
         /// unseen until they land, then faded in.
         tiles_unseen: HashSet<WindowId>,
+        /// As of which of `site_apps::changes` this Dock has the sites' apps.
+        site_apps_seen: u32,
         stack_previews: AsyncStackPreviewBuilder,
         picked_stack_folder: Arc<Mutex<Option<PathBuf>>>,
         menu_app_id: Option<String>,
@@ -1005,6 +1008,7 @@ mod windows_app {
                 leaving_icons: HashMap::new(),
                 tile_sources: HashMap::new(),
                 tiles_unseen: HashSet::new(),
+                site_apps_seen: site_apps::changes(),
                 stack_previews,
                 picked_stack_folder: Arc::new(Mutex::new(None)),
                 menu_app_id: None,
@@ -1090,11 +1094,35 @@ mod windows_app {
             let windows = self.my_windows();
             let shell_pid = self.shell_pid;
             let recents_before = self.model.recent_apps().to_vec();
-            let changed = self.update_model(|model| model.sync_windows(&windows, shell_pid));
+            let changed = self.update_model(|model| {
+                let changed = model.sync_windows(&windows, shell_pid);
+                // A site's app that was taken away while it ran is not a recent one.
+                model.recent_site_apps_changed(site_apps::state_of, &windows, shell_pid) || changed
+            });
             if self.is_main() && self.model.recent_apps() != recents_before.as_slice() {
                 self.settings_save_after = Some(Instant::now() + Duration::from_millis(450));
             }
             changed
+        }
+
+        /// Sites' apps came, changed or went (`site_apps`): their names are read again, a new one
+        /// is kept in the Dock, and one taken away leaves it. Returns whether the row changed.
+        fn follow_site_apps(&mut self) -> bool {
+            self.site_apps_seen = site_apps::changes();
+            let renamed = self.refresh_windows();
+            if !self.is_main() {
+                return renamed;
+            }
+            let windows = self.my_windows();
+            let shell_pid = self.shell_pid;
+            let came = site_apps::take_new();
+            let kept = self.update_model(|model| {
+                model.site_apps_changed(came, site_apps::state_of, &windows, shell_pid)
+            });
+            if kept {
+                self.pins_changed();
+            }
+            renamed || kept
         }
 
         /// Shows a new row: animates it and draws it.
@@ -2706,7 +2734,8 @@ mod windows_app {
             let its: Vec<WindowId> = self
                 .windows
                 .iter()
-                .filter(|window| app.is(&window.exe_path))
+                // The browser that runs the sites' apps is not one of them.
+                .filter(|window| app.is(&window.exe_path) && !shell_core::is_site_app(&window.app_id))
                 .map(|window| window.id)
                 .collect();
             let mut items = self.model.items().iter();
@@ -4970,6 +4999,13 @@ mod windows_app {
                         trash_state,
                         stack_state,
                         minimized_window,
+                        item_shortcuts: hit_idx
+                            .and_then(|i| self.model.items().get(i))
+                            .map(|item| site_apps::shortcuts(&item.app_id))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(name, _)| name)
+                            .collect(),
                         item_has_custom_icon: hit_idx
                             .and_then(|i| self.model.items().get(i))
                             .is_some_and(|item| custom_icons::has(&item.app_id)),
@@ -5083,6 +5119,24 @@ mod windows_app {
                                 spawn_launch_app(
                                     item.exec,
                                     item.args,
+                                    DockLaunchTrace::begin(),
+                                    window.focus_return(),
+                                );
+                            }
+                        }
+                        ContextMenuAction::SiteShortcut(which) => {
+                            if let Some(idx) = hit_idx
+                                && let Some(item) = self.model.items().get(idx).cloned()
+                                && let Some((_, url)) =
+                                    site_apps::shortcuts(&item.app_id).into_iter().nth(which)
+                            {
+                                if self.appearance.dock.animate_launch && !item.is_running() {
+                                    self.ui.start_launch_bounce(idx);
+                                    self.wake_animation(window);
+                                }
+                                spawn_launch_app(
+                                    item.exec,
+                                    shell_core::site_app_args_at(&item.app_id, &url),
                                     DockLaunchTrace::begin(),
                                     window.focus_return(),
                                 );
@@ -5629,6 +5683,9 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IconsReady => {
+                    if self.site_apps_seen != site_apps::changes() && self.follow_site_apps() {
+                        self.show_row_change(window);
+                    }
                     // An app was given another icon (or its own back): read again, the old one
                     // shown until the new one is ready.
                     if self.icons.icons_changed() {
@@ -5713,7 +5770,10 @@ mod windows_app {
                             FinderMessage::CalendarChanged => calendar = true,
                             FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
                             FinderMessage::SetIslandLyrics { on } => set_lyrics = Some(on),
-                            FinderMessage::CustomIconsChanged => custom_icons::reload(),
+                            FinderMessage::CustomIconsChanged => {
+                                custom_icons::reload();
+                                site_apps::reload();
+                            }
                             _ => {}
                         }
                     }
@@ -6703,6 +6763,9 @@ mod windows_app {
         app.pinned_tray_keys = config.pinned_tray_items.clone();
         app.spotlight_hotkey = spotlight_hotkey;
 
+        // Which sites' apps there are, before their names and icons are asked for.
+        site_apps::start();
+        app.follow_site_apps();
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
         app.ensure_all_icons(false);
         app.rebuild_top_bars(&mut window);

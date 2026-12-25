@@ -14,6 +14,7 @@ use shell_core::sonari::is_own_page;
 use shell_core::sonari::privacy::PrivacyReport;
 use shell_core::sonari::settings::{SonariSettings, site_key};
 
+use super::glide::Scrolls;
 use super::guard::Wanted;
 use super::privacy_panel::{self, PanelState, Standing};
 use super::privacy_sheet::{self, Data, SheetState};
@@ -69,6 +70,28 @@ impl Privacy {
 
     pub(super) fn panel_open(&self) -> bool {
         self.panel.is_some()
+    }
+
+    /// Where the popover's list is, and how far it goes.
+    pub(super) fn panel_scroll(&self) -> Option<(f32, f32)> {
+        self.panel.as_ref().zip(self.panel_geom.as_ref()).map(|(panel, geom)| (panel.scroll, geom.most_scroll))
+    }
+
+    pub(super) fn scroll_panel_to(&mut self, to: f32) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.scroll = to;
+        }
+    }
+
+    pub(super) fn report_scroll(&self) -> Option<(f32, f32)> {
+        self.sheet.as_ref().zip(self.sheet_geom.as_ref()).map(|(sheet, geom)| (sheet.scroll, geom.most_scroll))
+    }
+
+    pub(super) fn scroll_report_to(&mut self, to: f32) {
+        if let Some(sheet) = self.sheet.as_mut() {
+            // What is under the pointer is known again once it moves.
+            (sheet.scroll, sheet.hover) = (to, None);
+        }
     }
 
     pub(super) fn report_open(&self) -> bool {
@@ -252,9 +275,9 @@ impl SonariApp {
     pub(super) fn on_popover_button(&self, x: f32, y: f32) -> bool {
         let on = |button: Option<RectF>| button.is_some_and(|r| r.contains(x, y));
         (self.downloads_open && on(self.layout.downloads))
-            || (self.corner.is_some() && on(self.layout.extensions))
             || (self.privacy.panel_open() && on(self.layout.privacy))
             || (self.site_panel.is_some() && self.on_site_chips(x, y))
+            || (self.translation.card.is_some() && on(self.scene.translate_chip))
             || self.on_favorites_menu_button(x, y)
     }
 
@@ -263,7 +286,8 @@ impl SonariApp {
         self.downloads_open = false;
         self.close_favorites_menu();
         self.close_site_panel();
-        self.close_corner();
+        self.close_translate_card();
+        self.close_popup();
         self.close_privacy();
     }
 
@@ -577,28 +601,14 @@ impl SonariApp {
     /// Scrolls the report, or the popover's list under `(x, y)`, by `by`. True when it was theirs.
     pub(super) fn privacy_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
         if self.privacy.sheet.is_some() {
-            self.scroll_report(by);
+            self.glide_by(Scrolls::Report, by);
             return true;
         }
-        let Some((geom, panel)) = self.privacy.panel_geom.as_ref().zip(self.privacy.panel.as_mut()) else {
-            return false;
-        };
-        if !geom.contains(x, y) {
+        if self.privacy.panel.is_none() || self.privacy.panel_geom.as_ref().is_none_or(|geom| !geom.contains(x, y)) {
             return false;
         }
-        panel.scroll = (panel.scroll + by).clamp(0.0, geom.most_scroll);
-        self.list_dirty = true;
-        self.privacy_hover(x, y);
+        self.glide_by(Scrolls::Trackers, by);
         true
-    }
-
-    fn scroll_report(&mut self, by: f32) {
-        if let Some((geom, sheet)) = self.privacy.sheet_geom.as_ref().zip(self.privacy.sheet.as_mut()) {
-            sheet.scroll = (sheet.scroll + by).clamp(0.0, geom.most_scroll);
-            // What is under the pointer is known again once it moves.
-            sheet.hover = None;
-            self.list_dirty = true;
-        }
     }
 
     /// A key while the popover or the report is open. False for a command, which closes them.
@@ -626,18 +636,19 @@ impl SonariApp {
         self.list_dirty = true;
         if self.privacy.sheet.is_some() {
             if by != 0.0 {
-                self.scroll_report(by);
+                self.glide_by(Scrolls::Report, by);
                 return true;
             }
             let still = self.reduced_motion();
             match key {
                 vk::ESCAPE => self.close_report(window),
                 vk::TAB => {
-                    if let Some(sheet) = self.privacy.sheet.as_mut() {
+                    let shown = self.privacy.sheet.as_mut().zip(self.privacy.sheet_geom.as_ref()).and_then(|(sheet, geom)| {
                         sheet.cycle(mods.shift);
-                        if let Some((geom, part)) = self.privacy.sheet_geom.as_ref().zip(sheet.focus) {
-                            sheet.scroll = geom.reveal(part, sheet.scroll);
-                        }
+                        Some(geom.reveal(sheet.focus?, sheet.scroll))
+                    });
+                    if let Some(to) = shown {
+                        self.glide_to(Scrolls::Report, to);
                     }
                 }
                 vk::LEFT | vk::RIGHT => {
@@ -659,9 +670,7 @@ impl SonariApp {
             return true;
         }
         if by != 0.0 {
-            if let Some((geom, panel)) = self.privacy.panel_geom.as_ref().zip(self.privacy.panel.as_mut()) {
-                panel.scroll = (panel.scroll + by).clamp(0.0, geom.most_scroll);
-            }
+            self.glide_by(Scrolls::Trackers, by);
             return true;
         }
         match key {

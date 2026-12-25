@@ -328,7 +328,7 @@ impl SonariApp {
     /// Does here what the settings asked for; `opened`, in a window made for it, which shows it already.
     pub(super) fn run_errand(&mut self, window: &mut MakoAppWindow, errand: Errand, opened: bool) {
         match errand {
-            Errand::Page(_) | Errand::Run(Command::NewTab) if opened => {}
+            Errand::Page(_) | Errand::Run(Command::NewTab) | Errand::NewApp if opened => {}
             Errand::Page(url) => {
                 self.open_tab(window, &url, true);
                 self.after_switch(window);
@@ -336,7 +336,9 @@ impl SonariApp {
             Errand::Run(command) => self.run(window, command),
             Errand::Group(id) => self.show_set(window, Some(id), true),
             Errand::PrivacyReport => self.open_report(window),
-            Errand::Welcome => self.open_welcome(window, true),
+            Errand::Welcome => self.open_welcome(window, super::welcome_ui::Greet::Again),
+            Errand::News => self.open_welcome(window, super::welcome_ui::Greet::NewsAgain),
+            Errand::NewApp => self.ask_for_app(window),
         }
     }
 

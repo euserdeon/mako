@@ -55,7 +55,7 @@ const SOURCES: [&str; 47] = [
 ];
 
 /// What reads the same in every language: names, formats and units.
-const NAMES: [&str; 37] = [
+const NAMES: [&str; 38] = [
     "Mako",
     "Mako Shell",
     "Mako Finder",
@@ -84,6 +84,8 @@ const NAMES: [&str; 37] = [
     // Folders on disk.
     "program files",
     "program files (x86)",
+    // A value of an installed app's, in Windows' registry.
+    "Publisher",
     // What tools call a file with a picture of the screen.
     "screen shot",
     "captura de tela",

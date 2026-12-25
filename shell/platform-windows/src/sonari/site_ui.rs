@@ -8,6 +8,7 @@ use shell_core::sonari::settings::{Permission, PermissionKind, site_key};
 use shell_core::sonari::{is_own_page, is_secure};
 use shell_ui::{AnchorPlacement, GlassMenuIcon};
 
+use super::glide::Scrolls;
 use super::menus::{self, Action};
 use super::prefs::Pane;
 use super::prefs_places::Place;
@@ -27,6 +28,7 @@ impl SonariApp {
         };
         let (id, url) = (tab.id, tab.url.clone());
         self.downloads_open = false;
+        self.close_translate_card();
         self.site_panel = Some(SitePanel {
             tab: id,
             site: site_key(&url).unwrap_or_else(|| url.clone()),
@@ -209,20 +211,19 @@ impl SonariApp {
         if let Some(to) = to {
             panel.focus = Some(to);
             panel.hover = None;
-            panel.scroll = geom.reveal(to, panel.scroll);
+            let shown = geom.reveal(to, panel.scroll);
             self.list_dirty = true;
+            self.glide_to(Scrolls::Site, shown);
         }
         true
     }
 
     /// Scrolls the panel under `(x, y)` by `by`. True when it was its.
     pub(super) fn site_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
-        let Some((geom, panel)) = self.site_geom.as_ref().zip(self.site_panel.as_mut()).filter(|(g, _)| g.contains(x, y)) else {
+        if self.site_panel.is_none() || self.site_geom.as_ref().is_none_or(|geom| !geom.contains(x, y)) {
             return false;
-        };
-        panel.scroll = (panel.scroll + by).clamp(0.0, geom.most_scroll);
-        self.list_dirty = true;
-        self.site_hover(x, y);
+        }
+        self.glide_by(Scrolls::Site, by);
         true
     }
 

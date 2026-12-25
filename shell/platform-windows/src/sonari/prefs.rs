@@ -17,13 +17,16 @@ use shell_core::sonari::settings::{
     ThirdPartyCookies, TrackingLevel, UserAgent, ZOOM_STEPS,
 };
 use shell_core::sonari::site_list::Topic;
+use shell_core::sonari::translate::{Pack, Reader};
 use shell_core::sonari::update::{Stage, Trouble};
+use shell_core::sonari::web_apps::WebApp;
 
 use super::language::language_name;
 use super::prefs_list::ListHit;
 use super::prefs_lists::of_topic;
 use super::prefs_places::{Kept, Place};
 use super::profile_picks::{MARK, MARK_IN, MARK_STEP, ON_LINE, WELL};
+use super::translate_packs::PackState;
 
 /// A section of the settings: Safari's, in its order, with the two of Sonari's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -40,12 +43,14 @@ pub(super) enum Pane {
     Websites,
     Profiles,
     Extensions,
+    /// The sites that are apps.
+    Apps,
     Advanced,
     About,
 }
 
 impl Pane {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::General,
         Self::Appearance,
         Self::Tabs,
@@ -57,6 +62,7 @@ impl Pane {
         Self::Websites,
         Self::Profiles,
         Self::Extensions,
+        Self::Apps,
         Self::Advanced,
         Self::About,
     ];
@@ -74,6 +80,7 @@ impl Pane {
             Self::Websites => t.pane_websites,
             Self::Profiles => t.pane_profiles,
             Self::Extensions => t.pane_extensions,
+            Self::Apps => t.pane_apps,
             Self::Advanced => t.pane_advanced,
             Self::About => t.pane_about,
         }
@@ -93,6 +100,7 @@ impl Pane {
             Self::Websites => "content",
             Self::Profiles => "profiles",
             Self::Extensions => "extensions",
+            Self::Apps => "apps",
             Self::Advanced => "advanced",
             Self::About => "help",
         }
@@ -118,6 +126,7 @@ impl Pane {
             "content" | "sites" | "websites" | "sitesettings" => Self::Websites,
             "profiles" | "people" | "manageprofile" => Self::Profiles,
             "extensions" => Self::Extensions,
+            "apps" | "webapps" => Self::Apps,
             "advanced" | "developer" | "system" | "reset" => Self::Advanced,
             "help" | "about" | "updates" | "update" => Self::About,
             _ => return None,
@@ -222,6 +231,8 @@ pub(super) enum Key {
     ImportPasswords,
     /// The installed extension `n`th: on or off, its page, remove it.
     ExtEnabled(usize),
+    /// Its button is in the toolbar.
+    ExtShown(usize),
     ExtOpen(usize),
     ExtRemove(usize),
     /// Open the Chrome Web Store, or add from a package or a folder.
@@ -273,6 +284,46 @@ pub(super) enum Key {
     AutoUpdate,
     /// What each version brought, on the page of the releases.
     UpdateNotes,
+    /// Of the app whose page is shown.
+    App(AppKey),
+    /// The language pages in others are read in; whether they are translated by themselves, and
+    /// whether that is offered; the `n`th language left alone, no longer.
+    TranslateInto,
+    TranslateOffer,
+    TranslateAgain(usize),
+}
+
+/// What there is to change of an app, or to do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppKey {
+    Name,
+    /// Another picture for its icon, or its site's own again.
+    Icon,
+    Open,
+    HidesBar,
+    OnTop,
+    TakesLinks,
+    Counts,
+    GoesOn,
+    WithWindows,
+    /// The keys that call it.
+    Calls,
+    Clear,
+    Remove,
+    /// Makes one of the page in front.
+    New,
+}
+
+/// How the choosing of the keys that call an app goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum KeysAsk {
+    #[default]
+    No,
+    /// The next ones pressed are taken.
+    Asking,
+    /// Those pressed cannot be, or are another app's, by its name; others are waited for.
+    Unfit,
+    Others(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,6 +509,8 @@ pub(super) struct ExtensionRow {
     pub title: String,
     pub description: String,
     pub enabled: bool,
+    /// Its button is in the toolbar.
+    pub shown: bool,
     /// It has a page to open (its button's popup, or its options).
     pub page: bool,
     /// What it may do, a line each.
@@ -498,6 +551,14 @@ pub(super) struct About {
     pub first_folders: Vec<(u64, String)>,
     /// The engine was asked which extensions it has, and did not say yet.
     pub listing: bool,
+    /// The sites that are apps, how the choosing of the keys of the one shown goes, and whether those
+    /// it has are another program's.
+    pub apps: Vec<WebApp>,
+    pub app_keys: KeysAsk,
+    pub app_keys_taken: bool,
+    /// What the person reads, and the languages Sonari translates that are here or on their way.
+    pub reader: Reader,
+    pub packs: Vec<(&'static Pack, PackState)>,
 }
 
 /// The settings the engine takes only as it starts, and whether each was changed since.
@@ -635,6 +696,7 @@ pub(super) fn default_row(topic: Topic, set: &SonariSettings, t: &SonariStrings)
         Topic::Reader => choice(Key::ReaderAlways, label, &on_off, usize::from(!set.reader.always)),
         Topic::Darken => choice(Key::Darken, label, &on_off, usize::from(!set.darken)),
         Topic::Trackers => toggle(Key::BlockTrackers, t.prevent_tracking, set.block_trackers),
+        Topic::Translation => toggle(Key::TranslateOffer, t.translate, !set.translate.quiet),
         Topic::Zoom => {
             let steps: Vec<String> = ZOOM_STEPS.iter().map(|&zoom| zoom_label(zoom)).collect();
             let now = ZOOM_STEPS.iter().position(|&z| (z - set.page_zoom).abs() < 0.001).unwrap_or(3);
@@ -741,8 +803,10 @@ pub(super) fn groups(
             start.push(button(Key::StartPicture, t.start_picture_row, t.ext_choose));
             start.push(toggle(Key::StartSoft, t.start_soft_row, set.start_soft));
             start.push(toggle(Key::StartMonitor, t.start_monitor_row, set.shows_start_monitor()));
+            let translated = toggle(Key::TranslateOffer, t.translate, !set.translate.quiet).noted(t.tr_offer_detail);
             vec![
                 group("", first),
+                group(t.translation, vec![leads(translated, Place::Translation, t.tr_settings.to_string())]),
                 group(
                     t.form_toolbar,
                     vec![
@@ -872,6 +936,7 @@ pub(super) fn groups(
             vec![group("", rows.chain(alone.map(|(label, topic)| of_topic(info(label, ""), topic, set, t))).collect())]
         }
         Pane::Profiles => vec![group("", vec![button(Key::ProfileStart, t.pane_profiles, t.profiles_start)])],
+        Pane::Apps => vec![group("", vec![button(Key::App(AppKey::New), "", t.app_add).off_when(!about.page_open)])],
         Pane::Extensions => vec![{
             let mut add = group(
                 t.ext_add_group,
@@ -1054,6 +1119,7 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::BlockCookies => set.block_cookies = on,
         Key::LeastFontOn => set.least_font = if on { LEAST_FONTS[0] } else { 0 },
         Key::LockPrivate => set.lock_private = on,
+        Key::TranslateOffer => set.translate.quiet = !on,
         _ => {}
     }
 }

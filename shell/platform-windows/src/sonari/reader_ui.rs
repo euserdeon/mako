@@ -11,14 +11,13 @@ use shell_core::sonari::reader::{ReaderFont, ReaderPlace, ReaderSettings, Reader
 use shell_core::sonari::settings::site_key;
 
 use super::menus::{self, Page, PageNow};
+use super::tells::{News, Telling, Tells};
 use super::web::{ReaderAsk, Reading};
 use super::{Command, SonariApp, Surface, command_for};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
 /// How long the field says that the page can be read, and how long the words take to come and to
 /// go, in seconds, as in Safari.
-const TOLD_FOR: f32 = 2.2;
-const TOLD_FADE: f32 = 0.2;
 /// A page that changed its address by itself is looked at once it has been still for this long, in
 /// milliseconds: its new article comes after the address.
 const SETTLES: u32 = 900;
@@ -30,8 +29,8 @@ const NOTCH: i32 = 120;
 pub(super) enum Mark {
     #[default]
     None,
-    /// The page can be read: how far these words are over the address.
-    Told(f32),
+    /// The field says that the page can be read, or translated.
+    Told(Telling),
     /// The page is being read.
     Open,
 }
@@ -57,14 +56,6 @@ fn leaves(key: u16, mods: WinModifiers) -> bool {
 /// rest.
 pub(super) fn segment(field: RectF) -> RectF {
     RectF::new(field.x, field.y, (field.height * 29.0 / 34.0).round(), field.height)
-}
-
-/// How far the words are over the address `at` seconds after they began to come; none once gone.
-fn told_at(at: f32) -> Option<f32> {
-    (at < TOLD_FOR).then(|| {
-        let t = (at / TOLD_FADE).min((TOLD_FOR - at) / TOLD_FADE).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    })
 }
 
 /// Whether two addresses are of the same page: a part of it, or what a script writes after its
@@ -102,36 +93,17 @@ pub(super) struct Reader {
     met: HashMap<u64, Met>,
     /// The pages being read when they began to load again: they come back so.
     again: HashMap<u64, String>,
-    /// The page the field speaks of, since when, and how far its words are.
-    told: Option<(u64, Instant, f32)>,
+    /// What the field says of the page in front.
+    pub(super) tells: Tells,
     /// What the wheel turned since the last step of the zoom.
     turned: i32,
 }
 
 impl Reader {
-    /// The field is saying that the page can be read.
-    pub(super) fn telling(&self) -> bool {
-        self.told.is_some()
-    }
-
-    /// The words come and go. True when the field is to be drawn again.
-    pub(super) fn step(&mut self, now: Instant) -> bool {
-        let Some((_, since, shown)) = self.told.as_mut() else {
-            return false;
-        };
-        match told_at(now.duration_since(*since).as_secs_f32()) {
-            Some(over) => std::mem::replace(shown, over) != over,
-            None => {
-                self.told = None;
-                true
-            }
-        }
-    }
-
     pub(super) fn forget_tab(&mut self, id: u64) {
         self.met.remove(&id);
         self.again.remove(&id);
-        self.told.take_if(|told| told.0 == id);
+        self.tells.forget(id);
     }
 
     /// Tab `id` goes to another window.
@@ -149,7 +121,7 @@ impl Reader {
     pub(super) fn engine_lost(&mut self) {
         let read = self.met.drain().filter(|(_, met)| met.open).map(|(id, met)| (id, met.url));
         self.again.extend(read);
-        self.told = None;
+        self.tells.stop();
     }
 
     fn is_open(&self, id: u64) -> bool {
@@ -223,7 +195,7 @@ impl SonariApp {
         if again || self.settings().reader_for(&url) {
             self.open_reader(id, true);
         } else if self.page_in_front() == Some(id) && !self.field_focused {
-            self.reader.told = Some((id, Instant::now(), 0.0));
+            self.reader.tells.tell(id, News::Reader, Instant::now());
             self.mark_chrome();
         }
     }
@@ -249,8 +221,9 @@ impl SonariApp {
 
     fn open_reader(&mut self, id: u64, still: bool) {
         let dress = self.dress(id);
-        self.web.reader(id, &ReaderAsk::Open(self.reader_look(dress, still || dress.still)));
-        self.reader.told = None;
+        let look = self.reader_look(dress, still || dress.still);
+        self.web.reader(id, &ReaderAsk::Open { look, letters: dress.font == ReaderFont::Mako });
+        self.reader.tells.stop();
         if let Some(met) = self.reader.met.get_mut(&id) {
             met.dress = Some(dress);
         }
@@ -292,8 +265,10 @@ impl SonariApp {
         let open: Vec<u64> = self.reader.met.iter().filter(|(_, m)| m.open).map(|(id, _)| *id).collect();
         for id in open {
             let dress = self.dress(id);
-            if self.reader.met.get(&id).is_some_and(|m| m.dress != Some(dress)) {
-                self.web.reader(id, &ReaderAsk::Dress(self.reader_look(dress, dress.still)));
+            let was = self.reader.met.get(&id).and_then(|m| m.dress);
+            if self.reader.met.contains_key(&id) && was != Some(dress) {
+                let letters = dress.font == ReaderFont::Mako && was.is_none_or(|was| was.font != dress.font);
+                self.web.reader(id, &ReaderAsk::Dress { look: self.reader_look(dress, dress.still), letters });
                 if let Some(met) = self.reader.met.get_mut(&id) {
                     met.dress = Some(dress);
                 }
@@ -374,8 +349,8 @@ impl SonariApp {
         if self.reader.is_open(id) {
             return Mark::Open;
         }
-        match self.reader.told {
-            Some((told, _, over)) if told == id && self.notice.is_none() && !self.field_focused => Mark::Told(over),
+        match self.reader.tells.of(id) {
+            telling if telling != Telling::default() && self.notice.is_none() && !self.field_focused => Mark::Told(telling),
             _ => Mark::None,
         }
     }
@@ -391,7 +366,8 @@ impl SonariApp {
     /// The button at the start of the field was pressed: the Reader straight away while the field
     /// says that there is one, else the page's menu.
     pub(super) fn press_page_button(&mut self, window: &mut MakoAppWindow) {
-        if !matches!(self.reader_mark(), Mark::Told(_)) || !self.toggle_reader() {
+        let read = matches!(self.reader_mark(), Mark::Told(telling) if telling.reader > telling.translation);
+        if !read || !self.toggle_reader() {
             self.open_page_options(window);
         }
     }
@@ -411,8 +387,14 @@ impl SonariApp {
     /// The same, once the page said what `film` it has.
     pub(super) fn show_page_options(&mut self, film: Option<&super::media_menu::Subject>) {
         let now = self.page_now();
+        if let Some(menu) = self.app_menu(&now, film) {
+            return match self.web_app.as_mut().and_then(|here| here.menu_at.take()) {
+                Some(at) => self.pending_menu = Some(menu.pending(at, shell_ui::AnchorPlacement::Cursor)),
+                None => self.menu_below(self.layout.page_menu, menu),
+            };
+        }
         let button = if now.page == Page::Open { segment(self.layout.address) } else { self.layout.page_menu };
-        self.menu_below(button, menus::page_menu(self.strings(), &now, film));
+        self.menu_below(button, menus::page_menu(self.strings(), &now, film, &self.apps_here()));
     }
 
     fn page_now(&self) -> PageNow {
@@ -430,7 +412,7 @@ impl SonariApp {
             page,
             paper: set.reader.theme(self.dark()),
             letters: set.reader.font,
-            zoom: if page == Page::Open { i32::from(set.reader.zoom) } else { (set.zoom_for(url) * 100.0).round() as i32 },
+            zoom: if page == Page::Open { i32::from(set.reader.zoom) } else { (self.zoom_of(url) * 100.0).round() as i32 },
             favorite: self.library.is_favorite(url),
             kept: self.library.in_reading_list(url),
             block: guarded.then(|| (super::privacy_ui::here(self.strings(), set), !self.trackers_let(url))),
@@ -438,8 +420,13 @@ impl SonariApp {
             favorites_bar: set.favorites_bar,
             status_bar: set.status_bar,
             develop: set.show_develop,
+            inspected: self.tabs.active_id().is_some_and(|id| self.web.is_inspected(id)),
+            recorded: self.tabs.active_id().is_some_and(|id| self.web.is_recorded(id)),
+            responsive: self.is_responsive(),
+            agent: set.user_agent,
             update: self.shared.updates.is_ready(),
             today: self.today(),
+            translate: self.translate_state(),
         }
     }
 }
@@ -466,27 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn the_words_come_stay_and_go() {
-        assert_eq!(told_at(0.0), Some(0.0));
-        assert!(told_at(0.1).is_some_and(|t| t > 0.3 && t < 0.7));
-        assert_eq!(told_at(1.0), Some(1.0));
-        assert!(told_at(TOLD_FOR - 0.1).is_some_and(|t| t > 0.3 && t < 0.7));
-        assert_eq!(told_at(TOLD_FOR), None);
-    }
-
-    #[test]
-    fn telling_ends_and_asks_for_no_more_frames() {
-        let start = Instant::now();
-        let mut reader = Reader { told: Some((7, start, 0.0)), ..Default::default() };
-        assert!(reader.step(start + std::time::Duration::from_millis(100)));
-        assert!(reader.step(start + std::time::Duration::from_millis(500)));
-        // Still words are not drawn again.
-        assert!(!reader.step(start + std::time::Duration::from_millis(900)));
-        assert!(reader.step(start + std::time::Duration::from_secs(3)) && !reader.telling());
-        assert!(!reader.step(start + std::time::Duration::from_secs(4)));
-    }
-
-    #[test]
     fn a_part_of_a_page_is_the_same_page() {
         assert!(same_page("https://a.com/x#two", "https://a.com/x"));
         assert!(same_page("https://a.com/x/?from=feed", "https://a.com/x"));
@@ -495,10 +461,11 @@ mod tests {
 
     #[test]
     fn a_tab_that_goes_takes_what_is_known_of_it() {
-        let mut reader = Reader { told: Some((7, Instant::now(), 0.0)), ..Default::default() };
+        let mut reader = Reader::default();
+        reader.tells.tell(7, News::Reader, Instant::now());
         reader.met.insert(7, Met { can: true, open: true, ..Default::default() });
         let met = reader.lift(7).expect("known");
-        assert!(!reader.is_open(7) && !reader.telling());
+        assert!(!reader.is_open(7) && !reader.tells.telling());
         let mut other = Reader::default();
         other.take_in(7, met);
         assert!(other.is_open(7));

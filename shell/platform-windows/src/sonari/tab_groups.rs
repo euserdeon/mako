@@ -436,6 +436,7 @@ impl SonariApp {
         self.copies_shown.remove(&id);
         self.privacy.forget_tab(id);
         self.reader.forget_tab(id);
+        self.translation.forget_tab(id);
         self.icons.remove(&id);
         self.previews.remove(&id);
     }

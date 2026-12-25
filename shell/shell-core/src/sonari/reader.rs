@@ -58,9 +58,13 @@ pub enum ReaderFont {
     Constantia,
     Corbel,
     Georgia,
-    Palatino,
+    /// Mako's own, which goes to the page with the Reader. The settings keep it under the name of
+    /// the one whose place it took: to a Sonari from before, sharing them, another name is a file
+    /// it cannot read, and it would begin all of them anew.
     #[default]
-    SegoeUi,
+    #[serde(rename = "SegoeUi")]
+    Mako,
+    Palatino,
     Sitka,
     TimesNewRoman,
 }
@@ -72,8 +76,8 @@ impl ReaderFont {
         Self::Constantia,
         Self::Corbel,
         Self::Georgia,
+        Self::Mako,
         Self::Palatino,
-        Self::SegoeUi,
         Self::Sitka,
         Self::TimesNewRoman,
     ];
@@ -86,8 +90,8 @@ impl ReaderFont {
             Self::Constantia => "Constantia",
             Self::Corbel => "Corbel",
             Self::Georgia => "Georgia",
+            Self::Mako => "Mako iPanema",
             Self::Palatino => "Palatino Linotype",
-            Self::SegoeUi => "Segoe UI",
             Self::Sitka => "Sitka",
             Self::TimesNewRoman => "Times New Roman",
         }
@@ -95,7 +99,7 @@ impl ReaderFont {
 
     fn face(self) -> String {
         match self {
-            Self::SegoeUi => "\"Segoe UI Variable Text\", \"Segoe UI\", sans-serif".to_string(),
+            Self::Mako => format!("\"{}\", \"Segoe UI\", sans-serif", self.name()),
             Self::Sitka => "\"Sitka Text\", Sitka, Georgia, serif".to_string(),
             Self::Candara | Self::Corbel => format!("{}, \"Segoe UI\", sans-serif", self.name()),
             _ => format!("\"{}\", Georgia, serif", self.name()),
@@ -105,7 +109,7 @@ impl ReaderFont {
     /// How wide the sheet is, in the letters' own size: Safari counts it in their x's.
     fn wide(self) -> &'static str {
         match self {
-            Self::SegoeUi => "43.76em",
+            Self::Mako => "43.76em",
             Self::Georgia => "94ex",
             Self::TimesNewRoman | Self::Palatino => "97ex",
             _ => "44.5em",
@@ -144,7 +148,7 @@ pub struct ReaderSettings {
 
 impl Default for ReaderSettings {
     fn default() -> Self {
-        Self { light: ReaderTheme::White, dark: ReaderTheme::Gray, font: ReaderFont::SegoeUi, zoom: 100, always: false }
+        Self { light: ReaderTheme::White, dark: ReaderTheme::Gray, font: ReaderFont::Mako, zoom: 100, always: false }
     }
 }
 
@@ -256,6 +260,10 @@ mod tests {
         let text = serde_json::to_string(&set).unwrap();
         assert_eq!(serde_json::from_str::<ReaderSettings>(&text).unwrap(), set);
         assert_eq!(serde_json::from_str::<ReaderSettings>("{}").unwrap(), ReaderSettings::default());
+        // Mako's letters take the place of Windows', and an older Sonari can still read the file.
+        let was: ReaderSettings = serde_json::from_str(r#"{"font":"SegoeUi"}"#).unwrap();
+        assert_eq!(was.font, ReaderFont::Mako);
+        assert!(serde_json::to_string(&was).unwrap().contains(r#""font":"SegoeUi""#));
     }
 
     #[test]
@@ -264,7 +272,7 @@ mod tests {
         assert_eq!(look["theme"], "white");
         assert_eq!((look["size"].as_f64(), look["line"].as_f64()), (Some(18.0), Some(29.0)));
         assert_eq!((look["window"].as_f64(), look["page"].as_f64()), (Some(768.0), Some(1.0)));
-        assert!(look["face"].as_str().unwrap().contains("Segoe UI"));
+        assert!(look["face"].as_str().unwrap().starts_with("\"Mako iPanema\""));
         let odd = ReaderPlace { window: 0.0, page_zoom: f64::NAN, still: true };
         let look: serde_json::Value = serde_json::from_str(&ReaderSettings::default().look(true, odd)).unwrap();
         assert_eq!((look["theme"].as_str(), look["page"].as_f64(), look["still"].as_bool()), (Some("gray"), Some(1.0), Some(true)));

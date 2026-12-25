@@ -18,6 +18,7 @@ use shell_core::{IconBitmap, SonariStrings};
 use shell_ui::AnchorPlacement;
 
 use super::favorites::{Around, Drop, FavAction, entry_of, folder_menu, holds};
+use super::glide::Scrolls;
 use super::menus::Builder;
 use super::scene::Scene;
 use super::{Damage, SonariApp};
@@ -623,7 +624,7 @@ impl SonariApp {
         let Some(id) = rows.get(to).map(|r| r.0) else {
             return true;
         };
-        self.fav_page.scroll = geom.reveal(to, self.fav_page.scroll);
+        self.glide_to(Scrolls::Favorites, geom.reveal(to, self.fav_page.scroll));
         self.fav_page.focus = Some(id);
         self.fav_page.search_focused = false;
         self.damage.mark(Damage::Full);

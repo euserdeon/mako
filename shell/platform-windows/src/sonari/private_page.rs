@@ -18,7 +18,7 @@ use super::{SonariApp, Surface};
 
 const SAYS_PX: f32 = 28.0;
 const DETAIL_PX: f32 = 13.0;
-const DETAIL_WIDTH: f32 = 430.0;
+const DETAIL_WIDTH: f32 = 456.0;
 /// Between the face and its words, and between those and the note.
 const GAP: f32 = 22.0;
 const NOTE_GAP: f32 = 8.0;

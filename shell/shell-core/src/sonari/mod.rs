@@ -4,12 +4,14 @@
 pub mod autofill;
 pub mod downloads;
 pub mod drops;
+pub mod extension_bar;
 pub mod extensions;
 pub mod favorites;
 pub mod fedcm;
 pub mod groups;
 pub mod history;
 pub mod import;
+pub mod inspector;
 pub mod left;
 pub mod library;
 pub mod links;
@@ -21,12 +23,15 @@ pub mod parts;
 pub mod privacy;
 pub mod profiles;
 pub mod reader;
+pub mod responsive;
 pub mod settings;
 pub mod site_list;
 pub mod start;
 pub mod suggest;
 pub mod trackers;
+pub mod translate;
 pub mod update;
+pub mod web_apps;
 
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +156,17 @@ pub fn is_address(input: &str) -> bool {
 /// What the address field takes `input` to mean: the address to open, or `None` for nothing.
 pub fn resolve_input(input: &str) -> Option<String> {
     resolve_input_with(input, SearchEngine::Google)
+}
+
+/// What a person typed in a field for addresses, or what another program asks to open: the same, and
+/// a file of this computer by its path. `search` is as in [`resolve_input_by`].
+pub fn resolve_typed_by(input: &str, search: impl FnOnce(&str) -> String) -> Option<String> {
+    links::path_address(input).or_else(|| resolve_input_by(input, search))
+}
+
+/// Whether [`resolve_typed_by`] would open `input` rather than search for it.
+pub fn is_typed_address(input: &str) -> bool {
+    links::path_address(input).is_some() || is_address(input)
 }
 
 /// The same, searching with `engine`.
@@ -913,6 +929,23 @@ mod tests {
         assert_eq!(open("file.txt"), format!("{GOOGLE}file.txt"));
         assert_eq!(open("example.com:abc"), format!("{GOOGLE}example.com%3Aabc"));
         assert_eq!(resolve_input("   "), None);
+    }
+
+    #[test]
+    fn a_path_opens_its_file_only_where_someone_typed_it() {
+        let typed = |text: &str| resolve_typed_by(text, |words| format!("search {words}")).unwrap();
+        let path = r"C:\Users\Ana\Downloads\conta 1.pdf";
+        assert_eq!(typed(path), "file:///C:/Users/Ana/Downloads/conta%201.pdf");
+        assert_eq!(typed(&format!("\"{path}\"")), "file:///C:/Users/Ana/Downloads/conta%201.pdf");
+        assert_eq!(typed("file:///C:/a.pdf"), "file:///C:/a.pdf");
+        assert_eq!(typed("github.com"), "https://github.com");
+        // A name alone says no folder to look in.
+        assert_eq!(typed("index.html"), "search index.html");
+        // Nothing of a path is sent to the engine while it is typed.
+        assert!(is_typed_address(path) && is_typed_address(r"C:\U") && is_typed_address(r#""C:\Users\Ana B"#));
+        assert!(is_typed_address("github.com") && !is_typed_address("index.html"));
+        // The rest of Sonari also resolves what pages say: there a path leads to no file.
+        assert!(!is_address(path) && resolve_input(path).unwrap().starts_with(GOOGLE));
     }
 
     #[test]

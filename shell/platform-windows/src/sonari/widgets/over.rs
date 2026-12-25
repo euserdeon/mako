@@ -716,7 +716,7 @@ impl Scene {
                 }
             }
             Row::Choice { name, value, .. } => {
-                let wide = (self.text.measure_width(value, FontFace::Regular, body) + 38.0 * s).min(rect.width * 0.62).round();
+                let wide = (self.text.measure_width(value, FontFace::Regular, body) + 38.0 * s).min(rect.width * 0.66).round();
                 let pill = RectF::new(rect.right() - wide, (rect.center_y() - 14.0 * s).round(), wide, (28.0 * s).round());
                 let words = RectF::new(rect.x, rect.y, rect.width - wide - 8.0 * s, rect.height);
                 self.text.draw_text_in_rect(canvas, name, words, FontFace::Regular, body, palette.primary);

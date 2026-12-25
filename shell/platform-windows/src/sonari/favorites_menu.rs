@@ -15,6 +15,7 @@ use shell_core::sonari::library::{Place, TOP};
 use shell_core::{IconBitmap, SonariStrings};
 
 use super::favorites::{Drop, FavAction, Spot, entry_of};
+use super::glide::Scrolls;
 use super::menu_look::{self, HEADING, Pill, ROW, SEPARATOR};
 use super::pages::{Entry, PageHit, Section};
 use super::scene::Scene;
@@ -321,8 +322,9 @@ impl SonariApp {
         let again = self.fav_menu.as_ref().is_some_and(|m| m.from == from);
         self.close_favorites_menu();
         if !again {
-            self.close_corner();
+            self.close_popup();
             self.close_site_panel();
+            self.close_translate_card();
             self.downloads_open = false;
             self.fav_menu = Some(FavMenu::hung(from));
             self.rest_pointer();
@@ -606,16 +608,10 @@ impl SonariApp {
 
     /// The wheel over the popover. True when it was over it.
     pub(super) fn favorites_menu_scroll(&mut self, x: f32, y: f32, by: f32) -> bool {
-        let Some(most) = self.fav_menu_geom.as_ref().filter(|g| g.contains(x, y)).map(|g| g.most_scroll) else {
+        if self.fav_menu_geom.as_ref().is_none_or(|geom| !geom.contains(x, y)) {
             return false;
-        };
-        if let Some(menu) = self.fav_menu.as_mut() {
-            let to = (menu.scroll + by).clamp(0.0, most);
-            if to != menu.scroll {
-                menu.scroll = to;
-                self.list_dirty = true;
-            }
         }
+        self.glide_by(Scrolls::FavoritesMenu, by);
         true
     }
 
@@ -684,10 +680,10 @@ impl SonariApp {
             && let Some(row) = part.and_then(|p| geom.rect(p))
         {
             let (above, below) = (geom.list.y - row.y, row.bottom() - geom.list.bottom());
-            if above > 0.0 {
-                menu.scroll -= above;
-            } else if below > 0.0 {
-                menu.scroll += below;
+            let by = if above > 0.0 { -above } else { below.max(0.0) };
+            let to = menu.scroll + by;
+            if by != 0.0 {
+                self.glide_to(Scrolls::FavoritesMenu, to);
             }
         }
         self.list_dirty = true;

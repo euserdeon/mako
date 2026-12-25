@@ -18,8 +18,9 @@ use shell_core::sonari::site_list::{Topic, typed_site, visits_by_site};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 use super::dialog::{Answer, Ask, AskKind};
+use super::glide::Scrolls;
 use super::menus::{Action, Builder, PendingMenu};
-use super::prefs::{self, Control, Key, Pane, PrefHit};
+use super::prefs::{self, AppKey, Control, Key, Pane, PrefHit};
 use super::prefs_form::{self, PrefsGeom, Shape};
 use super::prefs_list::{ListHit, ListState, Mark, Opens};
 use super::prefs_lists::{self, AllData, Facts, Page, SiteData};
@@ -169,6 +170,9 @@ pub(super) enum Gone {
     /// profiles are over.
     Profile,
     LastProfile,
+    /// An app, and what it keeps on this PC; whether its login is its `own` and goes with it.
+    App { own: bool },
+    AppData { own: bool },
 }
 
 impl RemoveAsk {
@@ -181,6 +185,8 @@ impl RemoveAsk {
             Gone::Data => (named(t.data_remove_title, t.data_remove_many), t.data_remove_message.to_string(), t.menu_remove),
             Gone::Profile => (fill(t.profile_delete_title, &[&self.name]), t.profile_delete_message.to_string(), t.profile_delete),
             Gone::LastProfile => (fill(t.profile_delete_title, &[&self.name]), format!("{} {}", t.profile_delete_message, t.profile_delete_last), t.profile_delete_stop),
+            Gone::App { own } => (fill(t.apps_remove_ask, &[&self.name]), if own { t.apps_remove_own } else { t.apps_remove_shared }.to_string(), t.apps_remove_button),
+            Gone::AppData { own } => (fill(t.apps_clear_ask, &[&self.name]), if own { t.apps_clear_own } else { t.apps_clear_shared }.to_string(), t.apps_clear_button),
         }
     }
 }
@@ -223,7 +229,12 @@ impl SonariApp {
     pub(super) fn settled(&self, place: Place) -> Place {
         let all = &self.prefs.settings.profiles;
         let first = || Place::Profile(profiles::FIRST.to_string());
+        let place = match place {
+            Place::App(id) if self.shared.common.apps.get(&id).is_none() => Place::Pane(Pane::Apps),
+            other => other,
+        };
         match place {
+            Place::Pane(Pane::Apps) => self.shared.common.apps.all().first().map_or(place, |app| Place::App(app.id.clone())),
             Place::Profile(_) | Place::ProfileExtensions(_) if !all.several() => Place::Pane(Pane::Profiles),
             Place::Pane(Pane::Profiles) if all.several() => first(),
             Place::Profile(id) | Place::ProfileExtensions(id) if all.get(&id).is_none() => first(),
@@ -261,7 +272,8 @@ impl SonariApp {
 
     /// Shows `place`, and says so in the address. It comes in from the side `from` tells: from the
     /// right going in or on, from the left coming back.
-    fn enter(&mut self, place: Place, scroll: f32, from: f32) {
+    pub(super) fn enter(&mut self, place: Place, scroll: f32, from: f32) {
+        self.stop_calls();
         let place = self.settled(place);
         let other = place.pane() != self.pane();
         let nav = &mut self.prefs_nav;
@@ -271,6 +283,7 @@ impl SonariApp {
         nav.settle();
         self.pref_field = None;
         self.pref_hover = None;
+        self.glide.stop();
         self.prefs_scroll = scroll;
         if other {
             self.prefs_side_scroll = 0.0;
@@ -389,10 +402,11 @@ impl SonariApp {
         }
         self.prefs_nav.steps.on_tab(self.tabs.active_id());
         let now = self.step_now();
-        let (extensions, profiles) = (&self.about.extensions, &self.prefs.settings.profiles);
+        let (extensions, profiles, apps) = (&self.about.extensions, &self.prefs.settings.profiles, &self.shared.common.apps);
         let there = |place: &Place| match place {
             Place::Extension(id) => extensions.iter().any(|ext| ext.id == *id),
             Place::Profile(id) | Place::ProfileExtensions(id) => profiles.several() && profiles.get(id).is_some(),
+            Place::App(id) => apps.get(id).is_some(),
             _ => true,
         };
         let Some(step) = self.prefs_nav.steps.step(now, forward, there) else {
@@ -425,7 +439,10 @@ impl SonariApp {
         let theirs = profile.filter(|profile| profile.shares_favorites && profile.id != profiles::FIRST).and_then(|_| super::profile_work::first_library());
         self.about.folders = folder_names(theirs.as_ref().unwrap_or(&self.library));
         self.about.start_folder = profile.map_or(0, |profile| profile.start_folder);
+        self.about.reader = self.reader();
+        self.about.packs = self.web.packs().known();
         let open = self.shared.open_sites.borrow().iter().cloned().collect();
+        self.read_apps();
         let facts = Facts {
             set: &self.prefs.settings,
             t: self.strings(),
@@ -659,8 +676,8 @@ impl SonariApp {
                     return false;
                 };
                 let all = self.prefs.settings.profiles.clone();
-                // What a site with no profile of its own does is one of the choices, and not before them.
-                let index = if topic == Topic::Profile { Some(index) } else { index.checked_sub(1) };
+                // What a site with none of its own does is one of the choices of these, and not before them.
+                let index = if matches!(topic, Topic::Profile | Topic::Translation) { Some(index) } else { index.checked_sub(1) };
                 self.change_site(&site, |own| prefs_lists::choose(own, topic, index, &all));
             }
             Key::ProfileSymbol | Key::ProfileTint | Key::ProfileFavorites | Key::ProfileWindows | Key::ProfileTabs => {
@@ -685,6 +702,7 @@ impl SonariApp {
                 };
                 profile.start_folder = folder;
             }
+            Key::TranslateInto => self.choose_target(index),
             _ => prefs::set_choice(&mut self.prefs.settings, key, index),
         }
         self.prefs_changed();
@@ -695,6 +713,13 @@ impl SonariApp {
     pub(super) fn turn_line(&mut self, key: Key, on: bool) -> bool {
         match key {
             Key::ExtEnabled(n) => self.set_extension_enabled(n, on),
+            Key::ExtShown(n) => {
+                if let Some(id) = self.engine_extensions.get(n).map(|ext| ext.id.clone()) {
+                    self.prefs.settings.extension_bar.show(&id, on);
+                    self.prefs_changed();
+                }
+            }
+            Key::App(which) => self.turn_app(which, on),
             Key::Own(topic) => {
                 if let Place::Site(site) = self.prefs_nav.place.clone() {
                     let all = self.prefs.settings.profiles.clone();
@@ -720,6 +745,7 @@ impl SonariApp {
         match key {
             Key::Line(n) => match self.prefs_nav.place {
                 Place::Offers => self.add_from_elsewhere(n),
+                Place::Translation => self.press_language(n),
                 Place::Engines => {
                     self.prefs_nav.settle();
                     self.prefs.settings.custom_engine = (n < self.prefs.settings.custom_engines.len()).then_some(n);
@@ -986,7 +1012,7 @@ impl SonariApp {
         self.damage.mark(Damage::Full);
     }
 
-    fn ask_remove(&mut self, window: &mut MakoAppWindow, what: RemoveAsk) {
+    pub(super) fn ask_remove(&mut self, window: &mut MakoAppWindow, what: RemoveAsk) {
         let Some(tab) = self.tabs.active_id() else {
             return;
         };
@@ -1036,6 +1062,7 @@ impl SonariApp {
                         self.remove_extension(n);
                     }
                 }
+                self.settings_changed(window);
                 // The page of one that is gone has nothing to show.
                 if matches!(&self.prefs_nav.place, Place::Extension(id) if asked.ids.contains(id)) {
                     self.enter(Place::Pane(Pane::Extensions), 0.0, 0.0);
@@ -1055,6 +1082,8 @@ impl SonariApp {
                 // With the last one gone, the section has no profiles to show.
                 self.enter(Place::Profile(profiles::FIRST.to_string()), 0.0, 0.0);
             }
+            Gone::App { .. } => asked.ids.iter().for_each(|id| self.shared.order(Order::AppGone(id.clone()))),
+            Gone::AppData { .. } => asked.ids.iter().for_each(|id| self.shared.order(Order::AppEmpty(id.clone()))),
         }
     }
 }
@@ -1066,6 +1095,9 @@ impl SonariApp {
     /// the same.
     pub(super) fn press_pref(&mut self, hit: Option<PrefHit>) {
         self.prefs_search_focused = hit == Some(PrefHit::Search);
+        if hit != Some(PrefHit::Control(Key::App(AppKey::Calls))) {
+            self.stop_calls();
+        }
         let nav = &mut self.prefs_nav;
         nav.pressed = hit;
         nav.ring = false;
@@ -1296,19 +1328,25 @@ impl SonariApp {
         };
         let margin = if boxed { 4.0 } else { 14.0 } * self.scale;
         let (top, bottom) = (geom.content.y + margin, geom.content.bottom() - margin);
-        if rect.y < top {
-            self.prefs_scroll -= top - rect.y;
-        } else if rect.bottom() > bottom {
-            self.prefs_scroll += rect.bottom() - bottom;
-        }
-        self.prefs_scroll = self.prefs_scroll.clamp(0.0, geom.most());
+        let by = if rect.y < top { rect.y - top } else { (rect.bottom() - bottom).max(0.0) };
+        self.scroll_prefs_to(self.prefs_scroll + by, geom.most());
     }
 
     fn scroll_prefs(&mut self, by: f32) {
         let page = self.prefs_page();
         let geom = self.prefs_geom(&page);
-        self.prefs_scroll = (self.prefs_scroll + by).clamp(0.0, geom.most());
-        self.damage.mark(Damage::Full);
+        let from = self.glide.end(Scrolls::Settings, self.prefs_scroll);
+        self.scroll_prefs_to(from + by, geom.most());
+    }
+
+    /// Scrolls the page to `to`, of the `most` it can be. One just come to is there at once.
+    fn scroll_prefs_to(&mut self, to: f32, most: f32) {
+        if !self.prefs_nav.slide.is_settled() {
+            self.prefs_scroll = to.clamp(0.0, most);
+            self.damage.mark(Damage::Full);
+        } else {
+            self.glide_in(Scrolls::Settings, to, (self.prefs_scroll, most));
+        }
     }
 
     /// Escape gives up the last thing begun: what is being added, the lines chosen, what is looked

@@ -1,8 +1,8 @@
-//! The toolbar's Liquid Glass, as the Finder's newest toolbar draws it: what is behind, blurred
+//! The toolbar's Liquid Glass, as Safari's toolbar draws it on macOS 27: what is behind, blurred
 //! and tinted, a light line one point wide inside along the top and the bottom with a soft glow
-//! under each, and a dark hairline outside, strongest at the sides. The sizes and colours are the
-//! Finder's (`ToolbarMetrics` and `ToolbarTokens`); this moves to the shared drawing once it
-//! lands in `mako_ui`.
+//! under each, and a dark hairline outside, strongest at the sides. The sizes are the Finder's
+//! (`ToolbarMetrics`); in dark the colours are Safari 27.3's, measured row by row, where the top
+//! and the bottom are alike.
 
 use std::collections::HashMap;
 
@@ -35,10 +35,14 @@ struct Look {
     shadow: u32,
     top_line: u32,
     bottom_line: u32,
+    /// How much of that light its inner half has.
+    line_in: f32,
     edge: u32,
     edge_side: u32,
     top_glow: u32,
     bottom_glow: u32,
+    /// How far in the glow goes, in DIPs.
+    glow: f32,
     selected: u32,
     divider: u32,
 }
@@ -47,16 +51,18 @@ impl Look {
     const fn of(dark: bool) -> Self {
         if dark {
             Self {
-                tint: 0x12_FFFFFF,
+                tint: 0x1F_FFFFFF,
                 shadow: 0x00_000000,
-                top_line: 0x47_FFFFFF,
-                bottom_line: 0x2E_FFFFFF,
+                top_line: 0x38_FFFFFF,
+                bottom_line: 0x38_FFFFFF,
+                line_in: 0.45,
                 edge: 0x21_000000,
                 edge_side: 0x2E_000000,
-                top_glow: 0x18_FFFFFF,
-                bottom_glow: 0x10_FFFFFF,
+                top_glow: 0x16_FFFFFF,
+                bottom_glow: 0x16_FFFFFF,
+                glow: 7.0,
                 selected: 0x1C_FFFFFF,
-                divider: 0x4C_FFFFFF,
+                divider: 0x3A_FFFFFF,
             }
         } else {
             Self {
@@ -64,10 +70,12 @@ impl Look {
                 shadow: 0x09_000000,
                 top_line: 0x99_FFFFFF,
                 bottom_line: 0x00_FFFFFF,
+                line_in: 1.0,
                 edge: 0x03_000000,
                 edge_side: 0x04_000000,
                 top_glow: 0x00_FFFFFF,
                 bottom_glow: 0x00_FFFFFF,
+                glow: 4.0,
                 selected: 0x1A_000000,
                 divider: 0x10_000000,
             }
@@ -129,10 +137,33 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, glass: Gla
     edges(canvas, rect, radius, &look, s);
 }
 
+/// The same glass on the capsule `rect`, over colours that are the same all across, as the toolbar's
+/// are. Clear of its ends each column is as the next one, so one is drawn for them all: the Smart
+/// Search field costs what a small button does, in the frames of a slide too.
+pub(super) fn capsule(canvas: &mut Canvas<'_>, rect: RectF, glass: GlassProfile, dark: bool, s: f32) {
+    let radius = rect.height * 0.5;
+    // Past the rounding, the bevel, the shadow and what the blur takes in.
+    let end = rect.height * 2.0;
+    let (from, to) = ((rect.x + end).ceil() as i32, (rect.right() - end).floor() as i32);
+    let clip = canvas.clip.intersect(ClipRect::from_size(canvas.width, canvas.height));
+    if from + 1 >= to || from < clip.x0 || to > clip.x1 {
+        return draw(canvas, rect, radius, glass, dark, s);
+    }
+    draw(&mut canvas.with_clip(ClipRect { x1: from + 1, ..clip }), rect, radius, glass, dark, s);
+    draw(&mut canvas.with_clip(ClipRect { x0: to, ..clip }), rect, radius, glass, dark, s);
+    let reach = (SHADOW_SPREAD + SHADOW_DROP) * s + 1.0;
+    let rows = ((rect.y - reach).floor() as i32).max(clip.y0)..((rect.bottom() + reach).ceil() as i32).min(clip.y1);
+    for y in rows {
+        let row = y as usize * canvas.width;
+        let own = canvas.pixels[row + from as usize];
+        canvas.pixels[row + from as usize + 1..row + to as usize].fill(own);
+    }
+}
+
 /// The lines along an item's edge.
 fn edges(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, look: &Look, s: f32) {
     let line = s.max(1.0);
-    let glow = 4.0 * s;
+    let glow = look.glow * s;
     let edge = s.max(1.0);
     let reach = edge + 1.0;
     let bounds = ClipRect::from_rect_f(RectF::new(
@@ -187,12 +218,19 @@ fn edges(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, look: &Look, s: f32)
             }
             if d < 0.5 {
                 let depth = -d;
-                let lit = band(depth, 0.0, line);
+                let lit = band(depth, 0.0, line * 0.5) + look.line_in * band(depth, line * 0.5, line);
                 let soft = (1.0 - depth / glow).clamp(0.0, 1.0).powi(2);
-                paint(look.top_line, alpha(look.top_line) * lit * top);
-                paint(look.bottom_line, alpha(look.bottom_line) * lit * bottom);
-                paint(look.top_glow, alpha(look.top_glow) * soft * top);
-                paint(look.bottom_glow, alpha(look.bottom_glow) * soft * bottom);
+                // All of it one light, laid once: what each part lets through is multiplied.
+                let through = (1.0 - alpha(look.top_line) * lit * top)
+                    * (1.0 - alpha(look.bottom_line) * lit * bottom)
+                    * (1.0 - alpha(look.top_glow) * soft * top)
+                    * (1.0 - alpha(look.bottom_glow) * soft * bottom);
+                if through < 0.998 {
+                    // White over it, whole: a glow this faint would show the steps of a rounded alpha.
+                    let pixel = &mut canvas.pixels[row + x as usize];
+                    let lay = |at: u32| ((*pixel >> at & 0xFF) as f32 * through + 255.0 * (1.0 - through) + 0.5) as u32;
+                    *pixel = lay(24) << 24 | lay(16) << 16 | lay(8) << 8 | lay(0);
+                }
             }
         }
     }
@@ -383,6 +421,29 @@ impl Fitted {
 mod tests {
     use super::*;
 
+    /// What a capsule's glass costs with its middle drawn once is only worth it if nobody can tell.
+    #[test]
+    fn a_long_capsule_is_the_same_with_its_middle_drawn_once() {
+        let strong = GlassProfile { blur_radius: Some(3.0), bevel_width: 40.0, refraction_strength: 2.0, ..GlassProfile::default() };
+        for (s, dark, glass) in [(1.0, false, GlassProfile::default()), (1.0, true, strong), (1.5, false, strong), (2.0, true, GlassProfile::default())] {
+            let (w, h) = ((460.0 * s) as usize, (52.0 * s) as usize);
+            for (x, width) in [(20.0, 412.0), (31.5, 300.25), (40.0, 150.0), (40.0, 72.0)] {
+                let rect = RectF::new(x * s, 8.0 * s, width * s, ITEM * s);
+                let drawn = |once: bool| {
+                    let mut pixels = vec![0u32; w * h];
+                    let mut c = Canvas::new(&mut pixels, w, h);
+                    c.fill_rounded_gradient(RectF::new(0.0, 0.0, w as f32, h as f32), 0.0, 0xFF_4060A0, 0xFF_202838);
+                    if once { capsule(&mut c, rect, glass, dark, s) } else { draw(&mut c, rect, rect.height * 0.5, glass, dark, s) }
+                    pixels
+                };
+                let (whole, once) = (drawn(false), drawn(true));
+                let off = |a: u32, b: u32| [24, 16, 8, 0].map(|at| (a >> at & 0xFF).abs_diff(b >> at & 0xFF)).into_iter().max().unwrap_or(0);
+                let most = whole.iter().zip(&once).map(|(&a, &b)| off(a, b)).max();
+                assert!(most <= Some(1), "{s}x, dark {dark}, {width} wide: {most:?} levels");
+            }
+        }
+    }
+
     #[test]
     fn a_toolbar_symbol_fades_when_it_is_disabled_or_the_window_is_behind() {
         for dark in [false, true] {
@@ -484,19 +545,24 @@ mod tests {
     }
 
     #[test]
-    fn the_capsule_reads_as_the_finders_does() {
-        // The band of the Finder's dark toolbar, and what a capsule reads over it.
-        let (w, h) = (100usize, 52usize);
-        let mut px = vec![0xFF_1C1C1Eu32; w * h];
+    fn a_dark_capsule_reads_as_safaris_on_macos_27() {
+        // Safari 27.3 over a black page, at twice the size: the rows of its Smart Search field from
+        // its edge in, the same from the top and from the bottom, and a row through its middle.
+        const ROWS: [i32; 14] = [94, 67, 44, 41, 39, 37, 36, 35, 35, 34, 33, 32, 32, 32];
+        let (w, h) = (200usize, 104usize);
+        let mut px = vec![0xFF_000000u32; w * h];
         {
             let mut canvas = Canvas::new(&mut px, w, h);
-            draw(&mut canvas, RectF::new(14.0, 8.0, 72.0, 36.0), 18.0, GlassProfile::default(), true, 1.0);
+            draw(&mut canvas, RectF::new(28.0, 16.0, 144.0, 72.0), 36.0, GlassProfile::default(), true, 2.0);
         }
         let red = |x: usize, y: usize| ((px[y * w + x] >> 16) & 0xFF) as i32;
-        assert!((red(50, 26) - 44).abs() <= 2, "the fill: {}", red(50, 26));
-        assert!(red(50, 8) >= 100, "a bright line along the top: {}", red(50, 8));
-        assert!(red(50, 43) >= 75, "and one along the bottom: {}", red(50, 43));
-        assert!(red(50, 43) < red(50, 8), "the top one brighter");
-        assert!((red(14, 26) - 44).abs() <= 4, "no line at the ends: {}", red(14, 26));
+        for (n, &row) in ROWS.iter().enumerate() {
+            for y in [16 + n, 87 - n] {
+                assert!((red(100, y) - row).abs() <= 3, "{n} in from its edge: {} for {row}", red(100, y));
+            }
+        }
+        assert!((red(100, 52) - 31).abs() <= 1, "the fill: {}", red(100, 52));
+        assert!((red(30, 52) - 31).abs() <= 2, "no line at the ends: {}", red(30, 52));
+        assert_eq!((red(100, 15), red(100, 88)), (0, 0), "and no light outside");
     }
 }

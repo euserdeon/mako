@@ -22,17 +22,24 @@
 
 mod adder;
 mod aloft;
+mod app_bar;
+mod app_icon;
+mod app_identity;
+mod app_keys;
+mod app_notices;
+mod app_prefs;
+mod app_sheet;
 mod autofill;
 mod block_lists;
 mod carry;
 mod cloak;
-mod corner;
 mod cursor;
 mod desk;
 pub(crate) mod dialog;
 mod dialogs;
 mod engine_wait;
 mod errors;
+mod extension_buttons;
 mod extensions;
 #[cfg(test)]
 mod fits;
@@ -45,6 +52,7 @@ mod favorites;
 mod favorites_menu;
 mod favorites_page;
 mod glass;
+mod glide;
 pub(crate) mod glass_layer;
 mod group_marks;
 mod group_side;
@@ -58,6 +66,7 @@ mod media_menu;
 mod menu_look;
 mod monitor;
 mod offline;
+mod on_ten;
 mod download_work;
 mod downloads_page;
 mod downloads_view;
@@ -67,14 +76,17 @@ mod key_icon;
 mod language;
 mod left;
 mod import;
+mod import_icons;
 mod in_parts;
 mod input;
+mod inspector;
 mod apps;
 mod layout;
 pub(crate) mod menu_marks;
 mod menus;
 mod middle;
 mod moving;
+mod news;
 mod opener;
 mod page_looks;
 mod page_rules;
@@ -93,6 +105,7 @@ mod prefs_place;
 mod prefs_places;
 mod prefs_press;
 mod prefs_sites;
+mod prefs_translate;
 mod prefs_window;
 mod prefs_work;
 mod profile_face;
@@ -109,6 +122,7 @@ mod privacy_ui;
 mod put_away;
 pub(crate) mod reader_marks;
 mod reader_ui;
+mod responsive;
 mod scene;
 mod sheets;
 mod site_data;
@@ -119,6 +133,7 @@ mod start_buttons;
 #[cfg(test)]
 pub(crate) use image::decode_away as decode_picture;
 mod start_slide;
+mod soft_edges;
 mod start_work;
 mod site_panel;
 mod site_ui;
@@ -129,15 +144,22 @@ mod tab_bar;
 mod tab_card;
 mod tab_compact;
 mod tab_groups;
+mod tells;
 mod together;
 mod toolbar_marks;
 #[cfg(test)]
 mod toolbar_tests;
 mod tooltip;
 mod transitions;
+mod translate_card;
+mod translate_card_ui;
+mod translate_packs;
+mod translate_ui;
+mod translator;
 mod update;
 mod update_ui;
 mod web;
+mod web_apps;
 mod welcome;
 mod welcome_ui;
 mod widgets;
@@ -166,7 +188,7 @@ use shell_core::sonari::suggest::{SuggestionKind, completion, suggest};
 use shell_core::sonari::{
     BLANK_URL, DOWNLOADS_URL, HISTORY_URL, OwnPage, START_URL, SETTINGS_URL, SonariPreferences, Tabs,
     display_address, editable_address, own_page,
-    encode_query, is_address, is_own_page,
+    encode_query, is_own_page, is_typed_address,
 };
 use shell_core::{
     Appearance, DockConfig, IconBitmap, Language, MonitorMetrics, ScreenRect, SonariStrings,
@@ -210,6 +232,8 @@ use self::web::{Note, Web};
 
 const DEFAULT_SIZE: (f32, f32) = (1240.0, 840.0);
 const MIN_SIZE: (i32, i32) = (560, 380);
+/// The least of an app's: a player or a chat is well in a corner.
+const APP_MIN: (i32, i32) = (360, 260);
 const PRESENT_ATTEMPTS: u8 = 3;
 /// Characters the address field takes.
 const ADDRESS_MOST: usize = 8192;
@@ -411,6 +435,7 @@ fn opening_rect(
     stored: Option<(i32, i32, i32, i32)>,
     work_areas: &[ScreenRect],
     monitor: MonitorMetrics,
+    least: (i32, i32),
 ) -> ScreenRect {
     if let Some((x, y, width, height)) = stored {
         let reachable = work_areas.iter().any(|area| {
@@ -418,7 +443,7 @@ fn opening_rect(
             let down = (y + 48).min(area.y + area.height) - y.max(area.y);
             across >= 160 && down >= 24
         });
-        if reachable && width >= MIN_SIZE.0 && height >= MIN_SIZE.1 {
+        if reachable && width >= least.0 && height >= least.1 {
             return ScreenRect::new(x, y, width, height);
         }
     }
@@ -436,12 +461,12 @@ fn opening_rect(
 /// The least of the settings' window, whose size is its own to choose.
 const PREFS_MIN: (i32, i32) = (320, 160);
 
-fn window_config(rect: ScreenRect, dark: bool, glass: bool, title: &str, settings: bool) -> AppWindowConfig {
+fn window_config(rect: ScreenRect, dark: bool, glass: bool, title: &str, settings: bool, least: (i32, i32)) -> AppWindowConfig {
     AppWindowConfig {
         class_name: "MakoSonariWindow".to_string(),
         title: title.to_string(),
         initial_rect: rect,
-        min_size: if settings { PREFS_MIN } else { MIN_SIZE },
+        min_size: least,
         dark_mode: dark,
         enable_glass_backdrop: glass,
         golden_gate_frame: true,
@@ -502,6 +527,15 @@ enum Command {
     ToggleStatusBar,
     Overview,
     WebInspector,
+    /// The Web Inspector's Console, its list of what the page has, and the element to be clicked.
+    Console,
+    PageResources,
+    PickElement,
+    /// A recording of its Timelines, begun or ended.
+    RecordTimeline,
+    PageSource,
+    /// The page as on another screen, or as on this one again.
+    Responsive,
     ShowDownloads,
     Find,
     FindNext,
@@ -509,24 +543,29 @@ enum Command {
 }
 
 const VK_B: u16 = b'B' as u16;
+const VK_C: u16 = b'C' as u16;
 const VK_D: u16 = b'D' as u16;
 const VK_F: u16 = b'F' as u16;
 const VK_G: u16 = b'G' as u16;
 const VK_H: u16 = b'H' as u16;
 const VK_I: u16 = b'I' as u16;
+const VK_J: u16 = b'J' as u16;
 const VK_L: u16 = b'L' as u16;
+const VK_M: u16 = b'M' as u16;
 const VK_N: u16 = b'N' as u16;
 const VK_O: u16 = b'O' as u16;
 const VK_P: u16 = b'P' as u16;
 const VK_R: u16 = b'R' as u16;
 const VK_S: u16 = b'S' as u16;
 const VK_T: u16 = b'T' as u16;
+const VK_U: u16 = b'U' as u16;
 const VK_W: u16 = b'W' as u16;
 const VK_X: u16 = b'X' as u16;
 const VK_Y: u16 = b'Y' as u16;
 const VK_Z: u16 = b'Z' as u16;
 const VK_F4: u16 = 0x73;
 const VK_F6: u16 = 0x75;
+const VK_F12: u16 = 0x7B;
 const VK_OEM_COMMA: u16 = 0xBC;
 const VK_OEM_PERIOD: u16 = 0xBE;
 /// `/` on US layouts.
@@ -593,20 +632,31 @@ fn command_for(key: u16, mods: WinModifiers) -> Option<Command> {
         VK_O if ctrl && shift => Command::ShowFavorites,
         VK_OEM_2 if ctrl => Command::ToggleStatusBar,
         VK_OEM_5 if ctrl && shift => Command::Overview,
+        // As the browsers of Windows have them: Safari's are Command and Option's, and Ctrl with Alt
+        // types letters on many keyboards.
         VK_I if ctrl && shift => Command::WebInspector,
-        0x4A if ctrl && !shift => Command::ShowDownloads,
+        VK_F12 if !mods.ctrl && !mods.alt && !shift => Command::WebInspector,
+        VK_J if ctrl && shift => Command::Console,
+        VK_C if ctrl && shift => Command::PickElement,
+        VK_M if ctrl && shift => Command::Responsive,
+        VK_U if ctrl && !shift => Command::PageSource,
+        VK_J if ctrl => Command::ShowDownloads,
         _ => return None,
     })
 }
 
-/// The keys Sonari keeps while a page has the keyboard. Zoom, print, stop and the inspector
+/// The keys Sonari keeps while a page has the keyboard. Zoom, print, stop and the page's source
 /// stay the page's own: the engine does them the same way. So does the Reader's, with which it
 /// loads the page anew, where there is nothing to read ([`reader_ui::claims`]). F11 takes a page out of full screen,
 /// which the engine leaves to the app.
 ///
-/// With no Tab Group the keys about one are the page's too.
+/// With no Tab Group the keys about one are the page's too, and so are the Web Inspector's until it
+/// is turned on in the settings.
 fn claims(key: u16, mods: WinModifiers) -> bool {
     let command = command_for(key, mods);
+    if matches!(command, Some(Command::WebInspector | Command::Console | Command::PickElement | Command::Responsive)) {
+        return inspector::is_on();
+    }
     if matches!(command, Some(Command::DeleteGroup | Command::NextGroup | Command::PreviousGroup)) {
         return tab_groups::any();
     }
@@ -619,9 +669,30 @@ fn claims(key: u16, mods: WinModifiers) -> bool {
                 | Command::Print
                 | Command::Reader
                 | Command::Stop
-                | Command::WebInspector
+                | Command::PageSource
         )
     )
+}
+
+/// The keys Sonari keeps while the Web Inspector has the keyboard: those about tabs and windows. The
+/// others are the inspector's own, even where Sonari has one alike, and so is what goes from one of its
+/// tabs to the next.
+fn inspector_claims(key: u16, mods: WinModifiers) -> bool {
+    match command_for(key, mods) {
+        Some(Command::NextTab | Command::PreviousTab) => matches!(key, vk::PAGE_DOWN | vk::PAGE_UP),
+        Some(
+            Command::NewTab
+            | Command::NewWindow
+            | Command::NewPrivateWindow
+            | Command::CloseTab
+            | Command::ReopenTab
+            | Command::Tab(_)
+            | Command::LastTab
+            | Command::WebInspector
+            | Command::Responsive,
+        ) => true,
+        _ => false,
+    }
 }
 
 /// F11, alone: what takes a page out of full screen besides Esc and its own button.
@@ -826,7 +897,6 @@ const RELOAD_TURN: f32 = 0.55;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PillOwner {
     Downloads,
-    Corner,
     Favorites,
 }
 
@@ -918,6 +988,7 @@ struct SonariApp {
     /// The tab whose page fills the display (a video in full screen), the window with it.
     full_screen: Option<u64>,
     last_tick: Option<Instant>,
+    glide: glide::Glide,
     icons: HashMap<u64, IconBitmap>,
     site_icons: HashMap<String, IconBitmap>,
     /// Counts the icons put there.
@@ -939,6 +1010,8 @@ struct SonariApp {
     picking: Option<shell_core::sonari::start::WidgetId>,
     /// What is being written on a widget of it.
     writing: Option<widgets::writing::Writing>,
+    /// This window is of an app made of a site, and what it knows of it.
+    web_app: Option<Box<web_apps::Here>>,
     /// This window is the settings', and what it has for that.
     prefs_window: Option<prefs_window::PrefsWindow>,
     prefs_scroll: f32,
@@ -1014,6 +1087,8 @@ struct SonariApp {
 
     /// A tab pulled off the row floats over the page in its own layer.
     ghost_layer: Option<GlassLayer>,
+    /// What is round an extension's popup.
+    popup_layer: Option<GlassLayer>,
     ghost_pixels: Vec<u32>,
     ghost_shown: bool,
     /// The card of the drop under the pointer, its own layer above the page, where it is, and
@@ -1041,9 +1116,8 @@ struct SonariApp {
     /// A file or folder dialog asked for, and what it gave.
     pending_pick: Option<extensions_ui::Pick>,
     picked: dialogs::Reply<Picked>,
-    /// The extensions' corner, where its parts are, and the extensions' icons.
-    corner: Option<corner::Corner>,
-    corner_geom: Option<corner::Geom>,
+    /// The extensions' buttons in the toolbar, and their icons in the settings.
+    ext_buttons: extension_buttons::ExtButtons,
     ext_icons: HashMap<String, IconBitmap>,
     /// An extension was changed here: once the engine tells them, the other windows ask too.
     extensions_changed: bool,
@@ -1053,6 +1127,7 @@ struct SonariApp {
     /// The Privacy Report: what it counted, its popover and its sheet.
     privacy: privacy_ui::Privacy,
     reader: reader_ui::Reader,
+    translation: translate_ui::Translation,
     /// The "+" in the address field.
     adder: adder::Adder,
     welcome: welcome_ui::Welcome,
@@ -1066,6 +1141,7 @@ struct SonariApp {
     find_pixels: Vec<u32>,
     /// The keyboard is in the search field.
     find_focused: bool,
+    responsive: responsive::Responsive,
     /// When the reload arrow began its turn.
     reload_spun: Option<Instant>,
     /// When the tabs' loading arcs began turning.
@@ -1086,8 +1162,11 @@ struct SonariApp {
     animate_next: bool,
     /// While parts slide, the pages keep this size and only move, so they are laid out once.
     hold: Option<(i32, i32)>,
-    /// The tabs whose page failed to load, and why.
-    errors: HashMap<u64, errors::PageError>,
+    /// Meanwhile this thread goes before a page's own: one at work takes every processor, and a
+    /// frame of the slide would wait for its turn.
+    ahead: Option<crate::glass_menu::ThreadPriorityGuard>,
+    /// The tabs whose page failed to load, and why, until another page comes there.
+    errors: HashMap<u64, errors::Failed>,
     /// The tabs that show a copy of an article in the place of its page.
     copies_shown: HashMap<u64, offline::Shown>,
     /// The Reading List or what is kept of it changed: the copies follow.
@@ -1098,6 +1177,8 @@ struct SonariApp {
     asked_media: media_menu::Asked,
     /// The page whose `<select>` list is open in Sonari's menu.
     select_menu: Option<u64>,
+    /// What the Web Inspectors asked of the window.
+    inspector: inspector::app::Asked,
     /// Where the mouse last was over the page, for its context menu.
     page_pointer: (f32, f32),
     /// Questions pages are asking, the oldest first.
@@ -1245,14 +1326,42 @@ impl SonariApp {
         }
     }
 
-    /// The failure of the page in front, and the server it was for.
-    fn front_error(&self) -> Option<(errors::PageError, String)> {
-        if self.surface() != Surface::Error {
-            return None;
+    /// The failure of the page in front.
+    fn front_error(&self) -> Option<&errors::Failed> {
+        self.errors.get(&self.tabs.active_id()?).filter(|_| self.surface() == Surface::Error)
+    }
+
+    /// What stands over the engine's page in tab `id` is `failed`, or nothing.
+    fn set_failed(&mut self, id: u64, failed: Option<errors::Failed>) {
+        let changed = match failed {
+            Some(failed) => self.errors.insert(id, failed.clone()) != Some(failed),
+            None => self.errors.remove(&id).is_some(),
+        };
+        if changed && self.tabs.active_id() == Some(id) {
+            self.sync_front();
+            self.damage.mark(Damage::Full);
         }
-        let tab = self.tabs.active()?;
-        let error = *self.errors.get(&tab.id)?;
-        Some((error, site_key(&tab.url).unwrap_or_else(|| tab.url.clone())))
+    }
+
+    /// The address of tab `id`, when what it shows is the engine's and not a page of Sonari's own.
+    fn engine_url(&self, id: u64) -> Option<String> {
+        self.tabs.get(id).map(|tab| tab.url.clone()).filter(|url| !is_own_page(url))
+    }
+
+    /// A load ended in tab `id`: the page, or why it did not come.
+    fn load_ended(&mut self, id: u64, ok: bool, status: i32, http: i32) {
+        let Some(url) = self.engine_url(id) else {
+            return self.set_failed(id, None);
+        };
+        let covered = self.errors.get(&id).is_some_and(|failed| !failed.told);
+        match errors::Ended::of(ok, status, http, &url, covered) {
+            errors::Ended::Shown => self.set_failed(id, None),
+            errors::Ended::Failed(why) => {
+                self.set_failed(id, Some(errors::Failed::of(&url, Some(why))));
+                self.web.clear_failed(id);
+            }
+            errors::Ended::AsItWas => {}
+        }
     }
 
     /// What one of Sonari's own pages is called, for its tab.
@@ -1301,7 +1410,7 @@ impl SonariApp {
         let before = self.layout.page;
         let target = self.layout_input(None).settled();
         self.transitions.aim(target, animate);
-        let end = Layout::compute_with(self.layout_input(None), self.beside()).page;
+        let end = self.computed(None).page;
         self.lay_out(animate);
         self.hold = self.transitions.moving().then(|| {
             let (w, h) = self.hold.unwrap_or((0, 0));
@@ -1310,6 +1419,9 @@ impl SonariApp {
                 h.max(before.height as i32).max(end.height as i32),
             )
         });
+        if self.hold.is_some() {
+            self.ahead.get_or_insert_with(crate::glass_menu::ThreadPriorityGuard::boost_above_normal);
+        }
         self.place_page();
         self.sync_front();
         self.damage.mark(Damage::Full);
@@ -1318,8 +1430,9 @@ impl SonariApp {
 
     fn layout_input(&self, slide: Option<transitions::Slide>) -> LayoutInput<'_> {
         let settings = &self.prefs.settings;
+        let app = self.is_app();
         // While the bar slides away it still shows its favorites.
-        let bar = settings.favorites_bar || slide.is_some_and(|s| s.favorites > 0.0);
+        let bar = !app && (settings.favorites_bar || slide.is_some_and(|s| s.favorites > 0.0));
         LayoutInput {
             width: self.width,
             height: self.height,
@@ -1329,10 +1442,10 @@ impl SonariApp {
             pinned: self.tabs.pinned_count(),
             active: self.tabs.active_index(),
             favorites: bar.then_some(self.favorite_widths.as_slice()),
-            sidebar: settings.sidebar,
+            sidebar: settings.sidebar && !app,
             full_screen: self.full_screen.is_some() || self.is_bare(),
             downloads: !self.library.downloads.is_empty(),
-            extensions: !self.private && !self.engine_extensions.is_empty(),
+            extensions: self.ext_buttons.count(),
             home: settings.show_home_button,
             favorites_button: settings.favorites_button,
             privacy_button: settings.privacy_button,
@@ -1348,11 +1461,19 @@ impl SonariApp {
         self.prefs.settings.tab_layout == TabLayout::Vertical && self.prefs.settings.sidebar && self.groups.open.contains(&self.tabs.group())
     }
 
+    /// Where everything is, for this kind of window.
+    fn computed(&self, slide: Option<transitions::Slide>) -> Layout {
+        match &self.web_app {
+            Some(here) => Layout::of_app(self.layout_input(None), here.app.hides_bar),
+            None => Layout::compute_with(self.layout_input(slide), self.beside()),
+        }
+    }
+
     /// Lays the chrome out where the sliding parts are now, the tabs gliding there.
     fn lay_out(&mut self, animate: bool) {
         self.drop_list = shell_core::sonari::drops::drops(self.tabs.all());
         let slide = self.transitions.slide();
-        let mut layout = Layout::compute_with(self.layout_input(Some(slide)), self.beside());
+        let mut layout = self.computed(Some(slide));
         self.tab_rest = layout.tabs.clone();
         let ids: Vec<u64> = self.tabs.all().iter().map(|t| t.id).collect();
         self.transitions.keep_tabs(&ids);
@@ -1376,7 +1497,9 @@ impl SonariApp {
             }
             layout.drops = drops;
         }
-        if layout.mode != TabLayout::Drops {
+        if layout.app.is_some() {
+            self.bar.cards.hide();
+        } else if layout.mode != TabLayout::Drops {
             self.lay_bar(&mut layout, &ids, animate);
         } else {
             self.bar.cards.hide();
@@ -1397,7 +1520,7 @@ impl SonariApp {
             bounds.width = width;
             bounds.height = height;
         }
-        self.web.set_bounds(bounds, self.scale, !self.minimized, self.hold.is_some());
+        self.web.set_bounds(bounds, self.scale, !self.minimized && !self.is_unseen(), self.hold.is_some());
         self.forms.dirty = true;
         self.identity.dirty = true;
     }
@@ -1507,6 +1630,7 @@ impl SonariApp {
     /// others when they are looked at.
     fn engine_lost(&mut self) {
         self.reader.engine_lost();
+        self.translation.engine_lost();
         self.tips.lose_engine();
         self.web.engine_lost();
         self.files_lost();
@@ -1818,6 +1942,9 @@ impl SonariApp {
         if self.is_settings() {
             return self.persist_prefs(window);
         }
+        if self.is_app() {
+            return self.persist_app(window);
+        }
         if self.private {
             return;
         }
@@ -1940,7 +2067,7 @@ impl SonariApp {
         }
         if let Some(found) = self.browsers.get(n).cloned() {
             self.about.import_status = self.strings().import_busy.to_string();
-            self.importer.start_browser(found, self.strings().fav_other);
+            self.importer.start_browser(found, self.strings().fav_other, self.favicons.dir());
             self.damage.mark(Damage::Full);
         }
     }
@@ -2001,6 +2128,7 @@ impl SonariApp {
             } => {
                 self.sync_library();
                 let taken = self.library.import(imported);
+                self.look_again_for_icons();
                 self.touch_library();
                 self.relayout();
                 let favorites = counted(taken.favorites, t.import_favorites_one, t.import_favorites);
@@ -2063,6 +2191,7 @@ impl SonariApp {
                 Some(borrowed) => borrowed.as_own(&mut self.library, |library| library.take_shared(disk)),
                 None => self.library.take_shared(disk),
             }
+            self.look_again_for_icons();
             self.relayout();
         }
         self.library_seen = stamp;
@@ -2099,6 +2228,9 @@ impl SonariApp {
         }
         if self.is_locked() {
             return window.set_title(window_title(self.lang, true));
+        }
+        if let Some(title) = self.app_title() {
+            return window.set_title(&title);
         }
         let strings = self.strings();
         let title = self
@@ -2162,7 +2294,7 @@ impl SonariApp {
     }
 
     fn open_tab(&mut self, window: &mut MakoAppWindow, url: &str, activate: bool) -> u64 {
-        let url = match self.opens_elsewhere(window, url) {
+        let url = match self.opens_elsewhere(window, url) || self.app_sends_away(url) {
             false => url,
             true => match self.tabs.active_id() {
                 Some(id) => return id,
@@ -2209,6 +2341,12 @@ impl SonariApp {
     }
 
     fn close_tab(&mut self, window: &mut MakoAppWindow, id: u64) {
+        if self.is_app() {
+            if !self.stays_for_files(window) {
+                self.leave(window);
+            }
+            return;
+        }
         if self.takes_window(id) && self.stays_for_files(window) {
             return;
         }
@@ -2219,6 +2357,10 @@ impl SonariApp {
             self.close_behind(vec![id]);
             self.persist(window);
             return;
+        }
+        if self.takes_window(id) {
+            // Its picture is over it before the page goes.
+            crate::win_anim::opening::request_close_cover(window.hwnd());
         }
         self.forget_tab(id);
         if !self.tabs.close(id) {
@@ -2277,8 +2419,10 @@ impl SonariApp {
     }
 
     fn focus_address(&mut self, window: &mut MakoAppWindow) {
+        self.commit_side(window);
         self.end_naming(true);
         self.side_leaves_keyboard();
+        self.searches_leave_keyboard();
         let url = self.tabs.active().map_or("", |tab| tab.url.as_str());
         let engine = self.settings().search_engine;
         // A results page shows what was searched for, as Safari does.
@@ -2307,10 +2451,7 @@ impl SonariApp {
         }
         let shown = self.library.favorites_in(self.start_folder()).unwrap_or_default();
         self.lines = suggestions::at_rest(shown, &self.library, !self.private);
-        let sites: Vec<String> = self.lines.iter().map(|line| line.target.clone()).collect();
-        for url in &sites {
-            self.seek_icon(url);
-        }
+        self.seek_line_icons();
         self.selected = None;
         self.rest_pointer();
         self.list_dirty = true;
@@ -2352,7 +2493,7 @@ impl SonariApp {
         self.follow_top();
         let words = self.field.text().to_string();
         // An engine of the user's own has no suggestions to ask.
-        if self.settings().engine_suggestions && !self.searches_with_own() && !is_address(&words) {
+        if self.settings().engine_suggestions && !self.searches_with_own() && !is_typed_address(&words) {
             self.fetcher.ask(self.engine_here(), &words);
         } else {
             self.fetcher.forget();
@@ -2367,7 +2508,7 @@ impl SonariApp {
             suggestions::lines(
                 &typed,
                 &self.library,
-                is_address(&typed),
+                is_typed_address(&typed),
                 self.settings().sonari_suggestions,
                 &self.engine_lines,
             )
@@ -2375,6 +2516,7 @@ impl SonariApp {
             Vec::new()
         };
         self.offer_quick(&typed);
+        self.seek_line_icons();
         self.selected = None;
         self.rest_pointer();
         self.list_dirty = true;
@@ -2444,7 +2586,7 @@ impl SonariApp {
         let line = self.lines.get(n)?;
         let url = match line.kind {
             SuggestionKind::Search => self.search_for(&line.target),
-            SuggestionKind::Address => self.settings().resolve_input(&line.target).unwrap_or_default(),
+            SuggestionKind::Address => self.settings().resolve_typed(&line.target).unwrap_or_default(),
             _ => line.target.clone(),
         };
         (!url.is_empty()).then_some(url)
@@ -2506,7 +2648,7 @@ impl SonariApp {
             self.under_welcome();
             return;
         }
-        if self.show_site_panel() || self.show_corner() || self.show_favorites_menu() {
+        if self.show_site_panel() || self.show_translate_card() || self.show_favorites_menu() {
             return;
         }
         if self.top_layer.is_none() {
@@ -2606,6 +2748,16 @@ impl SonariApp {
         self.list = Some(geom);
     }
 
+    /// The keyboard goes back to what a menu was opened from: the page in front, or the Web Inspector
+    /// in page `id`.
+    fn focus_asker(&mut self, window: &mut MakoAppWindow, id: u64) {
+        if inspector::tab_of(id).is_some() {
+            self.keyboard_back_to(id);
+        } else {
+            self.focus_page(window);
+        }
+    }
+
     fn focus_page(&mut self, window: &mut MakoAppWindow) {
         self.blur_address();
         self.side_leaves_keyboard();
@@ -2625,7 +2777,7 @@ impl SonariApp {
             return;
         }
         let typed = self.field.text();
-        let list = suggest(typed, &self.library, is_address(typed));
+        let list = suggest(typed, &self.library, is_typed_address(typed));
         if let Some(top) = list.first().filter(|s| s.kind == SuggestionKind::TopHit) {
             self.completion = completion(typed, &top.target);
         }
@@ -2661,7 +2813,7 @@ impl SonariApp {
     fn commit_address(&mut self, window: &mut MakoAppWindow, new_tab: bool) {
         let mut typed = self.field.text().to_string();
         let completed = self.completion.take().inspect(|rest| typed.push_str(rest)).is_some();
-        let Some(url) = shell_core::sonari::resolve_input_by(&typed, |words| self.search_for(words)) else {
+        let Some(url) = shell_core::sonari::resolve_typed_by(&typed, |words| self.search_for(words)) else {
             return;
         };
         if self.opens_elsewhere(window, &url) {
@@ -2675,7 +2827,7 @@ impl SonariApp {
             _ => self.open_tab(window, &url, true),
         };
         // An address typed (or completed) is a typed visit, as Chrome's `typed_count` counts it.
-        if completed || is_address(&typed) {
+        if completed || is_typed_address(&typed) {
             self.typed_next.insert(id);
         }
         self.focus_page(window);
@@ -2691,7 +2843,9 @@ impl SonariApp {
             tab.url = url.to_string();
         }
         self.name_own_page(id, before.as_deref());
-        if !is_own_page(url) {
+        if is_own_page(url) {
+            self.errors.remove(&id);
+        } else {
             self.senders.insert(id, may_download::Sender::Person(url.to_string()));
             if self.asleep.remove(&id) {
                 self.web.open(id, url);
@@ -2787,6 +2941,7 @@ impl SonariApp {
         let set = self.settings();
         let engine = set.chosen_custom().map_or_else(|| set.search_engine.name().to_string(), |c| c.name.clone());
         let history = self.tabs.get(tab).map_or((false, false), |t| (t.can_back, t.can_forward));
+        let target = &web::MenuTarget { translate: self.translate_state(), ..target.clone() };
         let builder = menus::page_context_menu(self.strings(), target, items, &engine, set.show_develop, history);
         if builder.entries.is_empty() {
             return self.web.answer(request, dialog::Answer::Cancel);
@@ -2814,6 +2969,7 @@ impl SonariApp {
             self.find_layer.as_mut(),
             self.card_layer.as_mut(),
             self.ghost_layer.as_mut(),
+            self.popup_layer.as_mut(),
             self.forms.layer.as_mut(),
             self.identity.layer.as_mut(),
             self.tips.layer_mut(),
@@ -2831,6 +2987,7 @@ impl SonariApp {
             return;
         }
         self.renewals = renewals;
+        self.ext_buttons.unframe();
         self.shared.lose_menu_glass();
         let ctx = window.ensure_dcomp_ctx();
         for layer in self.layers() {
@@ -2875,9 +3032,11 @@ impl SonariApp {
     }
 
     /// Pages show the interface's colour before they draw.
-    fn sync_backdrop(&self) {
+    fn sync_backdrop(&mut self) {
         let palette = tokens(&self.appearance, self.dark());
         self.web.set_backdrop(palette.background | 0xFF00_0000);
+        self.dress_inspectors();
+        inspector::turn(self.settings().show_develop);
     }
 
     /// The window is light or dark, and its glass, as the settings of Sonari, Mako and Windows are
@@ -2977,6 +3136,7 @@ impl SonariApp {
         }
         self.library.prune(self.prefs.settings.history_kept, now_secs());
         self.follow_zooms();
+        self.follow_extensions();
         self.relayout();
     }
 
@@ -3206,7 +3366,7 @@ impl SonariApp {
         let place = window.placed_rect().and_then(|own| {
             let (area, scale) = together::monitor_at((own.x + own.width / 2, own.y + own.height / 2))?;
             Some(match popup.size {
-                Some(size) => popups::place(size, layout::TOOLBAR_H, own, area, MIN_SIZE, scale),
+                Some(size) => popups::place(size, self.bar_height(), own, area, if self.is_app() { APP_MIN } else { MIN_SIZE }, scale),
                 None => together::beside(own, &[own], area, scale),
             })
         });
@@ -3215,6 +3375,7 @@ impl SonariApp {
             profile: self.profile.clone(),
             popup: Some(Box::new((popup, from))),
             place,
+            app: self.popup_app(),
             ..Default::default()
         }));
     }
@@ -3325,7 +3486,7 @@ impl SonariApp {
             return;
         };
         let (id, url) = (tab.id, tab.url.clone());
-        let now = self.settings().zoom_for(&url);
+        let now = self.zoom_of(&url);
         let next = how.map_or(1.0, |up| zoom_step(now, up));
         self.store_zoom(&url, next);
         self.web.set_zoom(id, next);
@@ -3333,6 +3494,9 @@ impl SonariApp {
     }
 
     fn store_zoom(&mut self, url: &str, zoom: f64) {
+        if self.keep_app_zoom(zoom) {
+            return;
+        }
         let default = self.prefs.settings.page_zoom;
         self.prefs.settings.edit_site(url, |site| {
             site.zoom = ((zoom - default).abs() > 0.001).then_some(zoom);
@@ -3447,6 +3611,9 @@ impl SonariApp {
     fn run(&mut self, window: &mut MakoAppWindow, command: Command) {
         if self.is_settings() {
             return self.run_in_prefs(window, command);
+        }
+        if self.run_in_app(window, command) {
+            return;
         }
         if self.is_locked() && !matches!(command, Command::NewWindow | Command::NewPrivateWindow | Command::Settings) {
             return;
@@ -3582,9 +3749,15 @@ impl SonariApp {
                 self.settings_changed(window);
             }
             Command::Overview => self.toggle_overview(window),
-            Command::WebInspector => {
-                if let Some(id) = active.filter(|_| self.settings().show_develop) {
-                    self.web.open_dev_tools(id);
+            Command::WebInspector => self.inspect(None),
+            Command::Console => self.inspect(Some(inspector::Show::Console)),
+            Command::PageResources => self.inspect(Some(inspector::Show::Resources)),
+            Command::PickElement => self.inspect(Some(inspector::Show::Pick)),
+            Command::RecordTimeline => self.inspect(Some(inspector::Show::Record)),
+            Command::Responsive => self.toggle_responsive(window),
+            Command::PageSource => {
+                if let Some(tab) = self.page_in_front().and_then(|id| self.tabs.get(id)) {
+                    self.act(window, Action::ViewSource(tab.url.clone()));
                 }
             }
             Command::ShowDownloads => {
@@ -3645,6 +3818,7 @@ impl SonariApp {
                 }
             }
             Action::Media(id, spot, act) => self.web.media_act(id, &spot, act),
+            Action::App(act) => self.app_act(window, act),
             Action::CopyLink(id) => self.copy_link(id),
             Action::CloseTab(id) => self.close_tab(window, id),
             Action::CloseOthers(id) => {
@@ -3668,11 +3842,13 @@ impl SonariApp {
             Action::PrivacyReport => self.open_report(window),
             Action::SitePermission(kind, value) => self.permit_site(window, kind, value),
             Action::Settings => self.open_settings_at(window, None),
+            Action::Extension(action) => self.extension_act(window, action),
             Action::ToggleSidebar => self.turn_sidebar(window, None),
             Action::Groups(action) => self.group_act(window, action),
             Action::ToggleFavoritesBar => self.run(window, Command::ToggleFavoritesBar),
             Action::ToggleStatusBar => self.run(window, Command::ToggleStatusBar),
             Action::TrackersHere => self.toggle_trackers_here(window),
+            Action::Translate(act) => self.translate_act(window, act),
             Action::ClearHistory => {
                 self.library.clear_history();
                 self.history_selected.clear();
@@ -3706,6 +3882,7 @@ impl SonariApp {
             Action::Line(act, id) => self.act_on_line(window, act, &id),
             Action::Pref(key, n) => self.pick_pref(window, key, n),
             Action::SheetFolder(n) => self.pick_sheet_folder(n),
+            Action::SheetLogin(n) => self.pick_sheet_login(n),
             Action::ShowFavorites => self.run(window, Command::ShowFavorites),
             // Answered where the menu closes.
             Action::PageCommand(_) | Action::PickOption(_) => {}
@@ -3728,6 +3905,17 @@ impl SonariApp {
             Action::ViewSource(page) => {
                 self.open_tab(window, &format!("view-source:{page}"), true);
                 self.after_switch(window);
+            }
+            Action::Inspect(x, y) => self.inspect(Some(inspector::Show::Element(x, y))),
+            // Told to it already.
+            Action::InspectorItem(_) => {}
+            Action::EmptyCaches => self.web.empty_caches(),
+            Action::EngineTools => self.engine_tools(),
+            Action::Viewport(change) => self.viewport_action(window, change),
+            Action::SayItIs(agent) => {
+                self.prefs.settings.user_agent = agent;
+                self.settings_changed(window);
+                self.run(window, Command::Reload);
             }
             Action::PageBack => self.run(window, Command::Back),
             Action::PageForward => self.run(window, Command::Forward),
@@ -3758,6 +3946,7 @@ impl SonariApp {
     }
 
     fn take_notes(&mut self, window: &mut MakoAppWindow) {
+        self.notices_heard();
         self.sleep_idle_tabs();
         self.close_old_tabs(window);
         self.lock_answered(window);
@@ -3772,6 +3961,8 @@ impl SonariApp {
         self.live_arrived();
         self.space_arrived();
         self.follow_updates();
+        self.follow_packs();
+        self.web.rest_translator();
         if self.file_icons.arrived() {
             self.list_dirty = true;
             self.damage.mark(Damage::Full);
@@ -3825,6 +4016,9 @@ impl SonariApp {
                     if self.site_panel.as_ref().is_some_and(|p| p.tab == id) {
                         self.close_site_panel();
                     }
+                    if self.translation.card.as_ref().is_some_and(|card| card.tab == id) {
+                        self.close_translate_card();
+                    }
                     if self.find.as_ref().is_some_and(|b| b.tab == id) {
                         self.close_find(window, false);
                     }
@@ -3832,10 +4026,7 @@ impl SonariApp {
                         self.status = None;
                         self.list_dirty = true;
                     }
-                    if self.errors.remove(&id).is_some() && Some(id) == front {
-                        self.sync_front();
-                        self.damage.mark(Damage::Full);
-                    }
+                    // What failed there stays until the page comes: under it is only the engine's.
                     if let Some(tab) = self.tabs.get_mut(id) {
                         tab.loading = true;
                     }
@@ -3844,7 +4035,7 @@ impl SonariApp {
                         self.mark_chrome();
                     }
                 }
-                Note::Finished { id, ok, status } => {
+                Note::Finished { id, ok, status, http } => {
                     // A site with no HTTPS: back to the address as typed, and let it through.
                     if let Some(http) = self.https_tries.remove(&id)
                         && !ok
@@ -3870,21 +4061,14 @@ impl SonariApp {
                         self.article_came(id);
                         self.page_done(id);
                     }
-                    let failed = errors::PageError::from_status(status).filter(|_| !ok);
                     if !ok && offline::did_not_come(status) && self.show_copy(id) {
                         continue;
                     }
-                    let changed = match failed {
-                        Some(error) => self.errors.insert(id, error) != Some(error),
-                        None => self.errors.remove(&id).is_some(),
-                    };
-                    if changed && Some(id) == front {
-                        self.sync_front();
-                        self.damage.mark(Damage::Full);
-                    }
+                    self.load_ended(id, ok, status, http);
                     // What it wrote as it loaded may be its article.
                     if ok {
                         self.look_for_article(id, 0);
+                        self.look_again_for_tongue(id);
                     }
                 }
                 Note::Source { id, url } => {
@@ -3893,9 +4077,9 @@ impl SonariApp {
                     if site_key(&url).is_some() {
                         self.senders.remove(&id);
                     }
-                    let zoom = self.settings().zoom_for(&url);
+                    let zoom = self.zoom_of(&url);
                     self.web.set_zoom(id, zoom);
-                    if !self.private && !self.retries.contains_key(&id) {
+                    if !self.private && !self.is_app() && !self.retries.contains_key(&id) {
                         let title = self
                             .tabs
                             .get(id)
@@ -3911,6 +4095,7 @@ impl SonariApp {
                         tab.url.clone_from(&url);
                         if !loads {
                             self.reader_page_moved(id, &url);
+                            self.translation_page_moved(id);
                         }
                     }
                     if Some(id) == front {
@@ -3919,7 +4104,11 @@ impl SonariApp {
                     self.mark_chrome();
                 }
                 Note::Title { id, title } => {
+                    if Some(id) == front {
+                        self.title_counts(window, &title);
+                    }
                     if !self.private
+                        && !self.is_app()
                         && let Some(url) = self.tabs.get(id).map(|t| t.url.clone())
                     {
                         self.library.retitle(&url, &title);
@@ -3953,6 +4142,9 @@ impl SonariApp {
                     let asked = popups::Asked { user: popup.user, middle: popup.middle, size: popup.size };
                     let goes = popups::goes(asked, mods, self.settings());
                     let url = self.tabs.get(popup.tab).map(|t| t.url.clone()).unwrap_or_default();
+                    let Some((popup, url)) = self.app_popup(window, popup, url) else {
+                        continue;
+                    };
                     // A page that waits in a group behind has it there, and stays behind with it.
                     let away = self.tabs.group_of(popup.tab).filter(|&set| set != self.tabs.group());
                     if goes == popups::Goes::Window && away.is_none() {
@@ -3973,8 +4165,12 @@ impl SonariApp {
                     }
                 }
                 Note::CloseAsked { id } => self.close_tab(window, id),
+                Note::Leaves { url } => self.show_in_sonari(&url),
+                Note::ToApp { app, url } => self.open_web_app(&app, Some(url)),
+                Note::Notice(notice) => self.notice_came(*notice),
                 Note::Focused { id } => {
                     if Some(id) == front {
+                        self.commit_side(window);
                         self.blur_address();
                         self.side_leaves_keyboard();
                     }
@@ -3983,6 +4179,7 @@ impl SonariApp {
                     let next = full_screen_after(self.full_screen, front, id, on);
                     if next != self.full_screen {
                         self.full_screen = next;
+                        self.web.fills_display(next);
                         // The window fills the display too, and the menu bar and the Dock there
                         // step aside; going out, it is put back as it was.
                         window.set_full_screen(next.is_some());
@@ -4038,7 +4235,7 @@ impl SonariApp {
                 }
                 Note::Zoom { id, zoom } => {
                     if let Some(url) = self.tabs.get(id).map(|t| t.url.clone())
-                        && (self.settings().zoom_for(&url) - zoom).abs() > 0.001
+                        && (self.zoom_of(&url) - zoom).abs() > 0.001
                     {
                         self.store_zoom(&url, zoom);
                         self.persist(window);
@@ -4080,21 +4277,31 @@ impl SonariApp {
                 Note::Ask(ask) if self.retries.contains_key(&ask.tab) => self.web.answer(ask.request, dialog::Answer::Cancel),
                 Note::Ask(ask) => self.ask(window, ask),
                 Note::Extensions(list) => self.extensions_listed(list),
-                Note::Began { id } => {
+                Note::Warns { id } => self.set_failed(id, None),
+                Note::Began { id, failed } => {
+                    let url = self.engine_url(id).filter(|_| failed);
+                    let failed = url.map(|url| errors::Failed::coming(&url, self.errors.get(&id)));
+                    self.set_failed(id, failed);
                     self.privacy_page_began(id);
                     self.reader_page_began(id);
+                    self.translation_page_began(id);
                 }
                 Note::Built { id } => {
                     self.look_for_article(id, 0);
+                    self.look_for_tongue(id, 0);
                     self.web.hear_media(id);
                 }
                 Note::Reader { id, can, open } => self.reader_said(id, can, open),
+                Note::Translation { id, told } => self.translation_said(id, told),
                 Note::Blocked { id, what: Blocked::Tracker(host) } => self.tracker_stopped(id, &host),
                 Note::Blocked { id, what: Blocked::Ad } => self.ad_stopped(id),
                 Note::Guarding { on, .. } => self.guarding_changed(on),
                 Note::Store { id, message } => self.store_message(id, &message),
                 Note::Page { id, source, message } => self.page_message(window, id, &source, &message),
-                Note::OverlayClosed | Note::OverlaySize { .. } | Note::OverlayTabs(_) => {}
+                Note::ExtensionDeaf(id) => self.open_extension_options(window, &id),
+                Note::OverlayClosed | Note::OverlaySize { .. } | Note::OverlayTabs(_) | Note::ClickHeard { .. } => {}
+                Note::Inspector { id, ask } => self.inspector_asked(window, id, ask),
+                Note::InspectorSaid { .. } | Note::InspectorTold { .. } | Note::InspectorFocused { .. } | Note::InspectorGone { .. } => {}
                 Note::ExtensionAdded { id, folder } => self.extension_added(&id, &folder),
                 Note::ExtensionFailed => self.extension_refused(),
                 Note::Copied => self.article_kept(),
@@ -4104,6 +4311,9 @@ impl SonariApp {
                 Note::MediaBack { id } => self.media_back(id),
                 // Chosen in the menu: it is not asked about when it comes.
                 Note::MediaKept { id, url } => self.saving = Some((id, url)),
+                Note::AppEmptied { id, site } => self.app_emptied(&id, site),
+                Note::Offer { id, head, manifest } => self.offer_came(id, &head, &manifest),
+                Note::OfferIcon { id, url, bytes } => self.offer_icon_came(id, &url, bytes),
                 Note::Picture { source, want, picture, .. } => self.picture_read(window, &source, want, picture),
                 Note::OpenApp { id, uri, origin } => self.open_app_asked(window, id, uri, origin),
                 Note::Beside { url, front } => self.open_beside(window, &url, front),
@@ -4191,6 +4401,7 @@ impl SonariApp {
 
     fn needs_animation(&self) -> bool {
         self.pill.moving()
+            || self.glide.moving()
             || self.forms.moving()
             || self.identity.moving()
             || self.reload_spun.is_some()
@@ -4200,13 +4411,15 @@ impl SonariApp {
             || self.chrome_anim.is_animating()
             || self.progress.shown
             || self.notice.is_some()
-            || self.reader.telling()
+            || self.reader.tells.telling()
             || self.adder.moving()
             || self.site_panel.as_ref().is_some_and(|p| p.flip.is_moving())
+            || self.translation.card.as_ref().is_some_and(translate_card::Card::moving)
             || self.buttons.is_moving()
             || self.transitions.moving()
             || self.web.tells_later()
             || self.bar.moving()
+            || self.ext_buttons.moving()
             || self.prefs_turning()
             || self.prefs_nav.moving()
             || self.fade.moving()
@@ -4244,7 +4457,9 @@ impl SonariApp {
                 self.mark_chrome();
             }
         }
+        self.step_glide(dt);
         self.step_bar(dt);
+        self.step_extension_buttons(dt);
         if self.privacy.step(dt) {
             self.list_dirty = true;
         }
@@ -4314,7 +4529,7 @@ impl SonariApp {
             self.notice = None;
             self.mark_chrome();
         }
-        if self.reader.step(now) {
+        if self.reader.tells.step(now) {
             self.mark_chrome();
         }
         if self.adder.moving() {
@@ -4323,6 +4538,7 @@ impl SonariApp {
         if let Some(panel) = self.site_panel.as_mut().filter(|p| p.flip.is_moving()) {
             self.list_dirty |= panel.flip.step(now, panel.reads);
         }
+        self.step_translate_card(dt);
         if !self.needs_animation() {
             self.last_tick = None;
         }
@@ -4684,9 +4900,10 @@ impl SonariApp {
         let downloads = (surface == Surface::Downloads).then(|| self.downloads_page_geom());
         let history = (surface == Surface::History).then(|| self.history_page_geom());
         let favorites = (surface == Surface::Favorites).then(|| self.favorites_page_geom());
-        let error = self.front_error().map(|(error, host)| {
+        let error = self.front_error().cloned().map(|failed| {
             let t = self.strings();
-            errors::geometry(&mut self.scene.text, t, error, &host, self.layout.page, self.scale)
+            // While why is not known there is nothing to say.
+            failed.why.map(|why| errors::geometry(&mut self.scene.text, t, why, &failed.what, self.layout.page, self.scale)).unwrap_or_default()
         });
         Surfaces {
             error,
@@ -4725,6 +4942,7 @@ impl SonariApp {
         let s = self.scale;
         let strings = self.strings();
         let surface = self.surface();
+        let viewport = self.lay_responsive();
         let add_extension = self.store_page().is_some();
         if matches!(damage, Damage::Full | Damage::Slide) || !self.surfaces.ready {
             self.surfaces = self.build_surfaces(damage == Damage::Slide);
@@ -4769,7 +4987,10 @@ impl SonariApp {
 
         let permits = self.permits_here();
         let shield = (self.privacy.panel_open(), self.shield_lit());
+        let in_front = self.tabs.active().map_or("", |tab| tab.url.as_str());
+        let extensions = self.ext_buttons.shown(in_front, !self.chrome_state.focused);
         let reader_mark = self.reader_mark();
+        let translate_mark = self.translate_mark();
         let adder_shown = self.adder_shown();
         let reading = self.reader_back();
         let prefs_was = self.prefs_was();
@@ -4778,6 +4999,7 @@ impl SonariApp {
             self.scene.text.measure_width(credit, FontFace::Regular, credit_size) + 8.0 * s
         });
         let (face, tone, side_tone) = (self.face(dark), self.page_tone(dark), self.side_tone(dark));
+        let app_title = self.app_title();
         let mut root = Canvas::new(&mut self.frame, self.width as usize, self.height as usize);
         let mut canvas = root.with_clip(ClipRect {
             x0: dirty.x,
@@ -4798,6 +5020,11 @@ impl SonariApp {
                 (Surface::Web, _, _) if self.engine_failed => {
                     self.scene
                         .draw_no_engine(&mut canvas, page, strings, &palette, s);
+                }
+                (Surface::Web, _, _) => {
+                    if let Some(view) = &viewport {
+                        self.responsive.draw(&mut canvas, &mut self.scene.text, strings, view, &palette, s);
+                    }
                 }
                 (Surface::Start, Some((data, geom)), _) => {
                     // The wallpaper, softened, under the Start Page, as Safari's background image.
@@ -5015,8 +5242,10 @@ impl SonariApp {
         let tint = self
             .tabs
             .active_id()
-            .filter(|_| surface == Surface::Web && self.prefs.settings.color_in_tab_bar && !self.private)
-            .and_then(|id| self.tints.get(&id).copied());
+            .filter(|_| surface == Surface::Web && (self.prefs.settings.color_in_tab_bar || self.web_app.is_some()) && !self.private)
+            .and_then(|id| self.tints.get(&id).copied())
+            // Until its page says one, the app's own.
+            .or_else(|| self.web_app.as_ref()?.app.color);
         // From one colour to the next, never a jump.
         let base = palette.background | 0xFF00_0000;
         // The Reader's back goes on into the toolbar, whatever the page's own colour.
@@ -5060,19 +5289,22 @@ impl SonariApp {
             favorites_menu: self.fav_menu.as_ref().map(|m| m.from),
             fav_drop: fav_over,
             landing: self.carry.over_chrome(),
-            extensions_open: self.corner.is_some(),
+            extensions,
             privacy: shield,
             drag: held_drag,
             favorites: &favorites,
             site_icons: &self.site_icons,
             notice: self.notice.map(|(n, _)| n),
             reader: reader_mark,
+            translate: translate_mark,
+            translate_open: self.translation.card.is_some(),
             adder: adder_shown,
             overview: self.overview,
             downloads: (!self.library.downloads.is_empty()).then(|| {
                 let got = self.library.downloads.items.iter().filter(|d| d.is_active()).map(|d| d.received).sum();
                 (self.library.downloads.any_active(), self.library.downloads.overall(), got)
             }),
+            app: app_title.as_deref(),
             tint,
             buttons: &self.buttons,
             glass: self.appearance.glass,
@@ -5095,6 +5327,9 @@ impl SonariApp {
         self.scene
             .draw_chrome(&mut canvas, &self.layout, &view, &chrome_palette, chrome_dark);
         self.surfaces = surfaces;
+        if let Some(card) = self.translation.card.as_mut() {
+            card.go_with(self.scene.translate_chip);
+        }
         anew
     }
 
@@ -5134,12 +5369,15 @@ impl SonariApp {
         self.sync_live(window);
         self.dress_layers();
         if self.closing || window.is_minimized() {
+            self.ahead = None;
             window.set_animating(false);
             return;
         }
         self.renew_layers(window);
         self.fit_prefs(window);
         self.sync_reader();
+        self.sync_translation();
+        self.follow_popup();
         self.keep_field();
         self.show_suggestions();
         self.show_picks(window);
@@ -5215,6 +5453,10 @@ impl SonariApp {
                     window.request_close();
                 }
             }
+        }
+        // The page has its place, and the last frame is out.
+        if self.hold.is_none() {
+            self.ahead = None;
         }
         window.set_animating(self.needs_animation());
         if window.renewals() != self.renewals {
@@ -5293,10 +5535,11 @@ fn open_window(
     opening: together::Opening,
     taken: &[ScreenRect],
 ) -> Result<(MakoAppWindow, SonariApp), PortError> {
-    let together::Opening { private, urls, tabs, popup, place, launched, again, settings, profile, maximized: _ } = opening;
+    let site = web_apps::of_opening(shared, &opening);
+    let together::Opening { private, urls, tabs, popup, place, launched, again, settings, profile, maximized: _, app: _ } = opening;
     let alone = shared.is_empty();
     // The first window of a new profile, opened for nothing in particular.
-    let greets = alone && !private && urls.is_empty() && tabs.is_empty() && popup.is_none() && settings.is_none();
+    let greets = alone && !private && urls.is_empty() && tabs.is_empty() && popup.is_none() && settings.is_none() && site.is_none();
     let prefs_path = default_sonari_prefs_path();
     let mako_here = dock_config_path().exists();
     let prefs_seen = file_stamp(&prefs_path);
@@ -5345,9 +5588,11 @@ fn open_window(
         .iter()
         .map(|monitor| monitor.metrics.work_area)
         .collect();
-    let place = place.or_else(|| Some(opening_rect(Some(again.as_ref()?.window.rect?), &work_areas, pointer_monitor_metrics())));
+    let place = place.or_else(|| Some(opening_rect(Some(again.as_ref()?.window.rect?), &work_areas, pointer_monitor_metrics(), MIN_SIZE)));
+    let least = if settings.is_some() { PREFS_MIN } else if site.is_some() { APP_MIN } else { MIN_SIZE };
+    let place = place.or_else(|| Some(opening_rect(Some(site.as_ref()?.0.place?), &work_areas, pointer_monitor_metrics(), APP_MIN)));
     let rect = place.unwrap_or_else(|| {
-        let rect = opening_rect(prefs.window_rect, &work_areas, pointer_monitor_metrics());
+        let rect = opening_rect(prefs.window_rect.filter(|_| site.is_none()), &work_areas, pointer_monitor_metrics(), MIN_SIZE);
         match together::monitor_at((rect.x + rect.width / 2, rect.y + rect.height / 2)) {
             Some((area, scale)) => together::beside(rect, taken, area, scale),
             None => rect,
@@ -5355,7 +5600,8 @@ fn open_window(
     });
 
     let own = settings.is_some();
-    let mut window = MakoAppWindow::create(&window_config(rect, dark, true, window_title(lang, private), own))?;
+    let title = site.as_ref().map_or(window_title(lang, private), |(app, _)| &app.name);
+    let mut window = MakoAppWindow::create(&window_config(rect, dark, true, title, own, least))?;
     let (width, height, scale) = window.client_size_and_dpi();
     let fonts = Win32FontSource.load_ui_fonts();
     let host = window.content_visual();
@@ -5369,11 +5615,12 @@ fn open_window(
         lang.code(),
         claims,
         private,
-        profile_work::engine_name(&profile),
+        engine_profile(site.as_ref().map(|(app, _)| app), &profile),
+        ((!private).then_some(profile.as_str()), site.as_ref().map(|(app, _)| app)),
         &autofill::engine_settings(&prefs.settings, forms_layer.is_some() || own, appearance.interface),
     );
     // A tab that leaves its window for a new one goes alone.
-    let pinned = if private || own || !tabs.is_empty() { Vec::new() } else { prefs.pins(&profile).to_vec() };
+    let pinned = if private || own || site.is_some() || !tabs.is_empty() { Vec::new() } else { prefs.pins(&profile).to_vec() };
     // The last session is told by the windows that were left ([`left`]), not by the settings.
     prefs.session.clear();
     prefs.session_stacks.clear();
@@ -5407,6 +5654,7 @@ fn open_window(
         privacy,
         welcome: welcome_ui::Welcome::default(),
         reader: reader_ui::Reader::default(),
+        translation: translate_ui::Translation::default(),
         adder: adder::Adder::default(),
         library,
         library_dirty: false,
@@ -5453,7 +5701,7 @@ fn open_window(
             full_screen: false,
             downloads: false,
             slide: None,
-            extensions: false,
+            extensions: 0,
             home: false,
             favorites_button: false,
             privacy_button: false,
@@ -5478,6 +5726,7 @@ fn open_window(
         progress: Progress::default(),
         full_screen: None,
         last_tick: None,
+        glide: glide::Glide::default(),
         icons: HashMap::new(),
         site_icons: HashMap::new(),
         icons_seen: 0,
@@ -5494,6 +5743,7 @@ fn open_window(
         picking: None,
         writing: None,
         prefs_window: settings.as_ref().map(prefs_window::PrefsWindow::new),
+        web_app: site.as_ref().map(|(app, asked)| web_apps::Here::new(&window, app.clone(), asked, popup.is_some())),
         prefs_scroll: 0.0,
         prefs_side_scroll: 0.0,
         prefs_nav: prefs_work::PrefsNav::default(),
@@ -5509,8 +5759,7 @@ fn open_window(
         lines: Vec::new(),
         selected: None,
         // Made first, so it lies under the layer of the sheets and popovers.
-        corner: None,
-        corner_geom: None,
+        ext_buttons: Default::default(),
         ext_icons: HashMap::new(),
         extensions_changed: false,
         site_panel: None,
@@ -5522,8 +5771,10 @@ fn open_window(
         find_layer: layer_of(&mut window, shared, Rank::Find, own),
         card_layer: layer_of(&mut window, shared, Rank::Card, own),
         ghost_layer: layer_of(&mut window, shared, Rank::Ghost, own),
+        popup_layer: layer_of(&mut window, shared, Rank::Popup, own),
         find_pixels: Vec::new(),
         find_focused: false,
+        responsive: responsive::Responsive::default(),
         top_layer: GlassLayer::new(&mut window, shared, Rank::Top),
         picks: profile_picks::Picks::default(),
         forms: autofill::Forms::new(forms_layer),
@@ -5593,12 +5844,14 @@ fn open_window(
         transitions: transitions::Transitions::default(),
         animate_next: false,
         hold: None,
+        ahead: None,
         errors: HashMap::new(),
         copies_shown: HashMap::new(),
         articles_due: true,
         page_menu: None,
         asked_media: media_menu::Asked::default(),
         select_menu: None,
+        inspector: inspector::app::Asked::default(),
         page_pointer: (0.0, 0.0),
         sheets: VecDeque::new(),
         sheet_geom: None,
@@ -5662,6 +5915,7 @@ fn open_window(
         clock: Instant::now(),
     };
 
+    app.settle_app(&window);
     app.follow_profile();
     app.about.waiting = app.web.waiting(&app.engine_settings());
     app.guard_pages();
@@ -5690,12 +5944,16 @@ fn open_window(
         .collect();
     wanted.extend(left::as_wanted(again.window.tabs, again.window.stacks, &again.window.seen));
     // With a group coming back in front of them, none of its own tabs loads.
-    let grouped = app.prefs.session_group.is_some_and(|id| app.hold_group(id));
+    let grouped = site.is_none() && app.prefs.session_group.is_some_and(|id| app.hold_group(id));
     if !tabs.is_empty() {
         app.take_in_tabs(&mut window, tabs, usize::MAX, true);
     } else if let Some((popup, from)) = popup.map(|popup| *popup) {
         app.passing = popup.size.is_some();
         app.take_popup(popup, from, true);
+    } else if let Some((site, asked)) = &site {
+        // Its first page, or the one it was asked for, or left at.
+        let url = asked.url.as_ref().filter(|url| site.holds(url)).unwrap_or(&site.url);
+        app.open_tab(&mut window, url, true);
     } else if wanted.is_empty() && front.is_some() && !app.tabs.is_empty() {
         // It had pinned tabs alone.
         app.tabs.select(front.unwrap_or(0).min(app.tabs.len() - 1));
@@ -5727,12 +5985,22 @@ fn open_window(
     app.web.extensions(web::ExtensionOp::List);
     app.about.listing = true;
     if greets && !app.private && !app.settings().welcomed {
-        app.open_welcome(&mut window, false);
+        app.open_welcome(&mut window, welcome_ui::Greet::New);
     }
     Ok((window, app))
 }
 
+/// The engine's profile of the pages of `app`, which may have a login of its own, or of `profile`.
+fn engine_profile(app: Option<&shell_core::sonari::web_apps::WebApp>, profile: &str) -> Option<String> {
+    app.and_then(|app| app.engine_name()).or_else(|| profile_work::engine_name(profile))
+}
+
 impl SonariApp {
+    /// The engine's profile of this window's pages.
+    fn engine_profile(&self) -> Option<String> {
+        engine_profile(self.web_app.as_ref().map(|here| &here.app), &self.profile)
+    }
+
     /// Whether the window that ended its turn is done, or only lost its surface.
     fn closes_for_good(&self, window: &MakoAppWindow) -> bool {
         self.closing || !window.has_glass_backdrop() || self.present_failures < PRESENT_ATTEMPTS
@@ -5747,15 +6015,22 @@ impl SonariApp {
             self.library_dirty = true;
         }
         if self.is_settings() {
+            // The keys that call the apps work again, also when some were being chosen.
+            self.stop_calls();
             self.persist(window);
             self.shared.settings_place.replace(self.prefs_nav.place.clone());
             self.web.close_all();
             return;
         }
         self.end_naming(true);
-        self.tell_last(window.hwnd());
-        self.persist(window);
-        self.leave_behind(window);
+        if self.is_app() {
+            self.persist(window);
+        } else {
+            self.tell_last(window.hwnd());
+            self.persist(window);
+            self.leave_behind(window);
+        }
+        self.take_off();
         if !self.shared.has_others(window.hwnd(), &self.kin()) {
             self.web.files_rest();
         }
@@ -5771,6 +6046,7 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     app.picks = profile_picks::Picks::default();
     app.card_layer = None;
     app.ghost_layer = None;
+    app.popup_layer = None;
     app.find_layer = None;
     app.forms.layer = None;
     app.identity.layer = None;
@@ -5781,8 +6057,11 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     // None of them in full screen.
     app.full_screen = None;
     let rect = window.placed_rect().unwrap_or_else(|| window.window_rect());
+    app.take_off();
     drop(window);
-    let mut window = MakoAppWindow::create(&window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings()))?;
+    let least = if app.is_settings() { PREFS_MIN } else if app.is_app() { APP_MIN } else { MIN_SIZE };
+    let mut window = MakoAppWindow::create(&window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings(), least))?;
+    app.put_on(&window);
     if !app.is_settings() {
         app._alive = wake_each_minute(window.wake_handle());
     }
@@ -5808,7 +6087,8 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
         app.lang.code(),
         claims,
         app.private,
-        profile_work::engine_name(&app.profile),
+        app.engine_profile(),
+        ((!app.private).then_some(app.profile.as_str()), app.web_app.as_ref().map(|here| &here.app)),
         &app.prefs.settings,
     );
     app.guard_pages();
@@ -6034,6 +6314,12 @@ mod tests {
             (VK_O, CTRL_SHIFT, Command::ShowFavorites),
             (VK_OEM_2, CTRL, Command::ToggleStatusBar),
             (VK_OEM_5, CTRL_SHIFT, Command::Overview),
+            (VK_I, CTRL_SHIFT, Command::WebInspector),
+            (VK_F12, NONE, Command::WebInspector),
+            (VK_J, CTRL_SHIFT, Command::Console),
+            (VK_C, CTRL_SHIFT, Command::PickElement),
+            (VK_M, CTRL_SHIFT, Command::Responsive),
+            (VK_J, CTRL, Command::ShowDownloads),
             (VK_Y, CTRL, Command::ShowHistory),
         ] {
             assert_eq!(command_for(key, mods), Some(command), "{key:#x} {mods:?}");
@@ -6054,12 +6340,26 @@ mod tests {
             // The engine zooms and prints a page itself.
             (vk::OEM_PLUS, CTRL),
             (VK_P, CTRL),
+            // Sites underline with it.
+            (VK_U, CTRL),
         ] {
             assert!(!claims(key, mods), "{key:#x} {mods:?}");
         }
         assert!(claims(VK_T, CTRL) && claims(VK_D, CTRL));
         // Find on Page is Sonari's own bar, not the engine's.
         assert!(claims(VK_F, CTRL) && claims(VK_G, CTRL) && claims(VK_G, CTRL_SHIFT));
+    }
+
+    #[test]
+    fn the_web_inspector_has_its_own_keys_but_for_tabs_and_windows() {
+        for (key, mods) in [(VK_T, CTRL), (VK_W, CTRL), (VK_N, CTRL), (0x31, CTRL), (vk::PAGE_DOWN, CTRL), (VK_I, CTRL_SHIFT), (VK_F12, NONE)] {
+            assert!(inspector_claims(key, mods), "{key:#x} {mods:?}");
+        }
+        // Find, clear, reload, save, zoom, its settings, the next of its tabs, the element picked, and
+        // F6, which steps over a line of a script.
+        for (key, mods) in [(VK_F, CTRL), (VK_L, CTRL), (VK_R, CTRL), (VK_S, CTRL), (vk::OEM_PLUS, CTRL), (VK_OEM_COMMA, CTRL), (vk::TAB, CTRL), (VK_C, CTRL_SHIFT), (VK_F6, NONE)] {
+            assert!(!inspector_claims(key, mods), "{key:#x} {mods:?}");
+        }
     }
 
     #[test]
@@ -6109,9 +6409,9 @@ mod tests {
             ..MonitorMetrics::default()
         };
         let areas = [monitor.work_area];
-        let kept = opening_rect(Some((100, 80, 1000, 700)), &areas, monitor);
+        let kept = opening_rect(Some((100, 80, 1000, 700)), &areas, monitor, MIN_SIZE);
         assert_eq!(kept, ScreenRect::new(100, 80, 1000, 700));
-        let lost = opening_rect(Some((5000, 80, 1000, 700)), &areas, monitor);
+        let lost = opening_rect(Some((5000, 80, 1000, 700)), &areas, monitor, MIN_SIZE);
         assert_eq!(lost.x + lost.width / 2, 960, "off every display: centred");
     }
 }

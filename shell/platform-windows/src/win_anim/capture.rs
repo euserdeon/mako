@@ -1200,9 +1200,24 @@ fn read_level(
     Some((pixels, w, h))
 }
 
+/// A version of `picture` at most `side` points across, for the tests to look at.
+#[cfg(test)]
+pub(super) fn small_version(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    picture: &GpuTexture,
+    side: u32,
+) -> Option<(Vec<[u8; 4]>, u32, u32)> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Read-only D3D11 texture descriptor query.
+    unsafe { picture._texture.GetDesc(&mut desc) };
+    let level = (0..desc.MipLevels).find(|level| (desc.Width.max(desc.Height) >> level) <= side)?;
+    read_level(device, context, picture, &desc, level)
+}
+
 /// The share of points that differ from the one to their right or below, leaving out the rim,
 /// where a window has its border and round corners with nothing drawn in it too.
-fn detail_of(pixels: &[[u8; 4]], width: usize) -> f32 {
+pub(super) fn detail_of(pixels: &[[u8; 4]], width: usize) -> f32 {
     let height = pixels.len().checked_div(width).unwrap_or(0);
     if width < 4 || height < 4 {
         return 0.0;

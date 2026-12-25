@@ -103,6 +103,13 @@ fn drawing(pane: Pane) -> Drawing {
         }
         Pane::Profiles => person(&mut d),
         Pane::Extensions => puzzle(&mut d),
+        Pane::Apps => {
+            // Four icons, one of them the last to come.
+            for (x, y) in [(7.0, 7.0), (17.4, 7.0), (7.0, 17.4)] {
+                d.frame(Frame { x, y, w: 7.6, h: 7.6, r: 2.2 }, HALF);
+            }
+            d.path(&[(21.2, 17.8), (21.2, 24.6)], HALF).path(&[(17.8, 21.2), (24.6, 21.2)], HALF);
+        }
         Pane::Advanced => {
             for (middle, radius) in [((11.6, 12.6), 6.0), ((22.6, 20.4), 4.6)] {
                 d.lay(Shape::Cog(middle, radius, radius * 0.135, 8.0), HALF).ring(middle, radius * 0.36, 0.66);

@@ -21,6 +21,7 @@ use super::layout::{Hit, Layout};
 use super::marks;
 use super::reader_ui::Mark;
 use super::scene::{Scene, View, field_style, placeholder};
+use super::translate_ui;
 use super::tab_bar::{Ask, Look, PLATE, Row, Widths, bezier, front_capsule, name, pill, square};
 
 /// Sizes in DIPs. From a tab's share of the bar to the capsule in it.
@@ -378,7 +379,7 @@ impl Scene {
             // No caret while words are selected.
             style.caret = 0;
         }
-        (self.site_chip, self.star_chip, self.sound_chip) = (None, None, None);
+        (self.site_chip, self.star_chip, self.sound_chip, self.translate_chip) = (None, None, None, None);
         self.permit_chips.clear();
         let mut room = layout.address_text;
         room.x += dx;
@@ -395,7 +396,12 @@ impl Scene {
         }
         if view.notice.is_none() && tab.url.starts_with("http") {
             let end = room.right() + 2.0 * s;
-            room.width = (self.draw_permits(canvas, view, end, cy, look.ink | 0xFF00_0000, s) - 2.0 * s - room.x).max(0.0);
+            let ink = look.ink | 0xFF00_0000;
+            let mut from = self.draw_permits(canvas, view, end, cy, ink, s);
+            if view.translate != translate_ui::Mark::None && !view.add_extension {
+                from = self.draw_translate(canvas, view, (from, cy), (ink, with_alpha(ink, if look.focused { 0.87 } else { 0.5 }), palette.blue), 1.0, s);
+            }
+            room.width = (from - 2.0 * s - room.x).max(0.0);
         }
         (room.x, room.width) = (room.x + FIELD_PAD, (room.width - FIELD_PAD).max(0.0));
         let (icon, words, color) = match (view.notice, own_page(&tab.url)) {

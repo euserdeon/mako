@@ -7,6 +7,7 @@ use shell_core::sonari::SETTINGS_URL;
 use shell_core::sonari::profiles;
 use shell_core::sonari::settings::site_key;
 use shell_core::sonari::site_list::{Topic, typed_site};
+use shell_core::sonari::web_apps;
 
 use super::prefs::{Pane, PrefHit};
 use super::prefs_list::{Order, Show};
@@ -57,6 +58,10 @@ pub(super) enum Place {
     /// One profile, by its id, and the extensions it has.
     Profile(String),
     ProfileExtensions(String),
+    /// One of the sites that are apps, by its id.
+    App(String),
+    /// Pages in other languages, and the languages on this computer.
+    Translation,
 }
 
 impl Default for Place {
@@ -73,6 +78,7 @@ const OFFERS: &str = "browsers";
 const ENGINES: &str = "engines";
 const QUICK: &str = "websites";
 const DATA: &str = "data";
+const TRANSLATION: &str = "translation";
 const PASSWORDS: &str = "list";
 /// The profile that was always there, whose id is no word.
 const FIRST_PROFILE: &str = "first";
@@ -98,6 +104,8 @@ impl Place {
             Self::Data => Pane::Privacy,
             Self::Offers | Self::Extension(_) => Pane::Extensions,
             Self::Profile(_) | Self::ProfileExtensions(_) => Pane::Profiles,
+            Self::App(_) => Pane::Apps,
+            Self::Translation => Pane::Appearance,
         }
     }
 
@@ -105,7 +113,7 @@ impl Place {
     pub(super) fn up(&self) -> Option<Self> {
         match self {
             Self::Site(_) => Some(Self::Sites),
-            Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers => Some(Self::of(self.pane())),
+            Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers | Self::Translation => Some(Self::of(self.pane())),
             _ => None,
         }
     }
@@ -127,8 +135,9 @@ impl Place {
             Self::Engines => format!("{SETTINGS_URL}/{pane}/{ENGINES}"),
             Self::Quick => format!("{SETTINGS_URL}/{pane}/{QUICK}"),
             Self::Data => format!("{SETTINGS_URL}/{pane}/{DATA}"),
+            Self::Translation => format!("{SETTINGS_URL}/{pane}/{TRANSLATION}"),
             Self::Offers => format!("{SETTINGS_URL}/{pane}/{OFFERS}"),
-            Self::Extension(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
+            Self::Extension(id) | Self::App(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
             Self::Profile(id) if id == profiles::FIRST => format!("{SETTINGS_URL}/{pane}/{FIRST_PROFILE}"),
             Self::Profile(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
             Self::ProfileExtensions(id) => format!("{}/{OWN_EXTENSIONS}", Self::Profile(id.clone()).address()),
@@ -153,10 +162,12 @@ impl Place {
             (Pane::Search, ENGINES) => Some(Self::Engines),
             (Pane::Search, QUICK) => Some(Self::Quick),
             (Pane::Privacy, DATA) => Some(Self::Data),
+            (Pane::Appearance, TRANSLATION) => Some(Self::Translation),
             (Pane::Profiles, id) if id == FIRST_PROFILE || profiles::is_id(id) => {
                 let id = if id == FIRST_PROFILE { profiles::FIRST } else { id }.to_string();
                 Some(if after.trim_matches('/') == OWN_EXTENSIONS { Self::ProfileExtensions(id) } else { Self::Profile(id) })
             }
+            (Pane::Apps, id) if web_apps::is_id(id) => Some(Self::App(id.to_string())),
             (Pane::Extensions, OFFERS) => Some(Self::Offers),
             (Pane::Extensions, id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_lowercase()) => Some(Self::Extension(id.to_string())),
             _ => None,
@@ -245,12 +256,13 @@ mod tests {
 
     fn every_place() -> Vec<Place> {
         let mut places: Vec<Place> = Pane::ALL.into_iter().map(Place::of).collect();
-        places.extend([Place::Sites, Place::Engines, Place::Quick, Place::Data]);
+        places.extend([Place::Sites, Place::Engines, Place::Quick, Place::Data, Place::App("a1".into()), Place::App("a12".into())]);
         places.extend([profiles::FIRST, "p1", "p23"].into_iter().flat_map(|id| [Place::Profile(id.into()), Place::ProfileExtensions(id.into())]));
         places.extend(Topic::ALL.map(Place::Topic));
         places.extend(["example.com", "localhost:8080", "news.example.com"].map(|site| Place::Site(site.into())));
         places.extend(Kept::ALL.map(Place::Kept));
         places.push(Place::Offers);
+        places.push(Place::Translation);
         places.push(Place::Extension("abcdefghijklmnopabcdefghijklmnop".into()));
         places
     }

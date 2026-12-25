@@ -65,6 +65,14 @@ pub(crate) fn keep_on_top(hwnd: HWND) -> bool {
     true
 }
 
+/// Puts `hwnd`, an always-on-top window of this thread, over every other.
+pub(crate) fn raise(hwnd: HWND) {
+    // SAFETY: Restacks one of this process's own windows; nothing else about it changes.
+    let _ = unsafe {
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    };
+}
+
 /// Whether one of `others` is above `hwnd`, or an app is.
 pub(crate) fn is_covered(hwnd: HWND, others: &[HWND]) -> bool {
     !is_topmost(hwnd)

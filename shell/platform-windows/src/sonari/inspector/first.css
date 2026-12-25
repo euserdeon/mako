@@ -1,0 +1,100 @@
+/* What a Mac gives a page and this engine does not, as defaults: any rule of WebKit's wins over it.
+   Written for Mako. */
+@font-face { font-family: "Mako iPanema"; font-weight: 400; src: url(Letters/Regular.ttf); }
+@font-face { font-family: "Mako iPanema"; font-weight: 600; src: url(Letters/SemiBold.ttf); }
+@font-face { font-family: "Mako iPanema"; font-weight: 700; src: url(Letters/Bold.ttf); }
+@font-face { font-family: "Mako iPanema"; font-weight: 400; font-style: italic; src: url(Letters/Italic.ttf); }
+
+:root {
+    accent-color: var(--mako-accent, AccentColor);
+    --mako-control: white;
+    --mako-field: white;
+    --mako-choices: url(Images/Choices-light.svg);
+    --mako-control-edge: hsla(0, 0%, 0%, 0.16);
+    --mako-control-ink: hsla(0, 0%, 0%, 0.85);
+    --mako-thumb: hsla(0, 0%, 0%, 0.35);
+    --mako-thumb-held: hsla(0, 0%, 0%, 0.55);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --mako-control: hsla(0, 0%, 100%, 0.14);
+        --mako-field: hsla(0, 0%, 100%, 0.07);
+        --mako-choices: url(Images/Choices-dark.svg);
+        --mako-control-edge: hsla(0, 0%, 100%, 0.12);
+        --mako-control-ink: hsla(0, 0%, 100%, 0.85);
+        --mako-thumb: hsla(0, 0%, 100%, 0.3);
+        --mako-thumb-held: hsla(0, 0%, 100%, 0.5);
+    }
+}
+
+:where(input, textarea, select, button) {
+    font: 11px "Mako iPanema", "Mako Sans", system-ui;
+    color: var(--mako-control-ink);
+}
+
+:where(input, textarea) {
+    border: 1px solid var(--mako-control-edge);
+    border-radius: 3px;
+    background: var(--mako-field);
+}
+
+:where(textarea) { font-family: "DejaVu Sans Mono", Consolas, monospace; }
+
+:where(select) {
+    appearance: none;
+    height: 20px;
+    margin: 0;
+    padding: 0 20px 0 8px;
+    border: 0.5px solid var(--mako-control-edge);
+    border-radius: 5px;
+    background: var(--mako-choices) right 6px center / 7px 11px no-repeat var(--mako-control);
+}
+
+:where(button) {
+    height: 20px;
+    padding: 0 9px;
+    border: 0.5px solid var(--mako-control-edge);
+    border-radius: 5px;
+    background: var(--mako-control);
+}
+
+:where(button, select):active { opacity: 0.75; }
+:where(select, button):disabled { opacity: 0.45; }
+
+:where(input[type="checkbox"], input[type="radio"]) {
+    appearance: none;
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    border: none;
+    /* It stands two pixels under the line of the words, and keeps three of room around. */
+    margin: 3px;
+    vertical-align: -5px;
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 1px var(--mako-control-edge), inset 0 0.5px 1px hsla(0, 0%, 0%, 0.12);
+    background: var(--mako-control) center / 100% no-repeat;
+}
+
+:where(input[type="radio"]) { border-radius: 50%; }
+
+:where(input[type="checkbox"]):checked,
+:where(input[type="checkbox"]):indeterminate,
+:where(input[type="radio"]):checked {
+    background-color: var(--mako-accent, AccentColor);
+    box-shadow: none;
+}
+
+:where(input[type="checkbox"]):checked { background-image: url(Images/Ticked.svg); }
+:where(input[type="checkbox"]):indeterminate { background-image: url(Images/Mixed.svg); }
+:where(input[type="radio"]):checked { background-image: url(Images/Chosen.svg); }
+:where(input[type="checkbox"], input[type="radio"]):active { filter: brightness(0.88); }
+:where(input[type="checkbox"], input[type="radio"]):disabled { opacity: 0.45; }
+
+/* The Mac's bars: no arrows and no track, only what is held. */
+::-webkit-scrollbar { width: 12px; height: 12px; background: transparent; }
+::-webkit-scrollbar-button { display: none; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { min-width: 26px; min-height: 26px; border: 3px solid transparent; border-radius: 6px; background: var(--mako-thumb) padding-box; }
+::-webkit-scrollbar-thumb:is(:hover, :active) { background-color: var(--mako-thumb-held); }
+

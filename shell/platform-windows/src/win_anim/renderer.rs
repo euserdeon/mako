@@ -1176,6 +1176,9 @@ pub(crate) struct OverlayRenderer {
     still_until: Option<Instant>,
     /// The window last seen back on screen with nothing drawn in it (`wait_until_drawn`).
     undrawn: Option<isize>,
+    /// The close drawn ahead for a window that may be about to go by itself (`arm_close`). While
+    /// there is one the overlay is on screen with no opacity, and no animation is on.
+    armed: Option<ActiveAnimation>,
 }
 
 /// The screen copy held for an app opening from the Dock (`take_launch_cover`).
@@ -1212,6 +1215,7 @@ impl OverlayRenderer {
             surface_bounds: ScreenRect::default(),
             visible: false,
             last_present_static: false,
+            armed: None,
             hidden_at: None,
             idle_since: None,
             anims: std::array::from_fn(|_| None),
@@ -1513,7 +1517,140 @@ impl OverlayRenderer {
         }
     }
 
+    /// Draws the first frame of `anim`, the close of a window that may be about to go by itself
+    /// (Ctrl+W on a browser's last tab), and leaves it on the overlay with no opacity. The window
+    /// may well stay, with one tab less: nothing of this shows and nothing waits for it. If it
+    /// goes, `reveal_close` has its picture in its place with a single call, where copying,
+    /// drawing and presenting one only then leaves the screen without it for some frames.
+    pub(crate) fn arm_close(&mut self, anim: ActiveAnimation) -> bool {
+        if self.has_active() || anim.hold.is_none() {
+            return false;
+        }
+        let bounds = anim.monitor_bounds;
+        let up = self.armed.take().is_some() && self.visible && self.surface_bounds == bounds;
+        if !up {
+            self.hide_overlay();
+        }
+        let rtv = if self.ensure_surface(bounds) { self.surface_rtv.clone() } else { None };
+        let Some(rtv) = rtv else {
+            self.recover_from_surface_error();
+            self.set_opacity(u8::MAX);
+            return false;
+        };
+        // Not copied for the Dock's glass, which sees what shows.
+        self.anims[0] = Some(anim);
+        self.draw_anims(&rtv, &[0.0; MAX_CONCURRENT_ANIMS], Instant::now(), false);
+        let anim = self.anims[0].take();
+        drop(rtv);
+        self.last_present_static = false;
+        if self.surface.as_ref().is_none_or(|surface| surface.present_gpu().is_err()) {
+            self.recover_from_surface_error();
+            self.set_opacity(u8::MAX);
+            return false;
+        }
+        self.idle_since = None;
+        if !up {
+            self.set_opacity(0);
+            self.show_overlay_in_z_order(bounds);
+            crate::title_strip::set_animation_over(None);
+        }
+        self.armed = anim;
+        true
+    }
+
+    /// The window whose close is drawn ahead.
+    pub(crate) fn armed(&self) -> Option<isize> {
+        self.armed.as_ref().map(|anim| anim.hwnd)
+    }
+
+    /// Until when the close drawn ahead is kept.
+    pub(crate) fn armed_deadline(&self) -> Option<Instant> {
+        self.armed.as_ref()?.hold.map(|hold| hold.deadline)
+    }
+
+    /// Keeps the close drawn ahead for `hwnd` until `deadline`. `false`: there is none.
+    pub(crate) fn keep_armed(&mut self, hwnd: isize, deadline: Instant) -> bool {
+        match self.armed.as_mut().filter(|anim| anim.hwnd == hwnd).and_then(|anim| anim.hold.as_mut()) {
+            Some(hold) => {
+                hold.deadline = deadline;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Looks at the window whose close is drawn ahead: `true` once it is gone from the screen. One
+    /// that stayed, moved, was minimized or asks something is let go of.
+    pub(crate) fn armed_window_went(&mut self, now: Instant) -> bool {
+        let Some((raw, hold)) = self.armed.as_ref().and_then(|anim| Some((anim.hwnd, anim.hold?))) else {
+            return false;
+        };
+        let hwnd = HWND(raw as *mut c_void);
+        // SAFETY: Read-only state queries on a window that may be gone.
+        let (alive, shown, iconic, enabled) = unsafe {
+            (
+                IsWindow(Some(hwnd)).as_bool(),
+                IsWindowVisible(hwnd).as_bool(),
+                IsIconic(hwnd).as_bool(),
+                IsWindowEnabled(hwnd).as_bool(),
+            )
+        };
+        let gone = !alive || !shown;
+        // Only cloaked: it is on another virtual desktop, or its close is told of otherwise.
+        if !gone && is_window_cloaked(hwnd) {
+            self.disarm();
+            return false;
+        }
+        let bounds = if gone { None } else { extended_frame_bounds(hwnd) };
+        match hold_outcome(&hold, now, iconic, gone, hold.enabled && !gone && !enabled, bounds) {
+            HoldOutcome::Closed => true,
+            HoldOutcome::Wait => false,
+            HoldOutcome::Minimized | HoldOutcome::Drop => {
+                self.disarm();
+                false
+            }
+        }
+    }
+
+    /// Lets go of the close drawn ahead.
+    pub(crate) fn disarm(&mut self) {
+        if self.armed.is_some() {
+            self.hide_overlay();
+        }
+    }
+
+    /// Shows the close drawn ahead, from its first frame. With `hold` it stays on that frame until
+    /// the window goes; without, it went already, and unless it is back within `provisional` its
+    /// close runs from here.
+    pub(crate) fn reveal_close(&mut self, hold: Option<Hold>, provisional: Duration) -> bool {
+        let Some(mut anim) = self.armed.take() else {
+            return false;
+        };
+        // The marbles may have come over it meanwhile, and stay a moment longer than the window.
+        // With no opacity yet, it is never seen over the Dock.
+        crate::z_order::raise(self.overlay_hwnd);
+        crate::z_order::put_behind(self.overlay_hwnd, &self.docks_on(anim.monitor_bounds));
+        self.set_opacity(u8::MAX);
+        crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
+        let now = Instant::now();
+        anim.started = true;
+        anim.started_at = now;
+        anim.provisional_close_until = hold.is_none().then(|| now + provisional);
+        anim.hold = hold;
+        gaps::start();
+        gaps::presented();
+        self.push_animation(anim);
+        true
+    }
+
+    /// How much of the overlay shows, with all that is on it.
+    fn set_opacity(&self, alpha: u8) {
+        // SAFETY: Our own layered window.
+        let _ = unsafe { SetLayeredWindowAttributes(self.overlay_hwnd, COLORREF(0), alpha, LWA_ALPHA) };
+    }
+
     pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
+        self.disarm();
         self.last_present_static = false;
         self.undrawn.take_if(|hwnd| *hwnd == anim.hwnd);
         for slot in &mut self.anims {
@@ -2204,17 +2341,21 @@ impl OverlayRenderer {
         true
     }
 
+    /// The Docks on the displays that `bounds` is on.
+    fn docks_on(&self, bounds: ScreenRect) -> Vec<HWND> {
+        self.docks
+            .iter()
+            .filter(|dock| !intersection(dock.display, bounds).is_empty())
+            .map(|dock| HWND(dock.hwnd as *mut c_void))
+            .collect()
+    }
+
     /// Shows the overlay always on top, over the app windows and right behind the Docks that show
     /// on its displays. It takes its place before it shows: a frame composed with it over the Dock
     /// would have the Dock gone from the screen.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
         crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
-        let docks: Vec<HWND> = self
-            .docks
-            .iter()
-            .filter(|dock| !intersection(dock.display, bounds).is_empty())
-            .map(|dock| HWND(dock.hwnd as *mut c_void))
-            .collect();
+        let docks = self.docks_on(bounds);
         if !self.visible {
             // SAFETY: Restacks our own window, hidden still, without activating it.
             let _ = unsafe {
@@ -2268,6 +2409,9 @@ impl OverlayRenderer {
             self.visible = false;
             self.hidden_at = Some(Instant::now());
         }
+        if self.armed.take().is_some() {
+            self.set_opacity(u8::MAX);
+        }
         if self.idle_since.is_none() {
             self.idle_since = Some(Instant::now());
         }
@@ -2301,7 +2445,7 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
-    if super::opening::take_overlay_message(msg, wparam) {
+    if super::opening::take_overlay_message(msg, wparam, lparam) {
         return LRESULT(0);
     }
     // SAFETY: Standard Win32 default window procedure.
@@ -2701,6 +2845,112 @@ mod tests {
         // Confirmed late (at t0) -> holds until BOTH 80 ms AND >= 3 frames (safe at 240 Hz!).
         assert!(!should_retire_genie_restore(t0 + Duration::from_millis(50), Some(t0), 6, deadline));
         assert!(should_retire_genie_restore(t0 + Duration::from_millis(82), Some(t0), 3, deadline));
+    }
+
+    /// How much of the overlay shows, of 255.
+    fn opacity(renderer: &OverlayRenderer) -> u8 {
+        let mut alpha = 1;
+        // SAFETY: Plain read of the test's own window.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(
+                renderer.overlay_hwnd,
+                None,
+                Some(&raw mut alpha),
+                None,
+            )
+        }
+        .expect("layered");
+        alpha
+    }
+
+    /// Ctrl+W may close a window or one of its tabs: nothing shows until the window goes, and then
+    /// its picture is there without a frame being drawn.
+    #[test]
+    fn a_close_drawn_ahead_is_unseen_until_its_window_goes() {
+        use crate::dwm_capture::create_immutable_bgra_srv;
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        use windows::core::Interface;
+
+        let Some(mut renderer) = OverlayRenderer::new() else {
+            return;
+        };
+        let wp = create_immutable_bgra_srv(renderer.dcomp().device(), 8, 8, &[0xFFFF_FFFF; 64]).unwrap();
+        // SAFETY: Valid SRV created above from a 2D texture.
+        let texture = unsafe { wp.srv.GetResource() }.unwrap().cast().unwrap();
+        let picture = GpuTexture { _texture: texture, srv: wp.srv, bytes: 256 };
+        // On no display.
+        let at = ScreenRect::new(-30_000, -30_000, 32, 24);
+        let close = |hwnd: isize, until: Instant| ActiveAnimation {
+            hwnd,
+            kind: AnimKind::ScaleClose,
+            started: false,
+            started_at: Instant::now(),
+            duration: AnimKind::ScaleClose.duration(),
+            monitor_bounds: at,
+            src_rect: at,
+            dst_rect: at,
+            primary_tex: picture.clone(),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_ended_at: None,
+            provisional_close_until: None,
+            glide: None,
+            needs_close_cleanup: true,
+            hold: Some(Hold { watch: HoldWatch::Close, bounds: at, deadline: until, enabled: false }),
+        };
+        let (now, soon) = (Instant::now(), Instant::now() + Duration::from_secs(60));
+
+        // One that stays: unseen, no frame asked for, and let go of in time.
+        // SAFETY: Plain read.
+        let stays = unsafe { GetDesktopWindow() }.0 as isize;
+        let mut staying = close(stays, soon);
+        staying.hold = staying.hold.map(|hold| Hold {
+            bounds: extended_frame_bounds(HWND(stays as *mut c_void)).unwrap_or_default(),
+            ..hold
+        });
+        assert!(renderer.arm_close(staying));
+        assert_eq!((renderer.armed(), renderer.has_active(), opacity(&renderer)), (Some(stays), false, 0));
+        assert_eq!(renderer.armed_deadline(), Some(soon));
+        assert!(!renderer.armed_window_went(now));
+        assert_eq!(renderer.armed(), Some(stays));
+        assert!(!renderer.armed_window_went(soon));
+        assert_eq!((renderer.armed(), renderer.visible, opacity(&renderer)), (None, false, 255));
+        assert!(!renderer.reveal_close(None, Duration::ZERO));
+
+        // One that goes (there is no such window): its close is on, and the overlay seen.
+        let gone = 0x5678;
+        assert!(renderer.arm_close(close(gone, soon)));
+        assert!(renderer.keep_armed(gone, soon) && !renderer.keep_armed(stays, soon));
+        assert!(renderer.armed_window_went(now));
+        assert!(renderer.reveal_close(None, Duration::from_millis(40)));
+        assert_eq!((renderer.armed(), renderer.visible, opacity(&renderer)), (None, true, 255));
+        assert!(renderer.has_active_kind_for(gone, AnimKind::ScaleClose));
+        assert!(!renderer.arm_close(close(gone, soon)), "over an animation");
+        renderer.cancel_all();
+
+        // A Mako app that asks as it closes: its picture stays over it until its window goes.
+        let asked = close(gone, soon);
+        let hold = asked.hold;
+        assert!(renderer.arm_close(asked));
+        assert!(renderer.reveal_close(hold, Duration::ZERO) && renderer.all_active_held());
+        let _ = renderer.render_frame(Instant::now());
+        assert!(renderer.has_active() && !renderer.all_active_held());
+        renderer.cancel_all();
+
+        // Another animation takes the overlay over, whole.
+        assert!(renderer.arm_close(close(gone, soon)));
+        renderer.push_animation(close(0x9ABC, soon));
+        assert_eq!((renderer.armed(), opacity(&renderer)), (None, 255));
+        renderer.cancel_all();
     }
 
     #[test]

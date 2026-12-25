@@ -501,6 +501,9 @@ struct Page {
     trackers: HashSet<String>,
     /// The addresses stopped before the lists were read.
     waiting: Vec<String>,
+    /// When the last entry of the log was written, and up to when they are told again.
+    last: f64,
+    known: f64,
 }
 
 /// One thing a page was kept from.
@@ -547,6 +550,12 @@ impl Heard {
         waiting.iter().filter_map(|url| self.what(url)).collect()
     }
 
+    /// The log is about to be told again from its start: what was heard counts once.
+    pub(super) fn again(&self) {
+        let mut page = self.0.borrow_mut();
+        page.known = page.last;
+    }
+
     /// What the engine's log entry `json` says was stopped, when it says so.
     pub(super) fn stopped(&self, json: &str) -> Option<Blocked> {
         // Most entries are about something else.
@@ -556,6 +565,13 @@ impl Heard {
         let entry: Value = serde_json::from_str(json).ok()?;
         let entry = entry.get("entry")?;
         entry.get("text")?.as_str().filter(|text| text.contains(STOPPED))?;
+        if let Some(written) = entry.get("timestamp").and_then(Value::as_f64) {
+            let mut page = self.0.borrow_mut();
+            if written <= page.known {
+                return None;
+            }
+            page.last = page.last.max(written);
+        }
         let url = entry.get("url")?.as_str()?;
         // A stand-in tells what it stood in for.
         self.what(url.strip_prefix(TOLD_AT).unwrap_or(url))
@@ -620,6 +636,18 @@ mod tests {
         let ad = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js";
         assert_eq!(heard.stopped(&entry(TEXT, ad)), Some(Blocked::Ad));
         assert_eq!(heard.stopped(&entry(TEXT, ad)), Some(Blocked::Ad), "each request counts");
+    }
+
+    #[test]
+    fn a_log_told_again_counts_once() {
+        know_all();
+        let heard = Heard::default();
+        let ad = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js";
+        let at = |time: f64| entry(TEXT, ad).replacen("\"entry\":{", &format!("\"entry\":{{\"timestamp\":{time},"), 1);
+        assert_eq!((heard.stopped(&at(1000.5)), heard.stopped(&at(1001.0))), (Some(Blocked::Ad), Some(Blocked::Ad)));
+        heard.again();
+        assert_eq!((heard.stopped(&at(1000.5)), heard.stopped(&at(1001.0))), (None, None), "the same two");
+        assert_eq!(heard.stopped(&at(1002.0)), Some(Blocked::Ad), "a new one");
     }
 
     #[test]

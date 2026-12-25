@@ -147,6 +147,14 @@ pub struct WindowInfo {
     pub is_topmost: bool,
 }
 
+impl WindowInfo {
+    /// What its app is called when nothing else says so.
+    pub fn app_name(&self) -> String {
+        crate::site_app::site_app_name(&self.app_id)
+            .unwrap_or_else(|| display_name_from_exe(&self.exe_path, &self.title))
+    }
+}
+
 /// Returns whether `wins` contains at least one non-topmost (regular) window.
 fn has_regular_window(wins: &[&WindowInfo]) -> bool {
     wins.iter().any(|w| !w.is_topmost)

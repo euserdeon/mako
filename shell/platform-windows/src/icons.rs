@@ -111,6 +111,7 @@ impl AsyncDockIconLoader {
                         job.window,
                         job.desired_size,
                     );
+                    let raw = crate::site_apps::with_count(&job.app_id, raw);
                     let mip = downscale_area_premul(raw, 84);
                     if done_tx.send((job.key, mip)).is_err() {
                         break;
@@ -337,6 +338,7 @@ impl Win32IconProvider {
         let key = app_id.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
             let raw = extract_best_icon_standalone(app_id, exec_path, window, desired_size);
+            let raw = crate::site_apps::with_count(app_id, raw);
             // Pre-filter large 256px icons down to an exact 84x84 Retina mip once at cache
             // time (matches max 1.75x magnification 1:1 while keeping RAM tiny and blit 6x faster).
             let mip = downscale_area_premul(raw, 84);
@@ -478,6 +480,12 @@ fn extract_best_icon_standalone(
     }
     if let Some(own) = own_icon(app_id, desired_size) {
         return own;
+    }
+    // A site's app has its own, and never that of the browser which runs it.
+    if shell_core::is_site_app(app_id) {
+        return crate::site_apps::icon_of(app_id)
+            .or_else(|| window.and_then(extract_icon_from_window))
+            .unwrap_or_else(|| generate_monogram_icon(app_id, desired_size.max(96)));
     }
     if let Some(bmp) = crate::app_icons::icon_of(exec_path, app_id, desired_size.max(128)) {
         return bmp;

@@ -83,8 +83,10 @@ LangString FINISH_OPEN ${LANG_ENGLISH} "Open ${NAME}"
 LangString FINISH_OPEN ${LANG_PORTUGUESEBR} "Abrir o ${NAME}"
 LangString FINISH_DESKTOP ${LANG_ENGLISH} "Put a shortcut on the desktop"
 LangString FINISH_DESKTOP ${LANG_PORTUGUESEBR} "Criar um atalho na área de trabalho"
-LangString NEEDS_WINDOWS ${LANG_ENGLISH} "${NAME} needs Windows 11, 64-bit."
-LangString NEEDS_WINDOWS ${LANG_PORTUGUESEBR} "O ${NAME} precisa do Windows 11 de 64 bits."
+LangString NEEDS_WINDOWS ${LANG_ENGLISH} "${NAME} needs Windows 11, 64-bit. On Windows 10 it is an experiment, from version 2004 on."
+LangString NEEDS_WINDOWS ${LANG_PORTUGUESEBR} "O ${NAME} precisa do Windows 11 de 64 bits. No Windows 10 ele é experimental, a partir da versão 2004."
+LangString ON_TEN ${LANG_ENGLISH} "${NAME} on Windows 10 is fully experimental.$\r$\n$\r$\nThe glass may be missing or look wrong, and ${NAME} may be slow or close by itself. It is made for Windows 11.$\r$\n$\r$\nInstall it anyway?"
+LangString ON_TEN ${LANG_PORTUGUESEBR} "O ${NAME} no Windows 10 é totalmente experimental.$\r$\n$\r$\nO vidro pode faltar ou aparecer errado, e o ${NAME} pode ficar lento ou fechar sozinho. Ele é feito para o Windows 11.$\r$\n$\r$\nInstalar mesmo assim?"
 LangString CANNOT_WRITE ${LANG_ENGLISH} "The program could not be written to:$\r$\n$INSTDIR$\r$\n$\r$\nClose ${NAME} and try again."
 LangString CANNOT_WRITE ${LANG_PORTUGUESEBR} "Não foi possível gravar o programa em:$\r$\n$INSTDIR$\r$\n$\r$\nFeche o ${NAME} e tente de novo."
 LangString IS_OPEN ${LANG_ENGLISH} "${NAME} is open. Close it to go on."
@@ -93,11 +95,18 @@ LangString FORGET_DATA ${LANG_ENGLISH} "Erase your ${NAME} data too?$\r$\n$\r$\n
 LangString FORGET_DATA ${LANG_PORTUGUESEBR} "Apagar também os seus dados do ${NAME}?$\r$\n$\r$\nSão os favoritos, o histórico, as senhas salvas, os cookies e as extensões. Não dá para desfazer."
 
 Function .onInit
-  ${IfNot} ${AtLeastBuild} 22000
+  ${IfNot} ${AtLeastBuild} 19041
   ${OrIfNot} ${RunningX64}
     MessageBox MB_OK|MB_ICONSTOP "$(NEEDS_WINDOWS)" /SD IDOK
     SetErrorLevel 3
     Quit
+  ${EndIf}
+  ; Windows 10. Who installs without a window has read of it elsewhere.
+  ${IfNot} ${AtLeastBuild} 22000
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(ON_TEN)" /SD IDYES IDYES go
+    SetErrorLevel 1
+    Quit
+    go:
   ${EndIf}
 FunctionEnd
 
@@ -182,6 +191,8 @@ Section "Uninstall"
   Delete "$INSTDIR\${PROGRAM}.part"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\LICENSE-CupertinoIcons.txt"
+  Delete "$INSTDIR\LICENSE-MakoiPanema.txt"
+  Delete "$INSTDIR\LICENSE-WebInspector.txt"
   Delete "$INSTDIR\LICENSES.txt"
   Delete "$INSTDIR\SOURCE.txt"
   Delete "$INSTDIR\uninstall.exe"

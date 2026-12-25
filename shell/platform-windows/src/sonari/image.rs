@@ -3,7 +3,8 @@
 
 use shell_core::IconBitmap;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, IWICImagingFactory, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+    WICBitmapEncoderNoCache,
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
@@ -63,6 +64,45 @@ pub(super) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
         let frame = frame?;
         frame.Initialize(None).ok()?;
         frame.WriteSource(&source, std::ptr::null()).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+    }
+    bytes_of(&to)
+}
+
+/// `picture` as a PNG file.
+pub(super) fn png_of(picture: &IconBitmap) -> Option<Vec<u8>> {
+    // PNG has colours that are not multiplied by their alpha.
+    let pixels: Vec<u8> = picture
+        .bgra_premul
+        .iter()
+        .flat_map(|&pixel| {
+            let alpha = pixel >> 24;
+            let part = |shift: u32| match alpha {
+                0 => 0,
+                _ => ((((pixel >> shift) & 255) * 255 + alpha / 2) / alpha).min(255) as u8,
+            };
+            [part(0), part(8), part(16), alpha as u8]
+        })
+        .collect();
+    let to = memory_stream()?;
+    // SAFETY: Plain WIC calls on objects made here, on this thread's apartment; `pixels` has a line
+    // of four bytes a pixel for each of the picture's.
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        encoder.Initialize(&to, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(picture.width, picture.height).ok()?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut format).ok()?;
+        if format != GUID_WICPixelFormat32bppBGRA {
+            return None;
+        }
+        frame.WritePixels(picture.height, picture.width * 4, &pixels).ok()?;
         frame.Commit().ok()?;
         encoder.Commit().ok()?;
     }

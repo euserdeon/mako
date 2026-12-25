@@ -110,7 +110,7 @@ impl SonariApp {
                 let url = self.settings().new_page_url(shell_core::sonari::settings::NewPage::Homepage, None);
                 self.open_beside(window, &url, front);
             }
-            Hit::Sidebar | Hit::TabGroups | Hit::AddGroup | Hit::PageMenu | Hit::Privacy | Hit::Address | Hit::Sound | Hit::Share | Hit::Extensions | Hit::Overview | Hit::MoreTabs => {}
+            Hit::Sidebar | Hit::TabGroups | Hit::AddGroup | Hit::PageMenu | Hit::Privacy | Hit::Address | Hit::Sound | Hit::Translate | Hit::Share | Hit::Extension(_) | Hit::MoreExtensions | Hit::Overview | Hit::MoreTabs | Hit::AppMenu => {}
         }
     }
 

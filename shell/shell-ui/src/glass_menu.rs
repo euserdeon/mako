@@ -239,6 +239,8 @@ pub enum GlassMenuIcon {
     TabGroup,
     /// One of Sonari's own.
     Web(WebIcon),
+    /// A language, by the two letters of its code, on a plate.
+    Tongue([u8; 2]),
     /// What a profile of Sonari is told by.
     Profile(shell_core::sonari::profiles::Symbol),
 }
@@ -330,6 +332,34 @@ pub enum WebIcon {
     FullScreen,
     Captions,
     Film,
+    /// What is said, and the same in another writing.
+    Translate,
+    /// What is said, as it was written.
+    Original,
+    /// What is not to be said in another language.
+    LeaveTongue,
+    Globe,
+    LeaveSite,
+    /// The writing of a page.
+    PageTongue,
+    Clock,
+    Console,
+    /// A tablet and a phone.
+    Devices,
+    Record,
+    /// A piece of a puzzle: an extension.
+    Puzzle,
+}
+
+impl GlassMenuIcon {
+    /// The plate of the language with this code; none for what is not one.
+    pub fn tongue(code: &str) -> Self {
+        let mut letters = code.bytes().map(|letter| letter.to_ascii_uppercase());
+        match (letters.next(), letters.next()) {
+            (Some(a), Some(b)) if a.is_ascii_uppercase() && b.is_ascii_uppercase() => Self::Tongue([a, b]),
+            _ => Self::None,
+        }
+    }
 }
 
 impl From<WebIcon> for GlassMenuIcon {
@@ -339,7 +369,7 @@ impl From<WebIcon> for GlassMenuIcon {
 }
 
 impl WebIcon {
-    pub const ALL: [Self; 82] = [
+    pub const ALL: [Self; 92] = [
         Self::Add,
         Self::PrivateWindow,
         Self::NewTab,
@@ -422,6 +452,16 @@ impl WebIcon {
         Self::FullScreen,
         Self::Captions,
         Self::Film,
+        Self::Translate,
+        Self::Original,
+        Self::LeaveTongue,
+        Self::Globe,
+        Self::LeaveSite,
+        Self::PageTongue,
+        Self::Clock,
+        Self::Console,
+        Self::Devices,
+        Self::Record,
     ];
 }
 

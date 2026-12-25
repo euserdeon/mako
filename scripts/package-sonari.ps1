@@ -172,12 +172,20 @@ try {
         "Spanish/Portuguese filter (https://github.com/AdguardTeam/AdguardFilters). The page scripts",
         "and stand-ins they name are uBlock Origin's (https://github.com/gorhill/uBlock). All of them",
         "are under the GNU General Public License, version 3, or later where they say so.",
+        "Pages are translated with the translator of Firefox, by Mozilla and the Bergamot Project",
+        "(https://github.com/mozilla/translations), under the Mozilla Public License 2.0",
+        "(https://www.mozilla.org/MPL/2.0/). Its source code is at that address.",
+        "The Web Inspector is WebKit's (https://webkit.org): LICENSE-WebInspector.txt.",
+        "The letters are Mako iPanema, made from Inter (LICENSE-MakoiPanema.txt).",
         "The icons are Cupertino Icons (LICENSE-CupertinoIcons.txt).",
+        "The photographs that tell what is new are from Unsplash (https://unsplash.com/license).",
         "The libraries inside the program, with their licenses, are in LICENSES.txt."
     )
     Copy-Item $Program (Join-Path $stage "mako-sonari.exe")
     Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
     Copy-Item "crates\mako-ui\assets\cupertino\LICENSE" (Join-Path $stage "LICENSE-CupertinoIcons.txt")
+    Copy-Item "crates\mako-ui\assets\ipanema\OFL.txt" (Join-Path $stage "LICENSE-MakoiPanema.txt")
+    Copy-Item "shell\platform-windows\src\sonari\inspector\NOTICES.txt" (Join-Path $stage "LICENSE-WebInspector.txt")
     [System.IO.File]::WriteAllText((Join-Path $stage "SOURCE.txt"), ($about -join "`r`n") + "`r`n", $plain)
     [System.IO.File]::WriteAllText((Join-Path $stage "LICENSES.txt"), (Get-Licenses), $plain)
 
