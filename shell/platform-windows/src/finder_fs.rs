@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_core::i18n::finder_strings;
 use shell_core::IconBitmap;
@@ -123,6 +123,46 @@ fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
 fn wide_slice_to_string(slice: &[u16]) -> String {
     let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..len])
+}
+
+/// `at` in seconds since 1970; 0 where the disk does not say.
+pub(crate) fn unix_secs(at: Option<SystemTime>) -> i64 {
+    at.and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// What the file or folder at `path` is, asked of the disk.
+pub fn raw_entry_at(path: &Path) -> FsEntryRaw {
+    let meta = std::fs::metadata(path).ok();
+    let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    FsEntryRaw {
+        name,
+        path: path.to_path_buf(),
+        is_dir,
+        is_hidden: false,
+        is_system: false,
+        is_symlink: false,
+        size_bytes: if is_dir {
+            0
+        } else {
+            meta.as_ref().map_or(0, std::fs::Metadata::len)
+        },
+        modified_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.modified().ok())),
+        created_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.created().ok())),
+        accessed_unix_secs: 0,
+        extension,
+    }
 }
 
 /// High-performance Win32 implementation of `FilesystemPort`.

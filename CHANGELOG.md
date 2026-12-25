@@ -245,6 +245,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **The "…" of the Finder's toolbar has what macOS has there.** With nothing chosen it is about the folder: a new one in it, a tab of its own, *Get Info*, *Quick Look*, groups, order and view options. With something chosen it is the menu of the right button.
 - **Light letters on dark are as strong as on macOS.** They were about 20% thinner. The curve was measured on a Mac; dark letters on light were equal already and stay as they were. It is in the menu bar, the menus and every window.
 - **The Finder is quicker, and looks the same.** In a folder with 5000 files each step of a list draws in about a quarter of the time, the arrow keys too, and search in a third. The first window comes sooner, and what fades or is under the pointer draws only itself.
 - **The Finder asks before it deletes for good:** with Shift+Delete, in the Recycle Bin, and on a pen drive or a server, which have none. It used to delete at once.

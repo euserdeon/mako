@@ -1179,6 +1179,7 @@ pub const FINDER: FinderStrings = FinderStrings {
     reveal_in_explorer: "Mostrar en el Explorador",
     open: "Abrir",
     quick_look: "Vista rápida",
+    quick_look_one: "Vista rápida de “{0}”",
     cut: "Cortar",
     copy: "Copiar",
     paste: "Pegar",

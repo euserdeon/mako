@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use finder_core::{FinderLocation, FinderModel, GroupBy, PickerFilter, PictureFormat, SearchFilter, SearchKind, SortColumn, TagColor, ViewMode, is_in_the_trash};
 use shell_core::i18n::{
-    active_language, app_menu_strings, desktop_strings, fill, finder_strings, ui_strings,
+    active_language, app_menu_strings, desktop_strings, fill, finder_strings, short_name, ui_strings,
 };
 use shell_ports::{DiskKind, DiskState, DriveVolume, KnownFolderKind};
 use shell_ui::{GlassMenuEntry, GlassMenuIcon};
@@ -241,6 +241,8 @@ struct Rows<'a> {
     ctrl: &'a FinderController,
     facts: &'a MenuFacts,
     chosen: Chosen<'a>,
+    /// Whether a row says which keys do the same.
+    keys: bool,
     entries: Vec<GlassMenuEntry>,
     commands: Vec<FinderCommand>,
 }
@@ -253,7 +255,7 @@ impl Rows<'_> {
             id: self.commands.len() as u32,
             label: face.label,
             icon: face.icon,
-            shortcut_text: face.keys.map(str::to_string),
+            shortcut_text: face.keys.filter(|_| self.keys).map(str::to_string),
             checked: face.checked,
             destructive: face.destructive,
             enabled: face.enabled,
@@ -323,14 +325,21 @@ impl Rows<'_> {
     }
 
     fn arrangement(&mut self) {
-        let t = finder_strings();
-        self.submenu(t.sort_by, GlassMenuIcon::Sort, |rows| {
+        self.sorting();
+        self.grouping();
+    }
+
+    fn sorting(&mut self) {
+        self.submenu(finder_strings().sort_by, GlassMenuIcon::Sort, |rows| {
             rows.all(SortColumn::ALL.map(FinderCommand::SortBy));
             rows.line();
             rows.add(FinderCommand::ToggleFoldersFirst);
         });
+    }
+
+    fn grouping(&mut self) {
         if self.ctrl.model.config.view_mode != ViewMode::Columns {
-            self.submenu(t.group_by, GlassMenuIcon::Group, |rows| {
+            self.submenu(finder_strings().group_by, GlassMenuIcon::None, |rows| {
                 rows.all(GroupBy::ALL.map(FinderCommand::GroupBy));
             });
         }
@@ -461,7 +470,7 @@ impl FinderController {
             C::Compress => {
                 enabled = loose;
                 if let Some(name) = chosen.one().and_then(Path::file_name) {
-                    own = Some(fill(d.compress_one, &[&name.to_string_lossy()]));
+                    own = Some(fill(d.compress_one, &[&short_name(&name.to_string_lossy())]));
                 }
                 (d.compress, Icon::Compress, None)
             }
@@ -479,6 +488,9 @@ impl FinderController {
             }
             C::QuickLook => {
                 enabled = one;
+                if let Some(name) = chosen.one().and_then(Path::file_name) {
+                    own = Some(fill(t.quick_look_one, &[&short_name(&name.to_string_lossy())]));
+                }
                 (t.quick_look, Icon::QuickLook, Some(u.key_space))
             }
             C::Print => {
@@ -630,7 +642,7 @@ impl FinderController {
             C::UseGroups => {
                 checked = tab.grouping.by != GroupBy::None;
                 enabled = config.view_mode != ViewMode::Columns;
-                (t.use_groups, Icon::None, Some("Ctrl+Alt+0"))
+                (t.use_groups, Icon::Group, Some("Ctrl+Alt+0"))
             }
             C::GroupBy(by) => {
                 checked = tab.grouping.by == by;
@@ -671,16 +683,16 @@ impl FinderController {
             }
             C::TogglePathBar => {
                 checked = config.show_path_bar;
-                (t.show_path_bar, Icon::PathBar, Some("Ctrl+Shift+P"))
+                (t.show_path_bar, Icon::None, Some("Ctrl+Shift+P"))
             }
             C::ToggleStatusBar => {
                 checked = config.show_status_bar;
-                (t.show_status_bar, Icon::StatusBar, Some("Ctrl+/"))
+                (t.show_status_bar, Icon::None, Some("Ctrl+/"))
             }
             C::ToggleTabBar => {
                 checked = config.show_tab_bar || self.model.tabs.len() > 1;
                 enabled = self.model.tabs.len() < 2;
-                (t.show_tab_bar, Icon::TabBar, Some("Ctrl+Shift+T"))
+                (t.show_tab_bar, Icon::None, Some("Ctrl+Shift+T"))
             }
             C::TextSize(points) => {
                 checked = config.text_size == points;
@@ -781,7 +793,7 @@ impl FinderController {
     }
 
     fn rows<'a>(&'a self, chosen: Chosen<'a>, facts: &'a MenuFacts) -> Rows<'a> {
-        Rows { ctrl: self, facts, chosen, entries: Vec::new(), commands: Vec::new() }
+        Rows { ctrl: self, facts, chosen, keys: true, entries: Vec::new(), commands: Vec::new() }
     }
 
     /// The menu of the right button or of a button, and what each row does by its number, from 1.
@@ -794,11 +806,13 @@ impl FinderController {
     ) -> (Vec<GlassMenuEntry>, Vec<FinderCommand>) {
         use FinderCommand as C;
         let is_dir = match kind {
-            ContextMenuKind::Item { is_single_dir, .. } => *is_single_dir,
+            ContextMenuKind::Item { is_single_dir, .. }
+            | ContextMenuKind::ToolbarMore { is_single_dir, .. } => *is_single_dir,
             ContextMenuKind::PathBarSegment { .. } | ContextMenuKind::SidebarFavorite { .. } => true,
             _ => false,
         };
         let mut rows = self.rows(Chosen { paths, is_dir }, facts);
+        rows.keys = !matches!(kind, ContextMenuKind::ToolbarMore { .. });
         let config = &self.model.config;
         match kind {
             ContextMenuKind::ToolbarTags { .. } => {
@@ -818,7 +832,25 @@ impl FinderController {
                 rows.line();
                 rows.add(C::EmptyTrash);
             }
-            ContextMenuKind::Item { .. } if super::has_trash(paths) => {
+            // What macOS has there; the rest is in the menu bar.
+            ContextMenuKind::ToolbarMore { is_the_folder_on_show: true, .. } => {
+                rows.all([C::NewFolder, C::OpenInNewTab]);
+                if self.is_the_trash_on_show() {
+                    rows.add(C::EmptyTrash);
+                }
+                rows.line();
+                rows.all([C::GetInfo, C::QuickLook]);
+                rows.line();
+                if config.view_mode != ViewMode::Columns {
+                    rows.add(C::UseGroups);
+                }
+                rows.sorting();
+                if self.model.active_tab().grouping.by != GroupBy::None {
+                    rows.grouping();
+                }
+                rows.view_options();
+            }
+            ContextMenuKind::Item { .. } | ContextMenuKind::ToolbarMore { .. } if super::has_trash(paths) => {
                 if paths.len() == 1 {
                     rows.add(C::QuickLook);
                 }
@@ -854,20 +886,7 @@ impl FinderController {
                 rows.line();
                 rows.all([C::CopyPath, C::OpenInTerminal, C::RevealInExplorer]);
             }
-            ContextMenuKind::ToolbarMore => {
-                rows.all([C::NewTab, C::NewWindow, C::GoToFolder, C::NewFolder]);
-                rows.line();
-                rows.all([C::Undo, C::Redo]);
-                rows.line();
-                rows.arrangement();
-                rows.view_options();
-                rows.line();
-                rows.all([C::ToggleSidebar, C::TogglePreviewPane, C::TogglePathBar]);
-                rows.all([C::ToggleStatusBar, C::ToggleHidden]);
-                rows.line();
-                rows.all([C::OpenInTerminal, C::RevealInExplorer]);
-            }
-            ContextMenuKind::Item { .. } if super::has_disk(paths) => {
+            ContextMenuKind::Item { .. } | ContextMenuKind::ToolbarMore { .. } if super::has_disk(paths) => {
                 rows.add(C::Open);
                 if is_dir {
                     rows.all([C::OpenInNewTab, C::OpenInNewWindow]);
@@ -883,7 +902,7 @@ impl FinderController {
                 rows.line();
                 rows.all([C::OpenInTerminal, C::RevealInExplorer]);
             }
-            ContextMenuKind::Item { .. } => {
+            ContextMenuKind::Item { .. } | ContextMenuKind::ToolbarMore { .. } => {
                 rows.add(C::Open);
                 if is_dir {
                     rows.all([C::OpenInNewTab, C::OpenInNewWindow]);
@@ -1053,6 +1072,21 @@ impl FinderController {
             .collect()
     }
 
+    /// The menu of the toolbar's "…" as things are.
+    pub(super) fn toolbar_more(&self) -> ContextMenuKind {
+        let paths = self.selected_paths_for_active_view();
+        if paths.is_empty() {
+            let folder = self.model.active_tab().location.as_dir_path();
+            return ContextMenuKind::ToolbarMore {
+                paths: folder.map(Path::to_path_buf).into_iter().collect(),
+                is_single_dir: folder.is_some(),
+                is_the_folder_on_show: true,
+            };
+        }
+        let is_single_dir = paths.len() == 1 && self.is_chosen_a_folder();
+        ContextMenuKind::ToolbarMore { paths, is_single_dir, is_the_folder_on_show: false }
+    }
+
     fn is_chosen_a_folder(&self) -> bool {
         self.model
             .active_tab()
@@ -1212,6 +1246,8 @@ impl FinderController {
                 let view = self.model.config.view_mode;
                 if let Some(entry) = self.model.active_tab().active_entry_for_view(view).cloned() {
                     self.open_quick_look_for(entry, effects);
+                } else if let Some(folder) = first {
+                    effects.push(FinderEffect::QuickLookFolder(folder));
                 }
             }
             C::Print => effects.push(FinderEffect::Print(paths)),
@@ -1981,6 +2017,52 @@ mod tests {
         assert!(!effects.iter().any(harms));
     }
 
+    /// The toolbar's "…" has what macOS has there: the folder's own commands or, once something is
+    /// chosen, the menu of the right button. The panes, the tabs and Undo are in the menu bar.
+    #[test]
+    #[cfg(windows)]
+    fn the_toolbars_menu_is_for_the_folder_or_for_what_is_chosen() {
+        use FinderCommand as C;
+        let facts = MenuFacts::default();
+        let mut ctrl = window();
+        let folder = PathBuf::from(r"C:\Users\Deon");
+        ctrl.model.active_tab_mut().location = FinderLocation::Directory(folder.clone());
+        let more = ctrl.toolbar_more();
+        let here = [folder.clone()];
+        assert_eq!(
+            more,
+            ContextMenuKind::ToolbarMore {
+                paths: here.to_vec(),
+                is_single_dir: true,
+                is_the_folder_on_show: true
+            }
+        );
+        let (entries, commands) = ctrl.context_menu(&more, &here, &facts);
+        let keys = |entry: &GlassMenuEntry| matches!(entry, GlassMenuEntry::Item { shortcut_text: Some(_), .. });
+        assert!(!entries.iter().any(keys));
+        assert_eq!(commands[..5], [C::NewFolder, C::OpenInNewTab, C::GetInfo, C::QuickLook, C::UseGroups]);
+        for elsewhere in [C::NewTab, C::Undo, C::GoToFolder, C::ToggleSidebar, C::TogglePathBar, C::Trash] {
+            assert!(!commands.contains(&elsewhere), "{elsewhere:?}");
+        }
+
+        let mut effects = Vec::new();
+        ctrl.run_command(C::QuickLook, &here, &facts, &mut effects);
+        assert_eq!(effects, [FinderEffect::QuickLookFolder(folder.clone())]);
+        let tabs = ctrl.model.tabs.len();
+        ctrl.run_command(C::OpenInNewTab, &here, &facts, &mut effects);
+        assert_eq!(ctrl.model.tabs.len(), tabs + 1);
+        assert_eq!(ctrl.model.active_tab().location, FinderLocation::Directory(folder));
+
+        let mut ctrl = window();
+        let paths = choose(&mut ctrl, r"E:\");
+        let more = ctrl.toolbar_more();
+        assert!(matches!(&more, ContextMenuKind::ToolbarMore { is_the_folder_on_show: false, .. }), "{more:?}");
+        let (_, of_the_right_button) = ctrl.context_menu(&of(&paths, true), &paths, &facts);
+        let (entries, commands) = ctrl.context_menu(&more, &paths, &facts);
+        assert_eq!(commands, of_the_right_button);
+        assert!(!entries.iter().any(keys));
+    }
+
     /// Every row of every menu says something, and what is on in it can be done.
     #[test]
     fn every_row_of_the_menus_has_a_name_and_runs() {
@@ -2026,6 +2108,11 @@ mod tests {
                 let of_item = ctrl.context_menu(&of(&paths, name == "Folder"), &paths, &facts);
                 let of_folder = ctrl.context_menu(&ContextMenuKind::Background { dir: None }, &[], &facts);
                 let mut menus = vec![(of_item, paths.clone()), (of_folder, Vec::new())];
+                for ctrl in [&ctrl, &fresh(mode)] {
+                    let more = ctrl.toolbar_more();
+                    let ContextMenuKind::ToolbarMore { paths, .. } = &more else { panic!("{more:?}") };
+                    menus.push((ctrl.context_menu(&more, paths, &facts), paths.clone()));
+                }
                 let of_bar = ctrl.bar_menus(&facts).into_iter();
                 menus.extend(of_bar.map(|(_, entries, commands)| {
                     ((entries, commands), ctrl.selected_paths_for_active_view())

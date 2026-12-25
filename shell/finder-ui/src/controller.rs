@@ -195,7 +195,12 @@ pub enum ContextMenuKind {
         paths: Vec<PathBuf>,
         active_tags: Vec<TagColor>,
     },
-    ToolbarMore,
+    /// The toolbar's "…": for the files that are chosen or, where none is, for the folder on show.
+    ToolbarMore {
+        paths: Vec<PathBuf>,
+        is_single_dir: bool,
+        is_the_folder_on_show: bool,
+    },
     PathBarSegment {
         dir: PathBuf,
     },
@@ -302,6 +307,8 @@ pub enum FinderEffect {
     /// Deletes everything in the Recycle Bin for good, once the user says so.
     EmptyTrash,
     LoadQuickLook(FileEntry),
+    /// *Quick Look* of the folder on show, which is not among the files it has.
+    QuickLookFolder(PathBuf),
     LoadQuickLookPdfPage {
         path: PathBuf,
         page_index: u32,
@@ -2248,7 +2255,7 @@ impl FinderController {
             }
             FinderHitTarget::ToolbarActionMore => {
                 effects.push(FinderEffect::ShowContextMenu {
-                    kind: ContextMenuKind::ToolbarMore,
+                    kind: self.toolbar_more(),
                     window_x: x,
                     window_y: self.layout.toolbar.action_pill.bottom() + 4.0,
                 });

@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 use desktop_ui::scene::count_of_items;
 use finder_core::{
@@ -33,7 +33,7 @@ use shell_core::i18n::{desktop_strings, fill, finder_strings};
 use shell_core::{
     Appearance, DockConfig, GlassProfile, IconBitmap, ScreenRect, set_active_language,
 };
-use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw};
+use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
 use super::shell_open;
@@ -43,7 +43,9 @@ use crate::app_window::{
 };
 use crate::dpi::{pointer_monitor_metrics, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
-use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+use crate::finder_fs::{
+    Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs, raw_entry_at, unix_secs,
+};
 use crate::tracker::ComStaGuard;
 use crate::video_pictures::{Film, FilmPlayer, Shown};
 
@@ -506,44 +508,9 @@ impl Painter {
     }
 }
 
-fn unix_secs(at: Option<SystemTime>) -> i64 {
-    at.and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_secs() as i64)
-}
-
 /// What a file is, from the disk.
 fn entry_of(path: &Path) -> FileEntry {
-    let meta = std::fs::metadata(path).ok();
-    let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let extension = if is_dir {
-        String::new()
-    } else {
-        path.extension()
-            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
-    let raw = FsEntryRaw {
-        name,
-        path: path.to_path_buf(),
-        is_dir,
-        is_hidden: false,
-        is_system: false,
-        is_symlink: false,
-        size_bytes: if is_dir {
-            0
-        } else {
-            meta.as_ref().map_or(0, std::fs::Metadata::len)
-        },
-        modified_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.modified().ok())),
-        created_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.created().ok())),
-        accessed_unix_secs: 0,
-        extension,
-    };
-    FileEntry::from_raw(raw, Vec::new())
+    FileEntry::from_raw(raw_entry_at(path), Vec::new())
 }
 
 /// Reads what there is to see, no larger than `most` pixels.

@@ -45,7 +45,7 @@ mod windows_finder {
         ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderCommand, FinderController,
         FinderEffect, KeyCode, MenuFacts, Modifiers, MouseButton, UiInput, controller::CursorShape,
     };
-    use platform_windows::finder_fs::KeepsPictureReader;
+    use platform_windows::finder_fs::{KeepsPictureReader, raw_entry_at};
     use platform_windows::transfer::{self, Outcome, Transfer};
     use platform_windows::video_pictures::{Film, FilmPlayer, Shown};
     use platform_windows::{Answer, disks, file_info, quick_actions, shell_files, trash};
@@ -2535,6 +2535,12 @@ mod windows_finder {
                     }
                     FinderEffect::EmptyTrash => self.ask(window, Asked::EmptyTrash),
                     FinderEffect::LoadQuickLook(entry) => self.load_preview(entry),
+                    FinderEffect::QuickLookFolder(path) => {
+                        let entry = FileEntry::from_raw(raw_entry_at(&path), Vec::new());
+                        let mut loads = Vec::new();
+                        self.controller.open_quick_look_for(entry, &mut loads);
+                        self.dispatch_effects(window, loads);
+                    }
                     FinderEffect::LoadQuickLookPdfPage { path, page_index } => {
                         let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
                         let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
@@ -2652,24 +2658,27 @@ mod windows_finder {
             wy: f32,
         ) {
             let paths = match &kind {
-                ContextMenuKind::Item { paths, .. } | ContextMenuKind::ToolbarTags { paths, .. } => {
-                    paths.clone()
-                }
+                ContextMenuKind::Item { paths, .. }
+                | ContextMenuKind::ToolbarTags { paths, .. }
+                | ContextMenuKind::ToolbarMore { paths, .. } => paths.clone(),
                 ContextMenuKind::PathBarSegment { dir } => vec![dir.clone()],
                 ContextMenuKind::SidebarFavorite { path } => vec![path.clone()],
                 ContextMenuKind::Background { .. }
-                | ContextMenuKind::ToolbarMore
                 | ContextMenuKind::SidebarTrash
                 | ContextMenuKind::SearchFilter
                 | ContextMenuKind::PickerFilters
                 | ContextMenuKind::SavedSearch { .. } => Vec::new(),
             };
-            let is_file = matches!(&kind, ContextMenuKind::Item { is_single_dir: false, .. });
+            let is_file = matches!(
+                &kind,
+                ContextMenuKind::Item { is_single_dir: false, .. }
+                    | ContextMenuKind::ToolbarMore { is_single_dir: false, .. }
+            );
             let facts = self.facts_for(&paths, is_file);
             let (entries, commands) = self.controller.context_menu(&kind, &paths, &facts);
             let from = match &kind {
                 ContextMenuKind::ToolbarTags { .. }
-                | ContextMenuKind::ToolbarMore
+                | ContextMenuKind::ToolbarMore { .. }
                 | ContextMenuKind::SearchFilter => FinderMenuFrom::Toolbar,
                 ContextMenuKind::PickerFilters => FinderMenuFrom::Foot,
                 _ => FinderMenuFrom::Pointer,

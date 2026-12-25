@@ -99,12 +99,13 @@ fn unpack([start, len]: Part, [left, top, width, height]: [usize; 4], coloured: 
     let mut planes = Vec::with_capacity(shifts.len() * width * height);
     let read = flate2::read::DeflateDecoder::new(&ART[start..start + len]).read_to_end(&mut planes);
     debug_assert!(read.is_ok_and(|bytes| bytes == shifts.len() * width * height));
-    for row in pixels.chunks_exact_mut(SIDE).skip(top).take(height) {
+    for row in pixels.as_chunks_mut::<SIDE>().0.iter_mut().skip(top).take(height) {
         row[left..left + width].fill(0);
     }
     for (plane, shifts) in planes.chunks_exact(width * height).zip(shifts) {
         let mut above = vec![0u8; width];
-        for (row, changes) in pixels.chunks_exact_mut(SIDE).skip(top).zip(plane.chunks_exact(width)) {
+        let rows = pixels.as_chunks_mut::<SIDE>().0.iter_mut().skip(top);
+        for (row, changes) in rows.zip(plane.chunks_exact(width)) {
             for ((pixel, value), change) in row[left..].iter_mut().zip(&mut above).zip(changes) {
                 *value = value.wrapping_add(*change);
                 for shift in *shifts {

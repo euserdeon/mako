@@ -1630,7 +1630,7 @@ impl LeftMenu {
                 item_if(open, item(CMD_VIEW_COLUMNS, s.as_columns, GlassMenuIcon::ViewColumns, Some("Ctrl+3"), false, false)),
                 GlassMenuEntry::Separator,
                 item_if(open, item(CMD_VIEW_HIDDEN, s.show_hidden_files, GlassMenuIcon::HiddenFiles, Some("Ctrl+H"), false, false)),
-                self.finder(f.show_path_bar, GlassMenuIcon::PathBar, "Ctrl+Shift+P", open),
+                self.finder(f.show_path_bar, GlassMenuIcon::None, "Ctrl+Shift+P", open),
                 self.finder(f.show_preview, GlassMenuIcon::PreviewPane, "Ctrl+Shift+I", open),
                 GlassMenuEntry::Separator,
                 self.finder(s.actual_size, GlassMenuIcon::ActualSize, "Ctrl+0", open),

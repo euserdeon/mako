@@ -174,6 +174,18 @@ pub fn counted(count: usize, one: &str, many: &str) -> String {
     fill(words, &[&count])
 }
 
+/// A name short enough for a menu, with its end kept.
+pub fn short_name(name: &str) -> String {
+    const MOST: usize = 28;
+    let letters: Vec<char> = name.chars().collect();
+    if letters.len() <= MOST {
+        return name.to_string();
+    }
+    let start: String = letters[..MOST / 2].iter().collect();
+    let end: String = letters[letters.len() - MOST / 2 + 1..].iter().collect();
+    format!("{}\u{2026}{}", start.trim_end(), end.trim_start())
+}
+
 /// `text` with `{0}`, `{1}`… replaced by `args`.
 pub fn fill(text: &str, args: &[&dyn Display]) -> String {
     let mut out = String::with_capacity(text.len() + 16);
@@ -908,6 +920,7 @@ catalog! {
         reveal_in_explorer,
         open,
         quick_look,
+        quick_look_one,
         cut,
         copy,
         paste,

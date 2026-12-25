@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use finder_core::{
     FileEntry, FileKind, FinderTheme, TagColor, TagStore, format_macos_date,
@@ -47,7 +47,7 @@ use crate::app_window::{
 use crate::desktop::shell_open;
 use crate::dpi::{monitor_metrics_near, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
-use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs, unix_secs};
 use crate::finder_window::{MenuCapture, start_menu_capture, wait_for_menu_capture};
 use crate::glass_menu::{AnchorPlacement, GlassBackdropContext, show_glass_menu};
 use crate::tracker::ComStaGuard;
@@ -354,10 +354,6 @@ fn grouped(number: u64) -> String {
         text.push(digit);
     }
     text
-}
-
-fn unix_secs(at: Option<SystemTime>) -> i64 {
-    at.and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs() as i64)
 }
 
 /// Empty when it is not known.

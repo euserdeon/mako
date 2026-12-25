@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use finder_core::TagColor;
-use shell_core::i18n::{DesktopStrings, active_language, desktop_strings, fill, finder_strings, ui_strings};
+use shell_core::i18n::{DesktopStrings, active_language, desktop_strings, fill, finder_strings, short_name, ui_strings};
 use shell_core::{DesktopPreferences, DesktopSort, DesktopStackBy};
 use shell_ui::glass_menu::{GlassMenuEntry, GlassMenuIcon};
 
@@ -260,16 +260,17 @@ impl DesktopMenu {
         match name {
             Some(name) => self.add(
                 MenuAction::Compress,
-                &fill(t.compress_one, &[&short(name)]),
+                &fill(t.compress_one, &[&short_name(name)]),
                 GlassMenuIcon::Compress,
             ),
             None => self.add(MenuAction::Compress, t.compress, GlassMenuIcon::Compress),
         }
         self.add(MenuAction::Duplicate, f.duplicate, GlassMenuIcon::Duplicate);
         self.add(MenuAction::MakeAlias, t.make_alias, GlassMenuIcon::Alias);
+        let quick_look = name.map(|name| fill(f.quick_look_one, &[&short_name(name)]));
         self.add(
             MenuAction::QuickLook,
-            f.quick_look,
+            quick_look.as_deref().unwrap_or(f.quick_look),
             GlassMenuIcon::QuickLook,
         );
         self.line();
@@ -318,7 +319,7 @@ impl DesktopMenu {
             self.line();
             self.add(
                 MenuAction::Eject,
-                &fill(t.eject_one, &[&short(name)]),
+                &fill(t.eject_one, &[&short_name(name)]),
                 GlassMenuIcon::Eject,
             );
         }
@@ -381,18 +382,6 @@ fn shortcut(action: &MenuAction) -> Option<&'static str> {
         MenuAction::Eject => "Ctrl+E",
         _ => return None,
     })
-}
-
-/// A name short enough for a menu, with its end kept.
-fn short(name: &str) -> String {
-    const MOST: usize = 28;
-    let letters: Vec<char> = name.chars().collect();
-    if letters.len() <= MOST {
-        return name.to_string();
-    }
-    let start: String = letters[..MOST / 2].iter().collect();
-    let end: String = letters[letters.len() - MOST / 2 + 1..].iter().collect();
-    format!("{}\u{2026}{}", start.trim_end(), end.trim_start())
 }
 
 #[cfg(test)]
@@ -478,7 +467,7 @@ mod tests {
                 "Comprimir “a.txt”",
                 "Duplicar",
                 "Criar Atalho",
-                "Visualização Rápida",
+                "Visualização Rápida de “a.txt”",
                 "-",
                 "Copiar",
                 "-",
@@ -583,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_long_name_keeps_both_its_ends() {
-        let name = short("Relatório anual de vendas da empresa 2026.xlsx");
+        let name = short_name("Relatório anual de vendas da empresa 2026.xlsx");
         assert!(name.starts_with("Relatório") && name.ends_with("2026.xlsx"));
         assert!(name.chars().count() <= 28);
     }
