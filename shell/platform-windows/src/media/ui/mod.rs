@@ -12,7 +12,7 @@
 pub(crate) mod layout;
 pub(crate) mod scene;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -374,6 +374,60 @@ pub(crate) fn compute_dynamic_damage(
     }
 }
 
+/// Pure decision for HUD auto-hide and `VSyncPacer` animation scheduling, honoring minimized
+/// and glass-menu modal states so the window never burns CPU/GPU or starves modal menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnimationDecision {
+    pub hud_wanted: bool,
+    pub should_animate: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_animation_decision(
+    minimized: bool,
+    modal_open: bool,
+    pending_menu: bool,
+    playing_video: bool,
+    active_rendering: bool,
+    motion_moving: bool,
+    chrome_animating: bool,
+    pending_presenter_resize: bool,
+    dragging: bool,
+    playlist_open: bool,
+    over_chrome: bool,
+    pointer_recently_active: bool,
+) -> AnimationDecision {
+    let hud_wanted = !playing_video
+        || modal_open
+        || pending_menu
+        || dragging
+        || playlist_open
+        || over_chrome
+        || pointer_recently_active;
+
+    let should_animate = if minimized || modal_open {
+        false
+    } else {
+        active_rendering
+            || motion_moving
+            || chrome_animating
+            || pending_presenter_resize
+            || (playing_video && hud_wanted && !over_chrome && !dragging)
+    };
+
+    AnimationDecision {
+        hud_wanted,
+        should_animate,
+    }
+}
+
+/// Drops the CPU overlay framebuffer and pending damage while the window is minimized so
+/// background audio playback does not hold a 4-32 MB software surface in RAM.
+pub(crate) fn release_minimized_buffers(pixels: &mut Vec<u32>, damage: &mut Damage) {
+    *pixels = Vec::new();
+    *damage = Damage::default();
+}
+
 fn control_damage_rect(layout: &Layout, ctrl: Control) -> RectF {
     let s = layout.scale;
     match ctrl {
@@ -496,6 +550,8 @@ struct MediaApp {
     last_full_screen: bool,
     last_glass_width: f32,
     cursor_hidden: bool,
+    minimized: bool,
+    modal_open: Rc<Cell<bool>>,
     pending_presenter_resize: bool,
     last_resize_at: Option<Instant>,
     layout: Layout,
@@ -643,6 +699,8 @@ impl MediaApp {
             last_full_screen,
             last_glass_width: width as f32,
             cursor_hidden: false,
+            minimized: window.is_minimized(),
+            modal_open: Rc::new(Cell::new(false)),
             pending_presenter_resize: false,
             last_resize_at: None,
             layout,
@@ -1337,6 +1395,9 @@ impl MediaApp {
     }
 
     fn submit_video_frame(&mut self, frame: DecodedVideoFrame) {
+        if self.minimized {
+            return;
+        }
         if let Some(presenter) = self.presenter.as_mut()
             && let Some(surface) = frame.as_surface()
         {
@@ -1501,15 +1562,25 @@ impl MediaApp {
             self.last_pointer.1,
             self.playlist_open,
         );
-        let hud_wanted = !playing_video
-            || self.dragging.is_some()
-            || self.playlist_open
-            || over_chrome
-            || self.last_pointer_activity.elapsed() < HUD_IDLE_HIDE_DELAY;
+        let modal_open = self.modal_open.get();
+        let decision = compute_animation_decision(
+            self.minimized,
+            modal_open,
+            self.pending_menu.is_some(),
+            playing_video,
+            self.session.state().is_active_rendering(),
+            self.motion.is_moving(),
+            self.chrome_anim.is_animating(),
+            self.pending_presenter_resize,
+            self.dragging.is_some(),
+            self.playlist_open,
+            over_chrome,
+            self.last_pointer_activity.elapsed() < HUD_IDLE_HIDE_DELAY,
+        );
 
         self.motion
             .hud_alpha
-            .set_target(if hud_wanted { 1.0 } else { 0.0 });
+            .set_target(if decision.hud_wanted { 1.0 } else { 0.0 });
         self.motion.seek_knob.set_target(
             if self.hovered == Some(Control::SeekBar)
                 || matches!(self.dragging, Some(DragTarget::SeekBar))
@@ -1533,16 +1604,16 @@ impl MediaApp {
             .set_target(if self.playlist_open { 1.0 } else { 0.0 });
 
         self.sleep_guard
-            .set_inhibit(self.session.should_inhibit_display_sleep());
+            .set_inhibit(!self.minimized && self.session.should_inhibit_display_sleep());
 
-        let should_animate = self.session.state().is_active_rendering()
-            || self.motion.is_moving()
-            || self.chrome_anim.is_animating()
-            || self.pending_presenter_resize
-            || (playing_video && hud_wanted && !over_chrome && self.dragging.is_none());
-        window.set_animating(should_animate);
+        window.set_animating(decision.should_animate);
 
-        let want_hidden = playing_video && self.motion.hud_alpha.value < 0.05 && !over_chrome;
+        let want_hidden = !self.minimized
+            && !modal_open
+            && self.pending_menu.is_none()
+            && playing_video
+            && self.motion.hud_alpha.value < 0.05
+            && !over_chrome;
         if want_hidden != self.cursor_hidden {
             self.cursor_hidden = want_hidden;
             window.show_cursor(if want_hidden {
@@ -1633,6 +1704,10 @@ impl MediaApp {
     }
 
     fn paint(&mut self, window: &mut MakoAppWindow) {
+        if self.minimized {
+            self.damage = Damage::default();
+            return;
+        }
         self.recompute_layout(window);
         let w = self.width as usize;
         let h = self.height as usize;
@@ -2645,9 +2720,7 @@ impl AppWindowHandler for MediaApp {
                 if button == 1 {
                     // Right-click anywhere opens Mako's native Liquid Glass context menu.
                     self.pending_menu = Some(PendingMenuKind::Context { anchor: (x, y) });
-                    return;
-                }
-                if button == 0 {
+                } else if button == 0 {
                     if self
                         .lights
                         .state
@@ -2764,30 +2837,44 @@ impl AppWindowHandler for MediaApp {
                 dpi_scale,
                 maximized,
             } => {
-                self.width = width.max(1);
-                self.height = height.max(1);
-                self.dpi_scale = dpi_scale.clamp(1.0, 3.0);
-                self.display_period_us =
-                    display_period(window.monitor_rect()).as_micros().max(1) as i64;
-                let maximized_changed = self.lights.state.on_maximized_changed(maximized);
-                if maximized_changed {
-                    self.chrome_anim.sync_targets(&self.lights.state);
-                }
-                let full_screen = window.is_full_screen();
-                let fullscreen_changed = full_screen != self.last_full_screen;
-                self.last_full_screen = full_screen;
-
-                self.recompute_layout(window);
-                self.update_presenter_layer_bounds();
-                if maximized_changed || fullscreen_changed {
-                    self.flush_presenter_resize();
+                let was_minimized = self.minimized;
+                self.minimized = window.is_minimized();
+                if self.minimized {
+                    release_minimized_buffers(&mut self.pixels, &mut self.damage);
                 } else {
-                    self.pending_presenter_resize = true;
-                    self.last_resize_at = Some(Instant::now());
+                    self.width = width.max(1);
+                    self.height = height.max(1);
+                    self.dpi_scale = dpi_scale.clamp(1.0, 3.0);
+                    self.display_period_us =
+                        display_period(window.monitor_rect()).as_micros().max(1) as i64;
+                    let maximized_changed = self.lights.state.on_maximized_changed(maximized);
+                    if maximized_changed {
+                        self.chrome_anim.sync_targets(&self.lights.state);
+                    }
+                    let full_screen = window.is_full_screen();
+                    let fullscreen_changed = full_screen != self.last_full_screen;
+                    self.last_full_screen = full_screen;
+
+                    self.recompute_layout(window);
+                    self.update_presenter_layer_bounds();
+                    if maximized_changed || fullscreen_changed || was_minimized {
+                        self.flush_presenter_resize();
+                    } else {
+                        self.pending_presenter_resize = true;
+                        self.last_resize_at = Some(Instant::now());
+                    }
+                    self.scene.invalidate_subtitles();
+                    self.visual.subtitle_key = None;
+                    self.damage.mark_full();
                 }
-                self.scene.invalidate_subtitles();
-                self.visual.subtitle_key = None;
-                self.damage.mark_full();
+            }
+            AppWindowEvent::Minimized => {
+                self.minimized = true;
+                self.scrub.on_hover_leave();
+                self.thumb_worker.cancel_pending();
+                release_minimized_buffers(&mut self.pixels, &mut self.damage);
+                self.sleep_guard.set_inhibit(false);
+                window.set_animating(false);
             }
             AppWindowEvent::MoveFinished => {
                 self.display_period_us =
@@ -2797,6 +2884,13 @@ impl AppWindowHandler for MediaApp {
                 }
             }
             AppWindowEvent::FocusChanged(focused) => {
+                if focused && self.minimized && !window.is_minimized() {
+                    self.minimized = false;
+                    self.damage.mark_full();
+                    if let Some(p) = self.presenter.as_mut() {
+                        let _ = p.re_present_last();
+                    }
+                }
                 if self.lights.state.on_focus_changed(focused) {
                     self.chrome_anim.sync_targets(&self.lights.state);
                     self.damage.mark(top_bar_bounds(&self.layout));
@@ -2882,7 +2976,15 @@ impl AppWindowHandler for MediaApp {
                 }
             }
             AppWindowEvent::PaintRequested => {
-                self.damage.mark_full();
+                if !self.minimized && !window.is_minimized() {
+                    self.damage.mark_full();
+                } else if self.minimized && !window.is_minimized() {
+                    self.minimized = false;
+                    self.damage.mark_full();
+                    if let Some(p) = self.presenter.as_mut() {
+                        let _ = p.re_present_last();
+                    }
+                }
             }
             AppWindowEvent::CloseRequested => {
                 self.closing = true;
@@ -2891,15 +2993,16 @@ impl AppWindowHandler for MediaApp {
             }
             AppWindowEvent::KeyUp { .. }
             | AppWindowEvent::Char(_)
-            | AppWindowEvent::Minimized
             | AppWindowEvent::SmokeTimeout => {}
         }
 
-        self.sync_glass_backdrop_width(window);
-        self.sync_dynamic_ui_damage();
+        if !self.minimized {
+            self.sync_glass_backdrop_width(window);
+            self.sync_dynamic_ui_damage();
+        }
         self.sync_smtc(false);
         self.update_animation_targets(window);
-        if self.damage.is_dirty() {
+        if !self.minimized && self.damage.is_dirty() {
             self.paint(window);
         }
     }
@@ -2926,7 +3029,13 @@ impl AppWindowHandler for MediaApp {
         let dcomp_ctx = window.ensure_dcomp_ctx();
         let capture = self.menu_capture.as_ref().and_then(wait_for_menu_capture);
         let out_slot = Rc::clone(&self.pending_modal_cmd);
+        let modal_open = Rc::clone(&self.modal_open);
         let wake = self.wake_handle;
+
+        // Pause the host's 120 Hz animation loop before handing control to the glass menu's own
+        // modal loop so hover/fade/dismiss animations never compete on the same UI thread.
+        self.modal_open.set(true);
+        window.set_animating(false);
 
         Some(Box::new(move || {
             let backdrop = GlassBackdropContext {
@@ -2947,10 +3056,13 @@ impl AppWindowHandler for MediaApp {
                 &entries,
                 backdrop,
             );
+            modal_open.set(false);
             if let Some(cmd) = chosen {
                 *out_slot.borrow_mut() = Some(cmd);
-                wake.wake();
             }
+            // Always wake the host so `update_animation_targets` resumes video pacing even when
+            // the menu was dismissed without choosing an item.
+            wake.wake();
             None
         }))
     }
@@ -2992,5 +3104,205 @@ mod tests {
         assert!(!motion.is_moving());
         assert_eq!(motion.hud_alpha.value, 1.0);
         assert_eq!(motion.playlist_slide.value, 0.0);
+    }
+
+    #[test]
+    fn dynamic_damage_stays_empty_during_hidden_hud_video_with_static_subtitles() {
+        let layout = Layout::compute(LayoutInput {
+            width: 1280,
+            height: 720,
+            dpi_scale: 1.0,
+            full_screen: false,
+            has_media: true,
+            has_video: true,
+            hud_alpha: 0.0,
+            playlist_progress: 0.0,
+            playlist_len: 0,
+            playlist_scroll_px: 0.0,
+        });
+        let sub_key_a = SubtitlePaintKey {
+            content_hash: 0xAA,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_w: 1280,
+            viewport_h: 720,
+        };
+        let sub_key_b = SubtitlePaintKey {
+            content_hash: 0xBB,
+            ..sub_key_a
+        };
+
+        let mut prev = UiVisualState {
+            hud_alpha_q: 0,
+            subtitle_key: Some(sub_key_a),
+            ..UiVisualState::default()
+        };
+
+        // Advancing playback position across multiple frames & seconds with hidden HUD and static
+        // subtitles must produce ZERO UI overlay damage.
+        for pos_us in [1_000_000, 1_500_000, 2_000_000, 5_300_000] {
+            let mut damage = Damage::CLEAN;
+            compute_dynamic_damage(
+                &mut prev,
+                &DynamicUiInput {
+                    layout: &layout,
+                    has_media: true,
+                    has_video: true,
+                    position_us: pos_us,
+                    duration_us: Some(60_000_000),
+                    hud_alpha: 0.0,
+                    subtitle_key: Some(sub_key_a),
+                    chapter_idx: None,
+                    scrub_bounds: None,
+                    scrub_hover_pts_us: None,
+                    scrub_thumb_stamp: None,
+                    status_banner: None,
+                },
+                &mut damage,
+            );
+            assert!(
+                !damage.is_dirty(),
+                "hidden HUD + static subtitles must not trigger UI repaints at pos_us={pos_us}"
+            );
+        }
+
+        // Subtitle cue change marks only the subtitle viewport, not full-screen.
+        let mut sub_damage = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: true,
+                position_us: 6_000_000,
+                duration_us: Some(60_000_000),
+                hud_alpha: 0.0,
+                subtitle_key: Some(sub_key_b),
+                chapter_idx: None,
+                scrub_bounds: None,
+                scrub_hover_pts_us: None,
+                scrub_thumb_stamp: None,
+                status_banner: None,
+            },
+            &mut sub_damage,
+        );
+        assert!(sub_damage.is_dirty());
+        assert!(!sub_damage.full);
+        assert_eq!(sub_damage.parts.len(), 1);
+    }
+
+    #[test]
+    fn dynamic_damage_invalidates_only_hud_on_visible_second_or_seek_pixel_change() {
+        let layout = Layout::compute(LayoutInput {
+            width: 1040,
+            height: 640,
+            dpi_scale: 1.0,
+            full_screen: false,
+            has_media: true,
+            has_video: false,
+            hud_alpha: 1.0,
+            playlist_progress: 0.0,
+            playlist_len: 0,
+            playlist_scroll_px: 0.0,
+        });
+        let mut prev = UiVisualState {
+            elapsed_sec: 10,
+            seek_px: ((10_000_000.0 / 300_000_000.0) * layout.seek_track.width as f64).round()
+                as i32,
+            hud_alpha_q: 255,
+            ..UiVisualState::default()
+        };
+
+        // Tiny sub-second advance that changes neither visible second nor quantized seek pixel
+        // must produce zero damage.
+        let mut sub_tick = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: false,
+                position_us: 10_050_000,
+                duration_us: Some(300_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub_bounds: None,
+                scrub_hover_pts_us: None,
+                scrub_thumb_stamp: None,
+                status_banner: None,
+            },
+            &mut sub_tick,
+        );
+        assert!(!sub_tick.is_dirty());
+
+        // Advancing by 1 full second invalidates ONLY the HUD capsule bounds.
+        let mut sec_tick = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: false,
+                position_us: 11_000_000,
+                duration_us: Some(300_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub_bounds: None,
+                scrub_hover_pts_us: None,
+                scrub_thumb_stamp: None,
+                status_banner: None,
+            },
+            &mut sec_tick,
+        );
+        assert!(sec_tick.is_dirty());
+        assert!(!sec_tick.full);
+        assert_eq!(sec_tick.parts, vec![hud_capsule_bounds(&layout)]);
+    }
+
+    #[test]
+    fn animation_decision_pauses_when_minimized_or_modal_open_and_keeps_hud_for_menu() {
+        // Active video playback normally keeps animation pacer running.
+        let playing = compute_animation_decision(
+            false, false, false, true, true, false, false, false, false, false, false, false,
+        );
+        assert!(playing.should_animate);
+        assert!(!playing.hud_wanted);
+
+        // Minimized stops VSync animation pacer even while playback continues in background.
+        let minimized = compute_animation_decision(
+            true, false, false, true, true, true, true, false, false, false, false, true,
+        );
+        assert!(!minimized.should_animate);
+
+        // Open glass menu pauses host pacer while keeping HUD wanted.
+        let modal = compute_animation_decision(
+            false, true, false, true, true, true, false, false, false, false, false, false,
+        );
+        assert!(!modal.should_animate);
+        assert!(modal.hud_wanted);
+
+        // Pending menu keeps HUD wanted before modal handoff.
+        let pending = compute_animation_decision(
+            false, false, true, true, true, false, false, false, false, false, false, false,
+        );
+        assert!(pending.hud_wanted);
+
+        // Paused idle with settled springs -> 0% GPU/CPU at idle.
+        let idle = compute_animation_decision(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+        );
+        assert!(!idle.should_animate);
+    }
+
+    #[test]
+    fn minimize_cleanup_releases_framebuffer_and_clears_damage() {
+        let mut pixels = vec![0xFF_112233u32; 1920 * 1080];
+        let mut damage = Damage::FULL;
+        release_minimized_buffers(&mut pixels, &mut damage);
+        assert_eq!(pixels.len(), 0);
+        assert_eq!(pixels.capacity(), 0);
+        assert!(!damage.is_dirty());
     }
 }
