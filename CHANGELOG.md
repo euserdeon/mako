@@ -245,7 +245,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **Menus have the size and the strength of macOS'.** Letters are 13 px in rows of 24, shortcuts are paler, and a row under the pointer turns white. Everything that opens Mako's menu has it: the Dock, the menu bar, the desktop, the Finder and Sonari.
 - **The "…" of the Finder's toolbar has what macOS has there.** With nothing chosen it is about the folder: a new one in it, a tab of its own, *Get Info*, *Quick Look*, groups, order and view options. With something chosen it is the menu of the right button.
+- **Menu icons that looked alike are told apart.** Tabs have the shape of a tab, windows are open at the corner where the sign goes, and the sidebar and the preview are filled in. The rows that show the tab, path and status bars have no icon.
 - **Light letters on dark are as strong as on macOS.** They were about 20% thinner. The curve was measured on a Mac; dark letters on light were equal already and stay as they were. It is in the menu bar, the menus and every window.
 - **The Finder is quicker, and looks the same.** In a folder with 5000 files each step of a list draws in about a quarter of the time, the arrow keys too, and search in a third. The first window comes sooner, and what fades or is under the pointer draws only itself.
 - **The Finder asks before it deletes for good:** with Shift+Delete, in the Recycle Bin, and on a pen drive or a server, which have none. It used to delete at once.

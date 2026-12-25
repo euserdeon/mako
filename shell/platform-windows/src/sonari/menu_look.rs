@@ -1,6 +1,6 @@
 //! The look of Mako's menus, for Sonari's popovers.
 //!
-//! Rows are as tall as a menu's and sit 6 DIPs inside the edge. The corners are concentric with
+//! Rows sit 6 DIPs inside the edge. The corners are concentric with
 //! the accent pill, which slides from row to row on the menus' own spring. Text turns white
 //! under the pill.
 
@@ -9,8 +9,8 @@ use mako_ui::color::{mix_argb, with_alpha};
 use mako_ui::geom::{RectF, pill_overlap};
 use tidal_glass::math::{Spring1D, SpringParams};
 
-/// A menu row's height, in DIPs.
-pub(super) const ROW: f32 = shell_ui::MENU_ITEM_HEIGHT_DIPS;
+/// A row's height, in DIPs: taller than a menu's, for the switches and buttons there are in some.
+pub(super) const ROW: f32 = 28.0;
 /// A section heading's height, in DIPs.
 pub(super) const HEADING: f32 = 22.0;
 /// How far a separator's rule sits from the rows on either side, in DIPs.
@@ -25,7 +25,7 @@ const HOVER: SpringParams = SpringParams {
 
 /// `(corner radius, inset, pill radius)` in pixels at `scale`, as Mako's menus have them.
 pub(super) fn radii(scale: f32) -> (f32, f32, f32) {
-    shell_ui::concentric_menu_radii(scale)
+    shell_ui::concentric_radii_of_rows(ROW, scale)
 }
 
 /// The accent pill under the row the pointer is on.

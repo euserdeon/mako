@@ -60,7 +60,10 @@ use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
 use mako_ui::sdf::GlyphCache;
-use shell_ui::{MENU_SECTION_HEIGHT_DIPS, RectF};
+use shell_ui::{
+    MENU_DISABLED_ALPHA, MENU_LABEL_ALPHA, MENU_SECTION_HEIGHT_DIPS, MENU_SEPARATOR_HEIGHT_DIPS, MENU_SHORTCUT_ALPHA,
+    MENU_TEXT_DIPS, RectF,
+};
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
@@ -1809,11 +1812,7 @@ impl GlassMenuRuntime {
                         } else {
                             0.0
                         };
-                        let item_alpha = if *enabled {
-                            row_alpha
-                        } else {
-                            row_alpha * 0.40
-                        };
+                        let item_alpha = row_alpha * label_alpha(*enabled, white_t);
                         let base_col = if *destructive {
                             self.palette.destructive
                         } else {
@@ -1895,25 +1894,20 @@ impl GlassMenuRuntime {
                                 live_sc_x,
                                 ty,
                                 fg_col,
-                                (0.68 + 0.22 * white_t) * item_alpha,
+                                (MENU_SHORTCUT_ALPHA + (1.0 - MENU_SHORTCUT_ALPHA) * white_t) * row_alpha,
                                 clip_to_glass,
                             );
                         }
                     }
                     GlassMenuEntry::Submenu { items, .. } => {
                         // One with nothing in it is as grey as a command that cannot be used.
-                        let row_alpha = if items.is_empty() { row_alpha * 0.40 } else { row_alpha };
-                        let white_t = if items.is_empty() {
-                            0.0
+                        let usable = !items.is_empty();
+                        let white_t = if usable {
+                            row_hover_blend(live_y_f, row.height as f32, hover_y, hover_half_h, hover_amount)
                         } else {
-                            row_hover_blend(
-                            live_y_f,
-                            row.height as f32,
-                            hover_y,
-                            hover_half_h,
-                            hover_amount,
-                        )
+                            0.0
                         };
+                        let row_alpha = row_alpha * label_alpha(usable, white_t);
                         let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
                         let live_chevron_cx = cur_cx + (chevron_x_final - cx) * x_spread;
 
@@ -2221,6 +2215,11 @@ fn compute_submenu_origin(
     (x, y)
 }
 
+/// How strong a row's letters and icon are, `white_t` of the way under the pointer.
+fn label_alpha(enabled: bool, white_t: f32) -> f32 {
+    if enabled { MENU_LABEL_ALPHA + (1.0 - MENU_LABEL_ALPHA) * white_t } else { MENU_DISABLED_ALPHA }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_menu_runtime(
     placement_mode: MenuPlacementMode,
@@ -2240,18 +2239,16 @@ fn build_menu_runtime(
         return None;
     }
     let scale = dpi_scale.clamp(1.0, 2.5);
-    let font_px = (14.0 * scale).round() as i32;
-    let shortcut_font_px = (12.0 * scale).round() as i32;
+    let font_px = (MENU_TEXT_DIPS * scale).round() as i32;
     let section_font_px = (11.0 * scale).round() as i32;
     let font = OwnedFont::create_ui_font(font_px)?;
-    let shortcut_font = OwnedFont::create_ui_font(shortcut_font_px);
     let section_font = OwnedFont::create_section_font(section_font_px);
 
     let (corner_radius, inset_f, pill_radius) = concentric_menu_radii(scale);
     let inset = inset_f as i32;
     let item_h = (MENU_ITEM_HEIGHT_DIPS * scale).round() as i32;
     let section_h = (MENU_SECTION_HEIGHT_DIPS * scale).round() as i32;
-    let sep_h = (10.0 * scale).round() as i32;
+    let sep_h = (MENU_SEPARATOR_HEIGHT_DIPS * scale).round() as i32;
     let shadow_pad = (32.0 * scale).round() as i32;
 
     let mut max_label_w = 0i32;
@@ -2277,8 +2274,7 @@ fn build_menu_runtime(
                     max_label_w = max_label_w.max(m.width as i32);
                 }
                 let shortcut_mask = shortcut_text.as_deref().and_then(|sc| {
-                    let f = shortcut_font.as_ref().unwrap_or(&font);
-                    rasterize_label(f, sc, item_h)
+                    rasterize_label(&font, sc, item_h)
                 });
                 if let Some(ref sm) = shortcut_mask {
                     max_shortcut_w = max_shortcut_w.max(sm.width as i32);
@@ -3949,7 +3945,8 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
             return RenderedLabel { width: side, height: side, alpha };
         }
     };
-    let alpha = set::mask_at(symbol, side as u32, r * 2.35);
+    // As big as those drawn by Mako, whose drawings leave room round them.
+    let alpha = set::mask_at(symbol, side as u32, r * 2.1);
     RenderedLabel { width: side, height: side, alpha }
 }
 
@@ -4228,7 +4225,7 @@ mod tests {
         (size, crate::launcher::snapshots::over(&desktop, &glass))
     }
 
-    const EVERY_ICON: [GlassMenuIcon; 103] = {
+    const EVERY_ICON: [GlassMenuIcon; 100] = {
         use GlassMenuIcon as I;
         [
             I::Pin, I::Unpin, I::Close, I::Taskbar, I::Autostart, I::Appearance, I::Open, I::QuickLook, I::NewFolder,
@@ -4241,8 +4238,8 @@ mod tests {
             I::TurnLeft, I::TurnRight, I::Pdf, I::Summary, I::FolderOfChosen, I::EmptyTrash,
             I::Eject, I::Erase, I::Clipboard, I::DeselectAll, I::NewWindow, I::OpenInWindow, I::CloseWindow,
             I::OpenInTab, I::CloseTab, I::CloseOthers, I::NextTab, I::PreviousTab, I::HideOthers, I::Sort, I::Group,
-            I::FoldersFirst, I::TabBar, I::Sidebar, I::SidebarAdd, I::SidebarRemove, I::PreviewPane,
-            I::PathBar, I::StatusBar, I::ZoomIn, I::ZoomOut, I::ActualSize, I::Back, I::Forward, I::ParentFolder,
+            I::FoldersFirst, I::Sidebar, I::SidebarAdd, I::SidebarRemove, I::PreviewPane,
+            I::ZoomIn, I::ZoomOut, I::ActualSize, I::Back, I::Forward, I::ParentFolder,
             I::GoToFolder, I::Explorer, I::Recents, I::Pictures, I::Music, I::Videos, I::Applications, I::Server,
             I::SmartFolder, I::Light, I::GlassLight, I::GlassDark, I::Pace, I::More,
         ]

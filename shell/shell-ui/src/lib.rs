@@ -14,9 +14,10 @@ pub use dock_layout::{
     DockUiState, HitResult, HoverBlobLayout, IconSlotLayout, RectF,
 };
 pub use glass_menu::{
-    AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS,
-    MENU_SECTION_HEIGHT_DIPS, OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin,
-    concentric_menu_radii, open_fade_alpha,
+    AnchorPlacement, CLOSE_FADE_DURATION, GlassMenuEntry, GlassMenuIcon, MENU_DISABLED_ALPHA,
+    MENU_ITEM_HEIGHT_DIPS, MENU_LABEL_ALPHA, MENU_SECTION_HEIGHT_DIPS, MENU_SEPARATOR_HEIGHT_DIPS, MENU_SHORTCUT_ALPHA,
+    MENU_TEXT_DIPS, OPEN_FADE_DURATION, close_fade_alpha, compute_menu_origin,
+    concentric_menu_radii, concentric_radii_of_rows, open_fade_alpha,
 };
 pub use menu_bar_layout::{
     BackdropLuma, BarVeil, MENU_BAR_EDGE_PAD_DIP, MENU_BAR_HEIGHT_DIP,

@@ -6,19 +6,23 @@ use shell_ui::GlassMenuIcon;
 use crate::line_icons;
 use crate::line_icons::Shape::{self, Circle, Dot, Path, Rect, Solid};
 
-/// A window, and the line under its title.
+/// A window.
 const WINDOW: Shape = Rect(3.0, 4.6, 18.0, 14.8, 2.6);
-const TITLE: Shape = Path("M3 9h18");
-/// The line round a window's tabs, the first of them open.
-const TABS: Shape = Path("M12 4.6V9h9");
+/// The part of it down its left side.
+const SIDE: Shape = Solid(&[Path("M8.2 4.6H5.6A2.6 2.6 0 0 0 3 7.2v9.6a2.6 2.6 0 0 0 2.6 2.6h2.6z")]);
+/// A window and its title, open at the corner where what is done to it goes.
+const OPEN_WINDOW: Shape =
+    Path("M21 10.6V6.6A2.6 2.6 0 0 0 18.4 4H4.6A2.6 2.6 0 0 0 2 6.6v9.8A2.6 2.6 0 0 0 4.6 19h6.8");
+const TITLE: Shape = Path("M2 8.4h19");
+/// A tab, on the edge of the page it belongs to.
+const TAB: Shape = Path(
+    "M1.6 19.6h1.2a2.4 2.4 0 0 0 2.4-2.4V7.4A2.8 2.8 0 0 1 8 4.6h8a2.8 2.8 0 0 1 2.8 2.8v9.8a2.4 2.4 0 0 0 2.4 \
+     2.4h1.2",
+);
 const FOLDER: Shape = Path(
     "M3 17V7a2.2 2.2 0 0 1 2.2-2.2h3.4a2.2 2.2 0 0 1 1.5.6l1 .9a2.2 2.2 0 0 0 1.5.6h6.2A2.2 2.2 0 0 1 \
      21 9.1V17a2.2 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 17z",
 );
-/// What a window is about, in the middle of what is under its title.
-const PLUS: Shape = Path("M9.6 14.2h4.8M12 11.8v4.8");
-const ONWARD: Shape = Path("M8.4 14.2h7.2M13 11.6l2.6 2.6-2.6 2.6");
-const CROSS: Shape = Path("M9.7 11.9l4.6 4.6M14.3 11.9l-4.6 4.6");
 /// A magnifying glass.
 const LENS: Shape = Circle(10.4, 10.4, 7.0);
 const HANDLE: Shape = Path("M15.6 15.6l5 5");
@@ -52,13 +56,20 @@ fn shapes(icon: GlassMenuIcon) -> Option<&'static [Shape]> {
             Circle(18.4, 5.8, 2.4),
             Path("M8 18.2h7.4a3.1 3.1 0 0 0 0-6.2H8.6a3.1 3.1 0 0 1 0-6.2H16"),
         ],
-        I::Explorer => &[FOLDER, Path("M9.6 16.2l4.8-4.8M10.4 11.4h4v4")],
-        I::NewWindow => &[WINDOW, TITLE, PLUS],
-        I::OpenInWindow => &[WINDOW, TITLE, ONWARD],
-        I::CloseWindow => &[WINDOW, TITLE, CROSS],
-        I::NewTab => &[WINDOW, TABS, PLUS],
-        I::OpenInTab => &[WINDOW, TABS, ONWARD],
-        I::CloseTab => &[WINDOW, TABS, CROSS],
+        // Out of the Finder: the arrow leaves the folder.
+        I::Explorer => &[
+            Path(
+                "M20.4 13.4V17a2.2 2.2 0 0 1-2.2 2.2h-13A2.2 2.2 0 0 1 3 17V7a2.2 2.2 0 0 1 2.2-2.2h3.4a2.2 2.2 0 0 1 \
+                 1.5.6l1.2 1.1",
+            ),
+            Path("M13 12.2l8.2-8.2M15.2 4h6v6"),
+        ],
+        I::NewWindow => &[OPEN_WINDOW, TITLE, Path("M14.4 17.6h7.6M18.2 13.8v7.6")],
+        I::OpenInWindow => &[OPEN_WINDOW, TITLE, Path("M15 20.8l6.4-6.4M15.8 14.4h5.6V20")],
+        I::CloseWindow => &[OPEN_WINDOW, TITLE, Path("M15.2 14.6l6 6M21.2 14.6l-6 6")],
+        I::NewTab => &[TAB, Path("M12 9v7M8.5 12.5h7")],
+        I::OpenInTab => &[TAB, Path("M9 15.6l6-6M10.2 9.6H15v4.8")],
+        I::CloseTab => &[TAB, Path("M9.2 9.6l5.6 5.6M14.8 9.6l-5.6 5.6")],
         I::CloseOthers => &[
             Rect(3.0, 8.2, 12.8, 12.8, 2.6),
             Path("M6.6 11.8l5.6 5.6M12.2 11.8l-5.6 5.6"),
@@ -77,16 +88,23 @@ fn shapes(icon: GlassMenuIcon) -> Option<&'static [Shape]> {
         I::ParentFolder => &[FOLDER, Path("M12 16.6v-6M9.2 13.2l2.8-2.8 2.8 2.8")],
         I::GoToFolder => &[FOLDER, Path("M8.4 13.2h7.2M13 10.6l2.6 2.6-2.6 2.6")],
         I::MoveHere => &[FOLDER, Path("M12 10.2v6M9.2 13.6l2.8 2.8 2.8-2.8")],
-        I::SmartFolder => &[FOLDER, Circle(11.2, 12.4, 2.5), Path("M13.2 14.4l2.4 2.4")],
-        I::Sidebar => &[WINDOW, Path("M8.8 4.6v14.8")],
-        I::SidebarAdd => &[WINDOW, Path("M8.8 4.6v14.8"), Path("M12.6 12h5.2M15.2 9.4v5.2")],
-        I::SidebarRemove => &[WINDOW, Path("M8.8 4.6v14.8"), Path("M11.8 12h6.4")],
-        I::PreviewPane => &[WINDOW, Path("M15.2 4.6v14.8")],
-        I::TabBar => &[WINDOW, TABS],
-        I::PathBar => &[WINDOW, Path("M3 13h18"), Path("M6.4 16.2h1.6M11.2 16.2h1.6M16 16.2h1.6")],
-        I::StatusBar => {
-            &[WINDOW, Path("M3 14.8h18"), Solid(&[Path("M3 14.8h18v2a2.6 2.6 0 0 1-2.6 2.6H5.6A2.6 2.6 0 0 1 3 16.8z")])]
-        }
+        I::SmartFolder => &[
+            Path(
+                "M20.4 9.4V9a2.2 2.2 0 0 0-2.2-2.2h-6.4a2.2 2.2 0 0 1-1.5-.6l-1-.9a2.2 2.2 0 0 0-1.5-.6H4.6A2.2 2.2 0 0 0 \
+                 2.4 6.9V17a2.2 2.2 0 0 0 2.2 2.2h5",
+            ),
+            Circle(15.8, 15.4, 3.7),
+            Path("M18.6 18.2l3 3"),
+        ],
+        I::Sidebar => &[WINDOW, SIDE],
+        I::SidebarAdd => &[WINDOW, SIDE, Path("M11.4 12h6.8M14.8 8.6v6.8")],
+        I::SidebarRemove => &[WINDOW, SIDE, Path("M11.4 12h6.8")],
+        // The files, and beside them the one that is chosen.
+        I::PreviewPane => &[
+            Path("M2.4 4.8h4.6M2.4 12h4.6M2.4 19.2h4.6"),
+            Rect(11.0, 4.0, 10.0, 16.0, 2.4),
+            Solid(&[Rect(11.0, 4.0, 10.0, 16.0, 2.4)]),
+        ],
         I::EmptyTrash => &[
             Path("M6 10l.8 8.6A2.2 2.2 0 0 0 9 20.6h6a2.2 2.2 0 0 0 2.2-2L18 10z"),
             Path("M4.6 7.4l13-4"),
@@ -187,14 +205,14 @@ mod tests {
     use super::*;
     use crate::line_icons::Outline;
 
-    const OWN: [GlassMenuIcon; 49] = {
+    const OWN: [GlassMenuIcon; 46] = {
         use GlassMenuIcon as I;
         [
             I::Compress, I::Extract, I::Print, I::Alias, I::CopyPath, I::Explorer, I::NewWindow, I::OpenInWindow,
             I::CloseWindow, I::NewTab, I::OpenInTab, I::CloseTab, I::CloseOthers, I::NextTab, I::PreviousTab,
             I::Summary, I::Applications, I::FolderOfChosen, I::ParentFolder, I::GoToFolder, I::MoveHere,
-            I::SmartFolder, I::Sidebar, I::SidebarAdd, I::SidebarRemove, I::PreviewPane, I::TabBar, I::PathBar,
-            I::StatusBar, I::EmptyTrash, I::Eject, I::Erase, I::Clipboard, I::DeselectAll, I::Sort, I::Group,
+            I::SmartFolder, I::Sidebar, I::SidebarAdd, I::SidebarRemove, I::PreviewPane, I::EmptyTrash,
+            I::Eject, I::Erase, I::Clipboard, I::DeselectAll, I::Sort, I::Group,
             I::FoldersFirst, I::ZoomIn, I::ZoomOut, I::ActualSize, I::Server, I::TurnLeft, I::TurnRight, I::Pdf,
             I::Terminal, I::HideOthers, I::Light, I::GlassLight, I::GlassDark,
         ]

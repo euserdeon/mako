@@ -3,8 +3,19 @@
 
 use shell_core::ScreenRect;
 
-/// Standard height of an interactive menu or pop-up row, in DIPs.
-pub const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
+/// Standard height of an interactive menu or pop-up row, in DIPs: a Mac's, as are the letters' size,
+/// a separator's height and how strong a shortcut is.
+pub const MENU_ITEM_HEIGHT_DIPS: f32 = 24.0;
+/// How tall the letters of a row and of its shortcut are, in DIPs.
+pub const MENU_TEXT_DIPS: f32 = 13.0;
+/// The height of the line between two groups of rows, in DIPs.
+pub const MENU_SEPARATOR_HEIGHT_DIPS: f32 = 11.0;
+/// How strong the letters and the icon of a row are; under the pointer they are all there.
+pub const MENU_LABEL_ALPHA: f32 = 0.86;
+/// How strong a shortcut is beside the name of its row.
+pub const MENU_SHORTCUT_ALPHA: f32 = 0.30;
+/// How strong a row is that cannot be used now.
+pub const MENU_DISABLED_ALPHA: f32 = 0.35;
 
 /// Compact height of a non-interactive section header row, in DIPs.
 pub const MENU_SECTION_HEIGHT_DIPS: f32 = 20.0;
@@ -19,8 +30,14 @@ pub const CLOSE_FADE_DURATION: f32 = 0.120;
 /// Returns `(outer_radius, inset, pill_radius)` in physical pixels for `scale`.
 #[inline]
 pub fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
+    concentric_radii_of_rows(MENU_ITEM_HEIGHT_DIPS, scale)
+}
+
+/// The same for rows of another height, `row` DIPs.
+#[inline]
+pub fn concentric_radii_of_rows(row: f32, scale: f32) -> (f32, f32, f32) {
     let inset = (6.0 * scale).round();
-    let pill_radius = (MENU_ITEM_HEIGHT_DIPS * scale).round() * 0.5;
+    let pill_radius = (row * scale).round() * 0.5;
     (pill_radius + inset, inset, pill_radius)
 }
 
@@ -268,13 +285,10 @@ pub enum GlassMenuIcon {
     Group,
     FoldersFirst,
     HiddenFiles,
-    TabBar,
     Sidebar,
     SidebarAdd,
     SidebarRemove,
     PreviewPane,
-    PathBar,
-    StatusBar,
     ZoomIn,
     ZoomOut,
     ActualSize,
@@ -501,7 +515,8 @@ mod tests {
 
     #[test]
     fn concentric_menu_radii_and_fade_curves_hold() {
-        assert_eq!(concentric_menu_radii(1.0), (20.0, 6.0, 14.0));
+        assert_eq!(concentric_menu_radii(1.0), (18.0, 6.0, 12.0));
+        assert_eq!(concentric_radii_of_rows(28.0, 1.0), (20.0, 6.0, 14.0));
         for scale in [1.0_f32, 1.1, 1.25, 1.5, 2.0, 2.5] {
             let (outer_r, inset, inner_r) = concentric_menu_radii(scale);
             assert_eq!(outer_r - inset, inner_r);
