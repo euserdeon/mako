@@ -31,7 +31,8 @@ use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, InspectorActionKind, hit_test};
-use crate::layout::{FinderLayout, StripDeed};
+use crate::layout::{FinderLayout, ListRowLayout, StripDeed};
+use crate::repaint::{FilesRepaint, overlap};
 use crate::scroll::SmoothScroller;
 
 pub use commands::{FinderCommand, MenuFacts, Place, Spacing};
@@ -582,10 +583,9 @@ pub struct FinderController {
     viewport_height: f32,
     dpi_scale: f32,
     dirty: DirtyRegion,
-    /// The only part of the files that has to be drawn again, when `dirty` has `CONTENT` and it
-    /// is not all of them.
-    dirty_part: Option<RectF>,
-    taken_part: Option<RectF>,
+    /// What of the files has to be drawn again, when `dirty` has `CONTENT`.
+    files_repaint: FilesRepaint,
+    taken_repaint: FilesRepaint,
     perf_trace: bool,
     layout_samples_us: Vec<u64>,
     typeahead_buf: String,
@@ -629,8 +629,8 @@ impl FinderController {
             viewport_height: height,
             dpi_scale,
             dirty: DirtyRegion::FULL,
-            dirty_part: None,
-            taken_part: None,
+            files_repaint: FilesRepaint::all(),
+            taken_repaint: FilesRepaint::all(),
             perf_trace: false,
             layout_samples_us: Vec::new(),
             typeahead_buf: String::new(),
@@ -843,28 +843,55 @@ impl FinderController {
     pub fn mark_dirty(&mut self, region: DirtyRegion) {
         self.dirty = self.dirty.union(region);
         if region.contains(DirtyRegion::CONTENT) {
-            self.dirty_part = None;
+            self.files_repaint = FilesRepaint::all();
         }
     }
 
     /// Only `part` of the files looks different.
     fn mark_content_part(&mut self, part: RectF) {
-        if !self.dirty.contains(DirtyRegion::CONTENT) {
-            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
-            self.dirty_part = Some(part);
-        } else if let Some(before) = self.dirty_part {
-            self.dirty_part = Some(union_rect(before, part));
-        }
+        self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        self.files_repaint.mark(part);
     }
 
     pub fn take_dirty(&mut self) -> DirtyRegion {
-        self.taken_part = self.dirty_part.take();
-        std::mem::replace(&mut self.dirty, DirtyRegion::NONE)
+        let repaint = std::mem::take(&mut self.files_repaint);
+        let dirty = std::mem::replace(&mut self.dirty, DirtyRegion::NONE);
+        self.taken_repaint = if dirty.contains(DirtyRegion::CONTENT) { repaint } else { FilesRepaint::all() };
+        dirty
     }
 
-    /// The part of the files that the `CONTENT` of the last `take_dirty` is about: `None` is all.
-    pub fn content_part(&self) -> Option<RectF> {
-        self.taken_part
+    /// What of the files the `CONTENT` of the last `take_dirty` is about.
+    pub fn taken_repaint(&self) -> &FilesRepaint {
+        &self.taken_repaint
+    }
+
+    /// Puts the files where the scrolls are. What was on the screen only goes somewhere else, and
+    /// the rest is drawn.
+    fn scroll_files(&mut self) {
+        let (down, across) = (self.content_scroll.offset(), self.miller_scroll_x.offset());
+        let slides = self.layout.scroll_content(&self.model, down, across);
+        // These stay where they are over the files that go by.
+        let tab = self.model.active_tab();
+        let is_covered = self.marquee_rect.is_some() || self.model.drag.is_some() || tab.load_error.is_some();
+        let Some(slides) = slides.filter(|_| !is_covered) else {
+            return self.mark_dirty(DirtyRegion::CONTENT);
+        };
+        let across = self.bar_across();
+        for slide in slides {
+            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+            // So do the scrollbars: they are drawn again there, and the files where they went to.
+            let down = (slide.dy != 0).then(|| scrollbar_strip(slide.area, self.layout.scale));
+            let bars = || down.into_iter().chain(across);
+            bars().for_each(|bar| self.files_repaint.mark(bar));
+            self.files_repaint.slide(slide);
+            bars().for_each(|bar| self.files_repaint.mark(bar));
+        }
+    }
+
+    /// Where the scrollbar that goes across is drawn, under the columns or the gallery's row.
+    fn bar_across(&self) -> Option<RectF> {
+        let files = self.layout.gallery.map_or(self.layout.content_viewport, |gallery| gallery.strip);
+        (self.miller_scroll_x.max_offset > 0.5).then(|| scrollbar_strip_below(files, self.layout.scale))
     }
 
     /// Where `hit` looks different under the pointer, for what lies among the files.
@@ -955,6 +982,8 @@ impl FinderController {
         if self.model.quick_look.is_some() {
             self.mark_dirty(DirtyRegion::FILM);
         } else {
+            // A frame on the screen went with the files since then.
+            self.mark_content_part(self.files_repaint.place_now(rect));
             self.mark_content_part(rect);
         }
     }
@@ -988,6 +1017,50 @@ impl FinderController {
             let cell = self.layout.icon_cells.iter().find(|cell| cell.visible_idx == idx)?;
             Some(inflate(cell.rect, 4.0 * self.layout.scale))
         })
+    }
+
+    /// Has the files that `looks_new` is true for drawn again, wherever they are on the screen:
+    /// their pictures came.
+    pub fn mark_files(&mut self, looks_new: impl Fn(&FileEntry) -> bool) {
+        let (model, layout) = (&self.model, &self.layout);
+        let (tab, view, around) = (model.active_tab(), layout.content_viewport, 2.0 * layout.scale);
+        let is_new = |idx: usize| tab.visible_entry(idx).is_some_and(&looks_new);
+        let rows = layout.list_rows.iter().filter(|row| is_new(row.visible_idx)).map(|row| row.rect);
+        let cells = layout.icon_cells.iter().filter(|cell| is_new(cell.visible_idx));
+        let in_columns = layout.miller_columns.iter().flat_map(|column| {
+            let files = tab.miller_columns.get(column.col_idx).map_or(&[][..], |col| &col.entries);
+            let new = |row: &&ListRowLayout| files.get(row.visible_idx).is_some_and(&looks_new);
+            column.rows.iter().filter(new).map(|row| row.rect)
+        });
+        let of_files = rows.chain(cells.map(|cell| inflate(cell.icon_rect, around))).chain(in_columns);
+        let mut parts: Vec<RectF> = of_files.filter_map(|part| overlap(part, view)).collect();
+        // And those that are shown large, while there is no more than the picture of them.
+        let is_chosen = |view| tab.active_entry_for_view(view).is_some_and(&looks_new);
+        let is_read = model.gallery.as_ref().is_some_and(|shown| {
+            matches!(shown.content, QuickLookContent::Image { .. } | QuickLookContent::PdfPage { .. } | QuickLookContent::Text { .. })
+        });
+        parts.extend(layout.gallery.filter(|_| !is_read && is_chosen(ViewMode::Gallery)).map(|gallery| gallery.stage));
+        parts.extend(layout.miller_inspector.filter(|_| is_chosen(ViewMode::Columns)).map(|panel| inflate(panel.preview_rect, around)));
+        if let Some(panel) = &layout.preview_inspector
+            && tab.selected_entries().into_iter().any(&looks_new)
+        {
+            parts.push(panel.rect);
+        }
+        let is_looked_at = model.quick_look.as_ref().is_some_and(|shown| looks_new(&shown.entry));
+        for part in parts {
+            self.mark_content_part(part);
+        }
+        if is_looked_at {
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    /// Whether files are going by: the wheel turned, or the scrollbar is held.
+    pub fn is_scrolling(&self) -> bool {
+        self.content_scroll.is_scrolling()
+            || self.miller_scroll_x.is_scrolling()
+            || self.model.active_tab().miller_columns.iter().any(|col| col.scroll.is_scrolling())
+            || matches!(self.resize_drag, Some(ResizeDrag::Scrollbar { .. } | ResizeDrag::MillerScrollbar { .. }))
     }
 
     pub fn is_animating(&self) -> bool {
@@ -1034,7 +1107,7 @@ impl FinderController {
         let alpha = self.miller_scroll_x.scrollbar_alpha;
         moving |= self.miller_scroll_x.step(dt);
         if self.miller_scroll_x.scrollbar_alpha != alpha {
-            faded.push(self.layout.gallery.map_or(self.layout.content_viewport, |gallery| gallery.strip));
+            faded.extend(self.bar_across());
         }
         for (idx, col) in self.model.active_tab_mut().miller_columns.iter_mut().enumerate() {
             let alpha = col.scroll.scrollbar_alpha;
@@ -1049,11 +1122,8 @@ impl FinderController {
             self.content_scroll.offset(),
             self.miller_scroll_x.offset(),
         );
-        match self.layout.gallery {
-            // The file that is shown large stays where it is.
-            Some(gallery) if content_scrolled => faded.push(gallery.strip),
-            _ if content_scrolled => self.mark_dirty(DirtyRegion::CONTENT),
-            _ => {}
+        if content_scrolled {
+            self.scroll_files();
         }
         for strip in faded {
             self.mark_content_part(strip);
@@ -1065,12 +1135,6 @@ impl FinderController {
         if sidebar_scrolled {
             self.recompute_layout();
             self.snap_sidebar_physics();
-        } else if content_scrolled {
-            self.layout.place_content(
-                &self.model,
-                self.content_scroll.offset(),
-                self.miller_scroll_x.offset(),
-            );
         }
         let rows = FinderSidebarRows {
             layout: &self.layout,
@@ -1393,6 +1457,7 @@ impl FinderController {
         let prev_sidebar = self.sidebar_scroll.offset();
         let prev_content = self.content_scroll.offset();
         let prev_miller_x = self.miller_scroll_x.offset();
+        let placed_at = std::mem::take(&mut self.layout.placed_at);
         self.model.sync_grouping();
         self.layout = FinderLayout::compute(
             &self.model,
@@ -1445,6 +1510,9 @@ impl FinderController {
                 self.miller_scroll_x.offset(),
             );
             self.layout.chrome.maximized = self.chrome.maximized;
+        }
+        if self.layout.placed_at != placed_at {
+            self.mark_dirty(DirtyRegion::CONTENT);
         }
         let active_view_rect = self.view_mode_rect(self.model.config.view_mode);
         self.view_glide
@@ -1642,8 +1710,7 @@ impl FinderController {
                         let target = rel * self.content_scroll.max_offset;
                         self.content_scroll.jump_to(target);
                         self.content_scroll.scrollbar_alpha = 1.0;
-                        self.recompute_layout();
-                        self.mark_dirty(DirtyRegion::CONTENT);
+                        self.scroll_files();
                     }
                 }
                 ResizeDrag::MillerScrollbar {
@@ -1666,8 +1733,7 @@ impl FinderController {
                         col.scroll.jump_to(target);
                         col.scroll.scrollbar_alpha = 1.0;
                     }
-                    self.recompute_layout();
-                    self.mark_dirty(DirtyRegion::CONTENT);
+                    self.scroll_files();
                 }
             }
             return;
@@ -2648,19 +2714,15 @@ impl FinderController {
             if mods.shift || delta_x.abs() > 0.01 {
                 let dx = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
                 self.miller_scroll_x.scroll_by(dx * 68.0 * ui_scale);
-                self.mark_dirty(DirtyRegion::CONTENT);
                 return;
             }
             // Scroll the Miller column under the cursor directly
-            for col_layout in &self.layout.miller_columns {
-                if col_layout.rect.contains(x, y) {
-                    let col_idx = col_layout.col_idx;
-                    if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
-                        col.scroll.scroll_by(-delta_y * 54.0 * content_scale);
-                        self.mark_dirty(DirtyRegion::CONTENT);
-                    }
-                    return;
-                }
+            if let Some(under) = self.layout.miller_columns.iter().find(|column| column.rect.contains(x, y))
+                && let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(under.col_idx)
+            {
+                col.scroll.scroll_by(-delta_y * 54.0 * content_scale);
+                let bar = scrollbar_strip(under.rect, ui_scale);
+                self.mark_content_part(bar);
             }
             return;
         }
@@ -2677,12 +2739,13 @@ impl FinderController {
             }
             let along = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
             self.miller_scroll_x.scroll_by(along * 68.0 * ui_scale);
-            self.mark_content_part(gallery.strip);
+            self.mark_content_part(scrollbar_strip_below(gallery.strip, ui_scale));
             return;
         }
 
+        // The files go at the next frame: for now the scrollbar shows.
         self.content_scroll.scroll_by(-delta_y * 68.0 * content_scale);
-        self.mark_dirty(DirtyRegion::CONTENT);
+        self.mark_content_part(scrollbar_strip(self.layout.content_viewport, ui_scale));
     }
 
     fn handle_key_down(&mut self, key: KeyCode, mods: Modifiers, effects: &mut Vec<FinderEffect>) {
@@ -4734,15 +4797,16 @@ impl FinderController {
     }
 }
 
-fn union_rect(a: RectF, b: RectF) -> RectF {
-    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    RectF::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
-}
-
 /// Where the overlay scrollbar at the right of `viewport` is drawn, under the pointer or not.
 fn scrollbar_strip(viewport: RectF, scale: f32) -> RectF {
     let width = 14.0 * scale;
     RectF::new(viewport.right() - width, viewport.y, width, viewport.height)
+}
+
+/// The same of the one at the bottom.
+fn scrollbar_strip_below(viewport: RectF, scale: f32) -> RectF {
+    let height = 14.0 * scale;
+    RectF::new(viewport.x, viewport.bottom() - height, viewport.width, height)
 }
 
 fn rects_intersect(a: RectF, b: RectF) -> bool {
@@ -5317,7 +5381,8 @@ mod tests {
         ctrl.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, mods: Modifiers::default() });
         ctrl.step_animations(1.0 / 60.0);
         assert_eq!(ctrl.take_dirty(), DirtyRegion::CONTENT);
-        assert!(ctrl.content_part().is_some_and(|part| part.y >= gallery.strip.y - 1.0));
+        let repaint = ctrl.taken_repaint();
+        assert!(!repaint.is_all() && repaint.parts().iter().all(|part| part.y >= gallery.strip.y - 1.0));
     }
 
     #[test]

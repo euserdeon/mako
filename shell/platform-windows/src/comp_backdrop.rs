@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use shell_core::{DockThemeMode, GlassProfile, ScreenRect};
+use shell_core::{DockThemeMode, GlassProfile, MovedPixels, ScreenRect};
 use windows::Foundation::{IPropertyValue, PropertyValue, TypedEventHandler};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
@@ -717,6 +717,21 @@ impl HostBackdrop {
         Ok(())
     }
 
+    /// [`Self::present_overlay_solid_mask`] for a frame that has pixels of the last one in other
+    /// places: the graphics card has those already, and they go there without being sent again.
+    pub(crate) fn present_overlay_moved(
+        &mut self,
+        rect: ScreenRect,
+        overlay: &[u32],
+        moved: &[MovedPixels],
+        dirty_rects: &[ScreenRect],
+    ) -> Result<()> {
+        let is_kept = self.overlay_ready && surface_size(rect) == self.size;
+        let has_to_be_sent = |moved: &&MovedPixels| !is_kept || self.overlay_surface.scroll(moved).is_err();
+        let sent: Vec<ScreenRect> = moved.iter().filter(has_to_be_sent).map(|moved| moved.area).collect();
+        self.present_overlay_solid_mask(rect, overlay, &[dirty_rects, &sent].concat())
+    }
+
     /// Presents a premultiplied-BGRA foreground `overlay` over a window's glass: all of it at
     /// first and in a new size, `dirty_rects` of it from then on.
     pub(crate) fn present_overlay_solid_mask(
@@ -1212,6 +1227,15 @@ impl DrawingSurface {
         brush.SetHorizontalAlignmentRatio(0.0)?;
         brush.SetVerticalAlignmentRatio(0.0)?;
         Ok(brush)
+    }
+
+    /// Has the pixels of `moved.area` go where they are now, and nothing outside it change.
+    fn scroll(&self, moved: &MovedPixels) -> Result<()> {
+        let MovedPixels { area, dx, dy } = *moved;
+        let area = RECT { left: area.x, top: area.y, right: area.right(), bottom: area.bottom() };
+        // SAFETY: Both rects outlive the call, and no `BeginDraw` waits for its `EndDraw` here.
+        unsafe { self.interop.Scroll(Some(&raw const area), Some(&raw const area), dx, dy) }
+            .map_err(|error| draw_error("Scroll", error))
     }
 
     fn upload(&self, size: SizeInt32, pixels: &[u32]) -> Result<()> {

@@ -19,7 +19,7 @@ use mako_chrome::{
     WindowCapabilities,
 };
 use shell_core::app_menus::{AppCommand, AppMenu, Key};
-use shell_core::{GlassProfile, ScreenRect};
+use shell_core::{GlassProfile, MovedPixels, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -1281,14 +1281,26 @@ impl MakoAppWindow {
         pixels: &[u32],
         dirty_rects: &[ScreenRect],
     ) -> Result<(), PortError> {
-        if width == 0 || height == 0 || dirty_rects.is_empty() {
+        self.present_moved(width, height, pixels, &[], dirty_rects)
+    }
+
+    /// [`Self::present_rects`], when `pixels` has some of the last frame's in other places.
+    pub fn present_moved(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u32],
+        moved: &[MovedPixels],
+        dirty_rects: &[ScreenRect],
+    ) -> Result<(), PortError> {
+        if width == 0 || height == 0 || (dirty_rects.is_empty() && moved.is_empty()) {
             return Ok(());
         }
         self.update_window_corners();
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
             return hb
-                .present_overlay_solid_mask(rect, pixels, dirty_rects)
+                .present_overlay_moved(rect, pixels, moved, dirty_rects)
                 .map_err(|e| PortError::OsError {
                     op: "HostBackdrop::present",
                     message: e.to_string(),
@@ -1311,7 +1323,7 @@ impl MakoAppWindow {
                 message: "null HDC".to_string(),
             });
         }
-        for &r in dirty_rects {
+        for r in dirty_rects.iter().copied().chain(moved.iter().map(|moved| moved.area)) {
             if r.is_empty() {
                 continue;
             }

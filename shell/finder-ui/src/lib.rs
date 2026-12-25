@@ -5,6 +5,7 @@
 pub mod controller;
 pub mod hit_test;
 pub mod layout;
+pub mod repaint;
 pub mod scroll;
 
 pub use controller::{
@@ -20,4 +21,5 @@ pub use layout::{
     SidebarSectionLayout, TabItemLayout, ToolbarLayout, TrafficLightsLayout, visible_index_range,
 };
 pub use mako_chrome::{ChromeHitTarget, ChromeLayout, WindowChromeState};
+pub use repaint::{FilesRepaint, Slide};
 pub use scroll::SmoothScroller;

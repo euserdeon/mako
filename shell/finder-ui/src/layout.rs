@@ -11,6 +11,8 @@ use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_core::i18n::finder_strings;
 use shell_ui::RectF;
 
+use crate::repaint::{Slide, overlap};
+
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
 #[inline]
 pub fn visible_index_range(
@@ -476,7 +478,7 @@ pub struct FinderLayout {
     pub scrollbar_track: RectF,
     pub scrollbar_thumb: Option<RectF>,
     /// The offsets the files were placed at: of the view, across the columns, and of each column.
-    placed_at: (f32, f32, Vec<f32>),
+    pub(crate) placed_at: (f32, f32, Vec<f32>),
 
     // Quick Look, Go to Folder & Batch Rename floating modals
     pub quick_look: Option<QuickLookLayout>,
@@ -1634,6 +1636,32 @@ impl FinderLayout {
         self.placed_at.1 = miller_scroll_x;
         self.placed_at.2.clear();
         self.placed_at.2.extend(active_tab.miller_columns.iter().map(|col| col.scroll.offset().round()));
+    }
+
+    /// [`Self::place_content`], and how it moved the files that were on the screen. `None` when
+    /// they did not just go somewhere else.
+    pub fn scroll_content(&mut self, model: &FinderModel, content_scroll_y: f32, miller_scroll_x: f32) -> Option<Vec<Slide>> {
+        let (y, x, columns) = std::mem::take(&mut self.placed_at);
+        self.place_content(model, content_scroll_y, miller_scroll_x);
+        let (down, across) = ((y - self.placed_at.0) as i32, (x - self.placed_at.1) as i32);
+        let view = self.content_viewport;
+        let mut slides = match model.config.view_mode {
+            ViewMode::List | ViewMode::Icons => vec![Slide { area: view, dx: 0, dy: down }],
+            ViewMode::Gallery => vec![Slide { area: self.gallery?.strip, dx: across, dy: 0 }],
+            ViewMode::Columns => {
+                if columns.len() != self.miller_columns.len() {
+                    return None;
+                }
+                let of_columns = self.miller_columns.iter().zip(columns).zip(&self.placed_at.2);
+                let slides = of_columns.filter_map(|((column, before), now)| {
+                    Some(Slide { area: overlap(column.rect, view)?, dx: 0, dy: (before - now) as i32 })
+                });
+                // The columns are where they went across to by now, so that comes first.
+                std::iter::once(Slide { area: view, dx: across, dy: 0 }).chain(slides).collect()
+            }
+        };
+        slides.retain(|slide| (slide.dx, slide.dy) != (0, 0));
+        Some(slides)
     }
 
     /// The group a file is in, and its place in it.

@@ -17,7 +17,7 @@ mod sidebar_glyphs;
 pub mod syntax;
 pub mod text;
 
-pub use finder_renderer::{FinderRenderContext, FinderRenderer, PlayingFilm};
+pub use finder_renderer::{FinderRenderContext, FinderRenderer, Painted, PlayingFilm};
 pub use icon_cache::IconLruCache;
 pub use icons::{
     FileIconVariant, MacIconAtlas, ToolbarIconKind, frame_film_thumbnail, frame_image_thumbnail, frame_pdf_thumbnail,

@@ -347,7 +347,8 @@ impl SmoothScroller {
         self.is_scrolling() || self.fade_hold_secs > 0.0 || self.scrollbar_alpha > 0.01
     }
 
-    fn is_scrolling(&self) -> bool {
+    /// Whether the content still goes somewhere, and not only the scrollbar fades.
+    pub fn is_scrolling(&self) -> bool {
         self.spring.is_moving() || self.spring.target != self.goal
     }
 

@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WindowId(pub u64);
 
+/// Pixels that are the ones of the last frame in another place: what `area` showed goes `dx` and
+/// `dy` pixels further in it, and what goes out of it is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedPixels {
+    pub area: ScreenRect,
+    pub dx: i32,
+    pub dy: i32,
+}
+
 /// Axis-aligned rectangle in physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScreenRect {

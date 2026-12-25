@@ -9,6 +9,7 @@ use shell_core::IconBitmap;
 /// Keeps a direct `HashMap<String, IconBitmap>` view so the render pipeline stays untouched
 /// while preventing unbounded growth and redundant re-requests during large-folder scrolling.
 pub struct IconLruCache {
+    least: usize,
     capacity: usize,
     tick: u64,
     bitmaps: HashMap<String, IconBitmap>,
@@ -20,6 +21,7 @@ impl IconLruCache {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(16);
         Self {
+            least: cap,
             capacity: cap,
             tick: 0,
             bitmaps: HashMap::with_capacity(cap.min(256)),
@@ -41,6 +43,15 @@ impl IconLruCache {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Makes room for `wanted` pictures at once and those that come late for others: with less, the
+    /// ones on the screen would take the place of each other for ever. Returns the keys of those
+    /// that lost theirs.
+    pub fn fit(&mut self, wanted: usize) -> Vec<String> {
+        self.capacity = self.least.max(wanted + wanted / 2);
+        let over = self.bitmaps.len().saturating_sub(self.capacity);
+        (0..over).filter_map(|_| self.evict_oldest()).collect()
     }
 
     /// Read-only map view passed directly into `FinderRenderContext::os_icons`.
@@ -143,5 +154,19 @@ mod tests {
         assert!(cache.as_map().contains_key("k0"));
         assert!(!cache.as_map().contains_key("k1"));
         assert!(cache.as_map().contains_key("k16"));
+    }
+
+    #[test]
+    fn a_window_full_of_pictures_has_room_for_all_of_them() {
+        let mut cache = IconLruCache::new(16);
+        assert!(cache.fit(40).is_empty());
+        for i in 0..60 {
+            assert!(cache.insert(format!("k{i}"), dummy_bmp()).is_none());
+        }
+        assert_eq!(cache.insert("k60".to_string(), dummy_bmp()).as_deref(), Some("k0"));
+        // With fewer of them on the screen, the rest is let go of.
+        let gone = cache.fit(4);
+        assert_eq!((gone.len(), cache.len()), (44, 16));
+        assert!(cache.as_map().contains_key("k60") && !cache.as_map().contains_key(&gone[43]));
     }
 }

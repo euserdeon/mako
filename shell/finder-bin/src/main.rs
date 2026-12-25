@@ -22,6 +22,8 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 mod windows_finder {
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -32,7 +34,7 @@ mod windows_finder {
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
         FinderThemeMode, LocalDateTime, PickerMode, PickerRequest, PickerResult, PickerState,
-        QuickLookContent, SearchTerms, TagStore, UndoAction,
+        QuickLookContent, SearchTerms, TagStore, UndoAction, ViewMode,
         TRASH_NAME, compute_duplicate_name, expand_folder_input, is_in_the_trash,
         unix_secs_to_local_datetime,
     };
@@ -43,7 +45,7 @@ mod windows_finder {
     };
     use finder_ui::{
         ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderCommand, FinderController,
-        FinderEffect, KeyCode, MenuFacts, Modifiers, MouseButton, UiInput, controller::CursorShape,
+        FinderEffect, KeyCode, ListRowLayout, MenuFacts, Modifiers, MouseButton, UiInput, controller::CursorShape,
     };
     use platform_windows::finder_fs::{KeepsPictureReader, raw_entry_at};
     use platform_windows::transfer::{self, Outcome, Transfer};
@@ -460,10 +462,15 @@ mod windows_finder {
     }
 
     impl IconJob {
-        fn into_thumb_key(self) -> Option<String> {
+        /// What the picture it makes is kept under, for one of a file on show.
+        fn key(&self) -> Option<&str> {
             match self {
-                Self::ImageThumb { key, .. } | Self::PdfThumb { key, .. } | Self::FilmThumb { key, .. } => Some(key),
-                _ => None,
+                Self::Extension { key, .. }
+                | Self::Path { key, .. }
+                | Self::ImageThumb { key, .. }
+                | Self::PdfThumb { key, .. }
+                | Self::FilmThumb { key, .. } => Some(key),
+                Self::QuickLook { .. } | Self::QuickLookPdfPage { .. } => None,
             }
         }
     }
@@ -798,6 +805,111 @@ mod windows_finder {
     /// The pixels across of the pictures of files, whatever the view: 128 stays crisp in all.
     const THUMB_SIZE: u32 = 128;
 
+    /// The files that have pictures asked for: those on the screen, and some around them.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    struct InView {
+        /// The folder, as it was last read.
+        generation: u64,
+        tab_id: u64,
+        view: ViewMode,
+        /// Which files the first, the last and the middle ones are: another order has others there.
+        ends: u64,
+        /// Those that the layout has, by place: of the tab, or of each of its columns.
+        seen: Vec<Range<usize>>,
+        /// Where the last scroll went, if there was one: the files there come next.
+        way: Option<Way>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Way {
+        Up,
+        Down,
+    }
+
+    impl InView {
+        /// What is on the screen now, when `self` was before it.
+        fn after(&self, controller: &FinderController, generation: u64) -> Self {
+            let (layout, tab) = (&controller.layout, controller.model.active_tab());
+            let view = controller.model.config.view_mode;
+            let span = |rows: &[ListRowLayout]| {
+                rows.first().zip(rows.last()).map_or(0..0, |(first, last)| first.visible_idx..last.visible_idx + 1)
+            };
+            let seen = match view {
+                ViewMode::List => vec![span(&layout.list_rows)],
+                ViewMode::Icons | ViewMode::Gallery => {
+                    let cells = &layout.icon_cells;
+                    let ends = cells.first().zip(cells.last());
+                    vec![ends.map_or(0..0, |(first, last)| first.visible_idx..last.visible_idx + 1)]
+                }
+                ViewMode::Columns => layout.miller_columns.iter().map(|column| span(&column.rows)).collect(),
+            };
+            let mut now = Self { generation, tab_id: tab.id, view, ends: 0, seen, way: None };
+            let mut ends = DefaultHasher::new();
+            for (at, seen) in now.seen.iter().enumerate().filter(|(_, seen)| !seen.is_empty()) {
+                for idx in [seen.start, (seen.start + seen.end) / 2, seen.end - 1] {
+                    now.file(controller, at, idx).map(|entry| &entry.path).hash(&mut ends);
+                }
+            }
+            now.ends = ends.finish();
+            let place = |of: &Self| (of.generation, of.tab_id, of.view, of.seen.len());
+            if place(&now) == place(self) {
+                let moves = now.seen.iter().zip(&self.seen).find(|(now, before)| now.start != before.start);
+                now.way = moves.map(|(now, before)| if now.start < before.start { Way::Up } else { Way::Down });
+                now.way = now.way.or(self.way);
+            }
+            now
+        }
+
+        /// The file at the place `idx` of the tab, or of its column `at`.
+        fn file<'a>(&self, controller: &'a FinderController, at: usize, idx: usize) -> Option<&'a FileEntry> {
+            let tab = controller.model.active_tab();
+            match self.view {
+                ViewMode::Columns => tab.miller_columns.get(at)?.entries.get(idx),
+                _ => tab.visible_entry(idx),
+            }
+        }
+
+        /// The files, the ones that matter most first.
+        fn files<'a>(&'a self, controller: &'a FinderController) -> impl Iterator<Item = &'a FileEntry> {
+            let tab = controller.model.active_tab();
+            // A row of icons, or a few files of a list.
+            let few = Some(controller.layout.icon_grid_cols).filter(|&columns| columns > 1).unwrap_or(8);
+            let around = self.seen.iter().enumerate().flat_map(move |(at, seen)| {
+                let total = match self.view {
+                    ViewMode::Columns => tab.miller_columns.get(at).map_or(0, |column| column.entries.len()),
+                    _ => tab.visible_len(),
+                };
+                let places = nearest_first(seen.clone(), total, few, self.way).into_iter();
+                places.filter_map(move |idx| self.file(controller, at, idx))
+            });
+            // And the one that is shown at the side, wherever it is.
+            around.chain(tab.active_entry_for_view(self.view))
+        }
+    }
+
+    /// The places of the files `seen`, and after them those around, up to `total`: as many as are on
+    /// the screen where the scroll goes, and a `few` where it comes from. Those that go away first
+    /// come last.
+    fn nearest_first(seen: Range<usize>, total: usize, few: usize, way: Option<Way>) -> Vec<usize> {
+        let screen = seen.len().max(few);
+        let (above, below) = match way {
+            Some(Way::Up) => (screen, few),
+            Some(Way::Down) => (few, screen),
+            None => (few, few),
+        };
+        let above = (seen.start.saturating_sub(above)..seen.start).rev();
+        let below = seen.end..(seen.end + below).min(total);
+        let mut places: Vec<usize> = seen.collect();
+        if way == Some(Way::Up) {
+            places.extend(above);
+            places.extend(below);
+        } else {
+            places.extend(below);
+            places.extend(above);
+        }
+        places
+    }
+
     /// Coalesced thread-safe wake handle so bursts of 60+ completed icons/thumbnails post ONE
     /// `WM_APP_FINDER_WAKE` instead of flooding the Win32 message queue.
     #[derive(Clone)]
@@ -833,15 +945,19 @@ mod windows_finder {
 
     /// Priority work queue for background icon/thumbnail/Quick Look workers:
     /// 1. Quick Look previews (instant, FIFO)
-    /// 2. Viewport image/PDF thumbnails (LIFO so visible photos ALWAYS decode before scrolled-past ones!)
-    /// 3. Shell extension/path icons (FIFO)
-    /// 4. Films' thumbnails (LIFO), one at a time: each takes much longer, and nothing waits for it
+    /// 2. Image/PDF thumbnails
+    /// 3. Shell extension/path icons
+    /// 4. Films' thumbnails, one at a time: each takes much longer, and nothing waits for it
+    ///
+    /// The last three have only the files that are wanted now, the first of them at the end.
     struct IconQueueInner {
         quick_look: VecDeque<IconJob>,
         thumbs: Vec<IconJob>,
-        icons: VecDeque<IconJob>,
+        icons: Vec<IconJob>,
         films: Vec<IconJob>,
         is_filming: bool,
+        /// The files are going by, and the graphics card is theirs: no film is begun.
+        is_scrolling: bool,
     }
 
     #[derive(Clone)]
@@ -856,44 +972,63 @@ mod windows_finder {
                     Mutex::new(IconQueueInner {
                         quick_look: VecDeque::new(),
                         thumbs: Vec::with_capacity(128),
-                        icons: VecDeque::with_capacity(64),
+                        icons: Vec::with_capacity(64),
                         films: Vec::new(),
                         is_filming: false,
+                        is_scrolling: false,
                     }),
                     Condvar::new(),
                 )),
             }
         }
 
-        /// Puts `job` in the queue and returns the keys of the thumbnails that lost their place
-        /// to it: nobody makes those now, so they have to be asked for again when they are seen.
-        fn push(&self, job: IconJob) -> Vec<String> {
-            let mut dropped = Vec::new();
+        /// Has the file of `job` read, to be shown large.
+        fn look_at(&self, job: IconJob) {
             let (lock, cv) = &*self.inner;
             if let Ok(mut q) = lock.lock() {
-                match job {
-                    IconJob::QuickLook { .. } => {
-                        // Only the last file asked for is still shown.
-                        q.quick_look.retain(|waiting| !matches!(waiting, IconJob::QuickLook { .. }));
-                        q.quick_look.push_back(job);
-                    }
-                    IconJob::QuickLookPdfPage { .. } => q.quick_look.push_back(job),
-                    IconJob::ImageThumb { .. } | IconJob::PdfThumb { .. } | IconJob::FilmThumb { .. } => {
-                        let is_film = matches!(job, IconJob::FilmThumb { .. });
-                        let waiting = if is_film { &mut q.films } else { &mut q.thumbs };
-                        // Cap queued thumbnails so fast scrolling through 10k photos never balloons RAM.
-                        if waiting.len() >= 512 {
-                            dropped.extend(waiting.drain(..256).filter_map(IconJob::into_thumb_key));
-                        }
-                        waiting.push(job);
-                    }
-                    IconJob::Extension { .. } | IconJob::Path { .. } => {
-                        q.icons.push_back(job);
-                    }
+                if matches!(job, IconJob::QuickLook { .. }) {
+                    // Only the last file asked for is still shown.
+                    q.quick_look.retain(|waiting| !matches!(waiting, IconJob::QuickLook { .. }));
                 }
+                q.quick_look.push_back(job);
                 cv.notify_one();
             }
+        }
+
+        /// Adds `jobs` and leaves in the queue only the files that `places` has, in that order.
+        /// Returns the keys of the rest: nobody makes those now, so they have to be asked for
+        /// again when they are seen.
+        fn want(&self, jobs: Vec<IconJob>, places: &HashMap<String, usize>) -> Vec<String> {
+            let mut dropped = Vec::new();
+            let (lock, cv) = &*self.inner;
+            let Ok(mut q) = lock.lock() else { return dropped };
+            for job in jobs {
+                match job {
+                    IconJob::FilmThumb { .. } => q.films.push(job),
+                    IconJob::Extension { .. } | IconJob::Path { .. } => q.icons.push(job),
+                    _ => q.thumbs.push(job),
+                }
+            }
+            let IconQueueInner { thumbs, icons, films, .. } = &mut *q;
+            let place = |job: &IconJob| job.key().and_then(|key| places.get(key)).copied();
+            for waiting in [thumbs, icons, films] {
+                let is_gone = |job: &IconJob| place(job).is_none();
+                dropped.extend(waiting.iter().filter(|job| is_gone(job)).filter_map(|job| job.key().map(str::to_string)));
+                waiting.retain(|job| !is_gone(job));
+                waiting.sort_by_key(|job| std::cmp::Reverse(place(job)));
+            }
+            cv.notify_all();
             dropped
+        }
+
+        /// Whether the files are going by: films wait until they stop.
+        fn set_scrolling(&self, is_scrolling: bool) {
+            let (lock, cv) = &*self.inner;
+            if let Ok(mut q) = lock.lock()
+                && std::mem::replace(&mut q.is_scrolling, is_scrolling) != is_scrolling
+            {
+                cv.notify_one();
+            }
         }
 
         fn clear_stale_thumbs(&self) {
@@ -923,10 +1058,11 @@ mod windows_finder {
                 if let Some(j) = q.thumbs.pop() {
                     return Some(j);
                 }
-                if let Some(j) = q.icons.pop_front() {
+                if let Some(j) = q.icons.pop() {
                     return Some(j);
                 }
                 if !q.is_filming
+                    && !q.is_scrolling
                     && let Some(j) = q.films.pop()
                 {
                     q.is_filming = true;
@@ -1427,6 +1563,8 @@ mod windows_finder {
                     let fs = Win32Filesystem;
                     let _reader = KeepsPictureReader::on_this_thread();
                     while let Some(job) = q_worker.pop_blocking() {
+                        // Someone waits for Quick Look; the rest must not take a frame from the scroll.
+                        shell_files::let_others_first(job.key().is_some());
                         match job {
                             IconJob::Extension { key, ext, size } => {
                                 let t0 = perf::is_enabled().then(Instant::now);
@@ -1657,7 +1795,8 @@ mod windows_finder {
         known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
         os_icons: IconLruCache,
         requested_icons: HashSet<String>,
-        last_icon_viewport: Option<(u64, u8, usize, usize)>,
+        /// What the pictures were last asked for.
+        in_view: InView,
         pending_select_and_rename: Option<PathBuf>,
         pending_reveal_path: Option<PathBuf>,
         /// What the menu that is open does by the number of its rows, and for which files.
@@ -1971,86 +2110,37 @@ mod windows_finder {
             }
         }
 
-        fn enqueue_icon_for_entry(
-            entry: &FileEntry,
-            icon_size: u32,
-            is_network: bool,
-            active_thumb_gen: u64,
-            os_icons: &mut IconLruCache,
-            requested_icons: &mut HashSet<String>,
-            icon_queue: &IconJobQueue,
-        ) {
+        /// What makes the picture or the icon that `entry` shows, when it is not one of Mako's own.
+        fn icon_job_for(entry: &FileEntry, size: u32, is_network: bool, generation: u64) -> Option<IconJob> {
+            const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
+            const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
             if entry.is_dir {
-                return;
+                return None;
             }
-            // Lightweight async thumbnail previews for local images (<= 25 MB), PDFs (<= 40 MB) and
-            // films, of which only one place is read, however long they are.
-            if let Some(thumb_key) = entry.thumbnail_cache_key() {
-                const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
-                const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
-                if !is_network && !os_icons.contains_and_touch(&thumb_key) {
-                    if FileKind::is_previewable_image(&entry.extension)
-                        && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
-                        && requested_icons.insert(thumb_key.clone())
-                    {
-                        let dropped = icon_queue.push(IconJob::ImageThumb {
-                            key: thumb_key,
-                            path: entry.path.clone(),
-                            size: THUMB_SIZE,
-                            generation: active_thumb_gen,
-                        });
-                        for key in dropped {
-                            requested_icons.remove(&key);
-                        }
-                    } else if FileKind::is_previewable_pdf(&entry.extension)
-                        && entry.size_bytes <= MAX_PDF_THUMB_BYTES
-                        && requested_icons.insert(thumb_key.clone())
-                    {
-                        let dropped = icon_queue.push(IconJob::PdfThumb {
-                            key: thumb_key,
-                            path: entry.path.clone(),
-                            size: THUMB_SIZE,
-                            generation: active_thumb_gen,
-                        });
-                        for key in dropped {
-                            requested_icons.remove(&key);
-                        }
-                    } else if FileKind::is_previewable_film(&entry.extension)
-                        && requested_icons.insert(thumb_key.clone())
-                    {
-                        let dropped = icon_queue.push(IconJob::FilmThumb {
-                            key: thumb_key,
-                            path: entry.path.clone(),
-                            size: THUMB_SIZE,
-                            generation: active_thumb_gen,
-                        });
-                        for key in dropped {
-                            requested_icons.remove(&key);
-                        }
-                    }
-                }
-                return;
+            // Local images and PDFs that are not too large, and films, of which only one place is
+            // read, however long they are.
+            if let Some(key) = entry.thumbnail_cache_key() {
+                let (path, bytes) = (entry.path.clone(), entry.size_bytes);
+                let size = THUMB_SIZE;
+                return if is_network {
+                    None
+                } else if FileKind::is_previewable_image(&entry.extension) {
+                    (bytes <= MAX_IMAGE_THUMB_BYTES).then_some(IconJob::ImageThumb { key, path, size, generation })
+                } else if FileKind::is_previewable_pdf(&entry.extension) {
+                    (bytes <= MAX_PDF_THUMB_BYTES).then_some(IconJob::PdfThumb { key, path, size, generation })
+                } else {
+                    Some(IconJob::FilmThumb { key, path, size, generation })
+                };
             }
             if FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled() {
-                return;
+                return None;
             }
             let key = entry.icon_cache_key();
-            if os_icons.contains_and_touch(&key) || !requested_icons.insert(key.clone()) {
-                return;
-            }
-            if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
-                icon_queue.push(IconJob::Path {
-                    key,
-                    path: entry.path.clone(),
-                    size: icon_size,
-                });
+            Some(if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
+                IconJob::Path { key, path: entry.path.clone(), size }
             } else {
-                icon_queue.push(IconJob::Extension {
-                    key,
-                    ext: entry.extension.clone(),
-                    size: icon_size,
-                });
-            }
+                IconJob::Extension { key, ext: entry.extension.clone(), size }
+            })
         }
 
         /// Has the folders of the tab measured, when what shows says how much is in them.
@@ -2131,90 +2221,41 @@ mod windows_finder {
             self.controller.mark_dirty(DirtyRegion::CONTENT);
         }
 
+        /// Asks for the pictures of the files on the screen and of those that come next, and for no
+        /// others: the ones that went by before theirs was made are let go of.
         fn queue_visible_icons(&mut self, force: bool) {
             self.measure_folders();
-            let view_mode = self.controller.model.config.view_mode;
-            let tab_id = self.controller.model.active_tab().id;
-            let total = self.controller.model.active_tab().visible_len();
-            let mode_tag = match view_mode {
-                finder_core::ViewMode::Icons => 0u8,
-                finder_core::ViewMode::List => 1u8,
-                finder_core::ViewMode::Columns => 2u8,
-                finder_core::ViewMode::Gallery => 3u8,
-            };
-            let has_large_icons =
-                matches!(view_mode, finder_core::ViewMode::Icons | finder_core::ViewMode::Gallery);
-            let icon_size = if has_large_icons {
-                128
-            } else {
-                48
-            };
-
-            // What the layout has on the screen, with its groups, and some more to each side.
-            let layout = &self.controller.layout;
-            let around = |seen: Option<(usize, usize)>, more: usize| {
-                seen.map_or((0, 0), |(first, last)| (first.saturating_sub(more), (last + 1 + more).min(total)))
-            };
-            let (start, end) = match view_mode {
-                finder_core::ViewMode::List => {
-                    let seen = layout.list_rows.iter().map(|row| row.visible_idx);
-                    around(seen.clone().min().zip(seen.max()), 8)
-                }
-                finder_core::ViewMode::Icons | finder_core::ViewMode::Gallery => {
-                    let seen = layout.icon_cells.iter().map(|cell| cell.visible_idx);
-                    around(seen.clone().min().zip(seen.max()), layout.icon_grid_cols.max(1))
-                }
-                finder_core::ViewMode::Columns => (0, layout.miller_columns.len()),
-            };
-
-            let viewport_sig = (tab_id, mode_tag, start, end);
-            if !force && self.last_icon_viewport == Some(viewport_sig) {
+            let generation = self.active_thumb_gen.load(Ordering::Relaxed);
+            let now = self.in_view.after(&self.controller, generation);
+            if !force && now == self.in_view {
                 return;
             }
-            self.last_icon_viewport = Some(viewport_sig);
-
             let t0 = perf::is_enabled().then(Instant::now);
-            let active_gen = self.active_thumb_gen.load(Ordering::Relaxed);
+            self.in_view = now;
             let model = &self.controller.model;
-            let tab = model.active_tab();
-            match view_mode {
-                finder_core::ViewMode::List | finder_core::ViewMode::Icons | finder_core::ViewMode::Gallery => {
-                    // Push in reverse order onto the LIFO thumb stack so top-of-viewport items pop FIRST!
-                    for vis_idx in (start..end).rev() {
-                        if let Some(entry) = tab.visible_entry(vis_idx) {
-                            let is_net = model.is_network_path(&entry.path);
-                            Self::enqueue_icon_for_entry(
-                                entry,
-                                icon_size,
-                                is_net,
-                                active_gen,
-                                &mut self.os_icons,
-                                &mut self.requested_icons,
-                                &self.icon_queue,
-                            );
-                        }
-                    }
+            let is_large = matches!(model.config.view_mode, ViewMode::Icons | ViewMode::Gallery);
+            let icon_size = if is_large { 128 } else { 48 };
+            let (mut places, mut jobs) = (HashMap::new(), Vec::new());
+            let (mut pictures, mut asked) = (0, 0);
+            for entry in self.in_view.files(&self.controller) {
+                let is_network = model.is_network_path(&entry.path);
+                let Some(job) = Self::icon_job_for(entry, icon_size, is_network, generation) else {
+                    continue;
+                };
+                let Some(key) = job.key().map(str::to_string) else { continue };
+                pictures += 1;
+                if self.os_icons.contains_and_touch(&key) || places.contains_key(&key) {
+                    continue;
                 }
-                finder_core::ViewMode::Columns => {
-                    for col_layout in &self.controller.layout.miller_columns {
-                        if let Some(col) = tab.miller_columns.get(col_layout.col_idx) {
-                            for row in col_layout.rows.iter().rev() {
-                                if let Some(entry) = col.entries.get(row.visible_idx) {
-                                    let is_net = model.is_network_path(&entry.path);
-                                    Self::enqueue_icon_for_entry(
-                                        entry,
-                                        icon_size,
-                                        is_net,
-                                        active_gen,
-                                        &mut self.os_icons,
-                                        &mut self.requested_icons,
-                                        &self.icon_queue,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                if self.requested_icons.insert(key.clone()) {
+                    jobs.push(job);
                 }
+                places.insert(key, asked);
+                asked += 1;
+            }
+            let gone = self.icon_queue.want(jobs, &places);
+            for key in gone.into_iter().chain(self.os_icons.fit(pictures)) {
+                self.requested_icons.remove(&key);
             }
             if let Some(start_t) = t0 {
                 perf::record("queue_icons", start_t.elapsed());
@@ -2225,7 +2266,7 @@ mod windows_finder {
         fn load_preview(&self, entry: FileEntry) {
             let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
             let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
-            self.icon_queue.push(IconJob::QuickLook { entry, max_w, max_h });
+            self.icon_queue.look_at(IconJob::QuickLook { entry, max_w, max_h });
         }
 
         /// Has the search of `tab_id` stop, and those of tabs that are closed.
@@ -2544,7 +2585,7 @@ mod windows_finder {
                     FinderEffect::LoadQuickLookPdfPage { path, page_index } => {
                         let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
                         let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
-                        self.icon_queue.push(IconJob::QuickLookPdfPage {
+                        self.icon_queue.look_at(IconJob::QuickLookPdfPage {
                             path,
                             page_index,
                             max_w,
@@ -2891,6 +2932,7 @@ mod windows_finder {
             let mut reload_effects = Vec::new();
             let mut streamed_tab_needs_sort: Option<(u64, bool)> = None;
             let mut has_urgent_update = false;
+            let mut arrived = HashSet::new();
             while let Ok(msg) = self.worker_rx.try_recv() {
                 match msg {
                     WorkerMsg::DrivesLoaded(drives) => {
@@ -3270,10 +3312,10 @@ mod windows_finder {
                         self.sync_watcher();
                     }
                     WorkerMsg::IconReady { key, bitmap } => {
-                        if let Some(evicted) = self.os_icons.insert(key, bitmap) {
+                        if let Some(evicted) = self.os_icons.insert(key.clone(), bitmap) {
                             self.requested_icons.remove(&evicted);
                         }
-                        self.controller.mark_dirty(DirtyRegion::CONTENT);
+                        arrived.insert(key);
                     }
                     WorkerMsg::QuickLookReady { path, content } => {
                         has_urgent_update = true;
@@ -3321,6 +3363,12 @@ mod windows_finder {
                         }
                     }
                 }
+            }
+            if !arrived.is_empty() {
+                self.controller.mark_files(|entry| {
+                    entry.thumbnail_cache_key().is_some_and(|key| arrived.contains(&key))
+                        || arrived.contains(&entry.icon_cache_key())
+                });
             }
             if let Some((tab_id, is_first)) = streamed_tab_needs_sort {
                 // Sort and paint immediately on the first chunk for instant time-to-first-frame;
@@ -3459,6 +3507,16 @@ mod windows_finder {
             }
         }
 
+        /// Shows what an input changed: now, or with the next frame when things are moving. Each
+        /// refresh of the display has one frame then, whatever the mouse sends between two.
+        fn show_answer(&mut self, window: &mut MakoAppWindow) {
+            let was_moving = self.animating;
+            self.ensure_animation_timer(window);
+            if !was_moving || !self.animating {
+                self.render_if_dirty(window);
+            }
+        }
+
         /// Has the film under the pointer play, if there is one, and the one that did stop.
         fn follow_film(&mut self) {
             let place = self.controller.film_to_play();
@@ -3517,6 +3575,7 @@ mod windows_finder {
         }
 
         fn render_if_dirty(&mut self, window: &mut MakoAppWindow) {
+            self.queue_visible_icons(false);
             self.follow_film();
             if let Some(entry) = self.controller.follow_gallery() {
                 self.load_preview(entry);
@@ -3547,14 +3606,19 @@ mod windows_finder {
                 film: self.film.as_ref(),
             };
             let t_render = perf::is_enabled().then(Instant::now);
-            let rects = self
+            let painted = self
                 .renderer
-                .render(&ctx, dirty, self.width, self.height, &mut self.frame_buf);
+                .paint(&ctx, dirty, self.width, self.height, &mut self.frame_buf);
             if let Some(start) = t_render {
                 perf::record("render", start.elapsed());
             }
             let t_blt = perf::is_enabled().then(Instant::now);
-            let _ = window.present_rects(self.width as u32, self.height as u32, &self.frame_buf, &rects);
+            let (width, height) = (self.width as u32, self.height as u32);
+            let shown = window.present_moved(width, height, &self.frame_buf, &painted.moved, &painted.rects);
+            if shown.is_err() {
+                // The next frame goes over this one, which is not there.
+                self.controller.mark_dirty(DirtyRegion::FULL);
+            }
             if let Some(start) = t_blt {
                 perf::record("bitblt", start.elapsed());
             }
@@ -3610,7 +3674,7 @@ mod windows_finder {
                         self.dispatch_effects(window, late);
                     }
                     let still = self.controller.step_animations(dt);
-                    self.queue_visible_icons(false);
+                    self.icon_queue.set_scrolling(self.controller.is_scrolling());
                     self.render_if_dirty(window);
                     if !still {
                         self.animating = false;
@@ -3658,7 +3722,6 @@ mod windows_finder {
                         dpi_scale,
                     });
                     self.dispatch_effects(window, effects);
-                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::FocusChanged(focused) => {
@@ -3704,20 +3767,17 @@ mod windows_finder {
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
-                    self.ensure_animation_timer(window);
-                    self.render_if_dirty(window);
+                    self.show_answer(window);
                 }
                 FinderWindowEvent::MouseLeave => {
                     let effects = self.controller.handle_input(UiInput::PointerLeave);
                     self.dispatch_effects(window, effects);
-                    self.ensure_animation_timer(window);
-                    self.render_if_dirty(window);
+                    self.show_answer(window);
                 }
                 FinderWindowEvent::CaptureLost => {
                     let effects = self.controller.handle_input(UiInput::CaptureLost);
                     self.dispatch_effects(window, effects);
-                    self.ensure_animation_timer(window);
-                    self.render_if_dirty(window);
+                    self.show_answer(window);
                 }
                 FinderWindowEvent::MouseDown { x, y, button, mods } => {
                     let btn = match button {
@@ -3784,7 +3844,6 @@ mod windows_finder {
                     if !self.animating {
                         let _ = self.controller.step_animations(1.0 / 120.0);
                         self.ensure_animation_timer(window);
-                        self.queue_visible_icons(false);
                         self.render_if_dirty(window);
                     }
                 }
@@ -3795,9 +3854,7 @@ mod windows_finder {
                             mods: to_mods(mods),
                         });
                         self.dispatch_effects(window, effects);
-                        self.ensure_animation_timer(window);
-                        self.queue_visible_icons(false);
-                        self.render_if_dirty(window);
+                        self.show_answer(window);
                     }
                 }
                 FinderWindowEvent::Char(ch) => {
@@ -4114,7 +4171,7 @@ mod windows_finder {
             known_folders,
             os_icons: IconLruCache::new(384),
             requested_icons: HashSet::with_capacity(128),
-            last_icon_viewport: None,
+            in_view: InView::default(),
             pending_select_and_rename: None,
             pending_reveal_path: initial_reveal,
             pending_menu: None,
@@ -4249,24 +4306,116 @@ mod windows_finder {
             );
         }
 
+        fn thumb(index: usize) -> IconJob {
+            IconJob::ImageThumb { key: format!("thumb:{index}"), path: PathBuf::new(), size: 128, generation: 1 }
+        }
+
+        fn film(index: usize) -> IconJob {
+            IconJob::FilmThumb { key: format!("film:{index}"), path: PathBuf::new(), size: 128, generation: 1 }
+        }
+
+        fn places<'a>(jobs: impl IntoIterator<Item = &'a IconJob>) -> HashMap<String, usize> {
+            let keys = jobs.into_iter().filter_map(IconJob::key);
+            keys.enumerate().map(|(place, key)| (key.to_string(), place)).collect()
+        }
+
+        fn next(queue: &IconJobQueue) -> Option<String> {
+            queue.pop_blocking()?.key().map(str::to_string)
+        }
+
         #[test]
         fn a_thumbnail_that_lost_its_place_can_be_asked_for_again() {
             let queue = IconJobQueue::new();
-            let thumb = |index: usize| IconJob::ImageThumb {
-                key: format!("thumb:{index}"),
-                path: PathBuf::new(),
-                size: 128,
-                generation: 1,
-            };
-            for index in 0..512 {
-                assert!(queue.push(thumb(index)).is_empty());
+            let first: Vec<IconJob> = (0..40).map(thumb).collect();
+            let wanted = places(&first);
+            assert!(queue.want(first, &wanted).is_empty());
+            // Scrolled by half a screen: what is on it is made first, and what left it is not made.
+            let now: Vec<IconJob> = (20..60).map(thumb).collect();
+            let wanted = places(&now);
+            let dropped = queue.want(now.into_iter().skip(20).collect(), &wanted);
+            let dropped: HashSet<String> = dropped.into_iter().collect();
+            assert_eq!(dropped, (0..20).map(|index| format!("thumb:{index}")).collect());
+            for index in 20..60 {
+                assert_eq!(next(&queue).as_deref(), Some(format!("thumb:{index}").as_str()));
             }
-            let dropped = queue.push(thumb(512));
-            assert_eq!(dropped.len(), 256);
-            assert_eq!(dropped[0], "thumb:0");
-            // The last one asked for is what is on the screen now, so it is made first.
-            let next = queue.pop_blocking().and_then(IconJob::into_thumb_key);
-            assert_eq!(next.as_deref(), Some("thumb:512"));
+        }
+
+        #[test]
+        fn films_wait_for_the_scroll_to_stop() {
+            let queue = IconJobQueue::new();
+            let jobs = vec![film(1), film(2), thumb(3)];
+            let wanted = places(&jobs);
+            queue.set_scrolling(true);
+            queue.want(jobs, &wanted);
+            assert_eq!(next(&queue).as_deref(), Some("thumb:3"));
+            let waiting = {
+                let queue = queue.clone();
+                std::thread::spawn(move || (next(&queue), queue.film_is_done(), next(&queue)))
+            };
+            queue.set_scrolling(false);
+            let (one, (), two) = waiting.join().expect("the worker ends");
+            assert_eq!((one.as_deref(), two.as_deref()), (Some("film:1"), Some("film:2")));
+        }
+
+        #[test]
+        fn pictures_are_asked_for_where_the_scroll_goes() {
+            // At rest, a few to each side of the ten on the screen.
+            assert_eq!(nearest_first(50..60, 1000, 2, None), (50..62).chain([49, 48]).collect::<Vec<_>>());
+            // On the way down, one screen more of them, and the nearest first.
+            assert_eq!(nearest_first(50..60, 1000, 2, Some(Way::Down)), (50..70).chain([49, 48]).collect::<Vec<_>>());
+            let up: Vec<usize> = (50..60).chain((40..50).rev()).chain([60, 61]).collect();
+            assert_eq!(nearest_first(50..60, 1000, 2, Some(Way::Up)), up);
+            // Never one that is not there, nor all of a large folder.
+            assert_eq!(nearest_first(0..5, 6, 8, Some(Way::Down)), (0..6).collect::<Vec<_>>());
+            assert!(nearest_first(0..0, 0, 8, None).is_empty());
+            assert!(nearest_first(9_000..9_040, 100_000, 8, Some(Way::Down)).len() <= 88);
+        }
+
+        #[test]
+        fn a_picture_is_asked_for_only_near_the_screen() {
+            use finder_core::{SortColumn, SortOrder};
+            let file = |index: u32| FsEntryRaw {
+                name: format!("{index:05}.jpg"),
+                path: PathBuf::from(format!(r"C:\Files\{index:05}.jpg")),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 1000,
+                modified_unix_secs: 1_796_397_960,
+                created_unix_secs: 0,
+                accessed_unix_secs: 0,
+                extension: "jpg".to_string(),
+            };
+            let entries: Vec<FileEntry> = (0..5000).map(|index| FileEntry::from_raw(file(index), Vec::new())).collect();
+            for view_mode in ViewMode::ALL {
+                let config = FinderConfig { view_mode, ..Default::default() };
+                let place = FinderLocation::Directory(PathBuf::from(r"C:\Files"));
+                let model = FinderModel::new(config, TagStore::new(), place, 0);
+                let mut controller = FinderController::new(model, 1140.0, 650.0, 1.0);
+                controller.model.active_tab_mut().set_entries(entries.clone(), SortColumn::Name, SortOrder::Asc, true, None);
+                controller.recompute_layout();
+                let mut seen = InView::default().after(&controller, 1);
+                assert_eq!(seen.way, None);
+                assert_eq!(seen.after(&controller, 1), seen);
+                let places: HashSet<PathBuf> = seen.files(&controller).map(|entry| entry.path.clone()).collect();
+                assert!(places.len() < 120, "{view_mode:?}: {}", places.len());
+                if view_mode == ViewMode::Columns {
+                    continue;
+                }
+                // The other way round, others are in the same places.
+                controller.model.active_tab_mut().resort(SortColumn::Name, SortOrder::Desc, true);
+                controller.recompute_layout();
+                assert_ne!(seen.after(&controller, 1), seen, "{view_mode:?}");
+                let (x, y) = (controller.layout.content_viewport.center_x(), controller.layout.content_viewport.bottom() - 40.0);
+                for _ in 0..6 {
+                    controller.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -3.0, mods: Modifiers::default() });
+                    controller.step_animations(1.0 / 60.0);
+                    seen = seen.after(&controller, 1);
+                }
+                assert_eq!(seen.way, Some(Way::Down), "{view_mode:?}");
+                assert!(seen.files(&controller).count() < 200, "{view_mode:?}");
+            }
         }
     }
 }

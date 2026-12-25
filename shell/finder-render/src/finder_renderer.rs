@@ -13,7 +13,7 @@ use finder_core::{
 };
 use finder_ui::{
     DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind, PickerFooterLayout,
-    StripDeed,
+    Slide, StripDeed,
 };
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
@@ -33,7 +33,7 @@ use mako_ui::widgets::toolbar::{
     draw_toolbar_segmented,
 };
 use shell_core::i18n::{fill, finder_strings};
-use shell_core::{IconBitmap, ScreenRect};
+use shell_core::{IconBitmap, MovedPixels, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
@@ -97,6 +97,13 @@ struct ScaledIcon {
     /// Which bitmap it was made of: a new one for the same file makes it again.
     source: (usize, u32, u32, u32, u32),
     bitmap: IconBitmap,
+}
+
+/// What a drawing changed in the frame: first some pixels went elsewhere, then the rects were drawn.
+#[derive(Debug, Default)]
+pub struct Painted {
+    pub moved: Vec<MovedPixels>,
+    pub rects: Vec<ScreenRect>,
 }
 
 /// Adds `text` as `FileEntry`'s cache keys have it, without a string of its own.
@@ -192,7 +199,7 @@ impl FinderRenderer {
         }
     }
 
-    /// Renders `dirty` regions into `dst_bgra` and returns the screen-local dirty rectangles to `BitBlt`.
+    /// [`Self::paint`], and where any pixel is another one after it.
     pub fn render(
         &mut self,
         ctx: &FinderRenderContext<'_>,
@@ -201,12 +208,27 @@ impl FinderRenderer {
         height: usize,
         dst_bgra: &mut [u32],
     ) -> Vec<ScreenRect> {
+        let Painted { moved, mut rects } = self.paint(ctx, dirty, width, height, dst_bgra);
+        rects.extend(moved.iter().map(|moved| moved.area));
+        rects
+    }
+
+    /// Draws the `dirty` regions over the last frame, which `dst_bgra` still has.
+    pub fn paint(
+        &mut self,
+        ctx: &FinderRenderContext<'_>,
+        dirty: DirtyRegion,
+        width: usize,
+        height: usize,
+        dst_bgra: &mut [u32],
+    ) -> Painted {
+        let mut painted = Painted::default();
         let total = match width.checked_mul(height) {
             Some(n) if n > 0 && dst_bgra.len() >= n => n,
-            _ => return Vec::new(),
+            _ => return painted,
         };
         if dirty.is_empty() {
-            return Vec::new();
+            return painted;
         }
 
         let ctrl = ctx.controller;
@@ -223,9 +245,8 @@ impl FinderRenderer {
         if dirty == DirtyRegion::FILM && !is_covered {
             let mut canvas = Canvas::new(&mut dst_bgra[..total], width, height);
             if let Some(film) = Self::render_quick_look_film(&mut canvas, ctx) {
-                let mut present_rects = Vec::with_capacity(1);
-                push_clip_rect(&mut present_rects, ClipRect::from_rect_f(film).intersect(canvas.clip));
-                return present_rects;
+                push_clip_rect(&mut painted.rects, ClipRect::from_rect_f(film).intersect(canvas.clip));
+                return painted;
             }
         }
 
@@ -239,7 +260,7 @@ impl FinderRenderer {
             dirty
         };
 
-        let mut present_rects = Vec::with_capacity(4);
+        let Painted { moved, rects: present_rects } = &mut painted;
         let mut canvas = Canvas::new(&mut dst_bgra[..total], width, height);
 
         if effective_dirty == DirtyRegion::FULL {
@@ -257,6 +278,8 @@ impl FinderRenderer {
             }
             self.render_sidebar(&mut canvas, ctx);
             self.render_toolbar(&mut canvas, ctx);
+            // Its shadow ends where the files begin, as it does when only they are drawn.
+            canvas.fill_rect(layout.main_rect, theme.content_bg);
             self.render_content(&mut canvas, ctx);
             self.render_path_bar(&mut canvas, ctx);
             if let Some(footer) = layout.picker_footer {
@@ -280,7 +303,7 @@ impl FinderRenderer {
                 self.render_drag_ghost(&mut canvas, drag, s, theme);
             }
             present_rects.push(ScreenRect::new(0, 0, width as i32, height as i32));
-            return present_rects;
+            return painted;
         }
 
         // With no sidebar the window's buttons are the toolbar's.
@@ -299,7 +322,7 @@ impl FinderRenderer {
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
             self.render_sidebar(&mut sub, ctx);
-            push_clip_rect(&mut present_rects, clip);
+            push_clip_rect(present_rects, clip);
         } else if effective_dirty.contains(DirtyRegion::TRAFFIC_LIGHTS) {
             let pad = (5.0 * s).ceil();
             let grp = layout.traffic_lights.group_rect;
@@ -346,7 +369,7 @@ impl FinderRenderer {
                     &theme.traffic_lights,
                     &mut self.traffic_cache,
                 );
-                push_clip_rect(&mut present_rects, clip);
+                push_clip_rect(present_rects, clip);
             }
         }
 
@@ -361,19 +384,35 @@ impl FinderRenderer {
             let mut sub = canvas.with_clip(clip);
             sub.fill_rect(r, theme.content_bg);
             self.render_toolbar(&mut sub, ctx);
-            push_clip_rect(&mut present_rects, clip);
+            push_clip_rect(present_rects, clip);
         }
 
         if effective_dirty.contains(DirtyRegion::CONTENT) {
             let r = layout.main_rect;
-            let mut clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
-            if let Some(part) = ctrl.content_part() {
-                clip = clip.intersect(ClipRect::from_rect_f(part));
+            let whole = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            let repaint = ctrl.taken_repaint();
+            // What comes from outside the window is not in the last frame.
+            let has_them = |slide: &Slide| {
+                let area = ClipRect::from_rect_f(slide.area);
+                area.intersect(whole) == area
+            };
+            let mut parts = vec![whole];
+            if !repaint.is_all() && repaint.slides().iter().all(has_them) {
+                for &Slide { area, dx, dy } in repaint.slides() {
+                    let area = ClipRect::from_rect_f(area);
+                    canvas.slide(area, dx, dy);
+                    let area = ScreenRect::new(area.x0, area.y0, area.x1 - area.x0, area.y1 - area.y0);
+                    moved.push(MovedPixels { area, dx, dy });
+                }
+                parts.clear();
+                parts.extend(repaint.parts().iter().map(|&part| ClipRect::from_rect_f(part).intersect(whole)));
             }
-            let mut sub = canvas.with_clip(clip);
-            sub.fill_rect(r, theme.content_bg);
-            self.render_content(&mut sub, ctx);
-            push_clip_rect(&mut present_rects, clip);
+            for clip in parts.into_iter().filter(|clip| !clip.is_empty()) {
+                let mut sub = canvas.with_clip(clip);
+                sub.fill_rect(r, theme.content_bg);
+                self.render_content(&mut sub, ctx);
+                push_clip_rect(present_rects, clip);
+            }
         }
 
         if effective_dirty.contains(DirtyRegion::PATH_BAR)
@@ -383,7 +422,7 @@ impl FinderRenderer {
             let mut sub = canvas.with_clip(clip);
             sub.fill_rect(r, theme.content_bg);
             self.render_path_bar(&mut sub, ctx);
-            push_clip_rect(&mut present_rects, clip);
+            push_clip_rect(present_rects, clip);
         }
 
         if effective_dirty.contains(DirtyRegion::STATUS) {
@@ -393,18 +432,18 @@ impl FinderRenderer {
                 let mut sub = canvas.with_clip(clip);
                 sub.fill_rect(r, theme.content_bg);
                 self.render_picker_footer(&mut sub, ctx, footer);
-                push_clip_rect(&mut present_rects, clip);
+                push_clip_rect(present_rects, clip);
             } else {
                 let r = layout.status_bar_rect;
                 let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
                 let mut sub = canvas.with_clip(clip);
                 sub.fill_rect(r, theme.content_bg);
                 self.render_status_bar(&mut sub, ctx);
-                push_clip_rect(&mut present_rects, clip);
+                push_clip_rect(present_rects, clip);
             }
         }
 
-        present_rects
+        painted
     }
 
     fn draw_window_buttons(&mut self, canvas: &mut Canvas<'_>, ctrl: &FinderController) {
@@ -977,7 +1016,7 @@ impl FinderRenderer {
             ViewMode::Gallery => self.render_gallery_view(canvas, ctx),
         }
 
-        if ctrl.layout.preview_inspector.is_some() {
+        if ctrl.layout.preview_inspector.as_ref().is_some_and(|panel| canvas.is_visible(panel.rect)) {
             self.render_preview_inspector(canvas, ctx);
         }
 
@@ -1100,6 +1139,9 @@ impl FinderRenderer {
 
         self.draw_group_headings(&mut vp, ctrl);
         for row_l in &layout.list_rows {
+            if !vp.is_visible(inset(row_l.rect, -4.0 * s)) {
+                continue;
+            }
             let Some(entry) = tab.visible_entry(row_l.visible_idx) else {
                 continue;
             };
@@ -1284,6 +1326,9 @@ impl FinderRenderer {
 
         self.draw_group_headings(&mut vp, ctrl);
         for cell in &layout.icon_cells {
+            if !vp.is_visible(inset(cell.rect, -12.0 * s)) {
+                continue;
+            }
             let Some(entry) = tab.visible_entry(cell.visible_idx) else {
                 continue;
             };
@@ -1387,6 +1432,9 @@ impl FinderRenderer {
         vp.fill_rect(RectF::new(gallery.strip.x, gallery.strip.y, gallery.strip.width, 1.0), theme.divider_hairline);
         let drop = model.drag.as_ref().and_then(|drag| drag.drop_target.as_ref());
         for cell in &layout.icon_cells {
+            if !vp.is_visible(inset(cell.rect, -4.0 * s)) {
+                continue;
+            }
             let Some(entry) = tab.visible_entry(cell.visible_idx) else {
                 continue;
             };
@@ -1439,6 +1487,9 @@ impl FinderRenderer {
         }
 
         let mut stage = vp.with_clip(ClipRect::from_rect_f(inset(gallery.stage, -12.0 * s)));
+        if stage.clip.is_empty() {
+            return;
+        }
         let shown = model.gallery.as_ref().filter(|shown| shown.entry.path == entry.path);
         match shown.map(|shown| (&shown.content, shown.scroll_y)) {
             Some((QuickLookContent::Image { bitmap, .. }, _)) => {
@@ -1547,7 +1598,7 @@ impl FinderRenderer {
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 
         for col_l in &layout.miller_columns {
-            if col_l.rect.right() < layout.content_viewport.x || col_l.rect.x > layout.content_viewport.right() {
+            if !vp.is_visible(col_l.rect) {
                 continue;
             }
             let Some(col) = tab.miller_columns.get(col_l.col_idx) else {
@@ -1564,6 +1615,9 @@ impl FinderRenderer {
                 self.text.draw_text_centered(&mut col_canvas, finder_strings().loading, col_l.rect, FontFace::Regular, font_px, theme.text_muted);
             } else {
                 for row_l in &col_l.rows {
+                    if !col_canvas.is_visible(inset(row_l.rect, -4.0 * s)) {
+                        continue;
+                    }
                     let Some(entry) = col.entries.get(row_l.visible_idx) else {
                         continue;
                     };
@@ -1674,7 +1728,7 @@ impl FinderRenderer {
         }
 
         // Right-most File Inspector / Preview Pane
-        if let Some(insp) = layout.miller_inspector
+        if let Some(insp) = layout.miller_inspector.filter(|panel| vp.is_visible(panel.rect))
             && let Some(entry) = tab.active_entry_for_view(ViewMode::Columns)
         {
             let mut ic = vp.with_clip(ClipRect::from_rect_f(insp.rect));
@@ -4050,6 +4104,124 @@ mod tests {
                     other.map(|i| (i % w, i / w)),
                 );
             }
+        }
+    }
+
+    /// A scroll takes the last frame's pixels along and draws only what comes into view. Whatever
+    /// happens on the way, all is as if it had been drawn whole, and little of it was.
+    #[test]
+    fn a_scroll_that_moves_pixels_shows_what_a_whole_drawing_does() {
+        use finder_core::{GroupBy, MillerColumn};
+        use finder_ui::{KeyCode, Modifiers, MouseButton, UiInput};
+
+        let (files, os_icons) = many_files(400);
+        let other = crate::icons::frame_image_thumbnail(&IconBitmap::new(96, 128, vec![0xFF_30A0F0; 96 * 128]), 128);
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 24, hour: 14, minute: 0, second: 0 };
+        let fonts = SystemFonts {
+            load_face: Some(|slot| mako_ui::ipanema(slot).unwrap_or_default().into()),
+            ..SystemFonts::default()
+        };
+        let mods = Modifiers::default();
+        let (mut by_steps, mut whole) = (FinderRenderer::new(&fonts), FinderRenderer::new(&fonts));
+        let (by_kind, no_groups) = (GroupBy::Kind, GroupBy::None);
+        let (light, dark) = (FinderThemeMode::Light, FinderThemeMode::Dark);
+        for (view_mode, scale, theme, group_by, show_preview_pane) in [
+            (ViewMode::List, 1.0f32, light, no_groups, false),
+            (ViewMode::List, 1.25, dark, by_kind, true),
+            (ViewMode::Icons, 1.0, dark, by_kind, false),
+            (ViewMode::Icons, 1.5, light, no_groups, true),
+            (ViewMode::Columns, 1.0, light, no_groups, false),
+            (ViewMode::Columns, 1.25, dark, no_groups, false),
+            (ViewMode::Gallery, 1.0, dark, no_groups, false),
+        ] {
+            let (w, h) = ((640.0 * scale) as usize, (330.0 * scale) as usize);
+            let mut os_icons = os_icons.clone();
+            let place = PathBuf::from(r"C:\Users\Someone\Pictures");
+            let config = FinderConfig { view_mode, theme, group_by, show_preview_pane, ..Default::default() };
+            let model = FinderModel::new(config, TagStore::new(), FinderLocation::Directory(place.clone()), 0);
+            let mut ctrl = FinderController::new(model, w as f32, h as f32, scale);
+            let tab = ctrl.model.active_tab_mut();
+            tab.set_entries(files.clone(), SortColumn::Name, SortOrder::Asc, true, None);
+            if view_mode == ViewMode::Columns {
+                for count in [300, 5, 120] {
+                    let mut column = MillerColumn::new(place.clone());
+                    column.entries = files[..count].to_vec();
+                    tab.miller_columns.push(column);
+                }
+            }
+            ctrl.recompute_layout();
+            let view = ctrl.layout.content_viewport;
+            let (mut kept, mut fresh) = (vec![0u32; w * h], vec![0u32; w * h]);
+            let mut chance = 0x2545_F491u32;
+            let mut next = |below: u32| {
+                chance = chance.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (chance >> 8) % below
+            };
+            let (mut scrolled, mut drawn, mut slid) = (0u32, 0.0f32, 0u32);
+            for step in 0..110 {
+                let at = (view.x + next(view.width as u32) as f32, view.y + next(view.height as u32) as f32);
+                let (x, y) = at;
+                // First only the wheel, as most of the time, and then all at once.
+                let what = if step < 30 { u32::from(step % 6 != 0) * 9 } else { next(10) };
+                match what {
+                    0 => {
+                        let far = if step < 30 { -1.0 } else { next(9) as f32 - 4.0 };
+                        let across = if view_mode == ViewMode::Columns && step % 4 == 0 { far } else { 0.0 };
+                        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: across, delta_y: far, mods });
+                    }
+                    1 => _ = ctrl.handle_input(UiInput::PointerMove { x, y, mods }),
+                    2 => _ = ctrl.handle_input(UiInput::PointerLeave),
+                    3 => {
+                        let key = [KeyCode::Down, KeyCode::Up, KeyCode::Right, KeyCode::PageDown][next(4) as usize];
+                        ctrl.handle_input(UiInput::KeyDown { key, mods });
+                    }
+                    4 => {
+                        // The scrollbar, held and moved.
+                        let columns = ctrl.layout.miller_columns.iter().find_map(|column| column.scrollbar_thumb);
+                        let Some(thumb) = ctrl.layout.scrollbar_thumb.or(columns) else { continue };
+                        let (x, from) = (thumb.center_x(), thumb.center_y());
+                        ctrl.handle_input(UiInput::PointerDown { x, y: from, button: MouseButton::Left, mods });
+                        for y in [from + 3.0, from + 9.0, y] {
+                            ctrl.handle_input(UiInput::PointerMove { x, y, mods });
+                        }
+                        ctrl.handle_input(UiInput::PointerUp { x, y, button: MouseButton::Left, mods });
+                    }
+                    5 => {
+                        // The picture of a file comes.
+                        let file = &files[next(400) as usize];
+                        let key = file.thumbnail_cache_key().unwrap_or_else(|| file.icon_cache_key());
+                        ctrl.mark_files(|entry| entry.thumbnail_cache_key().unwrap_or_else(|| entry.icon_cache_key()) == key);
+                        os_icons.insert(key, other.clone());
+                    }
+                    _ => {}
+                }
+                if next(5) > 0 {
+                    ctrl.step_animations(1.0 / 60.0);
+                }
+                let dirty = ctrl.take_dirty();
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true, film: None };
+                let painted = by_steps.paint(&ctx, dirty, w, h, &mut kept);
+                slid += u32::from(!painted.moved.is_empty());
+                if step > 0 && step < 30 && !painted.moved.is_empty() {
+                    scrolled += 1;
+                    drawn += painted.rects.iter().map(|rect| (rect.width * rect.height) as f32).sum::<f32>();
+                }
+                if step % 3 != 0 {
+                    continue;
+                }
+                whole.render(&ctx, DirtyRegion::FULL, w, h, &mut fresh);
+                // All that is under the toolbar.
+                let differs = (ctrl.layout.main_rect.y as usize * w..w * h).find(|&i| kept[i] != fresh[i]);
+                assert!(
+                    differs.is_none(),
+                    "{view_mode:?} at {scale}, step {step} ({what}, {dirty:?}, {:?}): pixel {:?} is not up to date",
+                    ctrl.taken_repaint(),
+                    differs.map(|i| (i % w, i / w)),
+                );
+            }
+            assert!(slid > 20, "{view_mode:?} at {scale} was drawn whole nearly always: {slid}");
+            let part = drawn / scrolled as f32 / (view.width * view.height);
+            assert!(part < 0.3, "{view_mode:?} at {scale}: {:.0}% of it was drawn at each step", part * 100.0);
         }
     }
 

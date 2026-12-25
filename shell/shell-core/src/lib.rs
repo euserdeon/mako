@@ -152,7 +152,7 @@ pub use window_rules::{
     new_window_rect, new_window_verdict, windows_to_put_away,
 };
 pub use window::{
-    IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, app_windows_all_minimized,
+    IconBitmap, MonitorMetrics, MovedPixels, ScreenRect, WindowId, WindowInfo, app_windows_all_minimized,
     app_windows_focused, display_name_from_exe, normalize_app_id, order_app_window_ids,
     primary_app_window,
 };

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use shell_core::i18n::{desktop_strings, fill};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_NORMAL,
 };
 use windows::core::w;
 
@@ -17,6 +18,13 @@ use crate::tracker::ComStaGuard;
 pub fn give_way() {
     // SAFETY: The pseudo handle is of the calling thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+}
+
+/// Has the thread that calls it come after those that draw, when what it does can wait for them.
+pub fn let_others_first(can_wait: bool) {
+    let priority = if can_wait { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: The pseudo handle is of the calling thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 /// The programs that open files like this one, by name, the usual one first.

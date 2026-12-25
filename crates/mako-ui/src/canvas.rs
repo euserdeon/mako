@@ -245,6 +245,28 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Has what `area` shows go `dx` and `dy` pixels further in it. What goes out of it is gone,
+    /// and what nothing came to keeps its old pixels, to be drawn over.
+    pub fn slide(&mut self, area: ClipRect, dx: i32, dy: i32) {
+        let area = area.intersect(self.clip);
+        let (x0, x1) = (area.x0.max(area.x0 + dx), area.x1.min(area.x1 + dx));
+        let (y0, y1) = (area.y0.max(area.y0 + dy), area.y1.min(area.y1 + dy));
+        if x0 >= x1 || y0 >= y1 || (dx, dy) == (0, 0) {
+            return;
+        }
+        let (width, len) = (self.width, (x1 - x0) as usize);
+        let line = |y: i32| {
+            let from = (y - dy) as usize * width + (x0 - dx) as usize;
+            self.pixels.copy_within(from..from + len, y as usize * width + x0 as usize);
+        };
+        // From the side they go to: no line is written over before it went.
+        if dy > 0 {
+            (y0..y1).rev().for_each(line);
+        } else {
+            (y0..y1).for_each(line);
+        }
+    }
+
     /// Returns whether `rect` intersects the current clip rectangle.
     #[inline]
     pub fn is_visible(&self, rect: RectF) -> bool {
@@ -1029,6 +1051,24 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slide_moves_what_its_area_shows_and_nothing_else() {
+        let (w, h) = (9, 8);
+        let area = ClipRect { x0: 2, y0: 1, x1: 8, y1: 7 };
+        let is_in = |x: i32, y: i32| x >= area.x0 && x < area.x1 && y >= area.y0 && y < area.y1;
+        let before: Vec<u32> = (0..w * h).map(|i| i as u32).collect();
+        for (dx, dy) in [(0, 2), (0, -2), (3, 0), (-3, 0), (1, -1), (-2, 3), (0, 6), (-40, 0), (0, 0)] {
+            let mut pixels = before.clone();
+            Canvas::new(&mut pixels, w as usize, h as usize).slide(area, dx, dy);
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let came = is_in(x, y) && is_in(x - dx, y - dy);
+                let (from_x, from_y) = if came { (x - dx, y - dy) } else { (x, y) };
+                let is = pixels[(y * w + x) as usize];
+                assert_eq!(is, before[(from_y * w + from_x) as usize], "{x}, {y} after {dx}, {dy}");
+            }
+        }
+    }
 
     #[test]
     fn canvas_draws_rounded_rect_and_focus_ring_inside_clip() {
