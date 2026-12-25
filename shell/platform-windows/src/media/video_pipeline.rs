@@ -107,6 +107,22 @@ struct HardwareScratch {
     dxgi_format: DXGI_FORMAT,
 }
 
+/// GPU resource backing the most recently presented frame so window resizes or aspect-ratio
+/// changes can redraw the paused video directly from VRAM without keeping a CPU copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastFrameSource {
+    HardwareScratch,
+    SoftwarePlanes,
+}
+
+#[derive(Clone, Copy)]
+struct LastPresentedFrame {
+    source: LastFrameSource,
+    format: PixelFormat,
+    tex_width: u32,
+    tex_height: u32,
+}
+
 /// Direct3D 11 video presenter backed by a DXGI flip-model composition swapchain.
 pub struct VideoPresenter {
     // Drop the compositor visual layer before tearing down the swapchain and D3D11 device.
@@ -114,6 +130,7 @@ pub struct VideoPresenter {
     rtv: Option<ID3D11RenderTargetView>,
     hw_scratch: Option<HardwareScratch>,
     sw_planes: [Option<PlaneTexture>; 3],
+    last_frame: Option<LastPresentedFrame>,
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     constant_buffer: ID3D11Buffer,
@@ -244,6 +261,7 @@ impl VideoPresenter {
             rtv: Some(rtv),
             hw_scratch: None,
             sw_planes: [None, None, None],
+            last_frame: None,
             vertex_shader,
             pixel_shader,
             constant_buffer,
@@ -370,7 +388,7 @@ impl VideoPresenter {
         color: ColorDescriptor,
         sync_interval: u32,
     ) -> Result<()> {
-        let (video_w, video_h, format, tex_w, tex_h, srvs) = match surface {
+        let (video_w, video_h, format, tex_w, tex_h, srvs, last_source) = match surface {
             VideoFrameSurface::HardwareTexture {
                 texture,
                 array_slice,
@@ -378,7 +396,7 @@ impl VideoPresenter {
                 height,
                 format,
             } => {
-                let (tw, th, y_srv, uv_srv) =
+                let (tw, th, y_srv, uv_srv, in_scratch) =
                     self.prepare_hardware_srvs(texture, *array_slice, *format)?;
                 (
                     *width,
@@ -387,6 +405,7 @@ impl VideoPresenter {
                     tw,
                     th,
                     [Some(y_srv), Some(uv_srv), None],
+                    in_scratch.then_some(LastFrameSource::HardwareScratch),
                 )
             }
             VideoFrameSurface::SoftwarePlanes {
@@ -409,15 +428,84 @@ impl VideoPresenter {
                     self.sw_planes[1].as_ref().map(|p| p.srv.clone()),
                     self.sw_planes[2].as_ref().map(|p| p.srv.clone()),
                 ];
-                (*width, *height, *format, *width, *height, srvs)
+                (
+                    *width,
+                    *height,
+                    *format,
+                    *width,
+                    *height,
+                    srvs,
+                    Some(LastFrameSource::SoftwarePlanes),
+                )
             }
         };
 
         self.video_width = video_w;
         self.video_height = video_h;
         self.color = color;
+        self.last_frame = last_source.map(|source| LastPresentedFrame {
+            source,
+            format,
+            tex_width: tex_w,
+            tex_height: tex_h,
+        });
 
-        let params = VideoShaderParams::from_frame(format, color, video_w, video_h, tex_w, tex_h);
+        self.draw_srvs_and_present(&srvs, format, tex_w, tex_h, sync_interval)
+    }
+
+    /// Re-renders and presents the most recently uploaded frame directly from GPU textures
+    /// (`sw_planes` or `hw_scratch`) after a swapchain resize or aspect-ratio change.
+    ///
+    /// Returns `Ok(true)` if a retained GPU frame was redrawn, or `Ok(false)` when idle/cleared.
+    pub fn re_present_last(&self) -> Result<bool> {
+        let Some(last) = self.last_frame else {
+            return Ok(false);
+        };
+        if self.video_width == 0 || self.video_height == 0 {
+            return Ok(false);
+        }
+        let srvs = match last.source {
+            LastFrameSource::HardwareScratch => {
+                let Some(scratch) = &self.hw_scratch else {
+                    return Ok(false);
+                };
+                [
+                    Some(scratch.y_srv.clone()),
+                    Some(scratch.uv_srv.clone()),
+                    None,
+                ]
+            }
+            LastFrameSource::SoftwarePlanes => {
+                if self.sw_planes[0].is_none() {
+                    return Ok(false);
+                }
+                [
+                    self.sw_planes[0].as_ref().map(|p| p.srv.clone()),
+                    self.sw_planes[1].as_ref().map(|p| p.srv.clone()),
+                    self.sw_planes[2].as_ref().map(|p| p.srv.clone()),
+                ]
+            }
+        };
+        self.draw_srvs_and_present(&srvs, last.format, last.tex_width, last.tex_height, 0)?;
+        Ok(true)
+    }
+
+    fn draw_srvs_and_present(
+        &self,
+        srvs: &[Option<ID3D11ShaderResourceView>; 3],
+        format: PixelFormat,
+        tex_w: u32,
+        tex_h: u32,
+        sync_interval: u32,
+    ) -> Result<()> {
+        let params = VideoShaderParams::from_frame(
+            format,
+            self.color,
+            self.video_width,
+            self.video_height,
+            tex_w,
+            tex_h,
+        );
         let vp = self.active_viewport();
         let d3d_vp = D3D11_VIEWPORT {
             TopLeftX: vp.x,
@@ -452,7 +540,7 @@ impl VideoPresenter {
                 );
                 turn.PSSetConstantBuffers(0, Some(&[Some(self.constant_buffer.clone())]));
                 turn.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-                turn.PSSetShaderResources(0, Some(&srvs));
+                turn.PSSetShaderResources(0, Some(srvs));
                 turn.Draw(3, 0);
                 // Release SRV bindings immediately so D3D11VA textures are never retained past draw.
                 turn.PSSetShaderResources(0, Some(&[None, None, None]));
@@ -465,6 +553,7 @@ impl VideoPresenter {
 
     /// Clears the swapchain to opaque black and presents once (used when idle/closed).
     pub fn clear_to_black(&mut self) -> Result<()> {
+        self.last_frame = None;
         let rtv = self
             .rtv
             .as_ref()
@@ -485,7 +574,13 @@ impl VideoPresenter {
         texture: &ID3D11Texture2D,
         array_slice: u32,
         format: PixelFormat,
-    ) -> Result<(u32, u32, ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+    ) -> Result<(
+        u32,
+        u32,
+        ID3D11ShaderResourceView,
+        ID3D11ShaderResourceView,
+        bool,
+    )> {
         let (dxgi_format, y_fmt, uv_fmt) = match format {
             PixelFormat::Nv12 => (
                 DXGI_FORMAT_NV12,
@@ -507,7 +602,7 @@ impl VideoPresenter {
         if desc.ArraySize <= 1 && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
             let y_srv = create_2d_srv(self.gpu.device(), texture, y_fmt)?;
             let uv_srv = create_2d_srv(self.gpu.device(), texture, uv_fmt)?;
-            return Ok((desc.Width, desc.Height, y_srv, uv_srv));
+            return Ok((desc.Width, desc.Height, y_srv, uv_srv, false));
         }
 
         // Multi-slice D3D11VA decode pool (or non-SRV decoder output): copy the active slice
@@ -579,6 +674,7 @@ impl VideoPresenter {
             scratch.height,
             scratch.y_srv.clone(),
             scratch.uv_srv.clone(),
+            true,
         ))
     }
 
@@ -917,6 +1013,15 @@ mod tests {
                 0,
             )
             .expect("present NV12 software frame");
+        // Resizing and redrawing from retained GPU planes works without re-uploading CPU pixels.
+        presenter
+            .resize(800, 450)
+            .expect("resize after software frame");
+        assert!(
+            presenter
+                .re_present_last()
+                .expect("redraw software frame from VRAM")
+        );
 
         // Present a multi-slice macroblock-padded NV12 hardware texture (simulating a D3D11VA DPB
         // pool: 128x80 backing surface for 128x72 active video, ArraySize = 2, slice 1).
@@ -957,10 +1062,17 @@ mod tests {
                     0,
                 )
                 .expect("present D3D11VA texture-array slice");
+            presenter.resize(960, 540).expect("resize after hw frame");
+            assert!(
+                presenter
+                    .re_present_last()
+                    .expect("redraw D3D11VA scratch frame from VRAM")
+            );
         }
 
-        // Clear to black cleanly on idle.
+        // Clear to black cleanly on idle and forget retained GPU frame.
         presenter.clear();
-        assert_eq!(presenter.active_viewport().width, 640.0);
+        assert!(!presenter.re_present_last().expect("no frame after clear"));
+        assert_eq!(presenter.active_viewport().width, 960.0);
     }
 }
