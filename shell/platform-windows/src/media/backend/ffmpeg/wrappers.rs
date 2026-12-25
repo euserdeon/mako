@@ -26,8 +26,8 @@ use super::ffi::{
     AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_BT709, AVCOL_TRC_BT2020_10, AVCOL_TRC_BT2020_12,
     AVCOL_TRC_IEC61966_2_1, AVCOL_TRC_LINEAR, AVCOL_TRC_SMPTE170M, AVCOL_TRC_SMPTE2084,
     AVChannelLayout, AVCodecContext, AVCodecParameters, AVD3D11VADeviceContext, AVDictionary,
-    AVERROR_EAGAIN, AVERROR_EOF, AVERROR_INVALIDDATA, AVFormatContext, AVFrame, AVHWDeviceContext, AVPacket, AVRational,
-    AVSEEK_FLAG_BACKWARD, FfmpegApi, ResolvedPixelFormats, SwrContext,
+    AVERROR_EAGAIN, AVERROR_EOF, AVERROR_INVALIDDATA, AVFormatContext, AVFrame, AVHWDeviceContext,
+    AVPacket, AVRational, AVSEEK_FLAG_BACKWARD, FfmpegApi, ResolvedPixelFormats, SwrContext,
 };
 
 /// Longest text of a tag (a title, an artist) taken from a file.
@@ -38,7 +38,8 @@ const MAX_PIXELS: i64 = (7_680 + 128) * (4_320 + 128);
 
 /// The kinds of file that open: films and music. FFmpeg goes by what is inside a file and not by
 /// its name, and it also knows play lists and scripts, which may point to another computer.
-const FORMATS: &CStr = c"mov,matroska,webm,avi,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,ivf,flv,\
+const FORMATS: &CStr =
+    c"mov,matroska,webm,avi,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,ivf,flv,\
 live_flv,asf,rm,ogg,flac,wav,w64,mp3,aac,ac3,eac3,dts,dtshd,truehd,aiff,au,caf,amr,ape,wv,tta,tak,\
 mpc,mpc8,dsf,mxf,gxf,nut,dv,vc1,wtv,mjpeg";
 
@@ -240,7 +241,10 @@ impl StreamParams {
     ) -> Option<Arc<Self>> {
         // SAFETY: plain allocation, freed on drop.
         let ptr = NonNull::new(unsafe { (api.avcodec_parameters_alloc)() })?;
-        let params = Self { api: Arc::clone(api), ptr };
+        let params = Self {
+            api: Arc::clone(api),
+            ptr,
+        };
         // SAFETY: both are live, the first owned here.
         let rc = unsafe { (api.avcodec_parameters_copy)(params.ptr.as_ptr(), source) };
         (rc >= 0).then(|| Arc::new(params))

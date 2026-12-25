@@ -25,17 +25,17 @@ use media_core::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
-    MF2DBuffer_LockFlags_Read, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFAudioFormat_Float,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_NV12,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK,
+    MF_VERSION, MF2DBuffer_LockFlags_Read, MFAudioFormat_Float, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -127,11 +127,7 @@ struct MfControl {
 }
 
 impl MfControl {
-    fn new(
-        speed: PlaybackSpeed,
-        drift_ratio: f64,
-        event_waker: Option<WakeCallback>,
-    ) -> Self {
+    fn new(speed: PlaybackSpeed, drift_ratio: f64, event_waker: Option<WakeCallback>) -> Self {
         Self {
             stop: AtomicBool::new(false),
             playing: AtomicBool::new(false),
@@ -1014,7 +1010,8 @@ impl AudioCarry {
             self.clear();
             return;
         }
-        self.sent += producer.push_interleaved(&self.samples[self.sent..], self.end_pts_us) * channels;
+        self.sent +=
+            producer.push_interleaved(&self.samples[self.sent..], self.end_pts_us) * channels;
     }
 }
 
@@ -1519,10 +1516,16 @@ mod tests {
         // Two by two, with two bytes between the rows: brightness, brightness, colour.
         let raw = [1, 2, 0, 0, 3, 4, 0, 0, 5, 6];
         let mut out = Vec::new();
-        assert_eq!(copy_nv12_rows(&raw, 0, 4, (2, 2, 2), &mut out), Some((2, 4)));
+        assert_eq!(
+            copy_nv12_rows(&raw, 0, 4, (2, 2, 2), &mut out),
+            Some((2, 4))
+        );
         assert_eq!(out, [1, 2, 3, 4, 5, 6]);
         // From the last row back to the first.
-        assert_eq!(copy_nv12_rows(&raw, 8, -4, (2, 2, 2), &mut out), Some((2, 4)));
+        assert_eq!(
+            copy_nv12_rows(&raw, 8, -4, (2, 2, 2), &mut out),
+            Some((2, 4))
+        );
         assert_eq!(out, [5, 6, 3, 4, 1, 2]);
         for (first, pitch, size) in [
             (1, 4, (2, 2, 2)),
@@ -1532,7 +1535,11 @@ mod tests {
             (0, 4, (2, 2, 3)),
             (0, 4, (u32::MAX, u32::MAX, u32::MAX)),
         ] {
-            assert_eq!(copy_nv12_rows(&raw, first, pitch, size, &mut out), None, "{size:?}");
+            assert_eq!(
+                copy_nv12_rows(&raw, first, pitch, size, &mut out),
+                None,
+                "{size:?}"
+            );
         }
     }
 
@@ -1541,19 +1548,30 @@ mod tests {
         // Two rows are seen and a third is not; the colour comes after all three.
         let raw = [1, 1, 2, 2, 9, 9, 5, 6];
         let mut out = Vec::new();
-        assert_eq!(copy_nv12_rows(&raw, 0, 2, (2, 2, 3), &mut out), Some((2, 4)));
+        assert_eq!(
+            copy_nv12_rows(&raw, 0, 2, (2, 2, 3), &mut out),
+            Some((2, 4))
+        );
         assert_eq!(out, [1, 1, 2, 2, 5, 6]);
 
         let whole = (1920, 1088);
         assert_eq!(shown_within(whole, (0, 0), (1920, 1080)), (1920, 1080));
-        for (offset, shown) in [((0, 4), (1920, 1080)), ((0, 0), (0, 0)), ((0, 0), (1920, 1090)), ((0, 0), (-1, 8))] {
+        for (offset, shown) in [
+            ((0, 4), (1920, 1080)),
+            ((0, 0), (0, 0)),
+            ((0, 0), (1920, 1090)),
+            ((0, 0), (-1, 8)),
+        ] {
             assert_eq!(shown_within(whole, offset, shown), whole);
         }
     }
 
     #[test]
     fn sound_that_does_not_fit_is_kept_for_later_without_waiting() {
-        let format = AudioFormat { sample_rate: 48_000, channels: 2 };
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
         let (mut producer, _consumer, _shared) =
             crate::media::audio_ring::audio_ring_channel(format, 100);
         let channels = 2;

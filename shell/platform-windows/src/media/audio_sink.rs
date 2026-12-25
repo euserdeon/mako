@@ -422,11 +422,7 @@ impl Drop for WasapiAudioSink {
 
 /// Lets the sound go at the pace it would play when there is no device for it. A film goes by its
 /// sound: with the ring full for good it would stop at its first pictures, and never end.
-fn play_to_nobody(
-    control: &RenderControl,
-    consumer: &mut AudioRingConsumer,
-    format: AudioFormat,
-) {
+fn play_to_nobody(control: &RenderControl, consumer: &mut AudioRingConsumer, format: AudioFormat) {
     consumer.set_device_latency_us(0);
     let rate = u128::from(format.sample_rate.max(1));
     let channels = usize::from(format.channels.max(1));

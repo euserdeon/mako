@@ -19,7 +19,8 @@ use super::ffi::{
     AVRational, FfmpegApi,
 };
 use super::wrappers::{
-    AvPacket, FormatContext, StreamParams, map_color_descriptor, read_dict_any, read_dict_value, rescale_to_us,
+    AvPacket, FormatContext, StreamParams, map_color_descriptor, read_dict_any, read_dict_value,
+    rescale_to_us,
 };
 
 /// Default bounded capacity for demuxed video packet queue (keeps memory bounded on 4K bitrates).

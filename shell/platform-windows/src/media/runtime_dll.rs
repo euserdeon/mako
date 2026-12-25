@@ -136,6 +136,9 @@ mod tests {
             Some(Path::new(r"C:\Mako")),
             given.into_iter().map(OsString::from),
         );
-        assert_eq!(dirs, [PathBuf::from(r"C:\Mako"), PathBuf::from(r"D:\ffmpeg")]);
+        assert_eq!(
+            dirs,
+            [PathBuf::from(r"C:\Mako"), PathBuf::from(r"D:\ffmpeg")]
+        );
     }
 }

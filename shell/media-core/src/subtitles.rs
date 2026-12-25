@@ -1080,8 +1080,10 @@ mod tests {
     #[test]
     fn a_colour_that_is_not_ascii_is_left_out_and_the_words_stay() {
         // Six bytes, with a cut after the second one inside the euro sign.
-        let (lines, _) =
-            parse_markup_text("<font color=\"#a€aa\">oi</font>", SubtitleAlignment::BottomCenter);
+        let (lines, _) = parse_markup_text(
+            "<font color=\"#a€aa\">oi</font>",
+            SubtitleAlignment::BottomCenter,
+        );
         assert_eq!(lines[0].spans[0].text, "oi");
         assert_eq!(lines[0].spans[0].color_rgba, None);
     }
@@ -1094,7 +1096,11 @@ mod tests {
                 parse_markup_text(&long, SubtitleAlignment::BottomCenter),
                 parse_ass_dialogue_text(&long),
             ] {
-                let shown: usize = lines.iter().flat_map(|l| &l.spans).map(|s| s.text.len()).sum();
+                let shown: usize = lines
+                    .iter()
+                    .flat_map(|l| &l.spans)
+                    .map(|s| s.text.len())
+                    .sum();
                 assert!(shown <= MAX_CUE_BYTES);
             }
         }

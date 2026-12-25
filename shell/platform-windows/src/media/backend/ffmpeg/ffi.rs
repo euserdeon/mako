@@ -71,8 +71,7 @@ pub(crate) const AVERROR_EAGAIN: c_int = -11;
 /// `FFERRTAG('E', 'O', 'F', ' ')` = `-MKTAG('E', 'O', 'F', ' ')`.
 pub(crate) const AVERROR_EOF: c_int = -(0x45 | (0x4F << 8) | (0x46 << 16) | (0x20 << 24));
 /// `AVERROR_INVALIDDATA`: what was in the packet made no sense.
-pub(crate) const AVERROR_INVALIDDATA: c_int =
-    -(0x49 | (0x4E << 8) | (0x44 << 16) | (0x41 << 24));
+pub(crate) const AVERROR_INVALIDDATA: c_int = -(0x49 | (0x4E << 8) | (0x44 << 16) | (0x41 << 24));
 
 // `AVColorRange` (`libavutil/pixfmt.h`).
 pub(crate) const AVCOL_RANGE_UNSPECIFIED: c_int = 0;

@@ -27,7 +27,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetWindowRect, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, SetForegroundWindow, TranslateMessage, WM_QUIT,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, SetForegroundWindow, TranslateMessage,
+    WM_QUIT,
 };
 use windows::core::{GUID, HSTRING, PCWSTR};
 
@@ -357,8 +358,9 @@ fn prefers_mako_finder_for_dialogs() -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return true;
     };
-    DockConfig::from_json_str(&raw)
-        .map_or(true, |cfg| cfg.appearance().defaults.finder_for_mako_folders)
+    DockConfig::from_json_str(&raw).map_or(true, |cfg| {
+        cfg.appearance().defaults.finder_for_mako_folders
+    })
 }
 
 fn resolve_finder_picker_exe() -> Option<PathBuf> {
@@ -389,7 +391,10 @@ fn show_finder_picker(finder_exe: &Path, req: &FileDialogRequest) -> Result<Opti
         .arg(&res_guard.0)
         .spawn()
         .map_err(|_| ())?;
-    let held = req.owner.or_else(window_of_this_thread).and_then(Held::window);
+    let held = req
+        .owner
+        .or_else(window_of_this_thread)
+        .and_then(Held::window);
     let status = wait_alive(&mut picker);
     drop(held);
     match status {
