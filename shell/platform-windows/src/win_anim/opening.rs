@@ -9,6 +9,10 @@
 //! in over the copy. Without the shell, or with the animation off, the reply says so (or never
 //! comes) and the window simply shows.
 //!
+//! It is also when a window the user asked Mako for is given the front (`front_pass`). So with no
+//! overlay, as when every animation is off, the Dock is asked instead: it has no cover to give, and
+//! says so at once.
+//!
 //! They ask the same way as they close ([`request_close_cover`]): what a window draws is let go of
 //! while it is still on screen, so it would be seen empty, and its close animated from that.
 
@@ -80,7 +84,7 @@ fn reply_message() -> u32 {
 /// frame drawn, and waits for the answer. Call right before showing it. Returns whether the
 /// cover is up; either way the caller shows the window next.
 pub(crate) fn request_cover(hwnd: HWND) -> bool {
-    request(hwnd, Ask::Opening, REPLY_WAIT)
+    request(hwnd, overlay().or_else(dock), Ask::Opening, REPLY_WAIT)
 }
 
 /// App side: asks the shell to hold `hwnd`'s picture over it, and waits for the answer. Call with
@@ -88,7 +92,7 @@ pub(crate) fn request_cover(hwnd: HWND) -> bool {
 pub(crate) fn request_close_cover(hwnd: HWND) -> bool {
     // SAFETY: Read-only state queries of the caller's window.
     let shown = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-    shown && request(hwnd, Ask::Closing, CLOSE_REPLY_WAIT)
+    shown && request(hwnd, overlay(), Ask::Closing, CLOSE_REPLY_WAIT)
 }
 
 /// The overlay of a test, asked instead of the shell's that runs.
@@ -107,15 +111,26 @@ fn overlay() -> Option<HWND> {
     unsafe { FindWindowW(OVERLAY_CLASS, PCWSTR::null()) }.ok()
 }
 
-fn request(hwnd: HWND, what: Ask, wait: Duration) -> bool {
+#[cfg(test)]
+fn dock() -> Option<HWND> {
+    None
+}
+
+#[cfg(not(test))]
+fn dock() -> Option<HWND> {
+    // SAFETY: Looks a Dock window of the shell's up by its class: they all answer.
+    unsafe { FindWindowW(crate::window::DOCK_CLASS, PCWSTR::null()) }.ok()
+}
+
+fn request(hwnd: HWND, shell: Option<HWND>, what: Ask, wait: Duration) -> bool {
     let (ask, reply) = (ask_message(), reply_message());
     if ask == 0 || reply == 0 {
         return false;
     }
-    // SAFETY: Posts to the shell's overlay window, if there is one.
+    // SAFETY: Posts to the shell's window, if there is one.
     let posted = unsafe {
-        overlay().is_some_and(|overlay| {
-            PostMessageW(Some(overlay), ask, WPARAM(hwnd.0 as usize), what.lparam()).is_ok()
+        shell.is_some_and(|shell| {
+            PostMessageW(Some(shell), ask, WPARAM(hwnd.0 as usize), what.lparam()).is_ok()
         })
     };
     if !posted {
@@ -160,6 +175,21 @@ pub(super) fn take_overlay_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
     true
 }
 
+/// Shell side, from the Dock's window procedure: answers a request there is no overlay for. Returns
+/// whether `msg` was one.
+pub(crate) fn answer_without_cover(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    let ask = ask_message();
+    if ask == 0 || msg != ask {
+        return false;
+    }
+    let raw = wparam.0 as isize;
+    if Ask::of(lparam) == Ask::Opening {
+        crate::front_pass::give_to_opening(raw);
+    }
+    reply(raw, false);
+    true
+}
+
 /// Shell side: the windows that asked since last time.
 pub(super) fn drain_requests() -> Vec<(isize, Ask)> {
     REQUESTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
@@ -195,6 +225,16 @@ mod tests {
         assert!(take_overlay_message(ask, WPARAM(7), LPARAM(0)));
         assert!(take_overlay_message(ask, WPARAM(9), Ask::Closing.lparam()));
         assert_eq!(drain_requests(), [(7, Ask::Opening), (9, Ask::Closing)]);
+        assert!(drain_requests().is_empty());
+    }
+
+    #[test]
+    fn with_no_overlay_the_dock_answers_and_leaves_nothing_to_cover() {
+        let ask = ask_message();
+        // No window has these handles: what is posted back to them just fails.
+        assert!(!answer_without_cover(ask - 1, WPARAM(7), LPARAM(0)));
+        assert!(answer_without_cover(ask, WPARAM(7), LPARAM(0)));
+        assert!(answer_without_cover(ask, WPARAM(9), Ask::Closing.lparam()));
         assert!(drain_requests().is_empty());
     }
 }

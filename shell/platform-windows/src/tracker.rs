@@ -52,6 +52,7 @@ use crate::DockLaunchTrace;
 use crate::dock_capture::GlassCaptures;
 use crate::dwm_capture::WakeEvent;
 use crate::foreign_window::{Ask, Forward, ask_window, bring_window_forward};
+use crate::front_pass::ask_for;
 use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::TaskbarEnforceHandle;
 use crate::window::FocusReturn;
@@ -222,6 +223,9 @@ impl Drop for OwnedHandle {
 /// already running copy, packaged apps started by the activation broker, and Finder over its
 /// pipe. Windows revokes the grant at the user's next input, and nothing ever takes the
 /// foreground back afterwards.
+///
+/// None of this holds for a key, which leaves the foreground with the app in use: what one opens
+/// goes through `front_pass`.
 pub(crate) fn grant_foreground_for_click() {
     // SAFETY: No pointers; fails harmlessly when this process no longer holds the right.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -278,8 +282,9 @@ pub fn spawn_show_in_finder_or_explorer(message: DockMessage, folder: PathBuf) {
         });
 }
 
-/// Runs the Finder click sequence (focus the open window, `message` + `ThemeChanged` over IPC, or
-/// launch `mako-finder.exe`) on a detached worker thread with zero UI-thread stall.
+/// Runs the sequence of a click on Finder or of `Win+E` (focus the open window, `message` +
+/// `ThemeChanged` over IPC, or launch `mako-finder.exe`) on a detached worker thread with zero
+/// UI-thread stall.
 pub fn spawn_open_or_launch_finder(
     message: DockMessage,
     ipc_mode: IpcThemeMode,
@@ -289,7 +294,7 @@ pub fn spawn_open_or_launch_finder(
     existing_window: Option<WindowId>,
     focus_return: FocusReturn,
 ) {
-    grant_foreground_for_click();
+    let asked = ask_for("mako-finder");
     let worker = std::thread::Builder::new()
         .name("mako-dock-launch".into())
         .spawn(move || {
@@ -309,6 +314,7 @@ pub fn spawn_open_or_launch_finder(
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
+            asked.over(existing_window).await_window();
             if launch_through_shell(&resolved_exec, &args, Some(trace)).is_err() {
                 focus_return.restore();
             }
@@ -443,7 +449,7 @@ pub fn spawn_notify_finder_language(language: Language) {
 /// Opens Mako Activity Monitor: forwards `message` to the running instance over its pipe
 /// (bringing it forward), or launches `mako-activity.exe` from the Dock's own folder.
 pub fn spawn_open_activity(message: ActivityMessage) {
-    grant_foreground_for_click();
+    let asked = ask_for("mako-activity");
     let _ = std::thread::Builder::new()
         .name("mako-dock-activity".into())
         .spawn(move || {
@@ -459,6 +465,7 @@ pub fn spawn_open_activity(message: ActivityMessage) {
                 return;
             };
             let _com = ComStaGuard::init();
+            asked.await_window();
             let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
             if message == ActivityMessage::Focus {
                 return;

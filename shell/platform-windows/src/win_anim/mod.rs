@@ -1577,6 +1577,10 @@ fn worker_main(
                     &mut renderer,
                 ),
             };
+            if ask == opening::Ask::Opening {
+                // Last, right before it shows: what it is given does not outlast a key.
+                crate::front_pass::give_to_opening(raw);
+            }
             opening::reply(raw, covered);
             if covered {
                 next_frame_at = Some(Instant::now() + frame_period);
@@ -4485,6 +4489,11 @@ fn cover_opening_mako_window(
     }
     *pending_launch = Some(pending);
     true
+}
+
+/// The app `hwnd` is of, as the Dock names it: `mako-finder`.
+pub(crate) fn app_of_window(hwnd: HWND) -> String {
+    hooks::resolve_window_app_id(hwnd)
 }
 
 /// Whether `raw`, just shown, is the covered window (and is now known).

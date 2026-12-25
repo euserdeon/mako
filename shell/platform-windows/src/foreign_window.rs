@@ -358,12 +358,9 @@ impl Window for Real {
     }
 
     /// From an overlay that never has the front (`Alt+Tab`'s), Windows may refuse a bare
-    /// `SetForegroundWindow`: the last input was another app's. A mouse input that neither moves
-    /// nor presses anything makes it Mako's.
+    /// `SetForegroundWindow`: the last input was another app's.
     fn take_front_after_input(&self) -> bool {
-        let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
-        // SAFETY: One well-formed input.
-        let _ = unsafe { SendInput(&[nothing], size_of::<INPUT>() as i32) };
+        own_input();
         self.take_front()
     }
 
@@ -428,6 +425,14 @@ impl Window for Real {
     fn pause(&self, time: Duration) {
         std::thread::sleep(time);
     }
+}
+
+/// Makes the last input Mako's own, for which Windows lets it say what comes to the front: one of the
+/// mouse that neither moves nor presses anything.
+pub(crate) fn own_input() {
+    let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+    // SAFETY: One well-formed input.
+    let _ = unsafe { SendInput(&[nothing], size_of::<INPUT>() as i32) };
 }
 
 /// Asks something of window `id` without waiting for it. Logged whenever the usual call did not do.

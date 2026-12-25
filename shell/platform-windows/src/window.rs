@@ -2687,6 +2687,10 @@ unsafe extern "system" fn dock_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // An app waits for the answer: it is given even while the Dock is at something else.
+    if crate::win_anim::opening::answer_without_cover(msg, wparam, lparam) {
+        return LRESULT(0);
+    }
     // SAFETY: Reads the `GWLP_USERDATA` pointer installed exclusively by `run_event_loop`.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if raw == 0 {

@@ -97,6 +97,8 @@ pub mod finder_window;
 #[cfg(windows)]
 mod foreign_window;
 #[cfg(windows)]
+mod front_pass;
+#[cfg(windows)]
 mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;

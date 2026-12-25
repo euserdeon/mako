@@ -276,6 +276,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **What `Win`+`E` opens stays in front.** The Finder opened with its animation and then went behind the app in use: Windows gives the front to what a click opens, not to what a key does. *Activity* with `Ctrl`+`Shift`+`Esc` had the same. If you go to another window meanwhile, that one keeps the front.
 - **Emojis in Notes are in colour, and whole:** one made of several signs, such as a family or a flag, is a single letter to the caret, to Backspace and to the selection.
 - **The clipboard history names the app a page is in:** a picture or a text copied from a page in Sonari, or in any app that shows its pages with WebView2, WhatsApp among them, was said to be from *Microsoft Edge WebView2*. It now has the name and the icon of the app.
 - **Long rows of a menu are whole at 125% and more:** they were cut short with an ellipsis.
