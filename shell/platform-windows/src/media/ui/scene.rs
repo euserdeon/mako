@@ -74,7 +74,7 @@ impl MediaScene {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
-            subtitles: SubtitleCompositor::new(),
+            subtitles: SubtitleCompositor::new_shared(),
         }
     }
 
@@ -193,7 +193,8 @@ impl MediaScene {
                 && !matches!(view.subtitle_content, SubtitleRenderContent::Empty)
                 && !sub_vp_clip.intersect(clip).is_empty()
             {
-                self.subtitles.paint_clipped(
+                self.subtitles.paint_clipped_with_text(
+                    &mut self.text,
                     pixels,
                     width,
                     height,

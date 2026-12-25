@@ -29,7 +29,7 @@ pub struct SubtitlePaintKey {
 
 /// Unified subtitle overlay compositor painting text cues and premultiplied BGRA8 bitmap frames.
 pub struct SubtitleCompositor {
-    text_engine: TextEngine,
+    text_engine: Option<TextEngine>,
     last_paint_key: Option<SubtitlePaintKey>,
 }
 
@@ -40,13 +40,28 @@ impl Default for SubtitleCompositor {
 }
 
 impl SubtitleCompositor {
-    /// Creates a new compositor reusing Mako's lazy process-shared TrueType font faces.
+    /// Creates a standalone compositor owning its own [`TextEngine`] instance.
     pub fn new() -> Self {
         let fonts = Win32FontSource.load_ui_fonts();
         Self {
-            text_engine: TextEngine::from_system_fonts(&fonts),
+            text_engine: Some(TextEngine::from_system_fonts(&fonts)),
             last_paint_key: None,
         }
+    }
+
+    /// Creates a lightweight compositor with no owned [`TextEngine`], intended for hosts such as
+    /// `MediaScene` that pass their single shared [`TextEngine`] into [`Self::paint_clipped_with_text`].
+    pub const fn new_shared() -> Self {
+        Self {
+            text_engine: None,
+            last_paint_key: None,
+        }
+    }
+
+    /// Returns whether this compositor owns its own [`TextEngine`] instance.
+    #[cfg(test)]
+    pub const fn has_owned_text_engine(&self) -> bool {
+        self.text_engine.is_some()
     }
 
     /// Resets the dirty-check cache (e.g. when the overlay buffer is resized or cleared).
@@ -109,8 +124,8 @@ impl SubtitleCompositor {
         )
     }
 
-    /// Composites `content` into `pixels` clipped to `clip`, so partial dirty-rect repaints
-    /// never double-blend active subtitles outside the damaged region.
+    /// Composites `content` into `pixels` clipped to `clip`, using this compositor's own
+    /// [`TextEngine`] (initializing it lazily if constructed with [`Self::new_shared`]).
     ///
     /// Returns `true` if any visible subtitle pixels were drawn.
     #[allow(clippy::too_many_arguments)]
@@ -125,283 +140,343 @@ impl SubtitleCompositor {
         content: &SubtitleRenderContent<'_>,
         clip: ClipRect,
     ) -> bool {
-        let key = Self::paint_key(content, viewport, style);
-        self.last_paint_key = Some(key);
-
-        let clip = clip.intersect(ClipRect::from_size(buf_width, buf_height));
-        if buf_width == 0
-            || buf_height == 0
-            || clip.is_empty()
-            || pixels.len() < buf_width.saturating_mul(buf_height)
-            || viewport.width < 16.0
-            || viewport.height < 16.0
-        {
-            return false;
-        }
-
-        let mut clean_style = *style;
-        clean_style.sanitize();
-        let scale = dpi_scale.clamp(1.0, 3.0);
-
-        match content {
-            SubtitleRenderContent::Empty => false,
-            SubtitleRenderContent::Text(cues) => {
-                if cues.is_empty() {
-                    return false;
-                }
-                self.paint_text_cues(
-                    pixels,
-                    buf_width,
-                    buf_height,
-                    viewport,
-                    scale,
-                    &clean_style,
-                    cues,
-                    clip,
-                );
-                true
-            }
-            SubtitleRenderContent::Bitmap(frame) => {
-                blit_bitmap_subtitle_frame(pixels, buf_width, buf_height, viewport, frame, clip)
-            }
-        }
+        let text = self.text_engine.get_or_insert_with(|| {
+            let fonts = Win32FontSource.load_ui_fonts();
+            TextEngine::from_system_fonts(&fonts)
+        });
+        paint_clipped_inner(
+            &mut self.last_paint_key,
+            text,
+            pixels,
+            buf_width,
+            buf_height,
+            viewport,
+            dpi_scale,
+            style,
+            content,
+            clip,
+        )
     }
 
+    /// Composites `content` into `pixels` clipped to `clip` using a caller-owned shared
+    /// [`TextEngine`], avoiding a second glyph and DirectWrite cache in `MediaScene`.
     #[allow(clippy::too_many_arguments)]
-    fn paint_text_cues(
+    pub fn paint_clipped_with_text(
         &mut self,
+        text: &mut TextEngine,
         pixels: &mut [u32],
         buf_width: usize,
         buf_height: usize,
         viewport: VideoViewport,
         dpi_scale: f32,
         style: &SubtitleStyle,
-        cues: &[&SubtitleCue],
+        content: &SubtitleRenderContent<'_>,
         clip: ClipRect,
-    ) {
-        let vp_rect = RectF::new(viewport.x, viewport.y, viewport.width, viewport.height);
-        let effective_clip = ClipRect::from_rect_f(vp_rect).intersect(clip);
-        if effective_clip.is_empty() {
-            return;
-        }
-        let base_px = (viewport.height * 0.046 * style.font_scale)
-            .clamp(14.0 * dpi_scale, 76.0 * dpi_scale)
-            .round();
-        let line_h = (base_px * 1.28).round();
-        let max_text_w = (viewport.width * 0.88).max(40.0);
-        let horiz_margin = (viewport.width * 0.06).round();
-        let vert_margin = (viewport.height * style.vertical_margin_ratio).round();
+    ) -> bool {
+        paint_clipped_inner(
+            &mut self.last_paint_key,
+            text,
+            pixels,
+            buf_width,
+            buf_height,
+            viewport,
+            dpi_scale,
+            style,
+            content,
+            clip,
+        )
+    }
+}
 
-        let mut full = Canvas::new(&mut pixels[..buf_width * buf_height], buf_width, buf_height);
-        let mut canvas = full.with_clip(effective_clip);
-        if canvas.clip.is_empty() {
-            return;
-        }
+#[allow(clippy::too_many_arguments)]
+fn paint_clipped_inner(
+    last_paint_key: &mut Option<SubtitlePaintKey>,
+    text_engine: &mut TextEngine,
+    pixels: &mut [u32],
+    buf_width: usize,
+    buf_height: usize,
+    viewport: VideoViewport,
+    dpi_scale: f32,
+    style: &SubtitleStyle,
+    content: &SubtitleRenderContent<'_>,
+    clip: ClipRect,
+) -> bool {
+    let key = SubtitleCompositor::paint_key(content, viewport, style);
+    *last_paint_key = Some(key);
 
-        // Group cues by vertical anchor so stacked cues never collide.
-        let mut bottom_offset = 0.0_f32;
-        let mut top_offset = 0.0_f32;
+    let clip = clip.intersect(ClipRect::from_size(buf_width, buf_height));
+    if buf_width == 0
+        || buf_height == 0
+        || clip.is_empty()
+        || pixels.len() < buf_width.saturating_mul(buf_height)
+        || viewport.width < 16.0
+        || viewport.height < 16.0
+    {
+        return false;
+    }
 
-        for cue in cues {
-            let wrapped_lines = self.wrap_cue_lines(&cue.lines, base_px, max_text_w);
-            if wrapped_lines.is_empty() {
-                continue;
+    let mut clean_style = *style;
+    clean_style.sanitize();
+    let scale = dpi_scale.clamp(1.0, 3.0);
+
+    match content {
+        SubtitleRenderContent::Empty => false,
+        SubtitleRenderContent::Text(cues) => {
+            if cues.is_empty() {
+                return false;
             }
-            let block_h = wrapped_lines.len() as f32 * line_h;
-            let block_max_w = wrapped_lines
-                .iter()
-                .map(|line| self.measure_styled_line(line, base_px))
-                .fold(0.0_f32, f32::max)
-                .min(max_text_w);
+            paint_text_cues(
+                text_engine,
+                pixels,
+                buf_width,
+                buf_height,
+                viewport,
+                scale,
+                &clean_style,
+                cues,
+                clip,
+            );
+            true
+        }
+        SubtitleRenderContent::Bitmap(frame) => {
+            blit_bitmap_subtitle_frame(pixels, buf_width, buf_height, viewport, frame, clip)
+        }
+    }
+}
 
-            let block_y = if cue.alignment.is_top() {
-                let y = viewport.y + vert_margin + top_offset;
-                top_offset += block_h + (8.0 * dpi_scale).round();
-                y
-            } else if cue.alignment.is_middle() {
-                viewport.y + ((viewport.height - block_h) * 0.5).max(0.0)
-            } else {
-                let y = viewport.y + viewport.height - vert_margin - block_h - bottom_offset;
-                bottom_offset += block_h + (8.0 * dpi_scale).round();
-                y
-            };
+#[allow(clippy::too_many_arguments)]
+fn paint_text_cues(
+    text_engine: &mut TextEngine,
+    pixels: &mut [u32],
+    buf_width: usize,
+    buf_height: usize,
+    viewport: VideoViewport,
+    dpi_scale: f32,
+    style: &SubtitleStyle,
+    cues: &[&SubtitleCue],
+    clip: ClipRect,
+) {
+    let vp_rect = RectF::new(viewport.x, viewport.y, viewport.width, viewport.height);
+    let effective_clip = ClipRect::from_rect_f(vp_rect).intersect(clip);
+    if effective_clip.is_empty() {
+        return;
+    }
+    let base_px = (viewport.height * 0.046 * style.font_scale)
+        .clamp(14.0 * dpi_scale, 76.0 * dpi_scale)
+        .round();
+    let line_h = (base_px * 1.28).round();
+    let max_text_w = (viewport.width * 0.88).max(40.0);
+    let horiz_margin = (viewport.width * 0.06).round();
+    let vert_margin = (viewport.height * style.vertical_margin_ratio).round();
 
-            if style.backdrop_alpha > 0.01 && block_max_w > 1.0 {
-                let pad_x = (12.0 * dpi_scale).round();
-                let pad_y = (5.0 * dpi_scale).round();
-                let pill_x = aligned_x(cue.alignment, viewport, horiz_margin, block_max_w) - pad_x;
-                let pill_rect = RectF::new(
-                    pill_x,
-                    block_y - pad_y,
-                    block_max_w + pad_x * 2.0,
-                    block_h + pad_y * 2.0,
+    let mut full = Canvas::new(&mut pixels[..buf_width * buf_height], buf_width, buf_height);
+    let mut canvas = full.with_clip(effective_clip);
+    if canvas.clip.is_empty() {
+        return;
+    }
+
+    // Group cues by vertical anchor so stacked cues never collide.
+    let mut bottom_offset = 0.0_f32;
+    let mut top_offset = 0.0_f32;
+
+    for cue in cues {
+        let wrapped_lines = wrap_cue_lines(text_engine, &cue.lines, base_px, max_text_w);
+        if wrapped_lines.is_empty() {
+            continue;
+        }
+        let block_h = wrapped_lines.len() as f32 * line_h;
+        let block_max_w = wrapped_lines
+            .iter()
+            .map(|line| measure_styled_line(text_engine, line, base_px))
+            .fold(0.0_f32, f32::max)
+            .min(max_text_w);
+
+        let block_y = if cue.alignment.is_top() {
+            let y = viewport.y + vert_margin + top_offset;
+            top_offset += block_h + (8.0 * dpi_scale).round();
+            y
+        } else if cue.alignment.is_middle() {
+            viewport.y + ((viewport.height - block_h) * 0.5).max(0.0)
+        } else {
+            let y = viewport.y + viewport.height - vert_margin - block_h - bottom_offset;
+            bottom_offset += block_h + (8.0 * dpi_scale).round();
+            y
+        };
+
+        if style.backdrop_alpha > 0.01 && block_max_w > 1.0 {
+            let pad_x = (12.0 * dpi_scale).round();
+            let pad_y = (5.0 * dpi_scale).round();
+            let pill_x = aligned_x(cue.alignment, viewport, horiz_margin, block_max_w) - pad_x;
+            let pill_rect = RectF::new(
+                pill_x,
+                block_y - pad_y,
+                block_max_w + pad_x * 2.0,
+                block_h + pad_y * 2.0,
+            );
+            let bg_alpha = (style.backdrop_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+            canvas.fill_rounded_rect(pill_rect, (8.0 * dpi_scale).round(), bg_alpha << 24);
+        }
+
+        let outline_px = (style.outline_width_dip * dpi_scale).round();
+        let shadow_alpha = (style.shadow_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+
+        for (row_idx, line) in wrapped_lines.iter().enumerate() {
+            let line_w = measure_styled_line(text_engine, line, base_px);
+            let start_x = aligned_x(cue.alignment, viewport, horiz_margin, line_w);
+            let row_y = block_y + row_idx as f32 * line_h;
+
+            // 1. Soft drop shadow below-right.
+            if shadow_alpha > 0 {
+                let shadow_off = (1.8 * dpi_scale).max(1.0).round();
+                let shadow_color = shadow_alpha << 24;
+                draw_styled_line(
+                    text_engine,
+                    &mut canvas,
+                    line,
+                    start_x + shadow_off,
+                    row_y + shadow_off,
+                    line_h,
+                    base_px,
+                    Some(shadow_color),
+                    style.text_color_rgba,
+                    false,
                 );
-                let bg_alpha = (style.backdrop_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-                canvas.fill_rounded_rect(pill_rect, (8.0 * dpi_scale).round(), bg_alpha << 24);
             }
 
-            let outline_px = (style.outline_width_dip * dpi_scale).round();
-            let shadow_alpha = (style.shadow_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-
-            for (row_idx, line) in wrapped_lines.iter().enumerate() {
-                let line_w = self.measure_styled_line(line, base_px);
-                let start_x = aligned_x(cue.alignment, viewport, horiz_margin, line_w);
-                let row_y = block_y + row_idx as f32 * line_h;
-
-                // 1. Soft drop shadow below-right.
-                if shadow_alpha > 0 {
-                    let shadow_off = (1.8 * dpi_scale).max(1.0).round();
-                    let shadow_color = shadow_alpha << 24;
-                    self.draw_styled_line(
+            // 2. Crisp 8-direction outline for high contrast over HDR/bright video.
+            if outline_px >= 1.0 {
+                let outline_color = 0xE800_0000;
+                let diag = (outline_px * 0.72).max(1.0).round();
+                let offsets = [
+                    (-outline_px, 0.0),
+                    (outline_px, 0.0),
+                    (0.0, -outline_px),
+                    (0.0, outline_px),
+                    (-diag, -diag),
+                    (diag, -diag),
+                    (-diag, diag),
+                    (diag, diag),
+                ];
+                for (dx, dy) in offsets {
+                    draw_styled_line(
+                        text_engine,
                         &mut canvas,
                         line,
-                        start_x + shadow_off,
-                        row_y + shadow_off,
+                        start_x + dx,
+                        row_y + dy,
                         line_h,
                         base_px,
-                        Some(shadow_color),
+                        Some(outline_color),
                         style.text_color_rgba,
                         false,
                     );
                 }
-
-                // 2. Crisp 8-direction outline for high contrast over HDR/bright video.
-                if outline_px >= 1.0 {
-                    let outline_color = 0xE800_0000;
-                    let diag = (outline_px * 0.72).max(1.0).round();
-                    let offsets = [
-                        (-outline_px, 0.0),
-                        (outline_px, 0.0),
-                        (0.0, -outline_px),
-                        (0.0, outline_px),
-                        (-diag, -diag),
-                        (diag, -diag),
-                        (-diag, diag),
-                        (diag, diag),
-                    ];
-                    for (dx, dy) in offsets {
-                        self.draw_styled_line(
-                            &mut canvas,
-                            line,
-                            start_x + dx,
-                            row_y + dy,
-                            line_h,
-                            base_px,
-                            Some(outline_color),
-                            style.text_color_rgba,
-                            false,
-                        );
-                    }
-                }
-
-                // 3. Primary foreground text + optional underline.
-                self.draw_styled_line(
-                    &mut canvas,
-                    line,
-                    start_x,
-                    row_y,
-                    line_h,
-                    base_px,
-                    None,
-                    style.text_color_rgba,
-                    true,
-                );
             }
+
+            // 3. Primary foreground text + optional underline.
+            draw_styled_line(
+                text_engine,
+                &mut canvas,
+                line,
+                start_x,
+                row_y,
+                line_h,
+                base_px,
+                None,
+                style.text_color_rgba,
+                true,
+            );
         }
     }
+}
 
-    fn wrap_cue_lines(
-        &mut self,
-        lines: &[SubtitleLine],
-        size_px: f32,
-        max_w: f32,
-    ) -> Vec<SubtitleLine> {
-        let mut out = Vec::with_capacity(lines.len());
-        for line in lines {
-            if self.measure_styled_line(line, size_px) <= max_w {
-                out.push(line.clone());
-                continue;
-            }
-            let mut cur_line = SubtitleLine::default();
-            let mut cur_w = 0.0_f32;
-            for span in &line.spans {
-                let face = face_for_span(span);
-                for word in split_preserving_spaces(&span.text) {
-                    let w = self.text_engine.measure_width(word, face, size_px);
-                    if cur_w > 0.0 && cur_w + w > max_w {
-                        if !cur_line.is_empty() {
-                            out.push(cur_line);
-                        }
-                        cur_line = SubtitleLine::default();
-                        cur_w = 0.0;
-                        let trimmed = word.trim_start();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let tw = self.text_engine.measure_width(trimmed, face, size_px);
-                        cur_line.spans.push(SubtitleSpan {
-                            text: trimmed.to_string(),
-                            ..span.clone()
-                        });
-                        cur_w += tw;
-                    } else {
-                        cur_line.spans.push(SubtitleSpan {
-                            text: word.to_string(),
-                            ..span.clone()
-                        });
-                        cur_w += w;
-                    }
-                }
-            }
-            if !cur_line.is_empty() {
-                out.push(cur_line);
-            }
+fn wrap_cue_lines(
+    text_engine: &mut TextEngine,
+    lines: &[SubtitleLine],
+    size_px: f32,
+    max_w: f32,
+) -> Vec<SubtitleLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if measure_styled_line(text_engine, line, size_px) <= max_w {
+            out.push(line.clone());
+            continue;
         }
-        out
-    }
-
-    fn measure_styled_line(&mut self, line: &SubtitleLine, size_px: f32) -> f32 {
-        line.spans
-            .iter()
-            .map(|span| {
-                self.text_engine
-                    .measure_width(&span.text, face_for_span(span), size_px)
-            })
-            .sum()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_styled_line(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        line: &SubtitleLine,
-        x0: f32,
-        y0: f32,
-        line_h: f32,
-        size_px: f32,
-        override_argb: Option<u32>,
-        default_rgba: [u8; 4],
-        draw_underline: bool,
-    ) {
-        let mut pen_x = x0;
+        let mut cur_line = SubtitleLine::default();
+        let mut cur_w = 0.0_f32;
         for span in &line.spans {
-            if span.text.is_empty() {
-                continue;
-            }
             let face = face_for_span(span);
-            let w = self.text_engine.measure_width(&span.text, face, size_px);
-            let argb = override_argb
-                .unwrap_or_else(|| rgba_to_argb(span.color_rgba.unwrap_or(default_rgba)));
-            let rect = RectF::new(pen_x, y0, (w + 8.0).max(8.0), line_h);
-            self.text_engine
-                .draw_text_in_rect(canvas, &span.text, rect, face, size_px, argb);
-            if draw_underline && span.underline && w > 1.0 {
-                let uy = (y0 + line_h * 0.86).round();
-                let uh = (size_px * 0.06).max(1.0).round();
-                canvas.fill_rect(RectF::new(pen_x, uy, w, uh), argb);
+            for word in split_preserving_spaces(&span.text) {
+                let w = text_engine.measure_width(word, face, size_px);
+                if cur_w > 0.0 && cur_w + w > max_w {
+                    if !cur_line.is_empty() {
+                        out.push(cur_line);
+                    }
+                    cur_line = SubtitleLine::default();
+                    cur_w = 0.0;
+                    let trimmed = word.trim_start();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let tw = text_engine.measure_width(trimmed, face, size_px);
+                    cur_line.spans.push(SubtitleSpan {
+                        text: trimmed.to_string(),
+                        ..span.clone()
+                    });
+                    cur_w += tw;
+                } else {
+                    cur_line.spans.push(SubtitleSpan {
+                        text: word.to_string(),
+                        ..span.clone()
+                    });
+                    cur_w += w;
+                }
             }
-            pen_x += w;
         }
+        if !cur_line.is_empty() {
+            out.push(cur_line);
+        }
+    }
+    out
+}
+
+fn measure_styled_line(text_engine: &mut TextEngine, line: &SubtitleLine, size_px: f32) -> f32 {
+    line.spans
+        .iter()
+        .map(|span| text_engine.measure_width(&span.text, face_for_span(span), size_px))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_line(
+    text_engine: &mut TextEngine,
+    canvas: &mut Canvas<'_>,
+    line: &SubtitleLine,
+    x0: f32,
+    y0: f32,
+    line_h: f32,
+    size_px: f32,
+    override_argb: Option<u32>,
+    default_rgba: [u8; 4],
+    draw_underline: bool,
+) {
+    let mut pen_x = x0;
+    for span in &line.spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let face = face_for_span(span);
+        let w = text_engine.measure_width(&span.text, face, size_px);
+        let argb =
+            override_argb.unwrap_or_else(|| rgba_to_argb(span.color_rgba.unwrap_or(default_rgba)));
+        let rect = RectF::new(pen_x, y0, (w + 8.0).max(8.0), line_h);
+        text_engine.draw_text_in_rect(canvas, &span.text, rect, face, size_px, argb);
+        if draw_underline && span.underline && w > 1.0 {
+            let uy = (y0 + line_h * 0.86).round();
+            let uh = (size_px * 0.06).max(1.0).round();
+            canvas.fill_rect(RectF::new(pen_x, uy, w, uh), argb);
+        }
+        pen_x += w;
     }
 }
 
@@ -775,5 +850,39 @@ mod tests {
         // Inside bitmap rect [80..120, 70..90] but outside clip [95..110, 75..85] stays untouched.
         assert_eq!(pixels[72 * 200 + 85], 0);
         assert_eq!(pixels[88 * 200 + 115], 0);
+    }
+
+    #[test]
+    fn shared_compositor_renders_with_external_text_engine_without_allocating_duplicate() {
+        let fonts = Win32FontSource.load_ui_fonts();
+        let mut shared_text = TextEngine::from_system_fonts(&fonts);
+        let mut comp = SubtitleCompositor::new_shared();
+        assert!(!comp.has_owned_text_engine());
+
+        let tl = parse_srt("1\n00:00:01,000 --> 00:00:04,000\nShared engine\n");
+        let content = SubtitleRenderContent::Text(tl.active_cues_at(2_000_000, 0));
+        let vp = VideoViewport {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 360.0,
+        };
+        let mut pixels = vec![0u32; 640 * 360];
+        assert!(comp.paint_clipped_with_text(
+            &mut shared_text,
+            &mut pixels,
+            640,
+            360,
+            vp,
+            1.0,
+            &SubtitleStyle::default(),
+            &content,
+            ClipRect::from_size(640, 360),
+        ));
+        assert!(pixels.iter().any(|&p| (p >> 24) > 200));
+        assert!(
+            !comp.has_owned_text_engine(),
+            "shared compositor must never allocate its own duplicate TextEngine"
+        );
     }
 }
