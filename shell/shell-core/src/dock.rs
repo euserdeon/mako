@@ -2789,6 +2789,7 @@ mod tests {
         app.defaults = DefaultsPreferences {
             finder_win_e: true,
             finder_for_mako_folders: false,
+            finder_in_every_app: false,
             activity_ctrl_shift_esc: true,
             emoji_win_dot: false,
             emoji_noto: false,

@@ -705,6 +705,8 @@ catalog! {
         defaults_finder_win_e_hint,
         defaults_finder_mako_folders,
         defaults_finder_mako_folders_hint,
+        defaults_finder_every_app,
+        defaults_finder_every_app_hint,
         defaults_finder_system,
         defaults_finder_system_hint,
         defaults_activity_section,

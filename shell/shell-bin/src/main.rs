@@ -2908,6 +2908,8 @@ mod windows_app {
             }
             // The Windows key and intercepted system shortcuts return to Windows at once.
             main.system_shortcuts = None;
+            // So do the dialogs to open and save.
+            platform_windows::file_dialogs::end();
             // Every window has its own buttons back.
             main.title_strips = None;
             main.window_animator.shutdown();
@@ -3668,6 +3670,9 @@ mod windows_app {
                     && let Some(clipboard) = &main.clipboard
                 {
                     clipboard.set_rules(appearance.clipboard);
+                }
+                if main.smoke_test_ms.is_none() {
+                    platform_windows::file_dialogs::follow(appearance.defaults.finder_in_every_app);
                 }
                 let emojis = |of: &Appearance| (of.defaults.emoji_win_dot, of.defaults.emoji_noto);
                 if appearance.defaults.emoji_win_dot
@@ -6812,6 +6817,9 @@ mod windows_app {
                 .is_none()
                 .then(|| DesktopService::start(config_path.clone(), appearance)),
         };
+        if cli.smoke_test_ms.is_none() {
+            platform_windows::file_dialogs::follow(appearance.defaults.finder_in_every_app);
+        }
         if cli.smoke_test_ms.is_none() && appearance.defaults.emoji_win_dot {
             prepare_emoji_picker(appearance.defaults.emoji_noto);
         }

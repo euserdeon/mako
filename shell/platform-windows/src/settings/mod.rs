@@ -4736,6 +4736,7 @@ mod tests {
         for expected in [
             Control::Defaults(DefaultsControl::FinderWinE),
             Control::Defaults(DefaultsControl::FinderMakoFolders),
+            Control::Defaults(DefaultsControl::FinderEveryApp),
             Control::Defaults(DefaultsControl::FinderSystem),
             Control::Defaults(DefaultsControl::ActivityShortcut),
             Control::Defaults(DefaultsControl::ActivitySystem),

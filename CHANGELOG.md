@@ -11,6 +11,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **The Finder opens and saves in every app**: where an app would show Windows' Open or Save dialog, the Finder comes up over it, with the kinds of file, the name and the folder it asked for, one file or several. Nothing goes into the app: its own dialog is there, unseen, and gets the answer typed in. A dialog that is not understood stays Windows'. *Settings → Default Apps → Open and save with Finder in every app*.
 - **Videos show a frame of theirs in the Finder and on the desktop, and play under the pointer.** The frame is one from inside the film, so that a black start is not what it shows. Rest the pointer on it and it plays there, small and silent; in the Finder's gallery it plays large, and in Quick Look by itself. It stops when the pointer leaves, after a minute, and with *Reduce motion* on it stays still. Kinds that Windows cannot read keep their icon.
 - **Mako Media plays films and music.** It opens what Windows itself can play, and more kinds of file when FFmpeg 8 is beside it.
   - The controls go over the film and hide by themselves: a bar with a picture of the moment under the pointer, the volume, the speed, one frame at a time and full screen.

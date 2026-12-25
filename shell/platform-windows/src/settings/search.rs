@@ -674,6 +674,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::FinderEveryApp)),
+        title: |t| t.defaults_finder_every_app,
+        extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_every_app_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
         control: Some(Control::Defaults(DefaultsControl::FinderSystem)),
         title: |t| t.defaults_finder_system,
         extras: &[|t| t.defaults, |t| t.defaults_file_manager, |t| t.defaults_finder_system_hint],

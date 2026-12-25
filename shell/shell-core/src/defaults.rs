@@ -20,6 +20,9 @@ pub struct DefaultsPreferences {
     /// Windows File Explorer.
     #[serde(default = "default_true")]
     pub finder_for_mako_folders: bool,
+    /// Open Mako Finder in the place of Windows' dialogs to open and save, in every app.
+    #[serde(default = "default_true")]
+    pub finder_in_every_app: bool,
     /// Intercept `Ctrl+Shift+Esc` to open Mako Activity Monitor instead of Windows Task Manager.
     pub activity_ctrl_shift_esc: bool,
     /// Intercept `Win+.` to open Mako's emoji picker. Windows keeps its own at `Win+;`.
@@ -35,6 +38,7 @@ impl Default for DefaultsPreferences {
         Self {
             finder_win_e: false,
             finder_for_mako_folders: true,
+            finder_in_every_app: true,
             activity_ctrl_shift_esc: false,
             emoji_win_dot: true,
             emoji_noto: true,
@@ -54,6 +58,7 @@ impl DefaultsPreferences {
         Self {
             finder_win_e: false,
             finder_for_mako_folders: false,
+            finder_in_every_app: false,
             activity_ctrl_shift_esc: false,
             emoji_win_dot: false,
             emoji_noto: self.emoji_noto,
@@ -70,6 +75,7 @@ mod tests {
         let prefs = DefaultsPreferences::default();
         assert!(!prefs.finder_win_e);
         assert!(prefs.finder_for_mako_folders);
+        assert!(prefs.finder_in_every_app);
         assert!(!prefs.activity_ctrl_shift_esc);
     }
 
@@ -108,6 +114,7 @@ mod tests {
             .windows_defaults();
             assert!(!prefs.finder_win_e);
             assert!(!prefs.finder_for_mako_folders);
+            assert!(!prefs.finder_in_every_app);
             assert!(!prefs.activity_ctrl_shift_esc);
             assert!(!prefs.emoji_win_dot);
             assert!(!prefs.any_shortcut_active());
@@ -125,12 +132,14 @@ mod tests {
             serde_json::from_str(r#"{"finder_win_e": true}"#).unwrap();
         assert!(partial.finder_win_e);
         assert!(partial.finder_for_mako_folders);
+        assert!(partial.finder_in_every_app);
         assert!(!partial.activity_ctrl_shift_esc);
         assert!(partial.emoji_win_dot && partial.emoji_noto);
 
         let custom = DefaultsPreferences {
             finder_win_e: true,
             finder_for_mako_folders: false,
+            finder_in_every_app: false,
             activity_ctrl_shift_esc: true,
             emoji_win_dot: false,
             emoji_noto: false,

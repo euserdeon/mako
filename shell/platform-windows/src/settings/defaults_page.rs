@@ -63,6 +63,8 @@ pub(super) enum DefaultsControl {
     FinderWinE,
     /// Open folders from Mako surfaces (Desktop, Stacks, Spotlight) in Mako Finder.
     FinderMakoFolders,
+    /// Switch: Finder in the place of Windows' Open and Save dialogs, in every app.
+    FinderEveryApp,
     /// Register Mako Finder as the per-user Windows folder handler (`HKCU`).
     FinderSystem,
     /// Intercept `Ctrl+Shift+Esc` to open Mako Activity Monitor.
@@ -91,6 +93,7 @@ impl DefaultsControl {
         Some(match self {
             Self::FinderWinE => (prefs.finder_win_e, false),
             Self::FinderMakoFolders => (prefs.finder_for_mako_folders, false),
+            Self::FinderEveryApp => (prefs.finder_in_every_app, false),
             Self::FinderSystem => (
                 general.finder_system_default,
                 !general.finder_available && !general.finder_system_default,
@@ -121,6 +124,7 @@ impl DefaultsControl {
             Self::FinderMakoFolders => {
                 prefs.finder_for_mako_folders = !prefs.finder_for_mako_folders;
             }
+            Self::FinderEveryApp => prefs.finder_in_every_app = !prefs.finder_in_every_app,
             Self::ActivityShortcut => {
                 prefs.activity_ctrl_shift_esc = !prefs.activity_ctrl_shift_esc;
             }
@@ -185,6 +189,11 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 7] {
                     Control::Defaults(DefaultsControl::FinderMakoFolders),
                     t.defaults_finder_mako_folders,
                     t.defaults_finder_mako_folders_hint,
+                ),
+                sw(
+                    Control::Defaults(DefaultsControl::FinderEveryApp),
+                    t.defaults_finder_every_app,
+                    t.defaults_finder_every_app_hint,
                 ),
                 sw(
                     Control::Defaults(DefaultsControl::FinderSystem),
