@@ -5,7 +5,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use shell_ports::{FallbackGlyph, GlyphFallback};
+use shell_core::text_clusters;
+use shell_ports::{FallbackGlyph, FallbackPixels, GlyphFallback};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DeleteDC, DeleteObject, FIXED, GDI_ERROR, GET_GLYPH_OUTLINE_FORMAT, GGI_MARK_NONEXISTING_GLYPHS,
@@ -13,6 +14,8 @@ use windows::Win32::Graphics::Gdi::{
     GetTextFaceW, HDC, HFONT, MAT2, OUT_TT_PRECIS, SelectObject,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::emoji::inline::{self, is_country_flag_cluster};
 
 /// Windows' fonts for what is not Latin, Greek or Cyrillic, the first that has it. Japanese comes
 /// before Chinese: where they share a character, what has kana beside it is Japanese.
@@ -36,6 +39,8 @@ pub(crate) struct SystemGlyphs {
     fonts: RefCell<HashMap<(usize, bool, i32), Option<HFONT>>>,
     /// Which face has it.
     faces: RefCell<HashMap<char, Option<usize>>>,
+    /// Cached emoji-cluster availability queries so repeated `has_cluster` checks stay O(1).
+    emoji_has: RefCell<HashMap<String, bool>>,
 }
 
 // SAFETY: The device context and its fonts belong to this alone, and it is used by one thread at a
@@ -46,7 +51,12 @@ impl SystemGlyphs {
     pub fn new() -> Option<Self> {
         // SAFETY: A context of its own, let go of with it.
         let dc = unsafe { CreateCompatibleDC(None) };
-        (!dc.is_invalid()).then(|| Self { dc, fonts: RefCell::default(), faces: RefCell::default() })
+        (!dc.is_invalid()).then(|| Self {
+            dc,
+            fonts: RefCell::default(),
+            faces: RefCell::default(),
+            emoji_has: RefCell::default(),
+        })
     }
 
     pub fn boxed() -> Option<Box<dyn GlyphFallback>> {
@@ -140,12 +150,43 @@ const fn needs_shaping(ch: char) -> bool {
         | '\u{200B}'..='\u{200F}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE00}'..='\u{FE0F}' | '\u{FE70}'..='\u{FEFF}')
 }
 
-impl GlyphFallback for SystemGlyphs {
-    fn has(&self, ch: char) -> bool {
-        self.face_of(ch).is_some()
+/// Whether `cluster` is a single atomic emoji cluster according to [`shell_core::text_clusters`].
+fn is_emoji_cluster(cluster: &str) -> bool {
+    let mut it = text_clusters(cluster);
+    matches!((it.next(), it.next()), (Some(c), None) if c.is_emoji)
+}
+
+impl SystemGlyphs {
+    fn has_emoji_cluster(&self, cluster: &str) -> bool {
+        if let Some(&known) = self.emoji_has.borrow().get(cluster) {
+            return known;
+        }
+        let supported =
+            is_country_flag_cluster(cluster) || inline::can_render_inline(cluster);
+        self.emoji_has
+            .borrow_mut()
+            .insert(cluster.to_string(), supported);
+        supported
     }
 
-    fn glyph(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph> {
+    fn rasterize_emoji_cluster(
+        &self,
+        cluster: &str,
+        px: f32,
+        ink: (u8, u8, u8),
+    ) -> Option<FallbackGlyph> {
+        let bmp = inline::rasterize_inline(cluster, px, ink)?;
+        Some(FallbackGlyph {
+            left: bmp.left,
+            bottom: bmp.bottom,
+            width: bmp.width,
+            height: bmp.height,
+            advance: bmp.advance,
+            pixels: FallbackPixels::ColorBgraPremul(bmp.bgra_premul),
+        })
+    }
+
+    fn glyph_gdi(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph> {
         let face = self.face_of(ch)?;
         if !self.select(face, bold, (px.round() as i32).max(1)) {
             return None;
@@ -194,8 +235,51 @@ impl GlyphFallback for SystemGlyphs {
             width: wide,
             height: tall,
             advance: f32::from(size.gmCellIncX),
-            coverage,
+            pixels: FallbackPixels::Alpha(coverage),
         })
+    }
+}
+
+impl GlyphFallback for SystemGlyphs {
+    fn has(&self, ch: char) -> bool {
+        if self.face_of(ch).is_some() {
+            return true;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        is_emoji_cluster(s) && self.has_emoji_cluster(s)
+    }
+
+    fn glyph(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph> {
+        if let Some(gdi) = self.glyph_gdi(ch, bold, px) {
+            return Some(gdi);
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        is_emoji_cluster(s)
+            .then(|| self.rasterize_emoji_cluster(s, px, (30, 30, 30)))
+            .flatten()
+    }
+
+    fn has_cluster(&self, cluster: &str) -> bool {
+        if is_emoji_cluster(cluster) {
+            return self.has_emoji_cluster(cluster);
+        }
+        cluster.chars().next().is_some_and(|ch| self.face_of(ch).is_some())
+    }
+
+    fn cluster(
+        &self,
+        cluster: &str,
+        bold: bool,
+        px: f32,
+        ink: (u8, u8, u8),
+    ) -> Option<FallbackGlyph> {
+        if is_emoji_cluster(cluster) {
+            return self.rasterize_emoji_cluster(cluster, px, ink);
+        }
+        let first = cluster.chars().next()?;
+        self.glyph_gdi(first, bold, px)
     }
 }
 
@@ -224,11 +308,28 @@ mod tests {
     #[test]
     fn what_changes_with_its_neighbours_is_left_to_the_font_of_windows() {
         let glyphs = SystemGlyphs::new().expect("a device context");
-        for ch in ['क', '\u{200D}', '\u{FE0F}', '\u{1F600}', '\n'] {
+        for ch in ['क', '\u{200D}', '\u{FE0F}', '\u{1FBFF}', '\n'] {
             assert!(!glyphs.has(ch) && glyphs.glyph(ch, false, 16.0).is_none(), "{ch:?}");
         }
         for ch in ['ا', 'ש'] {
             assert!(glyphs.face_of(ch).is_none_or(|face| face == 0), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_clusters_render_as_color_bgra_bitmaps() {
+        let glyphs = SystemGlyphs::new().expect("a device context");
+        for cluster in ["😀", "👍🏿", "❤️", "🧑‍💻", "1️⃣", "🇧🇷"] {
+            assert!(glyphs.has_cluster(cluster), "expected support for {cluster:?}");
+            let drawn = glyphs
+                .cluster(cluster, false, 20.0, (24, 24, 28))
+                .unwrap_or_else(|| panic!("expected glyph for {cluster:?}"));
+            let FallbackPixels::ColorBgraPremul(pixels) = &drawn.pixels else {
+                panic!("expected ColorBgraPremul for {cluster:?}");
+            };
+            assert_eq!(pixels.len(), drawn.width * drawn.height);
+            assert!(pixels.iter().any(|&p| (p >> 24) > 40));
+            assert!(drawn.advance >= drawn.width as f32);
         }
     }
 
@@ -240,13 +341,16 @@ mod tests {
             return;
         }
         let glyph = glyphs.glyph('ア', true, 32.0).expect("a drawing of it");
-        assert_eq!(glyph.coverage.len(), glyph.width * glyph.height);
+        let FallbackPixels::Alpha(coverage) = &glyph.pixels else {
+            panic!("expected grayscale alpha mask for CJK fallback");
+        };
+        assert_eq!(coverage.len(), glyph.width * glyph.height);
         assert!((24.0..=34.0).contains(&glyph.advance), "as wide as it is tall: {}", glyph.advance);
         assert!(glyph.height > 16 && glyph.bottom.abs() < 8, "on the line: {}", glyph.bottom);
-        assert!(glyph.coverage.contains(&255) && glyph.coverage.contains(&0));
+        assert!(coverage.contains(&255) && coverage.contains(&0));
 
         let mut text = TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts());
-        assert_eq!(text.without_missing("アイドル 👋", FontFace::Semibold), "アイドル");
+        assert_eq!(text.without_missing("アイドル \u{1FBFF}", FontFace::Semibold), "アイドル");
         let wide = text.measure_width("アイドル", FontFace::Semibold, 18.0);
         assert!((54.0..80.0).contains(&wide), "{wide}");
         let draw = |text: &mut TextEngine, what: &str| {

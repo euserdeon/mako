@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use shell_core::{next_cluster_char_offset, prev_cluster_char_offset};
+
 use crate::drawing::DrawingData;
 use crate::model::{
     Block, BlockKind, HighlightColor, LinkTarget, NoteDoc, ParagraphKind, Span, TableData,
@@ -326,10 +328,12 @@ impl EditorState {
         let pos = self.selection.cursor;
         if pos.char_offset > 0 {
             self.checkpoint();
+            let plain = self.doc.blocks[pos.block_idx].plain_text();
+            let prev = prev_cluster_char_offset(&plain, pos.char_offset);
             if let Some(spans) = self.doc.blocks[pos.block_idx].spans_mut() {
-                remove_char_range_from_spans(spans, pos.char_offset - 1, pos.char_offset);
+                remove_char_range_from_spans(spans, prev, pos.char_offset);
             }
-            self.selection = DocSelection::collapsed(DocPos::new(pos.block_idx, pos.char_offset - 1));
+            self.selection = DocSelection::collapsed(DocPos::new(pos.block_idx, prev));
             self.dirty = true;
             return true;
         }
@@ -387,8 +391,10 @@ impl EditorState {
         let len = self.doc.blocks[pos.block_idx].text_char_len();
         if pos.char_offset < len {
             self.checkpoint();
+            let plain = self.doc.blocks[pos.block_idx].plain_text();
+            let next = next_cluster_char_offset(&plain, pos.char_offset);
             if let Some(spans) = self.doc.blocks[pos.block_idx].spans_mut() {
-                remove_char_range_from_spans(spans, pos.char_offset, pos.char_offset + 1);
+                remove_char_range_from_spans(spans, pos.char_offset, next);
             }
             self.dirty = true;
             return true;
@@ -408,6 +414,52 @@ impl EditorState {
         }
         self.dirty = true;
         true
+    }
+
+    /// Moves the caret left by one visual cluster (keeping multi-codepoint emojis intact).
+    pub fn move_cursor_left(&mut self, extend: bool) {
+        self.clamp_selection();
+        let pos = self.selection.cursor;
+        let next = if pos.char_offset > 0 {
+            let plain = self.doc.blocks[pos.block_idx].plain_text();
+            DocPos::new(pos.block_idx, prev_cluster_char_offset(&plain, pos.char_offset))
+        } else if pos.block_idx > 0 {
+            let prev = pos.block_idx - 1;
+            DocPos::new(prev, self.doc.blocks[prev].text_char_len())
+        } else {
+            pos
+        };
+        self.selection = if extend {
+            DocSelection {
+                anchor: self.selection.anchor,
+                cursor: next,
+            }
+        } else {
+            DocSelection::collapsed(next)
+        };
+    }
+
+    /// Moves the caret right by one visual cluster (keeping multi-codepoint emojis intact).
+    pub fn move_cursor_right(&mut self, extend: bool) {
+        self.clamp_selection();
+        let pos = self.selection.cursor;
+        let len = self.doc.blocks[pos.block_idx].text_char_len();
+        let next = if pos.char_offset < len {
+            let plain = self.doc.blocks[pos.block_idx].plain_text();
+            DocPos::new(pos.block_idx, next_cluster_char_offset(&plain, pos.char_offset))
+        } else if pos.block_idx + 1 < self.doc.blocks.len() {
+            DocPos::new(pos.block_idx + 1, 0)
+        } else {
+            pos
+        };
+        self.selection = if extend {
+            DocSelection {
+                anchor: self.selection.anchor,
+                cursor: next,
+            }
+        } else {
+            DocSelection::collapsed(next)
+        };
     }
 
     fn delete_selection_inner(&mut self) {
@@ -1289,5 +1341,33 @@ mod tests {
         assert!(ed.doc.plain_text().contains("Bread"));
         assert!(ed.undo());
         assert!(matches!(ed.doc.blocks[1].kind, BlockKind::Table(_)));
+    }
+
+    #[test]
+    fn emoji_clusters_move_and_delete_atomically() {
+        let mut ed = EditorState::new(NoteDoc::new_empty(ParagraphKind::Body));
+        ed.insert_text("A👍🏿🧑‍💻❤️🇧🇷B");
+
+        // Cursor at end (after 'B'). Step left across 'B', '🇧🇷', '❤️', '🧑‍💻', '👍🏿', 'A'.
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 10);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 8);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 6);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 3);
+        ed.move_cursor_left(false);
+        assert_eq!(ed.selection.cursor.char_offset, 1);
+
+        // Delete forward removes the whole toned emoji '👍🏿'.
+        assert!(ed.delete_forward());
+        assert_eq!(ed.doc.blocks[0].plain_text(), "A🧑‍💻❤️🇧🇷B");
+
+        // Move right across '🧑‍💻' (to char 4) and backspace removes all of '🧑‍💻'.
+        ed.move_cursor_right(false);
+        assert_eq!(ed.selection.cursor.char_offset, 4);
+        assert!(ed.backspace());
+        assert_eq!(ed.doc.blocks[0].plain_text(), "A❤️🇧🇷B");
     }
 }

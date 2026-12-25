@@ -549,4 +549,55 @@ fn notes_snapshot() {
         app.rebuild_layout();
         write_snapshot(&dir, name, &mut app);
     }
+
+    // Inline color emojis across title, body, checklist, table, and note list (Light, Dark, 2x).
+    for (name, w, h, scale, dark) in [
+        ("notes_light_emoji.png", 1180, 760, 1.0, false),
+        ("notes_dark_emoji.png", 1180, 760, 1.0, true),
+        ("notes_light_emoji_2x.png", 2360, 1520, 2.0, false),
+    ] {
+        let mut app = sample_app(w, h, scale, dark, true, "");
+        let mut tbl = notes_core::TableData::new(2, 2);
+        tbl.rows[0] = vec![
+            notes_core::TableCell::from_text("Item 🧾"),
+            notes_core::TableCell::from_text("Status ✅"),
+        ];
+        tbl.rows[1] = vec![
+            notes_core::TableCell::from_text("Deploy 🚀"),
+            notes_core::TableCell::from_text("Pronto 🎉"),
+        ];
+        app.editor.doc.blocks = vec![
+            Block::text(1, ParagraphKind::Title, "Ideias do Projeto 🚀✨"),
+            Block::text(
+                2,
+                ParagraphKind::Body,
+                "Reunião com o time 🧑‍💻👍🏿 às 1️⃣4h ❤️ 🇧🇷",
+            ),
+            Block::text(
+                3,
+                ParagraphKind::Checklist {
+                    indent: 0,
+                    checked: true,
+                },
+                "Comprar café ☕ e pizza 🍕",
+            ),
+            Block::text(
+                4,
+                ParagraphKind::Checklist {
+                    indent: 0,
+                    checked: false,
+                },
+                "Testar emojis no tema claro e escuro 🌞🌙🔥",
+            ),
+            Block {
+                id: 5,
+                kind: BlockKind::Table(tbl),
+            },
+        ];
+        app.editor.doc.next_block_id = 6;
+        app.notes[0].doc = app.editor.doc.clone();
+        app.notes[0].sync_derived_metadata();
+        app.rebuild_layout();
+        write_snapshot(&dir, name, &mut app);
+    }
 }

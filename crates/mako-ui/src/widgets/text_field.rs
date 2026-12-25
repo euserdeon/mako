@@ -1,6 +1,8 @@
 //! Platform-agnostic single-line text field: caret, keyboard & pointer selection, word motion,
 //! and clipboard trait (zero Win32 dependencies, zero idle cost).
 
+use shell_core::{next_cluster_char_offset, prev_cluster_char_offset, text_clusters};
+
 use crate::canvas::Canvas;
 use crate::color::with_alpha;
 use crate::geom::RectF;
@@ -228,7 +230,7 @@ impl TextField {
         let from = if word {
             self.word_before(self.cursor)
         } else {
-            self.cursor.saturating_sub(1)
+            prev_cluster_char_offset(&self.text, self.cursor)
         };
         self.remove(from, self.cursor)
     }
@@ -240,7 +242,7 @@ impl TextField {
         let to = if word {
             self.word_after(self.cursor)
         } else {
-            (self.cursor + 1).min(self.len())
+            next_cluster_char_offset(&self.text, self.cursor)
         };
         self.remove(self.cursor, to)
     }
@@ -251,9 +253,9 @@ impl TextField {
         }
         let target = match (forward, word) {
             (true, true) => self.word_after(self.cursor),
-            (true, false) => self.cursor + 1,
+            (true, false) => next_cluster_char_offset(&self.text, self.cursor),
             (false, true) => self.word_before(self.cursor),
-            (false, false) => self.cursor.saturating_sub(1),
+            (false, false) => prev_cluster_char_offset(&self.text, self.cursor),
         };
         self.move_to(target, extend)
     }
@@ -326,14 +328,7 @@ impl TextField {
     }
 
     fn boundaries(&self, engine: &mut TextEngine, style: &FieldStyle) -> Vec<f32> {
-        let mut edges = Vec::with_capacity(self.len() + 1);
-        let mut x = 0.0;
-        edges.push(x);
-        for ch in self.text.chars() {
-            x += engine.measure_width(ch.encode_utf8(&mut [0; 4]), style.face, style.size_px);
-            edges.push(x);
-        }
-        edges
+        engine.measure_char_offsets(&self.text, style.face, style.size_px)
     }
 
     pub fn index_at(
@@ -347,11 +342,17 @@ impl TextField {
         let caret = edges[self.cursor.min(edges.len() - 1)];
         let scroll = (caret - (rect.width - TEXT_INSET * 2.0)).max(0.0);
         let local = x - (rect.x + TEXT_INSET - scroll);
-        edges
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - local).abs().total_cmp(&(b.1 - local).abs()))
-            .map_or(0, |(index, _)| index)
+        let mut best_idx = 0usize;
+        let mut best_dist = local.abs();
+        for cluster in text_clusters(&self.text) {
+            let end_x = edges.get(cluster.char_end).copied().unwrap_or(0.0);
+            let dist = (end_x - local).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = cluster.char_end;
+            }
+        }
+        best_idx
     }
 
     pub fn draw(
@@ -751,5 +752,38 @@ mod tests {
             &tokens,
             1.0,
         );
+    }
+
+    #[test]
+    fn emoji_clusters_step_and_delete_atomically() {
+        let mut field = TextField::new("A👍🏿🧑‍💻B", 0);
+        let mut clip = FakeClipboard::default();
+        let none = NONE;
+
+        // Caret starts at end (char 7). Left skips 'B' (6), then '🧑‍💻' (3), then '👍🏿' (1), then 'A' (0).
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 6);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 3);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 1);
+        assert_eq!(field.key(Key::Left, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 0);
+
+        // Right skips 'A' (1), then '👍🏿' (3).
+        assert_eq!(field.key(Key::Right, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 1);
+        assert_eq!(field.key(Key::Right, none, &mut clip), FieldEvent::Moved);
+        assert_eq!(field.cursor, 3);
+
+        // Delete forward removes the entire ZWJ emoji '🧑‍💻', leaving "A👍🏿B".
+        assert_eq!(field.key(Key::Delete, none, &mut clip), FieldEvent::Edited);
+        assert_eq!(field.text(), "A👍🏿B");
+        assert_eq!(field.cursor, 3);
+
+        // Backspace removes the entire toned emoji '👍🏿', leaving "AB".
+        assert_eq!(field.key(Key::Backspace, none, &mut clip), FieldEvent::Edited);
+        assert_eq!(field.text(), "AB");
+        assert_eq!(field.cursor, 1);
     }
 }

@@ -34,7 +34,7 @@ const TRIAL_EM: f32 = 64.0;
 const MEASURE_SYMBOL: &str = "\u{2318}";
 
 /// What the pictures are drawn from.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Face {
     /// Windows' own emojis.
     Windows,

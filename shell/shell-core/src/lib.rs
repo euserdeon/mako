@@ -10,6 +10,7 @@ pub mod display;
 pub mod dock;
 pub mod dock_visibility;
 pub mod emoji;
+pub mod emoji_cluster;
 pub mod error;
 pub mod hud;
 pub mod island;
@@ -73,6 +74,10 @@ pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInp
 pub use emoji::{
     Emoji, EmojiGroup, EmojiHabits, EmojiNames, RECENT_EMOJIS, SkinTone, emoji_at, emoji_names, emoji_symbols, emojis,
     find_emojis,
+};
+pub use emoji_cluster::{
+    TextCluster, TextClusters, contains_emoji_cluster, next_cluster_char_offset,
+    prev_cluster_char_offset, snap_char_offset_to_cluster, text_clusters,
 };
 pub use error::CoreError;
 pub use hud::{
