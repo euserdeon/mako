@@ -652,7 +652,7 @@ mod tests {
         assert_eq!((thumb.width, thumb.height), (8, 8));
         assert_eq!(thumb.pts_us, 12_000_000);
         // Every pixel should be opaque white (~255, 255, 255, 255).
-        for px in thumb.pixels_bgra.chunks_exact(4) {
+        for px in thumb.pixels_bgra.as_chunks::<4>().0 {
             assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
         }
 
@@ -672,7 +672,7 @@ mod tests {
         };
         let dark =
             downscale_surface_to_thumbnail(&nv12, ColorDescriptor::sdr_bt709(), 0, 8, 8).unwrap();
-        for px in dark.pixels_bgra.chunks_exact(4) {
+        for px in dark.pixels_bgra.as_chunks::<4>().0 {
             assert!(px[0] <= 2 && px[1] <= 2 && px[2] <= 2 && px[3] == 255);
         }
     }

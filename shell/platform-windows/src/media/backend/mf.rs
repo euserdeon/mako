@@ -936,9 +936,8 @@ fn extract_audio_f32_into(
         let dst_ch = dst_channels.max(1) as usize;
         if src_ch == dst_ch {
             out.reserve(bytes.len() / 4);
-            for chunk in bytes.chunks_exact(4) {
-                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
+            let samples = bytes.as_chunks::<4>().0;
+            out.extend(samples.iter().map(|b| f32::from_le_bytes(*b)));
         } else {
             // Simple downmix / mono-to-stereo conversion when stream channel count differs.
             let frame_bytes = src_ch * 4;
@@ -946,8 +945,8 @@ fn extract_audio_f32_into(
             out.reserve(frames * dst_ch);
             for frame in bytes.chunks_exact(frame_bytes) {
                 let mut ch_vals = [0.0f32; 8];
-                for (i, c) in frame.chunks_exact(4).take(8).enumerate() {
-                    ch_vals[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                for (value, b) in ch_vals.iter_mut().zip(frame.as_chunks::<4>().0) {
+                    *value = f32::from_le_bytes(*b);
                 }
                 match dst_ch {
                     1 => {
