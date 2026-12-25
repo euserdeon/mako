@@ -232,13 +232,13 @@ impl LazyThumbDecoder {
             .find(|t| t.is_default)
             .or_else(|| demuxer.tracks().video.first())?;
         let v_idx = v_track.id.0 as usize;
-        let codecpar = demuxer.codecpar_ptr(v_idx)?;
+        let params = demuxer.stream_params(&api, v_idx)?;
         let time_base = demuxer.stream_time_base(v_idx).unwrap_or(AVRational {
             num: 1,
             den: 90_000,
         });
         let cfg = VideoStreamConfig {
-            codecpar,
+            params,
             time_base,
             width: v_track.width,
             height: v_track.height,

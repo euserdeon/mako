@@ -26,9 +26,21 @@ use super::ffi::{
     AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_BT709, AVCOL_TRC_BT2020_10, AVCOL_TRC_BT2020_12,
     AVCOL_TRC_IEC61966_2_1, AVCOL_TRC_LINEAR, AVCOL_TRC_SMPTE170M, AVCOL_TRC_SMPTE2084,
     AVChannelLayout, AVCodecContext, AVCodecParameters, AVD3D11VADeviceContext, AVDictionary,
-    AVERROR_EAGAIN, AVERROR_EOF, AVFormatContext, AVFrame, AVHWDeviceContext, AVPacket, AVRational,
+    AVERROR_EAGAIN, AVERROR_EOF, AVERROR_INVALIDDATA, AVFormatContext, AVFrame, AVHWDeviceContext, AVPacket, AVRational,
     AVSEEK_FLAG_BACKWARD, FfmpegApi, ResolvedPixelFormats, SwrContext,
 };
+
+/// Longest text of a tag (a title, an artist) taken from a file.
+const MAX_TAG_CHARS: usize = 512;
+
+/// Most points in a picture: 8K, with what a decoder may add to each side.
+const MAX_PIXELS: i64 = (7_680 + 128) * (4_320 + 128);
+
+/// The kinds of file that open: films and music. FFmpeg goes by what is inside a file and not by
+/// its name, and it also knows play lists and scripts, which may point to another computer.
+const FORMATS: &CStr = c"mov,matroska,webm,avi,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,ivf,flv,\
+live_flv,asf,rm,ogg,flac,wav,w64,mp3,aac,ac3,eac3,dts,dtshd,truehd,aiff,au,caf,amr,ape,wv,tta,tak,\
+mpc,mpc8,dsf,mxf,gxf,nut,dv,vc1,wtv,mjpeg";
 
 /// Result of polling one frame from an FFmpeg decoder via `avcodec_receive_frame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +158,9 @@ pub(crate) fn read_dict_value(
     let text = unsafe { CStr::from_ptr(value_ptr) }
         .to_string_lossy()
         .trim()
-        .to_string();
+        .chars()
+        .take(MAX_TAG_CHARS)
+        .collect::<String>();
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -202,6 +216,46 @@ impl Drop for AvDictionary {
             // SAFETY: Frees owned dictionary entries and resets pointer to null.
             unsafe { (self.api.av_dict_free)(&mut self.ptr) };
         }
+    }
+}
+
+/// A copy of what one stream says of itself, for the decoders, which run on threads of their own:
+/// some files say it anew halfway, and FFmpeg then changes its own while it reads.
+pub(crate) struct StreamParams {
+    api: Arc<FfmpegApi>,
+    ptr: NonNull<AVCodecParameters>,
+}
+
+// SAFETY: owned here, and only read once it is made.
+unsafe impl Send for StreamParams {}
+// SAFETY: as above.
+unsafe impl Sync for StreamParams {}
+
+impl StreamParams {
+    /// # Safety
+    /// `source` is a live `AVCodecParameters` that nobody changes during the call.
+    pub(crate) unsafe fn copy_of(
+        api: &Arc<FfmpegApi>,
+        source: *const AVCodecParameters,
+    ) -> Option<Arc<Self>> {
+        // SAFETY: plain allocation, freed on drop.
+        let ptr = NonNull::new(unsafe { (api.avcodec_parameters_alloc)() })?;
+        let params = Self { api: Arc::clone(api), ptr };
+        // SAFETY: both are live, the first owned here.
+        let rc = unsafe { (api.avcodec_parameters_copy)(params.ptr.as_ptr(), source) };
+        (rc >= 0).then(|| Arc::new(params))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const AVCodecParameters {
+        self.ptr.as_ptr()
+    }
+}
+
+impl Drop for StreamParams {
+    fn drop(&mut self) {
+        let mut raw = self.ptr.as_ptr();
+        // SAFETY: frees what `avcodec_parameters_alloc` gave, once.
+        unsafe { (self.api.avcodec_parameters_free)(&mut raw) };
     }
 }
 
@@ -523,6 +577,7 @@ impl FormatContext {
         if !allow_network {
             opts.set(c"protocol_whitelist", c"file")?;
         }
+        opts.set(c"format_whitelist", FORMATS)?;
 
         let mut raw: *mut AVFormatContext = std::ptr::null_mut();
         // SAFETY: `c_path` is valid UTF-8 C string; `opts` is a valid dictionary pointer slot.
@@ -606,7 +661,13 @@ impl Drop for FormatContext {
 pub(crate) struct CodecContext {
     api: Arc<FfmpegApi>,
     ptr: NonNull<AVCodecContext>,
+    /// Damaged packets since the last frame that came out.
+    damaged: u32,
 }
+
+/// How many damaged packets in a row are skipped before a file is given up: a scratch in the middle
+/// of a film is not its end.
+const MAX_DAMAGED_PACKETS: u32 = 64;
 
 // SAFETY: Owned exclusively by one decoder worker thread at a time.
 unsafe impl Send for CodecContext {}
@@ -638,7 +699,11 @@ impl CodecContext {
         let ptr = NonNull::new(raw).ok_or_else(|| MediaError::DecodeFailed {
             detail: "avcodec_alloc_context3 returned null".into(),
         })?;
-        let ctx = Self { api, ptr };
+        let ctx = Self {
+            api,
+            ptr,
+            damaged: 0,
+        };
 
         // SAFETY: Copies stream parameters into the freshly allocated codec context.
         let copy_rc =
@@ -661,6 +726,17 @@ impl CodecContext {
                 )
             };
         }
+
+        // Refused before its memory is asked for, and not after the picture is there.
+        // SAFETY: Valid `AVCodecContext`, and `"max_pixels"` is one of its own options.
+        let _ = unsafe {
+            (ctx.api.av_opt_set_int)(
+                ctx.ptr.as_ptr().cast::<c_void>(),
+                c"max_pixels".as_ptr(),
+                MAX_PIXELS,
+                0,
+            )
+        };
 
         if let Some(hw) = hw_device {
             let hw_ref = hw.add_ref()?;
@@ -689,7 +765,7 @@ impl CodecContext {
         if rc == AVERROR_EAGAIN {
             return Ok(false);
         }
-        if rc == AVERROR_EOF {
+        if rc == AVERROR_EOF || (rc == AVERROR_INVALIDDATA && self.skips_damage()) {
             return Ok(true);
         }
         if rc < 0 {
@@ -708,8 +784,9 @@ impl CodecContext {
         // SAFETY: Receives next decoded frame from the codec context.
         let rc = unsafe { (self.api.avcodec_receive_frame)(self.ptr.as_ptr(), frame.as_mut_ptr()) };
         if rc == 0 {
+            self.damaged = 0;
             Ok(ReceiveStatus::FrameReady)
-        } else if rc == AVERROR_EAGAIN {
+        } else if rc == AVERROR_EAGAIN || (rc == AVERROR_INVALIDDATA && self.skips_damage()) {
             Ok(ReceiveStatus::NeedMoreInput)
         } else if rc == AVERROR_EOF {
             Ok(ReceiveStatus::EndOfStream)
@@ -718,6 +795,11 @@ impl CodecContext {
                 detail: self.api.error_string(rc),
             })
         }
+    }
+
+    fn skips_damage(&mut self) -> bool {
+        self.damaged += 1;
+        self.damaged <= MAX_DAMAGED_PACKETS
     }
 
     pub(crate) fn flush(&mut self) {

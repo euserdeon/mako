@@ -14,6 +14,16 @@ use crate::tracks::SubtitleFormat;
 /// Maximum number of cues retained in a single [`SubtitleTimeline`] (guards against hostile files).
 pub const MAX_TIMELINE_CUES: usize = 16_384;
 
+/// Most cues shown at one time. More would not fit on the picture, and a file can ask for them all.
+pub const MAX_ACTIVE_CUES: usize = 16;
+
+/// Longest text of a cue, in bytes: what comes after is left out.
+const MAX_CUE_BYTES: usize = 4_096;
+
+fn within_cue_limit(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_CUE_BYTES)]
+}
+
 /// 9-point alignment grid matching ASS `\an1..9` semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +312,7 @@ impl SubtitleTimeline {
             .iter()
             .take_while(|cue| cue.start_us <= query_us)
             .filter(|cue| cue.is_active_at(query_us))
+            .take(MAX_ACTIVE_CUES)
             .collect()
     }
 
@@ -692,6 +703,7 @@ pub fn parse_ass_fallback(input: &str) -> SubtitleTimeline {
 /// Parses an ASS/SSA dialogue text body (including embedded FFmpeg ASS packets) into styled lines
 /// and alignment, handling `\N`, `\n`, `\h`, `{\i1}`, `{\b1}`, `{\u1}`, and `{\an1..9}`.
 pub fn parse_ass_dialogue_text(text: &str) -> (Vec<SubtitleLine>, SubtitleAlignment) {
+    let text = within_cue_limit(text);
     let mut lines: Vec<SubtitleLine> = vec![SubtitleLine::default()];
     let mut alignment = SubtitleAlignment::BottomCenter;
     let mut italic = false;
@@ -812,7 +824,7 @@ fn parse_markup_text(
     let mut underline = false;
     let mut color_stack: Vec<Option<[u8; 4]>> = Vec::new();
 
-    for raw_line in input.split('\n') {
+    for raw_line in within_cue_limit(input).split('\n') {
         let mut line = SubtitleLine::default();
         let mut buf = String::new();
         let mut i = 0usize;
@@ -913,7 +925,8 @@ fn parse_font_color_attr(tag: &str) -> Option<[u8; 4]> {
 
 fn parse_hex_color(raw: &str) -> Option<[u8; 4]> {
     let hex = raw.trim().trim_start_matches('#');
-    if hex.len() == 6 {
+    // Six bytes are not always six letters, and a cut inside one would end the program.
+    if hex.len() == 6 && hex.is_ascii() {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
@@ -1063,6 +1076,32 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_that_is_not_ascii_is_left_out_and_the_words_stay() {
+        // Six bytes, with a cut after the second one inside the euro sign.
+        let (lines, _) =
+            parse_markup_text("<font color=\"#a€aa\">oi</font>", SubtitleAlignment::BottomCenter);
+        assert_eq!(lines[0].spans[0].text, "oi");
+        assert_eq!(lines[0].spans[0].color_rgba, None);
+    }
+
+    #[test]
+    fn a_cue_as_long_as_a_file_is_cut_and_many_at_once_are_not_all_shown() {
+        for opener in ["<", "{\\", "é"] {
+            let long = opener.repeat(400_000);
+            for (lines, _) in [
+                parse_markup_text(&long, SubtitleAlignment::BottomCenter),
+                parse_ass_dialogue_text(&long),
+            ] {
+                let shown: usize = lines.iter().flat_map(|l| &l.spans).map(|s| s.text.len()).sum();
+                assert!(shown <= MAX_CUE_BYTES);
+            }
+        }
+        let all_at_once = "00:00:01,000 --> 00:00:09,000\nx\n\n".repeat(200);
+        let timeline = parse_srt(&all_at_once);
+        assert_eq!(timeline.active_cues_at(2_000_000, 0).len(), MAX_ACTIVE_CUES);
+    }
 
     #[test]
     fn srt_parser_handles_bom_crlf_inline_styles_and_colors() {

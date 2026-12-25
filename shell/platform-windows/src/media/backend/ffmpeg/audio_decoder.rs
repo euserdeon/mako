@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use media_core::{AudioFormat, MediaError, PlaybackSpeed};
 
-use super::ffi::{AVCodecParameters, AVRational, FfmpegApi};
+use super::ffi::{AVRational, FfmpegApi};
 use super::wrappers::{
-    AudioResampler, AvFrame, AvPacket, CodecContext, ReceiveStatus, rescale_to_us,
+    AudioResampler, AvFrame, AvPacket, CodecContext, ReceiveStatus, StreamParams, rescale_to_us,
 };
 use crate::media::audio_dsp::AudioDspPipeline;
 use crate::media::audio_ring::AudioRingProducer;
@@ -50,11 +50,11 @@ impl AudioDecoder {
     /// Opens an FFmpeg audio decoder outputting interleaved `f32` at `output_format`.
     pub(crate) fn open(
         api: Arc<FfmpegApi>,
-        codecpar: *const AVCodecParameters,
+        params: &StreamParams,
         time_base: AVRational,
         output_format: AudioFormat,
     ) -> Result<Self, MediaError> {
-        let codec = CodecContext::open(Arc::clone(&api), codecpar, None, 1)?;
+        let codec = CodecContext::open(Arc::clone(&api), params.as_ptr(), None, 1)?;
         let dsp = AudioDspPipeline::new(
             output_format.sample_rate,
             output_format.sample_rate,

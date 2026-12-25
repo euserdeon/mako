@@ -31,9 +31,9 @@ use super::demuxer::{
     AUDIO_PACKET_QUEUE_CAPACITY, BoundedPacketQueue, Demuxer, QueuePopResult, QueuePushStatus,
     VIDEO_PACKET_QUEUE_CAPACITY,
 };
-use super::ffi::{AV_NOPTS_VALUE, AVCodecParameters, AVRational, FfmpegApi};
+use super::ffi::{AV_NOPTS_VALUE, AVRational, FfmpegApi};
 use super::video_decoder::{DecodedVideoFrame, VideoDecoder, VideoStreamConfig};
-use super::wrappers::{AvPacket, rescale_to_us};
+use super::wrappers::{AvPacket, StreamParams, rescale_to_us};
 use crate::media::audio_ring::{AudioClockShared, AudioRingProducer};
 
 /// Bounded decoded video frame queue capacity.
@@ -66,18 +66,11 @@ unsafe impl Send for SendD3d11Device {}
 unsafe impl Sync for SendD3d11Device {}
 
 /// Stream parameters passed from the demuxer thread to the audio decode worker.
-///
-/// Lifetime safety: both worker threads are spawned inside `std::thread::scope` inside
-/// `session_worker_main` and joined before `Demuxer` (which owns `codecpar`) is dropped.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AudioStreamSpec {
-    codecpar: *const AVCodecParameters,
+    params: Arc<StreamParams>,
     time_base: AVRational,
 }
-
-// SAFETY: Read-only pointer into `Demuxer`'s `FormatContext`, which strictly outlives the scoped
-// audio decode worker thread.
-unsafe impl Send for AudioStreamSpec {}
 
 /// Serialized items delivered from the demuxer to the video decode worker.
 enum VideoQueueItem {
@@ -266,7 +259,10 @@ impl SessionControl {
         }
     }
 
+    /// Wakes every worker. The lock is taken, and let go, so that one which has just looked at the
+    /// flags and is about to sleep hears it; nobody may hold `pending` here.
     fn wake_all(&self) {
+        drop(self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         self.wake_cv.notify_all();
     }
 
@@ -727,7 +723,7 @@ fn session_worker_main(
             });
             return;
         };
-        let Some(codecpar) = demuxer.codecpar_ptr(v_idx) else {
+        let Some(params) = demuxer.stream_params(&api, v_idx) else {
             control.push_event(BackendEvent::Error {
                 generation: open_generation,
                 error: MediaError::OpenFailed {
@@ -741,7 +737,7 @@ fn session_worker_main(
             den: 90_000,
         });
         let cfg = VideoStreamConfig {
-            codecpar,
+            params,
             time_base,
             width: v_track.width,
             height: v_track.height,
@@ -778,7 +774,7 @@ fn session_worker_main(
     let has_audio_tracks = !demuxer.tracks().audio.is_empty();
     let initial_audio_spec = active_audio_stream.and_then(|a_idx| {
         Some(AudioStreamSpec {
-            codecpar: demuxer.codecpar_ptr(a_idx)?,
+            params: demuxer.stream_params(&api, a_idx)?,
             time_base: demuxer.stream_time_base(a_idx).unwrap_or(AVRational {
                 num: 1,
                 den: 48_000,
@@ -806,8 +802,7 @@ fn session_worker_main(
         decoder_mode,
     })));
 
-    // Scoped worker threads guarantee both decoders exit and drop BEFORE `demuxer` drops,
-    // ensuring every `AVCodecParameters` pointer remains strictly valid for its entire lifetime.
+    // Scoped worker threads guarantee both decoders exit and drop BEFORE `demuxer` drops.
     thread::scope(|scope| {
         if let Some(video_decoder) = initial_video_decoder {
             let v_ctrl = Arc::clone(&control);
@@ -1017,7 +1012,7 @@ fn demux_loop(
             *active_audio_stream = resolved;
             let spec = resolved.and_then(|a_idx| {
                 Some(AudioStreamSpec {
-                    codecpar: demuxer.codecpar_ptr(a_idx)?,
+                    params: demuxer.stream_params(api, a_idx)?,
                     time_base: demuxer.stream_time_base(a_idx).unwrap_or(AVRational {
                         num: 1,
                         den: 48_000,
@@ -1459,7 +1454,7 @@ fn audio_worker_main(
                           api: &Arc<FfmpegApi>|
      -> Option<AudioDecoder> {
         let spec = spec?;
-        AudioDecoder::open(Arc::clone(api), spec.codecpar, spec.time_base, fmt).ok()
+        AudioDecoder::open(Arc::clone(api), &spec.params, spec.time_base, fmt).ok()
     };
 
     while !control.is_shutdown() {
@@ -1478,7 +1473,7 @@ fn audio_worker_main(
                     output_format = new_fmt;
                     producer = Some(new_prod);
                     if decoder.is_none() || format_changed {
-                        decoder = reopen_decoder(current_spec, output_format, &api);
+                        decoder = reopen_decoder(current_spec.clone(), output_format, &api);
                     }
                 }
                 None => {
@@ -1506,7 +1501,7 @@ fn audio_worker_main(
         }
 
         if decoder.is_none() && current_spec.is_some() {
-            decoder = reopen_decoder(current_spec, output_format, &api);
+            decoder = reopen_decoder(current_spec.clone(), output_format, &api);
         }
 
         match audio_pkt_queue.pop() {
@@ -1553,7 +1548,7 @@ fn audio_worker_main(
                     }
                     AudioQueueItem::SwitchStream(next_spec) => {
                         current_spec = next_spec;
-                        decoder = reopen_decoder(current_spec, output_format, &api);
+                        decoder = reopen_decoder(current_spec.clone(), output_format, &api);
                         if let Some(prod) = producer.as_ref() {
                             prod.request_flush();
                         }

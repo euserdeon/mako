@@ -13,6 +13,7 @@ pub mod renderer;
 pub use renderer::{SubtitleCompositor, SubtitlePaintKey};
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::path::Path;
 
 use media_core::{
@@ -25,6 +26,24 @@ use self::libass_ffi::LibassTrackSession;
 
 /// Maximum retained bitmap subtitle frames (PGS/VobSub) in memory at once.
 const MAX_BITMAP_FRAMES: usize = 64;
+
+/// Largest subtitle file that is read. A whole film's are far below one megabyte.
+const MAX_SUBTITLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, MediaError> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|_| MediaError::NotFound {
+            path: path.display().to_string(),
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(MediaError::StreamLimitExceeded {
+            detail: format!("subtitle file above {limit} bytes"),
+        });
+    }
+    Ok(bytes)
+}
 
 /// Active rendering backend chosen for the currently loaded subtitle track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,9 +110,7 @@ impl SubtitleEngine {
         path: &Path,
         format: SubtitleFormat,
     ) -> Result<(), MediaError> {
-        let bytes = std::fs::read(path).map_err(|_| MediaError::NotFound {
-            path: path.display().to_string(),
-        })?;
+        let bytes = read_up_to(path, MAX_SUBTITLE_FILE_BYTES)?;
         self.load_from_bytes(&bytes, format);
         Ok(())
     }
@@ -350,6 +367,18 @@ mod tests {
     use media_core::BitmapSubtitleRect;
 
     use super::*;
+
+    #[test]
+    fn a_subtitle_file_above_the_limit_is_refused() {
+        let path = std::env::temp_dir().join(format!("mako-legenda-{}.srt", std::process::id()));
+        std::fs::write(&path, "12345").expect("a temporary file");
+        assert_eq!(read_up_to(&path, 5).ok().as_deref(), Some(&b"12345"[..]));
+        assert!(matches!(
+            read_up_to(&path, 4),
+            Err(MediaError::StreamLimitExceeded { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn subtitle_engine_loads_srt_and_ass_with_fallback_and_handles_legacy_cp1252() {

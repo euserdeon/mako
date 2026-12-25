@@ -11,6 +11,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use media_core::{AudioFormat, AudioSink, MediaError, PlaybackSpeed, Volume};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -38,8 +39,10 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WASAPI_BUFFER_DURATION_HNS: i64 = 300_000;
 /// Timeout waiting on a WASAPI buffer event before checking device health (200 ms).
 const WASAPI_EVENT_TIMEOUT_MS: u32 = 200;
-/// Retry interval when no audio render endpoint is available (250 ms).
-const NO_DEVICE_RETRY_MS: u32 = 250;
+/// How long to go without a device before looking for one again.
+const NO_DEVICE_RETRY: Duration = Duration::from_millis(250);
+/// How often sound that nobody hears is let go.
+const NO_DEVICE_STEP_MS: u32 = 10;
 
 /// RAII Win32 `HANDLE` wrapper for kernel event objects.
 struct OwnedEvent(HANDLE);
@@ -417,6 +420,36 @@ impl Drop for WasapiAudioSink {
     }
 }
 
+/// Lets the sound go at the pace it would play when there is no device for it. A film goes by its
+/// sound: with the ring full for good it would stop at its first pictures, and never end.
+fn play_to_nobody(
+    control: &RenderControl,
+    consumer: &mut AudioRingConsumer,
+    format: AudioFormat,
+) {
+    consumer.set_device_latency_us(0);
+    let rate = u128::from(format.sample_rate.max(1));
+    let channels = usize::from(format.channels.max(1));
+    let mut unheard: Vec<f32> = Vec::new();
+    let mut gone = 0u128;
+    let start = Instant::now();
+    while start.elapsed() < NO_DEVICE_RETRY {
+        // SAFETY: `control_event` is a valid live kernel event handle, and the wait is short.
+        let _ = unsafe { WaitForSingleObject(control.control_event.raw(), NO_DEVICE_STEP_MS) };
+        if control.shutdown.load(Ordering::Acquire)
+            || control.paused.load(Ordering::Acquire)
+            || control.rebind_requested.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // Never more than one round's worth, even after the computer slept.
+        let due = start.elapsed().min(NO_DEVICE_RETRY).as_micros() * rate / 1_000_000;
+        unheard.resize((due - gone) as usize * channels, 0.0);
+        consumer.read_into_interleaved(&mut unheard);
+        gone = due;
+    }
+}
+
 fn render_thread_main(
     format: AudioFormat,
     mut consumer: AudioRingConsumer,
@@ -450,21 +483,16 @@ fn render_thread_main(
         }
 
         if endpoint.is_none() {
-            match ActiveEndpoint::open(format) {
-                Ok(mut ep) => {
-                    // Pre-fill initial buffer before starting to avoid startup clicks.
-                    let _ = ep.pump(&mut consumer, format);
-                    if ep.set_running(true).is_ok() {
-                        endpoint = Some(ep);
-                    }
-                }
+            let opened = ActiveEndpoint::open(format).and_then(|mut ep| {
+                // Pre-fill initial buffer before starting to avoid startup clicks.
+                let _ = ep.pump(&mut consumer, format);
+                ep.set_running(true)?;
+                Ok(ep)
+            });
+            match opened {
+                Ok(ep) => endpoint = Some(ep),
                 Err(_) => {
-                    consumer.set_device_latency_us(0);
-                    // No default audio device right now; wait cleanly without spinning.
-                    // SAFETY: Valid event handle with bounded retry wait.
-                    let _ = unsafe {
-                        WaitForSingleObject(control.control_event.raw(), NO_DEVICE_RETRY_MS)
-                    };
+                    play_to_nobody(&control, &mut consumer, format);
                     continue;
                 }
             }
@@ -510,6 +538,34 @@ fn render_thread_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_no_device_the_sound_goes_at_its_own_pace_and_a_pause_stops_it() {
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut producer, mut consumer, shared) = audio_ring_channel(format, 1_000);
+        let second = vec![0.0; 48_000 * 2];
+        let queued = producer.push_interleaved(&second, 1_000_000);
+        let control = RenderControl {
+            paused: AtomicBool::new(false),
+            rebind_requested: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            control_event: OwnedEvent::new_auto_reset().expect("an event"),
+        };
+        let start = Instant::now();
+        play_to_nobody(&control, &mut consumer, format);
+        let gone = queued - shared.queued_frames();
+        // About a quarter of a second of it, however late this thread was woken.
+        assert!((9_600..=12_000).contains(&gone), "{gone} frames gone");
+        assert!(start.elapsed() >= NO_DEVICE_RETRY);
+
+        control.paused.store(true, Ordering::Release);
+        let before = shared.queued_frames();
+        play_to_nobody(&control, &mut consumer, format);
+        assert_eq!(shared.queued_frames(), before);
+    }
 
     #[test]
     fn wasapi_sink_rejects_invalid_format_and_shuts_down_cleanly_while_paused() {

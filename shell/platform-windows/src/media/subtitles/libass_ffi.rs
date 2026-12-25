@@ -282,8 +282,11 @@ impl LibassTrackSession {
             // SAFETY: Each node in the linked list is owned by `libass` for this render call.
             let img = unsafe { &*cursor };
             if img.w > 0 && img.h > 0 && img.stride >= img.w && !img.bitmap.is_null() {
-                let len = (img.stride as usize).saturating_mul(img.h as usize);
-                // SAFETY: `bitmap` has at least `stride * h` valid bytes.
+                // libass may leave the last row without what fills the others up to `stride`.
+                let len = (img.stride as usize)
+                    .saturating_mul(img.h as usize - 1)
+                    .saturating_add(img.w as usize);
+                // SAFETY: `bitmap` has `h` rows of `w` bytes, `stride` apart.
                 let mask = unsafe { std::slice::from_raw_parts(img.bitmap, len) };
                 layers.push(AssAlphaLayer {
                     dst_x: img.dst_x,

@@ -19,13 +19,15 @@ use super::ffi::{
     AVRational, FfmpegApi,
 };
 use super::wrappers::{
-    AvPacket, FormatContext, map_color_descriptor, read_dict_any, read_dict_value, rescale_to_us,
+    AvPacket, FormatContext, StreamParams, map_color_descriptor, read_dict_any, read_dict_value, rescale_to_us,
 };
 
 /// Default bounded capacity for demuxed video packet queue (keeps memory bounded on 4K bitrates).
 pub(crate) const VIDEO_PACKET_QUEUE_CAPACITY: usize = 64;
 /// Default bounded capacity for demuxed audio packet queue.
 pub(crate) const AUDIO_PACKET_QUEUE_CAPACITY: usize = 128;
+/// Most chapters read from a file: each is a mark on the bar and a row in a menu.
+const MAX_CHAPTERS: usize = 1_000;
 
 /// Outcome of pushing an item into [`BoundedPacketQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,8 +257,19 @@ impl Demuxer {
         self.stream_time_bases.get(stream_index).copied()
     }
 
+    /// A copy of the parameters of `stream_index`, that another thread may keep.
+    pub(crate) fn stream_params(
+        &self,
+        api: &Arc<FfmpegApi>,
+        stream_index: usize,
+    ) -> Option<Arc<StreamParams>> {
+        let source = self.codecpar_ptr(stream_index)?;
+        // SAFETY: `source` belongs to `self`, which reads nothing during this call.
+        unsafe { StreamParams::copy_of(api, source) }
+    }
+
     /// Returns the raw `AVCodecParameters` pointer for `stream_index` (valid while `self` lives).
-    pub(crate) fn codecpar_ptr(&self, stream_index: usize) -> Option<*const AVCodecParameters> {
+    fn codecpar_ptr(&self, stream_index: usize) -> Option<*const AVCodecParameters> {
         // SAFETY: `format_ctx` is live and `nb_streams` bounds `streams`.
         unsafe {
             let ctx = &*self.format_ctx.as_ptr();
@@ -439,7 +452,7 @@ fn probe_container(
 
         let mut chapters = Vec::new();
         if !ctx.chapters.is_null() {
-            for idx in 0..(ctx.nb_chapters as usize) {
+            for idx in 0..(ctx.nb_chapters as usize).min(MAX_CHAPTERS) {
                 let ch_ptr = *ctx.chapters.add(idx);
                 if ch_ptr.is_null() {
                     continue;

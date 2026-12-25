@@ -70,6 +70,9 @@ pub(crate) const AV_OPT_SEARCH_CHILDREN: c_int = 1 << 0;
 pub(crate) const AVERROR_EAGAIN: c_int = -11;
 /// `FFERRTAG('E', 'O', 'F', ' ')` = `-MKTAG('E', 'O', 'F', ' ')`.
 pub(crate) const AVERROR_EOF: c_int = -(0x45 | (0x4F << 8) | (0x46 << 16) | (0x20 << 24));
+/// `AVERROR_INVALIDDATA`: what was in the packet made no sense.
+pub(crate) const AVERROR_INVALIDDATA: c_int =
+    -(0x49 | (0x4E << 8) | (0x44 << 16) | (0x41 << 24));
 
 // `AVColorRange` (`libavutil/pixfmt.h`).
 pub(crate) const AVCOL_RANGE_UNSPECIFIED: c_int = 0;
@@ -554,6 +557,10 @@ pub(crate) struct FfmpegApi {
     pub avcodec_get_name: unsafe extern "C" fn(c_int) -> *const c_char,
     pub avcodec_alloc_context3: unsafe extern "C" fn(*const AVCodec) -> *mut AVCodecContext,
     pub avcodec_free_context: unsafe extern "C" fn(*mut *mut AVCodecContext),
+    pub avcodec_parameters_alloc: unsafe extern "C" fn() -> *mut AVCodecParameters,
+    pub avcodec_parameters_copy:
+        unsafe extern "C" fn(*mut AVCodecParameters, *const AVCodecParameters) -> c_int,
+    pub avcodec_parameters_free: unsafe extern "C" fn(*mut *mut AVCodecParameters),
     pub avcodec_parameters_to_context:
         unsafe extern "C" fn(*mut AVCodecContext, *const AVCodecParameters) -> c_int,
     pub avcodec_open2:
@@ -692,6 +699,9 @@ impl FfmpegApi {
             avcodec_get_name: sym!(&avcodec, "avcodec_get_name"),
             avcodec_alloc_context3: sym!(&avcodec, "avcodec_alloc_context3"),
             avcodec_free_context: sym!(&avcodec, "avcodec_free_context"),
+            avcodec_parameters_alloc: sym!(&avcodec, "avcodec_parameters_alloc"),
+            avcodec_parameters_copy: sym!(&avcodec, "avcodec_parameters_copy"),
+            avcodec_parameters_free: sym!(&avcodec, "avcodec_parameters_free"),
             avcodec_parameters_to_context: sym!(&avcodec, "avcodec_parameters_to_context"),
             avcodec_open2: sym!(&avcodec, "avcodec_open2"),
             avcodec_send_packet: sym!(&avcodec, "avcodec_send_packet"),
@@ -760,6 +770,7 @@ mod tests {
     fn abi_constants_and_struct_offsets_match_ffmpeg_8_x64() {
         assert_eq!(AVERROR_EAGAIN, -11);
         assert_eq!(AVERROR_EOF, -0x2046_4F45);
+        assert_eq!(AVERROR_INVALIDDATA, -1_094_995_529);
         assert_eq!(size_of::<AVChannelLayout>(), 24);
         assert_eq!(offset_of!(AVChannelLayout, nb_channels), 4);
         assert_eq!(offset_of!(AVChannelLayout, u_mask), 8);

@@ -14,10 +14,10 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010}
 use windows::core::Interface;
 
 use super::demuxer::estimate_dpb_bytes;
-use super::ffi::{AVCodecParameters, AVRational, FfmpegApi};
+use super::ffi::{AVRational, FfmpegApi};
 use super::wrappers::{
-    AvFrame, AvPacket, CodecContext, HwDeviceContext, ReceiveStatus, map_pixel_format,
-    rescale_to_us,
+    AvFrame, AvPacket, CodecContext, HwDeviceContext, ReceiveStatus, StreamParams,
+    map_pixel_format, rescale_to_us,
 };
 use crate::media::video_pipeline::VideoFrameSurface;
 
@@ -270,7 +270,7 @@ impl DecodedVideoFrame {
 /// FFmpeg video decoder with zero-copy `D3D11VA` acceleration and automatic software fallback.
 pub(crate) struct VideoDecoder {
     api: Arc<FfmpegApi>,
-    codecpar: *const AVCodecParameters,
+    params: Arc<StreamParams>,
     time_base: AVRational,
     stream_color: ColorDescriptor,
     limits: DecodeLimits,
@@ -281,7 +281,7 @@ pub(crate) struct VideoDecoder {
 
 /// Stream parameters required to open a [`VideoDecoder`].
 pub(crate) struct VideoStreamConfig {
-    pub codecpar: *const AVCodecParameters,
+    pub params: Arc<StreamParams>,
     pub time_base: AVRational,
     pub width: u32,
     pub height: u32,
@@ -289,8 +289,8 @@ pub(crate) struct VideoStreamConfig {
     pub limits: DecodeLimits,
 }
 
-// SAFETY: `VideoDecoder` is owned exclusively by the session's video decode worker while the
-// parent `Demuxer` (which owns `codecpar`) remains alive.
+// SAFETY: `VideoDecoder` is owned exclusively by the session's video decode worker, with a copy of
+// its own of the stream's parameters.
 unsafe impl Send for VideoDecoder {}
 
 impl VideoDecoder {
@@ -310,24 +310,24 @@ impl VideoDecoder {
             && let Some(device) = d3d11_device
         {
             match HwDeviceContext::from_d3d11_device(Arc::clone(&api), device).and_then(|hw| {
-                let codec = CodecContext::open(Arc::clone(&api), cfg.codecpar, Some(&hw), 1)?;
+                let codec = CodecContext::open(Arc::clone(&api), cfg.params.as_ptr(), Some(&hw), 1)?;
                 Ok((hw, codec))
             }) {
                 Ok((hw, codec)) => (Some(hw), codec),
                 Err(_) => {
                     policy.trigger_fallback(FallbackReason::DeviceInitFailed);
-                    let sw = CodecContext::open(Arc::clone(&api), cfg.codecpar, None, 0)?;
+                    let sw = CodecContext::open(Arc::clone(&api), cfg.params.as_ptr(), None, 0)?;
                     (None, sw)
                 }
             }
         } else {
-            let sw = CodecContext::open(Arc::clone(&api), cfg.codecpar, None, 0)?;
+            let sw = CodecContext::open(Arc::clone(&api), cfg.params.as_ptr(), None, 0)?;
             (None, sw)
         };
 
         Ok(Self {
             api,
-            codecpar: cfg.codecpar,
+            params: cfg.params,
             time_base: cfg.time_base,
             stream_color: cfg.color,
             limits: cfg.limits,
@@ -404,7 +404,7 @@ impl VideoDecoder {
             return Ok(false);
         }
         self._hw_device = None;
-        self.codec = CodecContext::open(Arc::clone(&self.api), self.codecpar, None, 0)?;
+        self.codec = CodecContext::open(Arc::clone(&self.api), self.params.as_ptr(), None, 0)?;
         Ok(true)
     }
 

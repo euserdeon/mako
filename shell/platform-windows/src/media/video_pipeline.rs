@@ -88,6 +88,15 @@ struct PlaneTexture {
     format: DXGI_FORMAT,
 }
 
+/// Bytes of one point of a plane, in the formats that planes are uploaded in.
+fn bytes_per_pixel(format: DXGI_FORMAT) -> u32 {
+    match format {
+        DXGI_FORMAT_R8_UNORM => 1,
+        DXGI_FORMAT_R16G16_UNORM => 4,
+        _ => 2,
+    }
+}
+
 /// Parameters describing one CPU-backed plane to upload to the GPU.
 struct PlaneUploadSpec<'a> {
     width: u32,
@@ -814,7 +823,8 @@ impl VideoPresenter {
                 continue;
             };
             let min_bytes = (stride as usize).saturating_mul(ph as usize);
-            if stride == 0 || bytes.len() < min_bytes {
+            let row_bytes = pw.saturating_mul(bytes_per_pixel(fmt));
+            if stride == 0 || stride < row_bytes || bytes.len() < min_bytes {
                 return Err(Error::from_hresult(E_INVALIDARG));
             }
             let needs_alloc = match &self.sw_planes[slot] {

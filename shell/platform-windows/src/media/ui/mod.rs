@@ -1372,6 +1372,8 @@ impl MediaApp {
         if matches!(self.session.state(), PlaybackState::Playing) {
             self.session
                 .on_progress(cur_gen, self.clock.raw_pts_us(now_us));
+                    // Nothing more is asked of the file, so its threads can sleep.
+                    self.backend.pause();
         }
 
         for _ in 0..8 {
