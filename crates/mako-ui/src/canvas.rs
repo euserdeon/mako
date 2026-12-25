@@ -10,6 +10,163 @@ use crate::color::{blend_straight, lerp_premul, straight_to_premul, with_alpha};
 use crate::geom::{RectF, inflate};
 use crate::sdf::rounded_rect_sdf;
 
+/// Exact bit-identical replacement for `(x + 127) / 255` across all `x in 0..=65025`.
+#[inline(always)]
+fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Blends a constant premultiplied pixel `src` over every pixel in `slice`, memoizing consecutive
+/// identical destination pixels (so flat backgrounds like zebra stripes blend once per scanline).
+#[inline]
+fn blend_slice_constant(slice: &mut [u32], src: u32) {
+    if slice.is_empty() || (src >> 24) == 0 {
+        return;
+    }
+    if (src >> 24) == 255 {
+        slice.fill(src);
+        return;
+    }
+    let mut prev_dst = slice[0];
+    let mut prev_out = blend_premul_over(prev_dst, src);
+    slice[0] = prev_out;
+    for px in &mut slice[1..] {
+        let d = *px;
+        if d != prev_dst {
+            prev_dst = d;
+            prev_out = blend_premul_over(d, src);
+        }
+        *px = prev_out;
+    }
+}
+
+/// Prescales an `IconBitmap` to `(dst_w, dst_h)` using the exact same area-averaging box filter
+/// (when downscaling > 1.5x) or bilinear filter as `Canvas::blit_bitmap`, so cached icons and
+/// thumbnails can be blitted 1:1 on every subsequent frame with bit-identical output.
+pub fn downscale_bitmap_exact(bmp: &IconBitmap, dst_w: u32, dst_h: u32) -> IconBitmap {
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    if !bmp.is_valid() || (bmp.width as usize == dw && bmp.height as usize == dh) {
+        return bmp.clone();
+    }
+    let sw = bmp.width as usize;
+    let sh = bmp.height as usize;
+    let mut out = vec![0u32; dw * dh];
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+
+    if scale_x > 1.5 || scale_y > 1.5 {
+        for y in 0..dh {
+            let sy0 = (y as f32 * scale_y).clamp(0.0, sh as f32);
+            let sy1 = ((y as f32 + 1.0) * scale_y).clamp(0.0, sh as f32);
+            let iy0 = (sy0.floor() as usize).min(sh - 1);
+            let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, sh);
+            let drow = y * dw;
+            for x in 0..dw {
+                let sx0 = (x as f32 * scale_x).clamp(0.0, sw as f32);
+                let sx1 = ((x as f32 + 1.0) * scale_x).clamp(0.0, sw as f32);
+                let ix0 = (sx0.floor() as usize).min(sw - 1);
+                let ix1 = (sx1.ceil() as usize).clamp(ix0 + 1, sw);
+                let mut sum = [0.0f32; 4];
+                let mut weight = 0.0f32;
+                for sy in iy0..iy1 {
+                    let wy = ((sy as f32 + 1.0).min(sy1) - (sy as f32).max(sy0)).max(0.0);
+                    let srow = &bmp.bgra_premul[sy * sw..(sy + 1) * sw];
+                    for (sx, &p) in srow.iter().enumerate().take(ix1).skip(ix0) {
+                        let wx = ((sx as f32 + 1.0).min(sx1) - (sx as f32).max(sx0)).max(0.0);
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        sum[0] += ((p >> 24) & 0xFF) as f32 * w;
+                        sum[1] += ((p >> 16) & 0xFF) as f32 * w;
+                        sum[2] += ((p >> 8) & 0xFF) as f32 * w;
+                        sum[3] += (p & 0xFF) as f32 * w;
+                        weight += w;
+                    }
+                }
+                if weight <= 1e-6 {
+                    continue;
+                }
+                let inv = 1.0 / weight;
+                let a = (sum[0] * inv + 0.5) as u32;
+                if a == 0 {
+                    continue;
+                }
+                let a = a.min(255);
+                let r = ((sum[1] * inv + 0.5) as u32).min(a);
+                let g = ((sum[2] * inv + 0.5) as u32).min(a);
+                let b = ((sum[3] * inv + 0.5) as u32).min(a);
+                out[drow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return IconBitmap::new(dw as u32, dh as u32, out);
+    }
+
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+    for y in 0..dh {
+        let fy = y as f32 + 0.5;
+        let sy = (fy * scale_y - 0.5).clamp(0.0, max_sy);
+        let iy0 = sy as usize;
+        let iy1 = (iy0 + 1).min(sh - 1);
+        let ty = sy - iy0 as f32;
+        let ity = 1.0 - ty;
+        let srow0 = &bmp.bgra_premul[iy0 * sw..(iy0 + 1) * sw];
+        let srow1 = &bmp.bgra_premul[iy1 * sw..(iy1 + 1) * sw];
+        let drow = y * dw;
+        for x in 0..dw {
+            let fx = x as f32 + 0.5;
+            let sx = (fx * scale_x - 0.5).clamp(0.0, max_sx);
+            let ix0 = sx as usize;
+            let ix1 = (ix0 + 1).min(sw - 1);
+            let tx = sx - ix0 as f32;
+            let itx = 1.0 - tx;
+
+            let p00 = srow0[ix0];
+            let p10 = srow0[ix1];
+            let p01 = srow1[ix0];
+            let p11 = srow1[ix1];
+            if (p00 | p10 | p01 | p11) == 0 {
+                continue;
+            }
+
+            let w00 = itx * ity;
+            let w10 = tx * ity;
+            let w01 = itx * ty;
+            let w11 = tx * ty;
+
+            let a = (((p00 >> 24) & 0xFF) as f32 * w00
+                + ((p10 >> 24) & 0xFF) as f32 * w10
+                + ((p01 >> 24) & 0xFF) as f32 * w01
+                + ((p11 >> 24) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            if a == 0 {
+                continue;
+            }
+            let a = a.min(255);
+            let r = (((p00 >> 16) & 0xFF) as f32 * w00
+                + ((p10 >> 16) & 0xFF) as f32 * w10
+                + ((p01 >> 16) & 0xFF) as f32 * w01
+                + ((p11 >> 16) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            let g = (((p00 >> 8) & 0xFF) as f32 * w00
+                + ((p10 >> 8) & 0xFF) as f32 * w10
+                + ((p01 >> 8) & 0xFF) as f32 * w01
+                + ((p11 >> 8) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            let b = ((p00 & 0xFF) as f32 * w00
+                + (p10 & 0xFF) as f32 * w10
+                + (p01 & 0xFF) as f32 * w01
+                + (p11 & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            out[drow + x] = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+        }
+    }
+    IconBitmap::new(dw as u32, dh as u32, out)
+}
+
 /// Integer pixel clipping rectangle `[x0, x1) x [y0, y1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipRect {
@@ -147,9 +304,8 @@ impl<'a> Canvas<'a> {
             let premul = straight_to_premul(argb);
             for y in bounds.y0..bounds.y1 {
                 let row = (y as usize) * self.width;
-                for px in &mut self.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize] {
-                    *px = blend_premul_over(*px, premul);
-                }
+                let line = &mut self.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize];
+                blend_slice_constant(line, premul);
             }
         }
     }
@@ -222,9 +378,7 @@ impl<'a> Canvas<'a> {
                     if is_opaque {
                         slice.fill(full_premul);
                     } else {
-                        for px in slice {
-                            *px = blend_premul_over(*px, full_premul);
-                        }
+                        blend_slice_constant(slice, full_premul);
                     }
                 }
                 for x in rx0..rx1 {
@@ -547,21 +701,28 @@ impl<'a> Canvas<'a> {
         {
             let ox = dst_rect.x.round() as i32;
             let oy = dst_rect.y.round() as i32;
-            for y in bounds.y0..bounds.y1 {
-                let sy = y - oy;
-                if sy < 0 || sy >= sh as i32 {
-                    continue;
-                }
-                let src_row = &bmp.bgra_premul[(sy as usize) * sw..(sy as usize + 1) * sw];
-                let dst_row = (y as usize) * self.width;
-                for x in bounds.x0..bounds.x1 {
-                    let sx = x - ox;
-                    if sx >= 0 && sx < sw as i32 {
-                        let px = src_row[sx as usize];
-                        if px != 0 {
-                            let idx = dst_row + x as usize;
-                            self.pixels[idx] = blend_premul_over(self.pixels[idx], px);
-                        }
+            let y0 = bounds.y0.max(oy);
+            let y1 = bounds.y1.min(oy + sh as i32);
+            let x0 = bounds.x0.max(ox);
+            let x1 = bounds.x1.min(ox + sw as i32);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let src_x0 = (x0 - ox) as usize;
+            let span = (x1 - x0) as usize;
+            for y in y0..y1 {
+                let sy = (y - oy) as usize;
+                let src_row = &bmp.bgra_premul[sy * sw + src_x0..sy * sw + src_x0 + span];
+                let dst_start = (y as usize) * self.width + x0 as usize;
+                let dst_row = &mut self.pixels[dst_start..dst_start + span];
+                for (dst, &px) in dst_row.iter_mut().zip(src_row) {
+                    if px == 0 {
+                        continue;
+                    }
+                    if px >= 0xFF00_0000 {
+                        *dst = px;
+                    } else {
+                        *dst = blend_premul_over(*dst, px);
                     }
                 }
             }
@@ -792,25 +953,51 @@ impl<'a> Canvas<'a> {
             return;
         }
 
-        for y in by0..by1 {
-            let my = (y - origin_y) as usize;
-            let mrow = &mask[my * mask_w..(my + 1) * mask_w];
-            let drow = (y as usize) * self.width;
-            for x in bx0..bx1 {
-                let cov = mrow[(x - origin_x) as usize] as u32;
-                if cov == 0 {
-                    continue;
+        let src_x0 = (bx0 - origin_x) as usize;
+        let span = (bx1 - bx0) as usize;
+        if base_a == 255 {
+            let opaque_px = argb;
+            for y in by0..by1 {
+                let my = (y - origin_y) as usize;
+                let mrow = &mask[my * mask_w + src_x0..my * mask_w + src_x0 + span];
+                let dstart = (y as usize) * self.width + bx0 as usize;
+                let drow = &mut self.pixels[dstart..dstart + span];
+                for (dst, &cov_u8) in drow.iter_mut().zip(mrow) {
+                    if cov_u8 == 0 {
+                        continue;
+                    }
+                    if cov_u8 == 255 {
+                        *dst = opaque_px;
+                        continue;
+                    }
+                    let cov = cov_u8 as u32;
+                    let pr = div255_round(r * cov);
+                    let pg = div255_round(g * cov);
+                    let pb = div255_round(b * cov);
+                    let src = (cov << 24) | (pr << 16) | (pg << 8) | pb;
+                    *dst = blend_premul_over(*dst, src);
                 }
-                let eff_a = (cov * base_a + 127) / 255;
-                if eff_a == 0 {
-                    continue;
+            }
+        } else {
+            for y in by0..by1 {
+                let my = (y - origin_y) as usize;
+                let mrow = &mask[my * mask_w + src_x0..my * mask_w + src_x0 + span];
+                let dstart = (y as usize) * self.width + bx0 as usize;
+                let drow = &mut self.pixels[dstart..dstart + span];
+                for (dst, &cov_u8) in drow.iter_mut().zip(mrow) {
+                    if cov_u8 == 0 {
+                        continue;
+                    }
+                    let eff_a = div255_round(cov_u8 as u32 * base_a);
+                    if eff_a == 0 {
+                        continue;
+                    }
+                    let pr = div255_round(r * eff_a);
+                    let pg = div255_round(g * eff_a);
+                    let pb = div255_round(b * eff_a);
+                    let src = (eff_a << 24) | (pr << 16) | (pg << 8) | pb;
+                    *dst = blend_premul_over(*dst, src);
                 }
-                let pr = (r * eff_a + 127) / 255;
-                let pg = (g * eff_a + 127) / 255;
-                let pb = (b * eff_a + 127) / 255;
-                let src = (eff_a << 24) | (pr << 16) | (pg << 8) | pb;
-                let idx = drow + x as usize;
-                self.pixels[idx] = blend_premul_over(self.pixels[idx], src);
             }
         }
     }
@@ -858,5 +1045,43 @@ mod tests {
         let x = (card.x + circ_inset - 0.5).floor() as usize;
         let y = (card.y + circ_inset - 0.5).floor() as usize;
         assert_ne!(pixels[y * 128 + x], 0xFF_000000);
+    }
+
+    #[test]
+    fn the_quick_division_by_255_rounds_as_the_plain_one() {
+        assert!((0..=255 * 255).all(|x| div255_round(x) == (x + 127) / 255));
+    }
+
+    #[test]
+    fn one_colour_over_a_line_is_the_same_as_over_each_pixel() {
+        let line: Vec<u32> = (0..64u32).map(|i| 0xFF00_0000 | ((i / 5) * 0x0011_0713)).collect();
+        for src in [0x0000_0000, 0x4020_1008, 0xFF12_3456] {
+            let mut at_once = line.clone();
+            blend_slice_constant(&mut at_once, src);
+            let each: Vec<u32> = line.iter().map(|&dst| blend_premul_over(dst, src)).collect();
+            assert_eq!(at_once, each);
+        }
+    }
+
+    #[test]
+    fn a_ready_made_icon_looks_as_the_one_scaled_on_the_way() {
+        let side = 32u32;
+        let pixels = (0..side * side)
+            .map(|i| straight_to_premul(((i * 7 % 256) << 24) | ((i * 9_973) & 0x00FF_FFFF)))
+            .collect();
+        let icon = IconBitmap::new(side, side, pixels);
+        for to in [9u32, 16, 27, 40, 64] {
+            let rect = RectF::new(3.0, 2.0, to as f32, to as f32);
+            let draw = |bitmap: &IconBitmap| {
+                let mut pixels = vec![0xFFF0_F0F0u32; 72 * 72];
+                Canvas::new(&mut pixels, 72, 72).blit_bitmap(bitmap, rect, 1.0);
+                pixels
+            };
+            let (now, ready) = (draw(&icon), draw(&downscale_bitmap_exact(&icon, to, to)));
+            let apart = now.iter().zip(&ready).flat_map(|(a, b)| {
+                [0, 8, 16, 24].map(|at| ((a >> at) & 0xFF).abs_diff((b >> at) & 0xFF))
+            });
+            assert!(apart.max().unwrap_or(0) <= 1, "to {to}");
+        }
     }
 }

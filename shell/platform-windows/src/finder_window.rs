@@ -143,6 +143,7 @@ pub enum FinderMenuAction {
     GoToFolder,
     NewTab,
     ToggleTag(u8),
+    SortBy(finder_core::SortColumn),
 }
 
 /// Configuration for building the Finder Tidal Glass popup menu.
@@ -171,6 +172,8 @@ pub struct FinderMenuSpec {
     pub glass_appearance: Option<(Appearance, bool)>,
     /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
     pub active_tags_mask: u8,
+    /// Active sort column for the current folder (used to checkmark "Sort By" submenu).
+    pub sort_column: finder_core::SortColumn,
 }
 
 /// Callback handler implemented by `finder-bin` to drive `FinderWindow` without `unsafe`.
@@ -493,6 +496,11 @@ impl PendingFinderMenu {
         const ID_PREVIEW_PANE: u32 = 125;
         const ID_ADD_SIDEBAR: u32 = 126;
         const ID_REMOVE_SIDEBAR: u32 = 127;
+        const ID_SORT_NAME: u32 = 130;
+        const ID_SORT_DATE_ADDED: u32 = 131;
+        const ID_SORT_DATE_MODIFIED: u32 = 132;
+        const ID_SORT_SIZE: u32 = 133;
+        const ID_SORT_KIND: u32 = 134;
         const ID_TAG_BASE: u32 = 200;
 
         let t = finder_strings();
@@ -527,6 +535,17 @@ impl PendingFinderMenu {
             checked,
             destructive,
             enabled: true,
+        };
+
+        let build_sort_items = || -> Vec<GlassMenuEntry> {
+            use finder_core::SortColumn;
+            vec![
+                item(ID_SORT_NAME, t.name, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Name, false),
+                item(ID_SORT_DATE_ADDED, t.date_added, GlassMenuIcon::None, None, spec.sort_column == SortColumn::DateAdded, false),
+                item(ID_SORT_DATE_MODIFIED, t.date_modified, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Modified, false),
+                item(ID_SORT_SIZE, t.size, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Size, false),
+                item(ID_SORT_KIND, t.kind, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Kind, false),
+            ]
         };
 
         let mut entries = Vec::with_capacity(16);
@@ -616,6 +635,11 @@ impl PendingFinderMenu {
                 }
             }
             entries.push(GlassMenuEntry::Separator);
+            entries.push(GlassMenuEntry::Submenu {
+                label: t.sort_by.to_string(),
+                icon: GlassMenuIcon::None,
+                items: build_sort_items(),
+            });
             entries.push(item(
                 ID_PATH_BAR,
                 t.show_path_bar,
@@ -823,6 +847,11 @@ impl PendingFinderMenu {
                 false,
             ));
             entries.push(GlassMenuEntry::Separator);
+            entries.push(GlassMenuEntry::Submenu {
+                label: t.sort_by.to_string(),
+                icon: GlassMenuIcon::None,
+                items: build_sort_items(),
+            });
             entries.push(item(
                 ID_HIDDEN,
                 t.show_hidden,
@@ -889,6 +918,11 @@ impl PendingFinderMenu {
             ID_REMOVE_SIDEBAR => Some(FinderMenuAction::RemoveFromSidebar),
             ID_GO_TO_FOLDER => Some(FinderMenuAction::GoToFolder),
             ID_NEW_TAB => Some(FinderMenuAction::NewTab),
+            ID_SORT_NAME => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Name)),
+            ID_SORT_DATE_ADDED => Some(FinderMenuAction::SortBy(finder_core::SortColumn::DateAdded)),
+            ID_SORT_DATE_MODIFIED => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Modified)),
+            ID_SORT_SIZE => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Size)),
+            ID_SORT_KIND => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Kind)),
             id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
                 Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
             }

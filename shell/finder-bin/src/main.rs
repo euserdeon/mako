@@ -19,11 +19,11 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod windows_finder {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -40,6 +40,7 @@ mod windows_finder {
         ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode,
         Modifiers, MouseButton, UiInput, controller::CursorShape, visible_index_range,
     };
+    use platform_windows::finder_fs::KeepsPictureReader;
     use platform_windows::{
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderShellWindow, FinderWakeHandle,
         FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
@@ -411,6 +412,15 @@ mod windows_finder {
         },
     }
 
+    impl IconJob {
+        fn into_thumb_key(self) -> Option<String> {
+            match self {
+                Self::ImageThumb { key, .. } | Self::PdfThumb { key, .. } => Some(key),
+                _ => None,
+            }
+        }
+    }
+
     enum WorkerMsg {
         DrivesLoaded(Vec<shell_ports::DriveVolume>),
         LocationChunk {
@@ -674,8 +684,126 @@ mod windows_finder {
     }
 
     const FS_WORKER_COUNT: usize = 3;
-    const ICON_WORKER_COUNT: usize = 3;
     const STREAM_CHUNK_SIZE: usize = 256;
+
+    /// Coalesced thread-safe wake handle so bursts of 60+ completed icons/thumbnails post ONE
+    /// `WM_APP_FINDER_WAKE` instead of flooding the Win32 message queue.
+    #[derive(Clone)]
+    struct CoalescedWake {
+        raw: FinderWakeHandle,
+        pending: Arc<AtomicBool>,
+    }
+
+    impl CoalescedWake {
+        fn new(raw: FinderWakeHandle) -> Self {
+            Self {
+                raw,
+                pending: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        #[inline]
+        fn wake(&self) {
+            if self
+                .pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.raw.wake();
+            }
+        }
+
+        #[inline]
+        fn clear_pending(&self) {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
+
+    /// Priority work queue for background icon/thumbnail/Quick Look workers:
+    /// 1. Quick Look previews (instant, FIFO)
+    /// 2. Viewport image/PDF thumbnails (LIFO so visible photos ALWAYS decode before scrolled-past ones!)
+    /// 3. Shell extension/path icons (FIFO)
+    struct IconQueueInner {
+        quick_look: VecDeque<IconJob>,
+        thumbs: Vec<IconJob>,
+        icons: VecDeque<IconJob>,
+    }
+
+    #[derive(Clone)]
+    struct IconJobQueue {
+        inner: Arc<(Mutex<IconQueueInner>, Condvar)>,
+    }
+
+    impl IconJobQueue {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new((
+                    Mutex::new(IconQueueInner {
+                        quick_look: VecDeque::new(),
+                        thumbs: Vec::with_capacity(128),
+                        icons: VecDeque::with_capacity(64),
+                    }),
+                    Condvar::new(),
+                )),
+            }
+        }
+
+        /// Puts `job` in the queue and returns the keys of the thumbnails that lost their place
+        /// to it: nobody makes those now, so they have to be asked for again when they are seen.
+        fn push(&self, job: IconJob) -> Vec<String> {
+            let mut dropped = Vec::new();
+            let (lock, cv) = &*self.inner;
+            if let Ok(mut q) = lock.lock() {
+                match job {
+                    IconJob::QuickLook { .. } | IconJob::QuickLookPdfPage { .. } => {
+                        q.quick_look.push_back(job);
+                    }
+                    IconJob::ImageThumb { .. } | IconJob::PdfThumb { .. } => {
+                        // Cap queued thumbnails so fast scrolling through 10k photos never balloons RAM.
+                        if q.thumbs.len() >= 512 {
+                            dropped.extend(q.thumbs.drain(..256).filter_map(IconJob::into_thumb_key));
+                        }
+                        q.thumbs.push(job);
+                    }
+                    IconJob::Extension { .. } | IconJob::Path { .. } => {
+                        q.icons.push_back(job);
+                    }
+                }
+                cv.notify_one();
+            }
+            dropped
+        }
+
+        fn clear_stale_thumbs(&self) {
+            let (lock, _) = &*self.inner;
+            if let Ok(mut q) = lock.lock() {
+                q.thumbs.clear();
+            }
+        }
+
+        fn pop_blocking(&self) -> Option<IconJob> {
+            let (lock, cv) = &*self.inner;
+            let mut q = lock.lock().ok()?;
+            loop {
+                if let Some(j) = q.quick_look.pop_front() {
+                    return Some(j);
+                }
+                if let Some(j) = q.thumbs.pop() {
+                    return Some(j);
+                }
+                if let Some(j) = q.icons.pop_front() {
+                    return Some(j);
+                }
+                q = cv.wait(q).ok()?;
+            }
+        }
+    }
+
+    fn icon_worker_count() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4)
+    }
 
     fn spawn_fs_worker_pool(
         rx: Receiver<FsJob>,
@@ -1201,31 +1329,24 @@ mod windows_finder {
     }
 
     fn spawn_icon_worker_pool(
-        rx: Receiver<IconJob>,
+        queue: IconJobQueue,
         tx: Sender<WorkerMsg>,
-        wake: FinderWakeHandle,
+        wake: CoalescedWake,
         active_thumb_gen: Arc<AtomicU64>,
     ) {
-        let shared_rx = Arc::new(Mutex::new(rx));
-        for worker_idx in 0..ICON_WORKER_COUNT {
-            let rx_worker = Arc::clone(&shared_rx);
+        let count = icon_worker_count();
+        for worker_idx in 0..count {
+            let q_worker = queue.clone();
             let tx_worker = tx.clone();
+            let wake_worker = wake.clone();
             let thumb_gen = Arc::clone(&active_thumb_gen);
             let _ = std::thread::Builder::new()
                 .name(format!("mako-finder-icons-{worker_idx}"))
                 .spawn(move || {
                     let mut icons = Win32FileIconProvider::new();
                     let fs = Win32Filesystem;
-                    loop {
-                        let job = {
-                            let Ok(guard) = rx_worker.lock() else {
-                                break;
-                            };
-                            match guard.recv() {
-                                Ok(j) => j,
-                                Err(_) => break,
-                            }
-                        };
+                    let _reader = KeepsPictureReader::on_this_thread();
+                    while let Some(job) = q_worker.pop_blocking() {
                         match job {
                             IconJob::Extension { key, ext, size } => {
                                 let t0 = perf::is_enabled().then(Instant::now);
@@ -1235,7 +1356,7 @@ mod windows_finder {
                                 }
                                 if let Some(bitmap) = bmp {
                                     let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
-                                    wake.wake();
+                                    wake_worker.wake();
                                 }
                             }
                             IconJob::Path { key, path, size } => {
@@ -1246,7 +1367,7 @@ mod windows_finder {
                                 }
                                 if let Some(bitmap) = bmp {
                                     let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
-                                    wake.wake();
+                                    wake_worker.wake();
                                 }
                             }
                             IconJob::ImageThumb {
@@ -1271,7 +1392,7 @@ mod windows_finder {
                                 }
                                 if let Some(bitmap) = bmp {
                                     let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
-                                    wake.wake();
+                                    wake_worker.wake();
                                 }
                             }
                             IconJob::PdfThumb {
@@ -1296,7 +1417,7 @@ mod windows_finder {
                                 }
                                 if let Some(bitmap) = bmp {
                                     let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
-                                    wake.wake();
+                                    wake_worker.wake();
                                 }
                             }
                             IconJob::QuickLook {
@@ -1350,7 +1471,7 @@ mod windows_finder {
                                     path: entry.path,
                                     content,
                                 });
-                                wake.wake();
+                                wake_worker.wake();
                             }
                             IconJob::QuickLookPdfPage {
                                 path,
@@ -1370,7 +1491,7 @@ mod windows_finder {
                                             page_count,
                                         },
                                     });
-                                    wake.wake();
+                                    wake_worker.wake();
                                 }
                             }
                         }
@@ -1390,11 +1511,14 @@ mod windows_finder {
         renderer: FinderRenderer,
         fs: Win32Filesystem,
         fs_tx: Sender<FsJob>,
-        icon_tx: Sender<IconJob>,
+        icon_queue: IconJobQueue,
         worker_rx: Receiver<WorkerMsg>,
         ipc_rx: Receiver<DockMessage>,
         worker_tx_clone: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
+        coalesced_wake: CoalescedWake,
+        wallpaper_dirty: Arc<AtomicBool>,
+        last_glass_width: f32,
         search_gen: Arc<AtomicU64>,
         active_load_gen: Arc<AtomicU64>,
         active_thumb_gen: Arc<AtomicU64>,
@@ -1483,6 +1607,7 @@ mod windows_finder {
             // Cancel any in-flight thumbnail decodes from the previous directory and allow
             // uncached items to be re-requested if the user navigates back later.
             self.active_thumb_gen.fetch_add(1, Ordering::Relaxed);
+            self.icon_queue.clear_stale_thumbs();
             let cached = self.os_icons.as_map();
             self.requested_icons.retain(|k| cached.contains_key(k));
             self.next_load_gen
@@ -1532,7 +1657,15 @@ mod windows_finder {
             }
         }
 
-        fn enqueue_icon_for_entry(&mut self, entry: &FileEntry, icon_size: u32) {
+        fn enqueue_icon_for_entry(
+            entry: &FileEntry,
+            icon_size: u32,
+            is_network: bool,
+            active_thumb_gen: u64,
+            os_icons: &mut IconLruCache,
+            requested_icons: &mut HashSet<String>,
+            icon_queue: &IconJobQueue,
+        ) {
             if entry.is_dir {
                 return;
             }
@@ -1540,33 +1673,36 @@ mod windows_finder {
             if let Some(thumb_key) = entry.thumbnail_cache_key() {
                 const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
                 const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
-                if !self.controller.model.is_network_path(&entry.path)
-                    && !self.os_icons.contains_and_touch(&thumb_key)
-                {
-                    let generation = self.active_thumb_gen.load(Ordering::Relaxed);
+                if !is_network && !os_icons.contains_and_touch(&thumb_key) {
                     // 128x128 stays crisp across List, Columns, zoomed Icon & Inspector views
                     // without ever decoding the same file twice on view/zoom changes.
                     const THUMB_SIZE: u32 = 128;
                     if FileKind::is_previewable_image(&entry.extension)
                         && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
-                        && self.requested_icons.insert(thumb_key.clone())
+                        && requested_icons.insert(thumb_key.clone())
                     {
-                        let _ = self.icon_tx.send(IconJob::ImageThumb {
+                        let dropped = icon_queue.push(IconJob::ImageThumb {
                             key: thumb_key,
                             path: entry.path.clone(),
                             size: THUMB_SIZE,
-                            generation,
+                            generation: active_thumb_gen,
                         });
+                        for key in dropped {
+                            requested_icons.remove(&key);
+                        }
                     } else if FileKind::is_previewable_pdf(&entry.extension)
                         && entry.size_bytes <= MAX_PDF_THUMB_BYTES
-                        && self.requested_icons.insert(thumb_key.clone())
+                        && requested_icons.insert(thumb_key.clone())
                     {
-                        let _ = self.icon_tx.send(IconJob::PdfThumb {
+                        let dropped = icon_queue.push(IconJob::PdfThumb {
                             key: thumb_key,
                             path: entry.path.clone(),
                             size: THUMB_SIZE,
-                            generation,
+                            generation: active_thumb_gen,
                         });
+                        for key in dropped {
+                            requested_icons.remove(&key);
+                        }
                     }
                 }
                 return;
@@ -1575,17 +1711,17 @@ mod windows_finder {
                 return;
             }
             let key = entry.icon_cache_key();
-            if self.os_icons.contains_and_touch(&key) || !self.requested_icons.insert(key.clone()) {
+            if os_icons.contains_and_touch(&key) || !requested_icons.insert(key.clone()) {
                 return;
             }
             if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
-                let _ = self.icon_tx.send(IconJob::Path {
+                icon_queue.push(IconJob::Path {
                     key,
                     path: entry.path.clone(),
                     size: icon_size,
                 });
             } else {
-                let _ = self.icon_tx.send(IconJob::Extension {
+                icon_queue.push(IconJob::Extension {
                     key,
                     ext: entry.extension.clone(),
                     size: icon_size,
@@ -1641,36 +1777,45 @@ mod windows_finder {
             self.last_icon_viewport = Some(viewport_sig);
 
             let t0 = perf::is_enabled().then(Instant::now);
+            let active_gen = self.active_thumb_gen.load(Ordering::Relaxed);
+            let model = &self.controller.model;
+            let tab = model.active_tab();
             match view_mode {
                 finder_core::ViewMode::List | finder_core::ViewMode::Icons => {
-                    // Collect lightweight references by visible index so LRU mutation stays borrow-clean.
-                    let entries: Vec<FileEntry> = {
-                        let tab = self.controller.model.active_tab();
-                        (start..end)
-                            .filter_map(|vis_idx| tab.visible_entry(vis_idx).cloned())
-                            .collect()
-                    };
-                    for entry in &entries {
-                        self.enqueue_icon_for_entry(entry, icon_size);
+                    // Push in reverse order onto the LIFO thumb stack so top-of-viewport items pop FIRST!
+                    for vis_idx in (start..end).rev() {
+                        if let Some(entry) = tab.visible_entry(vis_idx) {
+                            let is_net = model.is_network_path(&entry.path);
+                            Self::enqueue_icon_for_entry(
+                                entry,
+                                icon_size,
+                                is_net,
+                                active_gen,
+                                &mut self.os_icons,
+                                &mut self.requested_icons,
+                                &self.icon_queue,
+                            );
+                        }
                     }
                 }
                 finder_core::ViewMode::Columns => {
-                    let entries: Vec<FileEntry> = {
-                        let tab = self.controller.model.active_tab();
-                        let mut out = Vec::new();
-                        for col_layout in &self.controller.layout.miller_columns {
-                            if let Some(col) = tab.miller_columns.get(col_layout.col_idx) {
-                                for row in &col_layout.rows {
-                                    if let Some(e) = col.entries.get(row.visible_idx) {
-                                        out.push(e.clone());
-                                    }
+                    for col_layout in &self.controller.layout.miller_columns {
+                        if let Some(col) = tab.miller_columns.get(col_layout.col_idx) {
+                            for row in col_layout.rows.iter().rev() {
+                                if let Some(entry) = col.entries.get(row.visible_idx) {
+                                    let is_net = model.is_network_path(&entry.path);
+                                    Self::enqueue_icon_for_entry(
+                                        entry,
+                                        icon_size,
+                                        is_net,
+                                        active_gen,
+                                        &mut self.os_icons,
+                                        &mut self.requested_icons,
+                                        &self.icon_queue,
+                                    );
                                 }
                             }
                         }
-                        out
-                    };
-                    for entry in &entries {
-                        self.enqueue_icon_for_entry(entry, icon_size);
                     }
                 }
             }
@@ -1807,7 +1952,7 @@ mod windows_finder {
                     FinderEffect::LoadQuickLook(entry) => {
                         let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
                         let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
-                        let _ = self.icon_tx.send(IconJob::QuickLook {
+                        self.icon_queue.push(IconJob::QuickLook {
                             entry,
                             max_w,
                             max_h,
@@ -1816,7 +1961,7 @@ mod windows_finder {
                     FinderEffect::LoadQuickLookPdfPage { path, page_index } => {
                         let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
                         let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
-                        let _ = self.icon_tx.send(IconJob::QuickLookPdfPage {
+                        self.icon_queue.push(IconJob::QuickLookPdfPage {
                             path,
                             page_index,
                             max_w,
@@ -2051,6 +2196,7 @@ mod windows_finder {
                     None
                 },
                 active_tags_mask: mask,
+                sort_column: self.controller.model.active_sort().0,
             };
 
             if window.queue_context_menu(wx, wy, spec) {
@@ -2245,13 +2391,15 @@ mod windows_finder {
                 }
                 FinderMenuAction::ToggleFoldersFirst => {
                     self.controller.model.config.folders_first = !self.controller.model.config.folders_first;
-                    let sc = self.controller.model.config.sort_column;
-                    let so = self.controller.model.config.sort_order;
+                    let (sc, so) = self.controller.model.active_sort();
                     let ff = self.controller.model.config.folders_first;
                     self.controller.model.active_tab_mut().resort(sc, so, ff);
                     self.controller.recompute_layout();
                     self.controller.mark_dirty(DirtyRegion::CONTENT);
                     effects.push(FinderEffect::SaveConfig);
+                }
+                FinderMenuAction::SortBy(col) => {
+                    self.controller.select_sort_column(col, &mut effects);
                 }
                 FinderMenuAction::NewTab => {
                     let loc = self.controller.model.active_tab().location.clone();
@@ -2276,12 +2424,14 @@ mod windows_finder {
             self.render_if_dirty(window);
         }
 
-        fn drain_worker_messages(&mut self, window: &mut FinderWindowCtx<'_>) {
+        fn drain_worker_messages(&mut self, window: &mut FinderWindowCtx<'_>) -> bool {
             let mut reload_effects = Vec::new();
             let mut streamed_tab_needs_sort: Option<(u64, bool)> = None;
+            let mut has_urgent_update = false;
             while let Ok(msg) = self.worker_rx.try_recv() {
                 match msg {
                     WorkerMsg::DrivesLoaded(drives) => {
+                        has_urgent_update = true;
                         self.controller
                             .model
                             .rebuild_sidebar(&self.known_folders, drives);
@@ -2314,6 +2464,7 @@ mod windows_finder {
                             if is_first {
                                 tab.entries.clear();
                                 tab.load_error = None;
+                                has_urgent_update = true;
                             }
                             tab.entries.extend(domain_entries);
                             let was_first = streamed_tab_needs_sort.is_some_and(|(id, f)| id == tab_id && f);
@@ -2328,6 +2479,7 @@ mod windows_finder {
                         free_bytes,
                         error,
                     } => {
+                        has_urgent_update = true;
                         if let Some(dir) = location.as_dir_path() {
                             if let Some(ref err_msg) = error {
                                 self.controller
@@ -2344,8 +2496,7 @@ mod windows_finder {
                         if generation != 0 && generation != latest_gen {
                             continue;
                         }
-                        let sc = self.controller.model.config.sort_column;
-                        let so = self.controller.model.config.sort_order;
+                        let (sc, so) = self.controller.model.sort_for_tab(tab_id);
                         let ff = self.controller.model.config.folders_first;
                         let mut renamed_vis_idx = None;
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -2363,7 +2514,9 @@ mod windows_finder {
                                     tab.visible_indices.clear();
                                     tab.selection.clear();
                                     streamed_tab_needs_sort = None;
-                                } else if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id) {
+                                } else if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id)
+                                    || tab.visible_indices.len() != tab.entries.len()
+                                {
                                     tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
                                     streamed_tab_needs_sort = None;
                                 }
@@ -2418,6 +2571,7 @@ mod windows_finder {
                         free_bytes,
                         error,
                     } => {
+                        has_urgent_update = true;
                         // Always record live drive status even if the user navigated elsewhere while connecting!
                         if let Some(dir) = location.as_dir_path() {
                             if let Some(ref err_msg) = error {
@@ -2438,8 +2592,7 @@ mod windows_finder {
                             continue;
                         }
 
-                        let sc = self.controller.model.config.sort_column;
-                        let so = self.controller.model.config.sort_order;
+                        let (sc, so) = self.controller.model.sort_for_tab(tab_id);
                         let ff = self.controller.model.config.folders_first;
                         let domain_entries: Vec<FileEntry> = if let Some(drvs) = drives {
                             drvs.iter().map(FileEntry::from_drive).collect()
@@ -2511,8 +2664,11 @@ mod windows_finder {
                         dir,
                         entries,
                     } => {
-                        let sc = self.controller.model.config.sort_column;
-                        let so = self.controller.model.config.sort_order;
+                        let (sc, so) = self
+                            .controller
+                            .model
+                            .config
+                            .sort_for_location(&FinderLocation::Directory(dir.clone()));
                         let ff = self.controller.model.config.folders_first;
                         let mut domain_entries: Vec<FileEntry> = entries
                             .into_iter()
@@ -2579,6 +2735,7 @@ mod windows_finder {
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
                     }
                     WorkerMsg::QuickLookReady { path, content } => {
+                        has_urgent_update = true;
                         if matches!(content, QuickLookContent::Text { .. })
                             && !self.renderer.text.has_mono()
                         {
@@ -2615,23 +2772,38 @@ mod windows_finder {
                 }
             }
             if let Some((tab_id, is_first)) = streamed_tab_needs_sort {
-                let sc = self.controller.model.config.sort_column;
-                let so = self.controller.model.config.sort_order;
+                // Sort and paint immediately on the first chunk for instant time-to-first-frame;
+                // defer full re-sorts of subsequent chunks until `LocationComplete` (or every 2048
+                // items) so huge directories never pay O(N^2) sorts on the UI thread.
+                let (sc, so) = self.controller.model.sort_for_tab(tab_id);
                 let ff = self.controller.model.config.folders_first;
-                if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                let should_sort_now = is_first
+                    || self
+                        .controller
+                        .model
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.entries.len().saturating_sub(t.visible_indices.len()) >= 2048);
+                if should_sort_now {
+                    if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                    }
+                    self.controller.recompute_layout();
+                    self.controller
+                        .mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    self.queue_visible_icons(is_first);
+                    has_urgent_update = true;
                 }
-                self.controller.recompute_layout();
-                self.controller
-                    .mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
-                self.queue_visible_icons(is_first);
             }
             if !reload_effects.is_empty() {
+                has_urgent_update = true;
                 self.dispatch_effects(window, reload_effects);
             }
 
             let mut ipc_effects = Vec::new();
             while let Ok(ipc_msg) = self.ipc_rx.try_recv() {
+                has_urgent_update = true;
                 match ipc_msg {
                     DockMessage::OpenAt { path } => {
                         if path.exists() {
@@ -2756,6 +2928,7 @@ mod windows_finder {
             if !ipc_effects.is_empty() {
                 self.dispatch_effects(window, ipc_effects);
             }
+            has_urgent_update
         }
 
         /// Says everything again after the language changed: what is drawn reads the new texts
@@ -2786,6 +2959,13 @@ mod windows_finder {
 
         fn render_if_dirty(&mut self, window: &mut MakoAppWindow) {
             self.flush_layout_perf();
+            // Keep DWM's live HostBackdrop blur strictly clipped to the translucent sidebar
+            // (cuts GPU backdrop blur area by ~80% behind the opaque right content pane!).
+            let glass_w = self.controller.layout.sidebar_rect.right();
+            if (glass_w - self.last_glass_width).abs() > 0.5 {
+                self.last_glass_width = glass_w;
+                window.set_glass_width(glass_w);
+            }
             let dirty = self.controller.take_dirty();
             if dirty.is_empty() || self.width == 0 || self.height == 0 {
                 return;
@@ -2834,9 +3014,17 @@ mod windows_finder {
             match event {
                 FinderWindowEvent::WorkerWake => {
                     let t_wake = perf::is_enabled().then(Instant::now);
-                    self.sample_wallpaper(window);
-                    self.drain_worker_messages(window);
-                    self.render_if_dirty(window);
+                    self.coalesced_wake.clear_pending();
+                    if self.wallpaper_dirty.swap(false, Ordering::AcqRel) {
+                        self.sample_wallpaper(window);
+                    }
+                    let urgent = self.drain_worker_messages(window);
+                    // While a 120/144 Hz VSync animation (smooth scroll / pill glide) is active,
+                    // let the next VSync `AnimationTick` paint newly arrived thumbnails once per
+                    // refresh instead of interrupting mid-frame between VSyncs!
+                    if urgent || !self.animating {
+                        self.render_if_dirty(window);
+                    }
                     if let Some(start) = t_wake {
                         perf::record("wake_to_present", start.elapsed());
                     }
@@ -2906,8 +3094,12 @@ mod windows_finder {
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::WallpaperChanged => {
-                    let wake = self.wake;
-                    self.wallpaper.load_with_wake(move || wake.wake());
+                    let wake = self.coalesced_wake.clone();
+                    let wp_dirty = Arc::clone(&self.wallpaper_dirty);
+                    self.wallpaper.load_with_wake(move || {
+                        wp_dirty.store(true, Ordering::Release);
+                        wake.wake();
+                    });
                 }
                 FinderWindowEvent::MoveFinished => {
                     self.sample_wallpaper(window);
@@ -3211,6 +3403,8 @@ mod windows_finder {
         controller.set_perf_trace(perf::is_enabled());
 
         let wake = window.wake_handle();
+        let coalesced_wake = CoalescedWake::new(wake);
+        let wallpaper_dirty = Arc::new(AtomicBool::new(true));
         let (worker_tx, worker_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = mpsc::channel();
         // Register with Windows' `IShellWindows` right after window creation so cold-start
@@ -3218,7 +3412,7 @@ mod windows_finder {
         let shell_window = window.register_shell_window(Some(&start_dir), ipc_tx.clone());
         let _ipc_server = FinderIpcServer::start(ipc_tx, wake);
         let (fs_tx, fs_rx) = mpsc::channel();
-        let (icon_tx, icon_rx) = mpsc::channel();
+        let icon_queue = IconJobQueue::new();
         let search_gen = Arc::new(AtomicU64::new(0));
         let active_load_gen = Arc::new(AtomicU64::new(1));
         let active_thumb_gen = Arc::new(AtomicU64::new(1));
@@ -3231,9 +3425,9 @@ mod windows_finder {
             Arc::clone(&active_load_gen),
         );
         spawn_icon_worker_pool(
-            icon_rx,
+            icon_queue.clone(),
             worker_tx.clone(),
-            wake,
+            coalesced_wake.clone(),
             Arc::clone(&active_thumb_gen),
         );
 
@@ -3259,11 +3453,14 @@ mod windows_finder {
             renderer,
             fs,
             fs_tx,
-            icon_tx,
+            icon_queue,
             worker_rx,
             ipc_rx,
             worker_tx_clone: worker_tx,
             wake,
+            coalesced_wake: coalesced_wake.clone(),
+            wallpaper_dirty: Arc::clone(&wallpaper_dirty),
+            last_glass_width: -1.0,
             search_gen,
             active_load_gen,
             active_thumb_gen,
@@ -3276,7 +3473,7 @@ mod windows_finder {
             shell_window,
             known_folders,
             os_icons: IconLruCache::new(384),
-            requested_icons: HashSet::with_capacity(64),
+            requested_icons: HashSet::with_capacity(128),
             last_icon_viewport: None,
             pending_select_and_rename: None,
             pending_reveal_path: initial_reveal,
@@ -3290,8 +3487,12 @@ mod windows_finder {
             wallpaper: WallpaperProbe::default(),
         };
         {
-            let wake_handle = app.wake;
-            app.wallpaper.load_with_wake(move || wake_handle.wake());
+            let wake_handle = coalesced_wake;
+            let wp_dirty = wallpaper_dirty;
+            app.wallpaper.load_with_wake(move || {
+                wp_dirty.store(true, Ordering::Release);
+                wake_handle.wake();
+            });
         }
         app.sync_watcher();
         app.ensure_animation_timer(&mut window);
@@ -3378,6 +3579,26 @@ mod windows_finder {
                 unc.target,
                 Some(LaunchTarget::OpenDir(PathBuf::from(r"\\nas\media")))
             );
+        }
+
+        #[test]
+        fn a_thumbnail_that_lost_its_place_can_be_asked_for_again() {
+            let queue = IconJobQueue::new();
+            let thumb = |index: usize| IconJob::ImageThumb {
+                key: format!("thumb:{index}"),
+                path: PathBuf::new(),
+                size: 128,
+                generation: 1,
+            };
+            for index in 0..512 {
+                assert!(queue.push(thumb(index)).is_empty());
+            }
+            let dropped = queue.push(thumb(512));
+            assert_eq!(dropped.len(), 256);
+            assert_eq!(dropped[0], "thumb:0");
+            // The last one asked for is what is on the screen now, so it is made first.
+            let next = queue.pop_blocking().and_then(IconJob::into_thumb_key);
+            assert_eq!(next.as_deref(), Some("thumb:512"));
         }
     }
 }

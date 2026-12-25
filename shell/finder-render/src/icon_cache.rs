@@ -1,6 +1,6 @@
-//! Bounded LRU cache for OS-extracted file icons & thumbnails keyed by cache key / path.
+//! Bounded O(1)-amortized LRU cache for OS-extracted file icons & thumbnails keyed by cache key / path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use shell_core::IconBitmap;
 
@@ -13,6 +13,7 @@ pub struct IconLruCache {
     tick: u64,
     bitmaps: HashMap<String, IconBitmap>,
     stamps: HashMap<String, u64>,
+    order: VecDeque<(String, u64)>,
 }
 
 impl IconLruCache {
@@ -21,8 +22,9 @@ impl IconLruCache {
         Self {
             capacity: cap,
             tick: 0,
-            bitmaps: HashMap::with_capacity(cap.min(128)),
-            stamps: HashMap::with_capacity(cap.min(128)),
+            bitmaps: HashMap::with_capacity(cap.min(256)),
+            stamps: HashMap::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256) * 2),
         }
     }
 
@@ -49,15 +51,46 @@ impl IconLruCache {
 
     /// Returns `true` if `key` is cached and marks it as most-recently-used.
     pub fn contains_and_touch(&mut self, key: &str) -> bool {
-        if self.bitmaps.contains_key(key) {
+        if let Some(stamp) = self.stamps.get_mut(key) {
             self.tick = self.tick.wrapping_add(1);
-            if let Some(stamp) = self.stamps.get_mut(key) {
-                *stamp = self.tick;
+            let ts = self.tick;
+            *stamp = ts;
+            self.order.push_back((key.to_string(), ts));
+            if self.order.len() > self.capacity * 4 {
+                self.compact_order();
             }
             true
         } else {
             false
         }
+    }
+
+    fn compact_order(&mut self) {
+        let stamps = &self.stamps;
+        self.order
+            .retain(|(k, ts)| stamps.get(k).copied() == Some(*ts));
+    }
+
+    fn evict_oldest(&mut self) -> Option<String> {
+        while let Some((k, ts)) = self.order.pop_front() {
+            if self.stamps.get(&k).copied() == Some(ts) {
+                self.bitmaps.remove(&k);
+                self.stamps.remove(&k);
+                return Some(k);
+            }
+        }
+        // Fallback if queue ever desynced (should never happen).
+        if let Some(oldest_key) = self
+            .stamps
+            .iter()
+            .min_by_key(|&(_, &ts)| ts)
+            .map(|(k, _)| k.clone())
+        {
+            self.bitmaps.remove(&oldest_key);
+            self.stamps.remove(&oldest_key);
+            return Some(oldest_key);
+        }
+        None
     }
 
     /// Inserts `bitmap` under `key`, returning the evicted least-recently-used key if full.
@@ -66,24 +99,22 @@ impl IconLruCache {
         let stamp = self.tick;
         if self.bitmaps.contains_key(&key) {
             self.bitmaps.insert(key.clone(), bitmap);
-            self.stamps.insert(key, stamp);
+            self.stamps.insert(key.clone(), stamp);
+            self.order.push_back((key, stamp));
+            if self.order.len() > self.capacity * 4 {
+                self.compact_order();
+            }
             return None;
         }
 
-        let mut evicted = None;
-        if self.bitmaps.len() >= self.capacity
-            && let Some(oldest_key) = self
-                .stamps
-                .iter()
-                .min_by_key(|&(_, &ts)| ts)
-                .map(|(k, _)| k.clone())
-        {
-            self.bitmaps.remove(&oldest_key);
-            self.stamps.remove(&oldest_key);
-            evicted = Some(oldest_key);
-        }
+        let evicted = if self.bitmaps.len() >= self.capacity {
+            self.evict_oldest()
+        } else {
+            None
+        };
 
         self.stamps.insert(key.clone(), stamp);
+        self.order.push_back((key.clone(), stamp));
         self.bitmaps.insert(key, bitmap);
         evicted
     }

@@ -4246,10 +4246,17 @@ pub fn pack_premul_argb(c: ColorRgb, alpha: f32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
+/// Exact bit-identical replacement for `(x + 127) / 255` across all `x in 0..=65025`.
+#[inline(always)]
+fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// Premultiplied Porter-Duff `source-over` compositing for `0xAARRGGBB` pixels.
 #[inline]
 pub fn blend_premul_over(dst: u32, src: u32) -> u32 {
-    let sa = (src >> 24) & 0xFF;
+    let sa = src >> 24;
     if sa == 0 {
         return dst;
     }
@@ -4257,7 +4264,7 @@ pub fn blend_premul_over(dst: u32, src: u32) -> u32 {
         return src;
     }
     let inv = 255 - sa;
-    let da = (dst >> 24) & 0xFF;
+    let da = dst >> 24;
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
@@ -4266,10 +4273,10 @@ pub fn blend_premul_over(dst: u32, src: u32) -> u32 {
     let sg = (src >> 8) & 0xFF;
     let sb = src & 0xFF;
 
-    let oa = (sa + ((da * inv + 127) / 255)).min(255);
-    let or = (sr + ((dr * inv + 127) / 255)).min(255);
-    let og = (sg + ((dg * inv + 127) / 255)).min(255);
-    let ob = (sb + ((db * inv + 127) / 255)).min(255);
+    let oa = (sa + div255_round(da * inv)).min(255);
+    let or = (sr + div255_round(dr * inv)).min(255);
+    let og = (sg + div255_round(dg * inv)).min(255);
+    let ob = (sb + div255_round(db * inv)).min(255);
     (oa << 24) | (or << 16) | (og << 8) | ob
 }
 

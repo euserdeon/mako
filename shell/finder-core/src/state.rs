@@ -1077,6 +1077,20 @@ impl FinderModel {
         &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
     }
 
+    /// Effective `(SortColumn, SortOrder)` for the active tab's current location.
+    pub fn active_sort(&self) -> (SortColumn, SortOrder) {
+        self.config.sort_for_location(&self.active_tab().location)
+    }
+
+    /// Effective `(SortColumn, SortOrder)` for the tab matching `tab_id` (or global default).
+    pub fn sort_for_tab(&self, tab_id: u64) -> (SortColumn, SortOrder) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.config.sort_for_location(&tab.location)
+        } else {
+            (self.config.sort_column, self.config.sort_order)
+        }
+    }
+
     pub fn active_tab_mut(&mut self) -> &mut FinderTab {
         let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
         &mut self.tabs[idx]

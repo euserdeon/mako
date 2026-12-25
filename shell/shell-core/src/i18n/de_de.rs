@@ -1117,6 +1117,8 @@ pub const FINDER: FinderStrings = FinderStrings {
     size: "Größe",
     kind: "Art",
     date_modified: "Änderungsdatum",
+    date_added: "Hinzugefügt am",
+    sort_by: "Sortieren nach",
     modified: "Geändert",
     created: "Erstellt",
     modified_on: "Geändert: {0}",

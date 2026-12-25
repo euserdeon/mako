@@ -219,14 +219,19 @@ pub fn draw_sidebar_material(
 ) {
     if let Some(luma) = backdrop {
         let panel = adaptive_veil(tokens.panel, tokens.dark, luma);
-        canvas.clear_rect(column);
-        let (top, bottom) = (canvas.clip.y0.max(0), canvas.clip.y1);
-        let height = column.height.max(1.0);
-        for y in top..bottom {
-            let t = (y as f32 + 0.5 - column.y) / height;
-            let sheen = (1.0 - t).powi(2) * tokens.panel_sheen;
-            let veil = blend_straight(panel, 0xFF_FFFFFF, sheen);
-            canvas.fill_rect(RectF::new(column.x, y as f32, column.width, 1.0), veil);
+        let bounds = crate::canvas::ClipRect::from_rect_f(column).intersect(canvas.clip);
+        if !bounds.is_empty() {
+            let height = column.height.max(1.0);
+            let x0 = bounds.x0 as usize;
+            let x1 = bounds.x1 as usize;
+            for y in bounds.y0..bounds.y1 {
+                let t = (y as f32 + 0.5 - column.y) / height;
+                let sheen = (1.0 - t).powi(2) * tokens.panel_sheen;
+                let veil = blend_straight(panel, 0xFF_FFFFFF, sheen);
+                let premul = crate::color::straight_to_premul(veil);
+                let row = (y as usize) * canvas.width;
+                canvas.pixels[row + x0..row + x1].fill(premul);
+            }
         }
     } else {
         canvas.fill_rect(column, tokens.sidebar);

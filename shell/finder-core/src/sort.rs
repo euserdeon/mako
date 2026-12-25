@@ -89,6 +89,19 @@ pub fn sort_entries(
             }
             SortColumn::Kind => compare_natural(&a.kind_label, &b.kind_label),
             SortColumn::Modified => a.modified_unix_secs.cmp(&b.modified_unix_secs),
+            SortColumn::DateAdded => {
+                let ta = if a.created_unix_secs > 0 {
+                    a.created_unix_secs
+                } else {
+                    a.modified_unix_secs
+                };
+                let tb = if b.created_unix_secs > 0 {
+                    b.created_unix_secs
+                } else {
+                    b.modified_unix_secs
+                };
+                ta.cmp(&tb)
+            }
         };
 
         let ordered = match order {

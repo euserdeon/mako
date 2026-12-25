@@ -852,6 +852,8 @@ catalog! {
         size,
         kind,
         date_modified,
+        date_added,
+        sort_by,
         modified,
         created,
         modified_on,

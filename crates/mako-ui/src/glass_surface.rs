@@ -79,7 +79,11 @@ pub fn glass_panel(
         let mut scratch = cell.borrow_mut();
         let mut planes = std::mem::take(&mut scratch.planes);
         let (sw, sh) = fill_planes(&mut planes, canvas.pixels, canvas.width, window);
-        blur_planes_in_place(&mut planes, sw, sh, blur as usize, &mut scratch);
+        // Over one flat colour the blur gives that colour back.
+        let flat = planes.split_first().is_none_or(|(first, rest)| rest.iter().all(|plane| plane == first));
+        if !flat {
+            blur_planes_in_place(&mut planes, sw, sh, blur as usize, &mut scratch);
+        }
         let frost = Frost {
             window,
             blur,
@@ -872,5 +876,13 @@ mod tests {
                 assert!(same, "{w}x{h}, radius {r}, horizontal {horizontal}");
             }
         }
+    }
+
+    #[test]
+    fn one_flat_colour_blurs_to_itself() {
+        let colour = [255.0_f32, 31.0, 127.0, 243.0];
+        let mut planes = vec![colour; 40 * 30];
+        super::blur_planes_in_place(&mut planes, 40, 30, 6, &mut super::GlassScratch::default());
+        assert!(planes.iter().flatten().zip(colour.iter().cycle()).all(|(a, b)| (a - b).abs() < 0.01));
     }
 }

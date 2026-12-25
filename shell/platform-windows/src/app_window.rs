@@ -1003,7 +1003,7 @@ impl MakoAppWindow {
     }
 
     /// Only the left `width` pixels of the window, its sidebar, let what is behind it through.
-    pub(crate) fn set_glass_width(&mut self, width: f32) {
+    pub fn set_glass_width(&mut self, width: f32) {
         if let Some(backdrop) = &mut self.host_backdrop {
             // At worst glass goes on being blurred under what is opaque.
             let _ = backdrop.set_glass_width(width);

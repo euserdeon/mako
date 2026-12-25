@@ -470,6 +470,8 @@ pub struct FinderController {
     dirty: DirtyRegion,
     perf_trace: bool,
     layout_samples_us: Vec<u64>,
+    typeahead_buf: String,
+    typeahead_last: Option<Instant>,
 }
 
 impl FinderController {
@@ -506,6 +508,8 @@ impl FinderController {
             dirty: DirtyRegion::FULL,
             perf_trace: false,
             layout_samples_us: Vec::new(),
+            typeahead_buf: String::new(),
+            typeahead_last: None,
         };
         ctrl.set_reduced_motion(initial_reduced);
         ctrl.recompute_layout();
@@ -734,20 +738,21 @@ impl FinderController {
     /// Advances smooth scroll springs, Liquid Glass traffic light springs, sidebar pills, and spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
         let mut moving = false;
-        let mut layout_dirty = false;
+        let mut sidebar_scrolled = false;
+        let mut content_scrolled = false;
         if self.sidebar_scroll.step(dt) {
             moving = true;
-            layout_dirty = true;
+            sidebar_scrolled = true;
             self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
         }
         if self.content_scroll.step(dt) {
             moving = true;
-            layout_dirty = true;
+            content_scrolled = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
         }
         if self.miller_scroll_x.step(dt) {
             moving = true;
-            layout_dirty = true;
+            content_scrolled = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
         }
         let mut column_moved = false;
@@ -756,16 +761,22 @@ impl FinderController {
         }
         if column_moved {
             moving = true;
-            layout_dirty = true;
+            content_scrolled = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
         }
         if self.chrome_anim.step(dt) {
             moving = true;
             self.dirty = self.dirty.union(DirtyRegion::TRAFFIC_LIGHTS);
         }
-        if layout_dirty {
+        if sidebar_scrolled {
             self.recompute_layout();
             self.snap_sidebar_physics();
+        } else if content_scrolled {
+            self.layout.place_content(
+                &self.model,
+                self.content_scroll.offset(),
+                self.miller_scroll_x.offset(),
+            );
         }
         let rows = FinderSidebarRows {
             layout: &self.layout,
@@ -1677,21 +1688,7 @@ impl FinderController {
                 self.mark_dirty(DirtyRegion::FULL);
             }
             FinderHitTarget::ListColumnHeader(col) => {
-                if self.model.config.sort_column == col {
-                    self.model.config.sort_order = self.model.config.sort_order.toggled();
-                } else {
-                    self.model.config.sort_column = col;
-                    self.model.config.sort_order = finder_core::SortOrder::Asc;
-                }
-                let sort_col = self.model.config.sort_column;
-                let sort_order = self.model.config.sort_order;
-                let folders_first = self.model.config.folders_first;
-                self.model
-                    .active_tab_mut()
-                    .resort(sort_col, sort_order, folders_first);
-                self.recompute_layout();
-                self.mark_dirty(DirtyRegion::CONTENT);
-                effects.push(FinderEffect::SaveConfig);
+                self.select_sort_column(col, effects);
             }
             FinderHitTarget::StatusActionButton => {
                 self.activate_status_action(effects);
@@ -2506,11 +2503,18 @@ impl FinderController {
         // 5. Unmodified keys
         match key {
             KeyCode::Space => {
-                if let Some(entry) = self
-                    .model
-                    .active_tab()
-                    .active_entry_for_view(self.model.config.view_mode)
-                    .cloned()
+                // Authentic macOS Finder behavior: if the user is mid-typeahead ("my file"),
+                // Space is consumed by `CharInput(' ')` instead of opening Quick Look.
+                let in_typeahead = !self.typeahead_buf.is_empty()
+                    && self
+                        .typeahead_last
+                        .is_some_and(|t| t.elapsed().as_millis() <= 850);
+                if !in_typeahead
+                    && let Some(entry) = self
+                        .model
+                        .active_tab()
+                        .active_entry_for_view(self.model.config.view_mode)
+                        .cloned()
                 {
                     self.open_quick_look_for(entry, effects);
                 }
@@ -2550,9 +2554,26 @@ impl FinderController {
                     self.activate_entry(&entry, effects);
                 }
             }
-            KeyCode::Up => self.move_selection_linear(-1, mods.shift),
-            KeyCode::Down => self.move_selection_linear(1, mods.shift),
+            KeyCode::Up => {
+                self.clear_typeahead();
+                let delta = if self.model.config.view_mode == ViewMode::Icons {
+                    -(self.layout.icon_grid_cols.max(1) as isize)
+                } else {
+                    -1
+                };
+                self.move_selection_linear(delta, mods.shift);
+            }
+            KeyCode::Down => {
+                self.clear_typeahead();
+                let delta = if self.model.config.view_mode == ViewMode::Icons {
+                    self.layout.icon_grid_cols.max(1) as isize
+                } else {
+                    1
+                };
+                self.move_selection_linear(delta, mods.shift);
+            }
             KeyCode::Left => {
+                self.clear_typeahead();
                 if self.model.config.view_mode == ViewMode::Icons {
                     self.move_selection_linear(-1, mods.shift);
                 } else if self.model.config.view_mode == ViewMode::Columns {
@@ -2562,6 +2583,7 @@ impl FinderController {
                 }
             }
             KeyCode::Right => {
+                self.clear_typeahead();
                 if self.model.config.view_mode == ViewMode::Icons {
                     self.move_selection_linear(1, mods.shift);
                 } else if self.model.config.view_mode == ViewMode::Columns {
@@ -2611,11 +2633,161 @@ impl FinderController {
             KeyCode::PageUp => self.move_selection_linear(-12, mods.shift),
             KeyCode::PageDown => self.move_selection_linear(12, mods.shift),
             KeyCode::Escape => {
+                self.clear_typeahead();
                 self.model.active_tab_mut().selection.clear();
                 self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
             }
             _ => {}
         }
+    }
+
+    fn clear_typeahead(&mut self) {
+        self.typeahead_buf.clear();
+        self.typeahead_last = None;
+    }
+
+    /// Selects a sort column for the active folder (toggling Asc/Desc if already active,
+    /// defaulting to Desc for DateAdded/Modified/Size and Asc for Name/Kind), persists it per folder,
+    /// and re-sorts immediately.
+    pub fn select_sort_column(
+        &mut self,
+        col: finder_core::SortColumn,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        let loc = self.model.active_tab().location.clone();
+        let (cur_col, cur_order) = self.model.config.sort_for_location(&loc);
+        let next_order = if cur_col == col {
+            cur_order.toggled()
+        } else if matches!(
+            col,
+            finder_core::SortColumn::DateAdded
+                | finder_core::SortColumn::Modified
+                | finder_core::SortColumn::Size
+        ) {
+            finder_core::SortOrder::Desc
+        } else {
+            finder_core::SortOrder::Asc
+        };
+        self.model.config.set_sort_for_location(&loc, col, next_order);
+        let folders_first = self.model.config.folders_first;
+        self.model
+            .active_tab_mut()
+            .resort(col, next_order, folders_first);
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::CONTENT);
+        effects.push(FinderEffect::SaveConfig);
+    }
+
+    /// macOS Finder type-ahead selection: typing characters directly in List, Icon, or Columns
+    /// view jumps to and selects the first matching entry (case- and accent-insensitive), cycling
+    /// through matches when the same single letter is tapped repeatedly.
+    pub fn typeahead_at(&mut self, ch: char, now: Instant, effects: &mut Vec<FinderEffect>) -> bool {
+        const TIMEOUT_MS: u128 = 850;
+        if ch.is_control() || self.model.quick_look.is_some() {
+            return false;
+        }
+        let expired = self
+            .typeahead_last
+            .is_none_or(|t| now.saturating_duration_since(t).as_millis() > TIMEOUT_MS);
+        if expired {
+            self.typeahead_buf.clear();
+        }
+        // Space when buffer is empty is Quick Look (handled in KeyDown), not typeahead.
+        if ch == ' ' && self.typeahead_buf.is_empty() {
+            return false;
+        }
+        let folded_ch = fold_typeahead_char(ch);
+        let prev_single = if self.typeahead_buf.chars().count() == 1 {
+            self.typeahead_buf.chars().next()
+        } else {
+            None
+        };
+        self.typeahead_buf.push(folded_ch);
+        self.typeahead_last = Some(now);
+
+        let query = self.typeahead_buf.clone();
+        let repeat_same = prev_single == Some(folded_ch);
+        let single_str = folded_ch.to_string();
+
+        if self.model.config.view_mode == ViewMode::Columns {
+            let col_idx = self.model.active_tab().active_miller_col;
+            let cur_sel = self
+                .model
+                .active_tab()
+                .miller_columns
+                .get(col_idx)
+                .and_then(|c| c.selected_index);
+            let matched = {
+                let Some(col) = self.model.active_tab().miller_columns.get(col_idx) else {
+                    return false;
+                };
+                find_typeahead_match(
+                    col.entries.len(),
+                    |i| col.entries[i].name.as_str(),
+                    &query,
+                    repeat_same.then_some(single_str.as_str()),
+                    cur_sel,
+                )
+            };
+            if let Some((idx, reset_to_single)) = matched {
+                if reset_to_single {
+                    self.typeahead_buf.clear();
+                    self.typeahead_buf.push(folded_ch);
+                }
+                let tab_id = self.model.active_tab().id;
+                let dir_to_load = self
+                    .model
+                    .active_tab_mut()
+                    .select_miller_entry(col_idx, idx);
+                if let Some(dir) = dir_to_load {
+                    effects.push(FinderEffect::LoadMillerColumn {
+                        tab_id,
+                        col_idx: col_idx + 1,
+                        dir,
+                    });
+                }
+                // Keep selected row visible in the active Miller column.
+                let row_h = self.layout.miller_row_height;
+                let col_h = self.layout.content_viewport.height;
+                self.recompute_layout();
+                if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
+                    let top = (idx as f32) * row_h;
+                    col.scroll.ensure_visible(top, top + row_h + 8.0, col_h);
+                }
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                return true;
+            }
+            return false;
+        }
+
+        let total = self.model.active_tab().visible_len();
+        if total == 0 {
+            return false;
+        }
+        let cur_sel = self.model.active_tab().selection.primary_index();
+        let matched = {
+            let tab = self.model.active_tab();
+            find_typeahead_match(
+                total,
+                |vis_i| tab.visible_entry(vis_i).map_or("", |e| e.name.as_str()),
+                &query,
+                repeat_same.then_some(single_str.as_str()),
+                cur_sel,
+            )
+        };
+        if let Some((vis_idx, reset_to_single)) = matched {
+            if reset_to_single {
+                self.typeahead_buf.clear();
+                self.typeahead_buf.push(folded_ch);
+            }
+            self.model.active_tab_mut().selection.select_only(vis_idx);
+            self.ensure_entry_visible(vis_idx);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            return true;
+        }
+        false
     }
 
     fn handle_char_input(&mut self, ch: char, effects: &mut Vec<FinderEffect>) {
@@ -2652,7 +2824,9 @@ impl FinderController {
             self.content_scroll.jump_to(0.0);
             self.recompute_layout();
             self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::CONTENT).union(DirtyRegion::STATUS));
+            return;
         }
+        self.typeahead_at(ch, Instant::now(), effects);
     }
 
     /// Inserts clipboard text into whichever Finder text field currently owns keyboard focus.
@@ -3474,6 +3648,66 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         }
         _ => DirtyRegion::CONTENT,
     }
+}
+
+/// Folds a character for macOS-style accent- and case-insensitive type-ahead matching.
+fn fold_typeahead_char(ch: char) -> char {
+    match ch.to_lowercase().next().unwrap_or(ch) {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        other => other,
+    }
+}
+
+fn name_starts_with_folded(name: &str, folded_prefix: &str) -> bool {
+    let mut name_chars = name.chars();
+    for p in folded_prefix.chars() {
+        let Some(nc) = name_chars.next() else {
+            return false;
+        };
+        if fold_typeahead_char(nc) != p {
+            return false;
+        }
+    }
+    true
+}
+
+/// Finds the matching item index for type-ahead prefix `query`.
+///
+/// If `repeat_single` is `Some(single)` (the user tapped the same letter twice in a row), first
+/// checks if any entry actually starts with the doubled prefix (e.g. `"aa"`); if none does,
+/// cycles to the next entry starting with `single` after `cur_sel` (wrapping around), returning
+/// `(matched_index, reset_buffer_to_single)`.
+fn find_typeahead_match<'a>(
+    len: usize,
+    name_at: impl Fn(usize) -> &'a str,
+    query: &str,
+    repeat_single: Option<&str>,
+    cur_sel: Option<usize>,
+) -> Option<(usize, bool)> {
+    if len == 0 || query.is_empty() {
+        return None;
+    }
+    for i in 0..len {
+        if name_starts_with_folded(name_at(i), query) {
+            return Some((i, false));
+        }
+    }
+    if let Some(single) = repeat_single {
+        let start = cur_sel.map_or(0, |c| (c + 1) % len);
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if name_starts_with_folded(name_at(idx), single) {
+                return Some((idx, true));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -4868,5 +5102,140 @@ mod tests {
             mods: Modifiers::default(),
         });
         assert!(ctrl.model.rename.is_none(), "click outside must commit rename");
+    }
+
+    #[test]
+    fn typeahead_selects_prefix_cycles_single_char_folds_accents_and_resets_after_timeout() {
+        use std::time::Duration;
+
+        let mut model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Downloads")),
+            0,
+        );
+        let mk = |name: &str, created: i64| {
+            FileEntry::from_raw(
+                FsEntryRaw {
+                    name: name.to_string(),
+                    path: PathBuf::from(format!(r"C:\Users\Someone\Downloads\{name}")),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 100,
+                    modified_unix_secs: 1_700_000_000,
+                    created_unix_secs: created,
+                    extension: "txt".to_string(),
+                },
+                Vec::new(),
+            )
+        };
+        let entries = vec![
+            mk("alpha.txt", 10),
+            mk("Música.mp3", 20),
+            mk("photo_01.jpg", 30),
+            mk("photo_02.jpg", 40),
+            mk("plan.pdf", 50),
+        ];
+        model.active_tab_mut().set_entries(
+            entries,
+            SortColumn::Name,
+            SortOrder::Asc,
+            true,
+            None,
+        );
+        let mut ctrl = FinderController::new(model, 1140.0, 700.0, 1.0);
+        let t0 = Instant::now();
+        let mut effects = Vec::new();
+
+        // 1. Typing 'p' jumps to photo_01.jpg
+        assert!(ctrl.typeahead_at('p', t0, &mut effects));
+        assert_eq!(
+            ctrl.model.active_tab().active_entry_for_view(ViewMode::List).unwrap().name,
+            "photo_01.jpg"
+        );
+
+        // 2. Typing 'p' again within timeout cycles to photo_02.jpg, then plan.pdf
+        assert!(ctrl.typeahead_at('p', t0 + Duration::from_millis(200), &mut effects));
+        assert_eq!(
+            ctrl.model.active_tab().active_entry_for_view(ViewMode::List).unwrap().name,
+            "photo_02.jpg"
+        );
+        assert!(ctrl.typeahead_at('p', t0 + Duration::from_millis(400), &mut effects));
+        assert_eq!(
+            ctrl.model.active_tab().active_entry_for_view(ViewMode::List).unwrap().name,
+            "plan.pdf"
+        );
+
+        // 3. After timeout (>850 ms), typing "mu" matches accented "Música.mp3"
+        let t1 = t0 + Duration::from_millis(1500);
+        assert!(ctrl.typeahead_at('m', t1, &mut effects));
+        assert!(ctrl.typeahead_at('u', t1 + Duration::from_millis(100), &mut effects));
+        assert_eq!(
+            ctrl.model.active_tab().active_entry_for_view(ViewMode::List).unwrap().name,
+            "Música.mp3"
+        );
+
+        // 4. Downloads defaults to DateAdded Desc (newest first) and per-folder sort persists
+        let (sc, so) = ctrl.model.active_sort();
+        assert_eq!((sc, so), (SortColumn::DateAdded, SortOrder::Desc));
+        ctrl.select_sort_column(SortColumn::DateAdded, &mut effects);
+        assert_eq!(ctrl.model.active_sort(), (SortColumn::DateAdded, SortOrder::Asc));
+        assert_eq!(
+            ctrl.model.active_tab().visible_entry(0).unwrap().name,
+            "alpha.txt"
+        );
+    }
+
+    #[test]
+    fn icon_view_up_down_arrows_move_by_grid_row() {
+        let mut model = FinderModel::new(
+            FinderConfig {
+                view_mode: ViewMode::Icons,
+                ..Default::default()
+            },
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone")),
+            0,
+        );
+        let entries: Vec<FileEntry> = (0..20)
+            .map(|i| {
+                FileEntry::from_raw(
+                    FsEntryRaw {
+                        name: format!("file_{i:02}.png"),
+                        path: PathBuf::from(format!(r"C:\Users\Someone\file_{i:02}.png")),
+                        is_dir: false,
+                        is_hidden: false,
+                        is_system: false,
+                        is_symlink: false,
+                        size_bytes: 10,
+                        modified_unix_secs: 100,
+                        created_unix_secs: 100,
+                        extension: "png".to_string(),
+                    },
+                    Vec::new(),
+                )
+            })
+            .collect();
+        model
+            .active_tab_mut()
+            .set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+        let mut ctrl = FinderController::new(model, 1140.0, 700.0, 1.0);
+        let cols = ctrl.layout.icon_grid_cols;
+        assert!(cols >= 2);
+        ctrl.model.active_tab_mut().selection.select_only(1);
+
+        ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Down,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.active_tab().selection.primary_index(), Some(1 + cols));
+
+        ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Up,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.active_tab().selection.primary_index(), Some(1));
     }
 }

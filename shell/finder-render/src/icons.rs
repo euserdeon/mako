@@ -379,54 +379,65 @@ fn card_border_tint(col: ColorRgb, d: f32, border_col: ColorRgb, strength: f32) 
     col.lerp(border_col, edge * strength)
 }
 
-/// Bilinear-samples premultiplied BGRA pixels from `src` at normalized `(u, v)` in `0.0..=1.0`.
-fn sample_premul_bilinear(src: &IconBitmap, u: f32, v: f32) -> (ColorRgb, f32) {
-    let sw = src.width.max(1) as f32;
-    let sh = src.height.max(1) as f32;
-    let fx = (u.clamp(0.0, 1.0) * sw - 0.5).clamp(0.0, (sw - 1.0).max(0.0));
-    let fy = (v.clamp(0.0, 1.0) * sh - 0.5).clamp(0.0, (sh - 1.0).max(0.0));
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(src.width.saturating_sub(1) as usize);
-    let y1 = (y0 + 1).min(src.height.saturating_sub(1) as usize);
+/// Bilinear-samples premultiplied BGRA pixels from `src` at normalized `(u, v)` in `0.0..=1.0`,
+/// composited over opaque white paper (`(1 - a) * WHITE + premul_rgb`) without redundant
+/// un-premultiply/re-premultiply divisions.
+#[inline]
+fn sample_premul_over_white_bilinear(src: &IconBitmap, u: f32, v: f32) -> ColorRgb {
+    const INV_255: f32 = 1.0 / 255.0;
+    let sw_u = src.width.max(1) as usize;
+    let sh_u = src.height.max(1) as usize;
+    let max_x = sw_u - 1;
+    let max_y = sh_u - 1;
+    let fx = (u.clamp(0.0, 1.0) * sw_u as f32 - 0.5).clamp(0.0, max_x as f32);
+    let fy = (v.clamp(0.0, 1.0) * sh_u as f32 - 0.5).clamp(0.0, max_y as f32);
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
     let tx = fx - x0 as f32;
     let ty = fy - y0 as f32;
-    let w = src.width as usize;
+    let itx = 1.0 - tx;
+    let ity = 1.0 - ty;
+    let w00 = itx * ity;
+    let w10 = tx * ity;
+    let w01 = itx * ty;
+    let w11 = tx * ty;
 
-    let unpack = |idx: usize| -> [f32; 4] {
-        let p = src.bgra_premul.get(idx).copied().unwrap_or(0);
-        [
-            ((p >> 16) & 0xFF) as f32 / 255.0,
-            ((p >> 8) & 0xFF) as f32 / 255.0,
-            (p & 0xFF) as f32 / 255.0,
-            ((p >> 24) & 0xFF) as f32 / 255.0,
-        ]
-    };
+    let buf = &src.bgra_premul;
+    let row0 = y0 * sw_u;
+    let row1 = y1 * sw_u;
+    let p00 = buf[row0 + x0];
+    let p10 = buf[row0 + x1];
+    let p01 = buf[row1 + x0];
+    let p11 = buf[row1 + x1];
 
-    let c00 = unpack(y0 * w + x0);
-    let c10 = unpack(y0 * w + x1);
-    let c01 = unpack(y1 * w + x0);
-    let c11 = unpack(y1 * w + x1);
-
-    let mut out = [0.0_f32; 4];
-    for i in 0..4 {
-        let top = c00[i] + (c10[i] - c00[i]) * tx;
-        let bot = c01[i] + (c11[i] - c01[i]) * tx;
-        out[i] = top + (bot - top) * ty;
-    }
-    let a = out[3].clamp(0.0, 1.0);
-    if a <= 1e-4 {
-        (ColorRgb::WHITE, 0.0)
-    } else {
-        (
-            ColorRgb::new(
-                (out[0] / a).clamp(0.0, 1.0),
-                (out[1] / a).clamp(0.0, 1.0),
-                (out[2] / a).clamp(0.0, 1.0),
-            ),
-            a,
-        )
-    }
+    let r = (((p00 >> 16) & 0xFF) as f32 * w00
+        + ((p10 >> 16) & 0xFF) as f32 * w10
+        + ((p01 >> 16) & 0xFF) as f32 * w01
+        + ((p11 >> 16) & 0xFF) as f32 * w11)
+        * INV_255;
+    let g = (((p00 >> 8) & 0xFF) as f32 * w00
+        + ((p10 >> 8) & 0xFF) as f32 * w10
+        + ((p01 >> 8) & 0xFF) as f32 * w01
+        + ((p11 >> 8) & 0xFF) as f32 * w11)
+        * INV_255;
+    let b = ((p00 & 0xFF) as f32 * w00
+        + (p10 & 0xFF) as f32 * w10
+        + (p01 & 0xFF) as f32 * w01
+        + (p11 & 0xFF) as f32 * w11)
+        * INV_255;
+    let a = ((p00 >> 24) as f32 * w00
+        + (p10 >> 24) as f32 * w10
+        + (p01 >> 24) as f32 * w01
+        + (p11 >> 24) as f32 * w11)
+        * INV_255;
+    let inv_a = (1.0 - a).clamp(0.0, 1.0);
+    ColorRgb::new(
+        (inv_a + r).clamp(0.0, 1.0),
+        (inv_a + g).clamp(0.0, 1.0),
+        (inv_a + b).clamp(0.0, 1.0),
+    )
 }
 
 /// Frames a real decoded image thumbnail inside a macOS Tahoe white rounded photo mat with
@@ -470,38 +481,90 @@ pub fn frame_image_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
     let mat_bot = ColorRgb::new(0.955, 0.958, 0.970);
     let border_col = ColorRgb::new(0.82, 0.83, 0.86);
 
-    for y in 0..s {
+    let inv_outer_h2 = 1.0 / (2.0 * outer_hh).max(1.0);
+    let inv_inner_w2 = 1.0 / (2.0 * inner_hw);
+    let inv_inner_h2 = 1.0 / (2.0 * inner_hh);
+
+    // Bounding box outside which both card and drop shadow have zero alpha.
+    let y_min = ((cy - outer_hh - sh_spread - 1.0).floor().max(0.0) as usize).min(s);
+    let y_max = ((cy + outer_hh + sh_dy + sh_spread + 1.0).ceil().max(0.0) as usize).min(s);
+    let x_min = ((cx - outer_hw - sh_spread - 1.0).floor().max(0.0) as usize).min(s);
+    let x_max = ((cx + outer_hw + sh_spread + 1.0).ceil().max(0.0) as usize).min(s);
+
+    // Strictly interior photo box where `cov == 1.0`, `inner_cov == 1.0`, and `d_outer < -1.3`.
+    let fast_half_x = (inner_hw - r_inner - 1.0).max(0.0);
+    let fast_half_y = (inner_hh - r_inner - 1.0).max(0.0);
+    let fast_x0 = ((cx - fast_half_x).ceil().max(x_min as f32) as usize).min(x_max);
+    let fast_x1 = ((cx + fast_half_x).floor().max(fast_x0 as f32) as usize).min(x_max);
+
+    for y in y_min..y_max {
         let fy = y as f32 + 0.5;
         let ly = fy - cy;
-        let vt = ((ly + outer_hh) / (2.0 * outer_hh).max(1.0)).clamp(0.0, 1.0);
+        let vt = ((ly + outer_hh) * inv_outer_h2).clamp(0.0, 1.0);
         let mat = mat_top.lerp(mat_bot, vt);
-        for x in 0..s {
-            let fx = x as f32 + 0.5;
-            let lx = fx - cx;
-            let d_outer = sdf_box(lx, ly, outer_hw, outer_hh, r_outer);
-            let d_sh = sdf_box(lx, ly - sh_dy, outer_hw, outer_hh, r_outer);
-            let mut out = 0u32;
-            let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
-            if sh_a > 1e-3 {
-                out = pack_premul_argb(ColorRgb::BLACK, sh_a);
-            }
+        let row_off = y * s;
+        let in_fast_y = ly.abs() <= fast_half_y && fast_x0 < fast_x1;
 
-            let cov = (0.5 - d_outer).clamp(0.0, 1.0);
-            if cov > 1e-3 {
-                let mut col = card_border_tint(mat, d_outer, border_col, 0.52);
-                let d_inner = sdf_box(lx, ly, inner_hw, inner_hh, r_inner);
-                let inner_cov = (0.5 - d_inner).clamp(0.0, 1.0);
-                if inner_cov > 1e-3 {
-                    let u = (lx + inner_hw) / (2.0 * inner_hw);
-                    let v = (ly + inner_hh) / (2.0 * inner_hh);
-                    let (sample_col, sample_a) = sample_premul_bilinear(raw, u, v);
-                    // Composite transparent PNGs/WebPs over crisp white photo paper backing.
-                    let img_col = ColorRgb::WHITE.lerp(sample_col, sample_a);
-                    col = col.lerp(img_col, inner_cov);
-                }
-                out = blend_premul_over(out, pack_premul_argb(col, cov));
+        if in_fast_y {
+            let v = (ly + inner_hh) * inv_inner_h2;
+            for x in fast_x0..fast_x1 {
+                let lx = (x as f32 + 0.5) - cx;
+                let u = (lx + inner_hw) * inv_inner_w2;
+                let img_col = sample_premul_over_white_bilinear(raw, u, v);
+                px[row_off + x] = pack_premul_argb(img_col, 1.0);
             }
-            px[y * s + x] = out;
+            for x in (x_min..fast_x0).chain(fast_x1..x_max) {
+                let lx = (x as f32 + 0.5) - cx;
+                let d_outer = sdf_box(lx, ly, outer_hw, outer_hh, r_outer);
+                let mut out = 0u32;
+                if d_outer > -0.5 {
+                    let d_sh = sdf_box(lx, ly - sh_dy, outer_hw, outer_hh, r_outer);
+                    let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
+                    if sh_a > 1e-3 {
+                        out = pack_premul_argb(ColorRgb::BLACK, sh_a);
+                    }
+                }
+                let cov = (0.5 - d_outer).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let mut col = card_border_tint(mat, d_outer, border_col, 0.52);
+                    let d_inner = sdf_box(lx, ly, inner_hw, inner_hh, r_inner);
+                    let inner_cov = (0.5 - d_inner).clamp(0.0, 1.0);
+                    if inner_cov > 1e-3 {
+                        let u = (lx + inner_hw) * inv_inner_w2;
+                        let img_col = sample_premul_over_white_bilinear(raw, u, v);
+                        col = col.lerp(img_col, inner_cov);
+                    }
+                    out = blend_premul_over(out, pack_premul_argb(col, cov));
+                }
+                px[row_off + x] = out;
+            }
+        } else {
+            let v = (ly + inner_hh) * inv_inner_h2;
+            for x in x_min..x_max {
+                let lx = (x as f32 + 0.5) - cx;
+                let d_outer = sdf_box(lx, ly, outer_hw, outer_hh, r_outer);
+                let mut out = 0u32;
+                if d_outer > -0.5 {
+                    let d_sh = sdf_box(lx, ly - sh_dy, outer_hw, outer_hh, r_outer);
+                    let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
+                    if sh_a > 1e-3 {
+                        out = pack_premul_argb(ColorRgb::BLACK, sh_a);
+                    }
+                }
+                let cov = (0.5 - d_outer).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let mut col = card_border_tint(mat, d_outer, border_col, 0.52);
+                    let d_inner = sdf_box(lx, ly, inner_hw, inner_hh, r_inner);
+                    let inner_cov = (0.5 - d_inner).clamp(0.0, 1.0);
+                    if inner_cov > 1e-3 {
+                        let u = (lx + inner_hw) * inv_inner_w2;
+                        let img_col = sample_premul_over_white_bilinear(raw, u, v);
+                        col = col.lerp(img_col, inner_cov);
+                    }
+                    out = blend_premul_over(out, pack_premul_argb(col, cov));
+                }
+                px[row_off + x] = out;
+            }
         }
     }
     IconBitmap::new(size, size, px)
@@ -532,73 +595,127 @@ pub fn frame_pdf_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
     let sh_dy = sf * 0.032;
     let sh_spread = (sf * 0.095).max(2.5);
     let border_col = ColorRgb::new(0.80, 0.81, 0.85);
+    let inv_page_w = 1.0 / page_w;
+    let inv_page_h = 1.0 / page_h;
+    let diag_offset = half_w + half_h - fold;
+    let fold_x = half_w - fold;
+    let fold_y = -half_h + fold;
+    let flap_sh_spread = (fold * 0.42).max(2.0);
+    let flap_r = (fold * 0.16).max(0.8);
+    let flap_min_x = fold_x - fold * 0.08 - flap_sh_spread - 1.0;
+    let flap_max_y = fold_y + fold * 0.14 + flap_sh_spread + 1.0;
+    let inv_fold_diag = 1.0 / (fold * std::f32::consts::FRAC_1_SQRT_2).max(1.0);
 
-    for y in 0..s {
+    let y_min = ((cy - half_h - sh_spread - 1.0).floor().max(0.0) as usize).min(s);
+    let y_max = ((cy + half_h + sh_dy + sh_spread + 1.0).ceil().max(0.0) as usize).min(s);
+    let x_min = ((cx - half_w - sh_spread - 1.0).floor().max(0.0) as usize).min(s);
+    let x_max = ((cx + half_w + sh_spread + 1.0).ceil().max(0.0) as usize).min(s);
+
+    // Strictly interior region far from page border and dog-ear flap.
+    let fast_x0 = ((cx - (half_w - r - 1.5).max(0.0)).ceil().max(x_min as f32) as usize).min(x_max);
+    let fast_x1 = ((cx + (half_w - r - 1.5).max(0.0)).floor().max(fast_x0 as f32) as usize).min(x_max);
+    let fast_y_top = cy + flap_max_y;
+    let fast_y_bot = cy + (half_h - r - 1.5).max(0.0);
+
+    for y in y_min..y_max {
         let fy = y as f32 + 0.5;
         let ly = fy - cy;
-        for x in 0..s {
-            let fx = x as f32 + 0.5;
-            let lx = fx - cx;
+        let v = ((ly + half_h) * inv_page_h).clamp(0.0, 1.0);
+        let row_off = y * s;
+        let in_fast_y = fy > fast_y_top && fy < fast_y_bot && fast_x0 < fast_x1;
 
-            let diag = (lx - ly - (half_w + half_h - fold)) * std::f32::consts::FRAC_1_SQRT_2;
+        if in_fast_y {
+            for x in fast_x0..fast_x1 {
+                let lx = (x as f32 + 0.5) - cx;
+                let u = ((lx + half_w) * inv_page_w).clamp(0.0, 1.0);
+                let col = sample_premul_over_white_bilinear(raw, u, v);
+                px[row_off + x] = pack_premul_argb(col, 1.0);
+            }
+            for x in (x_min..fast_x0).chain(fast_x1..x_max) {
+                let lx = (x as f32 + 0.5) - cx;
+                let diag = (lx - ly - diag_offset) * std::f32::consts::FRAC_1_SQRT_2;
+                let d_page = sdf_box(lx, ly, half_w, half_h, r).max(diag);
+                let mut out = 0u32;
+                if d_page > -0.5 {
+                    let d_sh = sdf_box(lx, ly - sh_dy, half_w, half_h, r).max(
+                        (lx - (ly - sh_dy) - diag_offset) * std::f32::consts::FRAC_1_SQRT_2,
+                    );
+                    let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
+                    if sh_a > 1e-3 {
+                        out = pack_premul_argb(ColorRgb::BLACK, sh_a);
+                    }
+                }
+                let cov = (0.5 - d_page).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let u = ((lx + half_w) * inv_page_w).clamp(0.0, 1.0);
+                    let mut col = sample_premul_over_white_bilinear(raw, u, v);
+                    col = card_border_tint(col, d_page, border_col, 0.45);
+                    out = blend_premul_over(out, pack_premul_argb(col, cov));
+                }
+                px[row_off + x] = out;
+            }
+            continue;
+        }
+
+        for x in x_min..x_max {
+            let lx = (x as f32 + 0.5) - cx;
+            let diag = (lx - ly - diag_offset) * std::f32::consts::FRAC_1_SQRT_2;
             let d_page = sdf_box(lx, ly, half_w, half_h, r).max(diag);
-            let d_sh = sdf_box(lx, ly - sh_dy, half_w, half_h, r).max(
-                (lx - (ly - sh_dy) - (half_w + half_h - fold)) * std::f32::consts::FRAC_1_SQRT_2,
-            );
 
             let mut out = 0u32;
-            let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
-            if sh_a > 1e-3 {
-                out = pack_premul_argb(ColorRgb::BLACK, sh_a);
+            if d_page > -0.5 {
+                let d_sh = sdf_box(lx, ly - sh_dy, half_w, half_h, r).max(
+                    (lx - (ly - sh_dy) - diag_offset) * std::f32::consts::FRAC_1_SQRT_2,
+                );
+                let sh_a = soft_card_shadow_alpha(d_sh, sh_spread, 0.20);
+                if sh_a > 1e-3 {
+                    out = pack_premul_argb(ColorRgb::BLACK, sh_a);
+                }
             }
 
             let cov = (0.5 - d_page).clamp(0.0, 1.0);
             if cov > 1e-3 {
-                let u = ((lx + half_w) / page_w).clamp(0.0, 1.0);
-                let v = ((ly + half_h) / page_h).clamp(0.0, 1.0);
-                let (sample_col, sample_a) = sample_premul_bilinear(raw, u, v);
-                let mut col = ColorRgb::WHITE.lerp(sample_col, sample_a);
+                let u = ((lx + half_w) * inv_page_w).clamp(0.0, 1.0);
+                let mut col = sample_premul_over_white_bilinear(raw, u, v);
 
-                // Soft cast shadow underneath the curled top-right dog-ear flap.
-                let fold_x = half_w - fold;
-                let fold_y = -half_h + fold;
-                let d_flap_box = sdf_box(
-                    lx - (fold_x + fold * 0.5),
-                    ly - (fold_y - fold * 0.5),
-                    fold * 0.5,
-                    fold * 0.5,
-                    (fold * 0.16).max(0.8),
-                );
-                let d_flap = d_flap_box.max(diag);
-                let flap_sh = soft_card_shadow_alpha(
-                    sdf_box(
-                        lx - (fold_x + fold * 0.5 - fold * 0.08),
-                        ly - (fold_y - fold * 0.5 + fold * 0.14),
+                // Only evaluate dog-ear flap SDFs inside the top-right flap bounding zone.
+                if lx >= flap_min_x && ly <= flap_max_y {
+                    let d_flap_box = sdf_box(
+                        lx - (fold_x + fold * 0.5),
+                        ly - (fold_y - fold * 0.5),
                         fold * 0.5,
                         fold * 0.5,
-                        (fold * 0.16).max(0.8),
-                    ),
-                    (fold * 0.42).max(2.0),
-                    0.24,
-                );
-                if flap_sh > 1e-3 && d_flap > 0.0 {
-                    col = col.lerp(ColorRgb::BLACK, flap_sh);
-                }
+                        flap_r,
+                    );
+                    let d_flap = d_flap_box.max(diag);
+                    let flap_sh = soft_card_shadow_alpha(
+                        sdf_box(
+                            lx - (fold_x + fold * 0.5 - fold * 0.08),
+                            ly - (fold_y - fold * 0.5 + fold * 0.14),
+                            fold * 0.5,
+                            fold * 0.5,
+                            flap_r,
+                        ),
+                        flap_sh_spread,
+                        0.24,
+                    );
+                    if flap_sh > 1e-3 && d_flap > 0.0 {
+                        col = col.lerp(ColorRgb::BLACK, flap_sh);
+                    }
 
-                // Curled white top-right dog-ear triangle with subtle crease gradient.
-                let flap_cov = (0.5 - d_flap).clamp(0.0, 1.0);
-                if flap_cov > 1e-3 {
-                    let crease_t = ((-diag) / (fold * std::f32::consts::FRAC_1_SQRT_2).max(1.0))
-                        .clamp(0.0, 1.0);
-                    let flap_col = ColorRgb::new(0.99, 0.99, 1.0)
-                        .lerp(ColorRgb::new(0.87, 0.88, 0.91), crease_t * 0.72);
-                    col = col.lerp(flap_col, flap_cov);
+                    let flap_cov = (0.5 - d_flap).clamp(0.0, 1.0);
+                    if flap_cov > 1e-3 {
+                        let crease_t = ((-diag) * inv_fold_diag).clamp(0.0, 1.0);
+                        let flap_col = ColorRgb::new(0.99, 0.99, 1.0)
+                            .lerp(ColorRgb::new(0.87, 0.88, 0.91), crease_t * 0.72);
+                        col = col.lerp(flap_col, flap_cov);
+                    }
                 }
 
                 col = card_border_tint(col, d_page, border_col, 0.45);
                 out = blend_premul_over(out, pack_premul_argb(col, cov));
             }
-            px[y * s + x] = out;
+            px[row_off + x] = out;
         }
     }
     IconBitmap::new(size, size, px)

@@ -47,12 +47,31 @@ pub struct FinderRenderContext<'a> {
     pub glass_backdrop: bool,
 }
 
+/// The bytes of ready-made icons kept at most: what a full window shows, and some more.
+const SCALED_ICONS_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// An icon or thumbnail at the size it is drawn, so that scrolling only copies it.
+struct ScaledIcon {
+    /// Which bitmap it was made of: a new one for the same file makes it again.
+    source: (usize, u32, u32, u32, u32),
+    bitmap: IconBitmap,
+}
+
+/// Adds `text` as `FileEntry`'s cache keys have it, without a string of its own.
+fn push_lowercase(key: &mut String, text: &str) {
+    key.extend(text.chars().map(|ch| ch.to_ascii_lowercase()));
+}
+
 /// Stateful CPU renderer holding cached TrueType glyphs and procedural SDF icon atlases.
 pub struct FinderRenderer {
     pub text: TextEngine,
     pub icons: MacIconAtlas,
     pub toolbar_icons: ToolbarIconAtlas,
     pub traffic_cache: TrafficLightRasterCache,
+    /// By the key the bitmap has in `os_icons`; a file may be seen at two sizes at once.
+    scaled_icons: HashMap<String, Vec<ScaledIcon>>,
+    scaled_icons_bytes: usize,
+    key_buf: String,
 }
 
 impl Default for FinderRenderer {
@@ -68,7 +87,58 @@ impl FinderRenderer {
             icons: MacIconAtlas::new(),
             toolbar_icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
+            scaled_icons: HashMap::new(),
+            scaled_icons_bytes: 0,
+            key_buf: String::with_capacity(128),
         }
+    }
+
+    /// Draws `bmp`, which `os_icons` has under `self.key_buf`, on whole pixels.
+    fn blit_cached_bitmap(&mut self, canvas: &mut Canvas<'_>, bmp: &IconBitmap, rect: RectF) {
+        if !bmp.is_valid() || rect.width <= 0.0 || rect.height <= 0.0 || !canvas.is_visible(rect) {
+            return;
+        }
+        let (width, height) = (rect.width.round().max(1.0), rect.height.round().max(1.0));
+        let rect = RectF::new(rect.x.round(), rect.y.round(), width, height);
+        let (width, height) = (width as u32, height as u32);
+        if bmp.width == width && bmp.height == height {
+            canvas.blit_bitmap(bmp, rect, 1.0);
+            return;
+        }
+        let pixels = &bmp.bgra_premul;
+        let source = (
+            pixels.as_ptr() as usize,
+            bmp.width,
+            bmp.height,
+            pixels[pixels.len() / 2],
+            pixels[pixels.len() / 3],
+        );
+        let is_same = |icon: &ScaledIcon| {
+            icon.source == source && icon.bitmap.width == width && icon.bitmap.height == height
+        };
+        if let Some(icon) =
+            self.scaled_icons.get(&self.key_buf).and_then(|sizes| sizes.iter().find(|i| is_same(i)))
+        {
+            canvas.blit_bitmap(&icon.bitmap, rect, 1.0);
+            return;
+        }
+        let bitmap = mako_ui::canvas::downscale_bitmap_exact(bmp, width, height);
+        canvas.blit_bitmap(&bitmap, rect, 1.0);
+        let bytes_of = |bitmap: &IconBitmap| bitmap.bgra_premul.len() * 4;
+        if self.scaled_icons_bytes + bytes_of(&bitmap) > SCALED_ICONS_MAX_BYTES {
+            self.scaled_icons.clear();
+            self.scaled_icons_bytes = 0;
+        }
+        self.scaled_icons_bytes += bytes_of(&bitmap);
+        let sizes = self.scaled_icons.entry(self.key_buf.clone()).or_default();
+        sizes.retain(|icon| {
+            let is_current = icon.source == source;
+            if !is_current {
+                self.scaled_icons_bytes -= bytes_of(&icon.bitmap);
+            }
+            is_current
+        });
+        sizes.push(ScaledIcon { source, bitmap });
     }
 
     fn tokens_for(model: &finder_core::FinderModel) -> ThemeTokens {
@@ -752,18 +822,29 @@ impl FinderRenderer {
         let s = layout.scale;
         let tab = model.active_tab();
 
-        // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified`)
+        // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified` / `Date Added`)
+        let (active_sort_col, active_sort_order) = model.active_sort();
+        let date_col = if active_sort_col == SortColumn::DateAdded {
+            SortColumn::DateAdded
+        } else {
+            SortColumn::Modified
+        };
+        let date_label = if date_col == SortColumn::DateAdded {
+            finder_strings().date_added
+        } else {
+            finder_strings().date_modified
+        };
         let hdr_font = (11.5 * s).round();
         let headers = [
             (SortColumn::Name, finder_strings().name, false),
             (SortColumn::Size, finder_strings().size, true),
             (SortColumn::Kind, finder_strings().kind, false),
-            (SortColumn::Modified, finder_strings().date_modified, false),
+            (date_col, date_label, false),
         ];
         for (idx, (col, label, right_align)) in headers.iter().enumerate() {
             let col_l = &layout.list_columns[idx];
             let pad = (8.0 * s).round();
-            let is_sorted = model.config.sort_column == *col;
+            let is_sorted = active_sort_col == *col;
             let chev_pad = if is_sorted { 14.0 * s } else { 0.0 };
             let text_r = RectF::new(
                 col_l.rect.x + pad,
@@ -784,7 +865,7 @@ impl FinderRenderer {
                     .draw_text_in_rect(canvas, label, text_r, FontFace::Semibold, hdr_font, txt_col);
             }
             if is_sorted {
-                let chev = if model.config.sort_order == SortOrder::Asc {
+                let chev = if active_sort_order == SortOrder::Asc {
                     ToolbarIconKind::ChevronUp
                 } else {
                     ToolbarIconKind::ChevronDown
@@ -975,9 +1056,14 @@ impl FinderRenderer {
                 secondary_txt,
             );
 
-            // Column 3: Date Modified
+            // Column 3: Date Modified or Date Added
             let col3 = layout.list_columns[3].rect;
-            let date_str = format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local);
+            let ts = if date_col == SortColumn::DateAdded && entry.created_unix_secs > 0 {
+                entry.created_unix_secs
+            } else {
+                entry.modified_unix_secs
+            };
+            let date_str = format_macos_date(ts, model.utc_offset_secs, ctx.now_local);
             self.text.draw_text_in_rect(
                 &mut vp,
                 &date_str,
@@ -986,6 +1072,28 @@ impl FinderRenderer {
                 font_px,
                 secondary_txt,
             );
+        }
+
+        // Authentic macOS 26.7.5 Tahoe Finder: continue alternating rounded zebra pills to the
+        // bottom of the list viewport below the last file so short folders never end in a void.
+        let total_items = tab.visible_len();
+        let row_inset_x = (10.0 * s).round();
+        let pill_w = (layout.content_viewport.width - row_inset_x * 2.0 - 8.0 * s).max(80.0);
+        let pill_h = (layout.row_height - 2.0).max(16.0);
+        let mut filler_idx = total_items;
+        loop {
+            let y = layout.content_viewport.y
+                + (filler_idx as f32) * layout.row_height
+                - ctrl.content_scroll.offset()
+                + (2.0 * s).round();
+            if y >= layout.content_viewport.bottom() {
+                break;
+            }
+            if y + layout.row_height > layout.content_viewport.y && filler_idx % 2 == 1 {
+                let pill_r = RectF::new(layout.content_viewport.x + row_inset_x, y + 1.0, pill_w, pill_h);
+                vp.fill_rounded_rect(pill_r, 6.0 * s, theme.row_alt_bg);
+            }
+            filler_idx += 1;
         }
 
         // Overlay Scrollbar
@@ -2662,11 +2770,17 @@ impl FinderRenderer {
             return;
         }
         // 1. Live framed thumbnail preview for images & PDFs once ready in LRU cache.
-        if let Some(thumb_key) = entry.thumbnail_cache_key()
-            && let Some(thumb_bmp) = os_icons.get(&thumb_key)
+        if !entry.is_dir
+            && (finder_core::FileKind::is_previewable_image(&entry.extension)
+                || finder_core::FileKind::is_previewable_pdf(&entry.extension))
         {
-            canvas.blit_bitmap(thumb_bmp, rect, 1.0);
-            return;
+            self.key_buf.clear();
+            self.key_buf.push_str("thumb:");
+            push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
+            if let Some(thumb_bmp) = os_icons.get(&self.key_buf) {
+                self.blit_cached_bitmap(canvas, thumb_bmp, rect);
+                return;
+            }
         }
         // 2. Crisp macOS Tahoe procedural SDF icons for common media/doc/code/archive types;
         // defer to OS Shell icons for applications (`.exe`/`.ico`/`.lnk`) and unknown extensions.
@@ -2676,9 +2790,18 @@ impl FinderRenderer {
             canvas.blit_bitmap(mac_bmp, rect, 1.0);
             return;
         }
-        let key = entry.icon_cache_key();
-        if let Some(os_bmp) = os_icons.get(&key) {
-            canvas.blit_bitmap(os_bmp, rect, 1.0);
+        self.key_buf.clear();
+        if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
+            self.key_buf.push_str("path:");
+            push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
+        } else if !entry.extension.is_empty() {
+            self.key_buf.push_str("ext:");
+            self.key_buf.push_str(&entry.extension);
+        } else {
+            self.key_buf.push_str("ext:_none");
+        }
+        if let Some(os_bmp) = os_icons.get(&self.key_buf) {
+            self.blit_cached_bitmap(canvas, os_bmp, rect);
             return;
         }
         let fallback = self.icons.file_icon(entry.kind, &entry.extension, size);
@@ -2952,5 +3075,196 @@ mod tests {
             out.extend_from_slice(&[b, g, r, 255]);
         }
         let _ = std::fs::write(path, out);
+    }
+
+    #[test]
+    #[ignore = "release perf benchmark"]
+    fn finder_perf_bench() {
+        use std::time::Instant;
+        use crate::icons::{frame_image_thumbnail, frame_pdf_thumbnail};
+
+        let mut entries = Vec::with_capacity(600);
+        let mut os_icons = HashMap::new();
+        let raw_photo = IconBitmap::new(128, 96, vec![0xFF_3870B8; 128 * 96]);
+        let framed_photo = frame_image_thumbnail(&raw_photo, 128);
+        for i in 0..600usize {
+            let is_photo = i % 3 != 0;
+            let (name, ext) = if is_photo {
+                (format!("{i:04}_IMG_holiday_photo.jpg"), "jpg")
+            } else {
+                (format!("{i:04}_Document_notes.rs"), "rs")
+            };
+            let path = PathBuf::from(format!(r"C:\Users\Someone\Pictures\{name}"));
+            let entry = FileEntry::from_raw(
+                FsEntryRaw {
+                    name,
+                    path,
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 2_450_000 + (i as u64) * 1024,
+                    modified_unix_secs: 1_796_397_960 - (i as i64) * 3600,
+                    created_unix_secs: 1_796_397_960 - (i as i64) * 3600,
+                    extension: ext.to_string(),
+                },
+                Vec::new(),
+            );
+            if let Some(tk) = entry.thumbnail_cache_key() {
+                os_icons.insert(tk, framed_photo.clone());
+            }
+            entries.push(entry);
+        }
+
+        let now = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 24,
+            hour: 14,
+            minute: 0,
+            second: 0,
+        };
+
+        fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
+            // warmup
+            for _ in 0..5 {
+                f();
+            }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            let us = t0.elapsed().as_micros() as f64 / iters as f64;
+            println!("BENCH {label:<32} {:>8.1} us", us);
+        }
+
+        // 1. Thumbnail framing (50x 128px image, 20x 128px pdf)
+        measure("frame_image_thumbnail_128", 50, || {
+            let _ = std::hint::black_box(frame_image_thumbnail(&raw_photo, 128));
+        });
+        let raw_pdf = IconBitmap::new(96, 128, vec![0xFF_F0F2F5; 96 * 128]);
+        measure("frame_pdf_thumbnail_128", 30, || {
+            let _ = std::hint::black_box(frame_pdf_thumbnail(&raw_pdf, 128));
+        });
+
+        // 2. Render benchmarks at 1x (1140x700) and 2x (2280x1400) with real TrueType fonts if present
+        let mut sys_fonts = SystemFonts::default();
+        if let Ok(reg) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            sys_fonts.regular = reg;
+        }
+        if let Ok(sb) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+            sys_fonts.semibold = sb;
+        }
+        println!("BENCH truetype_loaded={}", !sys_fonts.regular.is_empty());
+
+        for (scale_lbl, w, h, dpi) in [("1x", 1140usize, 700usize, 1.0f32), ("2x", 2280, 1400, 2.0)] {
+            let mut renderer = FinderRenderer::new(&sys_fonts);
+            let mut buf = vec![0u32; w * h];
+
+            // List view
+            let mut m = FinderModel::new(
+                FinderConfig {
+                    view_mode: ViewMode::List,
+                    ..Default::default()
+                },
+                TagStore::new(),
+                FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures")),
+                0,
+            );
+            m.active_tab_mut()
+                .set_entries(entries.clone(), SortColumn::Name, SortOrder::Asc, true, Some(100_000_000_000));
+            let ctrl = FinderController::new(m, w as f32, h as f32, dpi);
+            let ctx = FinderRenderContext {
+                controller: &ctrl,
+                os_icons: &os_icons,
+                now_local: now,
+                glass_backdrop: true,
+            };
+            measure(&format!("fill_bg_only_{scale_lbl}"), 30, || {
+                let mut c = Canvas::new(&mut buf, w, h);
+                c.fill_rect(ctrl.layout.main_rect, ctrl.model.theme.content_bg);
+            });
+            measure(&format!("list_full_{scale_lbl}"), 20, || {
+                let _ = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+            });
+            measure(&format!("list_content_photos_{scale_lbl}"), 30, || {
+                let _ = renderer.render(&ctx, DirtyRegion::CONTENT, w, h, &mut buf);
+            });
+            measure(&format!("sidebar_glass_{scale_lbl}"), 40, || {
+                let _ = renderer.render(&ctx, DirtyRegion::SIDEBAR, w, h, &mut buf);
+            });
+            measure(&format!("toolbar_glass_{scale_lbl}"), 40, || {
+                let _ = renderer.render(&ctx, DirtyRegion::TOOLBAR, w, h, &mut buf);
+            });
+
+            // Icon view with photos
+            let mut m_ico = FinderModel::new(
+                FinderConfig {
+                    view_mode: ViewMode::Icons,
+                    ..Default::default()
+                },
+                TagStore::new(),
+                FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures")),
+                0,
+            );
+            m_ico.active_tab_mut()
+                .set_entries(entries.clone(), SortColumn::Name, SortOrder::Asc, true, Some(100_000_000_000));
+            let ctrl_ico = FinderController::new(m_ico, w as f32, h as f32, dpi);
+            let ctx_ico = FinderRenderContext {
+                controller: &ctrl_ico,
+                os_icons: &os_icons,
+                now_local: now,
+                glass_backdrop: true,
+            };
+            measure(&format!("icons_content_photos_{scale_lbl}"), 30, || {
+                let _ = renderer.render(&ctx_ico, DirtyRegion::CONTENT, w, h, &mut buf);
+            });
+        }
+    }
+
+    /// The window blurs what is behind the sidebar only (`set_glass_width`).
+    #[test]
+    fn nothing_shows_through_right_of_the_sidebar() {
+        for view_mode in [ViewMode::List, ViewMode::Icons, ViewMode::Columns] {
+            for theme in [FinderThemeMode::Light, FinderThemeMode::Dark] {
+                let config =
+                    FinderConfig { view_mode, theme, show_preview_pane: true, ..Default::default() };
+                let place = FinderLocation::Directory(PathBuf::from(r"C:\Files"));
+                let model = FinderModel::new(config, TagStore::new(), place, 0);
+                let (w, h) = (960usize, 600usize);
+                let ctrl = FinderController::new(model, w as f32, h as f32, 1.0);
+                let ctx = FinderRenderContext {
+                    controller: &ctrl,
+                    os_icons: &HashMap::new(),
+                    now_local: LocalDateTime { year: 2026, month: 12, day: 4, hour: 18, minute: 0, second: 0 },
+                    glass_backdrop: true,
+                };
+                let mut buf = vec![0u32; w * h];
+                FinderRenderer::default().render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+                let edge = ctrl.layout.sidebar_rect.right().ceil() as usize;
+                let clear = buf.chunks(w).flat_map(|line| &line[edge..]).filter(|&&px| px >> 24 != 255);
+                assert_eq!(clear.count(), 0, "{view_mode:?} {theme:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_picture_of_the_same_file_takes_the_place_of_the_old_one() {
+        let mut renderer = FinderRenderer::default();
+        let rect = RectF::new(2.0, 2.0, 20.0, 20.0);
+        let mut draw = |key: &str, icon: &IconBitmap| {
+            let mut buf = vec![0xFFFF_FFFFu32; 32 * 32];
+            renderer.key_buf = key.to_string();
+            renderer.blit_cached_bitmap(&mut Canvas::new(&mut buf, 32, 32), icon, rect);
+            buf[12 * 32 + 12]
+        };
+        // The same memory with other pixels, as when a thumbnail goes and the next takes its room.
+        let mut icon = IconBitmap::new(64, 64, vec![0xFF11_2233; 64 * 64]);
+        assert_eq!(draw("thumb:a", &icon), 0xFF11_2233);
+        assert_eq!(draw("thumb:a", &icon), 0xFF11_2233);
+        icon.bgra_premul.fill(0xFF44_5566);
+        assert_eq!(draw("thumb:b", &icon), 0xFF44_5566);
+        assert_eq!(draw("thumb:a", &icon), 0xFF44_5566);
+        assert_eq!(renderer.scaled_icons_bytes, 2 * 20 * 20 * 4);
     }
 }

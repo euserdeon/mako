@@ -960,44 +960,115 @@ pub(crate) fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
     Some(IconBitmap::new(w, h, pixels))
 }
 
+/// COM on this thread, and the factory that reads pictures, made at the first of them.
+struct PictureReader {
+    has_com: bool,
+    wic: Option<IWICImagingFactory>,
+}
+
+impl PictureReader {
+    fn new() -> Result<Self, PortError> {
+        // SAFETY: Undone in `Drop`, on the same thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(PortError::OsError {
+                op: "CoInitializeEx",
+                message: hr.message(),
+            });
+        }
+        Ok(Self {
+            has_com: hr.is_ok(),
+            wic: None,
+        })
+    }
+
+    fn wic_factory(&mut self) -> Result<IWICImagingFactory, PortError> {
+        if let Some(factory) = &self.wic {
+            return Ok(factory.clone());
+        }
+        // SAFETY: COM is there for as long as `self` is.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| PortError::OsError {
+                    op: "CoCreateInstance(WIC)",
+                    message: e.to_string(),
+                })?;
+        self.wic = Some(factory.clone());
+        Ok(factory)
+    }
+}
+
+impl Drop for PictureReader {
+    fn drop(&mut self) {
+        // What COM made goes before COM does.
+        self.wic = None;
+        if self.has_com {
+            // SAFETY: Matches the `CoInitializeEx` of `new`, on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+thread_local! {
+    static PICTURE_READER: std::cell::RefCell<Option<PictureReader>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Held by a thread that reads many pictures: COM and the factory stay from one to the next.
+/// They go with this value and not with the thread, whose end is no place to close COM.
+pub struct KeepsPictureReader(std::marker::PhantomData<*const ()>);
+
+impl KeepsPictureReader {
+    pub fn on_this_thread() -> Self {
+        let reader = PictureReader::new().ok();
+        PICTURE_READER.with(|kept| *kept.borrow_mut() = reader);
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for KeepsPictureReader {
+    fn drop(&mut self) {
+        let reader = PICTURE_READER.with(|kept| kept.borrow_mut().take());
+        drop(reader);
+    }
+}
+
+/// Runs `read` with the reader this thread keeps, or with one of its own. The kept one is out of
+/// its place meanwhile: a call into COM may run this thread's messages, and one of them this again.
+fn with_picture_reader<R>(
+    read: impl FnOnce(&mut PictureReader) -> Result<R, PortError>,
+) -> Result<R, PortError> {
+    let Some(mut reader) = PICTURE_READER.with(|kept| kept.borrow_mut().take()) else {
+        return read(&mut PictureReader::new()?);
+    };
+    let result = read(&mut reader);
+    PICTURE_READER.with(|kept| *kept.borrow_mut() = Some(reader));
+    result
+}
+
 /// Fast-path lookup in Windows' persistent on-disk thumbnail cache (`SIIGBF_INCACHEONLY`).
 /// Never triggers slow shell extraction; returns `None` immediately on cache miss.
 fn extract_cached_shell_thumbnail(path: &Path, max_side: u32) -> Option<IconBitmap> {
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let should_uninit = hr.is_ok();
-    if !should_uninit && hr != RPC_E_CHANGED_MODE {
-        return None;
-    }
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let _com = ComGuard(should_uninit);
-
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: Queries Windows' cached thumbnail only (`SIIGBF_INCACHEONLY` = zero decode latency).
-    unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+    with_picture_reader(|_| {
+        let wide = to_wide_null(&path.to_string_lossy());
         let sz = SIZE {
             cx: max_side as i32,
             cy: max_side as i32,
         };
-        let hbm = factory
-            .GetImage(
-                sz,
-                SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_RESIZETOFIT,
-            )
-            .ok()?;
-        if hbm.is_invalid() {
-            return None;
-        }
-        hbitmap_to_icon_bitmap(hbm)
-    }
+        // SAFETY: Queries Windows' cached thumbnail only (`SIIGBF_INCACHEONLY` = zero decode latency).
+        let hbm = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)
+                .and_then(|factory| {
+                    factory.GetImage(
+                        sz,
+                        SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_RESIZETOFIT,
+                    )
+                })
+        };
+        Ok(hbm.ok().filter(|hbm| !hbm.is_invalid()).and_then(hbitmap_to_icon_bitmap))
+    })
+    .ok()
+    .flatten()
 }
 
 /// Converts any `IWICBitmapSource` into a scaled premultiplied BGRA `IconBitmap`, returning
@@ -1058,18 +1129,18 @@ unsafe fn wic_source_to_scaled_bitmap_with_size(
     })?;
 
     let stride = dst_w * 4;
-    let mut bytes = vec![0u8; (stride as usize) * (dst_h as usize)];
-    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut bytes) }.map_err(|e| {
+    let mut pixels = vec![0u32; (dst_w as usize) * (dst_h as usize)];
+    // SAFETY: The bytes of `pixels`, all of them and nothing else; BGRA in memory is `0xAARRGGBB`
+    // in the `u32` of a little-endian machine, as every one that runs Windows is.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
+    };
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, bytes) }.map_err(|e| {
         PortError::OsError {
             op: "CopyPixels",
             message: e.to_string(),
         }
     })?;
-
-    let mut pixels = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
-    for chunk in bytes.as_chunks::<4>().0 {
-        pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
     Ok((IconBitmap::new(dst_w, dst_h, pixels), src_w, src_h))
 }
 
@@ -1093,71 +1164,47 @@ fn decode_wic_image_scaled_with_size(
     max_h: u32,
     allow_embedded_thumb: bool,
 ) -> Result<(IconBitmap, u32, u32), PortError> {
-    // SAFETY: Initializes COM apartment for WIC decoding on this worker thread.
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let should_uninit = hr.is_ok();
-    if !should_uninit && hr != RPC_E_CHANGED_MODE {
-        return Err(PortError::OsError {
-            op: "CoInitializeEx",
-            message: hr.message(),
-        });
-    }
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Matches `CoInitializeEx` on the same thread.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let _com = ComGuard(should_uninit);
-
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: All WIC interfaces are reference-counted COM pointers released on drop.
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(
-                |e| PortError::OsError {
-                    op: "CoCreateInstance(WIC)",
+    with_picture_reader(|reader| {
+        let wide = to_wide_null(&path.to_string_lossy());
+        // SAFETY: All WIC interfaces are reference-counted COM pointers released on drop.
+        unsafe {
+            let factory = reader.wic_factory()?;
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .map_err(|e| PortError::OsError {
+                    op: "CreateDecoderFromFilename",
                     message: e.to_string(),
-                },
-            )?;
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
-            .map_err(|e| PortError::OsError {
-                op: "CreateDecoderFromFilename",
+                })?;
+            let frame = decoder.GetFrame(0).map_err(|e| PortError::OsError {
+                op: "GetFrame(0)",
                 message: e.to_string(),
             })?;
-        let frame = decoder.GetFrame(0).map_err(|e| PortError::OsError {
-            op: "GetFrame(0)",
-            message: e.to_string(),
-        })?;
-        if allow_embedded_thumb
-            && max_w <= 128
-            && max_h <= 128
-            && let Ok(thumb) = frame.GetThumbnail()
-        {
-            let mut tw = 0u32;
-            let mut th = 0u32;
-            if thumb.GetSize(&mut tw, &mut th).is_ok()
-                && tw >= max_w.min(48)
-                && th >= max_h.min(48)
+            if allow_embedded_thumb
+                && max_w <= 128
+                && max_h <= 128
+                && let Ok(thumb) = frame.GetThumbnail()
             {
-                return wic_source_to_scaled_bitmap_with_size(&factory, &thumb, max_w, max_h);
+                let mut tw = 0u32;
+                let mut th = 0u32;
+                if thumb.GetSize(&mut tw, &mut th).is_ok()
+                    && tw >= max_w.min(48)
+                    && th >= max_h.min(48)
+                {
+                    return wic_source_to_scaled_bitmap_with_size(&factory, &thumb, max_w, max_h);
+                }
             }
+            let source: IWICBitmapSource = frame.cast().map_err(|e| PortError::OsError {
+                op: "Cast(IWICBitmapSource)",
+                message: e.to_string(),
+            })?;
+            wic_source_to_scaled_bitmap_with_size(&factory, &source, max_w, max_h)
         }
-        let source: IWICBitmapSource = frame.cast().map_err(|e| PortError::OsError {
-            op: "Cast(IWICBitmapSource)",
-            message: e.to_string(),
-        })?;
-        wic_source_to_scaled_bitmap_with_size(&factory, &source, max_w, max_h)
-    }
+    })
 }
 
 /// Renders `page_index` (0-based) of a PDF file using Windows' native `Windows.Data.Pdf` runtime
@@ -1615,5 +1662,46 @@ mod watcher_tests {
         assert_eq!(last, 60);
         drop(watcher);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// Two pixels, red and blue, as a bitmap file without compression.
+    fn two_pixels() -> Vec<u8> {
+        let mut file = b"BM".to_vec();
+        for field in [62u32, 0, 54, 40, 2, 1, 1 | (24 << 16), 0, 8, 0, 0, 0, 0] {
+            file.extend(field.to_le_bytes());
+        }
+        file.extend([0, 0, 255, 255, 0, 0, 0, 0]);
+        file
+    }
+
+    #[test]
+    fn a_thread_reads_the_same_with_and_without_a_reader_of_its_own() {
+        let path = std::env::temp_dir().join(format!("mako-two-pixels-{}.bmp", std::process::id()));
+        std::fs::write(&path, two_pixels()).unwrap();
+        let read = || {
+            let (bitmap, width, height) =
+                decode_wic_image_scaled_with_size(&path, 32, 32, false).unwrap();
+            assert_eq!((width, height), (2, 1));
+            bitmap.bgra_premul
+        };
+        let without = read();
+        {
+            let _reader = KeepsPictureReader::on_this_thread();
+            assert_eq!(read(), without);
+            // One read inside another, as when COM runs the thread's messages meanwhile.
+            let inside = with_picture_reader(|_| Ok(read())).unwrap();
+            assert_eq!(inside, without);
+            assert!(PICTURE_READER.with(|kept| kept.borrow().is_some()));
+        }
+        assert!(PICTURE_READER.with(|kept| kept.borrow().is_none()));
+        assert_eq!(read(), without);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(without[0], 0xFFFF_0000);
+        assert_eq!(without[without.len() - 1], 0xFF00_00FF);
     }
 }

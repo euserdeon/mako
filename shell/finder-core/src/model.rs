@@ -27,6 +27,8 @@ pub enum SortColumn {
     Size,
     Kind,
     Modified,
+    #[serde(rename = "date_added")]
+    DateAdded,
 }
 
 /// Sort direction for the active `SortColumn`.

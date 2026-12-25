@@ -14,7 +14,7 @@ pub mod tags;
 pub mod theme;
 pub mod undo;
 
-pub use config::FinderConfig;
+pub use config::{FinderConfig, FolderSortPref};
 pub use format::{
     LocalDateTime, format_bytes_short, format_file_size, format_macos_date, format_status_bar,
     unix_secs_to_local_datetime,

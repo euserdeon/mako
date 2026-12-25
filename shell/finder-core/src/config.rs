@@ -1,12 +1,20 @@
 //! Persistent Finder preferences stored in `%APPDATA%\MakoShell\finder.json`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shell_core::{CoreError, ScreenRect};
 
-use crate::model::{SortColumn, SortOrder, ViewMode};
+use crate::model::{FinderLocation, SortColumn, SortOrder, ViewMode};
 use crate::theme::FinderThemeMode;
+
+/// Per-folder sort preference persisted inside `FinderConfig::folder_sorts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSortPref {
+    pub column: SortColumn,
+    pub order: SortOrder,
+}
 
 /// Persistent user configuration for Mako Finder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +49,9 @@ pub struct FinderConfig {
     pub user_zoom_scale: f32,
     #[serde(default)]
     pub window_rect: Option<ScreenRect>,
+    /// Per-folder sort overrides keyed by normalized location (e.g. Downloads sorted by newest).
+    #[serde(default)]
+    pub folder_sorts: HashMap<String, FolderSortPref>,
 }
 
 const fn default_version() -> u32 {
@@ -90,6 +101,7 @@ impl Default for FinderConfig {
             miller_column_width: default_miller_width(),
             user_zoom_scale: default_user_zoom_scale(),
             window_rect: None,
+            folder_sorts: HashMap::new(),
         }
     }
 }
@@ -131,6 +143,81 @@ impl FinderConfig {
         self.list_column_widths[3] = self.list_column_widths[3].clamp(130.0, 360.0);
         self.user_zoom_scale = self.user_zoom_scale.clamp(0.75, 2.0);
     }
+
+    /// Canonical key used to remember per-folder sort order in `folder_sorts`.
+    pub fn location_sort_key(location: &FinderLocation) -> String {
+        match location {
+            FinderLocation::Directory(p) => p
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase(),
+            FinderLocation::Recents => "virtual:recents".to_string(),
+            FinderLocation::Applications => "virtual:applications".to_string(),
+            FinderLocation::ThisPc => "virtual:this_pc".to_string(),
+            FinderLocation::Tag(color) => format!("virtual:tag:{color:?}").to_ascii_lowercase(),
+            FinderLocation::Search { root, .. } => format!(
+                "virtual:search:{}",
+                root.to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            ),
+        }
+    }
+
+    /// Returns whether `location` is a "most-recent-first" special folder by default (Downloads / Recents).
+    pub fn is_recent_first_location(location: &FinderLocation) -> bool {
+        match location {
+            FinderLocation::Recents => true,
+            FinderLocation::Directory(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("downloads")),
+            _ => false,
+        }
+    }
+
+    /// Effective `(SortColumn, SortOrder)` for `location`: per-folder override first, then
+    /// macOS smart defaults (`Downloads` -> Date Added newest first, `Recents` -> Modified newest first),
+    /// falling back to the global `(sort_column, sort_order)`.
+    pub fn sort_for_location(&self, location: &FinderLocation) -> (SortColumn, SortOrder) {
+        let key = Self::location_sort_key(location);
+        if let Some(pref) = self.folder_sorts.get(&key) {
+            return (pref.column, pref.order);
+        }
+        match location {
+            FinderLocation::Directory(p)
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("downloads")) =>
+            {
+                (SortColumn::DateAdded, SortOrder::Desc)
+            }
+            FinderLocation::Recents => (SortColumn::Modified, SortOrder::Desc),
+            _ => (self.sort_column, self.sort_order),
+        }
+    }
+
+    /// Records a user-selected sort preference for `location` (and updates the global default for
+    /// standard directories while keeping special folders like Downloads/Recents independent).
+    pub fn set_sort_for_location(
+        &mut self,
+        location: &FinderLocation,
+        column: SortColumn,
+        order: SortOrder,
+    ) {
+        let key = Self::location_sort_key(location);
+        if self.folder_sorts.len() >= 256 && !self.folder_sorts.contains_key(&key) {
+            self.folder_sorts.clear();
+        }
+        self.folder_sorts
+            .insert(key, FolderSortPref { column, order });
+        if !Self::is_recent_first_location(location) {
+            self.sort_column = column;
+            self.sort_order = order;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -155,5 +242,17 @@ mod tests {
         assert!(legacy.show_path_bar);
         assert!(!legacy.show_preview_pane);
         assert!(legacy.pinned_favorites.is_empty());
+        assert!(legacy.folder_sorts.is_empty());
+
+        // Downloads defaults to DateAdded Desc (most recently downloaded first) while Documents stays Name Asc.
+        let dl = FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Downloads"));
+        let docs = FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Documents"));
+        assert_eq!(legacy.sort_for_location(&dl), (SortColumn::DateAdded, SortOrder::Desc));
+        assert_eq!(legacy.sort_for_location(&docs), (SortColumn::Name, SortOrder::Asc));
+
+        let mut per_dir = legacy;
+        per_dir.set_sort_for_location(&dl, SortColumn::Name, SortOrder::Asc);
+        assert_eq!(per_dir.sort_for_location(&dl), (SortColumn::Name, SortOrder::Asc));
+        assert_eq!(per_dir.sort_column, SortColumn::Name);
     }
 }

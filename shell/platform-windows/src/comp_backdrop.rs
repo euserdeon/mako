@@ -712,29 +712,71 @@ impl HostBackdrop {
             self.overlay_ready = true;
             return Ok(());
         }
+        let mut clamped: Vec<RECT> = Vec::with_capacity(dirty_rects.len());
+        let mut area_sum: u64 = 0;
+        let mut min_l = i32::MAX;
+        let mut min_t = i32::MAX;
+        let mut max_r = 0i32;
+        let mut max_b = 0i32;
         for r in dirty_rects {
             let left = r.x.clamp(0, size.Width);
             let top = r.y.clamp(0, size.Height);
             let right = r.right().clamp(left, size.Width);
             let bottom = r.bottom().clamp(top, size.Height);
             if left < right && top < bottom {
-                let rect = RECT {
+                area_sum += (right - left) as u64 * (bottom - top) as u64;
+                min_l = min_l.min(left);
+                min_t = min_t.min(top);
+                max_r = max_r.max(right);
+                max_b = max_b.max(bottom);
+                clamped.push(RECT {
                     left,
                     top,
                     right,
                     bottom,
+                });
+            }
+        }
+        if clamped.is_empty() {
+            return Ok(());
+        }
+        // Coalesce multiple dirty rects into one single BeginDraw/UpdateSubresource/EndDraw
+        // when their bounding box adds <= 35% extra pixels, avoiding extra DComp roundtrips.
+        if clamped.len() > 1 {
+            let bbox_area = (max_r - min_l) as u64 * (max_b - min_t) as u64;
+            if bbox_area * 100 <= area_sum * 135 {
+                let rect = RECT {
+                    left: min_l,
+                    top: min_t,
+                    right: max_r,
+                    bottom: max_b,
                 };
-                let offset = top as usize * size.Width as usize + left as usize;
-                self.overlay_surface.upload_region(
+                let offset = min_t as usize * size.Width as usize + min_l as usize;
+                return self.overlay_surface.upload_region(
                     SizeInt32 {
-                        Width: right - left,
-                        Height: bottom - top,
+                        Width: max_r - min_l,
+                        Height: max_b - min_t,
                     },
                     &overlay[offset..],
                     size.Width as u32,
                     Some(&rect),
-                )?;
+                    true,
+                );
             }
+        }
+        let last_idx = clamped.len() - 1;
+        for (i, rect) in clamped.into_iter().enumerate() {
+            let offset = rect.top as usize * size.Width as usize + rect.left as usize;
+            self.overlay_surface.upload_region(
+                SizeInt32 {
+                    Width: rect.right - rect.left,
+                    Height: rect.bottom - rect.top,
+                },
+                &overlay[offset..],
+                size.Width as u32,
+                Some(&rect),
+                i == last_idx,
+            )?;
         }
         Ok(())
     }
@@ -1108,7 +1150,7 @@ impl DrawingSurface {
     }
 
     fn upload(&self, size: SizeInt32, pixels: &[u32]) -> Result<()> {
-        self.upload_region(size, pixels, size.Width as u32, None)
+        self.upload_region(size, pixels, size.Width as u32, None, true)
     }
 
     fn upload_region(
@@ -1117,6 +1159,7 @@ impl DrawingSurface {
         pixels: &[u32],
         stride: u32,
         rect: Option<&RECT>,
+        flush: bool,
     ) -> Result<()> {
         let mut offset = POINT::default();
         let rect = rect.map(std::ptr::from_ref);
@@ -1166,10 +1209,12 @@ impl DrawingSurface {
                     pitch,
                     0,
                 );
-                // Sent now: left alone, the driver keeps the pixels of every upload until some
-                // hundred MB have piled up, then stops this thread for 60-200 ms to clear them.
-                // A maximized window got there every 15 frames.
-                context.Flush();
+                // Sent now on the last upload of the frame: left alone, the driver keeps the
+                // pixels of every upload until some hundred MB have piled up, then stops this
+                // thread for 60-200 ms to clear them. A maximized window got there every 15 frames.
+                if flush {
+                    context.Flush();
+                }
                 device.GetDeviceRemovedReason()
             }
         })();

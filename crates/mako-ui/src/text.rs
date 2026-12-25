@@ -1,5 +1,6 @@
 //! Cached TrueType grayscale text engine backed by `fontdue` with 5x7 bitmap fallback.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -155,6 +156,34 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AsciiTableKey {
+    face: FontFace,
+    size_half_px: u16,
+}
+
+/// Whether every letter of `text` is in an `AsciiGlyphTable`. A tab is not: it has a width too.
+fn has_a_table(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' '..=b'~'))
+}
+
+/// How many faces and sizes keep their ASCII letters at once.
+const ASCII_TABLES_MAX: usize = 64;
+
+/// Direct-indexed cache for printable ASCII (`0x20..=0x7E`, 95 slots) avoiding HashMap SipHash
+/// lookups on 99% of characters in Finder file names, sizes, dates, and code.
+struct AsciiGlyphTable {
+    slots: Box<[Option<CachedGlyph>; 95]>,
+}
+
+impl AsciiGlyphTable {
+    fn new() -> Self {
+        Self {
+            slots: Box::new(std::array::from_fn(|_| None)),
+        }
+    }
+}
+
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
@@ -164,6 +193,7 @@ pub struct TextEngine {
     bold_italic: OnceCell<Option<Arc<Font>>>,
     mono: OnceCell<Option<Arc<Font>>>,
     load_face: Option<LoadFontFace>,
+    ascii_tables: HashMap<AsciiTableKey, AsciiGlyphTable>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
@@ -199,6 +229,7 @@ impl TextEngine {
             cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
+            ascii_tables: HashMap::with_capacity(16),
             gamma_lut,
             cut: None,
         }
@@ -299,49 +330,79 @@ impl TextEngine {
         if there.is_empty() { text.to_string() } else { there }
     }
 
+    /// Draws `ch`, with the fallback's drawing when the face has none.
+    fn rasterize(&self, face: FontFace, ch: char, size_half_px: u16) -> Option<CachedGlyph> {
+        let font = self.font_for(face)?;
+        let actual_px = (size_half_px as f32) * 0.5;
+        let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
+            .then(|| {
+                let is_bold =
+                    matches!(face, FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic);
+                self.fallback()?.glyph(ch, is_bold, actual_px)
+            })
+            .flatten();
+        let (metrics, mut bitmap) = match drawn {
+            Some(glyph) => {
+                let metrics = Metrics {
+                    xmin: glyph.left,
+                    ymin: glyph.bottom,
+                    width: glyph.width,
+                    height: glyph.height,
+                    advance_width: glyph.advance,
+                    ..Metrics::default()
+                };
+                (metrics, glyph.coverage)
+            }
+            None => font.rasterize(ch, actual_px),
+        };
+        for cov in &mut bitmap {
+            *cov = self.gamma_lut[*cov as usize];
+        }
+        Some(CachedGlyph { metrics, bitmap })
+    }
+
+    /// The table of `(face, size_half_px)`, which is there once a letter of it has been drawn.
+    fn ascii_table(&mut self, face: FontFace, size_half_px: u16) -> &mut AsciiGlyphTable {
+        let key = AsciiTableKey { face, size_half_px };
+        if self.ascii_tables.len() >= ASCII_TABLES_MAX && !self.ascii_tables.contains_key(&key) {
+            self.ascii_tables.clear();
+        }
+        self.ascii_tables.entry(key).or_insert_with(AsciiGlyphTable::new)
+    }
+
+    #[inline]
     fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_px: f32) -> Option<&CachedGlyph> {
         let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
-        let key = GlyphKey {
-            face,
-            ch,
-            size_half_px,
-        };
+        if matches!(ch, ' '..='~') {
+            let slot = ch as usize - 0x20;
+            if self.ascii_table(face, size_half_px).slots[slot].is_none() {
+                let drawn = self.rasterize(face, ch, size_half_px)?;
+                self.ascii_table(face, size_half_px).slots[slot] = Some(drawn);
+            }
+            return self.ascii_table(face, size_half_px).slots[slot].as_ref();
+        }
+        let key = GlyphKey { face, ch, size_half_px };
         if !self.cache.contains_key(&key) {
             if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES {
                 self.cache.clear();
                 self.cache.shrink_to(GLYPH_CACHE_SHRINK_CAP);
             }
-            let font = self.font_for(face)?;
-            let actual_px = (size_half_px as f32) * 0.5;
-            let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
-                .then(|| {
-                    let is_bold = matches!(
-                        face,
-                        FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic
-                    );
-                    self.fallback()?.glyph(ch, is_bold, actual_px)
-                })
-                .flatten();
-            let (metrics, mut bitmap) = match drawn {
-                Some(glyph) => {
-                    let metrics = Metrics {
-                        xmin: glyph.left,
-                        ymin: glyph.bottom,
-                        width: glyph.width,
-                        height: glyph.height,
-                        advance_width: glyph.advance,
-                        ..Metrics::default()
-                    };
-                    (metrics, glyph.coverage)
-                }
-                None => font.rasterize(ch, actual_px),
-            };
-            for cov in &mut bitmap {
-                *cov = self.gamma_lut[*cov as usize];
-            }
-            self.cache.insert(key, CachedGlyph { metrics, bitmap });
+            let drawn = self.rasterize(face, ch, size_half_px)?;
+            self.cache.insert(key, drawn);
         }
         self.cache.get(&key)
+    }
+
+    /// Draws the ASCII letters of `text` that its table lacks, so that a loop over `text` can read
+    /// them all from there.
+    fn warm_ascii_table(&mut self, face: FontFace, size_half_px: u16, text: &str) {
+        for ch in text.chars().filter(|ch| matches!(ch, ' '..='~')) {
+            let slot = ch as usize - 0x20;
+            if self.ascii_table(face, size_half_px).slots[slot].is_none() {
+                let drawn = self.rasterize(face, ch, size_half_px);
+                self.ascii_table(face, size_half_px).slots[slot] = drawn;
+            }
+        }
     }
 
     /// Measures horizontal advance width of `text` in pixels.
@@ -349,6 +410,20 @@ impl TextEngine {
         if !self.has_truetype() {
             let scale = (size_px / 9.0).round().max(1.0) as usize;
             return fallback_measure(text, scale) as f32;
+        }
+        let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+        if has_a_table(text) {
+            self.warm_ascii_table(face, size_half_px, text);
+            if let Some(tbl) = self.ascii_tables.get(&AsciiTableKey { face, size_half_px }) {
+                let mut width = 0.0_f32;
+                for b in text.bytes() {
+                    if let Some(g) = &tbl.slots[(b - 0x20) as usize]
+                    {
+                        width += g.metrics.advance_width;
+                    }
+                }
+                return width;
+            }
         }
         let mut width = 0.0_f32;
         for ch in text.chars() {
@@ -444,7 +519,10 @@ impl TextEngine {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let display = self.ellipsize(text, face, size_px, rect.width);
+        if sub.clip.is_empty() {
+            return;
+        }
+        let (display, _) = self.ellipsize_measured(text, face, size_px, rect.width);
         let baseline_y = rect.center_y() + size_px * 0.34;
         self.draw_baseline(&mut sub, &display, rect.x, baseline_y, face, size_px, argb);
     }
@@ -463,8 +541,10 @@ impl TextEngine {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let display = self.ellipsize(text, face, size_px, rect.width);
-        let tw = self.measure_width(&display, face, size_px);
+        if sub.clip.is_empty() {
+            return;
+        }
+        let (display, tw) = self.ellipsize_measured(text, face, size_px, rect.width);
         let x = (rect.right() - tw).max(rect.x);
         let baseline_y = rect.center_y() + size_px * 0.34;
         self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
@@ -484,8 +564,10 @@ impl TextEngine {
             return;
         }
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let display = self.ellipsize(text, face, size_px, rect.width);
-        let tw = self.measure_width(&display, face, size_px);
+        if sub.clip.is_empty() {
+            return;
+        }
+        let (display, tw) = self.ellipsize_measured(text, face, size_px, rect.width);
         let x = rect.x + ((rect.width - tw) * 0.5).max(0.0);
         let baseline_y = rect.center_y() + size_px * 0.34;
         self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
@@ -507,14 +589,43 @@ impl TextEngine {
             return;
         }
         let max_w = rect.width;
-        let (line1, line2) = self.split_two_lines(text, face, size_px, max_w);
         let line_h = (size_px * 1.28).round();
 
-        for (i, line) in [&line1, &line2].iter().enumerate() {
+        // Fast zero-allocation path for single-line labels (most icon names).
+        let full_w = self.measure_width(text, face, size_px);
+        if full_w <= max_w {
+            let lx = rect.x + ((max_w - full_w) * 0.5).max(0.0);
+            let ly = rect.y;
+            if let Some(pill_bg) = selected_pill_bg {
+                let pad_x = 5.0;
+                canvas.fill_rounded_rect(
+                    RectF::new(
+                        (lx - pad_x).max(rect.x),
+                        ly,
+                        (full_w + pad_x * 2.0).min(rect.width),
+                        line_h,
+                    ),
+                    4.0,
+                    pill_bg,
+                );
+            }
+            let mut sub = canvas.with_clip(ClipRect::from_rect_f(RectF::new(
+                rect.x,
+                ly,
+                rect.width,
+                line_h + 2.0,
+            )));
+            self.draw_baseline(&mut sub, text, lx, ly + size_px * 0.92, face, size_px, argb);
+            return;
+        }
+
+        let (line1, w1, line2, w2) = self.split_two_lines_measured(text, face, size_px, max_w);
+        let lines: [(&str, f32); 2] = [(line1, w1), (&line2, w2)];
+        for (i, (line, raw_w)) in lines.iter().enumerate() {
             if line.is_empty() {
                 continue;
             }
-            let tw = self.measure_width(line, face, size_px).min(max_w);
+            let tw = raw_w.min(max_w);
             let lx = rect.x + ((max_w - tw) * 0.5).max(0.0);
             let ly = rect.y + (i as f32) * line_h;
             if let Some(pill_bg) = selected_pill_bg {
@@ -615,10 +726,17 @@ impl TextEngine {
         self.cut.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Truncates `text` to fit within `max_width`, appending `"..."` if truncated.
-    pub fn ellipsize(&mut self, text: &str, face: FontFace, size_px: f32, max_width: f32) -> String {
-        if self.measure_width(text, face, size_px) <= max_width {
-            return text.to_string();
+    /// Zero-allocation ellipsize when `text` fits, returning `(display_text, measured_width)`.
+    fn ellipsize_measured<'a>(
+        &mut self,
+        text: &'a str,
+        face: FontFace,
+        size_px: f32,
+        max_width: f32,
+    ) -> (Cow<'a, str>, f32) {
+        let full_w = self.measure_width(text, face, size_px);
+        if full_w <= max_width {
+            return (Cow::Borrowed(text), full_w);
         }
         if let Some(cut) = &mut self.cut {
             cut.push(text.to_string());
@@ -626,10 +744,31 @@ impl TextEngine {
         let ellipsis = "...";
         let ell_w = self.measure_width(ellipsis, face, size_px);
         let budget = (max_width - ell_w).max(0.0);
-        let mut out = String::new();
+        let mut out = String::with_capacity(text.len().min(64) + 3);
         let mut acc = 0.0_f32;
+        let has_tt = self.has_truetype();
+        if has_tt && has_a_table(text) {
+            let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+            self.warm_ascii_table(face, size_half_px, text);
+            if let Some(tbl) = self.ascii_tables.get(&AsciiTableKey { face, size_half_px }) {
+                let mut end = 0usize;
+                for (i, b) in text.bytes().enumerate() {
+                    let w = tbl.slots[(b - 0x20) as usize]
+                        .as_ref()
+                        .map_or(size_px * 0.5, |g| g.metrics.advance_width);
+                    if acc + w > budget {
+                        break;
+                    }
+                    acc += w;
+                    end = i + 1;
+                }
+                out.push_str(&text[..end]);
+                out.push_str(ellipsis);
+                return (Cow::Owned(out), acc + ell_w);
+            }
+        }
         for ch in text.chars() {
-            let w = if self.has_truetype() {
+            let w = if has_tt {
                 self.get_or_rasterize(face, ch, size_px)
                     .map_or(size_px * 0.5, |g| g.metrics.advance_width)
             } else {
@@ -642,24 +781,57 @@ impl TextEngine {
             out.push(ch);
         }
         out.push_str(ellipsis);
-        out
+        (Cow::Owned(out), acc + ell_w)
     }
 
-    fn split_two_lines(
+    /// Truncates `text` to fit within `max_width`, appending `"..."` if truncated.
+    pub fn ellipsize(&mut self, text: &str, face: FontFace, size_px: f32, max_width: f32) -> String {
+        self.ellipsize_measured(text, face, size_px, max_width)
+            .0
+            .into_owned()
+    }
+
+    fn split_two_lines_measured<'a>(
         &mut self,
-        text: &str,
+        text: &'a str,
         face: FontFace,
         size_px: f32,
         max_w: f32,
-    ) -> (String, String) {
-        if self.measure_width(text, face, size_px) <= max_w {
-            return (text.to_string(), String::new());
-        }
+    ) -> (&'a str, f32, Cow<'a, str>, f32) {
         let mut split_byte = 0usize;
         let mut last_space = None;
         let mut acc = 0.0_f32;
+        let has_tt = self.has_truetype();
+        if has_tt && has_a_table(text) {
+            let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+            self.warm_ascii_table(face, size_half_px, text);
+            if let Some(tbl) = self.ascii_tables.get(&AsciiTableKey { face, size_half_px }) {
+                for (byte_idx, b) in text.bytes().enumerate() {
+                    let w = tbl.slots[(b - 0x20) as usize]
+                        .as_ref()
+                        .map_or(size_px * 0.5, |g| g.metrics.advance_width);
+                    if acc + w > max_w && byte_idx > 0 {
+                        split_byte = last_space.unwrap_or(byte_idx);
+                        break;
+                    }
+                    if matches!(b, b' ' | b'-' | b'_') {
+                        last_space = Some(byte_idx + 1);
+                    }
+                    acc += w;
+                    split_byte = byte_idx + 1;
+                }
+                let line1 = text[..split_byte].trim_end();
+                let w1 = self.measure_width(line1, face, size_px);
+                let rest = text[split_byte..].trim_start();
+                if rest.is_empty() {
+                    return (line1, w1, Cow::Borrowed(""), 0.0);
+                }
+                let (line2, w2) = self.ellipsize_measured(rest, face, size_px, max_w);
+                return (line1, w1, line2, w2);
+            }
+        }
         for (byte_idx, ch) in text.char_indices() {
-            let w = if self.has_truetype() {
+            let w = if has_tt {
                 self.get_or_rasterize(face, ch, size_px)
                     .map_or(size_px * 0.5, |g| g.metrics.advance_width)
             } else {
@@ -675,14 +847,15 @@ impl TextEngine {
             acc += w;
             split_byte = byte_idx + ch.len_utf8();
         }
-        let line1 = text[..split_byte].trim_end().to_string();
+        let line1 = text[..split_byte].trim_end();
+        let w1 = self.measure_width(line1, face, size_px);
         let rest = text[split_byte..].trim_start();
-        let line2 = if rest.is_empty() {
-            String::new()
+        if rest.is_empty() {
+            (line1, w1, Cow::Borrowed(""), 0.0)
         } else {
-            self.ellipsize(rest, face, size_px, max_w)
-        };
-        (line1, line2)
+            let (line2, w2) = self.ellipsize_measured(rest, face, size_px, max_w);
+            (line1, w1, line2, w2)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -709,6 +882,34 @@ impl TextEngine {
                 scale,
             );
             return;
+        }
+
+        if has_a_table(text) {
+            let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+            self.warm_ascii_table(face, size_half_px, text);
+            if let Some(tbl) = self.ascii_tables.get(&AsciiTableKey { face, size_half_px }) {
+                let mut pen_x = x0;
+                let clip_x0 = canvas.clip.x0;
+                let clip_x1 = canvas.clip.x1 as f32;
+                for b in text.bytes() {
+                    if pen_x > clip_x1 {
+                        break;
+                    }
+                    let Some(glyph) = &tbl.slots[(b - 0x20) as usize] else {
+                        continue;
+                    };
+                    let gx = (pen_x + glyph.metrics.xmin as f32).round() as i32;
+                    let gy = (baseline_y - glyph.metrics.height as f32 - glyph.metrics.ymin as f32)
+                        .round() as i32;
+                    let gw = glyph.metrics.width;
+                    let gh = glyph.metrics.height;
+                    if gw > 0 && gh > 0 && gx + gw as i32 > clip_x0 {
+                        canvas.blit_alpha_mask(&glyph.bitmap, gw, gh, gx, gy, argb);
+                    }
+                    pen_x += glyph.metrics.advance_width;
+                }
+                return;
+            }
         }
 
         let mut pen_x = x0;

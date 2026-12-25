@@ -211,6 +211,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Changed
 
+- **The Finder is quicker, and looks the same.** In a folder with 5000 files each step of a list draws in about a quarter of the time, the arrow keys too, and search in a third. The first window comes sooner, and what fades or is under the pointer draws only itself.
 - **The menu bar has the menus of the app in front, the real ones:** every app used to get the same *File*, *Edit*, *View* and *Go*, most of which did nothing in it. Now they are read from the app as they open, with what is ticked, what is dimmed and the submenus, and a click runs the app's own command. Nothing goes into the app, and its own menus stay where they are.
   - *Mako's apps* (Finder, Settings, Calendar, Notes, Activity Monitor, Mako Space) say theirs, and so can any other: a menu left in the window's property `Mako.AppMenu` is read as well.
   - *Apps with a classic menu*, such as Notepad++ and WinRAR: all of it, in the app's language.

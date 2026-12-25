@@ -125,6 +125,9 @@ impl TagStore {
     }
 
     pub fn tags_for(&self, path: &Path) -> Vec<TagColor> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         let key = normalize_path_key(path);
         self.entries.get(&key).cloned().unwrap_or_default()
     }
